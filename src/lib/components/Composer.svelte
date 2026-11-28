@@ -1,0 +1,410 @@
+<script lang="ts">
+  import { Plus, Paperclip, Disc, Mic, ArrowUp, X, FileText } from 'lucide-svelte';
+  import { store } from '../stores/app.svelte';
+  import { getSwatch } from '../colors';
+  import { resolveAttachmentUrl } from '../api';
+
+  let text = $state('');
+  let plusOpen = $state(false);
+  let recording = $state(false);
+  let textareaEl: HTMLTextAreaElement | undefined = $state();
+
+  const bot = $derived(store.activeBot);
+  const swatch = $derived(getSwatch(bot?.color || '#fc2c3e'));
+  const hasContent = $derived(text.trim().length > 0 || store.pendingAttachments.length > 0);
+  const placeholder = $derived(
+    store.hasOpenCard
+      ? 'Type your answer, or talk about something else'
+      : `Message ${bot?.name || 'Bot'}`
+  );
+
+  function autoResize() {
+    if (!textareaEl) return;
+    textareaEl.style.height = 'auto';
+    textareaEl.style.height = Math.min(textareaEl.scrollHeight, 150) + 'px';
+  }
+
+  async function submit() {
+    if (!hasContent || store.thinkingBotId === bot?.id) return;
+    const payload = text;
+    text = '';
+    if (textareaEl) textareaEl.style.height = 'auto';
+    await store.sendMessage(payload);
+  }
+
+  function handleKeydown(e: KeyboardEvent) {
+    if (store.settings.send_with_cmd_enter) {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        submit();
+      }
+    } else {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        submit();
+      }
+    }
+  }
+
+  function toggleDictation() {
+    recording = !recording;
+    if (recording) {
+      store.showToast('Listening via ' + store.settings.microphone);
+      setTimeout(() => {
+        if (recording) {
+          recording = false;
+        }
+      }, 4000);
+    }
+  }
+</script>
+
+<svelte:window onclick={() => (plusOpen = false)} />
+
+<div class="composer-outer">
+  {#if store.replyTo}
+    <div class="reply-bar">
+      <div class="reply-bar-text">
+        <span class="reply-label">Replying to {store.replyTo.role === 'user' ? 'yourself' : bot?.name}</span>
+        <span class="reply-snippet">{store.replyTo.content}</span>
+      </div>
+      <button class="reply-close" onclick={() => (store.replyTo = null)} aria-label="Cancel reply">
+        <X size={14} />
+      </button>
+    </div>
+  {/if}
+
+  {#if store.pendingAttachments.length > 0}
+    <div class="att-strip">
+      {#each store.pendingAttachments as att (att.id)}
+        <div class="att-chip">
+          {#if att.is_image}
+            <img src={resolveAttachmentUrl(att.url)} alt={att.original_name} class="att-thumb" />
+          {:else}
+            <FileText size={14} />
+          {/if}
+          <span class="att-name">{att.original_name}</span>
+          <button
+            class="att-remove"
+            onclick={() =>
+              (store.pendingAttachments = store.pendingAttachments.filter((a) => a.id !== att.id))}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
+  <div class="composer-pill">
+    <div class="plus-anchor">
+      <button
+        class="composer-circle"
+        title="Add files or teach a task"
+        onclick={(e) => {
+          e.stopPropagation();
+          plusOpen = !plusOpen;
+        }}
+      >
+        <Plus size={18} strokeWidth={1.9} />
+      </button>
+
+      {#if plusOpen}
+        <div class="composer-menu" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.key === 'Escape' && (plusOpen = false)}>
+          <button
+            class="cmenu-item"
+            onclick={() => {
+              plusOpen = false;
+              store.addFilesFromDialog();
+            }}
+          >
+            <Paperclip size={15} />
+            <span>Attach files</span>
+          </button>
+          <button
+            class="cmenu-item"
+            onclick={() => {
+              plusOpen = false;
+              store.botSettingsTab = 'knowledge';
+              store.botSettingsOpen = true;
+            }}
+          >
+            <Disc size={15} color="#f04d58" />
+            <span>Teach a task</span>
+          </button>
+        </div>
+      {/if}
+    </div>
+
+    <textarea
+      bind:this={textareaEl}
+      bind:value={text}
+      class="composer-input selectable"
+      rows="1"
+      {placeholder}
+      spellcheck={store.settings.spellcheck}
+      oninput={autoResize}
+      onkeydown={handleKeydown}
+    ></textarea>
+
+    <div class="composer-right">
+      <button
+        class="mic-btn"
+        class:recording
+        title="Dictate"
+        onclick={toggleDictation}
+      >
+        <Mic size={16} strokeWidth={1.9} />
+      </button>
+
+      {#if hasContent}
+        <button
+          class="action-circle"
+          style:background={swatch.btnBg}
+          style:color={swatch.textOnAccent}
+          title="Send message"
+          onclick={submit}
+        >
+          <ArrowUp size={18} strokeWidth={2.3} />
+        </button>
+      {:else}
+        <button
+          class="action-circle"
+          style:background={swatch.btnBg}
+          style:color={swatch.textOnAccent}
+          title="Start voice chat"
+          onclick={() => (store.voiceOverlayOpen = true)}
+        >
+          <!-- Authentic 5-bar waveform icon matching Grok Bot -->
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <rect x="3" y="8" width="2" height="4" rx="1" fill="currentColor" />
+            <rect x="6.5" y="5" width="2" height="10" rx="1" fill="currentColor" />
+            <rect x="10" y="3" width="2" height="14" rx="1" fill="currentColor" />
+            <rect x="13.5" y="5.5" width="2" height="9" rx="1" fill="currentColor" />
+            <rect x="17" y="8" width="2" height="4" rx="1" fill="currentColor" />
+          </svg>
+        </button>
+      {/if}
+    </div>
+  </div>
+</div>
+
+<style>
+  .composer-outer {
+    padding: 8px 16px 14px;
+    background: linear-gradient(to top, var(--bg-chat) 72%, rgba(18, 18, 18, 0));
+    position: relative;
+    z-index: 10;
+  }
+
+  .reply-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: #1b1b1c;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 7px 12px;
+    margin-bottom: 8px;
+  }
+
+  .reply-bar-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .reply-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .reply-snippet {
+    font-size: 12.5px;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .reply-close {
+    color: var(--text-secondary);
+    padding: 4px;
+    border-radius: 6px;
+  }
+
+  .reply-close:hover {
+    color: #fff;
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .att-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+
+  .att-chip {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 9px;
+    border-radius: 10px;
+    background: #1f1f21;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    font-size: 12.5px;
+  }
+
+  .att-thumb {
+    width: 22px;
+    height: 22px;
+    object-fit: cover;
+    border-radius: 4px;
+  }
+
+  .att-name {
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .att-remove {
+    color: var(--text-secondary);
+    display: flex;
+  }
+
+  .composer-pill {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: var(--bg-composer);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 26px;
+    padding: 6px 7px 6px 7px;
+    min-height: 46px;
+    transition: border-color 0.15s ease;
+  }
+
+  .composer-pill:focus-within {
+    border-color: rgba(255, 255, 255, 0.2);
+  }
+
+  .plus-anchor {
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .composer-circle {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: #252527;
+    color: #b4b4ba;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .composer-circle:hover {
+    background: #303034;
+    color: #ffffff;
+  }
+
+  .composer-menu {
+    position: absolute;
+    bottom: 44px;
+    left: 0;
+    width: 196px;
+    background: #1d1d1f;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 14px;
+    padding: 6px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    animation: fade-in 0.12s ease-out;
+  }
+
+  .cmenu-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    font-size: 13.5px;
+    color: var(--text-primary);
+    text-align: left;
+  }
+
+  .cmenu-item:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .composer-input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    resize: none;
+    font-size: 14px;
+    line-height: 1.4;
+    color: var(--text-strong);
+    padding: 4px 0;
+    max-height: 150px;
+  }
+
+  .composer-input::placeholder {
+    color: var(--text-muted);
+  }
+
+  .composer-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .mic-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: #242426;
+    color: #a4a4aa;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .mic-btn:hover {
+    background: #2f2f32;
+    color: #ffffff;
+  }
+
+  .mic-btn.recording {
+    background: rgba(240, 77, 88, 0.22);
+    color: #ff5b66;
+  }
+
+  .action-circle {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 0.12s ease, filter 0.12s ease;
+  }
+
+  .action-circle:hover {
+    filter: brightness(1.08);
+  }
+
+  .action-circle:active {
+    transform: scale(0.94);
+  }
+</style>
