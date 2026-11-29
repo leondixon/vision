@@ -19,7 +19,9 @@
     RotateCcw,
     RefreshCw,
     Eraser,
-    FileText
+    FileText,
+    Server,
+    Sparkles
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import SharePopover from './SharePopover.svelte';
@@ -538,9 +540,9 @@
         {:else}
           <div class="section-card">
             <div class="card-row">
-              <div class="info-left">
+              <div class="row-left">
                 <span class="ico-box"><Info size={15} /></span>
-                <div class="info-block">
+                <div class="row-text">
                   <div class="row-title">Description</div>
                   <div class="info-text selectable">
                     {bot.description || "The owner hasn't written a description yet"}
@@ -549,10 +551,10 @@
               </div>
               <button class="pill-btn" onclick={startEditAbout}>Edit</button>
             </div>
-            <div class="card-row align-top">
-              <div class="info-left align-top">
+            <div class="card-row" class:align-top={Boolean(bot.system_prompt?.trim())}>
+              <div class="row-left" class:align-top={Boolean(bot.system_prompt?.trim())}>
                 <span class="ico-box"><FileText size={15} /></span>
-                <div class="info-block">
+                <div class="row-text">
                   <div class="row-title">System instructions</div>
                   {#if bot.system_prompt?.trim()}
                     <pre class="prompt-preview selectable">{bot.system_prompt}</pre>
@@ -572,24 +574,27 @@
           <div class="card-row">
             <div class="row-left">
               <span class="ico-box"><Cpu size={15} /></span>
-              <div>
+              <div class="row-text">
                 <div class="row-title">Role</div>
                 <div class="row-sub">Controls whether this Bot coordinates work and threads</div>
               </div>
             </div>
-            <select
-              class="dark-sel"
-              value={bot.role || 'specialist'}
-              onchange={(e) => store.updateBot(bot.id, { role: e.currentTarget.value })}
-            >
-              <option value="specialist">Specialist Bot</option>
-              <option value="chief_of_staff">Chief of Staff — orientates work &amp; creates threads</option>
-            </select>
+            <div class="control-col">
+              <select
+                class="dark-sel"
+                value={bot.role || 'specialist'}
+                onchange={(e) => store.updateBot(bot.id, { role: e.currentTarget.value })}
+              >
+                <option value="specialist">Specialist Bot</option>
+                <option value="chief_of_staff">Chief of Staff (Coordinator)</option>
+              </select>
+            </div>
           </div>
 
           <div class="card-row">
             <div class="row-left">
-              <div>
+              <span class="ico-box"><Server size={15} /></span>
+              <div class="row-text">
                 <div class="row-title runtime-title-row">
                   <span>Provider</span>
                   {#if bot.provider === 'claude_code' || bot.provider === 'antigravity'}
@@ -619,26 +624,31 @@
                 </div>
               </div>
             </div>
-            <select
-              class="dark-sel"
-              value={bot.provider ?? ''}
-              onchange={(e) => handleProviderChange(e.currentTarget.value)}
-            >
-              {#if isLegacyProvider && bot.provider}
-                <option value={bot.provider}>{bot.provider} (legacy)</option>
-              {/if}
-              {#each PROVIDER_OPTIONS as opt (opt.id)}
-                <option value={opt.id}>{opt.label}</option>
-              {/each}
-            </select>
+            <div class="control-col">
+              <select
+                class="dark-sel"
+                value={bot.provider ?? ''}
+                onchange={(e) => handleProviderChange(e.currentTarget.value)}
+              >
+                {#if isLegacyProvider && bot.provider}
+                  <option value={bot.provider}>{bot.provider} (legacy)</option>
+                {/if}
+                {#each PROVIDER_OPTIONS as opt (opt.id)}
+                  <option value={opt.id}>{opt.label}</option>
+                {/each}
+              </select>
+            </div>
           </div>
 
-          <div class="card-row align-top">
-            <div>
-              <div class="row-title">Assigned model</div>
-              <div class="row-sub">{modelSourceHint}</div>
+          <div class="card-row" class:align-top={showCustomModelInput}>
+            <div class="row-left" class:align-top={showCustomModelInput}>
+              <span class="ico-box"><Sparkles size={15} /></span>
+              <div class="row-text">
+                <div class="row-title">Assigned model</div>
+                <div class="row-sub">{modelSourceHint}</div>
+              </div>
             </div>
-            <div class="model-controls">
+            <div class="control-col">
               <div class="dir-input-group">
                 <select
                   class="dark-sel"
@@ -685,31 +695,36 @@
 
           {#if bot.provider === 'claude_code' || bot.provider === 'antigravity'}
             <div class="card-row">
-              <div>
-                <div class="row-title">Working directory</div>
-                <div class="row-sub">Default workspace path for local agent tasks</div>
+              <div class="row-left">
+                <span class="ico-box"><FolderOpen size={15} /></span>
+                <div class="row-text">
+                  <div class="row-title">Working directory</div>
+                  <div class="row-sub">Default workspace path for local agent tasks</div>
+                </div>
               </div>
-              <div class="dir-input-group">
-                <input
-                  class="dark-in selectable"
-                  bind:value={workingDirDraft}
-                  onblur={saveWorkingDir}
-                  onkeydown={(e) => {
-                    if (e.key === 'Enter') e.currentTarget.blur();
-                  }}
-                  placeholder="/path/to/repo (optional)"
-                />
-                {#if canPickDirectory}
-                  <button
-                    class="dir-pick-btn"
-                    type="button"
-                    title="Choose folder"
-                    aria-label="Choose working directory"
-                    onclick={pickWorkingDir}
-                  >
-                    <FolderOpen size={14} />
-                  </button>
-                {/if}
+              <div class="control-col">
+                <div class="dir-input-group">
+                  <input
+                    class="dark-in selectable"
+                    bind:value={workingDirDraft}
+                    onblur={saveWorkingDir}
+                    onkeydown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.blur();
+                    }}
+                    placeholder="/path/to/repo (optional)"
+                  />
+                  {#if canPickDirectory}
+                    <button
+                      class="dir-pick-btn"
+                      type="button"
+                      title="Choose folder"
+                      aria-label="Choose working directory"
+                      onclick={pickWorkingDir}
+                    >
+                      <FolderOpen size={14} />
+                    </button>
+                  {/if}
+                </div>
               </div>
             </div>
           {/if}
@@ -832,9 +847,9 @@
                 </div>
               {:else}
                 <div class="card-row">
-                  <div class="row-left vault-row-left">
+                  <div class="row-left">
                     <span class="ico-box"><Shield size={15} /></span>
-                    <div class="vault-row-meta">
+                    <div class="row-text">
                       <div class="row-title">{v.label}</div>
                       <div class="row-sub vault-sub-line">
                         <span>{v.username}</span>
@@ -914,9 +929,12 @@
         <div class="sec-label danger-label">Bot Management &amp; Danger Zone</div>
         <div class="section-card danger-card">
           <div class="card-row">
-            <div>
-              <div class="row-title">Duplicate Bot</div>
-              <div class="row-sub">Create a copy with the same settings, prompt, and skills</div>
+            <div class="row-left">
+              <span class="ico-box"><Copy size={15} /></span>
+              <div class="row-text">
+                <div class="row-title">Duplicate Bot</div>
+                <div class="row-sub">Create a copy with the same settings, prompt, and skills</div>
+              </div>
             </div>
             <button class="pill-btn" disabled={duplicating} onclick={handleDuplicate}>
               <Copy size={13} />
@@ -925,12 +943,21 @@
           </div>
 
           <div class="card-row">
-            <div>
-              <div class="row-title">{bot.hidden ? 'Restore to sidebar' : 'Hide from sidebar'}</div>
-              <div class="row-sub">
-                {bot.hidden
-                  ? 'Show this Bot in the sidebar again'
-                  : 'Hide this Bot without deleting its chat history'}
+            <div class="row-left">
+              <span class="ico-box">
+                {#if bot.hidden}
+                  <RotateCcw size={15} />
+                {:else}
+                  <EyeOff size={15} />
+                {/if}
+              </span>
+              <div class="row-text">
+                <div class="row-title">{bot.hidden ? 'Restore to sidebar' : 'Hide from sidebar'}</div>
+                <div class="row-sub">
+                  {bot.hidden
+                    ? 'Show this Bot in the sidebar again'
+                    : 'Hide this Bot without deleting its chat history'}
+                </div>
               </div>
             </div>
             {#if bot.hidden}
@@ -947,9 +974,12 @@
           </div>
 
           <div class="card-row">
-            <div>
-              <div class="row-title">Clear chat history</div>
-              <div class="row-sub">Remove all messages in this Bot's direct conversation</div>
+            <div class="row-left">
+              <span class="ico-box danger-ico"><Eraser size={15} /></span>
+              <div class="row-text">
+                <div class="row-title">Clear chat history</div>
+                <div class="row-sub">Remove all messages in this Bot's direct conversation</div>
+              </div>
             </div>
             <div class="row-icon-actions">
               {#if confirmingClear}
@@ -973,9 +1003,12 @@
           </div>
 
           <div class="card-row">
-            <div>
-              <div class="row-title">Delete Bot</div>
-              <div class="row-sub">Permanently remove this Bot and all of its messages</div>
+            <div class="row-left">
+              <span class="ico-box danger-ico"><Trash2 size={15} /></span>
+              <div class="row-text">
+                <div class="row-title">Delete Bot</div>
+                <div class="row-sub">Permanently remove this Bot and all of its messages</div>
+              </div>
             </div>
             <button class="pill-btn danger-solid" onclick={() => (store.deleteTarget = bot)}>
               <Trash2 size={13} />
@@ -1146,6 +1179,7 @@
     padding: 0 32px 40px;
     max-width: 740px;
     width: 100%;
+    margin: 0 auto;
   }
 
   .avatar-overlap {
@@ -1299,12 +1333,13 @@
     color: #60a5fa;
   }
 
-  .model-controls {
+  .control-col {
+    width: 292px;
+    flex-shrink: 0;
     display: flex;
     flex-direction: column;
-    align-items: flex-end;
+    align-items: stretch;
     gap: 8px;
-    flex-shrink: 0;
   }
 
   .tabs {
@@ -1353,23 +1388,6 @@
     border-color: rgba(229, 57, 69, 0.28);
   }
 
-  .info-left {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    min-width: 0;
-    flex: 1;
-  }
-
-  .align-top {
-    align-items: flex-start;
-  }
-
-  .info-block {
-    min-width: 0;
-    flex: 1;
-  }
-
   .info-text {
     font-size: 13.5px;
     color: var(--text-primary);
@@ -1401,7 +1419,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 16px;
     padding: 14px 16px;
     border-bottom: 1px solid var(--border-subtle);
   }
@@ -1414,16 +1432,19 @@
     display: flex;
     align-items: center;
     gap: 12px;
+    flex: 1;
     min-width: 0;
   }
 
-  .vault-row-left {
+  .row-left > div,
+  .row-text {
+    min-width: 0;
     flex: 1;
   }
 
-  .vault-row-meta {
-    min-width: 0;
-    flex: 1;
+  .card-row.align-top,
+  .row-left.align-top {
+    align-items: flex-start;
   }
 
   .vault-sub-line {
@@ -1458,6 +1479,11 @@
     flex-shrink: 0;
   }
 
+  .ico-box.danger-ico {
+    background: rgba(229, 57, 69, 0.14);
+    color: #f87171;
+  }
+
   .row-title {
     font-size: 13.5px;
     font-weight: 500;
@@ -1468,6 +1494,8 @@
     font-size: 12.5px;
     color: var(--text-secondary);
     margin-top: 2px;
+    line-height: 1.4;
+    overflow-wrap: break-word;
   }
 
   .pill-btn {
@@ -1482,6 +1510,7 @@
     align-items: center;
     gap: 6px;
     white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .pill-btn:hover:not(:disabled) {
@@ -1713,6 +1742,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    width: 100%;
   }
 
   .dir-pick-btn {
@@ -1737,19 +1767,46 @@
     background: var(--bg-composer);
     border: 1px solid var(--border-medium);
     border-radius: 9px;
-    padding: 6px 11px;
+    padding: 0 11px;
+    height: 32px;
     font-size: 13px;
     color: var(--text-strong);
     outline: none;
-    max-width: 260px;
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+    box-sizing: border-box;
   }
 
-  .dark-in {
-    min-width: 210px;
+  .dir-input-group .dark-sel,
+  .dir-input-group .dark-in {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+    max-width: none;
   }
 
   .dark-sel:focus,
   .dark-in:focus {
     border-color: var(--accent-color);
+  }
+
+  @media (max-width: 640px) {
+    .settings-body {
+      padding: 0 18px 32px;
+    }
+
+    .card-row {
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    .row-left {
+      flex: 1 1 200px;
+    }
+
+    .control-col {
+      width: 100%;
+    }
   }
 </style>
