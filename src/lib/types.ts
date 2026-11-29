@@ -203,6 +203,10 @@ export interface Thread {
   status: 'active' | 'resolved' | 'archived' | string;
   created_by_bot_id: string | null;
   origin_message_id: string | null;
+  parent_thread_id?: string | null;
+  parent_message_id?: string | null;
+  side_thread_count?: number;
+  message_count?: number;
   pinned: boolean;
   unread_count: number;
   last_message_preview: string;
@@ -229,6 +233,8 @@ export interface ThreadMessage {
   metadata: Record<string, any> | null;
   request_id: string;
   created_at: string;
+  side_thread_id?: string | null;
+  side_thread_reply_count?: number;
 }
 
 export interface LibraryResponse {
@@ -384,6 +390,7 @@ declare global {
         arch: string;
         osVersion: string;
       }>;
+      onNavCommand?: (cb: (dir: 'back' | 'forward') => void) => () => void;
       platform: string;
     };
   }

@@ -1,0 +1,1893 @@
+<script lang="ts">
+  import {
+    GitBranch,
+    ChevronDown,
+    ChevronUp,
+    CheckCircle2,
+    X,
+    Plus,
+    Smile,
+    Reply,
+    Copy,
+    MoreHorizontal,
+    FileText,
+    ArrowDown,
+    Upload,
+    RefreshCw,
+    Pencil,
+    Trash2,
+    Square,
+    MessageSquare,
+    Send
+  } from 'lucide-svelte';
+  import BotAvatar from './BotAvatar.svelte';
+  import ThreadComposer from './ThreadComposer.svelte';
+  import { store } from '../stores/app.svelte';
+  import { resolveAttachmentUrl } from '../api';
+  import {
+    formatClockTime,
+    formatMessageTimestamp,
+    renderThreadMarkdown
+  } from '../markdown';
+  import { formatModelBadge, type ModelBadge } from '../models';
+  import type { ThreadMessage } from '../types';
+
+  let scrollEl: HTMLDivElement | undefined = $state();
+  let switcherOpen = $state(false);
+  let creatingNew = $state(false);
+  let newSideTitle = $state('');
+  let newSideTopic = $state('');
+  let creatingSideBusy = $state(false);
+
+  let decisionOpen = $state(false);
+  let decisionDraft = $state('');
+
+  let editingTitle = $state(false);
+  let titleDraft = $state('');
+
+  let anchorCollapsed = $state(false);
+
+  let editingMsgId = $state<string | null>(null);
+  let editingMsgDraft = $state('');
+  let msgMenu = $state<{ msg: ThreadMessage; x: number; y: number } | null>(null);
+  let dragOver = $state(false);
+  let isNearBottom = $state(true);
+  let lastSideId: string | null = null;
+
+  const quickEmojis = ['👍', '🔥', '✅', '👀', '🎉'];
+
+  const sideThread = $derived(store.activeSideThread);
+  const parentThread = $derived(store.activeThread);
+  const knownBotNames = $derived(store.bots.map((b) => b.name));
+  const isStreaming = $derived(
+    sideThread !== null &&
+      (store.isThreadStreaming(sideThread.id) || store.activeSideThreadThinkingBot !== null)
+  );
+
+  const anchoredMessage = $derived.by(() => {
+    const parentMsgId = sideThread?.parent_message_id;
+    if (!parentMsgId) return null;
+    return store.threadMessages.find((m) => m.id === parentMsgId) ?? null;
+  });
+
+  $effect(() => {
+    const id = sideThread?.id ?? null;
+    titleDraft = sideThread?.title ?? '';
+    editingTitle = false;
+    if (id !== lastSideId) {
+      lastSideId = id;
+      editingMsgId = null;
+      switcherOpen = false;
+      creatingNew = false;
+      decisionOpen = false;
+      decisionDraft = '';
+      anchorCollapsed = false;
+      isNearBottom = true;
+      if (scrollEl) {
+        requestAnimationFrame(() => {
+          if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+        });
+      }
+    }
+  });
+
+  function handleScroll() {
+    if (!scrollEl) return;
+    const distance = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+    isNearBottom = distance < 80;
+  }
+
+  function scrollToBottom(smooth = true) {
+    if (!scrollEl) return;
+    isNearBottom = true;
+    scrollEl.scrollTo({
+      top: scrollEl.scrollHeight,
+      behavior: smooth ? 'smooth' : 'auto'
+    });
+  }
+
+  $effect(() => {
+    void store.sideThreadMessages.length;
+    void store.activeSideThreadStreamingText;
+    void store.activeSideThreadThinkingBot;
+    if (scrollEl && isNearBottom) {
+      requestAnimationFrame(() => {
+        if (scrollEl && isNearBottom) {
+          scrollEl.scrollTop = scrollEl.scrollHeight;
+        }
+      });
+    }
+  });
+
+  function handleMarkdownClick(e: MouseEvent) {
+    const target = e.target as HTMLElement | null;
+    const btn = target?.closest<HTMLButtonElement>('.code-copy-btn');
+    if (!btn) return;
+    e.stopPropagation();
+    const code = btn.dataset.code ?? '';
+    store.copyText(code, 'Code copied');
+  }
+
+  function getBotModelBadge(
+    botId?: string | null,
+    fallbackProvider?: string | null
+  ): ModelBadge | null {
+    const bot = botId ? store.bots.find((b) => b.id === botId) : null;
+    if (bot) {
+      return formatModelBadge(bot, store.settings, store.providerModels);
+    }
+    if (fallbackProvider) {
+      return formatModelBadge(
+        { provider: fallbackProvider, model: null },
+        store.settings,
+        store.providerModels
+      );
+    }
+    return null;
+  }
+
+  function isCompactWithPrev(idx: number): boolean {
+    if (idx === 0) return false;
+    const prev = store.sideThreadMessages[idx - 1];
+    const curr = store.sideThreadMessages[idx];
+    if (!prev || !curr) return false;
+    if (curr.sender_type === 'system' || prev.sender_type === 'system') return false;
+    if (curr.reply_to_id) return false;
+    if (prev.sender_type !== curr.sender_type) return false;
+    if (prev.sender_bot_id !== curr.sender_bot_id) return false;
+    if (prev.sender_name !== curr.sender_name) return false;
+    const diff = new Date(curr.created_at).getTime() - new Date(prev.created_at).getTime();
+    return diff >= 0 && diff < 1000 * 60 * 5;
+  }
+
+  function shouldShowDaySep(idx: number): boolean {
+    if (idx === 0) return true;
+    const prev = store.sideThreadMessages[idx - 1];
+    const curr = store.sideThreadMessages[idx];
+    const d1 = new Date(prev.created_at);
+    const d2 = new Date(curr.created_at);
+    return (
+      d1.getFullYear() !== d2.getFullYear() ||
+      d1.getMonth() !== d2.getMonth() ||
+      d1.getDate() !== d2.getDate()
+    );
+  }
+
+  function findReplySource(replyId: string | null): ThreadMessage | null {
+    if (!replyId) return null;
+    return store.sideThreadMessages.find((m) => m.id === replyId) ?? null;
+  }
+
+  function openMsgMenu(x: number, y: number, msg: ThreadMessage) {
+    switcherOpen = false;
+    decisionOpen = false;
+    msgMenu = {
+      msg,
+      x: Math.max(8, Math.min(x, window.innerWidth - 230)),
+      y: Math.max(8, Math.min(y, window.innerHeight - 290))
+    };
+  }
+
+  function startEditMsg(msg: ThreadMessage) {
+    msgMenu = null;
+    editingMsgId = msg.id;
+    editingMsgDraft = msg.content;
+  }
+
+  async function saveEditMsg(msg: ThreadMessage) {
+    const trimmed = editingMsgDraft.trim();
+    editingMsgId = null;
+    if (trimmed && trimmed !== msg.content) {
+      await store.editSideThreadMessage(msg.id, trimmed);
+    }
+  }
+
+  async function saveTitle() {
+    if (!sideThread) return;
+    editingTitle = false;
+    const next = titleDraft.trim();
+    if (next && next !== sideThread.title) {
+      await store.updateThread(sideThread.id, { title: next });
+      store.showToast('Side thread renamed');
+    } else {
+      titleDraft = sideThread.title;
+    }
+  }
+
+  async function submitNewSideThread() {
+    if (!parentThread || creatingSideBusy) return;
+    const title = newSideTitle.trim();
+    if (!title) return;
+    creatingSideBusy = true;
+    try {
+      await store.createSideThread(parentThread.id, {
+        title,
+        topic: newSideTopic.trim() || undefined
+      });
+      newSideTitle = '';
+      newSideTopic = '';
+      creatingNew = false;
+      switcherOpen = false;
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to create side thread');
+    } finally {
+      creatingSideBusy = false;
+    }
+  }
+
+  async function submitDecision() {
+    if (!sideThread || store.postingDecision) return;
+    try {
+      await store.postSideThreadDecision(decisionDraft.trim());
+      decisionDraft = '';
+      decisionOpen = false;
+    } catch {
+      // toast already shown by store
+    }
+  }
+
+  function handleDragOver(e: DragEvent) {
+    if (!e.dataTransfer?.types.includes('Files')) return;
+    e.preventDefault();
+    dragOver = true;
+  }
+
+  function handleDragLeave(e: DragEvent) {
+    const current = e.currentTarget as HTMLElement | null;
+    if (current && e.relatedTarget && current.contains(e.relatedTarget as Node)) return;
+    dragOver = false;
+  }
+
+  async function handleDrop(e: DragEvent) {
+    e.preventDefault();
+    dragOver = false;
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      await store.uploadDroppedFiles(e.dataTransfer.files, 'side-thread');
+    }
+  }
+</script>
+
+<svelte:window
+  onclick={() => {
+    switcherOpen = false;
+    msgMenu = null;
+  }}
+/>
+
+{#if sideThread}
+  <aside
+    class="side-pane"
+    role="region"
+    aria-label="Side Thread"
+    ondragover={handleDragOver}
+    ondragleave={handleDragLeave}
+    ondrop={handleDrop}
+  >
+    {#if dragOver}
+      <div class="drop-overlay">
+        <div class="drop-box">
+          <Upload size={20} />
+          <span>Drop files to attach</span>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Header -->
+    <header class="side-header">
+      <div class="side-header-top">
+        <div class="side-badge-row">
+          <span class="side-badge">
+            <GitBranch size={12} />
+            <span>Side Thread</span>
+          </span>
+
+          <div class="switcher-anchor">
+            <button
+              class="switcher-btn"
+              onclick={(e) => {
+                e.stopPropagation();
+                decisionOpen = false;
+                msgMenu = null;
+                switcherOpen = !switcherOpen;
+                if (!switcherOpen) creatingNew = false;
+              }}
+              title="Switch side thread"
+            >
+              <span>{store.sideThreads.length}</span>
+              <ChevronDown size={13} />
+            </button>
+
+            {#if switcherOpen}
+              <div
+                class="side-popover"
+                role="dialog"
+                tabindex="-1"
+                onclick={(e) => e.stopPropagation()}
+                onkeydown={(e) => e.key === 'Escape' && (switcherOpen = false)}
+              >
+                <div class="sp-head">
+                  <span>Side Threads ({store.sideThreads.length})</span>
+                  <button
+                    class="sp-new-toggle"
+                    onclick={() => (creatingNew = !creatingNew)}
+                  >
+                    <Plus size={12} />
+                    <span>New</span>
+                  </button>
+                </div>
+
+                {#if creatingNew}
+                  <div class="sp-create-form">
+                    <!-- svelte-ignore a11y_autofocus -->
+                    <input
+                      class="sp-input selectable"
+                      autofocus
+                      placeholder="Side thread title..."
+                      bind:value={newSideTitle}
+                      onkeydown={(e) => {
+                        if (e.key === 'Enter') submitNewSideThread();
+                        if (e.key === 'Escape') creatingNew = false;
+                      }}
+                    />
+                    <input
+                      class="sp-input selectable"
+                      placeholder="Goal or topic (optional)"
+                      bind:value={newSideTopic}
+                      onkeydown={(e) => {
+                        if (e.key === 'Enter') submitNewSideThread();
+                        if (e.key === 'Escape') creatingNew = false;
+                      }}
+                    />
+                    <div class="sp-form-actions">
+                      <button class="btn-ghost" onclick={() => (creatingNew = false)}>Cancel</button>
+                      <button
+                        class="btn-primary"
+                        disabled={!newSideTitle.trim() || creatingSideBusy}
+                        onclick={submitNewSideThread}
+                      >
+                        {creatingSideBusy ? 'Creating…' : 'Create'}
+                      </button>
+                    </div>
+                  </div>
+                {/if}
+
+                <div class="sp-list">
+                  {#each store.sideThreads as st (st.id)}
+                    <button
+                      class="sp-row"
+                      class:active={st.id === sideThread.id}
+                      onclick={() => {
+                        switcherOpen = false;
+                        if (st.id !== sideThread.id) store.openSideThread(st.id);
+                      }}
+                    >
+                      <div class="sp-row-main">
+                        <span class="sp-row-title">{st.title}</span>
+                        {#if st.last_message_preview}
+                          <span class="sp-row-preview">{st.last_message_preview}</span>
+                        {/if}
+                      </div>
+                      {#if (st.message_count ?? 0) > 0}
+                        <span class="sp-row-count">{st.message_count}</span>
+                      {/if}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          </div>
+        </div>
+
+        <div class="side-header-actions">
+          <button
+            class="decision-btn"
+            class:active={decisionOpen}
+            onclick={(e) => {
+              e.stopPropagation();
+              switcherOpen = false;
+              decisionOpen = !decisionOpen;
+            }}
+            title="Post a decision summary back to the main thread"
+          >
+            <CheckCircle2 size={13} />
+            <span>Post decision</span>
+          </button>
+
+          <button
+            class="side-close-btn"
+            onclick={() => store.closeSideThread()}
+            title="Close side thread"
+            aria-label="Close side thread"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      </div>
+
+      <div class="side-title-row">
+        {#if editingTitle}
+          <!-- svelte-ignore a11y_autofocus -->
+          <input
+            class="side-title-input selectable"
+            autofocus
+            bind:value={titleDraft}
+            onblur={saveTitle}
+            onkeydown={(e) => {
+              if (e.key === 'Enter') saveTitle();
+              if (e.key === 'Escape') {
+                titleDraft = sideThread.title;
+                editingTitle = false;
+              }
+            }}
+          />
+        {:else}
+          <button
+            class="side-title-btn"
+            onclick={() => {
+              titleDraft = sideThread.title;
+              editingTitle = true;
+            }}
+            title="Click to rename side thread"
+          >
+            <span class="side-title-text">{sideThread.title}</span>
+            <Pencil size={12} class="edit-ico" />
+          </button>
+        {/if}
+      </div>
+
+      {#if sideThread.topic && !anchoredMessage}
+        <p class="side-topic">{sideThread.topic}</p>
+      {/if}
+    </header>
+
+    <!-- Post Decision Inline Drawer -->
+    {#if decisionOpen}
+      <div class="decision-drawer">
+        <div class="decision-head">
+          <span>Post decision to #{parentThread?.slug ?? 'main thread'}</span>
+          <button
+            class="decision-x"
+            onclick={() => (decisionOpen = false)}
+            aria-label="Cancel decision"
+          >
+            <X size={14} />
+          </button>
+        </div>
+        <!-- svelte-ignore a11y_autofocus -->
+        <textarea
+          class="decision-textarea selectable"
+          rows="3"
+          autofocus
+          bind:value={decisionDraft}
+          placeholder="Summarize the decision or takeaway (leave blank to use the latest reply)..."
+          onkeydown={(e) => {
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              submitDecision();
+            }
+            if (e.key === 'Escape') decisionOpen = false;
+          }}
+        ></textarea>
+        <div class="decision-actions">
+          <button class="btn-ghost" onclick={() => (decisionOpen = false)}>Cancel</button>
+          <button
+            class="btn-primary"
+            disabled={store.postingDecision}
+            onclick={submitDecision}
+          >
+            <Send size={12} />
+            <span>{store.postingDecision ? 'Posting…' : 'Post to main thread'}</span>
+          </button>
+        </div>
+      </div>
+    {/if}
+
+    <!-- Anchored Message Full-Content Card -->
+    {#if anchoredMessage}
+      {@const anchorBadge =
+        anchoredMessage.sender_type === 'bot'
+          ? getBotModelBadge(anchoredMessage.sender_bot_id, anchoredMessage.sender_provider)
+          : null}
+      <div class="anchor-card" class:collapsed={anchorCollapsed}>
+        <button
+          class="anchor-header"
+          onclick={() => (anchorCollapsed = !anchorCollapsed)}
+          aria-expanded={!anchorCollapsed}
+        >
+          <div class="anchor-author">
+            {#if anchoredMessage.sender_type === 'user'}
+              <div class="anchor-user-av">{store.settings.user_initials}</div>
+            {:else}
+              <BotAvatar
+                shape={anchoredMessage.sender_shape || 'hexagon'}
+                color={anchoredMessage.sender_color || '#4d9bff'}
+                size={20}
+              />
+            {/if}
+            <span class="anchor-label">Anchored Message</span>
+            <span class="anchor-sep">·</span>
+            <span class="anchor-name">{anchoredMessage.sender_name}</span>
+            {#if anchorBadge}
+              <span class="engine-badge" data-kind={anchorBadge.kind}>{anchorBadge.label}</span>
+            {/if}
+            <span class="anchor-time">{formatClockTime(anchoredMessage.created_at)}</span>
+          </div>
+          <span class="anchor-chevron">
+            {#if anchorCollapsed}
+              <ChevronDown size={14} />
+            {:else}
+              <ChevronUp size={14} />
+            {/if}
+          </span>
+        </button>
+
+        {#if !anchorCollapsed}
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="anchor-body md-content selectable" onclick={handleMarkdownClick}>
+            {@html renderThreadMarkdown(anchoredMessage.content, knownBotNames)}
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Side Thread Message Stream -->
+    <div class="side-scroll" bind:this={scrollEl} onscroll={handleScroll}>
+      <div class="side-stream">
+        {#if store.sideThreadMessages.length === 0 && !isStreaming}
+          <div class="empty-side">
+            <div class="empty-ico"><MessageSquare size={20} /></div>
+            <p>
+              {anchoredMessage
+                ? 'Discuss, refine, or ask bots about this message without cluttering the main thread.'
+                : 'Start a focused discussion here, then post your decision back to the main thread.'}
+            </p>
+          </div>
+        {/if}
+
+        {#each store.sideThreadMessages as msg, idx (msg.id)}
+          {#if shouldShowDaySep(idx)}
+            <div class="day-divider">
+              <span>{formatMessageTimestamp(msg.created_at)}</span>
+            </div>
+          {/if}
+
+          {#if msg.sender_type === 'system'}
+            <div class="system-row">
+              <span class="system-pill">{msg.content}</span>
+            </div>
+          {:else}
+            {@const compact = isCompactWithPrev(idx)}
+            {@const replySource = findReplySource(msg.reply_to_id)}
+            {@const badge =
+              msg.sender_type === 'bot'
+                ? getBotModelBadge(msg.sender_bot_id, msg.sender_provider)
+                : null}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div
+              class="slack-row"
+              class:compact
+              oncontextmenu={(e) => {
+                e.preventDefault();
+                openMsgMenu(e.clientX, e.clientY, msg);
+              }}
+            >
+              <div class="gutter">
+                {#if !compact}
+                  {#if msg.sender_type === 'user'}
+                    <div class="user-av">{store.settings.user_initials}</div>
+                  {:else}
+                    <BotAvatar
+                      shape={msg.sender_shape || 'hexagon'}
+                      color={msg.sender_color || '#4d9bff'}
+                      size={28}
+                      expression={msg.sender_bot_id && store.happyBotId === msg.sender_bot_id ? 'happy' : 'neutral'}
+                    />
+                  {/if}
+                {:else}
+                  <span class="hover-time">{formatClockTime(msg.created_at)}</span>
+                {/if}
+              </div>
+
+              <div class="body-col">
+                {#if !compact}
+                  <div class="speaker-line">
+                    <span class="speaker-name">{msg.sender_name}</span>
+                    {#if badge}
+                      <span class="engine-badge" data-kind={badge.kind}>
+                        {badge.label}
+                      </span>
+                    {/if}
+                    <span class="msg-time">{formatClockTime(msg.created_at)}</span>
+                  </div>
+                {/if}
+
+                {#if replySource}
+                  <div class="reply-quote">
+                    <span class="rq-bar"></span>
+                    <span class="rq-author">{replySource.sender_name}:</span>
+                    <span class="rq-snippet">{replySource.content || 'Attachment'}</span>
+                  </div>
+                {/if}
+
+                {#if editingMsgId === msg.id}
+                  <div class="inline-edit-box">
+                    <!-- svelte-ignore a11y_autofocus -->
+                    <textarea
+                      class="inline-edit-textarea selectable"
+                      rows="3"
+                      autofocus
+                      bind:value={editingMsgDraft}
+                      onkeydown={(e) => {
+                        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                          e.preventDefault();
+                          saveEditMsg(msg);
+                        }
+                        if (e.key === 'Escape') editingMsgId = null;
+                      }}
+                    ></textarea>
+                    <div class="inline-edit-actions">
+                      <button class="btn-ghost" onclick={() => (editingMsgId = null)}>Cancel</button>
+                      <button class="btn-primary" onclick={() => saveEditMsg(msg)}>Save</button>
+                    </div>
+                  </div>
+                {:else if msg.content}
+                  <!-- svelte-ignore a11y_click_events_have_key_events -->
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
+                    {@html renderThreadMarkdown(msg.content, knownBotNames)}
+                  </div>
+                {/if}
+
+                {#if msg.attachments.length > 0}
+                  <div class="attachments-wrap">
+                    {#each msg.attachments as att (att.id)}
+                      {#if att.is_image}
+                        <button
+                          class="img-card"
+                          onclick={() => (store.lightboxAttachment = att)}
+                          title={att.original_name}
+                        >
+                          <img src={resolveAttachmentUrl(att.url)} alt={att.original_name} />
+                        </button>
+                      {:else}
+                        <a
+                          class="file-card"
+                          href={resolveAttachmentUrl(att.url)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          <FileText size={14} />
+                          <span>{att.original_name}</span>
+                        </a>
+                      {/if}
+                    {/each}
+                  </div>
+                {/if}
+
+                {#if msg.reactions.length > 0}
+                  <div class="reactions-bar">
+                    {#each msg.reactions as r}
+                      <button
+                        class="reaction-pill"
+                        onclick={() => store.toggleSideThreadReaction(msg.id, r.emoji)}
+                      >
+                        <span>{r.emoji}</span>
+                        {#if r.count > 1}
+                          <span class="r-count">{r.count}</span>
+                        {/if}
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+
+              <!-- Hover toolbar -->
+              <div class="row-toolbar">
+                <button
+                  class="tb-btn"
+                  title="React"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                    openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
+                  }}
+                >
+                  <Smile size={13} />
+                </button>
+                <button
+                  class="tb-btn"
+                  title="Reply"
+                  onclick={() => (store.sideThreadReplyTo = msg)}
+                >
+                  <Reply size={13} />
+                </button>
+                {#if msg.sender_type === 'bot'}
+                  <button
+                    class="tb-btn"
+                    title="Regenerate"
+                    disabled={isStreaming}
+                    onclick={() => store.regenerateSideThreadMessage(msg.id)}
+                  >
+                    <RefreshCw size={13} />
+                  </button>
+                {/if}
+                <button class="tb-btn" title="Edit" onclick={() => startEditMsg(msg)}>
+                  <Pencil size={13} />
+                </button>
+                <button
+                  class="tb-btn"
+                  title="Copy"
+                  onclick={() => store.copyText(msg.content, 'Message copied')}
+                >
+                  <Copy size={13} />
+                </button>
+                <button
+                  class="tb-btn"
+                  title="More"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                    openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
+                  }}
+                >
+                  <MoreHorizontal size={13} />
+                </button>
+              </div>
+            </div>
+          {/if}
+        {/each}
+
+        <!-- Live per-bot typing / streaming indicator -->
+        {#if store.activeSideThreadThinkingBot}
+          {@const tb = store.activeSideThreadThinkingBot}
+          {@const tbBadge = getBotModelBadge(tb.bot_id, tb.bot_provider)}
+          <div class="slack-row streaming-row">
+            <div class="gutter">
+              <BotAvatar shape={tb.bot_shape} color={tb.bot_color} size={28} animate="think" />
+            </div>
+            <div class="body-col">
+              <div class="speaker-line">
+                <span class="speaker-name">{tb.bot_name}</span>
+                {#if tbBadge}
+                  <span class="engine-badge" data-kind={tbBadge.kind}>{tbBadge.label}</span>
+                {/if}
+                <span class="typing-label">thinking…</span>
+                <button
+                  class="stop-stream-pill"
+                  onclick={() => store.stopStreaming(sideThread.id)}
+                  title="Stop generating"
+                >
+                  <Square size={9} fill="currentColor" />
+                  <span>Stop</span>
+                </button>
+              </div>
+              {#if store.activeSideThreadStreamingText}
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
+                  {@html renderThreadMarkdown(store.activeSideThreadStreamingText, knownBotNames)}
+                </div>
+              {:else}
+                <div class="typing-dots">
+                  <span></span><span></span><span></span>
+                </div>
+              {/if}
+            </div>
+          </div>
+        {:else if isStreaming}
+          <div class="streaming-fallback-bar">
+            <span class="typing-label">Responding…</span>
+            <button
+              class="stop-stream-pill"
+              onclick={() => store.stopStreaming(sideThread.id)}
+              title="Stop generating"
+            >
+              <Square size={9} fill="currentColor" />
+              <span>Stop</span>
+            </button>
+          </div>
+        {/if}
+      </div>
+    </div>
+
+    {#if !isNearBottom && store.sideThreadMessages.length > 0}
+      <button
+        class="scroll-bottom-btn"
+        onclick={() => scrollToBottom(true)}
+        title="Scroll to bottom"
+        aria-label="Scroll to bottom"
+      >
+        <ArrowDown size={14} />
+        <span>Bottom</span>
+      </button>
+    {/if}
+
+    <ThreadComposer thread={sideThread} mode="side" />
+  </aside>
+{/if}
+
+{#if msgMenu}
+  {@const m = msgMenu.msg}
+  <div
+    class="msg-context"
+    role="menu"
+    tabindex="-1"
+    style:left="{msgMenu.x}px"
+    style:top="{msgMenu.y}px"
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => e.key === 'Escape' && (msgMenu = null)}
+  >
+    <div class="emoji-row">
+      {#each quickEmojis as em}
+        <button
+          class="emoji-btn"
+          onclick={() => {
+            const target = m;
+            msgMenu = null;
+            store.toggleSideThreadReaction(target.id, em);
+          }}
+        >
+          {em}
+        </button>
+      {/each}
+    </div>
+    <div class="ctx-div"></div>
+    <button
+      class="ctx-item"
+      onclick={() => {
+        const target = m;
+        msgMenu = null;
+        store.sideThreadReplyTo = target;
+      }}
+    >
+      <Reply size={14} />
+      <span>Reply</span>
+    </button>
+    {#if m.sender_type === 'bot'}
+      <button
+        class="ctx-item"
+        disabled={isStreaming}
+        onclick={() => {
+          const target = m;
+          msgMenu = null;
+          store.regenerateSideThreadMessage(target.id);
+        }}
+      >
+        <RefreshCw size={14} />
+        <span>Regenerate</span>
+      </button>
+    {/if}
+    <button class="ctx-item" onclick={() => startEditMsg(m)}>
+      <Pencil size={14} />
+      <span>Edit</span>
+    </button>
+    <button
+      class="ctx-item"
+      onclick={() => {
+        const target = m;
+        msgMenu = null;
+        store.copyText(target.content, 'Message copied');
+      }}
+    >
+      <Copy size={14} />
+      <span>Copy text</span>
+    </button>
+    <div class="ctx-div"></div>
+    <button
+      class="ctx-item danger"
+      onclick={() => {
+        const target = m;
+        msgMenu = null;
+        store.deleteSideThreadMessage(target.id);
+      }}
+    >
+      <Trash2 size={14} />
+      <span>Delete</span>
+    </button>
+  </div>
+{/if}
+
+<style>
+  .side-pane {
+    width: clamp(360px, 42%, 520px);
+    flex-shrink: 0;
+    border-left: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    background: var(--bg-chat);
+    position: relative;
+    min-width: 0;
+  }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 10px;
+    border-radius: 14px;
+    background: rgba(18, 18, 22, 0.78);
+    backdrop-filter: blur(6px);
+    border: 2px dashed rgba(77, 155, 255, 0.7);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 60;
+    pointer-events: none;
+  }
+
+  .drop-box {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    color: #ffffff;
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+
+  .side-header {
+    padding: 10px 14px 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    background: rgba(20, 20, 22, 0.96);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .side-header-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .side-badge-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .side-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: rgba(77, 155, 255, 0.14);
+    border: 1px solid rgba(77, 155, 255, 0.28);
+    color: #8cc4ff;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    flex-shrink: 0;
+  }
+
+  .switcher-anchor {
+    position: relative;
+  }
+
+  .switcher-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .switcher-btn:hover {
+    background: rgba(255, 255, 255, 0.11);
+    color: var(--text-strong);
+  }
+
+  .side-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    width: 280px;
+    background: #1d1d20;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 13px;
+    padding: 8px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72);
+    z-index: 80;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .sp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 4px 4px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .sp-new-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px 8px;
+    border-radius: 7px;
+    background: rgba(77, 155, 255, 0.16);
+    color: #8cc4ff;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .sp-new-toggle:hover {
+    background: rgba(77, 155, 255, 0.26);
+  }
+
+  .sp-create-form {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .sp-input {
+    width: 100%;
+    background: #141416;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 7px;
+    padding: 6px 8px;
+    font-size: 12.5px;
+    color: var(--text-strong);
+    outline: none;
+  }
+
+  .sp-input:focus {
+    border-color: rgba(77, 155, 255, 0.6);
+  }
+
+  .sp-form-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .sp-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 240px;
+    overflow-y: auto;
+  }
+
+  .sp-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 8px;
+    border-radius: 8px;
+    text-align: left;
+    color: var(--text-primary);
+  }
+
+  .sp-row:hover {
+    background: rgba(255, 255, 255, 0.07);
+  }
+
+  .sp-row.active {
+    background: rgba(77, 155, 255, 0.15);
+    color: #ffffff;
+  }
+
+  .sp-row-main {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .sp-row-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sp-row-preview {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sp-row-count {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    background: rgba(255, 255, 255, 0.08);
+    padding: 1px 6px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  .side-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .decision-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 8px;
+    background: rgba(52, 211, 153, 0.12);
+    border: 1px solid rgba(52, 211, 153, 0.28);
+    color: #6ee7b7;
+    font-size: 12px;
+    font-weight: 600;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .decision-btn:hover,
+  .decision-btn.active {
+    background: rgba(52, 211, 153, 0.22);
+    border-color: rgba(52, 211, 153, 0.45);
+  }
+
+  .side-close-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+  }
+
+  .side-close-btn:hover {
+    background: rgba(255, 255, 255, 0.09);
+    color: #ffffff;
+  }
+
+  .side-title-row {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+  }
+
+  .side-title-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 2px 4px;
+    margin-left: -4px;
+    border-radius: 6px;
+    text-align: left;
+    color: var(--text-strong);
+  }
+
+  .side-title-btn:hover {
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .side-title-btn :global(.edit-ico) {
+    opacity: 0;
+    color: var(--text-muted);
+    flex-shrink: 0;
+    transition: opacity 0.12s ease;
+  }
+
+  .side-title-btn:hover :global(.edit-ico) {
+    opacity: 1;
+  }
+
+  .side-title-text {
+    font-size: 14px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .side-title-input {
+    width: 100%;
+    background: #141416;
+    border: 1px solid rgba(77, 155, 255, 0.55);
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    outline: none;
+  }
+
+  .side-topic {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.4;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  /* Post Decision Drawer */
+  .decision-drawer {
+    padding: 10px 14px;
+    background: rgba(52, 211, 153, 0.06);
+    border-bottom: 1px solid rgba(52, 211, 153, 0.22);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .decision-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    color: #6ee7b7;
+  }
+
+  .decision-x {
+    color: var(--text-secondary);
+    padding: 2px;
+    border-radius: 5px;
+  }
+
+  .decision-x:hover {
+    color: #fff;
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .decision-textarea {
+    width: 100%;
+    background: #141416;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 9px;
+    padding: 8px 10px;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--text-strong);
+    resize: vertical;
+    outline: none;
+  }
+
+  .decision-textarea:focus {
+    border-color: rgba(52, 211, 153, 0.55);
+  }
+
+  .decision-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  /* Anchored Message Card */
+  .anchor-card {
+    margin: 10px 12px 4px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    display: flex;
+    flex-direction: column;
+    max-height: 38%;
+    flex-shrink: 0;
+    overflow: hidden;
+  }
+
+  .anchor-card.collapsed {
+    max-height: none;
+  }
+
+  .anchor-header {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 11px;
+    background: rgba(255, 255, 255, 0.025);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    text-align: left;
+    flex-shrink: 0;
+  }
+
+  .anchor-card.collapsed .anchor-header {
+    border-bottom: none;
+  }
+
+  .anchor-header:hover {
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .anchor-author {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+  }
+
+  .anchor-user-av {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    background: #2b2b30;
+    color: #fff;
+    font-size: 10px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .anchor-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: #8cc4ff;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    flex-shrink: 0;
+  }
+
+  .anchor-sep {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .anchor-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .anchor-time {
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .anchor-chevron {
+    color: var(--text-secondary);
+    display: flex;
+    flex-shrink: 0;
+  }
+
+  .anchor-body {
+    padding: 10px 12px;
+    overflow-y: auto;
+    min-height: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-primary);
+  }
+
+  /* Message Stream */
+  .side-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 8px 0 12px;
+  }
+
+  .side-stream {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .empty-side {
+    padding: 28px 20px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-muted);
+  }
+
+  .empty-ico {
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+    background: rgba(255, 255, 255, 0.05);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+  }
+
+  .empty-side p {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.5;
+    max-width: 280px;
+  }
+
+  .day-divider {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 12px 14px 8px;
+  }
+
+  .day-divider::before,
+  .day-divider::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: rgba(255, 255, 255, 0.07);
+  }
+
+  .day-divider span {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  .system-row {
+    display: flex;
+    justify-content: center;
+    padding: 4px 14px;
+  }
+
+  .system-pill {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    background: rgba(255, 255, 255, 0.04);
+    padding: 3px 10px;
+    border-radius: 999px;
+  }
+
+  .slack-row {
+    position: relative;
+    display: flex;
+    gap: 10px;
+    padding: 6px 14px;
+    transition: background 0.1s ease;
+  }
+
+  .slack-row.compact {
+    padding-top: 2px;
+    padding-bottom: 2px;
+  }
+
+  .slack-row:hover {
+    background: rgba(255, 255, 255, 0.025);
+  }
+
+  .gutter {
+    width: 28px;
+    flex-shrink: 0;
+    display: flex;
+    justify-content: center;
+    padding-top: 2px;
+  }
+
+  .user-av {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: #2b2b30;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .hover-time {
+    font-size: 10px;
+    color: var(--text-muted);
+    opacity: 0;
+    padding-top: 3px;
+  }
+
+  .slack-row:hover .hover-time {
+    opacity: 1;
+  }
+
+  .body-col {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .speaker-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 2px;
+  }
+
+  .speaker-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .engine-badge {
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--text-secondary);
+  }
+
+  .msg-time {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .reply-quote {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 2px 0 4px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .rq-bar {
+    width: 2px;
+    height: 14px;
+    border-radius: 2px;
+    background: rgba(77, 155, 255, 0.7);
+    flex-shrink: 0;
+  }
+
+  .rq-author {
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .rq-snippet {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .msg-text {
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--text-primary);
+    word-break: break-word;
+  }
+
+  .inline-edit-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 4px;
+  }
+
+  .inline-edit-textarea {
+    width: 100%;
+    background: #141416;
+    border: 1px solid rgba(77, 155, 255, 0.55);
+    border-radius: 9px;
+    padding: 8px 10px;
+    font-size: 13px;
+    color: var(--text-strong);
+    resize: vertical;
+    outline: none;
+  }
+
+  .inline-edit-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .attachments-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 6px;
+  }
+
+  .img-card {
+    border-radius: 10px;
+    overflow: hidden;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    max-width: 220px;
+  }
+
+  .img-card img {
+    display: block;
+    max-width: 100%;
+    max-height: 180px;
+    object-fit: cover;
+  }
+
+  .file-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    font-size: 12px;
+    color: var(--text-primary);
+    text-decoration: none;
+  }
+
+  .reactions-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 5px;
+  }
+
+  .reaction-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+
+  .r-count {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .row-toolbar {
+    position: absolute;
+    top: -12px;
+    right: 12px;
+    display: none;
+    align-items: center;
+    gap: 2px;
+    background: #1f1f23;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 9px;
+    padding: 2px;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.55);
+    z-index: 5;
+  }
+
+  .slack-row:hover .row-toolbar {
+    display: flex;
+  }
+
+  .tb-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+  }
+
+  .tb-btn:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: #fff;
+  }
+
+  .typing-label {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    font-style: italic;
+  }
+
+  .stop-stream-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(239, 68, 68, 0.16);
+    color: #fca5a5;
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .streaming-fallback-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 14px;
+  }
+
+  .typing-dots {
+    display: inline-flex;
+    gap: 4px;
+    padding: 6px 0;
+  }
+
+  .typing-dots span {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.35);
+    animation: pulse-dot 1.2s infinite ease-in-out;
+  }
+
+  .typing-dots span:nth-child(2) {
+    animation-delay: 0.2s;
+  }
+
+  .typing-dots span:nth-child(3) {
+    animation-delay: 0.4s;
+  }
+
+  @keyframes pulse-dot {
+    0%, 80%, 100% {
+      opacity: 0.3;
+      transform: scale(0.85);
+    }
+    40% {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  .scroll-bottom-btn {
+    position: absolute;
+    bottom: 92px;
+    right: 16px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: #232327;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #fff;
+    font-size: 11.5px;
+    font-weight: 500;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.5);
+    z-index: 15;
+  }
+
+  .btn-ghost {
+    padding: 5px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .btn-ghost:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: #fff;
+  }
+
+  .btn-primary {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 11px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    background: #3b82f6;
+    color: #fff;
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    background: #2563eb;
+  }
+
+  .btn-primary:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .msg-context {
+    position: fixed;
+    width: 210px;
+    background: #1d1d20;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 12px;
+    padding: 6px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.72);
+    z-index: 120;
+  }
+
+  .emoji-row {
+    display: flex;
+    justify-content: space-between;
+    padding: 2px 4px 4px;
+  }
+
+  .emoji-btn {
+    width: 32px;
+    height: 30px;
+    border-radius: 7px;
+    font-size: 15px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .emoji-btn:hover {
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .ctx-div {
+    height: 1px;
+    background: rgba(255, 255, 255, 0.08);
+    margin: 4px 0;
+  }
+
+  .ctx-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: 8px;
+    font-size: 13px;
+    color: var(--text-primary);
+    text-align: left;
+  }
+
+  .ctx-item:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .ctx-item.danger {
+    color: #f87171;
+  }
+
+  .ctx-item.danger:hover {
+    background: rgba(248, 113, 113, 0.12);
+  }
+</style>

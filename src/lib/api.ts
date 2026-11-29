@@ -295,6 +295,30 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ emoji })
     }),
+  listSideThreads: (parentThreadId: string) =>
+    jsonFetch<Thread[]>(`/api/threads/${parentThreadId}/side-threads`),
+  createSideThread: (
+    parentThreadId: string,
+    body: {
+      title?: string;
+      topic?: string;
+      parent_message_id?: string | null;
+      participant_ids?: string[];
+      initial_message?: string;
+    }
+  ) =>
+    jsonFetch<Thread>(`/api/threads/${parentThreadId}/side-threads`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  postSideThreadDecision: (sideThreadId: string, content: string) =>
+    jsonFetch<{ message: ThreadMessage; parent_thread: Thread }>(
+      `/api/threads/${sideThreadId}/post-decision`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ content })
+      }
+    ),
 
   search: (q: string) => jsonFetch<SearchResults>(`/api/search?q=${encodeURIComponent(q)}`),
 

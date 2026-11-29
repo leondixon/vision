@@ -4,6 +4,14 @@
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
+  import type { Thread } from '../types';
+
+  interface Props {
+    thread?: Thread | null;
+    mode?: 'main' | 'side';
+  }
+
+  let { thread: threadProp = undefined, mode = 'main' }: Props = $props();
 
   interface MentionCandidate {
     id: string;
@@ -28,18 +36,26 @@
   let lastDictationTrigger = 0;
   let loadedDraftKey: string | null = null;
 
-  const thread = $derived(store.activeThread);
+  const isSide = $derived(mode === 'side');
+  const thread = $derived(
+    isSide ? (threadProp ?? store.activeSideThread) : (threadProp ?? store.activeThread)
+  );
+  const replyTo = $derived(isSide ? store.sideThreadReplyTo : store.threadReplyTo);
+  const pendingAttachments = $derived(
+    isSide ? store.sideThreadPendingAttachments : store.threadPendingAttachments
+  );
+  const thinkingBot = $derived(
+    isSide ? store.activeSideThreadThinkingBot : store.activeThreadThinkingBot
+  );
   const isBusy = $derived(
-    thread !== null &&
-      (store.isThreadStreaming(thread.id) || store.activeThreadThinkingBot !== null)
+    thread !== null && (store.isThreadStreaming(thread.id) || thinkingBot !== null)
   );
-  const hasContent = $derived(
-    text.trim().length > 0 || store.threadPendingAttachments.length > 0
-  );
+  const hasContent = $derived(text.trim().length > 0 || pendingAttachments.length > 0);
+  const draftPrefix = $derived(isSide ? 'side-thread' : 'thread');
 
   // Restore per-thread draft when active thread changes
   $effect(() => {
-    const key = thread ? `thread:${thread.id}` : null;
+    const key = thread ? `${draftPrefix}:${thread.id}` : null;
     if (key !== loadedDraftKey) {
       loadedDraftKey = key;
       text = key ? untrack(() => store.getDraft(key)) : '';
@@ -51,7 +67,7 @@
 
   function persistDraft(nextText: string) {
     if (thread) {
-      store.setDraft(`thread:${thread.id}`, nextText);
+      store.setDraft(`${draftPrefix}:${thread.id}`, nextText);
     }
   }
 
@@ -318,7 +334,12 @@
     if (count > 0 && count !== lastDictationTrigger) {
       lastDictationTrigger = count;
       if (store.activeView === 'thread') {
-        untrack(() => toggleDictation());
+        const shouldHandle = isSide
+          ? store.activeSideThreadId !== null
+          : store.activeSideThreadId === null;
+        if (shouldHandle) {
+          untrack(() => toggleDictation());
+        }
       }
     }
   });
@@ -331,16 +352,21 @@
     if (!hasContent || isBusy) return;
     stopDictation();
     const targetThreadId = thread?.id ?? null;
+    const keyPrefix = draftPrefix;
     const payload = text;
     const targetBotIds = resolveTargetBotIds(payload);
     text = '';
-    if (targetThreadId) store.setDraft(`thread:${targetThreadId}`, '');
+    if (targetThreadId) store.setDraft(`${keyPrefix}:${targetThreadId}`, '');
     mentionQuery = null;
     mentionStart = -1;
     if (textareaEl) textareaEl.style.height = 'auto';
-    await store.sendThreadMessage(payload, targetBotIds);
+    if (isSide) {
+      await store.sendSideThreadMessage(payload, targetBotIds);
+    } else {
+      await store.sendThreadMessage(payload, targetBotIds);
+    }
     if (targetThreadId && thread?.id === targetThreadId && !text) {
-      const restored = store.getDraft(`thread:${targetThreadId}`);
+      const restored = store.getDraft(`${keyPrefix}:${targetThreadId}`);
       if (restored) {
         text = restored;
         requestAnimationFrame(autoResize);
@@ -352,7 +378,7 @@
     const files = e.clipboardData?.files;
     if (files && files.length > 0) {
       e.preventDefault();
-      store.uploadDroppedFiles(files, 'thread');
+      store.uploadDroppedFiles(files, isSide ? 'side-thread' : 'thread');
     }
   }
 
@@ -396,7 +422,7 @@
   }
 </script>
 
-<div class="thread-composer-outer">
+<div class="thread-composer-outer" class:side-mode={isSide}>
   {#if mentionQuery !== null && filteredCandidates.length > 0}
     <div class="mention-popover" role="listbox">
       <div class="mp-header">Mention a bot</div>
@@ -424,15 +450,18 @@
     </div>
   {/if}
 
-  {#if store.threadReplyTo}
+  {#if replyTo}
     <div class="reply-bar">
       <div class="reply-bar-text">
-        <span class="reply-label">Replying to {store.threadReplyTo.sender_name}</span>
-        <span class="reply-snippet">{store.threadReplyTo.content}</span>
+        <span class="reply-label">Replying to {replyTo.sender_name}</span>
+        <span class="reply-snippet">{replyTo.content}</span>
       </div>
       <button
         class="reply-close"
-        onclick={() => (store.threadReplyTo = null)}
+        onclick={() => {
+          if (isSide) store.sideThreadReplyTo = null;
+          else store.threadReplyTo = null;
+        }}
         aria-label="Cancel reply"
       >
         <X size={14} />
@@ -440,9 +469,9 @@
     </div>
   {/if}
 
-  {#if store.threadPendingAttachments.length > 0}
+  {#if pendingAttachments.length > 0}
     <div class="att-strip">
-      {#each store.threadPendingAttachments as att (att.id)}
+      {#each pendingAttachments as att (att.id)}
         <div class="att-chip">
           {#if att.is_image}
             <img src={resolveAttachmentUrl(att.url)} alt={att.original_name} class="att-thumb" />
@@ -452,7 +481,11 @@
           <span class="att-name">{att.original_name}</span>
           <button
             class="att-remove"
-            onclick={() => store.removePendingAttachment(att, 'thread')}
+            onclick={() =>
+              isSide
+                ? store.removeSideThreadPendingAttachment(att)
+                : store.removePendingAttachment(att, 'thread')
+            }
             aria-label="Remove attachment"
           >
             <X size={12} />
@@ -484,7 +517,9 @@
     <button
       class="composer-circle"
       title="Attach files"
-      onclick={() => store.addThreadFilesFromDialog()}
+      onclick={() =>
+        isSide ? store.addSideThreadFilesFromDialog() : store.addThreadFilesFromDialog()
+      }
     >
       <Paperclip size={16} strokeWidth={1.9} />
     </button>
@@ -494,7 +529,11 @@
       bind:value={text}
       class="composer-input selectable"
       rows="1"
-      placeholder={thread ? `Message #${thread.slug} — type @ to tag a bot` : 'Message thread'}
+      placeholder={isSide
+        ? 'Reply in side thread — type @ to tag a bot'
+        : thread
+          ? `Message #${thread.slug} — type @ to tag a bot`
+          : 'Message thread'}
       spellcheck={store.settings.spellcheck}
       oninput={() => {
         autoResize();
@@ -547,6 +586,15 @@
     background: linear-gradient(to top, var(--bg-chat) 78%, rgba(18, 18, 18, 0));
     position: relative;
     z-index: 10;
+  }
+
+  .thread-composer-outer.side-mode {
+    padding: 6px 14px 12px;
+  }
+
+  .thread-composer-outer.side-mode .mention-popover {
+    left: 14px;
+    width: min(300px, calc(100% - 28px));
   }
 
   .mention-popover {
