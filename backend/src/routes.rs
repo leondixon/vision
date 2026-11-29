@@ -43,6 +43,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .route("/api/bots", get(list_bots).post(create_bot))
         .route("/api/bots/{id}", get(get_bot).patch(update_bot).delete(delete_bot))
+        .route("/api/teams", get(list_teams).post(create_team))
+        .route("/api/teams/{id}", get(get_team).patch(update_team).delete(delete_team))
         .route("/api/bots/{id}/messages", get(list_messages).delete(clear_bot_messages))
         .route("/api/bots/{id}/messages/stream", post(stream_message))
         .route("/api/bots/{id}/messages/regenerate/stream", post(regenerate_message_stream))
@@ -169,6 +171,55 @@ async fn delete_bot(State(state): State<AppState>, Path(id): Path<String>) -> Re
     match state.db.delete_bot(&id) {
         Ok(true) => Json(json!({ "deleted": true })).into_response(),
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn list_teams(State(state): State<AppState>) -> Response {
+    match state.db.list_teams() {
+        Ok(teams) => Json(teams).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn get_team(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.get_team(&id) {
+        Ok(Some(team)) => Json(team).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Team not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn create_team(State(state): State<AppState>, Json(req): Json<CreateTeamReq>) -> Response {
+    match state.db.create_team(req) {
+        Ok(team) => (StatusCode::CREATED, Json(team)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn update_team(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateTeamReq>,
+) -> Response {
+    match state.db.update_team(&id, req) {
+        Ok(Some(team)) => Json(team).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Team not found".into()),
+        Err(e) => {
+            let status = if e.contains("cannot be empty") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            err_resp(status, e)
+        }
+    }
+}
+
+async fn delete_team(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.delete_team(&id) {
+        Ok(true) => Json(json!({ "deleted": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Team not found".into()),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -397,6 +448,7 @@ async fn apply_chief_thread_plan(
             slug: plan.slug.clone(),
             topic: Some(plan.topic.clone()),
             participant_ids: participant_ids.clone(),
+            team_ids: Vec::new(),
             created_by_bot_id: Some(bot.id.clone()),
             origin_message_id: origin_msg_id,
             initial_message: None,
