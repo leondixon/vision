@@ -187,15 +187,17 @@ pub fn build_chief_of_staff_context(bots: &[Bot], threads: &[Thread]) -> String 
     );
 
     if !bots.is_empty() {
-        lines.push("Available workspace bots:".to_string());
+        lines.push("Available workspace personas:".to_string());
         for b in bots {
             let provider = b.provider.as_deref().unwrap_or("default");
+            let model = b.model.as_deref().unwrap_or("default");
             lines.push(format!(
-                "- {} (id: `{}`, role: {}, provider: {}): {}",
+                "- {} (id: `{}`, role: {}, provider: {}, model: {}): {}",
                 b.name,
                 b.id,
                 b.role,
                 provider,
+                model,
                 if b.description.trim().is_empty() {
                     "General specialist"
                 } else {
@@ -228,8 +230,8 @@ pub fn build_chief_of_staff_context(bots: &[Bot], threads: &[Thread]) -> String 
            \"title\": \"Short Title\",\n  \
            \"slug\": \"short-slug\",\n  \
            \"topic\": \"One-line objective for the thread\",\n  \
-           \"participants\": [\"bot-claude-code\", \"bot-antigravity\"],\n  \
-           \"kickoff\": \"Opening brief tagging the specialists with @Bot Name and their first actions.\"\n\
+           \"participants\": [\"Tech Lead\", \"Builder\", \"QA Reviewer\"],\n  \
+           \"kickoff\": \"Opening brief tagging the specialists with @Tech Lead, @Builder, @QA Reviewer, or @Researcher and their first actions.\"\n\
          }\n\
          ```\n\
          Only omit the `thread-plan` block for casual greetings or simple quick questions."
@@ -266,35 +268,134 @@ pub fn resolve_bot_identifier(token: &str, bots: &[Bot]) -> Option<String> {
     resolve_alias(&lower, bots)
 }
 
-fn resolve_alias(alias_lower: &str, bots: &[Bot]) -> Option<String> {
-    let predicate: fn(&Bot) -> bool = match alias_lower {
-        "claude" | "claude-code" | "claudecode" => |b: &Bot| {
-            b.id == "bot-claude-code"
-                || b.provider.as_deref() == Some("claude_code")
-                || b.name.to_lowercase().contains("claude")
-        },
-        "antigravity" | "agy" => |b: &Bot| {
-            b.id == "bot-antigravity"
-                || b.provider.as_deref() == Some("antigravity")
-                || b.name.to_lowercase().contains("antigravity")
-        },
-        "chief" | "cos" | "chief-of-staff" => |b: &Bot| {
-            b.id == "bot-chief-of-staff"
-                || b.role == "chief_of_staff"
-                || b.name.to_lowercase().contains("chief")
-        },
-        "qa" => |b: &Bot| b.id == "bot-qa-tester" || b.name.to_lowercase().contains("qa"),
-        "scout" | "research" => {
-            |b: &Bot| b.id == "bot-research-scout" || b.name.to_lowercase().contains("scout")
-        }
-        "linear" => {
-            |b: &Bot| b.id == "bot-linear-delivery" || b.name.to_lowercase().contains("linear")
-        }
-        "slack" => |b: &Bot| b.id == "bot-slack-pulse" || b.name.to_lowercase().contains("slack"),
-        _ => return None,
-    };
+fn find_persona_bot<'a>(
+    bots: &'a [Bot],
+    primary: impl Fn(&Bot) -> bool,
+    secondary: impl Fn(&Bot) -> bool,
+) -> Option<&'a Bot> {
+    bots.iter()
+        .find(|b| primary(b))
+        .or_else(|| bots.iter().find(|b| b.role != "chief_of_staff" && secondary(b)))
+}
 
-    bots.iter().find(|b| predicate(b)).map(|b| b.id.clone())
+fn match_tech_lead(bots: &[Bot]) -> Option<&Bot> {
+    find_persona_bot(
+        bots,
+        |b| {
+            let name = b.name.to_lowercase();
+            b.id == "bot-tech-lead"
+                || b.id == "bot-antigravity"
+                || name.contains("tech lead")
+                || name.contains("architect")
+        },
+        |b| {
+            let desc = b.description.to_lowercase();
+            desc.contains("architecture") || desc.contains("system design") || desc.contains("trade-off")
+        },
+    )
+}
+
+fn match_builder(bots: &[Bot]) -> Option<&Bot> {
+    find_persona_bot(
+        bots,
+        |b| {
+            let name = b.name.to_lowercase();
+            b.id == "bot-builder"
+                || b.id == "bot-claude-code"
+                || name.contains("builder")
+                || name.contains("engineer")
+                || name.contains("coder")
+        },
+        |b| {
+            let desc = b.description.to_lowercase();
+            desc.contains("implementation")
+                || desc.contains("full-stack")
+                || desc.contains("debugging")
+                || desc.contains("refactoring")
+        },
+    )
+}
+
+fn match_qa_reviewer(bots: &[Bot]) -> Option<&Bot> {
+    find_persona_bot(
+        bots,
+        |b| {
+            let name = b.name.to_lowercase();
+            b.id == "bot-qa-reviewer"
+                || b.id == "bot-qa-tester"
+                || name.contains("qa")
+                || name.contains("reviewer")
+                || name.contains("tester")
+        },
+        |b| {
+            let desc = b.description.to_lowercase();
+            desc.contains("staging")
+                || desc.contains("regression")
+                || desc.contains("edge case")
+                || desc.contains("auditing diffs")
+        },
+    )
+}
+
+fn match_researcher(bots: &[Bot]) -> Option<&Bot> {
+    find_persona_bot(
+        bots,
+        |b| {
+            let name = b.name.to_lowercase();
+            b.id == "bot-researcher"
+                || b.id == "bot-research-scout"
+                || name.contains("research")
+                || name.contains("scout")
+        },
+        |b| {
+            let desc = b.description.to_lowercase();
+            desc.contains("research") || desc.contains("benchmark") || desc.contains("competitive")
+        },
+    )
+}
+
+fn resolve_alias(alias_lower: &str, bots: &[Bot]) -> Option<String> {
+    match alias_lower {
+        "tech-lead" | "techlead" | "lead" | "architect" => {
+            match_tech_lead(bots).map(|b| b.id.clone())
+        }
+        "builder" | "engineer" | "dev" | "coder" => match_builder(bots).map(|b| b.id.clone()),
+        "qa" | "reviewer" | "tester" => match_qa_reviewer(bots).map(|b| b.id.clone()),
+        "researcher" | "research" | "scout" => match_researcher(bots).map(|b| b.id.clone()),
+        "chief" | "cos" | "chief-of-staff" => bots
+            .iter()
+            .find(|b| {
+                b.id == "bot-chief-of-staff"
+                    || b.role == "chief_of_staff"
+                    || b.name.to_lowercase().contains("chief")
+            })
+            .map(|b| b.id.clone()),
+        "claude" | "claude-code" | "claudecode" => bots
+            .iter()
+            .find(|b| {
+                b.id == "bot-claude-code"
+                    || b.provider.as_deref() == Some("claude_code")
+                    || b.name.to_lowercase().contains("claude")
+            })
+            .map(|b| b.id.clone()),
+        "antigravity" | "agy" => bots
+            .iter()
+            .find(|b| {
+                b.id == "bot-antigravity"
+                    || b.provider.as_deref() == Some("antigravity")
+                    || b.name.to_lowercase().contains("antigravity")
+            })
+            .map(|b| b.id.clone()),
+        "linear" => bots
+            .iter()
+            .find(|b| b.id == "bot-linear-delivery" || b.name.to_lowercase().contains("linear"))
+            .map(|b| b.id.clone()),
+        "slack" => bots
+            .iter()
+            .find(|b| b.id == "bot-slack-pulse" || b.name.to_lowercase().contains("slack"))
+            .map(|b| b.id.clone()),
+        _ => None,
+    }
 }
 
 /// Synthesizes a reliable Chief of Staff response (with a ```thread-plan``` block for any work request)
@@ -308,26 +409,21 @@ pub fn synthesize_local_chief_plan(user_msg: &str, bots: &[Bot]) -> String {
         "hi" | "hello" | "hey" | "yo" | "thanks" | "thank you" | "good morning" | "good afternoon"
     );
     if is_greeting || trimmed.is_empty() {
-        return "Hey! I'm your **Chief of Staff**. Tell me what initiative, bug, launch, or research track you want to tackle, and I'll orientate the work and spin up a focused thread with the right bots.".to_string();
+        return "Hey! I'm your **Chief of Staff**. Tell me what initiative, bug, launch, or research track you want to tackle, and I'll orientate the work and spin up a focused thread with the right personas.".to_string();
     }
 
     let mut chosen: Vec<&Bot> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    fn add_if<'a>(
-        chosen: &mut Vec<&'a Bot>,
-        seen: &mut HashSet<String>,
-        bots: &'a [Bot],
-        pred: &dyn Fn(&Bot) -> bool,
-    ) {
-        if let Some(b) = bots.iter().find(|b| pred(b)) {
+    fn push_bot<'a>(chosen: &mut Vec<&'a Bot>, seen: &mut HashSet<String>, bot: Option<&'a Bot>) {
+        if let Some(b) = bot {
             if seen.insert(b.id.clone()) {
                 chosen.push(b);
             }
         }
     }
 
-    let wants_code = lower.contains("code")
+    let wants_builder = lower.contains("code")
         || lower.contains("bug")
         || lower.contains("fix")
         || lower.contains("repo")
@@ -339,26 +435,42 @@ pub fn synthesize_local_chief_plan(user_msg: &str, bots: &[Bot]) -> String {
         || lower.contains("rust")
         || lower.contains("frontend")
         || lower.contains("backend")
-        || lower.contains("architecture")
+        || lower.contains("debug")
         || lower.contains("ship")
         || lower.contains("launch");
 
-    let wants_antigravity = lower.contains("plan")
-        || lower.contains("research")
-        || lower.contains("strategy")
+    let wants_tech_lead = lower.contains("plan")
         || lower.contains("architecture")
-        || lower.contains("antigravity")
-        || lower.contains("orchestrat")
         || lower.contains("design")
-        || lower.contains("workspace")
+        || lower.contains("tradeoff")
+        || lower.contains("trade-off")
+        || lower.contains("strategy")
+        || lower.contains("system")
+        || lower.contains("rfc")
+        || lower.contains("spec")
+        || lower.contains("orchestrat")
         || lower.contains("launch");
 
     let wants_qa = lower.contains("qa")
         || lower.contains("test")
         || lower.contains("staging")
         || lower.contains("regression")
+        || lower.contains("review")
+        || lower.contains("audit")
+        || lower.contains("edge case")
+        || lower.contains("verify")
         || lower.contains("launch")
         || lower.contains("release");
+
+    let wants_researcher = lower.contains("research")
+        || lower.contains("benchmark")
+        || lower.contains("competitor")
+        || lower.contains("competitive")
+        || lower.contains("market")
+        || lower.contains("analysis")
+        || lower.contains("compare")
+        || lower.contains("investigate")
+        || lower.contains("synthesis");
 
     let wants_linear = lower.contains("linear")
         || lower.contains("sprint")
@@ -371,50 +483,39 @@ pub fn synthesize_local_chief_plan(user_msg: &str, bots: &[Bot]) -> String {
         || lower.contains("announce")
         || lower.contains("update");
 
-    let wants_scout = lower.contains("benchmark")
-        || lower.contains("competitor")
-        || lower.contains("market")
-        || lower.contains("research");
-
-    if wants_code {
-        add_if(&mut chosen, &mut seen, bots, &|b| {
-            b.id == "bot-claude-code" || b.provider.as_deref() == Some("claude_code")
-        });
+    if wants_tech_lead {
+        push_bot(&mut chosen, &mut seen, match_tech_lead(bots));
     }
-    if wants_antigravity {
-        add_if(&mut chosen, &mut seen, bots, &|b| {
-            b.id == "bot-antigravity" || b.provider.as_deref() == Some("antigravity")
-        });
+    if wants_builder {
+        push_bot(&mut chosen, &mut seen, match_builder(bots));
     }
     if wants_qa {
-        add_if(&mut chosen, &mut seen, bots, &|b| {
-            b.id == "bot-qa-tester" || b.name.to_lowercase().contains("qa")
-        });
+        push_bot(&mut chosen, &mut seen, match_qa_reviewer(bots));
+    }
+    if wants_researcher {
+        push_bot(&mut chosen, &mut seen, match_researcher(bots));
     }
     if wants_linear {
-        add_if(&mut chosen, &mut seen, bots, &|b| {
-            b.id == "bot-linear-delivery" || b.name.to_lowercase().contains("linear")
-        });
+        push_bot(
+            &mut chosen,
+            &mut seen,
+            bots.iter()
+                .find(|b| b.id == "bot-linear-delivery" || b.name.to_lowercase().contains("linear")),
+        );
     }
     if wants_slack {
-        add_if(&mut chosen, &mut seen, bots, &|b| {
-            b.id == "bot-slack-pulse" || b.name.to_lowercase().contains("slack")
-        });
-    }
-    if wants_scout {
-        add_if(&mut chosen, &mut seen, bots, &|b| {
-            b.id == "bot-research-scout" || b.name.to_lowercase().contains("scout")
-        });
+        push_bot(
+            &mut chosen,
+            &mut seen,
+            bots.iter()
+                .find(|b| b.id == "bot-slack-pulse" || b.name.to_lowercase().contains("slack")),
+        );
     }
 
     // Default pair if nothing specific matched
     if chosen.is_empty() {
-        add_if(&mut chosen, &mut seen, bots, &|b| {
-            b.id == "bot-claude-code" || b.provider.as_deref() == Some("claude_code")
-        });
-        add_if(&mut chosen, &mut seen, bots, &|b| {
-            b.id == "bot-antigravity" || b.provider.as_deref() == Some("antigravity")
-        });
+        push_bot(&mut chosen, &mut seen, match_tech_lead(bots));
+        push_bot(&mut chosen, &mut seen, match_builder(bots));
     }
     if chosen.is_empty() {
         for b in bots.iter().filter(|b| b.role != "chief_of_staff").take(2) {
@@ -506,8 +607,9 @@ fn match_prefix_ci(text: &str, pattern: &str) -> Option<usize> {
 }
 
 /// Extracts `@mentions` from message text using longest-match case-insensitive bot names,
-/// dynamic bot name slugs, and built-in aliases (`@claude`, `@antigravity`, `@agy`, `@chief`,
-/// `@cos`, `@qa`, `@scout`, `@linear`, `@slack`, `@all`, `@everyone`, `@channel`).
+/// dynamic bot name slugs, and built-in persona/legacy aliases (`@tech-lead`, `@lead`, `@architect`,
+/// `@builder`, `@engineer`, `@dev`, `@coder`, `@qa`, `@reviewer`, `@tester`, `@researcher`,
+/// `@research`, `@scout`, `@chief`, `@cos`, `@chief-of-staff`, `@all`, `@everyone`, `@channel`).
 /// Returns `(matched_bot_ids, mention_all)`.
 /// UTF-8 safe: never slices `text` using byte offsets from `to_lowercase()`.
 pub fn extract_mentions(text: &str, bots: &[Bot]) -> (Vec<String>, bool) {
@@ -578,20 +680,31 @@ pub fn extract_mentions(text: &str, bots: &[Bot]) -> (Vec<String>, bool) {
                     continue;
                 }
 
-                // 3. Check short aliases
+                // 3. Check short aliases (longest first)
                 let aliases = [
                     "chief-of-staff",
                     "antigravity",
                     "claude-code",
                     "claudecode",
+                    "researcher",
+                    "architect",
+                    "tech-lead",
+                    "techlead",
+                    "reviewer",
+                    "engineer",
                     "research",
+                    "builder",
+                    "tester",
                     "claude",
                     "linear",
                     "chief",
+                    "coder",
                     "scout",
                     "slack",
+                    "lead",
                     "agy",
                     "cos",
+                    "dev",
                     "qa",
                 ];
                 let mut alias_len = 0usize;
@@ -714,12 +827,12 @@ mod tests {
     use super::*;
 
     fn sample_bots() -> Vec<Bot> {
-        let make = |id: &str, name: &str, role: &str, provider: Option<&str>| Bot {
+        let make = |id: &str, name: &str, role: &str, model: Option<&str>, desc: &str| Bot {
             id: id.to_string(),
             name: name.to_string(),
             shape: "circle".to_string(),
             color: "#1884fc".to_string(),
-            description: String::new(),
+            description: desc.to_string(),
             system_prompt: String::new(),
             is_private: true,
             pinned: false,
@@ -735,18 +848,46 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             role: role.to_string(),
-            provider: provider.map(|s| s.to_string()),
-            model: None,
+            provider: None,
+            model: model.map(|s| s.to_string()),
             working_dir: None,
         };
         vec![
-            make("bot-chief-of-staff", "Chief of Staff", "chief_of_staff", None),
-            make("bot-claude-code", "Claude Code", "specialist", Some("claude_code")),
-            make("bot-antigravity", "Antigravity", "specialist", Some("antigravity")),
-            make("bot-qa-tester", "QA Monitor", "specialist", None),
-            make("bot-research-scout", "Research Scout", "specialist", None),
-            make("bot-linear-delivery", "Linear Delivery", "specialist", None),
-            make("bot-slack-pulse", "Slack Pulse", "specialist", None),
+            make(
+                "bot-chief-of-staff",
+                "Chief of Staff",
+                "chief_of_staff",
+                Some("claude-opus-4-6"),
+                "Orientates incoming work and spins up focused threads.",
+            ),
+            make(
+                "bot-tech-lead",
+                "Tech Lead",
+                "specialist",
+                Some("claude-opus-4-6"),
+                "Architecture, system design, trade-off analysis, and technical reviews.",
+            ),
+            make(
+                "bot-builder",
+                "Builder",
+                "specialist",
+                Some("claude-sonnet-4-6"),
+                "Pragmatic full-stack implementation, debugging, refactoring, and shipping code.",
+            ),
+            make(
+                "bot-qa-reviewer",
+                "QA Reviewer",
+                "specialist",
+                Some("claude-sonnet-4-6"),
+                "Audits diffs, hunts edge cases, writes tests, and verifies staging regressions.",
+            ),
+            make(
+                "bot-researcher",
+                "Researcher",
+                "specialist",
+                Some("grok-3"),
+                "Deep technical research, benchmarks, competitive analysis, and synthesis.",
+            ),
         ]
     }
 
@@ -759,13 +900,13 @@ mod tests {
 
     #[test]
     fn test_parse_thread_plan() {
-        let raw = "Here is the plan.\n\n```thread-plan\n{\"title\":\"Auth Refactor\",\"slug\":\"auth-refactor\",\"topic\":\"Move to OAuth2\",\"participants\":[\"bot-claude-code\"],\"kickoff\":\"@Claude Code please audit auth.\"}\n```\n\nLet's go!";
+        let raw = "Here is the plan.\n\n```thread-plan\n{\"title\":\"Auth Refactor\",\"slug\":\"auth-refactor\",\"topic\":\"Move to OAuth2\",\"participants\":[\"Builder\",\"Tech Lead\"],\"kickoff\":\"@Builder please audit auth.\"}\n```\n\nLet's go!";
         let (cleaned, plan) = parse_thread_plan(raw);
         assert!(plan.is_some());
         let p = plan.unwrap();
         assert_eq!(p.title, "Auth Refactor");
         assert_eq!(p.slug.as_deref(), Some("auth-refactor"));
-        assert_eq!(p.participants, vec!["bot-claude-code"]);
+        assert_eq!(p.participants, vec!["Builder", "Tech Lead"]);
         assert_eq!(cleaned, "Here is the plan.\n\nLet's go!");
     }
 
@@ -773,18 +914,37 @@ mod tests {
     fn test_extract_mentions_and_aliases() {
         let bots = sample_bots();
         let (ids, all) = extract_mentions(
-            "Hey @Claude Code and @agy, also loop in @qa and @cos please.",
+            "Hey @Tech Lead and @dev, also loop in @qa, @scout, and @cos please.",
             &bots,
         );
         assert!(!all);
         assert_eq!(
             ids,
             vec![
-                "bot-claude-code",
-                "bot-antigravity",
-                "bot-qa-tester",
+                "bot-tech-lead",
+                "bot-builder",
+                "bot-qa-reviewer",
+                "bot-researcher",
                 "bot-chief-of-staff"
             ]
+        );
+
+        // Verify additional persona aliases
+        assert_eq!(
+            resolve_bot_identifier("architect", &bots).as_deref(),
+            Some("bot-tech-lead")
+        );
+        assert_eq!(
+            resolve_bot_identifier("engineer", &bots).as_deref(),
+            Some("bot-builder")
+        );
+        assert_eq!(
+            resolve_bot_identifier("reviewer", &bots).as_deref(),
+            Some("bot-qa-reviewer")
+        );
+        assert_eq!(
+            resolve_bot_identifier("research", &bots).as_deref(),
+            Some("bot-researcher")
         );
 
         let (ids2, all2) = extract_mentions("Status check @everyone!", &bots);
@@ -792,7 +952,7 @@ mod tests {
         assert!(ids2.is_empty());
 
         // Email address should NOT trigger a mention
-        let (ids3, all3) = extract_mentions("Email leon@claude.ai about this", &bots);
+        let (ids3, all3) = extract_mentions("Email leon@builder.ai about this", &bots);
         assert!(!all3);
         assert!(ids3.is_empty());
     }
@@ -800,12 +960,24 @@ mod tests {
     #[test]
     fn test_synthesize_local_chief_plan() {
         let bots = sample_bots();
-        let reply = synthesize_local_chief_plan("Let's fix the login bug and run staging QA before launch", &bots);
+        let reply = synthesize_local_chief_plan(
+            "Let's fix the login bug and run staging QA before launch",
+            &bots,
+        );
         let (cleaned, plan) = parse_thread_plan(&reply);
         assert!(!cleaned.is_empty());
         let p = plan.expect("Expected a thread plan for work request");
-        assert!(p.participants.contains(&"bot-claude-code".to_string()));
-        assert!(p.participants.contains(&"bot-qa-tester".to_string()));
+        assert!(p.participants.contains(&"bot-builder".to_string()));
+        assert!(p.participants.contains(&"bot-qa-reviewer".to_string()));
+
+        let arch_reply = synthesize_local_chief_plan(
+            "Compare architecture tradeoffs and benchmark competitor latency",
+            &bots,
+        );
+        let (_, arch_plan) = parse_thread_plan(&arch_reply);
+        let ap = arch_plan.expect("Expected a thread plan for architecture/research");
+        assert!(ap.participants.contains(&"bot-tech-lead".to_string()));
+        assert!(ap.participants.contains(&"bot-researcher".to_string()));
 
         let hi_reply = synthesize_local_chief_plan("hello", &bots);
         let (_, hi_plan) = parse_thread_plan(&hi_reply);
@@ -815,7 +987,7 @@ mod tests {
     #[test]
     fn test_utf8_safety_in_parse_thread_plan_and_mentions() {
         // 'İ' (U+0130) expands from 2 bytes to 3 bytes on .to_lowercase()!
-        let raw = "İstanbul 🚀 status:\n\n```THREAD-PLAN\n{\"title\":\"İstanbul Launch\",\"slug\":\"istanbul-launch\",\"topic\":\"Ship it\",\"participants\":[\"bot-claude-code\"],\"kickoff\":\"@Claude Code go\"}\n```\n\nDone 🎉";
+        let raw = "İstanbul 🚀 status:\n\n```THREAD-PLAN\n{\"title\":\"İstanbul Launch\",\"slug\":\"istanbul-launch\",\"topic\":\"Ship it\",\"participants\":[\"Builder\"],\"kickoff\":\"@Builder go\"}\n```\n\nDone 🎉";
         let (cleaned, plan) = parse_thread_plan(raw);
         let p = plan.expect("Should parse thread-plan after multi-byte UTF-8 chars");
         assert_eq!(p.title, "İstanbul Launch");
