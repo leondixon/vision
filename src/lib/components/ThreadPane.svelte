@@ -33,6 +33,7 @@
     formatMessageTimestamp,
     renderThreadMarkdown
   } from '../markdown';
+  import { formatModelBadge, type ModelBadge } from '../models';
   import type { ThreadMessage } from '../types';
 
   let scrollEl: HTMLDivElement | undefined = $state();
@@ -137,11 +138,17 @@
     store.copyText(code, 'Code copied');
   }
 
-  function providerBadge(provider: string | null | undefined, botId?: string | null): string | null {
-    if (botId && store.chiefOfStaffBot?.id === botId) return 'Chief of Staff';
-    if (provider === 'claude_code') return 'Claude Code';
-    if (provider === 'antigravity') return 'Antigravity';
-    if (provider === 'anthropic') return 'Anthropic';
+  function getBotModelBadge(
+    botId?: string | null,
+    fallbackProvider?: string | null
+  ): ModelBadge | null {
+    const bot = botId ? store.bots.find((b) => b.id === botId) : null;
+    if (bot) {
+      return formatModelBadge(bot, store.settings);
+    }
+    if (fallbackProvider) {
+      return formatModelBadge({ provider: fallbackProvider, model: null }, store.settings);
+    }
     return null;
   }
 
@@ -399,6 +406,7 @@
 
                 <div class="pop-list">
                   {#each thread.participants as p (p.bot_id)}
+                    {@const pBadge = getBotModelBadge(p.bot_id, p.provider)}
                     <div class="pop-row">
                       <BotAvatar shape={p.shape} color={p.color} size={24} />
                       <div class="pop-info">
@@ -408,8 +416,8 @@
                             <span class="lead-tag">Lead</span>
                           {/if}
                         </span>
-                        {#if providerBadge(p.provider, p.bot_id)}
-                          <span class="pop-sub">{providerBadge(p.provider, p.bot_id)}</span>
+                        {#if pBadge}
+                          <span class="pop-sub">{pBadge.label}</span>
                         {/if}
                       </div>
                       {#if thread.participants.length > 1}
@@ -494,7 +502,10 @@
             {:else}
               {@const compact = isCompactWithPrev(idx)}
               {@const replySource = findReplySource(msg.reply_to_id)}
-              {@const badge = msg.sender_type === 'bot' ? providerBadge(msg.sender_provider, msg.sender_bot_id) : null}
+              {@const badge =
+                msg.sender_type === 'bot'
+                  ? getBotModelBadge(msg.sender_bot_id, msg.sender_provider)
+                  : null}
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div
                 class="slack-row"
@@ -528,13 +539,8 @@
                     <div class="speaker-line">
                       <span class="speaker-name">{msg.sender_name}</span>
                       {#if badge}
-                        <span
-                          class="engine-badge"
-                          class:chief={badge === 'Chief of Staff'}
-                          class:claude={badge === 'Claude Code'}
-                          class:agy={badge === 'Antigravity'}
-                        >
-                          {badge}
+                        <span class="engine-badge" data-kind={badge.kind}>
+                          {badge.label}
                         </span>
                       {/if}
                       <span class="msg-time">{formatClockTime(msg.created_at)}</span>
@@ -684,7 +690,7 @@
           <!-- Live per-bot typing / streaming indicator -->
           {#if store.activeThreadThinkingBot}
             {@const tb = store.activeThreadThinkingBot}
-            {@const tbBadge = providerBadge(tb.bot_provider, tb.bot_id)}
+            {@const tbBadge = getBotModelBadge(tb.bot_id, tb.bot_provider)}
             <div class="slack-row streaming-row">
               <div class="gutter">
                 <BotAvatar shape={tb.bot_shape} color={tb.bot_color} size={34} animate="think" />
@@ -693,13 +699,8 @@
                 <div class="speaker-line">
                   <span class="speaker-name">{tb.bot_name}</span>
                   {#if tbBadge}
-                    <span
-                      class="engine-badge"
-                      class:chief={tbBadge === 'Chief of Staff'}
-                      class:claude={tbBadge === 'Claude Code'}
-                      class:agy={tbBadge === 'Antigravity'}
-                    >
-                      {tbBadge}
+                    <span class="engine-badge" data-kind={tbBadge.kind}>
+                      {tbBadge.label}
                     </span>
                   {/if}
                   <span class="typing-label">thinking…</span>
@@ -867,12 +868,13 @@
             <div class="info-label">Participants ({thread.participants.length})</div>
             <div class="drawer-roster">
               {#each thread.participants as p (p.bot_id)}
+                {@const rBadge = getBotModelBadge(p.bot_id, p.provider)}
                 <div class="roster-row">
                   <BotAvatar shape={p.shape} color={p.color} size={26} />
                   <div class="roster-meta">
                     <span class="roster-name">{p.name}</span>
-                    {#if providerBadge(p.provider, p.bot_id)}
-                      <span class="roster-sub">{providerBadge(p.provider, p.bot_id)}</span>
+                    {#if rBadge}
+                      <span class="roster-sub">{rBadge.label}</span>
                     {/if}
                   </div>
                   {#if thread.participants.length > 1}
@@ -1554,19 +1556,31 @@
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.07);
     color: #c4c4cc;
+    white-space: nowrap;
   }
 
-  .engine-badge.chief {
-    background: rgba(246, 148, 18, 0.16);
-    color: #ffbd59;
-  }
-
-  .engine-badge.claude {
+  .engine-badge[data-kind='anthropic'],
+  .engine-badge[data-kind='claude'] {
     background: rgba(249, 103, 14, 0.16);
     color: #ff9c5b;
   }
 
-  .engine-badge.agy {
+  .engine-badge[data-kind='openai'] {
+    background: rgba(20, 195, 112, 0.16);
+    color: #5ce09e;
+  }
+
+  .engine-badge[data-kind='xai'] {
+    background: rgba(144, 90, 251, 0.18);
+    color: #b996ff;
+  }
+
+  .engine-badge[data-kind='ollama'] {
+    background: rgba(19, 184, 163, 0.16);
+    color: #5eead4;
+  }
+
+  .engine-badge[data-kind='agy'] {
     background: rgba(24, 132, 252, 0.16);
     color: #7cc0ff;
   }

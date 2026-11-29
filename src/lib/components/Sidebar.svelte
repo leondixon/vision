@@ -27,6 +27,7 @@
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
+  import { formatModelBadge } from '../models';
   import type { Bot, Thread } from '../types';
 
   let plusMenuOpen = $state(false);
@@ -175,13 +176,6 @@
     store.botSettingsTab = 'general';
     store.botSettingsOpen = true;
   }
-
-  function providerShortBadge(provider: string | null): { label: string; kind: string } | null {
-    if (provider === 'claude_code') return { label: 'Claude', kind: 'claude' };
-    if (provider === 'antigravity') return { label: 'Antigravity', kind: 'agy' };
-    if (provider === 'anthropic') return { label: 'Anthropic', kind: 'claude' };
-    return null;
-  }
 </script>
 
 <svelte:window onclick={closeMenus} />
@@ -283,6 +277,7 @@
   <div class="bot-list">
     <!-- Chief of Staff Spotlight -->
     {#if chief}
+      {@const chiefBadge = formatModelBadge(chief, store.settings)}
       <div
         class="bot-row chief-row"
         class:selected={store.activeView === 'bot' && store.activeBot?.id === chief.id}
@@ -322,6 +317,11 @@
               <span class="chief-badge" title="Chief of Staff">
                 <Crown size={11} />
               </span>
+              {#if chiefBadge}
+                <span class="bot-engine-tag" data-kind={chiefBadge.kind} title={chiefBadge.label}>
+                  {chiefBadge.label}
+                </span>
+              {/if}
             </div>
           {/if}
           {#if chief.last_message_preview}
@@ -874,7 +874,7 @@
 {/if}
 
 {#snippet botRow(bot: Bot)}
-  {@const badge = providerShortBadge(bot.provider)}
+  {@const badge = formatModelBadge(bot, store.settings)}
   <div
     class="bot-row"
     class:selected={store.activeView === 'bot' && store.activeBot?.id === bot.id}
@@ -912,7 +912,7 @@
         <div class="name-line">
           <span class="bot-name">{bot.name}</span>
           {#if badge}
-            <span class="bot-engine-tag" class:claude={badge.kind === 'claude'} class:agy={badge.kind === 'agy'}>
+            <span class="bot-engine-tag" data-kind={badge.kind} title={badge.label}>
               {badge.label}
             </span>
           {/if}
@@ -1329,19 +1329,39 @@
   .bot-engine-tag {
     font-size: 10px;
     font-weight: 500;
-    padding: 1px 5px;
+    padding: 1px 6px;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.07);
     color: #b4b4bc;
     flex-shrink: 0;
+    white-space: nowrap;
+    max-width: 112px;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  .bot-engine-tag.claude {
+  .bot-engine-tag[data-kind='anthropic'],
+  .bot-engine-tag[data-kind='claude'] {
     background: rgba(249, 103, 14, 0.16);
     color: #ff9c5b;
   }
 
-  .bot-engine-tag.agy {
+  .bot-engine-tag[data-kind='openai'] {
+    background: rgba(20, 195, 112, 0.16);
+    color: #5ce09e;
+  }
+
+  .bot-engine-tag[data-kind='xai'] {
+    background: rgba(144, 90, 251, 0.18);
+    color: #b996ff;
+  }
+
+  .bot-engine-tag[data-kind='ollama'] {
+    background: rgba(19, 184, 163, 0.16);
+    color: #5eead4;
+  }
+
+  .bot-engine-tag[data-kind='agy'] {
     background: rgba(24, 132, 252, 0.16);
     color: #7cc0ff;
   }

@@ -22,6 +22,7 @@
   import { store } from '../stores/app.svelte';
   import { getEffectiveSwatch } from '../colors';
   import { formatMessageTimestamp, renderMarkdown } from '../markdown';
+  import { formatModelBadge } from '../models';
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let shareOpen = $state(false);
@@ -37,13 +38,7 @@
   const isThinking = $derived(bot !== null && store.thinkingBotId === bot.id);
   const isOnboarding = $derived(bot !== null && store.onboardingBotId === bot.id);
 
-  const engineLabel = $derived.by(() => {
-    if (!bot?.provider) return null;
-    if (bot.provider === 'claude_code') return 'Claude Code';
-    if (bot.provider === 'antigravity') return 'Antigravity';
-    if (bot.provider === 'anthropic') return 'Anthropic';
-    return null;
-  });
+  const modelBadge = $derived(bot ? formatModelBadge(bot, store.settings) : null);
 
   function handleScroll() {
     if (!scrollEl) return;
@@ -192,23 +187,30 @@
       <div class="header-spacer"></div>
 
       <div class="header-center">
-        <button
-          class="bot-header-pill"
-          onclick={() => (store.inspectorOpen = !store.inspectorOpen)}
-          title="Inspect Bot activity & library"
-        >
-          <BotAvatar shape={bot.shape} color={bot.color} size={22} />
-          <span class="pill-title">{bot.name}</span>
-          {#if engineLabel}
-            <span
+        <div class="bot-header-group">
+          <button
+            class="bot-header-pill"
+            onclick={() => (store.inspectorOpen = !store.inspectorOpen)}
+            title="Inspect Bot activity & library"
+          >
+            <BotAvatar shape={bot.shape} color={bot.color} size={22} />
+            <span class="pill-title">{bot.name}</span>
+          </button>
+          {#if modelBadge}
+            <button
               class="engine-pill"
-              class:claude={bot.provider === 'claude_code'}
-              class:agy={bot.provider === 'antigravity'}
+              data-kind={modelBadge.kind}
+              onclick={(e) => {
+                e.stopPropagation();
+                store.botSettingsTab = 'general';
+                store.botSettingsOpen = true;
+              }}
+              title="Change assigned model"
             >
-              {engineLabel}
-            </span>
+              {modelBadge.label}
+            </button>
           {/if}
-        </button>
+        </div>
 
         {#if store.unreadBannerCount > 0}
           <div
@@ -473,18 +475,41 @@
   .engine-pill {
     font-size: 11px;
     font-weight: 500;
-    padding: 2px 7px;
+    padding: 3px 8px;
     border-radius: 999px;
     background: rgba(255, 255, 255, 0.08);
     color: #c4c4cc;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: filter 0.14s ease, background 0.14s ease;
   }
 
-  .engine-pill.claude {
+  .engine-pill:hover {
+    filter: brightness(1.18);
+  }
+
+  .engine-pill[data-kind='anthropic'],
+  .engine-pill[data-kind='claude'] {
     background: rgba(249, 103, 14, 0.16);
     color: #ff9c5b;
   }
 
-  .engine-pill.agy {
+  .engine-pill[data-kind='openai'] {
+    background: rgba(20, 195, 112, 0.16);
+    color: #5ce09e;
+  }
+
+  .engine-pill[data-kind='xai'] {
+    background: rgba(144, 90, 251, 0.18);
+    color: #b996ff;
+  }
+
+  .engine-pill[data-kind='ollama'] {
+    background: rgba(19, 184, 163, 0.16);
+    color: #5eead4;
+  }
+
+  .engine-pill[data-kind='agy'] {
     background: rgba(24, 132, 252, 0.16);
     color: #7cc0ff;
   }
@@ -512,25 +537,33 @@
     color: #ffd188;
   }
 
-  .bot-header-pill {
+  .bot-header-group {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     height: 36px;
-    padding: 0 14px 0 10px;
+    padding: 0 8px 0 10px;
     border-radius: 999px;
     background: rgba(31, 31, 33, 0.88);
     backdrop-filter: blur(14px);
     border: 1px solid rgba(255, 255, 255, 0.08);
-    color: var(--text-strong);
-    font-size: 14px;
-    font-weight: 500;
     transition: background 0.14s ease, border-color 0.14s ease;
   }
 
-  .bot-header-pill:hover {
+  .bot-header-group:hover {
     background: rgba(42, 42, 45, 0.94);
     border-color: rgba(255, 255, 255, 0.14);
+  }
+
+  .bot-header-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 100%;
+    padding: 0 4px 0 0;
+    color: var(--text-strong);
+    font-size: 14px;
+    font-weight: 500;
   }
 
   .pill-title {
