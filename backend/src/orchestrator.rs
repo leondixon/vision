@@ -1,4 +1,4 @@
-use crate::models::{Bot, Thread};
+use crate::models::{Bot, Thread, ThreadMessage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -239,6 +239,43 @@ pub fn build_chief_of_staff_context(bots: &[Bot], threads: &[Thread]) -> String 
     );
 
     lines.join("\n\n")
+}
+
+/// Builds a `SIDE THREAD CONTEXT` system prompt section so bots inside a side thread
+/// have full visibility into the parent thread's goal and any anchored parent message/spec.
+pub fn build_side_thread_context(
+    parent_thread: &Thread,
+    anchored_message: Option<&ThreadMessage>,
+) -> String {
+    let mut sections = Vec::new();
+    let topic = if parent_thread.topic.trim().is_empty() {
+        "General collaboration"
+    } else {
+        parent_thread.topic.trim()
+    };
+
+    sections.push(format!(
+        "SIDE THREAD CONTEXT:\n\
+         You are in a focused side thread branched off the main thread \"{}\" (slug: #{}).\n\
+         Main thread goal/topic: {}\n\
+         Help explore details, resolve open questions, and drive concrete decisions that can be posted back to the main thread.",
+        parent_thread.title, parent_thread.slug, topic
+    ));
+
+    if let Some(msg) = anchored_message {
+        let sender = if msg.sender_name.trim().is_empty() {
+            "Participant"
+        } else {
+            msg.sender_name.trim()
+        };
+        sections.push(format!(
+            "Anchored message from main thread (by {}):\n\"\"\"\n{}\n\"\"\"",
+            sender,
+            msg.content.trim()
+        ));
+    }
+
+    sections.join("\n\n")
 }
 
 /// Resolves a participant token (bot id, exact name, slug, or alias) into a workspace bot id.
@@ -1045,5 +1082,57 @@ mod tests {
         assert!(!out.contains("\"title\""));
         assert!(out.contains("Here is the plan."));
         assert!(out.contains("All set!"));
+    }
+
+    #[test]
+    fn test_build_side_thread_context() {
+        let parent = Thread {
+            id: "thr-1".into(),
+            title: "Launch Readiness".into(),
+            slug: "launch-readiness".into(),
+            topic: "Pre-launch QA and sign-off".into(),
+            status: "active".into(),
+            created_by_bot_id: None,
+            origin_message_id: None,
+            pinned: false,
+            unread_count: 0,
+            last_message_preview: String::new(),
+            last_message_at: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            participants: vec![],
+            parent_thread_id: None,
+            parent_message_id: None,
+            side_thread_count: 1,
+            message_count: 2,
+        };
+        let msg = ThreadMessage {
+            id: "tmsg-1".into(),
+            thread_id: "thr-1".into(),
+            sender_type: "bot".into(),
+            sender_bot_id: Some("bot-tech-lead".into()),
+            sender_name: "Tech Lead".into(),
+            sender_shape: None,
+            sender_color: None,
+            sender_provider: None,
+            content: "Full spec: migrate auth tokens to short-lived JWTs.".into(),
+            reply_to_id: None,
+            mentions: vec![],
+            attachments: vec![],
+            reactions: vec![],
+            metadata: None,
+            request_id: "req-1".into(),
+            created_at: String::new(),
+            side_thread_id: None,
+            side_thread_reply_count: 0,
+        };
+
+        let ctx = build_side_thread_context(&parent, Some(&msg));
+        assert!(ctx.contains("SIDE THREAD CONTEXT"));
+        assert!(ctx.contains("Launch Readiness"));
+        assert!(ctx.contains("#launch-readiness"));
+        assert!(ctx.contains("Pre-launch QA and sign-off"));
+        assert!(ctx.contains("Tech Lead"));
+        assert!(ctx.contains("Full spec: migrate auth tokens to short-lived JWTs."));
     }
 }
