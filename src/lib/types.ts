@@ -20,6 +20,10 @@ export interface Bot {
   color: string;
   description: string;
   system_prompt: string;
+  role: 'chief_of_staff' | 'specialist' | string;
+  provider: string | null;
+  model: string | null;
+  working_dir: string | null;
   is_private: boolean;
   pinned: boolean;
   section: string | null;
@@ -65,6 +69,14 @@ export interface Reaction {
   count: number;
 }
 
+export interface ThreadRef {
+  thread_id: string;
+  slug: string;
+  title: string;
+  topic: string;
+  participant_ids: string[];
+}
+
 export interface Message {
   id: string;
   bot_id: string;
@@ -74,6 +86,7 @@ export interface Message {
   attachments: Attachment[];
   card: InteractiveCard | null;
   reactions: Reaction[];
+  thread_ref?: ThreadRef | null;
   request_id: string;
   created_at: string;
 }
@@ -140,8 +153,79 @@ export interface AppSettings {
   model: string;
   api_key: string;
   base_url: string;
+  claude_cli_path: string;
+  claude_working_dir: string;
+  claude_permission_mode: string;
+  antigravity_mode: string;
+  antigravity_cli_path: string;
+  antigravity_address: string;
+  antigravity_token: string;
+  antigravity_model: string;
   weekly_usage_pct: number;
   messages_sent: number;
+}
+
+export interface IntegrationCheck {
+  id: string;
+  name: string;
+  available: boolean;
+  active_transport: string;
+  version: string | null;
+  detail: string;
+  binary_path: string | null;
+}
+
+export interface IntegrationsStatusResponse {
+  claude_code: IntegrationCheck;
+  anthropic: IntegrationCheck;
+  antigravity: IntegrationCheck;
+}
+
+export interface ThreadParticipant {
+  bot_id: string;
+  name: string;
+  shape: string;
+  color: string;
+  role: string;
+  provider: string | null;
+  is_lead: boolean;
+  joined_at: string;
+}
+
+export interface Thread {
+  id: string;
+  title: string;
+  slug: string;
+  topic: string;
+  status: 'active' | 'resolved' | 'archived' | string;
+  created_by_bot_id: string | null;
+  origin_message_id: string | null;
+  pinned: boolean;
+  unread_count: number;
+  last_message_preview: string;
+  last_message_at: string;
+  created_at: string;
+  updated_at: string;
+  participants: ThreadParticipant[];
+}
+
+export interface ThreadMessage {
+  id: string;
+  thread_id: string;
+  sender_type: 'user' | 'bot' | 'system' | string;
+  sender_bot_id: string | null;
+  sender_name: string;
+  sender_shape: string | null;
+  sender_color: string | null;
+  sender_provider: string | null;
+  content: string;
+  reply_to_id: string | null;
+  mentions: string[];
+  attachments: Attachment[];
+  reactions: Reaction[];
+  metadata: Record<string, any> | null;
+  request_id: string;
+  created_at: string;
 }
 
 export interface LibraryResponse {
@@ -159,9 +243,96 @@ export interface SearchMessageHit {
   created_at: string;
 }
 
+export interface SearchThreadMessageHit {
+  message_id: string;
+  thread_id: string;
+  thread_title: string;
+  thread_slug: string;
+  sender_name: string;
+  snippet: string;
+  created_at: string;
+}
+
 export interface SearchResults {
   bots: Bot[];
   messages: SearchMessageHit[];
+  threads?: Thread[];
+  thread_messages?: SearchThreadMessageHit[];
+}
+
+export interface ComputerLog {
+  id: string;
+  bot_id: string;
+  command: string;
+  working_dir: string;
+  status: 'pending_approval' | 'running' | 'completed' | 'failed' | 'rejected' | string;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface ComputerFileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface ComputerStateResponse {
+  bot_id: string;
+  status: string;
+  working_dir: string;
+  execution_mode: string;
+  logs: ComputerLog[];
+  files: ComputerFileEntry[];
+  pending_count: number;
+}
+
+export interface BotMember {
+  id: string;
+  bot_id: string;
+  name: string;
+  email: string;
+  role: 'member' | 'manager' | string;
+  created_at: string;
+}
+
+export interface TeachTaskReq {
+  name: string;
+  description?: string;
+  steps?: string[];
+  create_routine?: boolean;
+  schedule_label?: string | null;
+  interval_minutes?: number | null;
+}
+
+export interface TeachTaskResponse {
+  skill: Skill;
+  routine: Routine | null;
+}
+
+export interface MacAppStatus {
+  app_id: string;
+  name: string;
+  connected: boolean;
+  supported: boolean;
+  detail: string;
+}
+
+export interface MacQueryResponse {
+  ok: boolean;
+  app: string;
+  items: string[];
+  detail: string;
+}
+
+export interface UpdatesResponse {
+  server_time: string;
+  updated_bots: Bot[];
+  updated_threads: Thread[];
+  pending_approvals: number;
 }
 
 declare global {
@@ -171,6 +342,7 @@ declare global {
       openNewWindow: (botId?: string) => Promise<boolean>;
       pickFiles: () => Promise<Array<{ name: string; mime: string; size: number; base64: string }>>;
       copyText: (text: string) => Promise<boolean>;
+      notify?: (title: string, body: string) => Promise<boolean>;
       platform: string;
     };
   }

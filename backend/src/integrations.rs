@@ -1,0 +1,1568 @@
+use crate::models::{AppSettings, IntegrationCheck, IntegrationsStatusResponse};
+use serde_json::{json, Value};
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let as_path = Path::new(trimmed);
+    if as_path.components().count() > 1 {
+        if as_path.is_file() {
+            return Some(as_path.to_path_buf());
+        }
+        return None;
+    }
+    if let Ok(path_var) = env::var("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join(trimmed);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_claude_binary(settings: &AppSettings) -> Option<PathBuf> {
+    let custom = settings.claude_cli_path.trim();
+    if !custom.is_empty() {
+        if let Some(p) = find_in_path(custom) {
+            return Some(p);
+        }
+    }
+    if let Some(p) = find_in_path("claude") {
+        return Some(p);
+    }
+    let mut fallbacks = vec![
+        PathBuf::from("/opt/homebrew/bin/claude"),
+        PathBuf::from("/usr/local/bin/claude"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        fallbacks.push(home.join(".local/bin/claude"));
+    }
+    for cand in fallbacks {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub fn resolve_antigravity_cli(settings: &AppSettings) -> Option<PathBuf> {
+    let custom = settings.antigravity_cli_path.trim();
+    let bin_name = if custom.is_empty() { "agy" } else { custom };
+    if let Some(p) = find_in_path(bin_name) {
+        return Some(p);
+    }
+    let mut fallbacks = vec![
+        PathBuf::from("/opt/homebrew/bin/agy"),
+        PathBuf::from("/usr/local/bin/agy"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        fallbacks.push(home.join(".local/bin/agy"));
+        fallbacks.push(home.join(".antigravity/bin/agy"));
+        fallbacks.push(home.join(".gemini/antigravity/bin/agy"));
+    }
+    for cand in fallbacks {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+async fn run_version_check(bin: &Path) -> Result<String, String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let fut = cmd.output();
+    let out = tokio::time::timeout(Duration::from_secs(4), fut)
+        .await
+        .map_err(|_| "Timed out after 4s checking CLI version".to_string())?
+        .map_err(|e| format!("Failed to spawn CLI: {e}"))?;
+    if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let ver = if !stdout.is_empty() { stdout } else { stderr };
+        Ok(ver.lines().next().unwrap_or("ok").trim().to_string())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("CLI exited with status {}", out.status)
+        } else {
+            stderr
+        })
+    }
+}
+
+pub fn is_valid_claude_model(model: &str) -> bool {
+    let m = model.trim().to_lowercase();
+    if m.is_empty() {
+        return false;
+    }
+    m.starts_with("claude") || m == "sonnet" || m == "opus" || m == "haiku"
+}
+
+fn resolve_working_dir(bot_dir: Option<&str>, settings_dir: &str) -> Option<PathBuf> {
+    if let Some(d) = bot_dir {
+        let trimmed = d.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    let trimmed = settings_dir.trim();
+    if !trimmed.is_empty() {
+        let p = PathBuf::from(trimmed);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub async fn check_claude_code(settings: &AppSettings) -> IntegrationCheck {
+    match resolve_claude_binary(settings) {
+        Some(bin) => match run_version_check(&bin).await {
+            Ok(version) => IntegrationCheck {
+                id: "claude_code".to_string(),
+                name: "Claude Code".to_string(),
+                available: true,
+                active_transport: "cli".to_string(),
+                version: Some(version.clone()),
+                detail: format!("Claude Code CLI ready ({})", version),
+                binary_path: Some(bin.to_string_lossy().to_string()),
+            },
+            Err(err) => IntegrationCheck {
+                id: "claude_code".to_string(),
+                name: "Claude Code".to_string(),
+                available: false,
+                active_transport: "none".to_string(),
+                version: None,
+                detail: format!("Found binary at {} but version check failed: {}", bin.display(), err),
+                binary_path: Some(bin.to_string_lossy().to_string()),
+            },
+        },
+        None => IntegrationCheck {
+            id: "claude_code".to_string(),
+            name: "Claude Code".to_string(),
+            available: false,
+            active_transport: "none".to_string(),
+            version: None,
+            detail: "Claude Code CLI not found. Install `claude` or set its path in Settings → Integrations.".to_string(),
+            binary_path: None,
+        },
+    }
+}
+
+pub async fn stream_claude_code(
+    system_prompt: &str,
+    prompt: &str,
+    model: Option<&str>,
+    working_dir: Option<&str>,
+    settings: &AppSettings,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> Result<(), String> {
+    let bin = resolve_claude_binary(settings).ok_or_else(|| {
+        "Claude Code CLI not found. Install `claude` or configure its path in Settings → Integrations.".to_string()
+    })?;
+
+    let mut cmd = Command::new(&bin);
+    cmd.arg("-p")
+        .arg("--output-format")
+        .arg("stream-json")
+        .arg("--verbose")
+        .arg("--include-partial-messages");
+
+    if !system_prompt.trim().is_empty() {
+        cmd.arg("--append-system-prompt").arg(system_prompt);
+    }
+
+    if let Some(m) = model {
+        if is_valid_claude_model(m) {
+            cmd.arg("--model").arg(m.trim());
+        }
+    }
+
+    let perm = settings.claude_permission_mode.trim();
+    if !perm.is_empty() && perm != "default" {
+        cmd.arg("--permission-mode").arg(perm);
+    }
+
+    if let Some(dir) = resolve_working_dir(working_dir, &settings.claude_working_dir) {
+        cmd.current_dir(dir);
+    }
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn Claude Code CLI ({}): {e}", bin.display()))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture Claude Code stdout".to_string())?;
+    let stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut err_buf = String::new();
+        if let Some(se) = stderr {
+            let mut reader = BufReader::new(se).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !err_buf.is_empty() {
+                    err_buf.push('\n');
+                }
+                err_buf.push_str(&line);
+            }
+        }
+        err_buf
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut emitted_via_delta = false;
+    let mut emitted_any = false;
+    let mut error_message: Option<String> = None;
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let msg_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        match msg_type {
+            "stream_event" => {
+                if let Some(text) = v
+                    .get("event")
+                    .and_then(|e| e.get("delta"))
+                    .and_then(|d| d.get("text"))
+                    .and_then(|t| t.as_str())
+                {
+                    if !text.is_empty() {
+                        emitted_via_delta = true;
+                        emitted_any = true;
+                        if tx.send(Ok(text.to_string())).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            "assistant" => {
+                if !emitted_via_delta {
+                    if let Some(content) = v
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_array())
+                    {
+                        for block in content {
+                            if block.get("type").and_then(|t| t.as_str()) == Some("text") {
+                                if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                                    if !text.is_empty() {
+                                        emitted_any = true;
+                                        if tx.send(Ok(text.to_string())).await.is_err() {
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "result" => {
+                let is_error = v.get("is_error").and_then(|b| b.as_bool()).unwrap_or(false);
+                if is_error {
+                    let msg = v
+                        .get("result")
+                        .and_then(|r| r.as_str())
+                        .unwrap_or("Claude Code returned an error")
+                        .to_string();
+                    error_message = Some(msg);
+                } else if !emitted_any {
+                    if let Some(text) = v.get("result").and_then(|r| r.as_str()) {
+                        if !text.is_empty() {
+                            emitted_any = true;
+                            let _ = tx.send(Ok(text.to_string())).await;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("Failed waiting on Claude Code CLI: {e}"))?;
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if let Some(err) = error_message {
+        return Err(err);
+    }
+
+    if !status.success() && !emitted_any {
+        let detail = if !stderr_text.trim().is_empty() {
+            stderr_text.trim().to_string()
+        } else {
+            format!("Claude Code exited with status {}", status)
+        };
+        return Err(detail);
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// Antigravity Integration (4 documented transports: acp, conversation_service, cli, sdk)
+// ============================================================================
+
+async fn send_jsonrpc(stdin: &mut tokio::process::ChildStdin, msg: &Value) -> Result<(), String> {
+    let mut line = serde_json::to_string(msg).map_err(|e| format!("Serialize JSON-RPC: {e}"))?;
+    line.push('\n');
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("Write to ACP stdin failed: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("Flush ACP stdin failed: {e}"))?;
+    Ok(())
+}
+
+fn jsonrpc_id_matches(v: &Value, expected: u64) -> bool {
+    v.get("id").and_then(|id| id.as_u64()) == Some(expected)
+        || v.get("id").and_then(|id| id.as_i64()) == Some(expected as i64)
+}
+
+async fn check_antigravity_acp(settings: &AppSettings) -> Result<IntegrationCheck, String> {
+    let Some(bin) = resolve_antigravity_cli(settings) else {
+        return Err(
+            "Antigravity CLI (`agy`) not found. Install it and run `agy acp --login` to use your subscription."
+                .to_string(),
+        );
+    };
+
+    let mut cmd = Command::new(&bin);
+    cmd.arg("acp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn `agy acp` ({}): {e}", bin.display()))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed to open `agy acp` stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture `agy acp` stdout".to_string())?;
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": { "readTextFile": false, "writeTextFile": false },
+                "terminal": false
+            },
+            "clientInfo": { "name": "clankers", "version": "1.0.0" }
+        }
+    });
+    send_jsonrpc(&mut stdin, &init_req).await?;
+
+    let mut lines = BufReader::new(stdout).lines();
+    let init_resp = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                if jsonrpc_id_matches(&v, 1) {
+                    return Ok(v);
+                }
+            }
+        }
+        Err("`agy acp` closed stdout before replying to initialize. Run `agy acp --login` to authenticate your subscription.".to_string())
+    })
+    .await
+    .map_err(|_| "Timed out waiting for `agy acp` initialize handshake (5s).".to_string())??;
+
+    drop(stdin);
+    let _ = child.kill().await;
+
+    if let Some(err) = init_resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("ACP initialize failed");
+        return Err(format!(
+            "Antigravity ACP error: {msg}. Run `agy acp --login` to authenticate your subscription."
+        ));
+    }
+
+    let version = init_resp
+        .get("result")
+        .and_then(|r| r.get("agentInfo"))
+        .and_then(|a| a.get("version"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| None);
+
+    let version = match version {
+        Some(v) if !v.trim().is_empty() => Some(v),
+        _ => run_version_check(&bin).await.ok(),
+    };
+
+    Ok(IntegrationCheck {
+        id: "antigravity".to_string(),
+        name: "Antigravity".to_string(),
+        available: true,
+        active_transport: "acp".to_string(),
+        version,
+        detail: "Antigravity ACP ready (subscription via agy acp)".to_string(),
+        binary_path: Some(bin.to_string_lossy().to_string()),
+    })
+}
+
+async fn read_acp_response(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    expected_id: u64,
+    timeout: Duration,
+) -> Result<Value, String> {
+    tokio::time::timeout(timeout, async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if jsonrpc_id_matches(&v, expected_id) {
+                return Ok(v);
+            }
+        }
+        Err("Antigravity ACP process ended unexpectedly".to_string())
+    })
+    .await
+    .map_err(|_| format!("Timed out waiting for ACP response (id={expected_id})"))?
+}
+
+fn extract_acp_chunk_texts(content: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(obj) = content.as_object() {
+        let block_type = obj.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+        if block_type == "text" {
+            if let Some(text) = obj.get("text").and_then(|t| t.as_str()) {
+                if !text.is_empty() {
+                    out.push(text.to_string());
+                }
+            }
+        }
+    } else if let Some(arr) = content.as_array() {
+        for item in arr {
+            out.extend(extract_acp_chunk_texts(item));
+        }
+    } else if let Some(s) = content.as_str() {
+        if !s.is_empty() {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+async fn stream_antigravity_acp(
+    system_prompt: &str,
+    prompt: &str,
+    model: Option<&str>,
+    working_dir: Option<&str>,
+    settings: &AppSettings,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> Result<(), String> {
+    let bin = resolve_antigravity_cli(settings).ok_or_else(|| {
+        "Antigravity CLI (`agy`) not found. Install it and run `agy acp --login` to use your subscription."
+            .to_string()
+    })?;
+
+    let cwd = resolve_working_dir(working_dir, &settings.claude_working_dir)
+        .or_else(|| env::current_dir().ok())
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let cwd_str = cwd.to_string_lossy().to_string();
+
+    let mut cmd = Command::new(&bin);
+    cmd.arg("acp")
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn `agy acp` ({}): {e}", bin.display()))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed to open ACP stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture ACP stdout".to_string())?;
+    let stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut err_buf = String::new();
+        if let Some(se) = stderr {
+            let mut reader = BufReader::new(se).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !err_buf.is_empty() {
+                    err_buf.push('\n');
+                }
+                err_buf.push_str(&line);
+            }
+        }
+        err_buf
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+
+    // 1. initialize
+    send_jsonrpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false
+                },
+                "clientInfo": { "name": "clankers", "version": "1.0.0" }
+            }
+        }),
+    )
+    .await?;
+
+    let init_resp = read_acp_response(&mut lines, 1, Duration::from_secs(10)).await?;
+    if let Some(err) = init_resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("ACP initialize failed");
+        return Err(format!("ACP initialize failed: {msg}"));
+    }
+
+    // 2. session/new
+    send_jsonrpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd_str,
+                "mcpServers": []
+            }
+        }),
+    )
+    .await?;
+
+    let session_resp = read_acp_response(&mut lines, 2, Duration::from_secs(15)).await?;
+    if let Some(err) = session_resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("ACP session/new failed");
+        return Err(format!(
+            "ACP session/new failed: {msg}. Ensure you are signed in via `agy acp --login`."
+        ));
+    }
+
+    let session_id = session_resp
+        .get("result")
+        .and_then(|r| r.get("sessionId"))
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| "ACP session/new did not return a sessionId".to_string())?
+        .to_string();
+
+    // 2b. Optional best-effort session/set_model if advertised & requested
+    let desired_model = model
+        .map(|m| m.trim())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| settings.antigravity_model.trim());
+    if !desired_model.is_empty() {
+        let desired_lower = desired_model.to_lowercase();
+        let matched_model_id = session_resp
+            .get("result")
+            .and_then(|r| r.get("models"))
+            .and_then(|m| m.get("availableModels"))
+            .and_then(|a| a.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("modelId").and_then(|id| id.as_str()))
+                    .find(|id| id.eq_ignore_ascii_case(desired_model))
+                    .or_else(|| {
+                        arr.iter()
+                            .filter_map(|item| item.get("modelId").and_then(|id| id.as_str()))
+                            .find(|id| id.to_lowercase().contains(&desired_lower))
+                    })
+                    .map(|s| s.to_string())
+            });
+
+        if let Some(model_id) = matched_model_id {
+            if send_jsonrpc(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/set_model",
+                    "params": {
+                        "sessionId": session_id,
+                        "modelId": model_id
+                    }
+                }),
+            )
+            .await
+            .is_ok()
+            {
+                let _ = read_acp_response(&mut lines, 3, Duration::from_secs(5)).await;
+            }
+        }
+    }
+
+    // 3. session/prompt
+    let full_prompt = if system_prompt.trim().is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{}\n\n{}", system_prompt.trim(), prompt)
+    };
+
+    send_jsonrpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": full_prompt }]
+            }
+        }),
+    )
+    .await?;
+
+    // 4. Stream session/update notifications & respond to agent requests until id=4 completes
+    let mut emitted_any = false;
+    let mut prompt_err: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            prompt_err = Some("Timed out waiting for Antigravity ACP response (180s)".to_string());
+            break;
+        }
+        let next = tokio::time::timeout(remaining, lines.next_line()).await;
+        let line = match next {
+            Ok(Ok(Some(l))) => l,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                prompt_err = Some(format!("ACP stdout read error: {e}"));
+                break;
+            }
+            Err(_) => {
+                prompt_err = Some("Timed out waiting for Antigravity ACP response".to_string());
+                break;
+            }
+        };
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        // Check if this is the final response for session/prompt (id = 4)
+        if jsonrpc_id_matches(&v, 4) && v.get("method").is_none() {
+            if let Some(err) = v.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("ACP session/prompt failed");
+                prompt_err = Some(msg.to_string());
+            }
+            break;
+        }
+
+        let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        if method == "session/update" {
+            if let Some(update) = v.get("params").and_then(|p| p.get("update")) {
+                let kind = update
+                    .get("sessionUpdate")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                if kind == "agent_message_chunk" {
+                    if let Some(content) = update.get("content") {
+                        for text in extract_acp_chunk_texts(content) {
+                            emitted_any = true;
+                            if tx.send(Ok(text)).await.is_err() {
+                                drop(stdin);
+                                let _ = child.kill().await;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Agent-initiated JSON-RPC request (has both `id` and `method`)
+        if let Some(req_id) = v.get("id") {
+            if !method.is_empty() {
+                if method == "session/request_permission" {
+                    let auto_approve = settings.execution_mode == "Auto-approve safe tasks";
+                    let outcome = if auto_approve {
+                        let options = v
+                            .get("params")
+                            .and_then(|p| p.get("options"))
+                            .and_then(|o| o.as_array());
+                        let opt_id = options.and_then(|arr| {
+                            arr.iter()
+                                .find(|o| {
+                                    o.get("kind")
+                                        .and_then(|k| k.as_str())
+                                        .map(|k| k.starts_with("allow"))
+                                        .unwrap_or(false)
+                                })
+                                .or_else(|| arr.first())
+                                .and_then(|o| o.get("optionId").and_then(|id| id.as_str()))
+                        });
+                        if let Some(id) = opt_id {
+                            json!({ "outcome": "selected", "optionId": id })
+                        } else {
+                            json!({ "outcome": "cancelled" })
+                        }
+                    } else {
+                        json!({ "outcome": "cancelled" })
+                    };
+                    let _ = send_jsonrpc(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "outcome": outcome }
+                        }),
+                    )
+                    .await;
+                } else {
+                    let _ = send_jsonrpc(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": { "code": -32601, "message": "Method not supported by client" }
+                        }),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    drop(stdin);
+    let _ = child.kill().await;
+    let status = child.wait().await.ok();
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if let Some(err) = prompt_err {
+        return Err(err);
+    }
+
+    if !emitted_any {
+        if let Some(st) = status {
+            if !st.success() && !stderr_text.trim().is_empty() {
+                return Err(stderr_text.trim().to_string());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn effective_antigravity_service(settings: &AppSettings) -> Option<(String, String)> {
+    let addr = if !settings.antigravity_address.trim().is_empty() {
+        settings.antigravity_address.trim().to_string()
+    } else {
+        env::var("ANTIGRAVITY_LS_ADDRESS").unwrap_or_default().trim().to_string()
+    };
+    let token = if !settings.antigravity_token.trim().is_empty() {
+        settings.antigravity_token.trim().to_string()
+    } else {
+        env::var("ANTIGRAVITY_CSRF_TOKEN").unwrap_or_default().trim().to_string()
+    };
+    if addr.is_empty() || token.is_empty() {
+        None
+    } else {
+        Some((addr, token))
+    }
+}
+
+fn format_service_base_url(addr: &str) -> String {
+    let trimmed = addr.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{}", trimmed)
+    }
+}
+
+async fn check_antigravity_service(settings: &AppSettings) -> Result<IntegrationCheck, String> {
+    let Some((addr, token)) = effective_antigravity_service(settings) else {
+        return Err("Antigravity ConversationService address/token not configured.".to_string());
+    };
+    let base = format_service_base_url(&addr);
+    let url = format!("{}/product.v1.ConversationService/ListConversations", base);
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header("x-antigravity-csrf-token", &token)
+        .json(&json!({ "pageSize": 1, "includeArchived": false }))
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .map_err(|e| format!("ConversationService unreachable at {addr}: {e}"))?;
+
+    if resp.status().is_success() {
+        Ok(IntegrationCheck {
+            id: "antigravity".to_string(),
+            name: "Antigravity".to_string(),
+            available: true,
+            active_transport: "conversation_service".to_string(),
+            version: None,
+            detail: format!("Connected to Antigravity ConversationService at {}", addr),
+            binary_path: None,
+        })
+    } else {
+        Err(format!("ConversationService returned HTTP {}", resp.status()))
+    }
+}
+
+async fn check_antigravity_cli(settings: &AppSettings) -> Result<IntegrationCheck, String> {
+    let Some(bin) = resolve_antigravity_cli(settings) else {
+        return Err("Antigravity CLI (`agy`) not found in PATH.".to_string());
+    };
+    let version = run_version_check(&bin).await?;
+    Ok(IntegrationCheck {
+        id: "antigravity".to_string(),
+        name: "Antigravity".to_string(),
+        available: true,
+        active_transport: "cli".to_string(),
+        version: Some(version.clone()),
+        detail: format!("Antigravity CLI ready ({})", version),
+        binary_path: Some(bin.to_string_lossy().to_string()),
+    })
+}
+
+async fn check_antigravity_sdk() -> Result<IntegrationCheck, String> {
+    let mut cmd = Command::new("python3");
+    cmd.args(["-c", "import google.antigravity; print(getattr(google.antigravity, '__version__', 'installed'))"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let out = tokio::time::timeout(Duration::from_secs(4), cmd.output())
+        .await
+        .map_err(|_| "Timed out checking Python Antigravity SDK".to_string())?
+        .map_err(|e| format!("Failed to invoke python3: {e}"))?;
+
+    if out.status.success() {
+        let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(IntegrationCheck {
+            id: "antigravity".to_string(),
+            name: "Antigravity".to_string(),
+            available: true,
+            active_transport: "sdk".to_string(),
+            version: if ver.is_empty() { None } else { Some(ver.clone()) },
+            detail: format!("Antigravity Python SDK available ({})", if ver.is_empty() { "installed" } else { &ver }),
+            binary_path: find_in_path("python3").map(|p| p.to_string_lossy().to_string()),
+        })
+    } else {
+        Err("Python `google.antigravity` SDK not installed.".to_string())
+    }
+}
+
+pub async fn check_antigravity(settings: &AppSettings) -> IntegrationCheck {
+    let mode = settings.antigravity_mode.trim();
+    match mode {
+        "acp" => match check_antigravity_acp(settings).await {
+            Ok(c) => c,
+            Err(detail) => IntegrationCheck {
+                id: "antigravity".to_string(),
+                name: "Antigravity".to_string(),
+                available: false,
+                active_transport: "none".to_string(),
+                version: None,
+                detail,
+                binary_path: None,
+            },
+        },
+        "conversation_service" => match check_antigravity_service(settings).await {
+            Ok(c) => c,
+            Err(detail) => IntegrationCheck {
+                id: "antigravity".to_string(),
+                name: "Antigravity".to_string(),
+                available: false,
+                active_transport: "none".to_string(),
+                version: None,
+                detail,
+                binary_path: None,
+            },
+        },
+        "cli" => match check_antigravity_cli(settings).await {
+            Ok(c) => c,
+            Err(detail) => IntegrationCheck {
+                id: "antigravity".to_string(),
+                name: "Antigravity".to_string(),
+                available: false,
+                active_transport: "none".to_string(),
+                version: None,
+                detail,
+                binary_path: None,
+            },
+        },
+        "sdk" => match check_antigravity_sdk().await {
+            Ok(c) => c,
+            Err(detail) => IntegrationCheck {
+                id: "antigravity".to_string(),
+                name: "Antigravity".to_string(),
+                available: false,
+                active_transport: "none".to_string(),
+                version: None,
+                detail,
+                binary_path: None,
+            },
+        },
+        _ => {
+            // "auto": prefer ACP (subscription) -> conversation_service -> cli -> sdk
+            if let Ok(c) = check_antigravity_acp(settings).await {
+                return c;
+            }
+            if let Ok(c) = check_antigravity_service(settings).await {
+                return c;
+            }
+            if let Ok(c) = check_antigravity_cli(settings).await {
+                return c;
+            }
+            if let Ok(c) = check_antigravity_sdk().await {
+                return c;
+            }
+            IntegrationCheck {
+                id: "antigravity".to_string(),
+                name: "Antigravity".to_string(),
+                available: false,
+                active_transport: "none".to_string(),
+                version: None,
+                detail: "No Antigravity transport detected. Install `agy` and run `agy acp --login` for subscription ACP, or configure ConversationService / Python SDK.".to_string(),
+                binary_path: None,
+            }
+        }
+    }
+}
+
+fn extract_transcript_assistant_text(conv_id: &str) -> Option<String> {
+    let home = dirs::home_dir()?;
+    let path = home
+        .join(".gemini/antigravity/brain")
+        .join(conv_id)
+        .join(".system_generated/logs/transcript.jsonl");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut last_assistant: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let role = v
+            .get("role")
+            .or_else(|| v.get("sender"))
+            .and_then(|r| r.as_str())
+            .unwrap_or("");
+        if role == "assistant" || role == "model" {
+            if let Some(text) = v
+                .get("content")
+                .or_else(|| v.get("text"))
+                .and_then(|t| t.as_str())
+            {
+                if !text.trim().is_empty() {
+                    last_assistant = Some(text.trim().to_string());
+                }
+            }
+        }
+    }
+    last_assistant
+}
+
+async fn stream_antigravity_service(
+    system_prompt: &str,
+    prompt: &str,
+    model: Option<&str>,
+    settings: &AppSettings,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> Result<(), String> {
+    let (addr, token) = effective_antigravity_service(settings)
+        .ok_or_else(|| "Antigravity ConversationService is not configured.".to_string())?;
+    let base = format_service_base_url(&addr);
+    let client = reqwest::Client::new();
+
+    let combined_prompt = if system_prompt.trim().is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{}\n\n{}", system_prompt.trim(), prompt)
+    };
+
+    let selected_model = model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| settings.antigravity_model.as_str());
+
+    let mut body = json!({
+        "title": "Clankers Task",
+        "model": selected_model,
+        "tags": ["clankers"],
+        "prompt": [{ "text": combined_prompt }]
+    });
+    if let Ok(project_id) = env::var("ANTIGRAVITY_PROJECT_ID") {
+        let pid = project_id.trim();
+        if !pid.is_empty() {
+            body["projectId"] = json!(pid);
+        }
+    }
+
+    let create_url = format!("{}/product.v1.ConversationService/CreateConversation", base);
+    let resp = client
+        .post(&create_url)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header("x-antigravity-csrf-token", &token)
+        .json(&body)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("Antigravity CreateConversation failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("Antigravity CreateConversation returned {status}: {text}"));
+    }
+
+    let created: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid CreateConversation response: {e}"))?;
+    let conv_id = created
+        .get("conversationId")
+        .or_else(|| created.get("id"))
+        .or_else(|| created.get("conversation").and_then(|c| c.get("id")))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Antigravity did not return a conversation ID".to_string())?
+        .to_string();
+
+    let _ = tx
+        .send(Ok(format!("_Dispatched to Antigravity (`{}`)..._\n\n", conv_id)))
+        .await;
+
+    let get_url = format!("{}/product.v1.ConversationService/GetConversation", base);
+    let mut final_summary: Option<String> = None;
+
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let poll = client
+            .post(&get_url)
+            .header("Content-Type", "application/json")
+            .header("Connect-Protocol-Version", "1")
+            .header("x-antigravity-csrf-token", &token)
+            .json(&json!({ "conversationId": conv_id }))
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await;
+
+        if let Ok(r) = poll {
+            if r.status().is_success() {
+                if let Ok(state) = r.json::<Value>().await {
+                    let run_state = state
+                        .get("runState")
+                        .or_else(|| state.get("state").and_then(|s| s.get("runState")))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    if let Some(summary) = state
+                        .get("summary")
+                        .or_else(|| state.get("state").and_then(|s| s.get("summary")))
+                        .and_then(|s| s.as_str())
+                    {
+                        if !summary.trim().is_empty() {
+                            final_summary = Some(summary.trim().to_string());
+                        }
+                    }
+                    if run_state == "RUN_STATE_IDLE" {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let answer = extract_transcript_assistant_text(&conv_id)
+        .or(final_summary)
+        .unwrap_or_else(|| format!("Antigravity conversation `{}` completed.", conv_id));
+
+    for word in answer.split_inclusive(' ') {
+        if tx.send(Ok(word.to_string())).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn stream_antigravity_cli(
+    system_prompt: &str,
+    prompt: &str,
+    working_dir: Option<&str>,
+    settings: &AppSettings,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> Result<(), String> {
+    let bin = resolve_antigravity_cli(settings)
+        .ok_or_else(|| "Antigravity CLI (`agy`) not found.".to_string())?;
+
+    let full_prompt = if system_prompt.trim().is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{}\n\n{}", system_prompt.trim(), prompt)
+    };
+
+    let mut cmd = Command::new(&bin);
+    cmd.arg("-p").arg(&full_prompt);
+    if let Some(dir) = resolve_working_dir(working_dir, &settings.claude_working_dir) {
+        cmd.current_dir(dir);
+    }
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn Antigravity CLI: {e}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture Antigravity CLI stdout".to_string())?;
+    let mut lines = BufReader::new(stdout).lines();
+    let mut emitted_any = false;
+
+    while let Ok(Some(line)) = lines.next_line().await {
+        emitted_any = true;
+        if tx.send(Ok(format!("{line}\n"))).await.is_err() {
+            return Ok(());
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("Failed waiting on Antigravity CLI: {e}"))?;
+    if !status.success() && !emitted_any {
+        return Err(format!("Antigravity CLI exited with status {}", status));
+    }
+    Ok(())
+}
+
+async fn stream_antigravity_sdk(
+    system_prompt: &str,
+    prompt: &str,
+    model: Option<&str>,
+    settings: &AppSettings,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> Result<(), String> {
+    let script = r#"
+import asyncio, os, sys
+from google.antigravity import Agent
+
+async def main():
+    prompt = sys.stdin.read()
+    model = os.environ.get("AGY_MODEL", "flash")
+    agent = Agent(model=model)
+    result = await agent.run(prompt)
+    text = getattr(result, "text", None) or str(result)
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+asyncio.run(main())
+"#;
+
+    let full_prompt = if system_prompt.trim().is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{}\n\n{}", system_prompt.trim(), prompt)
+    };
+
+    let selected_model = model
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| settings.antigravity_model.as_str());
+
+    let mut cmd = Command::new("python3");
+    cmd.arg("-c")
+        .arg(script)
+        .env("AGY_MODEL", selected_model)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn Python Antigravity SDK bridge: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(full_prompt.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture SDK stdout".to_string())?;
+    let mut lines = BufReader::new(stdout).lines();
+    let mut emitted_any = false;
+    while let Ok(Some(line)) = lines.next_line().await {
+        emitted_any = true;
+        if tx.send(Ok(format!("{line}\n"))).await.is_err() {
+            return Ok(());
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("Failed waiting on Antigravity SDK bridge: {e}"))?;
+    if !status.success() && !emitted_any {
+        return Err(format!("Antigravity SDK bridge exited with status {}", status));
+    }
+    Ok(())
+}
+
+pub async fn stream_antigravity(
+    system_prompt: &str,
+    prompt: &str,
+    model: Option<&str>,
+    working_dir: Option<&str>,
+    settings: &AppSettings,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> Result<(), String> {
+    let check = check_antigravity(settings).await;
+    let res = match check.active_transport.as_str() {
+        "acp" => stream_antigravity_acp(system_prompt, prompt, model, working_dir, settings, tx).await,
+        "conversation_service" => {
+            stream_antigravity_service(system_prompt, prompt, model, settings, tx).await
+        }
+        "cli" => stream_antigravity_cli(system_prompt, prompt, working_dir, settings, tx).await,
+        "sdk" => stream_antigravity_sdk(system_prompt, prompt, model, settings, tx).await,
+        _ => {
+            // Concise setup hint + helpful local fallback reply so threads never break
+            let snippet: String = prompt.trim().chars().take(160).collect();
+            let fallback = format!(
+                "I'm **Antigravity** (running in local fallback mode because no Antigravity transport is connected yet).\n\n\
+                 **Setup hint:** Install `agy` and run `agy acp --login` to use your subscription via **ACP**, or switch transport mode in **Settings → AI Models & Integrations**.\n\n\
+                 In the meantime, I've captured your request (\"{}\") and can help structure next steps, research questions, and workspace handoffs.",
+                snippet
+            );
+            for word in fallback.split_inclusive(' ') {
+                if tx.send(Ok(word.to_string())).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+            return Ok(());
+        }
+    };
+
+    if let Err(err) = res {
+        let fallback = format!(
+            "Antigravity transport (`{}`) hit an error: `{}`.\n\n\
+             Verify your connection in **Settings → Integrations**, or continue collaborating here while I stay in fallback mode.",
+            check.active_transport, err
+        );
+        for word in fallback.split_inclusive(' ') {
+            if tx.send(Ok(word.to_string())).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(14)).await;
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Anthropic API Integration Check
+// ============================================================================
+
+pub fn check_anthropic(settings: &AppSettings) -> IntegrationCheck {
+    let has_settings_key =
+        settings.provider == "anthropic" && !settings.api_key.trim().is_empty();
+    let has_env_key = env::var("ANTHROPIC_API_KEY")
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false);
+    let available = has_settings_key || has_env_key;
+    let detail = if has_settings_key {
+        "Anthropic API key configured in Settings.".to_string()
+    } else if has_env_key {
+        "Anthropic API key detected via ANTHROPIC_API_KEY environment variable.".to_string()
+    } else {
+        "No Anthropic API key configured. Add one in Settings → AI Models or set ANTHROPIC_API_KEY.".to_string()
+    };
+
+    IntegrationCheck {
+        id: "anthropic".to_string(),
+        name: "Anthropic API".to_string(),
+        available,
+        active_transport: if available {
+            "https".to_string()
+        } else {
+            "none".to_string()
+        },
+        version: None,
+        detail,
+        binary_path: None,
+    }
+}
+
+pub async fn check_all_integrations(settings: &AppSettings) -> IntegrationsStatusResponse {
+    let (claude_code, antigravity) = tokio::join!(
+        check_claude_code(settings),
+        check_antigravity(settings),
+    );
+    let anthropic = check_anthropic(settings);
+    IntegrationsStatusResponse {
+        claude_code,
+        anthropic,
+        antigravity,
+    }
+}
+
+pub async fn test_integration(
+    settings: &AppSettings,
+    integration: &str,
+) -> Result<IntegrationCheck, String> {
+    match integration.trim() {
+        "claude_code" => Ok(check_claude_code(settings).await),
+        "antigravity" => Ok(check_antigravity(settings).await),
+        "anthropic" => Ok(check_anthropic(settings)),
+        other => Err(format!("Unknown integration: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_check_all_integrations_returns_valid_checks() {
+        let mut settings = AppSettings::default();
+        settings.claude_cli_path = "/nonexistent/path/to/claude".to_string();
+        settings.antigravity_mode = "conversation_service".to_string();
+        settings.antigravity_address = "127.0.0.1:1".to_string();
+        settings.antigravity_token = "test-invalid-token".to_string();
+
+        let status = check_all_integrations(&settings).await;
+        assert_eq!(status.claude_code.id, "claude_code");
+        assert_eq!(status.anthropic.id, "anthropic");
+        assert_eq!(status.antigravity.id, "antigravity");
+        assert!(!status.antigravity.available);
+        assert_eq!(status.antigravity.active_transport, "none");
+    }
+
+    #[test]
+    fn test_valid_claude_model() {
+        assert!(is_valid_claude_model("claude-sonnet-4-6"));
+        assert!(is_valid_claude_model("sonnet"));
+        assert!(is_valid_claude_model("opus"));
+        assert!(!is_valid_claude_model("grok-3-mini"));
+        assert!(!is_valid_claude_model(""));
+    }
+
+    #[tokio::test]
+    async fn test_antigravity_acp_handshake_and_streaming() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script_path = std::env::temp_dir().join(format!(
+            "mock-agy-acp-{}.py",
+            uuid::Uuid::new_v4()
+        ));
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+if len(sys.argv) > 1 and sys.argv[1] == "--version":
+    print("agy 0.9.0-mock")
+    sys.exit(0)
+
+if len(sys.argv) < 2 or sys.argv[1] != "acp":
+    sys.stderr.write("expected acp subcommand\n")
+    sys.exit(2)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "antigravity-mock", "version": "0.9.0-mock"}
+            }
+        })
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "sess_mock_123",
+                "models": {
+                    "availableModels": [
+                        {"modelId": "gemini-flash"},
+                        {"modelId": "gemini-pro"}
+                    ]
+                }
+            }
+        })
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess_mock_123",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Hello from "}
+                }
+            }
+        })
+        # Also test agent-initiated permission callback doesn't deadlock
+        send({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "sess_mock_123",
+                "options": [
+                    {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+                    {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}
+                ]
+            }
+        })
+        # Wait for client's permission reply
+        perm_line = sys.stdin.readline()
+        perm_resp = json.loads(perm_line)
+        assert perm_resp.get("id") == 99
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess_mock_123",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Antigravity ACP!"}
+                }
+            }
+        })
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"stopReason": "end_turn"}
+        })
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.antigravity_mode = "acp".to_string();
+        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
+        settings.execution_mode = "Auto-approve safe tasks".to_string();
+
+        let check = check_antigravity(&settings).await;
+        assert!(check.available, "expected ACP check available, got: {:?}", check);
+        assert_eq!(check.active_transport, "acp");
+        assert_eq!(check.version.as_deref(), Some("0.9.0-mock"));
+
+        let (tx, mut rx) = mpsc::channel(16);
+        stream_antigravity_acp("Be concise", "Say hello", Some("flash"), None, &settings, &tx)
+            .await
+            .unwrap();
+        drop(tx);
+
+        let mut full = String::new();
+        while let Some(chunk) = rx.recv().await {
+            full.push_str(&chunk.unwrap());
+        }
+        assert_eq!(full, "Hello from Antigravity ACP!");
+
+        let _ = std::fs::remove_file(&script_path);
+    }
+}

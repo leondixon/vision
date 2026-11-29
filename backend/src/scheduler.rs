@@ -24,6 +24,7 @@ pub async fn run_routine_now(db: &Database, routine_id: &str) -> Result<(Message
         reactions: vec![],
         request_id: "routine".into(),
         created_at: Utc::now().to_rfc3339(),
+        thread_ref: None,
     });
 
     let reply = llm::generate_complete_reply(bot.clone(), history, skills, settings).await?;

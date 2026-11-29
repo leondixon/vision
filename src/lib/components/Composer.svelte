@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { onDestroy, untrack } from 'svelte';
   import { Plus, Paperclip, Disc, Mic, ArrowUp, X, FileText } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
-  import { getSwatch } from '../colors';
+  import { getEffectiveSwatch } from '../colors';
   import { resolveAttachmentUrl } from '../api';
 
   let text = $state('');
@@ -9,8 +10,12 @@
   let recording = $state(false);
   let textareaEl: HTMLTextAreaElement | undefined = $state();
 
+  let recognition: any = null;
+  let dictationBaseText = '';
+  let lastDictationTrigger = 0;
+
   const bot = $derived(store.activeBot);
-  const swatch = $derived(getSwatch(bot?.color || '#fc2c3e'));
+  const swatch = $derived(getEffectiveSwatch(bot?.color || '#fc2c3e', store.settings.accent));
   const hasContent = $derived(text.trim().length > 0 || store.pendingAttachments.length > 0);
   const placeholder = $derived(
     store.hasOpenCard
@@ -18,14 +23,134 @@
       : `Message ${bot?.name || 'Bot'}`
   );
 
+  function resolveSpeechLang(lang?: string | null): string {
+    const raw = (lang || '').trim();
+    if (!raw || raw.toLowerCase() === 'follow system' || raw.toLowerCase() === 'auto') {
+      return typeof navigator !== 'undefined' && navigator.language ? navigator.language : 'en-US';
+    }
+    const map: Record<string, string> = {
+      english: 'en-US',
+      'english (us)': 'en-US',
+      'english (uk)': 'en-GB',
+      spanish: 'es-ES',
+      french: 'fr-FR',
+      german: 'de-DE',
+      italian: 'it-IT',
+      portuguese: 'pt-BR',
+      japanese: 'ja-JP',
+      chinese: 'zh-CN',
+      korean: 'ko-KR'
+    };
+    return map[raw.toLowerCase()] || raw;
+  }
+
   function autoResize() {
     if (!textareaEl) return;
     textareaEl.style.height = 'auto';
     textareaEl.style.height = Math.min(textareaEl.scrollHeight, 150) + 'px';
   }
 
+  function stopDictation() {
+    if (recognition) {
+      const rec = recognition;
+      recognition = null;
+      try {
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+        rec.stop();
+      } catch {
+        // ignore stop errors
+      }
+    }
+    recording = false;
+  }
+
+  function startDictation() {
+    const SpeechRec =
+      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRec) {
+      store.showToast('Voice dictation requires SpeechRecognition support');
+      return;
+    }
+
+    stopDictation();
+
+    const rec = new SpeechRec();
+    rec.continuous = false;
+    rec.interimResults = true;
+    const preferredLang =
+      bot?.language && bot.language.toLowerCase() !== 'follow system'
+        ? bot.language
+        : store.settings.language;
+    rec.lang = resolveSpeechLang(preferredLang);
+
+    const existing = text;
+    dictationBaseText =
+      existing.length > 0 && !/\s$/.test(existing) ? `${existing} ` : existing;
+
+    rec.onresult = (event: any) => {
+      let transcript = '';
+      for (let i = 0; i < event.results.length; i++) {
+        const res = event.results[i];
+        if (res && res[0]?.transcript) {
+          transcript += res[0].transcript;
+        }
+      }
+      text = dictationBaseText + transcript;
+      requestAnimationFrame(autoResize);
+    };
+
+    rec.onerror = (event: any) => {
+      const code = event?.error;
+      if (code && code !== 'aborted' && code !== 'no-speech') {
+        store.showToast(`Dictation error: ${code}`);
+      }
+      recording = false;
+      recognition = null;
+    };
+
+    rec.onend = () => {
+      recording = false;
+      recognition = null;
+    };
+
+    try {
+      recognition = rec;
+      recording = true;
+      rec.start();
+    } catch {
+      recording = false;
+      recognition = null;
+      store.showToast('Could not start voice dictation');
+    }
+  }
+
+  function toggleDictation() {
+    if (recording) {
+      stopDictation();
+    } else {
+      startDictation();
+    }
+  }
+
+  $effect(() => {
+    const count = store.dictationTriggerCount;
+    if (count > 0 && count !== lastDictationTrigger) {
+      lastDictationTrigger = count;
+      if (store.activeView === 'bot') {
+        untrack(() => toggleDictation());
+      }
+    }
+  });
+
+  onDestroy(() => {
+    stopDictation();
+  });
+
   async function submit() {
     if (!hasContent || store.thinkingBotId === bot?.id) return;
+    stopDictation();
     const payload = text;
     text = '';
     if (textareaEl) textareaEl.style.height = 'auto';
@@ -46,15 +171,11 @@
     }
   }
 
-  function toggleDictation() {
-    recording = !recording;
-    if (recording) {
-      store.showToast('Listening via ' + store.settings.microphone);
-      setTimeout(() => {
-        if (recording) {
-          recording = false;
-        }
-      }, 4000);
+  function handlePaste(e: ClipboardEvent) {
+    const files = e.clipboardData?.files;
+    if (files && files.length > 0) {
+      e.preventDefault();
+      store.uploadDroppedFiles(files, 'bot');
     }
   }
 </script>
@@ -125,8 +246,7 @@
             class="cmenu-item"
             onclick={() => {
               plusOpen = false;
-              store.botSettingsTab = 'knowledge';
-              store.botSettingsOpen = true;
+              store.teachTaskOpen = true;
             }}
           >
             <Disc size={15} color="#f04d58" />
@@ -145,13 +265,15 @@
       spellcheck={store.settings.spellcheck}
       oninput={autoResize}
       onkeydown={handleKeydown}
+      onpaste={handlePaste}
     ></textarea>
 
     <div class="composer-right">
       <button
         class="mic-btn"
         class:recording
-        title="Dictate"
+        title={recording ? 'Stop dictation (⌘D)' : 'Dictate (⌘D)'}
+        aria-label={recording ? 'Stop dictation' : 'Dictate'}
         onclick={toggleDictation}
       >
         <Mic size={16} strokeWidth={1.9} />
@@ -386,8 +508,18 @@
   }
 
   .mic-btn.recording {
-    background: rgba(240, 77, 88, 0.22);
+    background: rgba(240, 77, 88, 0.24);
     color: #ff5b66;
+    animation: mic-pulse 1.3s ease-in-out infinite;
+  }
+
+  @keyframes mic-pulse {
+    0%, 100% {
+      box-shadow: 0 0 0 0 rgba(240, 77, 88, 0.45);
+    }
+    50% {
+      box-shadow: 0 0 0 6px rgba(240, 77, 88, 0);
+    }
   }
 
   .action-circle {

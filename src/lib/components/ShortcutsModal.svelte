@@ -5,6 +5,9 @@
   const shortcuts = [
     ['Search Bots, chats, settings', '⌘ K'],
     ['Create new Bot', '⌘ N'],
+    ['New Thread', '⌘ ⇧ N'],
+    ['Team Bots & Templates', '⌘ T'],
+    ['Dictate message', '⌘ D'],
     ['Open Settings', '⌘ ,'],
     ['Toggle Bot inspector drawer', '⌘ I'],
     ['Send message', 'Enter'],

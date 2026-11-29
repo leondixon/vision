@@ -2,12 +2,24 @@ import type {
   AppSettings,
   Attachment,
   Bot,
+  BotMember,
+  ComputerLog,
+  ComputerStateResponse,
   Connector,
+  IntegrationCheck,
+  IntegrationsStatusResponse,
   LibraryResponse,
+  MacAppStatus,
+  MacQueryResponse,
   Message,
   Routine,
   SearchResults,
   Skill,
+  TeachTaskReq,
+  TeachTaskResponse,
+  Thread,
+  ThreadMessage,
+  UpdatesResponse,
   VaultEntry
 } from './types';
 
@@ -45,9 +57,19 @@ async function jsonFetch<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  listBots: () => jsonFetch<Bot[]>('/api/bots'),
-  createBot: (body: { name: string; shape: string; color: string; description?: string; system_prompt?: string }) =>
-    jsonFetch<Bot>('/api/bots', { method: 'POST', body: JSON.stringify(body) }),
+  listBots: (includeHidden = false) =>
+    jsonFetch<Bot[]>(includeHidden ? '/api/bots?include_hidden=true' : '/api/bots'),
+  createBot: (body: {
+    name: string;
+    shape: string;
+    color: string;
+    description?: string;
+    system_prompt?: string;
+    role?: string;
+    provider?: string | null;
+    model?: string | null;
+    working_dir?: string | null;
+  }) => jsonFetch<Bot>('/api/bots', { method: 'POST', body: JSON.stringify(body) }),
   updateBot: (id: string, body: Record<string, unknown>) =>
     jsonFetch<Bot>(`/api/bots/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteBot: (id: string) =>
@@ -112,7 +134,106 @@ export const api = {
   testProvider: () =>
     jsonFetch<{ ok: boolean; message: string }>('/api/settings/test-provider', { method: 'POST' }),
 
+  getIntegrationsStatus: () => jsonFetch<IntegrationsStatusResponse>('/api/integrations/status'),
+  testIntegration: (integration: 'claude_code' | 'antigravity' | 'anthropic') =>
+    jsonFetch<{ ok: boolean; message: string; check: IntegrationCheck }>('/api/integrations/test', {
+      method: 'POST',
+      body: JSON.stringify({ integration })
+    }),
+
+  listThreads: () => jsonFetch<Thread[]>('/api/threads'),
+  getThread: (id: string) => jsonFetch<Thread>(`/api/threads/${id}`),
+  createThread: (body: {
+    title: string;
+    slug?: string;
+    topic?: string;
+    participant_ids: string[];
+    created_by_bot_id?: string | null;
+    origin_message_id?: string | null;
+    initial_message?: string;
+  }) => jsonFetch<Thread>('/api/threads', { method: 'POST', body: JSON.stringify(body) }),
+  updateThread: (id: string, body: Record<string, unknown>) =>
+    jsonFetch<Thread>(`/api/threads/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteThread: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/threads/${id}`, { method: 'DELETE' }),
+  addThreadParticipant: (threadId: string, bot_id: string, is_lead = false) =>
+    jsonFetch<{ thread: Thread; system_message: ThreadMessage }>(
+      `/api/threads/${threadId}/participants`,
+      { method: 'POST', body: JSON.stringify({ bot_id, is_lead }) }
+    ),
+  removeThreadParticipant: (threadId: string, botId: string) =>
+    jsonFetch<{ thread: Thread; system_message: ThreadMessage }>(
+      `/api/threads/${threadId}/participants/${botId}`,
+      { method: 'DELETE' }
+    ),
+  listThreadMessages: (threadId: string) =>
+    jsonFetch<ThreadMessage[]>(`/api/threads/${threadId}/messages`),
+  uploadThreadAttachment: (
+    threadId: string,
+    file: { name: string; mime: string; base64: string; source?: string }
+  ) =>
+    jsonFetch<Attachment>(`/api/threads/${threadId}/attachments`, {
+      method: 'POST',
+      body: JSON.stringify(file)
+    }),
+  summarizeThread: (threadId: string) =>
+    jsonFetch<{ message: ThreadMessage; thread: Thread }>(`/api/threads/${threadId}/summarize`, {
+      method: 'POST'
+    }),
+  toggleThreadReaction: (msgId: string, emoji: string) =>
+    jsonFetch<ThreadMessage>(`/api/thread-messages/${msgId}/reactions`, {
+      method: 'POST',
+      body: JSON.stringify({ emoji })
+    }),
+
   search: (q: string) => jsonFetch<SearchResults>(`/api/search?q=${encodeURIComponent(q)}`),
+
+  getComputerState: (botId: string) =>
+    jsonFetch<ComputerStateResponse>(`/api/bots/${botId}/computer`),
+  execComputer: (botId: string, body: { command: string; working_dir?: string }) =>
+    jsonFetch<{ log: ComputerLog; requires_approval: boolean; bot: Bot }>(
+      `/api/bots/${botId}/computer/exec`,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+  approveComputerLog: (botId: string, logId: string) =>
+    jsonFetch<{ log: ComputerLog; bot: Bot }>(
+      `/api/bots/${botId}/computer/logs/${logId}/approve`,
+      { method: 'POST' }
+    ),
+  rejectComputerLog: (botId: string, logId: string) =>
+    jsonFetch<{ log: ComputerLog }>(
+      `/api/bots/${botId}/computer/logs/${logId}/reject`,
+      { method: 'POST' }
+    ),
+
+  listBotMembers: (botId: string) => jsonFetch<BotMember[]>(`/api/bots/${botId}/members`),
+  addBotMember: (botId: string, body: { name: string; email?: string; role?: string }) =>
+    jsonFetch<BotMember>(`/api/bots/${botId}/members`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  deleteBotMember: (botId: string, memberId: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/bots/${botId}/members/${memberId}`, {
+      method: 'DELETE'
+    }),
+
+  teachTask: (botId: string, body: TeachTaskReq) =>
+    jsonFetch<TeachTaskResponse>(`/api/bots/${botId}/teach`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+
+  getMacStatus: () => jsonFetch<MacAppStatus[]>('/api/macos/status'),
+  queryMacApp: (body: { app: string; query?: string }) =>
+    jsonFetch<MacQueryResponse>('/api/macos/query', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+
+  getUpdates: (since?: string) =>
+    jsonFetch<UpdatesResponse>(
+      since ? `/api/events/updates?since=${encodeURIComponent(since)}` : '/api/events/updates'
+    ),
 
   async streamSse(
     path: string,

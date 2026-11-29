@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { Smile, Reply, MoreHorizontal, Copy, FileText } from 'lucide-svelte';
+  import { Smile, Reply, MoreHorizontal, Copy, FileText, Hash, ArrowRight, RefreshCw } from 'lucide-svelte';
+  import BotAvatar from './BotAvatar.svelte';
   import { renderMarkdown } from '../markdown';
   import { resolveAttachmentUrl } from '../api';
-  import { getSwatch } from '../colors';
+  import { getEffectiveSwatch } from '../colors';
   import { store } from '../stores/app.svelte';
   import type { Message } from '../types';
 
@@ -10,16 +11,35 @@
     message: Message;
     botColor: string;
     replySource?: Message | null;
+    isChiefOfStaff?: boolean;
   }
 
-  let { message, botColor, replySource = null }: Props = $props();
+  let { message, botColor, replySource = null, isChiefOfStaff = false }: Props = $props();
 
   let menuPos = $state<{ x: number; y: number } | null>(null);
   const quickEmojis = ['👍', '👎', '❤️', '😂', '🎉'];
 
-  const swatch = $derived(getSwatch(botColor));
+  const swatch = $derived(getEffectiveSwatch(botColor, store.settings.accent));
   const isUser = $derived(message.role === 'user');
   const html = $derived(renderMarkdown(message.content));
+
+  const threadRefParticipants = $derived.by(() => {
+    const ref = message.thread_ref;
+    if (!ref) return [];
+    const liveThread = store.threads.find((t) => t.id === ref.thread_id);
+    if (liveThread && liveThread.participants.length > 0) {
+      return liveThread.participants.map((p) => ({
+        id: p.bot_id,
+        name: p.name,
+        shape: p.shape,
+        color: p.color
+      }));
+    }
+    return ref.participant_ids
+      .map((id) => store.bots.find((b) => b.id === id))
+      .filter((b): b is NonNullable<typeof b> => Boolean(b))
+      .map((b) => ({ id: b.id, name: b.name, shape: b.shape, color: b.color }));
+  });
 
   function openMenuAt(x: number, y: number) {
     menuPos = {
@@ -103,6 +123,15 @@
           >
             <Reply size={14} />
           </button>
+          {#if !isUser && !message.card}
+            <button
+              class="h-btn"
+              title="Regenerate"
+              onclick={() => store.regenerateMessage(message.id)}
+            >
+              <RefreshCw size={14} />
+            </button>
+          {/if}
           <button
             class="h-btn"
             title="More"
@@ -140,6 +169,39 @@
               </a>
             {/if}
           {/each}
+        </div>
+      {/if}
+
+      {#if message.thread_ref}
+        {@const tref = message.thread_ref}
+        <div class="thread-ref-card">
+          <div class="tr-top">
+            <span class="tr-hash"><Hash size={13} strokeWidth={2.3} /></span>
+            <span class="tr-slug">#{tref.slug}</span>
+            <span class="tr-badge">Thread created</span>
+          </div>
+          {#if tref.title}
+            <div class="tr-title">{tref.title}</div>
+          {/if}
+          {#if tref.topic}
+            <div class="tr-topic">{tref.topic}</div>
+          {/if}
+          <div class="tr-foot">
+            <div class="tr-avatars">
+              {#each threadRefParticipants.slice(0, 5) as p (p.id)}
+                <span class="tr-av" title={p.name}>
+                  <BotAvatar shape={p.shape} color={p.color} size={22} outlined={true} />
+                </span>
+              {/each}
+            </div>
+            <button
+              class="tr-open-btn"
+              onclick={() => store.selectThread(tref.thread_id)}
+            >
+              <span>Open #{tref.slug}</span>
+              <ArrowRight size={13} />
+            </button>
+          </div>
         </div>
       {/if}
 
@@ -196,6 +258,30 @@
       <Reply size={14} />
       <span>Reply</span>
     </button>
+    {#if !isUser && !message.card}
+      <button
+        class="ctx-item"
+        onclick={() => {
+          menuPos = null;
+          store.regenerateMessage(message.id);
+        }}
+      >
+        <RefreshCw size={14} />
+        <span>Regenerate</span>
+      </button>
+    {/if}
+    {#if isChiefOfStaff}
+      <button
+        class="ctx-item"
+        onclick={() => {
+          menuPos = null;
+          store.spinUpThreadFromMessage(message);
+        }}
+      >
+        <Hash size={14} />
+        <span>Spin up thread</span>
+      </button>
+    {/if}
     <button
       class="ctx-item"
       onclick={() => {
@@ -521,5 +607,137 @@
 
   .ctx-item:hover {
     background: rgba(255, 255, 255, 0.08);
+  }
+
+  .thread-ref-card {
+    margin-top: 8px;
+    width: 390px;
+    max-width: 100%;
+    background: linear-gradient(145deg, rgba(31, 31, 36, 0.96), rgba(24, 24, 28, 0.96));
+    border: 1px solid rgba(246, 148, 18, 0.25);
+    border-radius: 15px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+
+  .tr-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .tr-hash {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    background: rgba(246, 148, 18, 0.16);
+    color: #ffbd59;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .tr-slug {
+    font-size: 13px;
+    font-weight: 600;
+    color: #ffbd59;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tr-badge {
+    margin-left: auto;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: rgba(255, 255, 255, 0.06);
+    padding: 2px 7px;
+    border-radius: 999px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .tr-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .tr-topic {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    line-height: 1.4;
+    display: -webkit-box;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .tr-foot {
+    margin-top: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .tr-avatars {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .tr-av {
+    display: inline-flex;
+    margin-left: -6px;
+  }
+
+  .tr-av:first-child {
+    margin-left: 0;
+  }
+
+  .tr-open-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: rgba(246, 148, 18, 0.18);
+    border: 1px solid rgba(246, 148, 18, 0.32);
+    color: #ffbd59;
+    font-size: 12.5px;
+    font-weight: 500;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    transition: background 0.12s ease;
+  }
+
+  .tr-open-btn span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tr-open-btn :global(svg) {
+    flex-shrink: 0;
+  }
+
+  .tr-open-btn:hover {
+    background: rgba(246, 148, 18, 0.28);
+    color: #ffd591;
   }
 </style>

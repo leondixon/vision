@@ -7,6 +7,10 @@
   let name = $state('');
   let shape = $state('pentagon');
   let color = $state('#fc2c3e');
+  let preset = $state<'custom' | 'claude_code' | 'antigravity'>('custom');
+  let provider = $state('');
+  let model = $state('');
+  let workingDir = $state('');
   let creating = $state(false);
 
   const row1Shapes = BOT_SHAPES.slice(0, 5);
@@ -17,12 +21,59 @@
   const row2Swatches = BOT_SWATCHES.slice(6, 11);
 
   const canCreate = $derived(name.trim().length > 0 && !creating);
+  const isLocalRuntime = $derived(provider === 'claude_code' || provider === 'antigravity');
+  const namePlaceholder = $derived(
+    preset === 'claude_code'
+      ? 'Claude Engineer'
+      : preset === 'antigravity'
+        ? 'Antigravity Agent'
+        : 'Name your Bot'
+  );
+  const modelPlaceholder = $derived(
+    provider === 'claude_code'
+      ? 'e.g. claude-sonnet-4-6 (optional)'
+      : provider === 'antigravity'
+        ? 'e.g. flash, pro, flash_lite (optional)'
+        : 'Default model (optional)'
+  );
+
+  function selectPreset(next: 'custom' | 'claude_code' | 'antigravity') {
+    const prev = preset;
+    preset = next;
+    if (next === 'claude_code') {
+      shape = 'hexagon';
+      color = '#f9670e';
+      provider = 'claude_code';
+      if (!name.trim() || (prev === 'antigravity' && name.trim() === 'Antigravity Agent')) {
+        name = 'Claude Engineer';
+      }
+    } else if (next === 'antigravity') {
+      shape = 'flower';
+      color = '#1884fc';
+      provider = 'antigravity';
+      if (!name.trim() || (prev === 'claude_code' && name.trim() === 'Claude Engineer')) {
+        name = 'Antigravity Agent';
+      }
+    } else {
+      provider = '';
+      if (
+        (prev === 'claude_code' && name.trim() === 'Claude Engineer') ||
+        (prev === 'antigravity' && name.trim() === 'Antigravity Agent')
+      ) {
+        name = '';
+      }
+    }
+  }
 
   async function handleCreate() {
     if (!canCreate) return;
     creating = true;
     try {
-      await store.createBot(name.trim(), shape, color);
+      await store.createBot(name.trim(), shape, color, {
+        provider: provider || null,
+        model: model.trim() || null,
+        working_dir: workingDir.trim() || null
+      });
     } finally {
       creating = false;
     }
@@ -41,15 +92,44 @@
     </div>
 
     <div class="modal-body">
+      <div class="preset-row">
+        <button
+          type="button"
+          class="preset-pill"
+          class:active={preset === 'custom'}
+          onclick={() => selectPreset('custom')}
+        >
+          Custom
+        </button>
+        <button
+          type="button"
+          class="preset-pill"
+          class:active={preset === 'claude_code'}
+          onclick={() => selectPreset('claude_code')}
+        >
+          <span class="p-dot" style:background="#f9670e"></span>
+          Claude Code Bot
+        </button>
+        <button
+          type="button"
+          class="preset-pill"
+          class:active={preset === 'antigravity'}
+          onclick={() => selectPreset('antigravity')}
+        >
+          <span class="p-dot" style:background="#1884fc"></span>
+          Antigravity Bot
+        </button>
+      </div>
+
       <div class="preview-wrap">
-        <BotAvatar {shape} {color} size={96} animate="idle" />
+        <BotAvatar {shape} {color} size={88} animate="idle" />
       </div>
 
       <!-- svelte-ignore a11y_autofocus -->
       <input
         class="name-input selectable"
         autofocus
-        placeholder="Name your Bot"
+        placeholder={namePlaceholder}
         bind:value={name}
         onkeydown={(e) => {
           if (e.key === 'Enter') handleCreate();
@@ -122,6 +202,53 @@
           {/each}
         </div>
       </div>
+
+      <!-- Integration Engine -->
+      <div class="engine-section">
+        <label class="engine-field">
+          <span class="engine-lbl">Integration Engine</span>
+          <select
+            class="engine-sel"
+            bind:value={provider}
+            onchange={() => {
+              if (provider === 'claude_code') preset = 'claude_code';
+              else if (provider === 'antigravity') preset = 'antigravity';
+              else preset = 'custom';
+            }}
+          >
+            <option value="">Inherit global default</option>
+            <option value="claude_code">Claude Code (Local CLI)</option>
+            <option value="antigravity">Antigravity (Local Agent)</option>
+            <option value="anthropic">Anthropic (Claude API)</option>
+            <option value="xai">xAI (Grok API)</option>
+            <option value="openai">OpenAI Compatible</option>
+            <option value="ollama">Ollama (Local)</option>
+            <option value="local_smart">Local Smart (No API key)</option>
+          </select>
+        </label>
+
+        {#if provider}
+          <label class="engine-field">
+            <span class="engine-lbl">Model</span>
+            <input
+              class="engine-in selectable"
+              bind:value={model}
+              placeholder={modelPlaceholder}
+            />
+          </label>
+        {/if}
+
+        {#if isLocalRuntime}
+          <label class="engine-field">
+            <span class="engine-lbl">Working directory</span>
+            <input
+              class="engine-in selectable"
+              bind:value={workingDir}
+              placeholder="/path/to/repo (optional)"
+            />
+          </label>
+        {/if}
+      </div>
     </div>
 
     <div class="modal-footer">
@@ -147,11 +274,14 @@
 
   .modal {
     width: 440px;
+    max-height: calc(100vh - 48px);
     background: #1f1f1f;
     border: 1px solid rgba(255, 255, 255, 0.09);
     border-radius: 16px;
     box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
     overflow: hidden;
+    display: flex;
+    flex-direction: column;
   }
 
   .modal-header {
@@ -161,6 +291,7 @@
     align-items: center;
     justify-content: space-between;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    flex-shrink: 0;
   }
 
   .modal-header h2 {
@@ -186,18 +317,60 @@
   }
 
   .modal-body {
-    padding: 20px 24px 22px;
+    padding: 16px 24px 20px;
     display: flex;
     flex-direction: column;
     align-items: center;
+    overflow-y: auto;
   }
 
-  .preview-wrap {
-    height: 106px;
+  .preset-row {
     display: flex;
     align-items: center;
     justify-content: center;
-    margin-bottom: 14px;
+    gap: 6px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+
+  .preset-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: #262629;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: #c8c8ce;
+    font-size: 12px;
+    font-weight: 500;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .preset-pill:hover {
+    background: #303034;
+    color: #ffffff;
+  }
+
+  .preset-pill.active {
+    background: #f2f2f2;
+    color: #111111;
+    border-color: transparent;
+  }
+
+  .p-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .preview-wrap {
+    height: 94px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 12px;
   }
 
   .name-input {
@@ -287,12 +460,58 @@
     box-shadow: 0 0 0 3px #1f1f1f, 0 0 0 4.5px rgba(255, 255, 255, 0.55);
   }
 
+  .engine-section {
+    width: 100%;
+    margin-top: 20px;
+    padding-top: 16px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .engine-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    width: 100%;
+  }
+
+  .engine-lbl {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .engine-sel,
+  .engine-in {
+    width: 100%;
+    height: 34px;
+    background: #171718;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 9px;
+    padding: 0 11px;
+    font-size: 13px;
+    color: #f0f0f0;
+    outline: none;
+    transition: border-color 0.14s ease;
+  }
+
+  .engine-sel:focus,
+  .engine-in:focus {
+    border-color: rgba(255, 255, 255, 0.28);
+  }
+
+  .engine-in::placeholder {
+    color: var(--text-secondary);
+  }
+
   .modal-footer {
     padding: 12px 18px;
     border-top: 1px solid rgba(255, 255, 255, 0.08);
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+    flex-shrink: 0;
   }
 
   .cancel-btn {

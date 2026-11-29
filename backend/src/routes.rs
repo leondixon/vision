@@ -1,6 +1,10 @@
+use crate::computer;
 use crate::db::Database;
+use crate::integrations;
 use crate::llm;
+use crate::macos;
 use crate::models::*;
+use crate::orchestrator;
 use crate::scheduler;
 use axum::{
     extract::{Path, Query, State},
@@ -36,7 +40,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots/{id}", get(get_bot).patch(update_bot).delete(delete_bot))
         .route("/api/bots/{id}/messages", get(list_messages))
         .route("/api/bots/{id}/messages/stream", post(stream_message))
+        .route("/api/bots/{id}/messages/regenerate/stream", post(regenerate_message_stream))
         .route("/api/bots/{id}/onboarding/stream", post(stream_onboarding))
+        .route("/api/bots/{id}/computer", get(get_bot_computer))
+        .route("/api/bots/{id}/computer/exec", post(exec_bot_computer))
+        .route("/api/bots/{id}/computer/logs/{log_id}/approve", post(approve_computer_log))
+        .route("/api/bots/{id}/computer/logs/{log_id}/reject", post(reject_computer_log))
+        .route("/api/bots/{id}/members", get(list_bot_members).post(create_bot_member))
+        .route("/api/bots/{id}/members/{member_id}", delete(delete_bot_member))
+        .route("/api/bots/{id}/teach", post(teach_task))
+        .route("/api/macos/status", get(macos_status))
+        .route("/api/macos/query", post(macos_query))
+        .route("/api/events/updates", get(get_updates))
         .route("/api/messages/{id}/reactions", post(toggle_reaction))
         .route("/api/messages/{id}/card-answer", post(answer_card))
         .route("/api/bots/{id}/attachments", post(upload_attachment))
@@ -55,6 +70,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/vault/{id}", delete(delete_vault))
         .route("/api/settings", get(get_settings).patch(patch_settings))
         .route("/api/settings/test-provider", post(test_provider))
+        .route("/api/integrations/status", get(integrations_status))
+        .route("/api/integrations/test", post(test_integration))
+        .route("/api/threads", get(list_threads).post(create_thread))
+        .route("/api/threads/{id}", get(get_thread).patch(update_thread).delete(delete_thread))
+        .route("/api/threads/{id}/participants", post(add_thread_participant))
+        .route("/api/threads/{id}/participants/{bot_id}", delete(remove_thread_participant))
+        .route("/api/threads/{id}/messages", get(list_thread_messages))
+        .route("/api/threads/{id}/messages/stream", post(stream_thread_message))
+        .route("/api/threads/{id}/attachments", post(upload_thread_attachment))
+        .route("/api/threads/{id}/summarize", post(summarize_thread))
+        .route("/api/thread-messages/{id}/reactions", post(toggle_thread_reaction))
         .route("/api/search", get(search))
         .with_state(state)
 }
@@ -67,8 +93,17 @@ fn err_resp(status: StatusCode, msg: String) -> Response {
     (status, Json(json!({ "error": msg }))).into_response()
 }
 
-async fn list_bots(State(state): State<AppState>) -> Response {
-    match state.db.list_bots() {
+#[derive(Deserialize)]
+struct ListBotsQuery {
+    #[serde(default)]
+    include_hidden: bool,
+}
+
+async fn list_bots(
+    State(state): State<AppState>,
+    Query(q): Query<ListBotsQuery>,
+) -> Response {
+    match state.db.list_bots_with_hidden(q.include_hidden) {
         Ok(bots) => Json(bots).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -220,8 +255,24 @@ async fn stream_message(
         .get_settings()
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
+    let is_chief = bot.role == "chief_of_staff";
+    let workspace_ctx = build_bot_workspace_context(&state.db, &bot);
+    let (extra_ctx, workspace_bots) = if is_chief {
+        let bots = state.db.list_bots().unwrap_or_default();
+        let threads = state.db.list_threads().unwrap_or_default();
+        let chief_ctx = orchestrator::build_chief_of_staff_context(&bots, &threads);
+        let combined = match workspace_ctx {
+            Some(ws) => format!("{chief_ctx}\n\n{ws}"),
+            None => chief_ctx,
+        };
+        (Some(combined), bots)
+    } else {
+        (workspace_ctx, Vec::new())
+    };
+
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let db = state.db.clone();
+    let origin_msg_id = user_msg.id.clone();
 
     tokio::spawn(async move {
         let send_ev = |ev: StreamEvent| -> Result<Event, Infallible> {
@@ -233,7 +284,14 @@ async fn stream_message(
             .await;
         let _ = tx.send(send_ev(StreamEvent::Thinking {})).await;
 
-        let mut llm_rx = llm::stream_reply(bot.clone(), history, skills, settings);
+        let mut llm_rx = llm::stream_reply_with_context(
+            bot.clone(),
+            history,
+            skills,
+            settings,
+            extra_ctx,
+            workspace_bots.clone(),
+        );
         let mut full_text = String::new();
         while let Some(chunk) = llm_rx.recv().await {
             match chunk {
@@ -250,13 +308,123 @@ async fn stream_message(
             }
         }
 
-        let final_content = if full_text.trim().is_empty() {
+        let mut thread_ref: Option<ThreadRef> = None;
+        let final_content = if is_chief {
+            let (cleaned, plan_opt) = orchestrator::parse_thread_plan(&full_text);
+            if let Some(plan) = plan_opt {
+                let mut participant_ids: Vec<String> = Vec::new();
+                for token in &plan.participants {
+                    if let Some(bid) = orchestrator::resolve_bot_identifier(token, &workspace_bots) {
+                        if bid != bot.id && !participant_ids.contains(&bid) {
+                            participant_ids.push(bid);
+                        }
+                    }
+                }
+                let create_req = CreateThreadReq {
+                    title: plan.title.clone(),
+                    slug: plan.slug.clone(),
+                    topic: Some(plan.topic.clone()),
+                    participant_ids: participant_ids.clone(),
+                    created_by_bot_id: Some(bot.id.clone()),
+                    origin_message_id: Some(origin_msg_id),
+                    initial_message: None,
+                };
+                if let Ok(created_thread) = db.create_thread(create_req) {
+                    let sys_text = if created_thread.topic.is_empty() {
+                        format!("{} started #{}", bot.name, created_thread.slug)
+                    } else {
+                        format!(
+                            "{} started #{} — {}",
+                            bot.name, created_thread.slug, created_thread.topic
+                        )
+                    };
+                    let _ = db.insert_thread_message(
+                        &created_thread.id,
+                        "system",
+                        None,
+                        "System",
+                        None,
+                        None,
+                        None,
+                        &sys_text,
+                        None,
+                        vec![],
+                        vec![],
+                        None,
+                        false,
+                    );
+
+                    let kickoff = if plan.kickoff.trim().is_empty() {
+                        format!("Kicking off **#{}** — {}", created_thread.slug, created_thread.topic)
+                    } else {
+                        plan.kickoff.trim().to_string()
+                    };
+                    let (kickoff_mentions, _) = orchestrator::extract_mentions(&kickoff, &workspace_bots);
+                    let _ = db.insert_thread_message(
+                        &created_thread.id,
+                        "bot",
+                        Some(bot.id.clone()),
+                        &bot.name,
+                        Some(bot.shape.clone()),
+                        Some(bot.color.clone()),
+                        bot.provider.clone(),
+                        &kickoff,
+                        None,
+                        kickoff_mentions,
+                        vec![],
+                        None,
+                        false,
+                    );
+
+                    let refreshed = db
+                        .get_thread(&created_thread.id)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(created_thread);
+
+                    let tref = ThreadRef {
+                        thread_id: refreshed.id.clone(),
+                        slug: refreshed.slug.clone(),
+                        title: refreshed.title.clone(),
+                        topic: refreshed.topic.clone(),
+                        participant_ids: refreshed
+                            .participants
+                            .iter()
+                            .map(|p| p.bot_id.clone())
+                            .collect(),
+                    };
+                    thread_ref = Some(tref);
+
+                    let _ = tx
+                        .send(send_ev(StreamEvent::ThreadCreated { thread: refreshed }))
+                        .await;
+                }
+            }
+            if cleaned.trim().is_empty() {
+                if let Some(ref tref) = thread_ref {
+                    format!("Spun up **#{}** ({}) for this.", tref.slug, tref.title)
+                } else {
+                    "Done.".to_string()
+                }
+            } else {
+                cleaned
+            }
+        } else if full_text.trim().is_empty() {
             "Done.".to_string()
         } else {
             full_text
         };
 
-        match db.insert_message(&bot.id, "assistant", &final_content, None, vec![], None, false) {
+        match db.insert_message_with_thread_ref(
+            &bot.id,
+            "assistant",
+            &final_content,
+            None,
+            vec![],
+            None,
+            thread_ref,
+            false,
+        ) {
             Ok(assistant_msg) => {
                 if let Ok(Some(updated_bot)) = db.get_bot(&bot.id) {
                     let _ = tx
@@ -557,5 +725,1048 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
     match state.db.search(q.q.as_deref().unwrap_or("")) {
         Ok(res) => Json(res).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+// ============================================================================
+// Integrations Endpoints
+// ============================================================================
+
+async fn integrations_status(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let status = integrations::check_all_integrations(&settings).await;
+    Json(status).into_response()
+}
+
+async fn test_integration(
+    State(state): State<AppState>,
+    Json(req): Json<TestIntegrationReq>,
+) -> Response {
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match integrations::test_integration(&settings, &req.integration).await {
+        Ok(check) => Json(json!({
+            "ok": check.available,
+            "message": check.detail,
+            "check": check
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+// ============================================================================
+// Threads Endpoints
+// ============================================================================
+
+async fn list_threads(State(state): State<AppState>) -> Response {
+    match state.db.list_threads() {
+        Ok(threads) => Json(threads).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn create_thread(
+    State(state): State<AppState>,
+    Json(req): Json<CreateThreadReq>,
+) -> Response {
+    match state.db.create_thread(req) {
+        Ok(thread) => (StatusCode::CREATED, Json(thread)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn get_thread(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.get_thread(&id) {
+        Ok(Some(t)) => Json(t).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn update_thread(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateThreadReq>,
+) -> Response {
+    match state.db.update_thread(&id, req) {
+        Ok(Some(t)) => Json(t).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn delete_thread(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.delete_thread(&id) {
+        Ok(true) => Json(json!({ "deleted": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn add_thread_participant(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<AddParticipantReq>,
+) -> Response {
+    match state.db.add_thread_participant(&id, &req.bot_id, req.is_lead) {
+        Ok(Some((participant, thread))) => {
+            let sys_msg = match state.db.insert_thread_message(
+                &id,
+                "system",
+                None,
+                "System",
+                None,
+                None,
+                None,
+                &format!("{} joined the thread.", participant.name),
+                None,
+                vec![],
+                vec![],
+                None,
+                false,
+            ) {
+                Ok(m) => m,
+                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
+            let updated_thread = state.db.get_thread(&id).ok().flatten().unwrap_or(thread);
+            Json(json!({
+                "participant": participant,
+                "thread": updated_thread,
+                "system_message": sys_msg
+            }))
+            .into_response()
+        }
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn remove_thread_participant(
+    State(state): State<AppState>,
+    Path((id, bot_id)): Path<(String, String)>,
+) -> Response {
+    let bot_name = state
+        .db
+        .get_bot(&bot_id)
+        .ok()
+        .flatten()
+        .map(|b| b.name)
+        .unwrap_or_else(|| "Bot".to_string());
+    match state.db.remove_thread_participant(&id, &bot_id) {
+        Ok(Some(thread)) => {
+            let sys_msg = match state.db.insert_thread_message(
+                &id,
+                "system",
+                None,
+                "System",
+                None,
+                None,
+                None,
+                &format!("{} left the thread.", bot_name),
+                None,
+                vec![],
+                vec![],
+                None,
+                false,
+            ) {
+                Ok(m) => m,
+                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
+            let updated_thread = state.db.get_thread(&id).ok().flatten().unwrap_or(thread);
+            Json(json!({
+                "thread": updated_thread,
+                "system_message": sys_msg
+            }))
+            .into_response()
+        }
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn list_thread_messages(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.list_thread_messages(&id) {
+        Ok(msgs) => Json(msgs).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn upload_thread_attachment(
+    State(state): State<AppState>,
+    Path(_thread_id): Path<String>,
+    Json(req): Json<UploadAttachmentReq>,
+) -> Response {
+    upload_attachment(State(state), Path(String::new()), Json(req)).await
+}
+
+async fn toggle_thread_reaction(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ToggleReactionReq>,
+) -> Response {
+    match state.db.toggle_thread_reaction(&id, &req.emoji) {
+        Ok(Some(msg)) => Json(msg).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread message not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let thread = match state.db.get_thread(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let msgs = match state.db.list_thread_messages(&id) {
+        Ok(m) => m,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let participant_names: Vec<String> = thread.participants.iter().map(|p| p.name.clone()).collect();
+    let highlights: Vec<String> = msgs
+        .iter()
+        .filter(|m| m.sender_type != "system" && !m.content.trim().is_empty())
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|m| {
+            let line = m.content.lines().next().unwrap_or("").trim();
+            let clipped: String = line.chars().take(120).collect();
+            format!("- **{}**: {}", m.sender_name, clipped)
+        })
+        .collect();
+
+    let summary = format!(
+        "**Summary of #{} ({})**\nParticipants: {}\nMessages: {}\n\n{}",
+        thread.slug,
+        thread.title,
+        participant_names.join(", "),
+        msgs.len(),
+        if highlights.is_empty() {
+            "No messages yet.".to_string()
+        } else {
+            highlights.join("\n")
+        }
+    );
+
+    let sys_msg = match state.db.insert_thread_message(
+        &id,
+        "system",
+        None,
+        "Summary",
+        None,
+        None,
+        None,
+        &summary,
+        None,
+        vec![],
+        vec![],
+        Some(json!({ "kind": "summary" })),
+        false,
+    ) {
+        Ok(m) => m,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let updated_thread = state.db.get_thread(&id).ok().flatten().unwrap_or(thread);
+    Json(json!({
+        "summary": summary,
+        "message": sys_msg,
+        "thread": updated_thread
+    }))
+    .into_response()
+}
+
+async fn stream_thread_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SendThreadMessageReq>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let initial_thread = state
+        .db
+        .get_thread(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
+
+    let all_bots = state
+        .db
+        .list_bots()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let settings = state
+        .db
+        .get_settings()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let (mentioned_bot_ids, mention_all) = orchestrator::extract_mentions(&req.content, &all_bots);
+
+    let user_msg = state
+        .db
+        .insert_thread_message(
+            &id,
+            "user",
+            None,
+            &settings.user_name,
+            None,
+            None,
+            None,
+            &req.content,
+            req.reply_to_id.clone(),
+            mentioned_bot_ids.clone(),
+            req.attachments.clone(),
+            None,
+            false,
+        )
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+    let db = state.db.clone();
+
+    tokio::spawn(async move {
+        let send_ev = |ev: ThreadStreamEvent| -> Result<Event, Infallible> {
+            Ok(Event::default().data(serde_json::to_string(&ev).unwrap_or_default()))
+        };
+
+        let _ = tx
+            .send(send_ev(ThreadStreamEvent::UserMessage { message: user_msg }))
+            .await;
+
+        let mut thread = db.get_thread(&id).ok().flatten().unwrap_or(initial_thread);
+
+        // Auto-invite any @mentioned (or explicit target) non-participant workspace bots
+        let mut invite_ids = mentioned_bot_ids.clone();
+        for tid in &req.target_bot_ids {
+            if !invite_ids.contains(tid) {
+                invite_ids.push(tid.clone());
+            }
+        }
+        for bot_id in invite_ids {
+            let already_in = thread.participants.iter().any(|p| p.bot_id == bot_id);
+            if !already_in {
+                if let Ok(Some((participant, updated_thread))) =
+                    db.add_thread_participant(&thread.id, &bot_id, false)
+                {
+                    thread = updated_thread;
+                    let _ = tx
+                        .send(send_ev(ThreadStreamEvent::ParticipantAdded {
+                            participant: participant.clone(),
+                            thread: thread.clone(),
+                        }))
+                        .await;
+                    if let Ok(sys_msg) = db.insert_thread_message(
+                        &thread.id,
+                        "system",
+                        None,
+                        "System",
+                        None,
+                        None,
+                        None,
+                        &format!("{} joined the thread.", participant.name),
+                        None,
+                        vec![],
+                        vec![],
+                        None,
+                        false,
+                    ) {
+                        let _ = tx
+                            .send(send_ev(ThreadStreamEvent::SystemMessage { message: sys_msg }))
+                            .await;
+                    }
+                }
+            }
+        }
+
+        // Select initial responders
+        let responders = orchestrator::select_thread_responders(
+            &thread,
+            &all_bots,
+            &mentioned_bot_ids,
+            mention_all,
+            &req.target_bot_ids,
+            &[],
+        );
+
+        let mut replied_bot_ids: Vec<String> = Vec::new();
+        let mut chief_handoff_targets: Vec<String> = Vec::new();
+
+        for responder in responders {
+            let _ = tx
+                .send(send_ev(ThreadStreamEvent::BotThinking {
+                    bot_id: responder.id.clone(),
+                    bot_name: responder.name.clone(),
+                    bot_shape: responder.shape.clone(),
+                    bot_color: responder.color.clone(),
+                    bot_provider: responder.provider.clone(),
+                }))
+                .await;
+
+            let history = db.list_thread_messages(&thread.id).unwrap_or_default();
+            let skills = db.list_skills(&responder.id).unwrap_or_default();
+            let mut llm_rx = llm::stream_thread_reply(
+                responder.clone(),
+                thread.clone(),
+                history,
+                skills,
+                settings.clone(),
+            );
+
+            let mut full_text = String::new();
+            let mut had_error = false;
+            while let Some(chunk) = llm_rx.recv().await {
+                match chunk {
+                    Ok(delta) => {
+                        full_text.push_str(&delta);
+                        if tx
+                            .send(send_ev(ThreadStreamEvent::BotDelta {
+                                bot_id: responder.id.clone(),
+                                text: delta,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        had_error = true;
+                        let _ = tx
+                            .send(send_ev(ThreadStreamEvent::Error {
+                                bot_id: Some(responder.id.clone()),
+                                error: err,
+                            }))
+                            .await;
+                        break;
+                    }
+                }
+            }
+
+            if had_error {
+                continue;
+            }
+
+            let final_content = if full_text.trim().is_empty() {
+                "Done.".to_string()
+            } else {
+                full_text
+            };
+            let (reply_mentions, _) = orchestrator::extract_mentions(&final_content, &all_bots);
+
+            if let Ok(bot_msg) = db.insert_thread_message(
+                &thread.id,
+                "bot",
+                Some(responder.id.clone()),
+                &responder.name,
+                Some(responder.shape.clone()),
+                Some(responder.color.clone()),
+                responder.provider.clone(),
+                &final_content,
+                None,
+                reply_mentions.clone(),
+                vec![],
+                None,
+                false,
+            ) {
+                replied_bot_ids.push(responder.id.clone());
+                thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
+                let _ = tx
+                    .send(send_ev(ThreadStreamEvent::BotDone {
+                        message: bot_msg,
+                        thread: thread.clone(),
+                    }))
+                    .await;
+
+                // If Chief of Staff replied and tagged specialist participants, queue 1 bounded handoff pass
+                if responder.role == "chief_of_staff" {
+                    for mid in reply_mentions {
+                        let is_participant = thread.participants.iter().any(|p| p.bot_id == mid);
+                        let is_chief = all_bots
+                            .iter()
+                            .find(|b| b.id == mid)
+                            .map(|b| b.role == "chief_of_staff")
+                            .unwrap_or(false);
+                        if is_participant
+                            && !is_chief
+                            && !replied_bot_ids.contains(&mid)
+                            && !chief_handoff_targets.contains(&mid)
+                        {
+                            chief_handoff_targets.push(mid);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bounded 1-pass handoff for specialists tagged by Chief of Staff (never re-triggering Chief of Staff)
+        if !chief_handoff_targets.is_empty() {
+            let handoff_responders = orchestrator::select_thread_responders(
+                &thread,
+                &all_bots,
+                &[],
+                false,
+                &chief_handoff_targets,
+                &replied_bot_ids,
+            );
+            for responder in handoff_responders {
+                if responder.role == "chief_of_staff" {
+                    continue;
+                }
+                let _ = tx
+                    .send(send_ev(ThreadStreamEvent::BotThinking {
+                        bot_id: responder.id.clone(),
+                        bot_name: responder.name.clone(),
+                        bot_shape: responder.shape.clone(),
+                        bot_color: responder.color.clone(),
+                        bot_provider: responder.provider.clone(),
+                    }))
+                    .await;
+
+                let history = db.list_thread_messages(&thread.id).unwrap_or_default();
+                let skills = db.list_skills(&responder.id).unwrap_or_default();
+                let mut llm_rx = llm::stream_thread_reply(
+                    responder.clone(),
+                    thread.clone(),
+                    history,
+                    skills,
+                    settings.clone(),
+                );
+
+                let mut full_text = String::new();
+                let mut had_error = false;
+                while let Some(chunk) = llm_rx.recv().await {
+                    match chunk {
+                        Ok(delta) => {
+                            full_text.push_str(&delta);
+                            if tx
+                                .send(send_ev(ThreadStreamEvent::BotDelta {
+                                    bot_id: responder.id.clone(),
+                                    text: delta,
+                                }))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            had_error = true;
+                            let _ = tx
+                                .send(send_ev(ThreadStreamEvent::Error {
+                                    bot_id: Some(responder.id.clone()),
+                                    error: err,
+                                }))
+                                .await;
+                            break;
+                        }
+                    }
+                }
+
+                if had_error {
+                    continue;
+                }
+
+                let final_content = if full_text.trim().is_empty() {
+                    "Done.".to_string()
+                } else {
+                    full_text
+                };
+                let (reply_mentions, _) = orchestrator::extract_mentions(&final_content, &all_bots);
+
+                if let Ok(bot_msg) = db.insert_thread_message(
+                    &thread.id,
+                    "bot",
+                    Some(responder.id.clone()),
+                    &responder.name,
+                    Some(responder.shape.clone()),
+                    Some(responder.color.clone()),
+                    responder.provider.clone(),
+                    &final_content,
+                    None,
+                    reply_mentions,
+                    vec![],
+                    None,
+                    false,
+                ) {
+                    thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
+                    let _ = tx
+                        .send(send_ev(ThreadStreamEvent::BotDone {
+                            message: bot_msg,
+                            thread: thread.clone(),
+                        }))
+                        .await;
+                }
+            }
+        }
+
+        thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
+        let _ = tx
+            .send(send_ev(ThreadStreamEvent::StreamComplete { thread }))
+            .await;
+    });
+
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
+// ============================================================================
+// Workspace Context Helper
+// ============================================================================
+
+fn build_bot_workspace_context(db: &Database, bot: &Bot) -> Option<String> {
+    let mut connected_apps: Vec<String> = Vec::new();
+    if let Ok(global_conns) = db.list_connectors(None) {
+        for c in global_conns {
+            if c.connected && !connected_apps.contains(&c.name) {
+                connected_apps.push(c.name);
+            }
+        }
+    }
+    if let Ok(bot_conns) = db.list_connectors(Some(&bot.id)) {
+        for c in bot_conns {
+            if c.connected && !connected_apps.contains(&c.name) {
+                connected_apps.push(c.name);
+            }
+        }
+    }
+
+    // Labels ONLY — NEVER pass passwords or usernames into LLM context!
+    let mut vault_labels: Vec<String> = Vec::new();
+    if let Ok(entries) = db.list_vault(None) {
+        for entry in entries {
+            let applies = entry.bot_id.is_none() || entry.bot_id.as_deref() == Some(bot.id.as_str());
+            if applies && !entry.label.trim().is_empty() && !vault_labels.contains(&entry.label) {
+                vault_labels.push(entry.label);
+            }
+        }
+    }
+
+    llm::build_workspace_context(bot, &connected_apps, &vault_labels)
+}
+
+// ============================================================================
+// Message Regeneration Endpoint
+// ============================================================================
+
+async fn regenerate_message_stream(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<RegenerateMessageReq>>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let bot = state
+        .db
+        .get_bot(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Bot not found".into()))?;
+
+    let existing_msgs = state
+        .db
+        .list_messages(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let target_msg_id = if let Some(mid) = req.message_id {
+        existing_msgs
+            .iter()
+            .find(|m| m.id == mid && m.role == "assistant")
+            .map(|m| m.id.clone())
+    } else {
+        existing_msgs
+            .iter()
+            .rev()
+            .find(|m| m.role == "assistant")
+            .map(|m| m.id.clone())
+    };
+
+    if let Some(mid) = target_msg_id {
+        let _ = state.db.delete_message(&mid);
+    }
+
+    let history = state
+        .db
+        .list_messages(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let skills = state
+        .db
+        .list_skills(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let settings = state
+        .db
+        .get_settings()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let is_chief = bot.role == "chief_of_staff";
+    let workspace_ctx = build_bot_workspace_context(&state.db, &bot);
+    let (extra_ctx, workspace_bots) = if is_chief {
+        let bots = state.db.list_bots().unwrap_or_default();
+        let threads = state.db.list_threads().unwrap_or_default();
+        let chief_ctx = orchestrator::build_chief_of_staff_context(&bots, &threads);
+        let combined = match workspace_ctx {
+            Some(ws) => format!("{chief_ctx}\n\n{ws}"),
+            None => chief_ctx,
+        };
+        (Some(combined), bots)
+    } else {
+        (workspace_ctx, Vec::new())
+    };
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    let db = state.db.clone();
+
+    tokio::spawn(async move {
+        let send_ev = |ev: StreamEvent| -> Result<Event, Infallible> {
+            Ok(Event::default().data(serde_json::to_string(&ev).unwrap_or_default()))
+        };
+
+        let _ = tx.send(send_ev(StreamEvent::Thinking {})).await;
+
+        let mut llm_rx = llm::stream_reply_with_context(
+            bot.clone(),
+            history,
+            skills,
+            settings,
+            extra_ctx,
+            workspace_bots,
+        );
+        let mut full_text = String::new();
+        while let Some(chunk) = llm_rx.recv().await {
+            match chunk {
+                Ok(delta) => {
+                    full_text.push_str(&delta);
+                    if tx.send(send_ev(StreamEvent::Delta { text: delta })).await.is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(send_ev(StreamEvent::Error { error: err })).await;
+                    return;
+                }
+            }
+        }
+
+        let final_content = if full_text.trim().is_empty() {
+            "Done.".to_string()
+        } else {
+            full_text
+        };
+
+        match db.insert_message(&bot.id, "assistant", &final_content, None, vec![], None, false) {
+            Ok(assistant_msg) => {
+                if let Ok(Some(updated_bot)) = db.get_bot(&bot.id) {
+                    let _ = tx
+                        .send(send_ev(StreamEvent::Done {
+                            message: assistant_msg,
+                            bot: updated_bot,
+                        }))
+                        .await;
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(send_ev(StreamEvent::Error { error: e })).await;
+            }
+        }
+    });
+
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
+// ============================================================================
+// Bot Computer Sandbox Endpoints
+// ============================================================================
+
+async fn get_bot_computer(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let bot = match state.db.get_bot(&id) {
+        Ok(Some(b)) => b,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match computer::get_computer_state(&state.db, &bot, &settings) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn exec_bot_computer(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ExecComputerReq>,
+) -> Response {
+    let bot = match state.db.get_bot(&id) {
+        Ok(Some(b)) => b,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match computer::exec_or_queue(&state.db, &bot, req, &settings).await {
+        Ok((log, requires_approval, updated_bot)) => Json(json!({
+            "log": log,
+            "requires_approval": requires_approval,
+            "bot": updated_bot
+        }))
+        .into_response(),
+        Err((status, msg)) => err_resp(status, msg),
+    }
+}
+
+async fn approve_computer_log(
+    State(state): State<AppState>,
+    Path((id, log_id)): Path<(String, String)>,
+) -> Response {
+    match computer::approve_log(&state.db, &id, &log_id).await {
+        Ok((log, bot)) => Json(json!({ "log": log, "bot": bot })).into_response(),
+        Err((status, msg)) => err_resp(status, msg),
+    }
+}
+
+async fn reject_computer_log(
+    State(state): State<AppState>,
+    Path((id, log_id)): Path<(String, String)>,
+) -> Response {
+    match computer::reject_log(&state.db, &id, &log_id) {
+        Ok(log) => Json(json!({ "log": log })).into_response(),
+        Err((status, msg)) => err_resp(status, msg),
+    }
+}
+
+// ============================================================================
+// Bot Members Endpoints
+// ============================================================================
+
+async fn list_bot_members(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.list_bot_members(&id) {
+        Ok(members) => Json(members).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn create_bot_member(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<CreateBotMemberReq>,
+) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    match state.db.create_bot_member(&id, req) {
+        Ok(member) => (StatusCode::CREATED, Json(member)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_bot_member(
+    State(state): State<AppState>,
+    Path((_bot_id, member_id)): Path<(String, String)>,
+) -> Response {
+    match state.db.delete_bot_member(&member_id) {
+        Ok(true) => Json(json!({ "deleted": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Member not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+// ============================================================================
+// Teach Task Endpoint
+// ============================================================================
+
+pub(crate) fn perform_teach_task(
+    db: &Database,
+    bot_id: &str,
+    req: TeachTaskReq,
+) -> Result<TeachTaskResponse, (StatusCode, String)> {
+    match db.get_bot(bot_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err((StatusCode::NOT_FOUND, "Bot not found".into())),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
+    }
+
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Task name cannot be empty".into()));
+    }
+
+    let description = req.description.trim().to_string();
+    let cleaned_steps: Vec<String> = req
+        .steps
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let instructions = if !cleaned_steps.is_empty() {
+        cleaned_steps
+            .iter()
+            .enumerate()
+            .map(|(i, step)| format!("{}. {}", i + 1, step))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else if !description.is_empty() {
+        description.clone()
+    } else {
+        "Follow this taught task carefully and summarize results concisely.".to_string()
+    };
+
+    let skill = db
+        .create_skill(
+            bot_id,
+            CreateSkillReq {
+                name: name.clone(),
+                description,
+                instructions: instructions.clone(),
+            },
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let routine = if req.create_routine {
+        let schedule_label = req
+            .schedule_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Daily around 9:00 AM")
+            .to_string();
+        let interval_minutes = req
+            .interval_minutes
+            .filter(|&m| m > 0)
+            .unwrap_or(1440);
+        let prompt = format!("Run taught task \"{}\":\n{}", name, instructions);
+        let created = db
+            .create_routine(
+                bot_id,
+                CreateRoutineReq {
+                    title: name,
+                    schedule_label,
+                    prompt,
+                    enabled: true,
+                    interval_minutes,
+                },
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Some(created)
+    } else {
+        None
+    };
+
+    Ok(TeachTaskResponse { skill, routine })
+}
+
+async fn teach_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<TeachTaskReq>,
+) -> Response {
+    match perform_teach_task(&state.db, &id, req) {
+        Ok(res) => (StatusCode::CREATED, Json(res)).into_response(),
+        Err((status, msg)) => err_resp(status, msg),
+    }
+}
+
+// ============================================================================
+// macOS Native Apps Bridge Endpoints
+// ============================================================================
+
+async fn macos_status(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match macos::get_macos_status(&state.db, &settings) {
+        Ok(statuses) => Json(statuses).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn macos_query(
+    State(state): State<AppState>,
+    Json(req): Json<MacQueryReq>,
+) -> Response {
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let res = macos::query_mac_app(&state.db, &settings, req).await;
+    Json(res).into_response()
+}
+
+// ============================================================================
+// Live Updates Polling Endpoint
+// ============================================================================
+
+#[derive(Deserialize)]
+struct UpdatesQuery {
+    since: Option<String>,
+}
+
+async fn get_updates(
+    State(state): State<AppState>,
+    Query(q): Query<UpdatesQuery>,
+) -> Response {
+    match state.db.list_updates_since(q.since.as_deref().unwrap_or("")) {
+        Ok(updates) => Json(updates).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_teach_task_and_workspace_context() {
+        let db = Database::open_in_memory().unwrap();
+        let bot = db.list_bots().unwrap().remove(0);
+
+        // Teach task with routine enabled (using defaults for schedule_label and interval_minutes)
+        let taught = perform_teach_task(
+            &db,
+            &bot.id,
+            TeachTaskReq {
+                name: "Morning Triage".into(),
+                description: "Check inbox and summarize blockers".into(),
+                steps: vec!["Read unread messages".into(), "List top 3 blockers".into()],
+                create_routine: true,
+                schedule_label: None,
+                interval_minutes: None,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(taught.skill.name, "Morning Triage");
+        assert!(taught.skill.instructions.contains("1. Read unread messages"));
+        assert!(taught.skill.instructions.contains("2. List top 3 blockers"));
+        let routine = taught.routine.expect("routine should be created");
+        assert_eq!(routine.schedule_label, "Daily around 9:00 AM");
+        assert_eq!(routine.interval_minutes, 1440);
+
+        // Verify workspace context includes vault labels ONLY and NEVER passwords
+        db.create_vault(CreateVaultReq {
+            bot_id: Some(bot.id.clone()),
+            label: "Staging Admin".into(),
+            url: "https://staging.local".into(),
+            username: "admin".into(),
+            password: "SUPER_SECRET_PASSWORD_123".into(),
+        })
+        .unwrap();
+
+        let ws_ctx = build_bot_workspace_context(&db, &bot).unwrap();
+        assert!(ws_ctx.contains("Staging Admin"));
+        assert!(!ws_ctx.contains("SUPER_SECRET_PASSWORD_123"));
+
+        let settings = db.get_settings().unwrap();
+        let sys_prompt = llm::resolve_system_prompt(&bot, &[taught.skill], &settings, Some(&ws_ctx));
+        assert!(sys_prompt.contains("Staging Admin"));
+        assert!(!sys_prompt.contains("SUPER_SECRET_PASSWORD_123"));
     }
 }

@@ -1,6 +1,10 @@
+mod computer;
 mod db;
+mod integrations;
 mod llm;
+mod macos;
 mod models;
+mod orchestrator;
 mod routes;
 mod scheduler;
 

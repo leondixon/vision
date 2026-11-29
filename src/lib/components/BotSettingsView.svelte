@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Lock, X, Plug, Shield, BookOpen, Info, Trash2 } from 'lucide-svelte';
+  import { Lock, X, Plug, Shield, BookOpen, Info, Trash2, Cpu } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import SharePopover from './SharePopover.svelte';
   import { store } from '../stores/app.svelte';
@@ -10,6 +10,8 @@
   let editingAbout = $state(false);
   let descDraft = $state('');
   let promptDraft = $state('');
+  let modelDraft = $state('');
+  let workingDirDraft = $state('');
 
   let addingConnector = $state(false);
   let addingVault = $state(false);
@@ -25,6 +27,31 @@
 
   const bot = $derived(store.activeBot);
   const swatch = $derived(getSwatch(bot?.color || '#a16b39'));
+  const botRuntimeCheck = $derived.by(() => {
+    if (!bot || !store.integrationStatus) return null;
+    if (bot.provider === 'claude_code') return store.integrationStatus.claude_code;
+    if (bot.provider === 'antigravity') return store.integrationStatus.antigravity;
+    return null;
+  });
+
+  $effect(() => {
+    modelDraft = bot?.model ?? '';
+    workingDirDraft = bot?.working_dir ?? '';
+  });
+
+  async function saveModelOverride() {
+    if (!bot) return;
+    const next = modelDraft.trim() || null;
+    if (next === (bot.model ?? null)) return;
+    await store.updateBot(bot.id, { model: next });
+  }
+
+  async function saveWorkingDir() {
+    if (!bot) return;
+    const next = workingDirDraft.trim() || null;
+    if (next === (bot.working_dir ?? null)) return;
+    await store.updateBot(bot.id, { working_dir: next });
+  }
 
   function startEditAbout() {
     if (!bot) return;
@@ -201,6 +228,106 @@
 
       <!-- GENERAL TAB (03d_bot_settings.png) -->
       {:else if store.botSettingsTab === 'general'}
+        <div class="sec-label">Integration &amp; Runtime</div>
+        <div class="section-card">
+          <div class="card-row">
+            <div class="row-left">
+              <span class="ico-box"><Cpu size={15} /></span>
+              <div>
+                <div class="row-title">Role</div>
+                <div class="row-sub">Controls whether this Bot coordinates work and threads</div>
+              </div>
+            </div>
+            <select
+              class="dark-sel"
+              value={bot.role || 'specialist'}
+              onchange={(e) => store.updateBot(bot.id, { role: e.currentTarget.value })}
+            >
+              <option value="specialist">Specialist Bot</option>
+              <option value="chief_of_staff">Chief of Staff — orientates work &amp; creates threads</option>
+            </select>
+          </div>
+
+          <div class="card-row">
+            <div class="row-left">
+              <div>
+                <div class="row-title runtime-title-row">
+                  <span>Provider / Engine</span>
+                  {#if bot.provider === 'claude_code' || bot.provider === 'antigravity'}
+                    {#if botRuntimeCheck}
+                      {#if botRuntimeCheck.available}
+                        <span class="rt-pill ok">
+                          {botRuntimeCheck.version
+                            ? `Detected v${botRuntimeCheck.version.replace(/^v/, '')}`
+                            : botRuntimeCheck.active_transport
+                              ? `Detected · ${botRuntimeCheck.active_transport}`
+                              : 'Detected'}
+                        </span>
+                      {:else}
+                        <span class="rt-pill warn" title={botRuntimeCheck.detail}>Not detected</span>
+                      {/if}
+                    {:else}
+                      <span class="rt-pill muted">Checking...</span>
+                    {/if}
+                  {/if}
+                </div>
+                <div class="row-sub">
+                  {#if botRuntimeCheck?.detail}
+                    {botRuntimeCheck.detail}
+                  {:else}
+                    Override the global inference provider for this Bot
+                  {/if}
+                </div>
+              </div>
+            </div>
+            <select
+              class="dark-sel"
+              value={bot.provider ?? ''}
+              onchange={(e) =>
+                store.updateBot(bot.id, { provider: e.currentTarget.value || null })}
+            >
+              <option value="">Inherit global default</option>
+              <option value="claude_code">Claude Code (Local CLI)</option>
+              <option value="antigravity">Antigravity (Local Agent)</option>
+              <option value="anthropic">Anthropic (Claude API)</option>
+              <option value="xai">xAI (Grok API)</option>
+              <option value="openai">OpenAI Compatible</option>
+              <option value="ollama">Ollama (Local)</option>
+              <option value="local_smart">Local Smart (No API key)</option>
+            </select>
+          </div>
+
+          <div class="card-row">
+            <div>
+              <div class="row-title">Model override</div>
+              <div class="row-sub">Leave blank to use the provider default</div>
+            </div>
+            <input
+              class="dark-in selectable"
+              bind:value={modelDraft}
+              onblur={saveModelOverride}
+              onchange={saveModelOverride}
+              placeholder={bot.provider === 'antigravity' ? 'e.g. flash, pro' : 'e.g. claude-sonnet-4-6'}
+            />
+          </div>
+
+          {#if bot.provider === 'claude_code' || bot.provider === 'antigravity'}
+            <div class="card-row">
+              <div>
+                <div class="row-title">Working directory</div>
+                <div class="row-sub">Default workspace path for local agent tasks</div>
+              </div>
+              <input
+                class="dark-in selectable"
+                bind:value={workingDirDraft}
+                onblur={saveWorkingDir}
+                onchange={saveWorkingDir}
+                placeholder="/path/to/repo (optional)"
+              />
+            </div>
+          {/if}
+        </div>
+
         <div class="sec-label">Bot's connectors</div>
         <div class="section-card">
           {#if store.botConnectors.length === 0}
@@ -717,5 +844,56 @@
   .icon-del:hover {
     color: #f04d58;
     background: rgba(240, 77, 88, 0.1);
+  }
+
+  .runtime-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .rt-pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .rt-pill.ok {
+    background: rgba(20, 195, 112, 0.16);
+    color: #3be08d;
+  }
+
+  .rt-pill.warn {
+    background: rgba(245, 158, 11, 0.16);
+    color: #fbbf24;
+  }
+
+  .rt-pill.muted {
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--text-secondary);
+  }
+
+  .dark-sel,
+  .dark-in {
+    background: #242427;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 9px;
+    padding: 6px 11px;
+    font-size: 13px;
+    color: #f0f0f0;
+    outline: none;
+    max-width: 260px;
+  }
+
+  .dark-in {
+    min-width: 210px;
+  }
+
+  .dark-sel:focus,
+  .dark-in:focus {
+    border-color: rgba(255, 255, 255, 0.25);
   }
 </style>

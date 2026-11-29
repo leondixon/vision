@@ -1,0 +1,1742 @@
+<script lang="ts">
+  import {
+    Hash,
+    CheckCircle2,
+    CircleDot,
+    Users,
+    Sparkles,
+    PanelRight,
+    Plus,
+    X,
+    Smile,
+    Reply,
+    Copy,
+    MoreHorizontal,
+    FileText,
+    Crown,
+    ArrowUpRight,
+    UserMinus,
+    Upload
+  } from 'lucide-svelte';
+  import BotAvatar from './BotAvatar.svelte';
+  import ThreadComposer from './ThreadComposer.svelte';
+  import { store } from '../stores/app.svelte';
+  import { resolveAttachmentUrl } from '../api';
+  import {
+    formatClockTime,
+    formatMessageTimestamp,
+    renderThreadMarkdown
+  } from '../markdown';
+  import type { ThreadMessage } from '../types';
+
+  let scrollEl: HTMLDivElement | undefined = $state();
+  let participantsOpen = $state(false);
+  let msgMenu = $state<{ msg: ThreadMessage; x: number; y: number } | null>(null);
+  let topicDraft = $state('');
+  let editingTopic = $state(false);
+  let dragOver = $state(false);
+
+  const quickEmojis = ['👍', '🔥', '✅', '👀', '🎉'];
+
+  const thread = $derived(store.activeThread);
+  const knownBotNames = $derived(store.bots.map((b) => b.name));
+
+  const participantIdSet = $derived(
+    new Set((thread?.participants ?? []).map((p) => p.bot_id))
+  );
+
+  const invitableBots = $derived(
+    store.bots.filter((b) => !participantIdSet.has(b.id))
+  );
+
+  // Sync topicDraft when active thread changes
+  $effect(() => {
+    topicDraft = thread?.topic ?? '';
+    editingTopic = false;
+  });
+
+  // Auto-scroll to bottom on new messages or streaming updates
+  $effect(() => {
+    void store.threadMessages.length;
+    void store.activeThreadStreamingText;
+    void store.activeThreadThinkingBot;
+    if (scrollEl) {
+      requestAnimationFrame(() => {
+        if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+      });
+    }
+  });
+
+  function providerBadge(provider: string | null | undefined, botId?: string | null): string | null {
+    if (botId && store.chiefOfStaffBot?.id === botId) return 'Chief of Staff';
+    if (provider === 'claude_code') return 'Claude Code';
+    if (provider === 'antigravity') return 'Antigravity';
+    if (provider === 'anthropic') return 'Anthropic';
+    return null;
+  }
+
+  function isCompactWithPrev(idx: number): boolean {
+    if (idx === 0) return false;
+    const prev = store.threadMessages[idx - 1];
+    const curr = store.threadMessages[idx];
+    if (!prev || !curr) return false;
+    if (curr.sender_type === 'system' || prev.sender_type === 'system') return false;
+    if (curr.reply_to_id) return false;
+    if (prev.sender_type !== curr.sender_type) return false;
+    if (prev.sender_bot_id !== curr.sender_bot_id) return false;
+    if (prev.sender_name !== curr.sender_name) return false;
+    const diff = new Date(curr.created_at).getTime() - new Date(prev.created_at).getTime();
+    return diff >= 0 && diff < 1000 * 60 * 5;
+  }
+
+  function shouldShowDaySep(idx: number): boolean {
+    if (idx === 0) return true;
+    const prev = store.threadMessages[idx - 1];
+    const curr = store.threadMessages[idx];
+    const d1 = new Date(prev.created_at);
+    const d2 = new Date(curr.created_at);
+    return (
+      d1.getFullYear() !== d2.getFullYear() ||
+      d1.getMonth() !== d2.getMonth() ||
+      d1.getDate() !== d2.getDate()
+    );
+  }
+
+  function findReplySource(replyId: string | null): ThreadMessage | null {
+    if (!replyId) return null;
+    return store.threadMessages.find((m) => m.id === replyId) ?? null;
+  }
+
+  function openMsgMenu(x: number, y: number, msg: ThreadMessage) {
+    participantsOpen = false;
+    msgMenu = {
+      msg,
+      x: Math.min(x, window.innerWidth - 230),
+      y: Math.min(y, window.innerHeight - 210)
+    };
+  }
+
+  async function saveTopic() {
+    if (!thread) return;
+    editingTopic = false;
+    const next = topicDraft.trim();
+    if (next !== thread.topic) {
+      await store.updateThread(thread.id, { topic: next });
+      store.showToast('Thread topic updated');
+    }
+  }
+
+  async function toggleStatus() {
+    if (!thread) return;
+    const nextStatus = thread.status === 'resolved' ? 'active' : 'resolved';
+    await store.updateThread(thread.id, { status: nextStatus });
+    store.showToast(nextStatus === 'resolved' ? 'Thread marked resolved' : 'Thread reopened');
+  }
+
+  function handleDragOver(e: DragEvent) {
+    if (!e.dataTransfer?.types.includes('Files')) return;
+    e.preventDefault();
+    dragOver = true;
+  }
+
+  function handleDragLeave(e: DragEvent) {
+    const current = e.currentTarget as HTMLElement | null;
+    if (current && e.relatedTarget && current.contains(e.relatedTarget as Node)) return;
+    dragOver = false;
+  }
+
+  async function handleDrop(e: DragEvent) {
+    e.preventDefault();
+    dragOver = false;
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      await store.uploadDroppedFiles(e.dataTransfer.files, 'thread');
+    }
+  }
+</script>
+
+<svelte:window
+  onclick={() => {
+    participantsOpen = false;
+    msgMenu = null;
+  }}
+/>
+
+<section class="thread-shell">
+  {#if thread}
+    <div
+      class="thread-main"
+      role="region"
+      aria-label="Thread"
+      ondragover={handleDragOver}
+      ondragleave={handleDragLeave}
+      ondrop={handleDrop}
+    >
+      {#if dragOver}
+        <div class="drop-overlay">
+          <div class="drop-box">
+            <Upload size={22} />
+            <span>Drop files to attach</span>
+          </div>
+        </div>
+      {/if}
+      <!-- Slack-like Room Header -->
+      <header class="thread-header">
+        <div class="header-left">
+          <div class="slug-row">
+            <span class="hash-badge"><Hash size={15} strokeWidth={2.2} /></span>
+            <h2 class="thread-slug">{thread.slug}</h2>
+            {#if thread.title && thread.title.toLowerCase() !== thread.slug.toLowerCase()}
+              <span class="thread-title-sep">·</span>
+              <span class="thread-title">{thread.title}</span>
+            {/if}
+          </div>
+          {#if thread.topic}
+            <p class="thread-topic-line">{thread.topic}</p>
+          {/if}
+        </div>
+
+        <div class="header-actions">
+          <button
+            class="status-pill"
+            class:resolved={thread.status === 'resolved'}
+            onclick={toggleStatus}
+            title="Toggle thread status"
+          >
+            {#if thread.status === 'resolved'}
+              <CheckCircle2 size={13} />
+              <span>Resolved</span>
+            {:else}
+              <CircleDot size={13} />
+              <span>Active</span>
+            {/if}
+          </button>
+
+          <div class="part-anchor">
+            <button
+              class="participants-btn"
+              onclick={(e) => {
+                e.stopPropagation();
+                msgMenu = null;
+                participantsOpen = !participantsOpen;
+              }}
+              title="Manage thread participants"
+            >
+              <div class="avatar-stack">
+                {#each thread.participants.slice(0, 4) as p (p.bot_id)}
+                  <span class="stack-item">
+                    <BotAvatar shape={p.shape} color={p.color} size={20} outlined={true} />
+                  </span>
+                {/each}
+              </div>
+              <span class="part-count">{thread.participants.length}</span>
+            </button>
+
+            {#if participantsOpen}
+              <div
+                class="participants-popover"
+                role="dialog"
+                tabindex="-1"
+                onclick={(e) => e.stopPropagation()}
+                onkeydown={(e) => e.key === 'Escape' && (participantsOpen = false)}
+              >
+                <div class="pop-title">
+                  <Users size={14} />
+                  <span>Participants ({thread.participants.length})</span>
+                </div>
+
+                <div class="pop-list">
+                  {#each thread.participants as p (p.bot_id)}
+                    <div class="pop-row">
+                      <BotAvatar shape={p.shape} color={p.color} size={24} />
+                      <div class="pop-info">
+                        <span class="pop-name">
+                          {p.name}
+                          {#if p.is_lead}
+                            <span class="lead-tag">Lead</span>
+                          {/if}
+                        </span>
+                        {#if providerBadge(p.provider, p.bot_id)}
+                          <span class="pop-sub">{providerBadge(p.provider, p.bot_id)}</span>
+                        {/if}
+                      </div>
+                      {#if thread.participants.length > 1}
+                        <button
+                          class="pop-icon-btn danger"
+                          title="Remove from thread"
+                          onclick={() => store.removeThreadParticipant(thread.id, p.bot_id)}
+                        >
+                          <UserMinus size={13} />
+                        </button>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+
+                {#if invitableBots.length > 0}
+                  <div class="pop-divider"></div>
+                  <div class="pop-subtitle">Add bot to thread</div>
+                  <div class="pop-list">
+                    {#each invitableBots as b (b.id)}
+                      <button
+                        class="pop-add-row"
+                        onclick={() => store.addThreadParticipant(thread.id, b.id)}
+                      >
+                        <BotAvatar shape={b.shape} color={b.color} size={22} />
+                        <span class="pop-name">{b.name}</span>
+                        <span class="add-plus"><Plus size={13} /></span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          </div>
+
+          <button
+            class="hdr-btn"
+            disabled={store.summarizingThread}
+            onclick={() => store.summarizeActiveThread()}
+            title="Ask Chief of Staff to summarize this thread"
+          >
+            <Sparkles size={14} />
+            <span>{store.summarizingThread ? 'Summarizing…' : 'Summarize'}</span>
+          </button>
+
+          <button
+            class="hdr-icon-btn"
+            class:active={store.threadInfoOpen}
+            onclick={() => (store.threadInfoOpen = !store.threadInfoOpen)}
+            title="Thread info"
+            aria-label="Toggle thread info drawer"
+          >
+            <PanelRight size={16} />
+          </button>
+        </div>
+      </header>
+
+      <!-- Slack-style Left-Aligned Message Stream -->
+      <div class="thread-scroll" bind:this={scrollEl}>
+        <div class="thread-stream">
+          {#if store.threadMessages.length === 0}
+            <div class="empty-thread">
+              <div class="empty-hash"><Hash size={24} /></div>
+              <h3>Welcome to #{thread.slug}</h3>
+              <p>
+                {thread.topic || 'Coordinate with your bots here. Use @mentions to direct specific agents or @all for the full room.'}
+              </p>
+            </div>
+          {/if}
+
+          {#each store.threadMessages as msg, idx (msg.id)}
+            {#if shouldShowDaySep(idx)}
+              <div class="day-divider">
+                <span>{formatMessageTimestamp(msg.created_at)}</span>
+              </div>
+            {/if}
+
+            {#if msg.sender_type === 'system'}
+              <div class="system-row">
+                <span class="system-pill">{msg.content}</span>
+              </div>
+            {:else}
+              {@const compact = isCompactWithPrev(idx)}
+              {@const replySource = findReplySource(msg.reply_to_id)}
+              {@const badge = msg.sender_type === 'bot' ? providerBadge(msg.sender_provider, msg.sender_bot_id) : null}
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div
+                class="slack-row"
+                class:compact
+                oncontextmenu={(e) => {
+                  e.preventDefault();
+                  openMsgMenu(e.clientX, e.clientY, msg);
+                }}
+              >
+                <div class="gutter">
+                  {#if !compact}
+                    {#if msg.sender_type === 'user'}
+                      <div class="user-av">{store.settings.user_initials}</div>
+                    {:else}
+                      <BotAvatar
+                        shape={msg.sender_shape || 'hexagon'}
+                        color={msg.sender_color || '#4d9bff'}
+                        size={34}
+                        expression={msg.sender_bot_id && store.happyBotId === msg.sender_bot_id ? 'happy' : 'neutral'}
+                      />
+                    {/if}
+                  {:else}
+                    <span class="hover-time">{formatClockTime(msg.created_at)}</span>
+                  {/if}
+                </div>
+
+                <div class="body-col">
+                  {#if !compact}
+                    <div class="speaker-line">
+                      <span class="speaker-name">{msg.sender_name}</span>
+                      {#if badge}
+                        <span
+                          class="engine-badge"
+                          class:chief={badge === 'Chief of Staff'}
+                          class:claude={badge === 'Claude Code'}
+                          class:agy={badge === 'Antigravity'}
+                        >
+                          {badge}
+                        </span>
+                      {/if}
+                      <span class="msg-time">{formatClockTime(msg.created_at)}</span>
+                    </div>
+                  {/if}
+
+                  {#if replySource}
+                    <div class="reply-quote">
+                      <span class="rq-bar"></span>
+                      <span class="rq-author">{replySource.sender_name}:</span>
+                      <span class="rq-snippet">{replySource.content || 'Attachment'}</span>
+                    </div>
+                  {/if}
+
+                  {#if msg.content}
+                    <div class="msg-text md-content selectable">
+                      {@html renderThreadMarkdown(msg.content, knownBotNames)}
+                    </div>
+                  {/if}
+
+                  {#if msg.attachments.length > 0}
+                    <div class="attachments-wrap">
+                      {#each msg.attachments as att (att.id)}
+                        {#if att.is_image}
+                          <button
+                            class="img-card"
+                            onclick={() => (store.lightboxAttachment = att)}
+                            title={att.original_name}
+                          >
+                            <img src={resolveAttachmentUrl(att.url)} alt={att.original_name} />
+                          </button>
+                        {:else}
+                          <a
+                            class="file-card"
+                            href={resolveAttachmentUrl(att.url)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            <FileText size={15} />
+                            <span>{att.original_name}</span>
+                          </a>
+                        {/if}
+                      {/each}
+                    </div>
+                  {/if}
+
+                  {#if msg.reactions.length > 0}
+                    <div class="reactions-bar">
+                      {#each msg.reactions as r}
+                        <button
+                          class="reaction-pill"
+                          onclick={() => store.toggleThreadReaction(msg.id, r.emoji)}
+                        >
+                          <span>{r.emoji}</span>
+                          {#if r.count > 1}
+                            <span class="r-count">{r.count}</span>
+                          {/if}
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+
+                <!-- Hover toolbar -->
+                <div class="row-toolbar">
+                  <button
+                    class="tb-btn"
+                    title="React"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                      openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
+                    }}
+                  >
+                    <Smile size={14} />
+                  </button>
+                  <button
+                    class="tb-btn"
+                    title="Reply"
+                    onclick={() => (store.threadReplyTo = msg)}
+                  >
+                    <Reply size={14} />
+                  </button>
+                  <button
+                    class="tb-btn"
+                    title="Copy"
+                    onclick={() => store.copyText(msg.content, 'Message copied')}
+                  >
+                    <Copy size={14} />
+                  </button>
+                  <button
+                    class="tb-btn"
+                    title="More"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                      openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
+                    }}
+                  >
+                    <MoreHorizontal size={14} />
+                  </button>
+                </div>
+              </div>
+            {/if}
+          {/each}
+
+          <!-- Live per-bot typing / streaming indicator -->
+          {#if store.activeThreadThinkingBot}
+            {@const tb = store.activeThreadThinkingBot}
+            {@const tbBadge = providerBadge(tb.bot_provider, tb.bot_id)}
+            <div class="slack-row streaming-row">
+              <div class="gutter">
+                <BotAvatar shape={tb.bot_shape} color={tb.bot_color} size={34} animate="think" />
+              </div>
+              <div class="body-col">
+                <div class="speaker-line">
+                  <span class="speaker-name">{tb.bot_name}</span>
+                  {#if tbBadge}
+                    <span
+                      class="engine-badge"
+                      class:chief={tbBadge === 'Chief of Staff'}
+                      class:claude={tbBadge === 'Claude Code'}
+                      class:agy={tbBadge === 'Antigravity'}
+                    >
+                      {tbBadge}
+                    </span>
+                  {/if}
+                  <span class="typing-label">thinking…</span>
+                </div>
+                {#if store.activeThreadStreamingText}
+                  <div class="msg-text md-content selectable">
+                    {@html renderThreadMarkdown(store.activeThreadStreamingText, knownBotNames)}
+                  </div>
+                {:else}
+                  <div class="typing-dots">
+                    <span></span><span></span><span></span>
+                  </div>
+                {/if}
+              </div>
+            </div>
+          {/if}
+        </div>
+      </div>
+
+      <!-- Bottom Thread Composer -->
+      <ThreadComposer />
+    </div>
+
+    <!-- Slide-in Thread Info Right Drawer -->
+    {#if store.threadInfoOpen}
+      <aside class="info-drawer">
+        <div class="drawer-head">
+          <div class="drawer-title">Thread Info</div>
+          <button
+            class="drawer-close"
+            onclick={() => (store.threadInfoOpen = false)}
+            aria-label="Close thread info"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div class="drawer-body">
+          <div class="info-section">
+            <div class="info-label">Channel</div>
+            <div class="info-slug">#{thread.slug}</div>
+            <div class="info-title">{thread.title}</div>
+          </div>
+
+          <div class="info-section">
+            <div class="info-label-row">
+              <span class="info-label">Topic / Goal</span>
+              {#if !editingTopic}
+                <button class="edit-link" onclick={() => (editingTopic = true)}>Edit</button>
+              {/if}
+            </div>
+            {#if editingTopic}
+              <textarea
+                class="topic-input selectable"
+                rows="3"
+                bind:value={topicDraft}
+                placeholder="Describe what this thread is trying to accomplish..."
+              ></textarea>
+              <div class="topic-actions">
+                <button class="btn-ghost" onclick={() => { topicDraft = thread.topic; editingTopic = false; }}>
+                  Cancel
+                </button>
+                <button class="btn-primary" onclick={saveTopic}>Save</button>
+              </div>
+            {:else}
+              <p class="info-topic">
+                {thread.topic || 'No topic set yet.'}
+              </p>
+            {/if}
+          </div>
+
+          <div class="info-section">
+            <div class="info-label">Status</div>
+            <button
+              class="drawer-status-btn"
+              class:resolved={thread.status === 'resolved'}
+              onclick={toggleStatus}
+            >
+              {#if thread.status === 'resolved'}
+                <CheckCircle2 size={15} />
+                <span>Resolved — click to reopen</span>
+              {:else}
+                <CircleDot size={15} />
+                <span>Active — click to resolve</span>
+              {/if}
+            </button>
+          </div>
+
+          <div class="info-section">
+            <div class="info-label">Participants ({thread.participants.length})</div>
+            <div class="drawer-roster">
+              {#each thread.participants as p (p.bot_id)}
+                <div class="roster-row">
+                  <BotAvatar shape={p.shape} color={p.color} size={26} />
+                  <div class="roster-meta">
+                    <span class="roster-name">{p.name}</span>
+                    {#if providerBadge(p.provider, p.bot_id)}
+                      <span class="roster-sub">{providerBadge(p.provider, p.bot_id)}</span>
+                    {/if}
+                  </div>
+                  {#if thread.participants.length > 1}
+                    <button
+                      class="pop-icon-btn danger"
+                      title="Remove from thread"
+                      onclick={() => store.removeThreadParticipant(thread.id, p.bot_id)}
+                    >
+                      <UserMinus size={13} />
+                    </button>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+
+            {#if invitableBots.length > 0}
+              <div class="invite-wrap">
+                <div class="invite-lbl">Add to thread</div>
+                <div class="invite-chips">
+                  {#each invitableBots as b (b.id)}
+                    <button
+                      class="invite-chip"
+                      onclick={() => store.addThreadParticipant(thread.id, b.id)}
+                    >
+                      <BotAvatar shape={b.shape} color={b.color} size={16} />
+                      <span>{b.name}</span>
+                      <Plus size={12} />
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          </div>
+
+          <div class="info-section actions-sec">
+            <button
+              class="drawer-action-btn primary"
+              disabled={store.summarizingThread}
+              onclick={() => store.summarizeActiveThread()}
+            >
+              <Sparkles size={15} />
+              <span>
+                {store.summarizingThread ? 'Summarizing thread…' : 'Ask Chief of Staff to summarize'}
+              </span>
+            </button>
+
+            {#if store.chiefOfStaffBot}
+              {@const cos = store.chiefOfStaffBot}
+              <button
+                class="drawer-action-btn"
+                onclick={() => store.selectBot(cos.id)}
+              >
+                <Crown size={15} />
+                <span>Back to Chief of Staff</span>
+                <ArrowUpRight size={14} class="ml-auto" />
+              </button>
+            {/if}
+          </div>
+        </div>
+      </aside>
+    {/if}
+  {:else}
+    <div class="empty-thread">
+      <p>Select a thread from the sidebar or start a new one.</p>
+    </div>
+  {/if}
+</section>
+
+<!-- Thread Message Context Menu -->
+{#if msgMenu}
+  {@const m = msgMenu.msg}
+  <div
+    class="msg-context"
+    role="menu"
+    tabindex="-1"
+    style:left="{msgMenu.x}px"
+    style:top="{msgMenu.y}px"
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => e.key === 'Escape' && (msgMenu = null)}
+  >
+    <div class="emoji-row">
+      {#each quickEmojis as em}
+        <button
+          class="emoji-btn"
+          onclick={() => {
+            msgMenu = null;
+            store.toggleThreadReaction(m.id, em);
+          }}
+        >
+          {em}
+        </button>
+      {/each}
+    </div>
+    <div class="ctx-div"></div>
+    <button
+      class="ctx-item"
+      onclick={() => {
+        msgMenu = null;
+        store.threadReplyTo = m;
+      }}
+    >
+      <Reply size={14} />
+      <span>Reply</span>
+    </button>
+    <button
+      class="ctx-item"
+      onclick={() => {
+        msgMenu = null;
+        store.copyText(m.content, 'Message copied');
+      }}
+    >
+      <Copy size={14} />
+      <span>Copy text</span>
+    </button>
+    <button
+      class="ctx-item"
+      onclick={() => {
+        msgMenu = null;
+        store.copyText(m.request_id, 'Request ID copied');
+      }}
+    >
+      <Copy size={14} />
+      <span>Copy request ID</span>
+    </button>
+  </div>
+{/if}
+
+<style>
+  .thread-shell {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    background: var(--bg-chat);
+    overflow: hidden;
+  }
+
+  .thread-main {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 12px;
+    border-radius: 18px;
+    background: rgba(18, 18, 22, 0.78);
+    backdrop-filter: blur(6px);
+    border: 2px dashed rgba(77, 155, 255, 0.7);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 60;
+    pointer-events: none;
+  }
+
+  .drop-box {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  .thread-header {
+    min-height: 58px;
+    padding: 10px 16px 10px 20px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    background: rgba(18, 18, 18, 0.94);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-shrink: 0;
+    -webkit-app-region: drag;
+  }
+
+  .header-left {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    -webkit-app-region: no-drag;
+  }
+
+  .slug-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .hash-badge {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.06);
+    color: #d4d4d8;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .thread-slug {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-strong);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .thread-title-sep {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .thread-title {
+    font-size: 13.5px;
+    color: var(--text-secondary);
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .thread-topic-line {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding-left: 30px;
+  }
+
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    -webkit-app-region: no-drag;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+    background: rgba(52, 199, 89, 0.12);
+    border: 1px solid rgba(52, 199, 89, 0.28);
+    color: #5ce07f;
+    transition: background 0.12s ease;
+  }
+
+  .status-pill:hover {
+    background: rgba(52, 199, 89, 0.2);
+  }
+
+  .status-pill.resolved {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: var(--text-secondary);
+  }
+
+  .part-anchor {
+    position: relative;
+  }
+
+  .participants-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 30px;
+    padding: 0 10px 0 6px;
+    border-radius: 999px;
+    background: #1f1f22;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+
+  .participants-btn:hover {
+    background: #29292d;
+  }
+
+  .avatar-stack {
+    display: flex;
+    align-items: center;
+  }
+
+  .stack-item {
+    display: inline-flex;
+    margin-left: -6px;
+  }
+
+  .stack-item:first-child {
+    margin-left: 0;
+  }
+
+  .part-count {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .participants-popover {
+    position: absolute;
+    top: 38px;
+    right: 0;
+    width: 270px;
+    background: #1d1d20;
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 14px;
+    padding: 10px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65);
+    z-index: 60;
+    animation: fade-in 0.1s ease-out;
+  }
+
+  .pop-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    padding: 2px 4px 8px;
+  }
+
+  .pop-subtitle {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-muted);
+    padding: 2px 4px 6px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .pop-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .pop-row,
+  .pop-add-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 6px 7px;
+    border-radius: 9px;
+    width: 100%;
+    text-align: left;
+  }
+
+  .pop-add-row:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .pop-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .pop-name {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-strong);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .lead-tag {
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(246, 148, 18, 0.18);
+    color: #ffbd59;
+  }
+
+  .pop-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .pop-icon-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pop-icon-btn.danger:hover {
+    background: rgba(240, 77, 88, 0.16);
+    color: #f04d58;
+  }
+
+  .add-plus {
+    margin-left: auto;
+    color: #7cc0ff;
+    display: flex;
+  }
+
+  .pop-divider {
+    height: 1px;
+    background: rgba(255, 255, 255, 0.08);
+    margin: 8px 2px;
+  }
+
+  .hdr-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: #1f1f22;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: #e4e4e7;
+    font-size: 12.5px;
+    font-weight: 500;
+    transition: background 0.12s ease;
+  }
+
+  .hdr-btn:hover:not(:disabled) {
+    background: #2b2b2f;
+    color: #ffffff;
+  }
+
+  .hdr-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  .hdr-icon-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .hdr-icon-btn:hover,
+  .hdr-icon-btn.active {
+    background: rgba(255, 255, 255, 0.09);
+    color: #ffffff;
+  }
+
+  .thread-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px 0 16px;
+  }
+
+  .thread-stream {
+    max-width: 880px;
+    margin: 0 auto;
+    padding: 0 20px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .empty-thread {
+    padding: 64px 24px;
+    text-align: center;
+    color: var(--text-secondary);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .empty-hash {
+    width: 48px;
+    height: 48px;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.06);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-strong);
+    margin-bottom: 4px;
+  }
+
+  .empty-thread h3 {
+    margin: 0;
+    font-size: 17px;
+    color: var(--text-strong);
+  }
+
+  .empty-thread p {
+    margin: 0;
+    max-width: 420px;
+    font-size: 13.5px;
+  }
+
+  .day-divider {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 14px 0 10px;
+    position: relative;
+  }
+
+  .day-divider::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 1px;
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .day-divider span {
+    position: relative;
+    background: var(--bg-chat);
+    padding: 2px 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .system-row {
+    display: flex;
+    justify-content: center;
+    margin: 8px 0;
+  }
+
+  .system-pill {
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    padding: 3px 12px;
+    border-radius: 999px;
+  }
+
+  .slack-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 7px 10px;
+    border-radius: 10px;
+    position: relative;
+    transition: background 0.08s ease;
+  }
+
+  .slack-row.compact {
+    padding-top: 2px;
+    padding-bottom: 2px;
+  }
+
+  .slack-row:hover {
+    background: rgba(255, 255, 255, 0.032);
+  }
+
+  .gutter {
+    width: 38px;
+    flex-shrink: 0;
+    display: flex;
+    justify-content: center;
+    padding-top: 2px;
+  }
+
+  .user-av {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: #232328;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #e4e4e7;
+    font-size: 12.5px;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .hover-time {
+    font-size: 10px;
+    color: var(--text-muted);
+    opacity: 0;
+    padding-top: 4px;
+    white-space: nowrap;
+  }
+
+  .slack-row:hover .hover-time {
+    opacity: 1;
+  }
+
+  .body-col {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .speaker-line {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 2px;
+    flex-wrap: wrap;
+  }
+
+  .speaker-name {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .engine-badge {
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.07);
+    color: #c4c4cc;
+  }
+
+  .engine-badge.chief {
+    background: rgba(246, 148, 18, 0.16);
+    color: #ffbd59;
+  }
+
+  .engine-badge.claude {
+    background: rgba(249, 103, 14, 0.16);
+    color: #ff9c5b;
+  }
+
+  .engine-badge.agy {
+    background: rgba(24, 132, 252, 0.16);
+    color: #7cc0ff;
+  }
+
+  .msg-time,
+  .typing-label {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .reply-quote {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-bottom: 4px;
+    max-width: 520px;
+  }
+
+  .rq-bar {
+    width: 2px;
+    height: 13px;
+    border-radius: 2px;
+    background: rgba(255, 255, 255, 0.26);
+    flex-shrink: 0;
+  }
+
+  .rq-author {
+    font-weight: 600;
+    color: #c4c4cc;
+    flex-shrink: 0;
+  }
+
+  .rq-snippet {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .msg-text {
+    font-size: 14.2px;
+    line-height: 1.5;
+    color: #eaeaea;
+    word-break: break-word;
+  }
+
+  .attachments-wrap {
+    margin-top: 8px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .img-card {
+    border-radius: 12px;
+    overflow: hidden;
+    max-width: 320px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .img-card img {
+    display: block;
+    max-height: 220px;
+    width: auto;
+    object-fit: cover;
+  }
+
+  .file-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 11px;
+    border-radius: 10px;
+    background: #1f1f22;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--text-primary);
+    text-decoration: none;
+    font-size: 12.5px;
+  }
+
+  .reactions-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 6px;
+  }
+
+  .reaction-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #222226;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    font-size: 12.5px;
+  }
+
+  .reaction-pill:hover {
+    background: #2c2c32;
+  }
+
+  .r-count {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .row-toolbar {
+    position: absolute;
+    top: -10px;
+    right: 10px;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 9px;
+    background: #1f1f22;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.1s ease;
+  }
+
+  .slack-row:hover .row-toolbar {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .tb-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .tb-btn:hover {
+    background: rgba(255, 255, 255, 0.09);
+    color: #ffffff;
+  }
+
+  .typing-dots {
+    display: inline-flex;
+    gap: 5px;
+    padding: 6px 2px;
+  }
+
+  .typing-dots span {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #8e8e93;
+    animation: pulse-dot 1.1s ease-in-out infinite;
+  }
+
+  .typing-dots span:nth-child(2) {
+    animation-delay: 0.18s;
+  }
+
+  .typing-dots span:nth-child(3) {
+    animation-delay: 0.36s;
+  }
+
+  /* Thread Info Right Drawer */
+  .info-drawer {
+    width: 304px;
+    min-width: 304px;
+    height: 100%;
+    background: #111113;
+    border-left: 1px solid rgba(255, 255, 255, 0.07);
+    display: flex;
+    flex-direction: column;
+    animation: fade-in 0.12s ease-out;
+  }
+
+  .drawer-head {
+    height: 58px;
+    padding: 0 14px 0 18px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .drawer-title {
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .drawer-close {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .drawer-close:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #fff;
+  }
+
+  .drawer-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .info-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .info-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .info-label {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+  }
+
+  .edit-link {
+    font-size: 12px;
+    color: #7cc0ff;
+  }
+
+  .edit-link:hover {
+    text-decoration: underline;
+  }
+
+  .info-slug {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .info-title {
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+
+  .info-topic {
+    margin: 0;
+    font-size: 13px;
+    color: #d4d4d8;
+    line-height: 1.45;
+  }
+
+  .topic-input {
+    width: 100%;
+    background: #1a1a1d;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 10px;
+    padding: 8px 10px;
+    font-size: 13px;
+    color: #ffffff;
+    resize: vertical;
+    outline: none;
+  }
+
+  .topic-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 4px;
+  }
+
+  .btn-ghost {
+    padding: 5px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .btn-primary {
+    padding: 5px 12px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    background: #4d9bff;
+    color: #0b0b0c;
+  }
+
+  .drawer-status-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 11px;
+    border-radius: 10px;
+    font-size: 13px;
+    background: rgba(52, 199, 89, 0.1);
+    border: 1px solid rgba(52, 199, 89, 0.24);
+    color: #5ce07f;
+    text-align: left;
+  }
+
+  .drawer-status-btn.resolved {
+    background: rgba(255, 255, 255, 0.05);
+    border-color: rgba(255, 255, 255, 0.1);
+    color: var(--text-secondary);
+  }
+
+  .drawer-roster {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .roster-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 5px 6px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.03);
+  }
+
+  .roster-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .roster-name {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-strong);
+  }
+
+  .roster-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .invite-wrap {
+    margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .invite-lbl {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .invite-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .invite-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+
+  .invite-chip:hover {
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .actions-sec {
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+  }
+
+  .drawer-action-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    font-size: 13px;
+    font-weight: 500;
+    background: #1d1d20;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: var(--text-primary);
+    text-align: left;
+  }
+
+  .drawer-action-btn:hover:not(:disabled) {
+    background: #27272c;
+    color: #fff;
+  }
+
+  .drawer-action-btn.primary {
+    background: rgba(246, 148, 18, 0.14);
+    border-color: rgba(246, 148, 18, 0.28);
+    color: #ffbd59;
+  }
+
+  .drawer-action-btn.primary:hover:not(:disabled) {
+    background: rgba(246, 148, 18, 0.22);
+  }
+
+  /* Context menu */
+  .msg-context {
+    position: fixed;
+    width: 218px;
+    background: #1d1d1f;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 14px;
+    padding: 6px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
+    z-index: 250;
+    animation: fade-in 0.1s ease-out;
+  }
+
+  .emoji-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 6px;
+  }
+
+  .emoji-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    font-size: 17px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .emoji-btn:hover {
+    background: rgba(255, 255, 255, 0.09);
+    transform: scale(1.12);
+  }
+
+  .ctx-div {
+    height: 1px;
+    background: rgba(255, 255, 255, 0.08);
+    margin: 5px 4px;
+  }
+
+  .ctx-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size: 13.5px;
+    color: var(--text-primary);
+    text-align: left;
+  }
+
+  .ctx-item:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+</style>

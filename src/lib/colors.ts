@@ -146,3 +146,9 @@ export function getSwatch(hex: string): SwatchDef {
     BOT_SWATCHES[2]
   );
 }
+
+export function getEffectiveSwatch(botColor: string, accent: string): SwatchDef {
+  if (accent === 'Graphite') return getSwatch('#777777');
+  if (accent === 'Blue') return getSwatch('#1884fc');
+  return getSwatch(botColor);
+}

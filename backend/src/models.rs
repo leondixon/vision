@@ -1,4 +1,16 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+fn default_bot_role() -> String {
+    "specialist".to_string()
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bot {
@@ -21,6 +33,14 @@ pub struct Bot {
     pub last_message_at: String,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default = "default_bot_role")]
+    pub role: String, // "chief_of_staff" | "specialist"
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -32,6 +52,14 @@ pub struct CreateBotReq {
     pub description: String,
     #[serde(default)]
     pub system_prompt: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -43,6 +71,7 @@ pub struct UpdateBotReq {
     pub system_prompt: Option<String>,
     pub is_private: Option<bool>,
     pub pinned: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub section: Option<Option<String>>,
     pub hidden: Option<bool>,
     pub unread_count: Option<i64>,
@@ -50,6 +79,13 @@ pub struct UpdateBotReq {
     pub voice_speed: Option<String>,
     pub language: Option<String>,
     pub computer_status: Option<String>,
+    pub role: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub provider: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub working_dir: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +124,15 @@ pub struct Reaction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadRef {
+    pub thread_id: String,
+    pub slug: String,
+    pub title: String,
+    pub topic: String,
+    pub participant_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
     pub bot_id: String,
@@ -99,6 +144,8 @@ pub struct Message {
     pub reactions: Vec<Reaction>,
     pub request_id: String,
     pub created_at: String,
+    #[serde(default)]
+    pub thread_ref: Option<ThreadRef>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -254,6 +301,26 @@ pub struct CreateVaultReq {
     pub password: String,
 }
 
+fn default_claude_cli_path() -> String {
+    "claude".to_string()
+}
+
+fn default_claude_permission_mode() -> String {
+    "default".to_string()
+}
+
+fn default_antigravity_mode() -> String {
+    "acp".to_string()
+}
+
+fn default_antigravity_cli_path() -> String {
+    "agy".to_string()
+}
+
+fn default_antigravity_model() -> String {
+    "flash".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub user_name: String,
@@ -270,12 +337,28 @@ pub struct AppSettings {
     pub route_traffic: bool,
     pub read_texts: bool,
     pub send_texts: bool,
-    pub provider: String, // "local_smart" | "xai" | "openai" | "anthropic" | "ollama"
+    pub provider: String, // "local_smart" | "xai" | "openai" | "anthropic" | "ollama" | "claude_code" | "antigravity"
     pub model: String,
     pub api_key: String,
     pub base_url: String,
     pub weekly_usage_pct: i64,
     pub messages_sent: i64,
+    #[serde(default = "default_claude_cli_path")]
+    pub claude_cli_path: String,
+    #[serde(default)]
+    pub claude_working_dir: String,
+    #[serde(default = "default_claude_permission_mode")]
+    pub claude_permission_mode: String, // "default" | "plan" | "acceptEdits" | "dontAsk"
+    #[serde(default = "default_antigravity_mode")]
+    pub antigravity_mode: String, // "acp" | "auto" | "conversation_service" | "cli" | "sdk"
+    #[serde(default = "default_antigravity_cli_path")]
+    pub antigravity_cli_path: String,
+    #[serde(default)]
+    pub antigravity_address: String,
+    #[serde(default)]
+    pub antigravity_token: String,
+    #[serde(default = "default_antigravity_model")]
+    pub antigravity_model: String, // "flash" | "pro" | "flash_lite"
 }
 
 impl Default for AppSettings {
@@ -301,6 +384,14 @@ impl Default for AppSettings {
             base_url: String::new(),
             weekly_usage_pct: 1,
             messages_sent: 4,
+            claude_cli_path: default_claude_cli_path(),
+            claude_working_dir: String::new(),
+            claude_permission_mode: default_claude_permission_mode(),
+            antigravity_mode: default_antigravity_mode(),
+            antigravity_cli_path: default_antigravity_cli_path(),
+            antigravity_address: String::new(),
+            antigravity_token: String::new(),
+            antigravity_model: default_antigravity_model(),
         }
     }
 }
@@ -325,6 +416,127 @@ pub struct PatchSettingsReq {
     pub model: Option<String>,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
+    pub claude_cli_path: Option<String>,
+    pub claude_working_dir: Option<String>,
+    pub claude_permission_mode: Option<String>,
+    pub antigravity_mode: Option<String>,
+    pub antigravity_cli_path: Option<String>,
+    pub antigravity_address: Option<String>,
+    pub antigravity_token: Option<String>,
+    pub antigravity_model: Option<String>,
+}
+
+// Integration DTOs
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrationCheck {
+    pub id: String,
+    pub name: String,
+    pub available: bool,
+    pub active_transport: String,
+    pub version: Option<String>,
+    pub detail: String,
+    pub binary_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrationsStatusResponse {
+    pub claude_code: IntegrationCheck,
+    pub anthropic: IntegrationCheck,
+    pub antigravity: IntegrationCheck,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TestIntegrationReq {
+    pub integration: String, // "claude_code" | "antigravity" | "anthropic"
+}
+
+// Thread DTOs
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadParticipant {
+    pub bot_id: String,
+    pub name: String,
+    pub shape: String,
+    pub color: String,
+    pub role: String,
+    pub provider: Option<String>,
+    pub is_lead: bool,
+    pub joined_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Thread {
+    pub id: String,
+    pub title: String,
+    pub slug: String,
+    pub topic: String,
+    pub status: String, // "active" | "archived"
+    pub created_by_bot_id: Option<String>,
+    pub origin_message_id: Option<String>,
+    pub pinned: bool,
+    pub unread_count: i64,
+    pub last_message_preview: String,
+    pub last_message_at: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub participants: Vec<ThreadParticipant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadMessage {
+    pub id: String,
+    pub thread_id: String,
+    pub sender_type: String, // "user" | "bot" | "system"
+    pub sender_bot_id: Option<String>,
+    pub sender_name: String,
+    pub sender_shape: Option<String>,
+    pub sender_color: Option<String>,
+    pub sender_provider: Option<String>,
+    pub content: String,
+    pub reply_to_id: Option<String>,
+    pub mentions: Vec<String>,
+    pub attachments: Vec<Attachment>,
+    pub reactions: Vec<Reaction>,
+    pub metadata: Option<serde_json::Value>,
+    pub request_id: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateThreadReq {
+    pub title: String,
+    pub slug: Option<String>,
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub participant_ids: Vec<String>,
+    pub created_by_bot_id: Option<String>,
+    pub origin_message_id: Option<String>,
+    pub initial_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UpdateThreadReq {
+    pub title: Option<String>,
+    pub topic: Option<String>,
+    pub status: Option<String>,
+    pub pinned: Option<bool>,
+    pub unread_count: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AddParticipantReq {
+    pub bot_id: String,
+    #[serde(default)]
+    pub is_lead: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SendThreadMessageReq {
+    pub content: String,
+    pub reply_to_id: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub target_bot_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -339,9 +551,24 @@ pub struct SearchMessageHit {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SearchThreadMessageHit {
+    pub message_id: String,
+    pub thread_id: String,
+    pub thread_title: String,
+    pub thread_slug: String,
+    pub sender_name: String,
+    pub snippet: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SearchResults {
     pub bots: Vec<Bot>,
     pub messages: Vec<SearchMessageHit>,
+    #[serde(default)]
+    pub threads: Vec<Thread>,
+    #[serde(default)]
+    pub thread_messages: Vec<SearchThreadMessageHit>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -350,7 +577,183 @@ pub enum StreamEvent {
     UserMessage { message: Message },
     Thinking {},
     Delta { text: String },
+    ThreadCreated { thread: Thread },
     Done { message: Message, bot: Bot },
     Card { message: Message, bot: Bot },
     Error { error: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ThreadStreamEvent {
+    UserMessage {
+        message: ThreadMessage,
+    },
+    SystemMessage {
+        message: ThreadMessage,
+    },
+    ParticipantAdded {
+        participant: ThreadParticipant,
+        thread: Thread,
+    },
+    BotThinking {
+        bot_id: String,
+        bot_name: String,
+        bot_shape: String,
+        bot_color: String,
+        bot_provider: Option<String>,
+    },
+    BotDelta {
+        bot_id: String,
+        text: String,
+    },
+    BotDone {
+        message: ThreadMessage,
+        thread: Thread,
+    },
+    Error {
+        bot_id: Option<String>,
+        error: String,
+    },
+    StreamComplete {
+        thread: Thread,
+    },
+}
+
+fn default_member_role() -> String {
+    "member".to_string()
+}
+
+// ============================================================================
+// Bot Computer Sandbox DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputerLog {
+    pub id: String,
+    pub bot_id: String,
+    pub command: String,
+    pub working_dir: String,
+    pub status: String, // "pending_approval" | "running" | "completed" | "failed" | "rejected"
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub created_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputerFileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputerStateResponse {
+    pub bot_id: String,
+    pub status: String,
+    pub working_dir: String,
+    pub execution_mode: String,
+    pub logs: Vec<ComputerLog>,
+    pub files: Vec<ComputerFileEntry>,
+    pub pending_count: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExecComputerReq {
+    pub command: String,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+}
+
+// ============================================================================
+// Bot Members & Teach Task DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotMember {
+    pub id: String,
+    pub bot_id: String,
+    pub name: String,
+    pub email: String,
+    pub role: String, // "member" | "manager"
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateBotMemberReq {
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default = "default_member_role")]
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TeachTaskReq {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub create_routine: bool,
+    #[serde(default)]
+    pub schedule_label: Option<String>,
+    #[serde(default)]
+    pub interval_minutes: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeachTaskResponse {
+    pub skill: Skill,
+    pub routine: Option<Routine>,
+}
+
+// ============================================================================
+// macOS Native Apps Bridge DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MacAppStatus {
+    pub app_id: String,
+    pub name: String,
+    pub connected: bool,
+    pub supported: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MacQueryReq {
+    pub app: String,
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MacQueryResponse {
+    pub ok: bool,
+    pub app: String,
+    pub items: Vec<String>,
+    pub detail: String,
+}
+
+// ============================================================================
+// Live Updates & Message Regeneration DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdatesResponse {
+    pub server_time: String,
+    pub updated_bots: Vec<Bot>,
+    pub updated_threads: Vec<Thread>,
+    pub pending_approvals: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RegenerateMessageReq {
+    #[serde(default)]
+    pub message_id: Option<String>,
 }

@@ -1,13 +1,35 @@
 <script lang="ts">
-  import { Search, Plus, Users, Keyboard, Store } from 'lucide-svelte';
+  import { Search, Plus, Users, Keyboard, Store, Hash, Sparkles, Terminal } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
-  import type { SearchMessageHit } from '../types';
+  import type { SearchMessageHit, SearchThreadMessageHit, Thread } from '../types';
 
   let query = $state('');
   let selectedIdx = $state(0);
   let msgHits = $state<SearchMessageHit[]>([]);
+  let threadHits = $state<Thread[]>([]);
+  let threadMsgHits = $state<SearchThreadMessageHit[]>([]);
+
+  const filteredThreads = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return store.threads.slice(0, 5);
+    const local = store.threads.filter(
+      (t) =>
+        t.slug.toLowerCase().includes(q) ||
+        t.title.toLowerCase().includes(q) ||
+        t.topic.toLowerCase().includes(q) ||
+        t.last_message_preview.toLowerCase().includes(q)
+    );
+    const seen = new Set(local.map((t) => t.id));
+    for (const remote of threadHits) {
+      if (!seen.has(remote.id)) {
+        local.push(remote);
+        seen.add(remote.id);
+      }
+    }
+    return local;
+  });
 
   const filteredBots = $derived.by(() => {
     const q = query.trim().toLowerCase();
@@ -21,6 +43,16 @@
 
   const actions = [
     {
+      id: 'new-thread',
+      title: 'New group chat',
+      sub: 'Start a multi-bot collaboration Thread',
+      icon: 'hash',
+      run: () => {
+        store.searchOpen = false;
+        store.createThreadOpen = true;
+      }
+    },
+    {
       id: 'new-bot',
       title: 'New Bot',
       sub: '',
@@ -31,13 +63,33 @@
       }
     },
     {
-      id: 'group-chat',
-      title: 'New group chat',
-      sub: '',
+      id: 'team-bots',
+      title: 'Team Bots',
+      sub: 'Browse pre-built Bot templates',
       icon: 'users',
       run: () => {
         store.searchOpen = false;
-        store.createBotOpen = true;
+        store.teamBotsOpen = true;
+      }
+    },
+    {
+      id: 'teach-task',
+      title: 'Teach a task',
+      sub: 'Teach the active Bot a repeatable skill or routine',
+      icon: 'sparkles',
+      run: () => {
+        store.searchOpen = false;
+        store.teachTaskOpen = true;
+      }
+    },
+    {
+      id: 'bot-computer',
+      title: "Bot's computer",
+      sub: 'Inspect workspace files, run commands & review approvals',
+      icon: 'terminal',
+      run: () => {
+        store.searchOpen = false;
+        store.computerModalOpen = true;
       }
     },
     {
@@ -51,19 +103,9 @@
       }
     },
     {
-      id: 'team-bots',
-      title: 'Team Bots',
-      sub: 'Sidebar',
-      icon: 'users',
-      run: () => {
-        store.searchOpen = false;
-        store.connectAppsOpen = true;
-      }
-    },
-    {
       id: 'connect-apps',
-      title: 'Connect apps',
-      sub: 'Search across apps and skills',
+      title: 'Connect apps & integrations',
+      sub: 'Claude Code, Antigravity, apps and skills',
       icon: 'store',
       run: () => {
         store.searchOpen = false;
@@ -85,21 +127,27 @@
     selectedIdx = 0;
     if (!q) {
       msgHits = [];
+      threadHits = [];
+      threadMsgHits = [];
       return;
     }
     const timer = setTimeout(async () => {
       try {
         const res = await api.search(q);
-        msgHits = res.messages;
+        msgHits = res.messages ?? [];
+        threadHits = res.threads ?? [];
+        threadMsgHits = res.thread_messages ?? [];
       } catch {
         msgHits = [];
+        threadHits = [];
+        threadMsgHits = [];
       }
     }, 140);
     return () => clearTimeout(timer);
   });
 
   function handleKeydown(e: KeyboardEvent) {
-    const total = filteredBots.length + filteredActions.length;
+    const total = filteredThreads.length + filteredBots.length + filteredActions.length;
     if (e.key === 'Escape') {
       store.searchOpen = false;
     } else if (e.key === 'ArrowDown') {
@@ -110,14 +158,20 @@
       if (total > 0) selectedIdx = (selectedIdx - 1 + total) % total;
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      if (selectedIdx < filteredBots.length) {
-        const b = filteredBots[selectedIdx];
+      if (selectedIdx < filteredThreads.length) {
+        const t = filteredThreads[selectedIdx];
+        if (t) {
+          store.searchOpen = false;
+          store.selectThread(t.id);
+        }
+      } else if (selectedIdx < filteredThreads.length + filteredBots.length) {
+        const b = filteredBots[selectedIdx - filteredThreads.length];
         if (b) {
           store.searchOpen = false;
           store.selectBot(b.id);
         }
       } else {
-        const act = filteredActions[selectedIdx - filteredBots.length];
+        const act = filteredActions[selectedIdx - filteredThreads.length - filteredBots.length];
         act?.run();
       }
     }
@@ -134,19 +188,46 @@
       <input
         class="search-input selectable"
         autofocus
-        placeholder="Search Bots, chats, settings..."
+        placeholder="Search Threads, Bots, messages..."
         bind:value={query}
       />
     </div>
 
     <div class="palette-scroll">
-      {#if filteredBots.length > 0}
-        <div class="group-lbl">Bots</div>
-        {#each filteredBots as bot, i (bot.id)}
+      {#if filteredThreads.length > 0}
+        <div class="group-lbl">Threads</div>
+        {#each filteredThreads as thread, i (thread.id)}
           <button
             class="row"
             class:active={selectedIdx === i}
             onmouseenter={() => (selectedIdx = i)}
+            onclick={() => {
+              store.searchOpen = false;
+              store.selectThread(thread.id);
+            }}
+          >
+            <span class="act-circle hash-ico"><Hash size={15} /></span>
+            <div class="row-col">
+              <span class="row-title">#{thread.slug} <span class="title-dim">{thread.title}</span></span>
+              {#if thread.last_message_preview || thread.topic}
+                <span class="row-sub">{thread.last_message_preview || thread.topic}</span>
+              {/if}
+            </div>
+            {#if thread.unread_count > 0}
+              <span class="unread-dot"></span>
+            {/if}
+          </button>
+        {/each}
+      {/if}
+
+      {#if filteredBots.length > 0}
+        <div class="group-lbl">Bots</div>
+        {#each filteredBots as bot, i (bot.id)}
+          {@const idx = filteredThreads.length + i}
+          <button
+            class="row"
+            class:active={selectedIdx === idx}
+            onmouseenter={() => (selectedIdx = idx)}
             onclick={() => {
               store.searchOpen = false;
               store.selectBot(bot.id);
@@ -157,6 +238,25 @@
             {#if bot.unread_count > 0}
               <span class="unread-dot"></span>
             {/if}
+          </button>
+        {/each}
+      {/if}
+
+      {#if threadMsgHits.length > 0}
+        <div class="group-lbl">Thread Messages</div>
+        {#each threadMsgHits as hit (hit.message_id)}
+          <button
+            class="row"
+            onclick={() => {
+              store.searchOpen = false;
+              store.selectThread(hit.thread_id);
+            }}
+          >
+            <span class="act-circle hash-ico"><Hash size={14} /></span>
+            <div class="row-col">
+              <span class="row-title">#{hit.thread_slug} · {hit.sender_name}</span>
+              <span class="row-sub">{hit.snippet}</span>
+            </div>
           </button>
         {/each}
       {/if}
@@ -183,7 +283,7 @@
       {#if filteredActions.length > 0}
         <div class="group-lbl">Actions</div>
         {#each filteredActions as act, i (act.id)}
-          {@const idx = filteredBots.length + i}
+          {@const idx = filteredThreads.length + filteredBots.length + i}
           <button
             class="row"
             class:active={selectedIdx === idx}
@@ -191,10 +291,16 @@
             onclick={act.run}
           >
             <span class="act-circle">
-              {#if act.icon === 'plus'}
+              {#if act.icon === 'hash'}
+                <Hash size={15} />
+              {:else if act.icon === 'plus'}
                 <Plus size={16} />
               {:else if act.icon === 'users'}
                 <Users size={15} />
+              {:else if act.icon === 'sparkles'}
+                <Sparkles size={15} />
+              {:else if act.icon === 'terminal'}
+                <Terminal size={15} />
               {:else if act.icon === 'keyboard'}
                 <Keyboard size={15} />
               {:else}
@@ -328,5 +434,16 @@
     border-radius: 50%;
     background: var(--unread-dot);
     margin-left: auto;
+  }
+
+  .hash-ico {
+    background: rgba(77, 155, 255, 0.14);
+    color: #7cc0ff;
+  }
+
+  .title-dim {
+    color: var(--text-secondary);
+    font-weight: 400;
+    margin-left: 5px;
   }
 </style>

@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { Settings, Search, X, Clock, Play, Plus, Image, FileText, Trash2 } from 'lucide-svelte';
+  import { Settings, Search, X, Clock, Play, Plus, Image, FileText, Trash2, Power } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
-  import { getSwatch } from '../colors';
+  import { getEffectiveSwatch } from '../colors';
   import { resolveAttachmentUrl } from '../api';
 
   let librarySearchOpen = $state(false);
@@ -13,7 +13,10 @@
   let newPrompt = $state('');
 
   const bot = $derived(store.activeBot);
-  const swatch = $derived(getSwatch(bot?.color || '#a16b39'));
+  const swatch = $derived(getEffectiveSwatch(bot?.color || '#a16b39', store.settings.accent));
+  const pendingCount = $derived(
+    bot && store.computerState?.bot_id === bot.id ? store.computerState.pending_count : 0
+  );
 
   const filteredPrivate = $derived.by(() => {
     const q = libraryQuery.trim().toLowerCase();
@@ -178,10 +181,40 @@
 
         <!-- Computer -->
         <div class="section-head"><span>Computer</span></div>
-        <button class="computer-card" onclick={toggleComputer}>
+        <div
+          class="computer-card"
+          role="button"
+          tabindex="0"
+          onclick={() => (store.computerModalOpen = true)}
+          onkeydown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              store.computerModalOpen = true;
+            }
+          }}
+        >
           <div class="comp-info">
-            <div class="comp-title">Bot's computer</div>
-            <div class="comp-sub">{bot.computer_status === 'awake' ? 'Active' : 'Asleep'}</div>
+            <div class="comp-title-row">
+              <span class="comp-title">Bot's computer</span>
+              {#if pendingCount > 0}
+                <span class="pending-badge">{pendingCount} pending</span>
+              {/if}
+            </div>
+            <div class="comp-sub-row">
+              <span class="comp-sub">{bot.computer_status === 'awake' ? 'Active' : 'Asleep'}</span>
+              <button
+                class="comp-power-btn"
+                class:awake={bot.computer_status === 'awake'}
+                title={bot.computer_status === 'awake' ? 'Put to sleep' : 'Wake computer'}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  toggleComputer();
+                }}
+              >
+                <Power size={11} />
+                <span>{bot.computer_status === 'awake' ? 'Sleep' : 'Wake'}</span>
+              </button>
+            </div>
           </div>
           <div class="comp-screen" class:awake={bot.computer_status === 'awake'}>
             <BotAvatar
@@ -191,7 +224,7 @@
               expression={bot.computer_status === 'awake' ? 'neutral' : 'sleeping'}
             />
           </div>
-        </button>
+        </div>
 
         <!-- Voice chat -->
         <div class="section-head"><span>Voice chat</span></div>
@@ -561,12 +594,26 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 10px;
     text-align: left;
+    cursor: pointer;
     transition: background 0.12s ease;
   }
 
   .computer-card:hover {
     background: #1f1f22;
+  }
+
+  .comp-info {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .comp-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
 
   .comp-title {
@@ -575,10 +622,52 @@
     color: var(--text-strong);
   }
 
+  .pending-badge {
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.18);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    color: #fbbf24;
+    font-size: 10.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .comp-sub-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 4px;
+  }
+
   .comp-sub {
     font-size: 12px;
     color: var(--text-secondary);
-    margin-top: 2px;
+  }
+
+  .comp-power-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: #d4d4d8;
+    font-size: 11px;
+    font-weight: 500;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .comp-power-btn:hover {
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+  }
+
+  .comp-power-btn.awake {
+    background: rgba(20, 195, 112, 0.14);
+    border-color: rgba(20, 195, 112, 0.3);
+    color: #3be08d;
   }
 
   .comp-screen {

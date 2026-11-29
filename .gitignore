@@ -1,5 +1,6 @@
 node_modules/
 dist/
+release/
 backend/target/
 .DS_Store
 *.log

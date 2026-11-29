@@ -1,20 +1,30 @@
 <script lang="ts">
-  import { Lock, ArrowUp, X } from 'lucide-svelte';
+  import { Lock, ArrowUp, X, Hash, Plus, Upload } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import MessageBubble from './MessageBubble.svelte';
   import Composer from './Composer.svelte';
   import SharePopover from './SharePopover.svelte';
   import { store } from '../stores/app.svelte';
-  import { getSwatch } from '../colors';
+  import { getEffectiveSwatch } from '../colors';
   import { formatMessageTimestamp, renderMarkdown } from '../markdown';
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let shareOpen = $state(false);
+  let dragOver = $state(false);
 
   const bot = $derived(store.activeBot);
-  const swatch = $derived(getSwatch(bot?.color || '#fc2c3e'));
+  const isChief = $derived(bot?.role === 'chief_of_staff');
+  const swatch = $derived(getEffectiveSwatch(bot?.color || '#fc2c3e', store.settings.accent));
   const isThinking = $derived(bot !== null && store.thinkingBotId === bot.id);
   const isOnboarding = $derived(bot !== null && store.onboardingBotId === bot.id);
+
+  const engineLabel = $derived.by(() => {
+    if (!bot?.provider) return null;
+    if (bot.provider === 'claude_code') return 'Claude Code';
+    if (bot.provider === 'antigravity') return 'Antigravity';
+    if (bot.provider === 'anthropic') return 'Anthropic';
+    return null;
+  });
 
   // Auto-scroll to bottom when messages or streaming text change
   $effect(() => {
@@ -40,11 +50,46 @@
     if (!replyId) return null;
     return store.messages.find((m) => m.id === replyId) ?? null;
   }
+
+  function handleDragOver(e: DragEvent) {
+    if (!e.dataTransfer?.types.includes('Files')) return;
+    e.preventDefault();
+    dragOver = true;
+  }
+
+  function handleDragLeave(e: DragEvent) {
+    const current = e.currentTarget as HTMLElement | null;
+    if (current && e.relatedTarget && current.contains(e.relatedTarget as Node)) return;
+    dragOver = false;
+  }
+
+  async function handleDrop(e: DragEvent) {
+    e.preventDefault();
+    dragOver = false;
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      await store.uploadDroppedFiles(e.dataTransfer.files, 'bot');
+    }
+  }
 </script>
 
 <svelte:window onclick={() => (shareOpen = false)} />
 
-<section class="chat-pane">
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<section
+  class="chat-pane"
+  aria-label="Chat"
+  ondragover={handleDragOver}
+  ondragleave={handleDragLeave}
+  ondrop={handleDrop}
+>
+  {#if dragOver}
+    <div class="drop-overlay">
+      <div class="drop-box">
+        <Upload size={22} />
+        <span>Drop files to attach</span>
+      </div>
+    </div>
+  {/if}
   {#if bot}
     <!-- Floating top overlay bar -->
     <header class="floating-header">
@@ -58,6 +103,15 @@
         >
           <BotAvatar shape={bot.shape} color={bot.color} size={22} />
           <span class="pill-title">{bot.name}</span>
+          {#if engineLabel}
+            <span
+              class="engine-pill"
+              class:claude={bot.provider === 'claude_code'}
+              class:agy={bot.provider === 'antigravity'}
+            >
+              {engineLabel}
+            </span>
+          {/if}
         </button>
 
         {#if store.unreadBannerCount > 0}
@@ -88,6 +142,17 @@
       </div>
 
       <div class="header-right">
+        {#if isChief}
+          <button
+            class="new-thread-pill"
+            onclick={() => (store.createThreadOpen = true)}
+            title="Start a new multi-bot thread"
+          >
+            <Hash size={13} strokeWidth={2.2} />
+            <span>New Thread</span>
+            <Plus size={13} />
+          </button>
+        {/if}
         <div class="private-anchor">
           <button
             class="private-pill"
@@ -125,6 +190,7 @@
             message={msg}
             botColor={bot.color}
             replySource={findReplySource(msg.reply_to_id)}
+            isChiefOfStaff={isChief}
           />
         {/each}
 
@@ -194,9 +260,53 @@
 
   .header-right {
     display: flex;
+    align-items: center;
     justify-content: flex-end;
+    gap: 8px;
     pointer-events: auto;
     -webkit-app-region: no-drag;
+  }
+
+  .engine-pill {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: #c4c4cc;
+  }
+
+  .engine-pill.claude {
+    background: rgba(249, 103, 14, 0.16);
+    color: #ff9c5b;
+  }
+
+  .engine-pill.agy {
+    background: rgba(24, 132, 252, 0.16);
+    color: #7cc0ff;
+  }
+
+  .new-thread-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 36px;
+    padding: 0 12px;
+    border-radius: 999px;
+    background: rgba(246, 148, 18, 0.14);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(246, 148, 18, 0.28);
+    color: #ffbd59;
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background 0.14s ease;
+  }
+
+  .new-thread-pill:hover {
+    background: rgba(246, 148, 18, 0.22);
+    color: #ffd188;
   }
 
   .bot-header-pill {
@@ -323,5 +433,29 @@
     align-items: center;
     justify-content: center;
     color: var(--text-secondary);
+  }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 12px;
+    border-radius: 18px;
+    background: rgba(18, 18, 22, 0.78);
+    backdrop-filter: blur(6px);
+    border: 2px dashed rgba(77, 155, 255, 0.7);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 60;
+    pointer-events: none;
+  }
+
+  .drop-box {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    color: #ffffff;
+    font-size: 15px;
+    font-weight: 600;
   }
 </style>

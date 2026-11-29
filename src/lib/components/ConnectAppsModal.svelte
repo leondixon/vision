@@ -1,14 +1,18 @@
 <script lang="ts">
-  import { X, Search, ExternalLink, ChevronRight } from 'lucide-svelte';
+  import { X, Search, ExternalLink, ChevronRight, Eye } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
+  import { api } from '../api';
   import { store } from '../stores/app.svelte';
-  import type { Connector } from '../types';
+  import type { Connector, MacQueryResponse } from '../types';
 
   let query = $state('');
   let category = $state('All');
+  let previewLoadingId = $state<string | null>(null);
+  let macPreview = $state<{ appName: string; data: MacQueryResponse } | null>(null);
 
   const categories = [
     'All',
+    'AI Agents',
     'Mac',
     'Password managers',
     'Productivity',
@@ -55,9 +59,68 @@
       linear: { bg: '#5e6ad2', fg: '#ffffff', glyph: 'L' },
       github: { bg: '#24292f', fg: '#ffffff', glyph: 'GH' },
       '1password': { bg: '#0094f5', fg: '#ffffff', glyph: '1P' },
-      figma: { bg: '#1e1e1e', fg: '#a259ff', glyph: 'F' }
+      figma: { bg: '#1e1e1e', fg: '#a259ff', glyph: 'F' },
+      claude: { bg: '#d97757', fg: '#ffffff', glyph: 'C' },
+      antigravity: { bg: '#4285f4', fg: '#ffffff', glyph: '✦' }
     };
     return map[key] || { bg: '#2a2a2e', fg: '#ffffff', glyph: key.slice(0, 1).toUpperCase() };
+  }
+
+  function isClaudeApp(app: Connector): boolean {
+    return app.app_id === 'claude-code' || app.icon_key === 'claude';
+  }
+
+  function isAntigravityApp(app: Connector): boolean {
+    return app.app_id === 'antigravity' || app.icon_key === 'antigravity';
+  }
+
+  function isAgentRuntimeApp(app: Connector): boolean {
+    return isClaudeApp(app) || isAntigravityApp(app);
+  }
+
+  function runtimeSubtitle(app: Connector): { text: string; ok: boolean } | null {
+    const status = store.integrationStatus;
+    if (!status) return null;
+    if (isClaudeApp(app)) {
+      const cc = status.claude_code;
+      if (cc.available) {
+        const ver = cc.version ? ` v${cc.version.replace(/^v/, '')}` : '';
+        const tr = cc.active_transport ? ` · ${cc.active_transport.toUpperCase()}` : '';
+        return { text: `Detected${ver}${tr}`, ok: true };
+      }
+      return { text: cc.detail || 'Not detected', ok: false };
+    }
+    if (isAntigravityApp(app)) {
+      const ag = status.antigravity;
+      if (ag.available) {
+        const ver = ag.version ? ` v${ag.version.replace(/^v/, '')}` : '';
+        const tr = ag.active_transport
+          ? ` · ${ag.active_transport === 'acp' ? 'ACP' : ag.active_transport}`
+          : '';
+        return { text: `Detected${ver}${tr}`, ok: true };
+      }
+      return { text: ag.detail || 'Not detected', ok: false };
+    }
+    return null;
+  }
+
+  function openRuntimeSettings() {
+    store.connectAppsOpen = false;
+    store.settingsTab = 'models';
+    store.settingsOpen = true;
+  }
+
+  async function previewMacApp(app: Connector) {
+    if (previewLoadingId) return;
+    previewLoadingId = app.id;
+    try {
+      const data = await api.queryMacApp({ app: app.app_id });
+      macPreview = { appName: app.name, data };
+    } catch (e: any) {
+      store.showToast(e?.message || `Could not preview ${app.name}`);
+    } finally {
+      previewLoadingId = null;
+    }
   }
 </script>
 
@@ -96,7 +159,7 @@
         class="templates-btn"
         onclick={() => {
           store.connectAppsOpen = false;
-          store.createBotOpen = true;
+          store.teamBotsOpen = true;
         }}
       >
         <BotAvatar shape="circle" color="#ffffff" size={18} />
@@ -141,11 +204,43 @@
         </div>
       {/if}
     </div>
+
+    {#if macPreview}
+      <div class="mac-preview-banner">
+        <div class="preview-head">
+          <div class="preview-title">
+            <strong>{macPreview.appName} preview</strong>
+            {#if macPreview.data.detail}
+              <span class="preview-detail">{macPreview.data.detail}</span>
+            {/if}
+          </div>
+          <button
+            class="preview-close"
+            onclick={() => (macPreview = null)}
+            aria-label="Dismiss preview"
+          >
+            <X size={14} />
+          </button>
+        </div>
+
+        {#if macPreview.data.items.length > 0}
+          <ul class="preview-items selectable">
+            {#each macPreview.data.items as item}
+              <li>{item}</li>
+            {/each}
+          </ul>
+        {:else if !macPreview.data.detail}
+          <div class="preview-empty">No recent items returned.</div>
+        {/if}
+      </div>
+    {/if}
   </div>
 </div>
 
 {#snippet appCard(app: Connector)}
   {@const ic = iconColors(app.icon_key)}
+  {@const rt = runtimeSubtitle(app)}
+  {@const isRuntime = isAgentRuntimeApp(app)}
   <div class="app-card">
     <div class="app-left">
       <div class="app-icon" style:background={ic.bg} style:color={ic.fg}>
@@ -153,16 +248,37 @@
       </div>
       <div class="app-meta">
         <div class="app-name">{app.name}</div>
-        <div class="app-sub">{app.subtitle}</div>
+        {#if rt}
+          <div class="app-sub" class:rt-ok={rt.ok} class:rt-warn={!rt.ok} title={rt.text}>
+            {rt.text}
+          </div>
+        {:else}
+          <div class="app-sub">{app.subtitle}</div>
+        {/if}
       </div>
     </div>
-    <button
-      class="conn-btn"
-      class:connected={app.connected}
-      onclick={() => store.toggleGlobalConnector(app.id)}
-    >
-      {app.connected ? 'Connected' : 'Connect'}
-    </button>
+    <div class="app-actions">
+      {#if isRuntime}
+        <button class="cfg-btn" onclick={openRuntimeSettings}>Configure</button>
+      {/if}
+      {#if app.category === 'Mac' && app.connected}
+        <button
+          class="cfg-btn preview-btn"
+          disabled={previewLoadingId === app.id}
+          onclick={() => previewMacApp(app)}
+        >
+          <Eye size={12} />
+          <span>{previewLoadingId === app.id ? 'Loading...' : 'Preview'}</span>
+        </button>
+      {/if}
+      <button
+        class="conn-btn"
+        class:connected={app.connected}
+        onclick={() => store.toggleGlobalConnector(app.id)}
+      >
+        {app.connected ? 'Connected' : 'Connect'}
+      </button>
+    </div>
   </div>
 {/snippet}
 
@@ -400,6 +516,39 @@
     text-overflow: ellipsis;
   }
 
+  .app-sub.rt-ok {
+    color: #3be08d;
+  }
+
+  .app-sub.rt-warn {
+    color: #fbbf24;
+  }
+
+  .app-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .cfg-btn {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: transparent;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    color: #d4d4d8;
+    font-size: 12px;
+    font-weight: 500;
+    flex-shrink: 0;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .cfg-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
+  }
+
   .conn-btn {
     height: 30px;
     min-width: 88px;
@@ -421,5 +570,80 @@
     background: rgba(20, 195, 112, 0.16);
     color: #3be08d;
     border: 1px solid rgba(20, 195, 112, 0.28);
+  }
+
+  .preview-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .preview-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .mac-preview-banner {
+    margin-top: 12px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
+    flex-shrink: 0;
+    max-height: 150px;
+    overflow-y: auto;
+  }
+
+  .preview-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .preview-title {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 13px;
+    color: var(--text-strong);
+  }
+
+  .preview-detail {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .preview-close {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .preview-close:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .preview-items {
+    margin: 8px 0 0;
+    padding-left: 18px;
+    font-size: 12.5px;
+    color: var(--text-primary);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .preview-empty {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--text-muted);
   }
 </style>

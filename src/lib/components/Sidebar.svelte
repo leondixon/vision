@@ -3,7 +3,6 @@
     Search,
     Plus,
     LayoutGrid,
-    Building2,
     Pin,
     FolderPlus,
     Bell,
@@ -19,55 +18,108 @@
     Settings,
     UserPlus,
     LogOut,
-    ChevronRight
+    ChevronRight,
+    Hash,
+    Crown,
+    CheckCircle2,
+    RotateCcw
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
-  import type { Bot } from '../types';
+  import type { Bot, Thread } from '../types';
 
   let plusMenuOpen = $state(false);
   let userMenuOpen = $state(false);
-  let contextMenu = $state<{ bot: Bot; x: number; y: number } | null>(null);
+  let botContextMenu = $state<{ bot: Bot; x: number; y: number } | null>(null);
+  let threadContextMenu = $state<{ thread: Thread; x: number; y: number } | null>(null);
+
   let renamingBotId = $state<string | null>(null);
-  let renameValue = $state('');
+  let renameBotValue = $state('');
 
-  const pinnedBots = $derived(store.bots.filter((b) => b.pinned));
-  const regularBots = $derived(store.bots.filter((b) => !b.pinned));
+  let renamingThreadId = $state<string | null>(null);
+  let renameThreadValue = $state('');
 
-  function openContext(e: MouseEvent, bot: Bot) {
+  let sectionPopover = $state<{ bot: Bot; x: number; y: number } | null>(null);
+  let sectionDraft = $state('');
+
+  const chief = $derived(store.chiefOfStaffBot);
+  const pinnedSpecialists = $derived(store.specialistBots.filter((b) => b.pinned));
+  const regularSpecialists = $derived(store.specialistBots.filter((b) => !b.pinned));
+
+  function openBotContext(e: MouseEvent, bot: Bot) {
     e.preventDefault();
     plusMenuOpen = false;
     userMenuOpen = false;
+    threadContextMenu = null;
     const x = Math.min(e.clientX, window.innerWidth - 230);
     const y = Math.min(e.clientY, window.innerHeight - 310);
-    contextMenu = { bot, x, y };
+    botContextMenu = { bot, x, y };
+  }
+
+  function openThreadContext(e: MouseEvent, thread: Thread) {
+    e.preventDefault();
+    plusMenuOpen = false;
+    userMenuOpen = false;
+    botContextMenu = null;
+    const x = Math.min(e.clientX, window.innerWidth - 230);
+    const y = Math.min(e.clientY, window.innerHeight - 280);
+    threadContextMenu = { thread, x, y };
   }
 
   function closeMenus() {
     plusMenuOpen = false;
     userMenuOpen = false;
-    contextMenu = null;
+    botContextMenu = null;
+    threadContextMenu = null;
+    sectionPopover = null;
   }
 
-  function startRename(bot: Bot) {
-    contextMenu = null;
+  function startRenameBot(bot: Bot) {
+    botContextMenu = null;
     renamingBotId = bot.id;
-    renameValue = bot.name;
+    renameBotValue = bot.name;
   }
 
-  async function commitRename(bot: Bot) {
-    const trimmed = renameValue.trim();
+  async function commitRenameBot(bot: Bot) {
+    const trimmed = renameBotValue.trim();
     renamingBotId = null;
     if (trimmed && trimmed !== bot.name) {
       await store.updateBot(bot.id, { name: trimmed });
     }
   }
 
-  async function moveToSection(bot: Bot) {
-    contextMenu = null;
-    const name = window.prompt('Section name (leave empty to clear):', bot.section || '');
-    if (name === null) return;
-    await store.updateBot(bot.id, { section: name.trim() || null });
+  function startRenameThread(thread: Thread) {
+    threadContextMenu = null;
+    renamingThreadId = thread.id;
+    renameThreadValue = thread.title;
+  }
+
+  async function commitRenameThread(thread: Thread) {
+    const trimmed = renameThreadValue.trim();
+    renamingThreadId = null;
+    if (trimmed && trimmed !== thread.title) {
+      await store.updateThread(thread.id, { title: trimmed });
+    }
+  }
+
+  function openSectionPopover(bot: Bot) {
+    const x = botContextMenu ? botContextMenu.x : 24;
+    const y = botContextMenu ? botContextMenu.y : 120;
+    botContextMenu = null;
+    sectionDraft = bot.section || '';
+    sectionPopover = { bot, x, y };
+  }
+
+  async function saveSection(bot: Bot, value: string) {
+    sectionPopover = null;
+    await store.updateBot(bot.id, { section: value.trim() || null });
+  }
+
+  function providerShortBadge(provider: string | null): { label: string; kind: string } | null {
+    if (provider === 'claude_code') return { label: 'Claude', kind: 'claude' };
+    if (provider === 'antigravity') return { label: 'Antigravity', kind: 'agy' };
+    if (provider === 'anthropic') return { label: 'Anthropic', kind: 'claude' };
+    return null;
   }
 </script>
 
@@ -92,11 +144,12 @@
       <div class="plus-wrap">
         <button
           class="icon-circle"
-          title="New Bot (⌘N)"
+          title="New Bot or Thread"
           onclick={(e) => {
             e.stopPropagation();
             userMenuOpen = false;
-            contextMenu = null;
+            botContextMenu = null;
+            threadContextMenu = null;
             plusMenuOpen = !plusMenuOpen;
           }}
         >
@@ -104,7 +157,13 @@
         </button>
 
         {#if plusMenuOpen}
-          <div class="dropdown-menu plus-dropdown" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.key === 'Escape' && closeMenus()}>
+          <div
+            class="dropdown-menu plus-dropdown"
+            role="menu"
+            tabindex="-1"
+            onclick={(e) => e.stopPropagation()}
+            onkeydown={(e) => e.key === 'Escape' && closeMenus()}
+          >
             <button
               class="menu-item"
               onclick={() => {
@@ -119,11 +178,32 @@
               class="menu-item"
               onclick={() => {
                 plusMenuOpen = false;
+                store.createThreadOpen = true;
+              }}
+            >
+              <Hash size={15} />
+              <span>New Thread</span>
+            </button>
+            <button
+              class="menu-item"
+              onclick={() => {
+                plusMenuOpen = false;
+                store.teamBotsOpen = true;
+              }}
+            >
+              <Users size={15} />
+              <span>Browse Team Bots</span>
+            </button>
+            <div class="menu-divider"></div>
+            <button
+              class="menu-item"
+              onclick={() => {
+                plusMenuOpen = false;
                 store.connectAppsOpen = true;
               }}
             >
-              <Building2 size={15} />
-              <span>Browse Team Bots</span>
+              <LayoutGrid size={15} />
+              <span>Connect Apps & Integrations</span>
             </button>
           </div>
         {/if}
@@ -131,18 +211,148 @@
     </div>
   </div>
 
-  <!-- Bot List -->
+  <!-- Main Scrollable Navigation -->
   <div class="bot-list">
-    {#if pinnedBots.length > 0}
-      <div class="section-label">Pinned</div>
-      {#each pinnedBots as bot (bot.id)}
+    <!-- Chief of Staff Spotlight -->
+    {#if chief}
+      <div
+        class="bot-row chief-row"
+        class:selected={store.activeView === 'bot' && store.activeBot?.id === chief.id}
+        role="button"
+        tabindex="0"
+        onclick={() => store.selectBot(chief.id)}
+        oncontextmenu={(e) => openBotContext(e, chief)}
+        onkeydown={(e) => e.key === 'Enter' && store.selectBot(chief.id)}
+      >
+        <div class="avatar-col">
+          <BotAvatar
+            shape={chief.shape}
+            color={chief.color}
+            size={38}
+            pulsing={store.onboardingBotId === chief.id}
+            expression={store.happyBotId === chief.id ? 'happy' : 'neutral'}
+          />
+        </div>
+
+        <div class="bot-meta">
+          <div class="name-line">
+            <span class="bot-name">{chief.name}</span>
+            <span class="chief-badge" title="Chief of Staff">
+              <Crown size={11} />
+            </span>
+          </div>
+          {#if chief.last_message_preview}
+            <div class="bot-preview">{chief.last_message_preview}</div>
+          {/if}
+        </div>
+
+        {#if chief.unread_count > 0 && !(store.activeView === 'bot' && store.activeBot?.id === chief.id)}
+          <span class="unread-dot"></span>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Threads Section -->
+    <div class="section-header-row">
+      <span class="section-label">Threads</span>
+      <button
+        class="section-plus"
+        title="New Thread"
+        onclick={() => (store.createThreadOpen = true)}
+        aria-label="Create new thread"
+      >
+        <Plus size={13} strokeWidth={2.2} />
+      </button>
+    </div>
+
+    {#if store.threads.length === 0}
+      <button class="empty-threads-btn" onclick={() => (store.createThreadOpen = true)}>
+        <Hash size={13} />
+        <span>Start your first thread</span>
+      </button>
+    {:else}
+      {#each store.threads as thread (thread.id)}
+        <div
+          class="thread-row"
+          class:selected={store.activeView === 'thread' && store.activeThread?.id === thread.id}
+          class:resolved={thread.status === 'resolved'}
+          role="button"
+          tabindex="0"
+          onclick={() => store.selectThread(thread.id)}
+          oncontextmenu={(e) => openThreadContext(e, thread)}
+          onkeydown={(e) => e.key === 'Enter' && store.selectThread(thread.id)}
+        >
+          <div class="thread-top">
+            <span class="thread-hash"><Hash size={13} strokeWidth={2.2} /></span>
+            {#if renamingThreadId === thread.id}
+              <!-- svelte-ignore a11y_autofocus -->
+              <input
+                class="rename-input"
+                autofocus
+                bind:value={renameThreadValue}
+                onclick={(e) => e.stopPropagation()}
+                onblur={() => commitRenameThread(thread)}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') commitRenameThread(thread);
+                  if (e.key === 'Escape') renamingThreadId = null;
+                }}
+              />
+            {:else}
+              <span class="thread-slug-text">{thread.slug}</span>
+            {/if}
+
+            {#if thread.status === 'resolved'}
+              <span class="resolved-pill" title="Resolved">
+                <CheckCircle2 size={11} />
+              </span>
+            {/if}
+
+            {#if thread.participants.length > 0}
+              <div class="mini-stack">
+                {#each thread.participants.slice(0, 3) as p (p.bot_id)}
+                  <span class="mini-av">
+                    <BotAvatar shape={p.shape} color={p.color} size={16} outlined={true} />
+                  </span>
+                {/each}
+              </div>
+            {/if}
+
+            {#if thread.unread_count > 0 && !(store.activeView === 'thread' && store.activeThread?.id === thread.id)}
+              <span class="unread-dot"></span>
+            {/if}
+          </div>
+
+          {#if thread.last_message_preview || thread.title}
+            <div class="thread-preview">
+              {thread.last_message_preview || thread.title}
+            </div>
+          {/if}
+        </div>
+      {/each}
+    {/if}
+
+    <!-- Specialist Bots Section -->
+    <div class="section-header-row bots-hdr">
+      <span class="section-label">Bots</span>
+      <button
+        class="section-plus"
+        title="Create a Bot"
+        onclick={() => (store.createBotOpen = true)}
+        aria-label="Create new bot"
+      >
+        <Plus size={13} strokeWidth={2.2} />
+      </button>
+    </div>
+
+    {#if pinnedSpecialists.length > 0}
+      {#each pinnedSpecialists as bot (bot.id)}
         {@render botRow(bot)}
       {/each}
     {/if}
 
-    {#each regularBots as bot (bot.id)}
+    {#each regularSpecialists as bot (bot.id)}
       {#if bot.section}
-        <div class="section-label">{bot.section}</div>
+        <div class="section-label sub-sec">{bot.section}</div>
       {/if}
       {@render botRow(bot)}
     {/each}
@@ -156,7 +366,8 @@
         onclick={(e) => {
           e.stopPropagation();
           plusMenuOpen = false;
-          contextMenu = null;
+          botContextMenu = null;
+          threadContextMenu = null;
           userMenuOpen = !userMenuOpen;
         }}
       >
@@ -165,7 +376,13 @@
       </button>
 
       {#if userMenuOpen}
-        <div class="dropdown-menu user-popover" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.key === 'Escape' && closeMenus()}>
+        <div
+          class="dropdown-menu user-popover"
+          role="menu"
+          tabindex="-1"
+          onclick={(e) => e.stopPropagation()}
+          onkeydown={(e) => e.key === 'Escape' && closeMenus()}
+        >
           <button
             class="menu-item between"
             onclick={() => {
@@ -181,7 +398,6 @@
             class="menu-item"
             onclick={() => {
               userMenuOpen = false;
-              store.showToast('Invite link copied to clipboard');
               store.copyText('https://clankers.local/invite', 'Invite link copied');
             }}
           >
@@ -199,7 +415,7 @@
             }}
           >
             <Smartphone size={15} />
-            <span>Get Grok Bot for mobile</span>
+            <span>Get Clankers for mobile</span>
           </button>
           <button
             class="menu-item between"
@@ -222,6 +438,19 @@
             <Settings size={15} />
             <span>Settings</span>
           </button>
+          {#if store.hiddenBots.length > 0}
+            <button
+              class="menu-item"
+              onclick={() => {
+                userMenuOpen = false;
+                store.settingsTab = 'general';
+                store.settingsOpen = true;
+              }}
+            >
+              <EyeOff size={15} />
+              <span>Hidden Bots ({store.hiddenBots.length})</span>
+            </button>
+          {/if}
 
           <div class="menu-divider"></div>
 
@@ -252,7 +481,7 @@
 
     <button
       class="icon-circle"
-      title="Connect apps"
+      title="Connect apps & integrations"
       onclick={(e) => {
         e.stopPropagation();
         closeMenus();
@@ -265,35 +494,35 @@
 </aside>
 
 <!-- Right-click Bot Context Menu -->
-{#if contextMenu}
-  {@const bot = contextMenu.bot}
+{#if botContextMenu}
+  {@const bot = botContextMenu.bot}
   <div
     class="dropdown-menu ctx-menu"
     role="menu"
     tabindex="-1"
-    style:left="{contextMenu.x}px"
-    style:top="{contextMenu.y}px"
+    style:left="{botContextMenu.x}px"
+    style:top="{botContextMenu.y}px"
     onclick={(e) => e.stopPropagation()}
     onkeydown={(e) => e.key === 'Escape' && closeMenus()}
   >
     <button
       class="menu-item"
       onclick={() => {
-        contextMenu = null;
+        botContextMenu = null;
         store.updateBot(bot.id, { pinned: !bot.pinned });
       }}
     >
       <Pin size={15} />
       <span>{bot.pinned ? 'Unpin' : 'Pin'}</span>
     </button>
-    <button class="menu-item" onclick={() => moveToSection(bot)}>
+    <button class="menu-item" onclick={() => openSectionPopover(bot)}>
       <FolderPlus size={15} />
       <span>Move to new section</span>
     </button>
     <button
       class="menu-item"
       onclick={() => {
-        contextMenu = null;
+        botContextMenu = null;
         store.updateBot(bot.id, { unread_count: bot.unread_count > 0 ? 0 : 1 });
       }}
     >
@@ -303,7 +532,7 @@
     <button
       class="menu-item"
       onclick={() => {
-        contextMenu = null;
+        botContextMenu = null;
         if (window.clankers?.openNewWindow) {
           window.clankers.openNewWindow(bot.id);
         } else {
@@ -317,14 +546,14 @@
 
     <div class="menu-divider"></div>
 
-    <button class="menu-item" onclick={() => startRename(bot)}>
+    <button class="menu-item" onclick={() => startRenameBot(bot)}>
       <Pencil size={15} />
       <span>Rename Bot</span>
     </button>
     <button
       class="menu-item"
       onclick={() => {
-        contextMenu = null;
+        botContextMenu = null;
         store.copyText(bot.id, 'Conversation ID copied');
       }}
     >
@@ -337,7 +566,7 @@
     <button
       class="menu-item"
       onclick={() => {
-        contextMenu = null;
+        botContextMenu = null;
         store.updateBot(bot.id, { hidden: true });
       }}
     >
@@ -347,7 +576,7 @@
     <button
       class="menu-item danger"
       onclick={() => {
-        contextMenu = null;
+        botContextMenu = null;
         store.deleteTarget = bot;
       }}
     >
@@ -357,21 +586,137 @@
   </div>
 {/if}
 
+<!-- Inline Section Popover -->
+{#if sectionPopover}
+  {@const bot = sectionPopover.bot}
+  <div
+    class="dropdown-menu section-popover"
+    role="dialog"
+    tabindex="-1"
+    style:left="{sectionPopover.x}px"
+    style:top="{sectionPopover.y}px"
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => e.key === 'Escape' && (sectionPopover = null)}
+  >
+    <div class="sec-pop-title">Move "{bot.name}" to section</div>
+    <!-- svelte-ignore a11y_autofocus -->
+    <input
+      class="sec-pop-input selectable"
+      autofocus
+      placeholder="Section name (empty to clear)"
+      bind:value={sectionDraft}
+      onkeydown={(e) => {
+        if (e.key === 'Enter') saveSection(bot, sectionDraft);
+        if (e.key === 'Escape') sectionPopover = null;
+      }}
+    />
+    <div class="sec-pop-actions">
+      {#if bot.section}
+        <button class="sec-btn ghost" onclick={() => saveSection(bot, '')}>Clear</button>
+      {/if}
+      <button class="sec-btn ghost" onclick={() => (sectionPopover = null)}>Cancel</button>
+      <button class="sec-btn primary" onclick={() => saveSection(bot, sectionDraft)}>Save</button>
+    </div>
+  </div>
+{/if}
+
+<!-- Right-click Thread Context Menu -->
+{#if threadContextMenu}
+  {@const thread = threadContextMenu.thread}
+  <div
+    class="dropdown-menu ctx-menu"
+    role="menu"
+    tabindex="-1"
+    style:left="{threadContextMenu.x}px"
+    style:top="{threadContextMenu.y}px"
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => e.key === 'Escape' && closeMenus()}
+  >
+    <button
+      class="menu-item"
+      onclick={() => {
+        threadContextMenu = null;
+        store.updateThread(thread.id, { pinned: !thread.pinned });
+      }}
+    >
+      <Pin size={15} />
+      <span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
+    </button>
+    <button
+      class="menu-item"
+      onclick={() => {
+        threadContextMenu = null;
+        store.updateThread(thread.id, { unread_count: thread.unread_count > 0 ? 0 : 1 });
+      }}
+    >
+      <Bell size={15} />
+      <span>{thread.unread_count > 0 ? 'Mark as read' : 'Mark as unread'}</span>
+    </button>
+    <button
+      class="menu-item"
+      onclick={() => {
+        threadContextMenu = null;
+        const nextStatus = thread.status === 'resolved' ? 'active' : 'resolved';
+        store.updateThread(thread.id, { status: nextStatus });
+      }}
+    >
+      {#if thread.status === 'resolved'}
+        <RotateCcw size={15} />
+        <span>Reopen thread</span>
+      {:else}
+        <CheckCircle2 size={15} />
+        <span>Mark resolved</span>
+      {/if}
+    </button>
+
+    <div class="menu-divider"></div>
+
+    <button class="menu-item" onclick={() => startRenameThread(thread)}>
+      <Pencil size={15} />
+      <span>Rename thread</span>
+    </button>
+    <button
+      class="menu-item"
+      onclick={() => {
+        threadContextMenu = null;
+        store.copyText(thread.id, 'Thread ID copied');
+      }}
+    >
+      <Copy size={15} />
+      <span>Copy thread ID</span>
+    </button>
+
+    <div class="menu-divider"></div>
+
+    <button
+      class="menu-item danger"
+      onclick={() => {
+        threadContextMenu = null;
+        store.deleteThreadTarget = thread;
+      }}
+    >
+      <Trash2 size={15} />
+      <span>Delete</span>
+    </button>
+  </div>
+{/if}
+
 {#snippet botRow(bot: Bot)}
+  {@const badge = providerShortBadge(bot.provider)}
   <div
     class="bot-row"
-    class:selected={store.activeBot?.id === bot.id}
+    class:selected={store.activeView === 'bot' && store.activeBot?.id === bot.id}
     role="button"
     tabindex="0"
     onclick={() => store.selectBot(bot.id)}
-    oncontextmenu={(e) => openContext(e, bot)}
+    oncontextmenu={(e) => openBotContext(e, bot)}
     onkeydown={(e) => e.key === 'Enter' && store.selectBot(bot.id)}
   >
     <div class="avatar-col">
       <BotAvatar
         shape={bot.shape}
         color={bot.color}
-        size={38}
+        size={36}
         pulsing={store.onboardingBotId === bot.id}
         expression={store.happyBotId === bot.id ? 'happy' : 'neutral'}
       />
@@ -383,23 +728,30 @@
         <input
           class="rename-input"
           autofocus
-          bind:value={renameValue}
+          bind:value={renameBotValue}
           onclick={(e) => e.stopPropagation()}
-          onblur={() => commitRename(bot)}
+          onblur={() => commitRenameBot(bot)}
           onkeydown={(e) => {
-            if (e.key === 'Enter') commitRename(bot);
+            if (e.key === 'Enter') commitRenameBot(bot);
             if (e.key === 'Escape') renamingBotId = null;
           }}
         />
       {:else}
-        <div class="bot-name">{bot.name}</div>
+        <div class="name-line">
+          <span class="bot-name">{bot.name}</span>
+          {#if badge}
+            <span class="bot-engine-tag" class:claude={badge.kind === 'claude'} class:agy={badge.kind === 'agy'}>
+              {badge.label}
+            </span>
+          {/if}
+        </div>
       {/if}
       {#if bot.last_message_preview}
         <div class="bot-preview">{bot.last_message_preview}</div>
       {/if}
     </div>
 
-    {#if bot.unread_count > 0 && store.activeBot?.id !== bot.id}
+    {#if bot.unread_count > 0 && !(store.activeView === 'bot' && store.activeBot?.id === bot.id)}
       <span class="unread-dot"></span>
     {/if}
   </div>
@@ -461,25 +813,181 @@
   .bot-list {
     flex: 1;
     overflow-y: auto;
-    padding: 6px 10px 12px;
+    padding: 4px 10px 12px;
     display: flex;
     flex-direction: column;
     gap: 2px;
   }
 
+  .section-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 8px 4px 10px;
+  }
+
+  .section-header-row.bots-hdr {
+    padding-top: 12px;
+  }
+
   .section-label {
     font-size: 11px;
-    font-weight: 500;
+    font-weight: 600;
     color: var(--text-muted);
-    padding: 8px 10px 4px;
-    letter-spacing: 0.01em;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+  }
+
+  .section-label.sub-sec {
+    padding: 8px 10px 3px;
+    text-transform: none;
+    font-weight: 500;
+  }
+
+  .section-plus {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .section-plus:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
+  }
+
+  .chief-row {
+    background: rgba(246, 148, 18, 0.06);
+    border: 1px solid rgba(246, 148, 18, 0.15);
+    margin-bottom: 4px;
+  }
+
+  .chief-row:hover {
+    background: rgba(246, 148, 18, 0.11);
+  }
+
+  .chief-row.selected {
+    background: rgba(246, 148, 18, 0.16);
+    border-color: rgba(246, 148, 18, 0.3);
+  }
+
+  .chief-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    background: rgba(246, 148, 18, 0.2);
+    color: #ffbd59;
+    flex-shrink: 0;
+  }
+
+  .empty-threads-btn {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px dashed rgba(255, 255, 255, 0.1);
+    color: var(--text-secondary);
+    font-size: 12.5px;
+  }
+
+  .empty-threads-btn:hover {
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-primary);
+  }
+
+  .thread-row {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 7px 10px;
+    border-radius: 11px;
+    cursor: pointer;
+    transition: background 0.12s ease;
+  }
+
+  .thread-row:hover {
+    background: rgba(255, 255, 255, 0.045);
+  }
+
+  .thread-row.selected {
+    background: var(--bg-selected);
+  }
+
+  .thread-row.resolved {
+    opacity: 0.72;
+  }
+
+  .thread-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .thread-hash {
+    color: var(--text-secondary);
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .thread-row.selected .thread-hash {
+    color: #7cc0ff;
+  }
+
+  .thread-slug-text {
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--text-strong);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .resolved-pill {
+    color: #5ce07f;
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .mini-stack {
+    display: flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .mini-av {
+    display: inline-flex;
+    margin-left: -5px;
+  }
+
+  .mini-av:first-child {
+    margin-left: 0;
+  }
+
+  .thread-preview {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    padding-left: 19px;
   }
 
   .bot-row {
     display: flex;
     align-items: center;
     gap: 11px;
-    padding: 9px 10px;
+    padding: 8px 10px;
     border-radius: 12px;
     cursor: pointer;
     transition: background 0.12s ease;
@@ -509,8 +1017,15 @@
     gap: 1px;
   }
 
+  .name-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
   .bot-name {
-    font-size: 14px;
+    font-size: 13.8px;
     font-weight: 500;
     color: var(--text-strong);
     white-space: nowrap;
@@ -519,8 +1034,28 @@
     line-height: 1.3;
   }
 
+  .bot-engine-tag {
+    font-size: 10px;
+    font-weight: 500;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.07);
+    color: #b4b4bc;
+    flex-shrink: 0;
+  }
+
+  .bot-engine-tag.claude {
+    background: rgba(249, 103, 14, 0.16);
+    color: #ff9c5b;
+  }
+
+  .bot-engine-tag.agy {
+    background: rgba(24, 132, 252, 0.16);
+    color: #7cc0ff;
+  }
+
   .bot-preview {
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--text-secondary);
     white-space: nowrap;
     overflow: hidden;
@@ -534,7 +1069,7 @@
     border: 1px solid rgba(255, 255, 255, 0.2);
     border-radius: 6px;
     padding: 2px 6px;
-    font-size: 13.5px;
+    font-size: 13px;
     color: #ffffff;
     outline: none;
   }
@@ -603,8 +1138,8 @@
 
   .plus-dropdown {
     top: 44px;
-    left: 0;
-    width: 204px;
+    right: 0;
+    width: 236px;
   }
 
   .user-popover {
@@ -663,5 +1198,64 @@
     height: 1px;
     background: rgba(255, 255, 255, 0.08);
     margin: 5px 4px;
+  }
+
+  .section-popover {
+    position: fixed;
+    width: 244px;
+    padding: 10px;
+    z-index: 210;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .sec-pop-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .sec-pop-input {
+    width: 100%;
+    height: 32px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
+    border-radius: 8px;
+    padding: 0 10px;
+    font-size: 13px;
+    color: var(--text-primary);
+    outline: none;
+  }
+
+  .sec-pop-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .sec-btn {
+    padding: 5px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .sec-btn.ghost {
+    color: var(--text-secondary);
+  }
+
+  .sec-btn.ghost:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-strong);
+  }
+
+  .sec-btn.primary {
+    background: #1884fc;
+    color: #ffffff;
+  }
+
+  .sec-btn.primary:hover {
+    background: #146ed4;
   }
 </style>

@@ -2,9 +2,11 @@
   import { onMount } from 'svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
   import ChatPane from './lib/components/ChatPane.svelte';
+  import ThreadPane from './lib/components/ThreadPane.svelte';
   import InspectorDrawer from './lib/components/InspectorDrawer.svelte';
   import BotSettingsView from './lib/components/BotSettingsView.svelte';
   import CreateBotModal from './lib/components/CreateBotModal.svelte';
+  import CreateThreadModal from './lib/components/CreateThreadModal.svelte';
   import SearchModal from './lib/components/SearchModal.svelte';
   import ConnectAppsModal from './lib/components/ConnectAppsModal.svelte';
   import SettingsModal from './lib/components/SettingsModal.svelte';
@@ -12,10 +14,42 @@
   import VoiceOverlay from './lib/components/VoiceOverlay.svelte';
   import ShortcutsModal from './lib/components/ShortcutsModal.svelte';
   import ImageLightbox from './lib/components/ImageLightbox.svelte';
+  import ComputerModal from './lib/components/ComputerModal.svelte';
+  import TeachTaskModal from './lib/components/TeachTaskModal.svelte';
+  import TeamBotsModal from './lib/components/TeamBotsModal.svelte';
   import { store } from './lib/stores/app.svelte';
 
   onMount(() => {
     store.init();
+    const pollTimer = setInterval(() => {
+      store.pollUpdates();
+    }, 15000);
+    return () => clearInterval(pollTimer);
+  });
+
+  $effect(() => {
+    const themeSetting = store.settings.theme;
+    const accentSetting = store.settings.accent;
+    document.documentElement.dataset.accent = accentSetting;
+
+    const applyTheme = (mode: 'light' | 'dark') => {
+      document.documentElement.dataset.theme = mode;
+    };
+
+    if (themeSetting === 'Light') {
+      applyTheme('light');
+      return;
+    }
+    if (themeSetting === 'Dark') {
+      applyTheme('dark');
+      return;
+    }
+
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    applyTheme(mq.matches ? 'light' : 'dark');
+    const onChange = (ev: MediaQueryListEvent) => applyTheme(ev.matches ? 'light' : 'dark');
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
   });
 
   function handleGlobalKeydown(e: KeyboardEvent) {
@@ -24,9 +58,18 @@
       if (k === 'k') {
         e.preventDefault();
         store.searchOpen = !store.searchOpen;
+      } else if (k === 'n' && e.shiftKey) {
+        e.preventDefault();
+        store.createThreadOpen = true;
       } else if (k === 'n') {
         e.preventDefault();
         store.createBotOpen = true;
+      } else if (k === 'd') {
+        e.preventDefault();
+        store.triggerDictation();
+      } else if (k === 't') {
+        e.preventDefault();
+        store.teamBotsOpen = true;
       } else if (k === ',') {
         e.preventDefault();
         store.settingsOpen = true;
@@ -37,13 +80,19 @@
     } else if (e.key === 'Escape') {
       if (store.lightboxAttachment) store.lightboxAttachment = null;
       else if (store.deleteTarget) store.deleteTarget = null;
+      else if (store.deleteThreadTarget) store.deleteThreadTarget = null;
+      else if (store.computerModalOpen) store.computerModalOpen = false;
+      else if (store.teachTaskOpen) store.teachTaskOpen = false;
+      else if (store.teamBotsOpen) store.teamBotsOpen = false;
       else if (store.voiceOverlayOpen) store.voiceOverlayOpen = false;
       else if (store.shortcutsOpen) store.shortcutsOpen = false;
+      else if (store.createThreadOpen) store.createThreadOpen = false;
       else if (store.createBotOpen) store.createBotOpen = false;
       else if (store.searchOpen) store.searchOpen = false;
       else if (store.connectAppsOpen) store.connectAppsOpen = false;
       else if (store.settingsOpen) store.settingsOpen = false;
       else if (store.botSettingsOpen) store.botSettingsOpen = false;
+      else if (store.threadInfoOpen) store.threadInfoOpen = false;
       else if (store.inspectorOpen) store.inspectorOpen = false;
     }
   }
@@ -56,6 +105,8 @@
 
   {#if store.botSettingsOpen}
     <BotSettingsView />
+  {:else if store.activeView === 'thread'}
+    <ThreadPane />
   {:else}
     <ChatPane />
     {#if store.inspectorOpen}
@@ -66,6 +117,10 @@
 
 {#if store.createBotOpen}
   <CreateBotModal />
+{/if}
+
+{#if store.createThreadOpen}
+  <CreateThreadModal />
 {/if}
 
 {#if store.searchOpen}
@@ -80,7 +135,7 @@
   <SettingsModal />
 {/if}
 
-{#if store.deleteTarget}
+{#if store.deleteTarget || store.deleteThreadTarget}
   <DeleteModal />
 {/if}
 
@@ -94,6 +149,18 @@
 
 {#if store.lightboxAttachment}
   <ImageLightbox />
+{/if}
+
+{#if store.computerModalOpen}
+  <ComputerModal />
+{/if}
+
+{#if store.teachTaskOpen}
+  <TeachTaskModal />
+{/if}
+
+{#if store.teamBotsOpen}
+  <TeamBotsModal />
 {/if}
 
 {#if store.toastText}

@@ -16,6 +16,20 @@
       </div>
     </div>
   </div>
+{:else if store.deleteThreadTarget}
+  {@const thread = store.deleteThreadTarget}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="backdrop" onclick={() => (store.deleteThreadTarget = null)}>
+    <div class="dialog" onclick={(e) => e.stopPropagation()}>
+      <h3>Delete “#{thread.slug}”</h3>
+      <p>This permanently deletes the thread and all of its messages. This can't be undone.</p>
+      <div class="actions">
+        <button class="cancel-btn" onclick={() => (store.deleteThreadTarget = null)}>Cancel</button>
+        <button class="delete-btn" onclick={() => store.deleteThread(thread.id)}>Delete</button>
+      </div>
+    </div>
+  </div>
 {/if}
 
 <style>

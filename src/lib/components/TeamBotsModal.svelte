@@ -1,0 +1,695 @@
+<script lang="ts">
+  import { X, Search, Sparkles, Clock, Users, ArrowRight } from 'lucide-svelte';
+  import BotAvatar from './BotAvatar.svelte';
+  import { store } from '../stores/app.svelte';
+  import type { BotShape } from '../types';
+
+  interface BotTemplate {
+    id: string;
+    name: string;
+    category: 'Engineering' | 'Operations' | 'Research' | 'macOS';
+    provider: string | null;
+    shape: BotShape;
+    color: string;
+    description: string;
+    system_prompt: string;
+    starterSkill?: {
+      name: string;
+      description: string;
+      instructions: string;
+    };
+    starterRoutine?: {
+      title: string;
+      schedule_label: string;
+      prompt: string;
+    };
+  }
+
+  const TEMPLATES: BotTemplate[] = [
+    {
+      id: 'pr-reviewer',
+      name: 'PR Reviewer',
+      category: 'Engineering',
+      provider: 'claude_code',
+      shape: 'hexagon',
+      color: '#f9670e',
+      description: 'Audits diffs for correctness, edge cases, security issues, and test coverage.',
+      system_prompt:
+        'You are a thorough, pragmatic code reviewer. Focus on correctness, edge cases, security, performance, and clear actionable feedback.',
+      starterSkill: {
+        name: 'Diff Audit Checklist',
+        description: 'Structured review checklist for pull requests and diffs',
+        instructions:
+          '1. Summarize the intent of the diff.\n2. Check error handling, null/edge cases, and concurrency.\n3. Flag security or data-loss risks.\n4. Suggest missing unit/integration tests.'
+      }
+    },
+    {
+      id: 'system-architect',
+      name: 'System Architect',
+      category: 'Engineering',
+      provider: 'antigravity',
+      shape: 'flower',
+      color: '#1884fc',
+      description: 'Designs scalable systems, writes ADRs, and critiques technical trade-offs.',
+      system_prompt:
+        'You are a principal system architect. Evaluate architectures with clear trade-offs, failure modes, latency/cost constraints, and crisp diagrams.',
+      starterSkill: {
+        name: 'ADR & Design Review',
+        description: 'Produce Architecture Decision Records and design critiques',
+        instructions:
+          '1. State context and constraints.\n2. List 2–3 viable options with pros/cons.\n3. Recommend one option with migration & rollback plan.'
+      }
+    },
+    {
+      id: 'daily-standup-digest',
+      name: 'Daily Standup Digest',
+      category: 'Operations',
+      provider: null,
+      shape: 'circle',
+      color: '#14c370',
+      description: 'Compiles yesterday’s wins, today’s priorities, and active blockers.',
+      system_prompt:
+        'You are an operations coordinator who turns raw updates into concise, scannable daily standup digests highlighting blockers first.',
+      starterRoutine: {
+        title: 'Morning Standup Summary',
+        schedule_label: 'Weekdays around 9:00 AM',
+        prompt:
+          'Compile a concise morning standup summary covering yesterday’s progress, today’s top 3 priorities, and any blockers needing attention.'
+      }
+    },
+    {
+      id: 'incident-commander',
+      name: 'Incident Commander',
+      category: 'Operations',
+      provider: 'claude_code',
+      shape: 'splat',
+      color: '#fc2c3e',
+      description: 'Leads rapid triage, status updates, root-cause hypotheses, and postmortems.',
+      system_prompt:
+        'You are an experienced incident commander. Stay calm, prioritize mitigation over blame, track timeline events, and draft clear stakeholder updates.',
+      starterSkill: {
+        name: 'Incident Triage Runbook',
+        description: 'Step-by-step triage and stakeholder comms during live incidents',
+        instructions:
+          '1. Confirm severity and customer impact.\n2. Identify immediate mitigation or rollback.\n3. Draft a 3-line status update with next check-in time.\n4. Capture timeline for postmortem.'
+      }
+    },
+    {
+      id: 'macos-personal-assistant',
+      name: 'macOS Personal Assistant',
+      category: 'macOS',
+      provider: null,
+      shape: 'cloud',
+      color: '#905afb',
+      description: 'Organizes Apple Notes, Calendar prep, Reminders, and Messages context.',
+      system_prompt:
+        'You are a thoughtful macOS personal assistant. Help prepare for meetings, organize notes and reminders, and keep daily schedules effortless.',
+      starterSkill: {
+        name: 'Apple Notes & Calendar Prep',
+        description: 'Prepares meeting briefs and action items from local macOS context',
+        instructions:
+          '1. Review upcoming meetings and attendees.\n2. Pull relevant notes and open reminders.\n3. Output a crisp agenda and follow-up checklist.'
+      }
+    },
+    {
+      id: 'competitive-intel-scout',
+      name: 'Competitive Intel Scout',
+      category: 'Research',
+      provider: 'antigravity',
+      shape: 'star',
+      color: '#f69412',
+      description: 'Tracks competitor launches, pricing shifts, and product positioning.',
+      system_prompt:
+        'You are a sharp market research analyst. Synthesize competitive signals into concrete strategic implications and product opportunities.',
+      starterRoutine: {
+        title: 'Weekly Competitor Brief',
+        schedule_label: 'Mondays around 8:30 AM',
+        prompt:
+          'Prepare a weekly competitive intelligence brief summarizing notable launches, positioning changes, and recommended product responses.'
+      }
+    },
+    {
+      id: 'release-manager',
+      name: 'Release Manager',
+      category: 'Engineering',
+      provider: 'claude_code',
+      shape: 'pentagon',
+      color: '#13b8a3',
+      description: 'Coordinates cut branches, changelogs, QA gates, and rollout verification.',
+      system_prompt:
+        'You are a meticulous release manager. Ensure every release has clean notes, verified checks, rollback steps, and zero surprises.',
+      starterSkill: {
+        name: 'Release Checklist',
+        description: 'Pre-flight verification and changelog template for releases',
+        instructions:
+          '1. Verify CI green and version bump.\n2. Group commits into Features, Fixes, and Breaking Changes.\n3. Confirm rollback procedure and monitoring links.'
+      }
+    },
+    {
+      id: 'customer-triage',
+      name: 'Customer Triage',
+      category: 'Operations',
+      provider: null,
+      shape: 'heart',
+      color: '#fb3499',
+      description: 'Classifies incoming support tickets, drafts empathetic replies, and escalates bugs.',
+      system_prompt:
+        'You are an empathetic, fast-moving support triage specialist. Categorize issues accurately, ask only essential clarifying questions, and draft clear replies.',
+      starterSkill: {
+        name: 'Support Escalation Matrix',
+        description: 'Routes tickets by urgency, reproduces bugs, and drafts responses',
+        instructions:
+          '1. Classify severity (P0–P3) and product area.\n2. Extract repro steps and environment details.\n3. Draft an empathetic customer reply and internal escalation note.'
+      }
+    }
+  ];
+
+  const categories = ['All', 'Engineering', 'Operations', 'Research', 'macOS'] as const;
+
+  let query = $state('');
+  let selectedCategory = $state<(typeof categories)[number]>('All');
+  let installingId = $state<string | null>(null);
+
+  const sharedBots = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    return store.bots.filter((b) => {
+      if (b.is_private) return false;
+      if (!q) return true;
+      return (
+        b.name.toLowerCase().includes(q) ||
+        (b.description || '').toLowerCase().includes(q)
+      );
+    });
+  });
+
+  const filteredTemplates = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    return TEMPLATES.filter((t) => {
+      const catOk = selectedCategory === 'All' || t.category === selectedCategory;
+      const qOk =
+        !q ||
+        t.name.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q) ||
+        t.category.toLowerCase().includes(q);
+      return catOk && qOk;
+    });
+  });
+
+  function providerBadge(provider: string | null): string {
+    if (provider === 'claude_code') return 'Claude Code';
+    if (provider === 'antigravity') return 'Antigravity';
+    return 'Default model';
+  }
+
+  async function openSharedBot(botId: string) {
+    store.teamBotsOpen = false;
+    await store.selectBot(botId);
+  }
+
+  async function installTemplate(tpl: BotTemplate) {
+    if (installingId) return;
+    installingId = tpl.id;
+    try {
+      await store.createBot(tpl.name, tpl.shape, tpl.color, {
+        description: tpl.description,
+        system_prompt: tpl.system_prompt,
+        provider: tpl.provider
+      });
+
+      if (tpl.starterSkill) {
+        await store.createSkill(
+          tpl.starterSkill.name,
+          tpl.starterSkill.description,
+          tpl.starterSkill.instructions
+        );
+      }
+
+      if (tpl.starterRoutine) {
+        await store.createRoutine(
+          tpl.starterRoutine.title,
+          tpl.starterRoutine.schedule_label,
+          tpl.starterRoutine.prompt
+        );
+      }
+
+      store.teamBotsOpen = false;
+      store.showToast(`Installed "${tpl.name}"`);
+    } catch (e: any) {
+      store.showToast(e?.message || `Failed to install ${tpl.name}`);
+    } finally {
+      installingId = null;
+    }
+  }
+</script>
+
+<!-- svelte-ignore a11y_click_events_have_key_events -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="backdrop" onclick={() => (store.teamBotsOpen = false)}>
+  <div class="modal" onclick={(e) => e.stopPropagation()}>
+    <button
+      class="close-x"
+      onclick={() => (store.teamBotsOpen = false)}
+      aria-label="Close"
+    >
+      <X size={16} />
+    </button>
+
+    <div class="top-row">
+      <div>
+        <h2>Team Bots &amp; Templates</h2>
+        <p class="subtitle">Open shared workspace bots or install curated specialist templates.</p>
+      </div>
+    </div>
+
+    <div class="controls">
+      <div class="search-box">
+        <Search size={15} />
+        <input
+          class="selectable"
+          placeholder="Search team bots and templates..."
+          bind:value={query}
+        />
+      </div>
+
+      <div class="cats">
+        {#each categories as cat}
+          <button
+            class="cat-pill"
+            class:active={selectedCategory === cat}
+            onclick={() => (selectedCategory = cat)}
+          >
+            {cat}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="gallery-scroll">
+      {#if sharedBots.length > 0}
+        <div class="sec-head">
+          <Users size={14} />
+          <span>Shared Workspace Bots</span>
+          <span class="count-pill">{sharedBots.length}</span>
+        </div>
+
+        <div class="shared-grid">
+          {#each sharedBots as bot (bot.id)}
+            <div class="shared-card">
+              <div class="card-left">
+                <BotAvatar shape={bot.shape} color={bot.color} size={36} />
+                <div class="card-meta">
+                  <div class="card-name">{bot.name}</div>
+                  <div class="card-desc">
+                    {bot.description || 'Shared workspace bot'}
+                  </div>
+                </div>
+              </div>
+              <button class="open-btn" onclick={() => openSharedBot(bot.id)}>
+                <span>Open</span>
+                <ArrowRight size={13} />
+              </button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      <div class="sec-head">
+        <Sparkles size={14} />
+        <span>Bot Templates</span>
+        <span class="count-pill">{filteredTemplates.length}</span>
+      </div>
+
+      {#if filteredTemplates.length === 0}
+        <div class="empty-state">No templates match your search.</div>
+      {:else}
+        <div class="templates-grid">
+          {#each filteredTemplates as tpl (tpl.id)}
+            <div class="tpl-card">
+              <div class="tpl-top">
+                <BotAvatar shape={tpl.shape} color={tpl.color} size={40} />
+                <div class="tpl-head-meta">
+                  <div class="tpl-name">{tpl.name}</div>
+                  <div class="tpl-badges">
+                    <span class="badge cat">{tpl.category}</span>
+                    <span class="badge prov">{providerBadge(tpl.provider)}</span>
+                  </div>
+                </div>
+              </div>
+
+              <p class="tpl-desc">{tpl.description}</p>
+
+              <div class="tpl-footer">
+                {#if tpl.starterSkill}
+                  <span class="starter-tag" title="Includes starter skill">
+                    <Sparkles size={11} />
+                    <span>{tpl.starterSkill.name}</span>
+                  </span>
+                {:else if tpl.starterRoutine}
+                  <span class="starter-tag" title="Includes starter routine">
+                    <Clock size={11} />
+                    <span>{tpl.starterRoutine.title}</span>
+                  </span>
+                {/if}
+
+                <button
+                  class="install-btn"
+                  disabled={installingId !== null}
+                  onclick={() => installTemplate(tpl)}
+                >
+                  {installingId === tpl.id ? 'Installing...' : 'Install Bot'}
+                </button>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  </div>
+</div>
+
+<style>
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.58);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 320;
+    animation: fade-in 0.12s ease-out;
+  }
+
+  .modal {
+    width: 920px;
+    max-width: calc(100vw - 48px);
+    height: 670px;
+    max-height: calc(100vh - 48px);
+    background: var(--bg-chat);
+    border: 1px solid var(--border-medium);
+    border-radius: 18px;
+    padding: 24px 28px 20px;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7);
+  }
+
+  .close-x {
+    position: absolute;
+    top: 16px;
+    right: 16px;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .close-x:hover {
+    color: var(--text-strong);
+    background: var(--bg-surface-hover);
+  }
+
+  .top-row {
+    padding-right: 36px;
+    margin-bottom: 14px;
+  }
+
+  .top-row h2 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .subtitle {
+    margin: 3px 0 0;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+
+  .controls {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-bottom: 14px;
+    flex-shrink: 0;
+  }
+
+  .search-box {
+    height: 38px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
+    border-radius: 999px;
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    color: var(--text-secondary);
+  }
+
+  .search-box input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    font-size: 13.5px;
+    color: var(--text-strong);
+  }
+
+  .cats {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .cat-pill {
+    padding: 6px 13px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-weight: 500;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .cat-pill:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .cat-pill.active {
+    background: var(--text-strong);
+    color: var(--bg-chat);
+  }
+
+  .gallery-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+
+  .sec-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    margin: 8px 0 12px;
+  }
+
+  .count-pill {
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .shared-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-bottom: 20px;
+  }
+
+  .shared-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 11px 13px;
+    border-radius: 13px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .card-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .card-meta {
+    min-width: 0;
+  }
+
+  .card-name {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .card-desc {
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .open-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 999px;
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+    font-size: 12px;
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  .open-btn:hover {
+    background: var(--bg-surface-active);
+  }
+
+  .templates-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    padding-bottom: 8px;
+  }
+
+  .tpl-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 14px;
+    padding: 14px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .tpl-top {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+  }
+
+  .tpl-head-meta {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .tpl-name {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .tpl-badges {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 3px;
+    flex-wrap: wrap;
+  }
+
+  .badge {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .badge.cat {
+    background: rgba(77, 155, 255, 0.14);
+    color: #5ca4ff;
+  }
+
+  .badge.prov {
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+  }
+
+  .tpl-desc {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+    flex: 1;
+  }
+
+  .tpl-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .starter-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    min-width: 0;
+  }
+
+  .starter-tag span {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .install-btn {
+    height: 30px;
+    padding: 0 13px;
+    border-radius: 999px;
+    background: var(--text-strong);
+    color: var(--bg-chat);
+    font-size: 12px;
+    font-weight: 600;
+    flex-shrink: 0;
+    transition: opacity 0.12s ease;
+  }
+
+  .install-btn:hover:not(:disabled) {
+    opacity: 0.9;
+  }
+
+  .install-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .empty-state {
+    padding: 32px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 13px;
+  }
+</style>
