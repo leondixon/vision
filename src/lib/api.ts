@@ -133,6 +133,8 @@ export const api = {
     provider?: string | null;
     model?: string | null;
     working_dir?: string | null;
+    is_private?: boolean;
+    section?: string | null;
   }) => jsonFetch<Bot>('/api/bots', { method: 'POST', body: JSON.stringify(body) }),
   updateBot: (id: string, body: Record<string, unknown>) =>
     jsonFetch<Bot>(`/api/bots/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),

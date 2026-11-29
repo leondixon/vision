@@ -169,7 +169,7 @@ export class AppStore {
   searchOpen = $state(false);
   connectAppsOpen = $state(false);
   settingsOpen = $state(false);
-  settingsTab = $state<'general' | 'models' | 'computer' | 'permissions' | 'vault' | 'usage' | 'updates'>('general');
+  settingsTab = $state<'general' | 'bots' | 'models' | 'computer' | 'permissions' | 'vault' | 'usage' | 'updates'>('general');
   shortcutsOpen = $state(false);
   voiceOverlayOpen = $state(false);
   deleteTarget = $state<Bot | null>(null);
@@ -821,17 +821,104 @@ export class AppStore {
   }
 
   async deleteBot(id: string) {
-    await api.deleteBot(id);
+    const target =
+      this.bots.find((b) => b.id === id) ?? this.hiddenBots.find((b) => b.id === id);
+    const botName = target?.name ?? 'bot';
+
+    this.stopStreaming(id);
+
+    try {
+      await api.deleteBot(id);
+    } catch (e: any) {
+      this.showToast(e?.message || `Failed to delete "${botName}"`);
+      throw e;
+    }
+
+    const wasActive = this._activeBotId === id;
     this.bots = this.bots.filter((b) => b.id !== id);
+    this.hiddenBots = this.hiddenBots.filter((b) => b.id !== id);
+    this.threads = this.threads.map((t) =>
+      t.participants?.some((p) => p.bot_id === id)
+        ? { ...t, participants: t.participants.filter((p) => p.bot_id !== id) }
+        : t
+    );
+    this.setDraft(`bot:${id}`, '');
     this.deleteTarget = null;
-    if (this._activeBotId === id) {
+
+    if (wasActive) {
+      this.botSettingsOpen = false;
       const next = this.bots[0];
-      if (next) await this.selectBot(next.id);
-      else {
+      if (next) {
+        await this.selectBot(next.id);
+      } else {
         this.activeBotId = null;
         this.messages = [];
+        this.routines = [];
+        this.skills = [];
+        this.botConnectors = [];
+        this.botVault = [];
+        this.botMembers = [];
+        this.computerState = null;
+        this.library = { private_files: [], bot_files: [] };
+        this.inspectorOpen = false;
+        this.botSettingsOpen = false;
       }
     }
+
+    this.showToast(`Deleted "${botName}"`);
+  }
+
+  async duplicateBot(bot: Bot): Promise<Bot> {
+    const created = await api.createBot({
+      name: `${bot.name} Copy`,
+      shape: bot.shape,
+      color: bot.color,
+      description: bot.description,
+      system_prompt: bot.system_prompt,
+      role: bot.role,
+      provider: bot.provider,
+      model: bot.model,
+      working_dir: bot.working_dir,
+      is_private: bot.is_private,
+      section: bot.section
+    });
+
+    let finalBot = created;
+    if (
+      created.is_private !== bot.is_private ||
+      (created.section ?? null) !== (bot.section ?? null)
+    ) {
+      try {
+        finalBot = await api.updateBot(created.id, {
+          is_private: bot.is_private,
+          section: bot.section
+        });
+      } catch {
+        // keep created bot if optional patch fails
+      }
+    }
+
+    try {
+      const sourceSkills = await api.listSkills(bot.id);
+      for (const s of sourceSkills) {
+        try {
+          await api.createSkill(finalBot.id, {
+            name: s.name,
+            description: s.description,
+            instructions: s.instructions
+          });
+        } catch {
+          // continue copying remaining skills
+        }
+      }
+    } catch {
+      // ignore if source skills cannot be listed
+    }
+
+    this.patchBotInList(finalBot);
+    await this.selectBot(finalBot.id);
+    this.showToast(`Duplicated "${bot.name}"`);
+    return finalBot;
   }
 
   async removePendingAttachment(
