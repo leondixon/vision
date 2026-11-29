@@ -55,13 +55,11 @@ export interface ModelBadge {
 
 export const PROVIDER_OPTIONS: ProviderOption[] = [
   { id: '', label: 'Inherit global default' },
-  { id: 'antigravity', label: 'Antigravity (ACP)' },
   { id: 'claude_code', label: 'Anthropic (Claude Code)' },
   { id: 'anthropic', label: 'Anthropic (API)' }
 ];
 
 export const GLOBAL_PROVIDER_OPTIONS: ProviderOption[] = [
-  { id: 'antigravity', label: 'Antigravity (ACP)' },
   { id: 'claude_code', label: 'Anthropic (Claude Code)' },
   { id: 'anthropic', label: 'Anthropic (API)' }
 ];

@@ -27,6 +27,8 @@
   import ThreadComposer from './ThreadComposer.svelte';
   import DecisionsPanel from './DecisionsPanel.svelte';
   import HandoffCard from './HandoffCard.svelte';
+  import StatusUpdateCard from './StatusUpdateCard.svelte';
+  import DecisionNeededCard from './DecisionNeededCard.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
   import {
@@ -854,7 +856,33 @@
                     <HandoffCard
                       metadata={msg.metadata}
                       fallbackText={msg.content}
-                      onJumpToSource={jumpToPaneMessage}
+                    />
+                  </div>
+                {:else if msg.metadata?.kind === 'status_update'}
+                  <div class="card-msg-wrap">
+                    <StatusUpdateCard
+                      senderName={msg.sender_name}
+                      senderShape={msg.sender_shape}
+                      senderColor={msg.sender_color}
+                      timestamp={formatClockTime(msg.created_at)}
+                      status={msg.metadata.status}
+                      summary={msg.metadata.summary || msg.content}
+                    />
+                  </div>
+                {:else if msg.metadata?.kind === 'decision_needed'}
+                  <div class="card-msg-wrap">
+                    <DecisionNeededCard
+                      metadata={msg.metadata}
+                      fallbackTitle={msg.content}
+                      senderName={msg.sender_name}
+                      senderShape={msg.sender_shape}
+                      senderColor={msg.sender_color}
+                      timestamp={formatClockTime(msg.created_at)}
+                      liveDecision={store.threadDecisions.find(
+                        (d) => d.id === msg.metadata?.decision_id
+                      ) ?? null}
+                      onDiscuss={(id) => store.openDecisionSubChat(id)}
+                      onResolve={(id, res) => store.resolveDecision(id, res)}
                     />
                   </div>
                 {:else if msg.content}

@@ -23,6 +23,7 @@
     Hash,
     Crown,
     CheckCircle2,
+    CircleDot,
     RotateCcw,
     GitBranch
   } from 'lucide-svelte';
@@ -377,6 +378,16 @@
             {:else if thread.status === 'archived'}
               <span class="archived-pill" title="Archived">
                 <Archive size={11} />
+              </span>
+            {/if}
+
+            {#if (thread.open_decision_count ?? 0) > 0}
+              <span
+                class="decision-count-pill"
+                title="{thread.open_decision_count} {thread.open_decision_count === 1 ? 'decision needs' : 'decisions need'} your input"
+              >
+                <CircleDot size={10} />
+                <span>{thread.open_decision_count}</span>
               </span>
             {/if}
 
@@ -1674,6 +1685,20 @@
 
   .sec-btn.primary:hover {
     background: #146ed4;
+  }
+
+  .decision-count-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(245, 158, 11, 0.36);
+    color: #f59e0b;
+    font-size: 10.5px;
+    font-weight: 600;
+    flex-shrink: 0;
   }
 
   .side-count-pill {

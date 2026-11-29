@@ -12,6 +12,7 @@ import type {
   LibraryResponse,
   MacAppStatus,
   Message,
+  PendingAcpPermission,
   Routine,
   Skill,
   TeachTaskReq,
@@ -173,6 +174,7 @@ export class AppStore {
   streamingThreadIds = $state<Record<string, boolean>>({});
   threadThinkingBots = $state<Record<string, ThreadThinkingBot | null>>({});
   threadStreamingTexts = $state<Record<string, string>>({});
+  pendingAcpPermissions = $state<Record<string, PendingAcpPermission[]>>({});
   private abortControllers = new Map<string, AbortController>();
 
   happyBotId = $state<string | null>(null);
@@ -1302,6 +1304,7 @@ export class AppStore {
     this.threadMessages = messages;
     this.sideThreads = sideThreads;
     this.threadDecisions = this.sortDecisions(decisions);
+    this.syncThreadDecisionCounts(id, decisions);
 
     const current = thread ?? this.threads.find((t) => t.id === id);
     if (current && current.unread_count > 0) {
@@ -1392,6 +1395,25 @@ export class AppStore {
     }
   }
 
+  private clearPendingAcpPermissions(threadId: string) {
+    if (threadId in this.pendingAcpPermissions) {
+      const next = { ...this.pendingAcpPermissions };
+      delete next[threadId];
+      this.pendingAcpPermissions = next;
+    }
+  }
+
+  private removePendingAcpPermission(threadId: string, requestId: string) {
+    const existing = this.pendingAcpPermissions[threadId];
+    if (!existing) return;
+    const remaining = existing.filter((p) => p.request_id !== requestId);
+    if (remaining.length > 0) {
+      this.pendingAcpPermissions = { ...this.pendingAcpPermissions, [threadId]: remaining };
+    } else {
+      this.clearPendingAcpPermissions(threadId);
+    }
+  }
+
   async createThread(body: {
     title: string;
     slug?: string;
@@ -1401,6 +1423,8 @@ export class AppStore {
     created_by_bot_id?: string | null;
     origin_message_id?: string | null;
     initial_message?: string;
+    execution_mode?: 'orchestrated' | 'acp_swarm';
+    acp_working_dir?: string | null;
   }) {
     const created = await api.createThread(body);
     this.patchThreadInList(created);
@@ -1409,6 +1433,40 @@ export class AppStore {
     await this.selectThread(created.id);
     this.showToast(`Created #${created.slug}`);
     return created;
+  }
+
+  async respondAcpPermission(
+    threadId: string,
+    requestId: string,
+    outcome: 'selected' | 'cancelled',
+    optionId?: string | null
+  ) {
+    try {
+      await api.respondAcpPermission(threadId, {
+        request_id: requestId,
+        outcome,
+        option_id: optionId ?? null
+      });
+      this.removePendingAcpPermission(threadId, requestId);
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to respond to permission request');
+      throw e;
+    }
+  }
+
+  async cancelAcpTurn(threadId: string) {
+    try {
+      const res = await api.cancelAcpTurn(threadId);
+      if (res.cancelled) {
+        this.showToast('Stopping swarm…');
+      } else {
+        this.stopStreaming(threadId);
+      }
+      return res;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to stop swarm');
+      throw e;
+    }
   }
 
   async updateThread(id: string, patch: Record<string, unknown>) {
@@ -1537,7 +1595,11 @@ export class AppStore {
           } else if (ev.type === 'message_updated' && ev.message) {
             this.applyMessageUpdated(ev.message);
           } else if (ev.type === 'decisions_updated' && Array.isArray(ev.decisions)) {
-            if (ev.thread_id === this._activeThreadId) {
+            const targetId = ev.thread_id || this._activeThreadId;
+            if (targetId) {
+              this.syncThreadDecisionCounts(targetId, ev.decisions);
+            }
+            if (targetId === this._activeThreadId) {
               this.threadDecisions = this.sortDecisions(ev.decisions);
             }
           } else if (ev.type === 'participant_added' && ev.thread) {
@@ -1571,14 +1633,45 @@ export class AppStore {
             if (ev.message?.sender_bot_id) {
               this.triggerHappyEyes(ev.message.sender_bot_id);
             }
+          } else if (ev.type === 'acp_session_ready') {
+            const targetThreadId = ev.thread_id || thread.id;
+            const sessionId = ev.session_id ?? ev.acp_session_id ?? null;
+            if (sessionId) {
+              this.threads = this.threads.map((t) =>
+                t.id === targetThreadId ? { ...t, acp_session_id: sessionId } : t
+              );
+            }
+          } else if (ev.type === 'permission_request') {
+            const targetThreadId = ev.thread_id || thread.id;
+            const existing = this.pendingAcpPermissions[targetThreadId] ?? [];
+            if (ev.request_id && !existing.some((p) => p.request_id === ev.request_id)) {
+              const perm: PendingAcpPermission = {
+                request_id: ev.request_id,
+                thread_id: targetThreadId,
+                tool_title: ev.tool_title || 'Tool approval required',
+                tool_kind: ev.tool_kind ?? null,
+                options: Array.isArray(ev.options) ? ev.options : []
+              };
+              this.pendingAcpPermissions = {
+                ...this.pendingAcpPermissions,
+                [targetThreadId]: [...existing, perm]
+              };
+            }
+          } else if (ev.type === 'permission_resolved') {
+            const targetThreadId = ev.thread_id || thread.id;
+            if (ev.request_id) {
+              this.removePendingAcpPermission(targetThreadId, ev.request_id);
+            }
           } else if (ev.type === 'stream_complete') {
             this.clearThreadStreamState(thread.id);
+            this.clearPendingAcpPermissions(thread.id);
             if (ev.thread) {
               this.patchThreadInList(ev.thread);
             }
             api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
           } else if (ev.type === 'error') {
             this.clearThreadStreamState(thread.id);
+            this.clearPendingAcpPermissions(thread.id);
             restoreOptimistic();
             this.showToast(`Error: ${ev.error}`);
           }
@@ -1587,6 +1680,7 @@ export class AppStore {
       );
     } catch (e: any) {
       this.clearThreadStreamState(thread.id);
+      this.clearPendingAcpPermissions(thread.id);
       if (e?.name !== 'AbortError') {
         restoreOptimistic();
         this.showToast(e?.message || 'Failed to send thread message');
@@ -1596,6 +1690,7 @@ export class AppStore {
         this.abortControllers.delete(streamKey);
       }
       this.clearThreadStreamState(thread.id);
+      this.clearPendingAcpPermissions(thread.id);
     }
   }
 
@@ -1961,7 +2056,11 @@ export class AppStore {
           } else if (ev.type === 'message_updated' && ev.message) {
             this.applyMessageUpdated(ev.message);
           } else if (ev.type === 'decisions_updated' && Array.isArray(ev.decisions)) {
-            if (ev.thread_id === this._activeThreadId) {
+            const targetId = ev.thread_id || this._activeThreadId;
+            if (targetId) {
+              this.syncThreadDecisionCounts(targetId, ev.decisions);
+            }
+            if (targetId === this._activeThreadId) {
               this.threadDecisions = this.sortDecisions(ev.decisions);
             }
           } else if (ev.type === 'participant_added' && ev.thread) {
@@ -2235,6 +2334,14 @@ export class AppStore {
 
   // ---- Decisions & Per-Decision Sub-Chats ----
 
+  private syncThreadDecisionCounts(threadId: string, decisions: ThreadDecision[]) {
+    const total = decisions.length;
+    const open = decisions.filter((d) => d.status !== 'resolved').length;
+    this.threads = this.threads.map((t) =>
+      t.id === threadId ? { ...t, decision_count: total, open_decision_count: open } : t
+    );
+  }
+
   private sortDecisions(list: ThreadDecision[]): ThreadDecision[] {
     const open = list.filter((d) => d.status !== 'resolved');
     const resolved = list.filter((d) => d.status === 'resolved');
@@ -2439,7 +2546,11 @@ export class AppStore {
           } else if (ev.type === 'message_updated' && ev.message) {
             this.applyMessageUpdated(ev.message);
           } else if (ev.type === 'decisions_updated' && Array.isArray(ev.decisions)) {
-            if (ev.thread_id === this._activeThreadId) {
+            const targetId = ev.thread_id || this._activeThreadId;
+            if (targetId) {
+              this.syncThreadDecisionCounts(targetId, ev.decisions);
+            }
+            if (targetId === this._activeThreadId) {
               this.threadDecisions = this.sortDecisions(ev.decisions);
             }
           } else if (ev.type === 'participant_added' && ev.thread) {

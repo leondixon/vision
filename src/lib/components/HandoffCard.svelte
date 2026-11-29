@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowRight, CheckCircle2, CornerUpLeft, MessageSquare } from 'lucide-svelte';
+  import { ArrowRight, CheckCircle2, AlertTriangle, CornerUpLeft, MessageSquare } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
 
   interface Props {
@@ -43,12 +43,20 @@
     String(metadata?.to_bot_name ?? toBotObj?.name ?? 'Specialist')
   );
 
-  const status = $derived(String(metadata?.status ?? 'completed'));
+  const status = $derived(String(metadata?.status ?? 'completed').toLowerCase());
   const isInProgress = $derived(status === 'in_progress');
   const isCompleted = $derived(status === 'completed');
+  const isBlocked = $derived(status === 'blocked');
+  const isFailed = $derived(status === 'failed');
 
   const taskSummary = $derived(
     String(metadata?.task_summary ?? '').trim() || fallbackText.trim()
+  );
+  const outcomeSummary = $derived(
+    String(metadata?.outcome_summary ?? '').trim()
+  );
+  const displaySummary = $derived(
+    !isInProgress && outcomeSummary ? outcomeSummary : taskSummary
   );
 
   const sourceMessageId = $derived(
@@ -83,12 +91,22 @@
     {#if isInProgress}
       <span class="status-badge is-progress">
         <span class="pulse-dot" aria-hidden="true"></span>
-        <span>Picking this up…</span>
+        <span>Working…</span>
       </span>
     {:else if isCompleted}
       <span class="status-badge is-completed">
         <CheckCircle2 size={13} />
-        <span>Picked up</span>
+        <span>Done</span>
+      </span>
+    {:else if isBlocked}
+      <span class="status-badge is-blocked">
+        <AlertTriangle size={12} />
+        <span>Needs input</span>
+      </span>
+    {:else if isFailed}
+      <span class="status-badge is-failed">
+        <AlertTriangle size={12} />
+        <span>Failed</span>
       </span>
     {:else}
       <span class="status-badge is-neutral">
@@ -97,8 +115,8 @@
     {/if}
   </div>
 
-  {#if taskSummary}
-    <p class="handoff-summary">{taskSummary}</p>
+  {#if displaySummary}
+    <p class="handoff-summary">{displaySummary}</p>
   {/if}
 
   {#if hasFooterActions}
@@ -204,6 +222,18 @@
     color: #22c55e;
     background: rgba(34, 197, 94, 0.14);
     border: 1px solid rgba(34, 197, 94, 0.3);
+  }
+
+  .status-badge.is-blocked {
+    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.32);
+  }
+
+  .status-badge.is-failed {
+    color: #ef4444;
+    background: rgba(239, 68, 68, 0.13);
+    border: 1px solid rgba(239, 68, 68, 0.32);
   }
 
   .status-badge.is-neutral {

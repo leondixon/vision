@@ -490,6 +490,10 @@ pub struct ThreadParticipant {
     pub joined_at: String,
 }
 
+fn default_execution_mode() -> String {
+    "orchestrated".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
@@ -520,6 +524,12 @@ pub struct Thread {
     pub decision_count: i64,
     #[serde(default)]
     pub open_decision_count: i64,
+    #[serde(default = "default_execution_mode")]
+    pub execution_mode: String,
+    #[serde(default)]
+    pub acp_session_id: Option<String>,
+    #[serde(default)]
+    pub acp_working_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,6 +618,25 @@ pub struct CreateThreadReq {
     pub parent_thread_id: Option<String>,
     #[serde(default)]
     pub parent_message_id: Option<String>,
+    #[serde(default)]
+    pub execution_mode: Option<String>,
+    #[serde(default)]
+    pub acp_working_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcpPermissionOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AcpPermissionDecisionReq {
+    pub request_id: String,
+    pub outcome: String,
+    #[serde(default)]
+    pub option_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -734,6 +763,21 @@ pub enum ThreadStreamEvent {
     Error {
         bot_id: Option<String>,
         error: String,
+    },
+    AcpSessionReady {
+        thread_id: String,
+        session_id: String,
+    },
+    PermissionRequest {
+        request_id: String,
+        thread_id: String,
+        tool_title: String,
+        tool_kind: Option<String>,
+        options: Vec<AcpPermissionOption>,
+    },
+    PermissionResolved {
+        request_id: String,
+        outcome: String,
     },
     StreamComplete {
         thread: Thread,

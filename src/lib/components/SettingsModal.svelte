@@ -1115,8 +1115,13 @@
               onchange={(e) => handleProviderChange(e.currentTarget.value)}
             >
               {#if !GLOBAL_PROVIDER_OPTIONS.some((p) => p.id === store.settings.provider)}
-                <option value={store.settings.provider}>
-                  {store.settings.provider} (legacy)
+                <option
+                  value={store.settings.provider}
+                  disabled={store.settings.provider === 'antigravity'}
+                >
+                  {store.settings.provider === 'antigravity'
+                    ? 'Antigravity (Legacy — switch provider or use ACP Swarm thread)'
+                    : `${store.settings.provider} (legacy)`}
                 </option>
               {/if}
               {#each GLOBAL_PROVIDER_OPTIONS as opt (opt.id)}

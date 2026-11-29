@@ -245,7 +245,21 @@ export const api = {
     created_by_bot_id?: string | null;
     origin_message_id?: string | null;
     initial_message?: string;
+    execution_mode?: 'orchestrated' | 'acp_swarm';
+    acp_working_dir?: string | null;
   }) => jsonFetch<Thread>('/api/threads', { method: 'POST', body: JSON.stringify(body) }),
+  respondAcpPermission: (
+    threadId: string,
+    body: { request_id: string; outcome: 'selected' | 'cancelled'; option_id?: string | null }
+  ) =>
+    jsonFetch<{ ok: boolean }>(`/api/threads/${threadId}/acp/permission`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  cancelAcpTurn: (threadId: string) =>
+    jsonFetch<{ cancelled: boolean }>(`/api/threads/${threadId}/acp/cancel`, {
+      method: 'POST'
+    }),
   listTeams: () => jsonFetch<Team[]>('/api/teams'),
   createTeam: (body: {
     name: string;

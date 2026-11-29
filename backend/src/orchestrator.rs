@@ -9,6 +9,22 @@ pub struct ExtractedDecision {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusUpdateSignal {
+    pub status: String,  // "in_progress" | "completed" | "blocked" | "info"
+    pub summary: String, // crisp 1-line summary (<= 220 chars), markdown-stripped
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwarmBoardSignal {
+    Drop,
+    StatusUpdate(StatusUpdateSignal),
+    Decisions {
+        decisions: Vec<ExtractedDecision>,
+        status_summary: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadPlan {
     pub title: String,
@@ -466,12 +482,43 @@ fn is_decision_section_heading(line: &str) -> Option<bool> {
             | "decisions needed"
             | "open questions"
             | "key decisions"
+            | "needs input"
+            | "needs your input"
+            | "input needed"
+            | "decisions for you"
+            | "user decisions"
+            | "questions for you"
     ) || heading_text.starts_with("open decisions ")
         || heading_text.starts_with("decisions needed ")
         || heading_text.starts_with("open questions ")
-        || heading_text.starts_with("key decisions ");
+        || heading_text.starts_with("key decisions ")
+        || heading_text.starts_with("needs input ")
+        || heading_text.starts_with("needs your input ")
+        || heading_text.starts_with("questions for you ");
 
     Some(matches_target)
+}
+
+fn extract_explicit_decision_rest<'a>(candidate_body: &'a str) -> Option<&'a str> {
+    let cleaned_prefix = candidate_body.trim_start_matches('*').trim_start();
+    for kw in [
+        "needs your input",
+        "question for user",
+        "decision needed",
+        "needs input",
+        "decision",
+    ] {
+        if let Some(len) = match_prefix_ci(cleaned_prefix, kw) {
+            let after_word = cleaned_prefix[len..].trim_start_matches('*').trim_start();
+            if let Some(rest) = after_word.strip_prefix(':') {
+                let trimmed = rest.trim_start_matches('*').trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn push_extracted_decision(
@@ -579,28 +626,12 @@ pub fn extract_decisions_from_markdown(content: &str) -> Vec<ExtractedDecision> 
             continue;
         }
 
-        // Check explicit "- Decision: ..." / "- **Decision:** ..." / "Decision: ..." lines
+        // Check explicit "- Decision: ..." / "- Decision needed: ..." / "- Needs input: ..." lines
         let candidate_body = strip_bullet_prefix(trimmed).unwrap_or(trimmed);
-        let explicit_rest = {
-            let cleaned_prefix = candidate_body.trim_start_matches('*').trim_start();
-            if let Some(len) = match_prefix_ci(cleaned_prefix, "decision") {
-                let after_word = cleaned_prefix[len..].trim_start_matches('*').trim_start();
-                if let Some(rest) = after_word.strip_prefix(':') {
-                    Some(rest.trim_start_matches('*').trim())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        if let Some(rest) = explicit_rest {
-            if !rest.is_empty() {
-                let (title, summary) = split_title_and_summary(rest);
-                push_extracted_decision(&mut out, &mut seen, &title, &summary);
-                continue;
-            }
+        if let Some(rest) = extract_explicit_decision_rest(candidate_body) {
+            let (title, summary) = split_title_and_summary(rest);
+            push_extracted_decision(&mut out, &mut seen, &title, &summary);
+            continue;
         }
 
         if in_decisions_section {
@@ -614,6 +645,437 @@ pub fn extract_decisions_from_markdown(content: &str) -> Vec<ExtractedDecision> 
     }
 
     out
+}
+
+/// Removes fenced ```decisions blocks, decision-section headings & their items,
+/// and explicit `- Decision:` / `Decision needed:` lines so status summaries never
+/// repeat decision items verbatim.
+pub fn strip_decision_sections(content: &str) -> String {
+    // 1. Remove fenced ```decisions ... ``` blocks (UTF-8 safe)
+    let mut without_blocks = String::with_capacity(content.len());
+    let needle = b"```decisions";
+    let mut cursor = 0usize;
+    while cursor < content.len() {
+        let Some(rel_idx) = find_ascii_ci(&content[cursor..], needle) else {
+            without_blocks.push_str(&content[cursor..]);
+            break;
+        };
+        let fence_start = cursor + rel_idx;
+        let after_tag = &content[fence_start + needle.len()..];
+        let valid_tag_boundary = after_tag
+            .chars()
+            .next()
+            .map(|c| c == '\n' || c == '\r' || c == ' ' || c == '\t')
+            .unwrap_or(false);
+        if !valid_tag_boundary {
+            without_blocks.push_str(&content[cursor..fence_start + needle.len()]);
+            cursor = fence_start + needle.len();
+            continue;
+        }
+        without_blocks.push_str(&content[cursor..fence_start]);
+        let Some(nl) = after_tag.find('\n') else {
+            break;
+        };
+        let json_region = &after_tag[nl + 1..];
+        let Some(close_idx) = json_region.find("```") else {
+            break;
+        };
+        cursor = fence_start + needle.len() + nl + 1 + close_idx + 3;
+    }
+
+    // 2. Remove decision sections and explicit decision lines outside code fences
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut in_code_fence = false;
+    let mut in_decisions_section = false;
+
+    for line in without_blocks.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            if !in_decisions_section {
+                kept_lines.push(line);
+            }
+            continue;
+        }
+        if in_code_fence {
+            if !in_decisions_section {
+                kept_lines.push(line);
+            }
+            continue;
+        }
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            if in_decisions_section {
+                in_decisions_section = false;
+                continue;
+            }
+            kept_lines.push(line);
+            continue;
+        }
+        if let Some(matches_heading) = is_decision_section_heading(trimmed) {
+            in_decisions_section = matches_heading;
+            if !matches_heading {
+                kept_lines.push(line);
+            }
+            continue;
+        }
+        if in_decisions_section {
+            continue;
+        }
+        let candidate_body = strip_bullet_prefix(trimmed).unwrap_or(trimmed);
+        if extract_explicit_decision_rest(candidate_body).is_some() {
+            continue;
+        }
+        kept_lines.push(line);
+    }
+
+    kept_lines.join("\n").trim().to_string()
+}
+
+fn strip_leading_mentions_and_status_prefix(text: &str) -> String {
+    let mut s = text.trim();
+    // Strip leading `@mention` tokens (e.g. "@Builder, " or "@tech-lead: ")
+    loop {
+        if let Some(rest) = s.strip_prefix('@') {
+            let mut end = 0usize;
+            for (idx, ch) in rest.char_indices() {
+                if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+                    end = idx + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if end > 0 {
+                let after = rest[end..]
+                    .trim_start_matches(|c: char| matches!(c, ':' | ',' | '—' | '–' | '-' | ' '));
+                if after.len() < s.len() && !after.is_empty() {
+                    s = after;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+
+    // Strip leading explicit status label like "Status: " or "Update: "
+    for prefix in [
+        "status update",
+        "progress",
+        "completed",
+        "blocked",
+        "status",
+        "update",
+        "failed",
+        "ready",
+        "done",
+    ] {
+        if let Some(len) = match_prefix_ci(s, prefix) {
+            let after = s[len..].trim_start();
+            if let Some(rest) = after.strip_prefix(':') {
+                let cleaned = rest.trim();
+                if !cleaned.is_empty() {
+                    return cleaned.to_string();
+                }
+            }
+        }
+    }
+
+    s.to_string()
+}
+
+fn contains_any_keyword(lower: &str, keywords: &[&str]) -> bool {
+    keywords.iter().any(|kw| lower.contains(kw))
+}
+
+fn detect_status_kind(lower: &str) -> String {
+    const BLOCKED_KWS: &[&str] = &[
+        "blocked",
+        "stuck",
+        "cannot proceed",
+        "can't proceed",
+        "waiting on user",
+        "needs input",
+        "needs your input",
+        "needs decision",
+        "failed",
+        "error:",
+    ];
+    const COMPLETED_KWS: &[&str] = &[
+        "completed",
+        "complete",
+        "done",
+        "implemented",
+        "fixed",
+        "verified",
+        "merged",
+        "passing",
+        "tests pass",
+        "shipped",
+        "ready",
+        "finished",
+        "resolved",
+        "built",
+        "deployed",
+    ];
+    const IN_PROGRESS_KWS: &[&str] = &[
+        "working on",
+        "starting",
+        "investigating",
+        "building",
+        "reviewing",
+        "picking up",
+        "running",
+        "in progress",
+    ];
+
+    if contains_any_keyword(lower, BLOCKED_KWS) {
+        "blocked".to_string()
+    } else if contains_any_keyword(lower, COMPLETED_KWS) {
+        "completed".to_string()
+    } else if contains_any_keyword(lower, IN_PROGRESS_KWS) {
+        "in_progress".to_string()
+    } else if !lower.trim().is_empty() {
+        "completed".to_string()
+    } else {
+        "info".to_string()
+    }
+}
+
+/// Distills a bot message into a crisp 1-line status update (<= 220 chars),
+/// stripping code fences, decision sections, and leading `@mention` prefixes.
+pub fn extract_status_summary(content: &str, _bot_name: &str) -> StatusUpdateSignal {
+    let without_decisions = strip_decision_sections(content);
+    let mut in_code_fence = false;
+    let mut prose_parts: Vec<String> = Vec::new();
+
+    for raw_line in without_decisions.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            continue;
+        }
+        // Skip markdown table rows
+        if trimmed.starts_with('|') && trimmed.ends_with('|') {
+            continue;
+        }
+        // Skip pure markdown headings if we can get substantive prose
+        if trimmed.starts_with('#')
+            && trimmed
+                .trim_start_matches('#')
+                .starts_with(|c: char| c.is_whitespace())
+        {
+            continue;
+        }
+        let body = strip_bullet_prefix(trimmed).unwrap_or(trimmed);
+        let cleaned = strip_markdown_inline(body);
+        if !cleaned.is_empty() {
+            prose_parts.push(cleaned);
+            if prose_parts.len() >= 3 {
+                break;
+            }
+        }
+    }
+
+    if prose_parts.is_empty() {
+        return StatusUpdateSignal {
+            status: "info".to_string(),
+            summary: String::new(),
+        };
+    }
+
+    let raw_joined = prose_parts.join(" ");
+    let lower_full = without_decisions.to_lowercase();
+    let status = detect_status_kind(&lower_full);
+
+    let stripped = strip_leading_mentions_and_status_prefix(&raw_joined);
+    // Keep up to the first 2 sentences, capped at 220 chars
+    let mut sentence_buf = String::new();
+    let mut sentence_count = 0usize;
+    for part in stripped.split_inclusive(&['.', '!', '?'][..]) {
+        let piece = part.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        if !sentence_buf.is_empty() {
+            if sentence_buf.chars().count() + 1 + piece.chars().count() > 220 {
+                break;
+            }
+            sentence_buf.push(' ');
+        }
+        sentence_buf.push_str(piece);
+        sentence_count += 1;
+        if sentence_count >= 2 {
+            break;
+        }
+    }
+    let summary_src = if sentence_buf.is_empty() {
+        stripped
+    } else {
+        sentence_buf
+    };
+
+    StatusUpdateSignal {
+        status,
+        summary: truncate_chars(summary_src.trim(), 220),
+    }
+}
+
+fn has_explicit_status_prefix(text: &str) -> bool {
+    let trimmed = text.trim();
+    for prefix in [
+        "status update:",
+        "progress:",
+        "completed:",
+        "blocked:",
+        "status:",
+        "update:",
+        "failed:",
+        "ready:",
+        "done:",
+    ] {
+        if match_prefix_ci(trimmed, prefix).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Classifies an ACP Swarm `board.jsonl` worker entry into:
+/// - `Drop` (coordinator, monitor, acks, bot-to-bot questions/chatter)
+/// - `Decisions` (contains decisions needing user input)
+/// - `StatusUpdate` (meaningful progress/completion/blocker milestone)
+pub fn classify_swarm_board_entry(agent: &str, content: &str) -> SwarmBoardSignal {
+    let trimmed_agent = agent.trim();
+    let trimmed_content = content.trim();
+    if trimmed_agent.is_empty() || trimmed_content.is_empty() {
+        return SwarmBoardSignal::Drop;
+    }
+
+    let agent_lower = trimmed_agent.to_lowercase();
+    if agent_lower == "coordinator" || agent_lower.starts_with("monitor") {
+        return SwarmBoardSignal::Drop;
+    }
+
+    // 1. Always surface decisions needing user input
+    let decisions = extract_decisions_from_markdown(trimmed_content);
+    if !decisions.is_empty() {
+        let sig = extract_status_summary(trimmed_content, trimmed_agent);
+        let status_summary = if !sig.summary.is_empty()
+            && !sig.summary.eq_ignore_ascii_case(&decisions[0].title)
+        {
+            Some(sig.summary)
+        } else {
+            None
+        };
+        return SwarmBoardSignal::Decisions {
+            decisions,
+            status_summary,
+        };
+    }
+
+    let cleaned_full = strip_markdown_inline(trimmed_content);
+    let lower = cleaned_full.to_lowercase();
+
+    // 2. Drop short acks / pings / chatter
+    const ACK_PATTERNS: &[&str] = &[
+        "ack",
+        "on it",
+        "got it",
+        "copy",
+        "sgtm",
+        "lgtm",
+        "sounds good",
+        "will do",
+        "checking in",
+        "all good",
+        "no updates",
+        "standing by",
+        "ping",
+        "pong",
+        "thanks",
+        "thank you",
+        "waiting for",
+    ];
+    if cleaned_full.chars().count() <= 60 {
+        let norm = lower
+            .trim_end_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
+            .trim();
+        if ACK_PATTERNS
+            .iter()
+            .any(|p| norm == *p || norm.starts_with(&format!("{p} ")) || norm.contains(&format!(" {p}")))
+        {
+            return SwarmBoardSignal::Drop;
+        }
+    }
+
+    let explicit_status = has_explicit_status_prefix(trimmed_content);
+    let starts_with_mention = trimmed_content.starts_with('@');
+    let ends_with_question = trimmed_content
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().ends_with('?'))
+        .unwrap_or(false);
+
+    // 3. Drop bot-to-bot questions or @bot coordination without explicit status
+    if starts_with_mention && (ends_with_question || !explicit_status) {
+        // Only keep if it has an explicit status prefix or strong blocker/completion milestone AND is not a question
+        const STRONG_MILESTONE_KWS: &[&str] = &[
+            "implemented",
+            "completed",
+            "finished",
+            "verified",
+            "tests pass",
+            "passing",
+            "fixed",
+            "merged",
+            "blocked",
+            "failed",
+            "shipped",
+            "deployed",
+            "built",
+            "ready for review",
+        ];
+        if ends_with_question || !contains_any_keyword(&lower, STRONG_MILESTONE_KWS) {
+            return SwarmBoardSignal::Drop;
+        }
+    }
+
+    // 4. Emit compact status update for explicit status prefixes or clear milestones
+    const MILESTONE_KWS: &[&str] = &[
+        "implemented",
+        "completed",
+        "finished",
+        "verified",
+        "tests pass",
+        "passing",
+        "fixed",
+        "merged",
+        "blocked",
+        "failed",
+        "shipped",
+        "deployed",
+        "built",
+        "ready for review",
+        "created",
+        "updated",
+        "refactored",
+        "added",
+    ];
+
+    if explicit_status || (!ends_with_question && contains_any_keyword(&lower, MILESTONE_KWS)) {
+        let sig = extract_status_summary(trimmed_content, trimmed_agent);
+        if !sig.summary.is_empty() {
+            return SwarmBoardSignal::StatusUpdate(sig);
+        }
+    }
+
+    SwarmBoardSignal::Drop
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -1561,6 +2023,9 @@ mod tests {
             decision_id: None,
             decision_count: 0,
             open_decision_count: 0,
+            execution_mode: "orchestrated".to_string(),
+            acp_session_id: None,
+            acp_working_dir: None,
         };
         let msg = ThreadMessage {
             id: "tmsg-1".into(),
@@ -1669,5 +2134,93 @@ Here is the rollout plan.
         let truncated = extract_handoff_summary(&long_msg, "Builder");
         assert!(truncated.chars().count() <= 140);
         assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn test_extended_decision_extraction_and_strip() {
+        let md = r#"Implemented the OAuth2 callback handler and unit tests.
+
+### Needs Your Input
+- **Session Storage**: Redis vs Postgres for refresh tokens
+
+- Decision needed: Token TTL — 15m vs 1h expiry
+"#;
+        let extracted = extract_decisions_from_markdown(md);
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].title, "Session Storage");
+        assert_eq!(extracted[0].summary, "Redis vs Postgres for refresh tokens");
+        assert_eq!(extracted[1].title, "Token TTL");
+        assert_eq!(extracted[1].summary, "15m vs 1h expiry");
+
+        let stripped = strip_decision_sections(md);
+        assert!(stripped.contains("Implemented the OAuth2 callback handler"));
+        assert!(!stripped.contains("Session Storage"));
+        assert!(!stripped.contains("Token TTL"));
+    }
+
+    #[test]
+    fn test_extract_status_summary_and_classify_swarm_board() {
+        // Completed status update
+        let sig = extract_status_summary(
+            "### Update\nImplemented the API endpoint and verified all tests pass.\n```rust\nfn main() {}\n```\n### Open Decisions\n- **Rate limit**: 100/m vs 500/m",
+            "Builder",
+        );
+        assert_eq!(sig.status, "completed");
+        assert_eq!(
+            sig.summary,
+            "Implemented the API endpoint and verified all tests pass."
+        );
+
+        // Blocked status
+        let blocked = extract_status_summary("Blocked: waiting on Stripe webhook secret.", "Builder");
+        assert_eq!(blocked.status, "blocked");
+        assert_eq!(blocked.summary, "waiting on Stripe webhook secret.");
+
+        // In-progress status
+        let prog = extract_status_summary("Working on the database migration now.", "Builder");
+        assert_eq!(prog.status, "in_progress");
+
+        // Swarm board classification: drops coordinator, monitor, acks, and bot-to-bot questions
+        assert_eq!(
+            classify_swarm_board_entry("coordinator", "Assigning @builder to build it"),
+            SwarmBoardSignal::Drop
+        );
+        assert_eq!(
+            classify_swarm_board_entry("monitor", "All workers active, checking in"),
+            SwarmBoardSignal::Drop
+        );
+        assert_eq!(
+            classify_swarm_board_entry("monitor-1", "Stall check passed"),
+            SwarmBoardSignal::Drop
+        );
+        assert_eq!(
+            classify_swarm_board_entry("builder", "ack, on it!"),
+            SwarmBoardSignal::Drop
+        );
+        assert_eq!(
+            classify_swarm_board_entry("qa-reviewer", "@builder can you check line 42?"),
+            SwarmBoardSignal::Drop
+        );
+
+        // Keeps completion status updates
+        match classify_swarm_board_entry("builder", "Implemented the API endpoint.") {
+            SwarmBoardSignal::StatusUpdate(s) => {
+                assert_eq!(s.status, "completed");
+                assert_eq!(s.summary, "Implemented the API endpoint.");
+            }
+            other => panic!("Expected StatusUpdate, got {other:?}"),
+        }
+
+        // Surfaces worker decisions
+        match classify_swarm_board_entry(
+            "tech-lead",
+            "### Open Decisions\n- **Token TTL**: Choose 15m vs 1h expiry",
+        ) {
+            SwarmBoardSignal::Decisions { decisions, .. } => {
+                assert_eq!(decisions.len(), 1);
+                assert_eq!(decisions[0].title, "Token TTL");
+            }
+            other => panic!("Expected Decisions, got {other:?}"),
+        }
     }
 }

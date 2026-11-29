@@ -1,3 +1,4 @@
+mod acp_swarm;
 mod computer;
 mod db;
 mod integrations;
@@ -145,7 +146,10 @@ async fn main() {
 
     let cors = build_cors_layer(port);
 
-    let app = build_router(AppState { db })
+    let app = build_router(AppState {
+        db,
+        acp_swarm: acp_swarm::AcpSwarmManager::new(),
+    })
         .layer(middleware::from_fn_with_state(auth_token, auth_middleware))
         .layer(cors);
 

@@ -37,6 +37,7 @@ const MAX_COMPUTER_FILE_BYTES: usize = 128 * 1024;
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
+    pub acp_swarm: crate::acp_swarm::AcpSwarmManager,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -119,6 +120,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/threads/{id}/messages/regenerate/stream",
             post(regenerate_thread_message_stream),
         )
+        .route("/api/threads/{id}/acp/permission", post(respond_acp_permission))
+        .route("/api/threads/{id}/acp/cancel", post(cancel_acp_turn))
         .route("/api/threads/{id}/attachments", post(upload_thread_attachment))
         .route("/api/threads/{id}/summarize", post(summarize_thread))
         .route(
@@ -468,6 +471,8 @@ async fn apply_chief_thread_plan(
             initial_message: None,
             parent_thread_id: None,
             parent_message_id: None,
+            execution_mode: None,
+            acp_working_dir: None,
         };
         if let Ok(created_thread) = db.create_thread(create_req) {
             let sys_text = if created_thread.topic.is_empty() {
@@ -1919,17 +1924,33 @@ async fn stream_thread_message(
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     let db = state.db.clone();
+    let acp_swarm_mgr = state.acp_swarm.clone();
 
     tokio::spawn(async move {
         let send_ev = |ev: ThreadStreamEvent| -> Result<Event, Infallible> {
             Ok(Event::default().data(serde_json::to_string(&ev).unwrap_or_default()))
         };
 
+        let user_msg_id = user_msg.id.clone();
         let _ = tx
             .send(send_ev(ThreadStreamEvent::UserMessage { message: user_msg }))
             .await;
 
         let mut thread = db.get_thread(&id).ok().flatten().unwrap_or(initial_thread);
+
+        if thread.execution_mode == "acp_swarm" {
+            crate::acp_swarm::handle_thread_turn(
+                db.clone(),
+                acp_swarm_mgr.clone(),
+                thread,
+                all_bots,
+                settings,
+                req.content.clone(),
+                tx.clone(),
+            )
+            .await;
+            return;
+        }
 
         // Auto-invite any @mentioned (or explicit target) non-participant workspace bots
         let mut invite_ids = mentioned_bot_ids.clone();
@@ -2051,6 +2072,9 @@ async fn stream_thread_message(
             }
         };
 
+        let is_main_thread = thread.parent_thread_id.is_none() && thread.decision_id.is_none();
+        let mut turn_transcript: Vec<ThreadMessage> = Vec::new();
+
         for responder in responders {
             let _ = tx
                 .send(send_ev(ThreadStreamEvent::BotThinking {
@@ -2062,7 +2086,8 @@ async fn stream_thread_message(
                 }))
                 .await;
 
-            let history = db.list_thread_messages(&thread.id).unwrap_or_default();
+            let mut history = db.list_thread_messages(&thread.id).unwrap_or_default();
+            history.extend(turn_transcript.iter().cloned());
             let skills = db.list_skills(&responder.id).unwrap_or_default();
             let ws_ctx = build_thread_bot_context(&db, &responder, &thread);
             let mut llm_rx = llm::stream_thread_reply(
@@ -2081,15 +2106,18 @@ async fn stream_thread_message(
                 match chunk {
                     Ok(delta) => {
                         full_text.push_str(&delta);
-                        if tx
-                            .send(send_ev(ThreadStreamEvent::BotDelta {
-                                bot_id: responder.id.clone(),
-                                text: delta,
-                            }))
-                            .await
-                            .is_err()
-                        {
-                            return;
+                        // In main threads, do not stream raw bot prose deltas to the chat
+                        if !is_main_thread {
+                            if tx
+                                .send(send_ev(ThreadStreamEvent::BotDelta {
+                                    bot_id: responder.id.clone(),
+                                    text: delta,
+                                }))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
                         }
                     }
                     Err(err) => {
@@ -2116,7 +2144,150 @@ async fn stream_thread_message(
             };
             let (reply_mentions, _) = orchestrator::extract_mentions(&final_content, &all_bots);
 
-            if let Ok(bot_msg) = db.insert_thread_message(
+            if is_main_thread {
+                // Keep full bot output in memory only so downstream handoff hops have full context
+                turn_transcript.push(ThreadMessage {
+                    id: format!("mem-{}", Uuid::new_v4()),
+                    thread_id: thread.id.clone(),
+                    sender_type: "bot".to_string(),
+                    sender_bot_id: Some(responder.id.clone()),
+                    sender_name: responder.name.clone(),
+                    sender_shape: Some(responder.shape.clone()),
+                    sender_color: Some(responder.color.clone()),
+                    sender_provider: responder.provider.clone(),
+                    content: final_content.clone(),
+                    reply_to_id: None,
+                    mentions: reply_mentions.clone(),
+                    attachments: vec![],
+                    reactions: vec![],
+                    metadata: None,
+                    request_id: String::new(),
+                    created_at: Utc::now().to_rfc3339(),
+                    side_thread_id: None,
+                    side_thread_reply_count: 0,
+                    decision_count: 0,
+                    open_decision_count: 0,
+                });
+                replied_bot_ids.push(responder.id.clone());
+
+                let extracted = orchestrator::extract_decisions_from_markdown(&final_content);
+                let cleaned = orchestrator::strip_decision_sections(&final_content);
+                let sig = orchestrator::extract_status_summary(&final_content, &responder.name);
+
+                let status_text = if cleaned.trim().is_empty() {
+                    String::new()
+                } else if cleaned.trim().chars().count() <= 280 && reply_mentions.is_empty() {
+                    cleaned.trim().to_string()
+                } else {
+                    sig.summary.clone()
+                };
+
+                let mut status_msg_id: Option<String> = None;
+                if !status_text.is_empty() || extracted.is_empty() {
+                    let effective_text = if status_text.is_empty() {
+                        "Working on it.".to_string()
+                    } else {
+                        status_text
+                    };
+                    if let Ok(status_msg) = db.insert_thread_message(
+                        &thread.id,
+                        "bot",
+                        Some(responder.id.clone()),
+                        &responder.name,
+                        Some(responder.shape.clone()),
+                        Some(responder.color.clone()),
+                        responder.provider.clone(),
+                        &effective_text,
+                        None,
+                        vec![],
+                        vec![],
+                        Some(json!({
+                            "kind": "status_update",
+                            "status": sig.status,
+                            "summary": effective_text
+                        })),
+                        true,
+                    ) {
+                        status_msg_id = Some(status_msg.id.clone());
+                        thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
+                        let _ = tx
+                            .send(send_ev(ThreadStreamEvent::BotDone {
+                                message: status_msg,
+                                thread: thread.clone(),
+                            }))
+                            .await;
+                    }
+                }
+
+                if !extracted.is_empty() {
+                    if let Ok((all_matched, newly_created)) = db.ensure_decisions_from_extracted(
+                        &thread.id,
+                        status_msg_id.as_deref(),
+                        &extracted,
+                        None,
+                    ) {
+                        if !all_matched.is_empty() {
+                            if let Ok(all_decisions) =
+                                db.list_thread_decisions(&root_thread_id, None)
+                            {
+                                let _ = tx
+                                    .send(send_ev(ThreadStreamEvent::DecisionsUpdated {
+                                        thread_id: root_thread_id.clone(),
+                                        decisions: all_decisions,
+                                    }))
+                                    .await;
+                            }
+                        }
+                        for dec in newly_created {
+                            if let Ok(dec_msg) = db.insert_thread_message(
+                                &thread.id,
+                                "bot",
+                                Some(responder.id.clone()),
+                                &responder.name,
+                                Some(responder.shape.clone()),
+                                Some(responder.color.clone()),
+                                responder.provider.clone(),
+                                &dec.title,
+                                status_msg_id.clone(),
+                                vec![],
+                                vec![],
+                                Some(json!({
+                                    "kind": "decision_needed",
+                                    "decision_id": dec.id,
+                                    "decision_title": dec.title,
+                                    "summary": dec.summary,
+                                    "status": dec.status
+                                })),
+                                true,
+                            ) {
+                                thread =
+                                    db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
+                                let _ = tx
+                                    .send(send_ev(ThreadStreamEvent::BotDone {
+                                        message: dec_msg,
+                                        thread: thread.clone(),
+                                    }))
+                                    .await;
+                            }
+                        }
+                    }
+                }
+
+                let handoff_source_id = status_msg_id
+                    .as_deref()
+                    .unwrap_or(user_msg_id.as_str());
+                enqueue_handoffs(
+                    &responder,
+                    handoff_source_id,
+                    &final_content,
+                    &reply_mentions,
+                    0,
+                    &thread,
+                    &replied_bot_ids,
+                    &mut queued_bot_ids,
+                    &mut handoff_queue,
+                );
+            } else if let Ok(bot_msg) = db.insert_thread_message(
                 &thread.id,
                 "bot",
                 Some(responder.id.clone()),
@@ -2178,7 +2349,8 @@ async fn stream_thread_message(
             }
         }
 
-        // Bounded 2-hop self-orchestration handoff queue with pickup trail cards
+        // Bounded 2-hop self-orchestration handoff queue: drop raw bot-to-bot chatter completely,
+        // updating only the status handoff card and emitting decision_needed cards if decisions arise.
         while let Some(task) = handoff_queue.pop_front() {
             if replied_bot_ids.contains(&task.to_bot_id) {
                 continue;
@@ -2239,18 +2411,9 @@ async fn stream_thread_message(
                 Err(_) => None,
             };
 
-            // 2. Stream responder's actual reply
-            let _ = tx
-                .send(send_ev(ThreadStreamEvent::BotThinking {
-                    bot_id: responder.id.clone(),
-                    bot_name: responder.name.clone(),
-                    bot_shape: responder.shape.clone(),
-                    bot_color: responder.color.clone(),
-                    bot_provider: responder.provider.clone(),
-                }))
-                .await;
-
-            let history = db.list_thread_messages(&thread.id).unwrap_or_default();
+            // 2. Run handed-off bot silently (no raw BotDelta chatter, no handoff_response stored)
+            let mut history = db.list_thread_messages(&thread.id).unwrap_or_default();
+            history.extend(turn_transcript.iter().cloned());
             let skills = db.list_skills(&responder.id).unwrap_or_default();
             let ws_ctx = build_thread_bot_context(&db, &responder, &thread);
             let mut llm_rx = llm::stream_thread_reply(
@@ -2269,16 +2432,6 @@ async fn stream_thread_message(
                 match chunk {
                     Ok(delta) => {
                         full_text.push_str(&delta);
-                        if tx
-                            .send(send_ev(ThreadStreamEvent::BotDelta {
-                                bot_id: responder.id.clone(),
-                                text: delta,
-                            }))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
                     }
                     Err(err) => {
                         had_error = true;
@@ -2318,62 +2471,69 @@ async fn stream_thread_message(
             };
             let (reply_mentions, _) = orchestrator::extract_mentions(&final_content, &all_bots);
 
-            let response_meta = json!({
-                "kind": "handoff_response",
-                "handoff_pickup_id": pickup_msg.as_ref().map(|m| m.id.clone()),
-                "from_bot_name": task.from_bot.name,
+            // Preserve full output in memory only for any subsequent hop
+            turn_transcript.push(ThreadMessage {
+                id: format!("mem-{}", Uuid::new_v4()),
+                thread_id: thread.id.clone(),
+                sender_type: "bot".to_string(),
+                sender_bot_id: Some(responder.id.clone()),
+                sender_name: responder.name.clone(),
+                sender_shape: Some(responder.shape.clone()),
+                sender_color: Some(responder.color.clone()),
+                sender_provider: responder.provider.clone(),
+                content: final_content.clone(),
+                reply_to_id: Some(task.source_message_id.clone()),
+                mentions: reply_mentions.clone(),
+                attachments: vec![],
+                reactions: vec![],
+                metadata: None,
+                request_id: String::new(),
+                created_at: Utc::now().to_rfc3339(),
+                side_thread_id: None,
+                side_thread_reply_count: 0,
+                decision_count: 0,
+                open_decision_count: 0,
             });
+            replied_bot_ids.push(responder.id.clone());
 
-            if let Ok(bot_msg) = db.insert_thread_message(
-                &thread.id,
-                "bot",
-                Some(responder.id.clone()),
-                &responder.name,
-                Some(responder.shape.clone()),
-                Some(responder.color.clone()),
-                responder.provider.clone(),
-                &final_content,
-                Some(task.source_message_id.clone()),
-                reply_mentions.clone(),
-                vec![],
-                Some(response_meta),
-                true,
-            ) {
-                replied_bot_ids.push(responder.id.clone());
-                thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
-                let _ = tx
-                    .send(send_ev(ThreadStreamEvent::BotDone {
-                        message: bot_msg.clone(),
-                        thread: thread.clone(),
-                    }))
-                    .await;
+            let sig = orchestrator::extract_status_summary(&final_content, &responder.name);
+            let final_status = if sig.status == "blocked" {
+                "blocked"
+            } else {
+                "completed"
+            };
 
-                // 3. Mark pickup card completed and link response_message_id
-                if let Some(ref pmsg) = pickup_msg {
-                    if let Some(obj) = pickup_meta.as_object_mut() {
-                        obj.insert("status".to_string(), json!("completed"));
-                        obj.insert("response_message_id".to_string(), json!(bot_msg.id));
-                    }
-                    if let Ok(Some(updated_pickup)) =
-                        db.update_thread_message_metadata(&pmsg.id, pickup_meta)
-                    {
-                        let _ = tx
-                            .send(send_ev(ThreadStreamEvent::MessageUpdated {
-                                message: updated_pickup,
-                            }))
-                            .await;
+            // 3. Update pickup card with concise outcome_summary (never insert raw handoff_response)
+            let pickup_msg_id = pickup_msg.as_ref().map(|m| m.id.clone());
+            if let Some(ref pmsg) = pickup_msg {
+                if let Some(obj) = pickup_meta.as_object_mut() {
+                    obj.insert("status".to_string(), json!(final_status));
+                    if !sig.summary.is_empty() {
+                        obj.insert("outcome_summary".to_string(), json!(sig.summary));
                     }
                 }
+                if let Ok(Some(updated_pickup)) =
+                    db.update_thread_message_metadata(&pmsg.id, pickup_meta)
+                {
+                    let _ = tx
+                        .send(send_ev(ThreadStreamEvent::MessageUpdated {
+                            message: updated_pickup,
+                        }))
+                        .await;
+                }
+            }
 
-                // Extract decisions from the handoff reply
-                if thread.decision_id.is_none() {
-                    if let Ok(extracted) = db.ensure_decisions_for_message(
-                        &thread.id,
-                        &bot_msg.id,
-                        &final_content,
+            // 4. Extract decisions from the handoff reply and surface inline decision_needed cards
+            if thread.decision_id.is_none() {
+                let extracted = orchestrator::extract_decisions_from_markdown(&final_content);
+                if !extracted.is_empty() {
+                    if let Ok((all_matched, newly_created)) = db.ensure_decisions_from_extracted(
+                        &root_thread_id,
+                        pickup_msg_id.as_deref(),
+                        &extracted,
                         current_side_thread_id.as_deref(),
                     ) {
-                        if !extracted.is_empty() {
+                        if !all_matched.is_empty() {
                             if let Ok(all_decisions) =
                                 db.list_thread_decisions(&root_thread_id, None)
                             {
@@ -2385,22 +2545,57 @@ async fn stream_thread_message(
                                     .await;
                             }
                         }
+                        for dec in newly_created {
+                            if let Ok(dec_msg) = db.insert_thread_message(
+                                &thread.id,
+                                "bot",
+                                Some(responder.id.clone()),
+                                &responder.name,
+                                Some(responder.shape.clone()),
+                                Some(responder.color.clone()),
+                                responder.provider.clone(),
+                                &dec.title,
+                                pickup_msg_id.clone(),
+                                vec![],
+                                vec![],
+                                Some(json!({
+                                    "kind": "decision_needed",
+                                    "decision_id": dec.id,
+                                    "decision_title": dec.title,
+                                    "summary": dec.summary,
+                                    "status": dec.status
+                                })),
+                                true,
+                            ) {
+                                thread =
+                                    db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
+                                let _ = tx
+                                    .send(send_ev(ThreadStreamEvent::BotDone {
+                                        message: dec_msg,
+                                        thread: thread.clone(),
+                                    }))
+                                    .await;
+                            }
+                        }
                     }
                 }
-
-                // Allow up to 2 hops
-                enqueue_handoffs(
-                    &responder,
-                    &bot_msg.id,
-                    &final_content,
-                    &reply_mentions,
-                    task.hop,
-                    &thread,
-                    &replied_bot_ids,
-                    &mut queued_bot_ids,
-                    &mut handoff_queue,
-                );
             }
+
+            // Allow up to 2 hops
+            let next_source_id = pickup_msg_id
+                .as_deref()
+                .unwrap_or(task.source_message_id.as_str());
+            enqueue_handoffs(
+                &responder,
+                next_source_id,
+                &final_content,
+                &reply_mentions,
+                task.hop,
+                &thread,
+                &replied_bot_ids,
+                &mut queued_bot_ids,
+                &mut handoff_queue,
+            );
         }
 
         thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
@@ -2410,6 +2605,35 @@ async fn stream_thread_message(
     });
 
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
+async fn respond_acp_permission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<AcpPermissionDecisionReq>,
+) -> Response {
+    let ok = state.acp_swarm.resolve_permission(
+        &id,
+        &req.request_id,
+        &req.outcome,
+        req.option_id.as_deref(),
+    );
+    if ok {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        err_resp(
+            StatusCode::NOT_FOUND,
+            "Pending ACP permission request not found".into(),
+        )
+    }
+}
+
+async fn cancel_acp_turn(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let cancelled = state.acp_swarm.cancel_thread(&id);
+    Json(json!({ "cancelled": cancelled })).into_response()
 }
 
 async fn regenerate_thread_message_stream(
@@ -2423,6 +2647,14 @@ async fn regenerate_thread_message_stream(
         .get_thread(&id)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
+
+    if thread.execution_mode == "acp_swarm" {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "ACP Swarm threads use manual follow-ups or retry rather than automatic regeneration"
+                .into(),
+        ));
+    }
 
     let existing_msgs = state
         .db
@@ -2640,12 +2872,23 @@ pub(crate) fn build_thread_bot_context(
                 }
             }
         }
-        parts.push(
-            "THREAD COLLABORATION:\n\
-             - When handing off concrete work to another participant bot in this thread, tag them directly with `@BotName` and state the specific action clearly.\n\
-             - When surfacing open trade-offs or decisions that need user sign-off, list them under a `### Open Decisions` heading using concise `- **Title**: summary` bullets."
-                .to_string(),
-        );
+        if thread.parent_thread_id.is_none() {
+            parts.push(
+                "MAIN THREAD FEED RULES:\n\
+                 - The user only sees concise status updates and decisions needing their input in this main thread (raw bot-to-bot chatter is hidden).\n\
+                 - Keep your update brief (1-3 sentences on what you completed, what is in progress, or what is blocked).\n\
+                 - When handing off concrete work to another participant bot, tag them directly with `@BotName` and state the specific action clearly.\n\
+                 - Put any question, trade-off, or choice requiring user input under a `### Open Decisions` heading using concise `- **Title**: summary` bullets — each one becomes an interactive decision thread where the user can discuss it with you."
+                    .to_string(),
+            );
+        } else {
+            parts.push(
+                "THREAD COLLABORATION:\n\
+                 - When handing off concrete work to another participant bot in this thread, tag them directly with `@BotName` and state the specific action clearly.\n\
+                 - When surfacing open trade-offs or decisions that need user sign-off, list them under a `### Open Decisions` heading using concise `- **Title**: summary` bullets."
+                    .to_string(),
+            );
+        }
     }
     if parts.is_empty() {
         None
@@ -3237,7 +3480,10 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_decision_posts_main_thread_card_and_sub_chat_context() {
         let db = Database::open_in_memory().unwrap();
-        let state = AppState { db: db.clone() };
+        let state = AppState {
+            db: db.clone(),
+            acp_swarm: crate::acp_swarm::AcpSwarmManager::new(),
+        };
         let thread = db
             .create_thread(CreateThreadReq {
                 title: "API v2".into(),
@@ -3250,6 +3496,8 @@ mod tests {
                 initial_message: None,
                 parent_thread_id: None,
                 parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
             })
             .unwrap();
 
@@ -3267,6 +3515,10 @@ mod tests {
 
         let (_, sub_thread, _) = db.open_decision_sub_chat(&dec.id).unwrap().unwrap();
         let bot = db.get_bot("bot-tech-lead").unwrap().unwrap();
+        let main_ctx = build_thread_bot_context(&db, &bot, &thread).unwrap();
+        assert!(main_ctx.contains("MAIN THREAD FEED RULES"));
+        assert!(main_ctx.contains("status updates and decisions"));
+
         let ctx = build_thread_bot_context(&db, &bot, &sub_thread).unwrap();
         assert!(ctx.contains("DECISION SUB-CHAT CONTEXT"));
         assert!(ctx.contains("Pagination style"));

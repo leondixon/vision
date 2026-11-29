@@ -25,13 +25,17 @@
     Square,
     GitBranch,
     ChevronDown,
-    MessageSquare
+    MessageSquare,
+    Zap,
+    ShieldAlert
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import ThreadComposer from './ThreadComposer.svelte';
   import SideThreadPane from './SideThreadPane.svelte';
   import MessageSummaryCard from './MessageSummaryCard.svelte';
   import HandoffCard from './HandoffCard.svelte';
+  import StatusUpdateCard from './StatusUpdateCard.svelte';
+  import DecisionNeededCard from './DecisionNeededCard.svelte';
   import DecisionsPanel from './DecisionsPanel.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
@@ -69,6 +73,16 @@
   const quickEmojis = ['👍', '🔥', '✅', '👀', '🎉'];
 
   const thread = $derived(store.activeThread);
+  const isAcpSwarm = $derived(thread?.execution_mode === 'acp_swarm');
+  const pendingPermissions = $derived(
+    thread && isAcpSwarm ? (store.pendingAcpPermissions[thread.id] ?? []) : []
+  );
+  const shortAcpSessionId = $derived.by(() => {
+    const sid = thread?.acp_session_id;
+    if (!sid) return null;
+    return sid.length > 10 ? sid.slice(0, 8) : sid;
+  });
+  let respondingPermIds = $state<Record<string, boolean>>({});
   const knownBotNames = $derived(store.bots.map((b) => b.name));
   const isStreaming = $derived(
     thread !== null &&
@@ -96,6 +110,32 @@
   const showDecisionsPanel = $derived(
     (store.threadDecisions.length > 0 && !decisionsPanelDismissed) || decisionsPanelOpen
   );
+
+  // Defensively filter out any legacy raw bot-to-bot chatter from the main thread stream
+  const visibleMessages = $derived(
+    store.threadMessages.filter((msg) => {
+      const kind = msg.metadata?.kind;
+      if (kind === 'handoff_response') return false;
+      if (
+        msg.metadata?.swarm_board_seq !== undefined &&
+        kind !== 'status_update' &&
+        kind !== 'decision_needed'
+      ) {
+        return false;
+      }
+      return true;
+    })
+  );
+
+  function isCardOnlyMessage(msg: ThreadMessage): boolean {
+    const kind = msg.metadata?.kind;
+    return (
+      kind === 'status_update' ||
+      kind === 'decision_needed' ||
+      kind === 'handoff_pickup' ||
+      kind === 'decision_resolved'
+    );
+  }
 
   // Sync drafts & scroll state when active thread changes
   $effect(() => {
@@ -139,9 +179,10 @@
 
   // Auto-scroll to bottom only when user is near bottom
   $effect(() => {
-    void store.threadMessages.length;
+    void visibleMessages.length;
     void store.activeThreadStreamingText;
     void store.activeThreadThinkingBot;
+    void pendingPermissions.length;
     if (scrollEl && isNearBottom && !store.highlightMessageId) {
       requestAnimationFrame(() => {
         if (scrollEl && isNearBottom) {
@@ -150,6 +191,25 @@
       });
     }
   });
+
+  async function handleAcpPermission(
+    threadId: string,
+    requestId: string,
+    outcome: 'selected' | 'cancelled',
+    optionId?: string | null
+  ) {
+    if (respondingPermIds[requestId]) return;
+    respondingPermIds = { ...respondingPermIds, [requestId]: true };
+    try {
+      await store.respondAcpPermission(threadId, requestId, outcome, optionId ?? null);
+    } catch {
+      // toast handled in store
+    } finally {
+      const next = { ...respondingPermIds };
+      delete next[requestId];
+      respondingPermIds = next;
+    }
+  }
 
   // Scroll to highlighted message when jumped from SearchModal
   $effect(() => {
@@ -189,10 +249,11 @@
 
   function isCompactWithPrev(idx: number): boolean {
     if (idx === 0) return false;
-    const prev = store.threadMessages[idx - 1];
-    const curr = store.threadMessages[idx];
+    const prev = visibleMessages[idx - 1];
+    const curr = visibleMessages[idx];
     if (!prev || !curr) return false;
     if (curr.sender_type === 'system' || prev.sender_type === 'system') return false;
+    if (isCardOnlyMessage(curr) || isCardOnlyMessage(prev)) return false;
     if (curr.reply_to_id) return false;
     if (prev.sender_type !== curr.sender_type) return false;
     if (prev.sender_bot_id !== curr.sender_bot_id) return false;
@@ -203,8 +264,9 @@
 
   function shouldShowDaySep(idx: number): boolean {
     if (idx === 0) return true;
-    const prev = store.threadMessages[idx - 1];
-    const curr = store.threadMessages[idx];
+    const prev = visibleMessages[idx - 1];
+    const curr = visibleMessages[idx];
+    if (!prev || !curr) return false;
     const d1 = new Date(prev.created_at);
     const d2 = new Date(curr.created_at);
     return (
@@ -216,7 +278,7 @@
 
   function findReplySource(replyId: string | null): ThreadMessage | null {
     if (!replyId) return null;
-    return store.threadMessages.find((m) => m.id === replyId) ?? null;
+    return visibleMessages.find((m) => m.id === replyId) ?? null;
   }
 
   function openMsgMenu(x: number, y: number, msg: ThreadMessage) {
@@ -412,6 +474,33 @@
         </div>
 
         <div class="header-actions">
+          {#if isAcpSwarm}
+            <span
+              class="acp-swarm-pill"
+              title={thread.acp_session_id
+                ? `Antigravity ACP Swarm · Session ${thread.acp_session_id}`
+                : 'Antigravity ACP Swarm (session starts on first message)'}
+            >
+              <Zap size={12} />
+              <span>ACP Swarm</span>
+              {#if shortAcpSessionId}
+                <span class="acp-session-badge">{shortAcpSessionId}</span>
+              {/if}
+            </span>
+
+            {#if isStreaming}
+              <button
+                type="button"
+                class="stop-swarm-btn"
+                onclick={() => store.cancelAcpTurn(thread.id)}
+                title="Stop Antigravity Swarm turn"
+              >
+                <Square size={11} fill="currentColor" />
+                <span>Stop Swarm</span>
+              </button>
+            {/if}
+          {/if}
+
           <div class="status-anchor">
             <button
               class="status-pill"
@@ -754,75 +843,106 @@
       <!-- Slack-style Left-Aligned Message Stream -->
       <div class="thread-scroll" bind:this={scrollEl} onscroll={handleScroll}>
         <div class="thread-stream">
-          {#if store.threadMessages.length === 0}
+          {#if visibleMessages.length === 0}
             <div class="empty-thread">
               <div class="empty-hash"><Hash size={24} /></div>
               <h3>Welcome to #{thread.slug}</h3>
               <p>
-                {thread.topic || 'Coordinate with your bots here. Use @mentions to direct specific agents or @all for the full room.'}
+                {thread.topic || "Give your bots a goal here. You'll only see status updates and decisions that need your input."}
               </p>
             </div>
           {/if}
 
-          {#each store.threadMessages as msg, idx (msg.id)}
+          {#each visibleMessages as msg, idx (msg.id)}
             {#if shouldShowDaySep(idx)}
               <div class="day-divider">
                 <span>{formatMessageTimestamp(msg.created_at)}</span>
               </div>
             {/if}
 
-            {#if msg.sender_type === 'system'}
-              {#if msg.metadata?.kind === 'handoff_pickup'}
-                <div
-                  class="system-card-row"
-                  class:msg-highlight={store.highlightMessageId === msg.id}
-                  data-msg-id={msg.id}
-                >
-                  <HandoffCard
-                    metadata={msg.metadata}
-                    fallbackText={msg.content}
-                    onJumpToSource={jumpToLocalMessage}
-                    onOpenSideThread={() => store.openSideThreadForMessage(msg)}
-                  />
-                </div>
-              {:else if msg.metadata?.kind === 'decision_resolved'}
-                <div
-                  class="system-card-row"
-                  class:msg-highlight={store.highlightMessageId === msg.id}
-                  data-msg-id={msg.id}
-                >
-                  <div class="decision-resolved-card">
-                    <div class="drc-head">
-                      <span class="drc-icon" aria-hidden="true">
-                        <CheckCircle2 size={15} color="#22c55e" />
-                      </span>
-                      <span class="drc-label">Decision Resolved</span>
-                      <span class="drc-title">
-                        {msg.metadata.decision_title || msg.metadata.title || 'Decision'}
-                      </span>
-                    </div>
-                    {#if msg.metadata.resolution || msg.content}
-                      <p class="drc-body">{msg.metadata.resolution || msg.content}</p>
-                    {/if}
-                    {#if msg.metadata.decision_id}
-                      <div class="drc-footer">
-                        <button
-                          type="button"
-                          class="drc-btn"
-                          onclick={() => store.openDecisionSubChat(msg.metadata!.decision_id)}
-                        >
-                          <MessageSquare size={12} />
-                          <span>View sub-chat</span>
-                        </button>
-                      </div>
-                    {/if}
+            {#if msg.metadata?.kind === 'status_update'}
+              <div
+                class="system-card-row"
+                class:msg-highlight={store.highlightMessageId === msg.id}
+                data-msg-id={msg.id}
+              >
+                <StatusUpdateCard
+                  senderName={msg.sender_name}
+                  senderShape={msg.sender_shape}
+                  senderColor={msg.sender_color}
+                  timestamp={formatClockTime(msg.created_at)}
+                  status={msg.metadata.status}
+                  summary={msg.metadata.summary || msg.content}
+                />
+              </div>
+            {:else if msg.metadata?.kind === 'decision_needed'}
+              <div
+                class="system-card-row"
+                class:msg-highlight={store.highlightMessageId === msg.id}
+                data-msg-id={msg.id}
+              >
+                <DecisionNeededCard
+                  metadata={msg.metadata}
+                  fallbackTitle={msg.content}
+                  senderName={msg.sender_name}
+                  senderShape={msg.sender_shape}
+                  senderColor={msg.sender_color}
+                  timestamp={formatClockTime(msg.created_at)}
+                  liveDecision={store.threadDecisions.find(
+                    (d) => d.id === msg.metadata?.decision_id
+                  ) ?? null}
+                  onDiscuss={(id) => store.openDecisionSubChat(id)}
+                  onResolve={(id, res) => store.resolveDecision(id, res)}
+                />
+              </div>
+            {:else if msg.metadata?.kind === 'handoff_pickup'}
+              <div
+                class="system-card-row"
+                class:msg-highlight={store.highlightMessageId === msg.id}
+                data-msg-id={msg.id}
+              >
+                <HandoffCard
+                  metadata={msg.metadata}
+                  fallbackText={msg.content}
+                />
+              </div>
+            {:else if msg.metadata?.kind === 'decision_resolved'}
+              <div
+                class="system-card-row"
+                class:msg-highlight={store.highlightMessageId === msg.id}
+                data-msg-id={msg.id}
+              >
+                <div class="decision-resolved-card">
+                  <div class="drc-head">
+                    <span class="drc-icon" aria-hidden="true">
+                      <CheckCircle2 size={15} color="#22c55e" />
+                    </span>
+                    <span class="drc-label">Decision Resolved</span>
+                    <span class="drc-title">
+                      {msg.metadata.decision_title || msg.metadata.title || 'Decision'}
+                    </span>
                   </div>
+                  {#if msg.metadata.resolution || msg.content}
+                    <p class="drc-body">{msg.metadata.resolution || msg.content}</p>
+                  {/if}
+                  {#if msg.metadata.decision_id}
+                    <div class="drc-footer">
+                      <button
+                        type="button"
+                        class="drc-btn"
+                        onclick={() => store.openDecisionSubChat(msg.metadata!.decision_id)}
+                      >
+                        <MessageSquare size={12} />
+                        <span>View sub-chat</span>
+                      </button>
+                    </div>
+                  {/if}
                 </div>
-              {:else}
-                <div class="system-row" data-msg-id={msg.id}>
-                  <span class="system-pill">{msg.content}</span>
-                </div>
-              {/if}
+              </div>
+            {:else if msg.sender_type === 'system'}
+              <div class="system-row" data-msg-id={msg.id}>
+                <span class="system-pill">{msg.content}</span>
+              </div>
             {:else}
               {@const compact = isCompactWithPrev(idx)}
               {@const replySource = findReplySource(msg.reply_to_id)}
@@ -1107,51 +1227,30 @@
             {/if}
           {/each}
 
-          <!-- Live per-bot typing / streaming indicator -->
+          <!-- Live compact working status strip (no raw bot chatter streamed into main chat) -->
           {#if store.activeThreadThinkingBot}
             {@const tb = store.activeThreadThinkingBot}
-            {@const tbBadge = getBotModelBadge(tb.bot_id, tb.bot_provider)}
-            <div class="slack-row streaming-row">
-              <div class="gutter">
-                <BotAvatar shape={tb.bot_shape} color={tb.bot_color} size={34} animate="think" />
+            <div class="working-status-row">
+              <div class="working-status-left">
+                <BotAvatar shape={tb.bot_shape} color={tb.bot_color} size={22} animate="think" />
+                <span class="working-actor">{tb.bot_name}</span>
+                <span class="working-label">is working…</span>
               </div>
-              <div class="body-col">
-                <div class="speaker-line">
-                  <span class="speaker-name">{tb.bot_name}</span>
-                  {#if tbBadge}
-                    <span class="engine-badge" data-kind={tbBadge.kind}>
-                      {tbBadge.label}
-                    </span>
-                  {/if}
-                  <span class="typing-label">thinking…</span>
-                  <button
-                    class="stop-stream-pill"
-                    onclick={() => store.stopStreaming(thread.id)}
-                    title="Stop generating"
-                  >
-                    <Square size={10} fill="currentColor" />
-                    <span>Stop</span>
-                  </button>
-                </div>
-                {#if store.activeThreadStreamingText}
-                  <!-- svelte-ignore a11y_click_events_have_key_events -->
-                  <!-- svelte-ignore a11y_no_static_element_interactions -->
-                  <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
-                    {@html renderThreadMarkdown(store.activeThreadStreamingText, knownBotNames)}
-                  </div>
-                {:else}
-                  <div class="typing-dots">
-                    <span></span><span></span><span></span>
-                  </div>
-                {/if}
-              </div>
+              <button
+                class="stop-stream-pill"
+                onclick={() => (isAcpSwarm ? store.cancelAcpTurn(thread.id) : store.stopStreaming(thread.id))}
+                title="Stop generating"
+              >
+                <Square size={10} fill="currentColor" />
+                <span>Stop</span>
+              </button>
             </div>
           {:else if isStreaming}
             <div class="streaming-fallback-bar">
-              <span class="typing-label">Responding…</span>
+              <span class="typing-label">Working…</span>
               <button
                 class="stop-stream-pill"
-                onclick={() => store.stopStreaming(thread.id)}
+                onclick={() => (isAcpSwarm ? store.cancelAcpTurn(thread.id) : store.stopStreaming(thread.id))}
                 title="Stop generating"
               >
                 <Square size={10} fill="currentColor" />
@@ -1159,10 +1258,51 @@
               </button>
             </div>
           {/if}
+
+          {#if isAcpSwarm && pendingPermissions.length > 0}
+            <div class="acp-perms-stack">
+              {#each pendingPermissions as perm (perm.request_id)}
+                {@const busy = !!respondingPermIds[perm.request_id]}
+                <div class="acp-perm-card" role="alertdialog" aria-label="Permission request">
+                  <div class="acp-perm-head">
+                    <span class="acp-perm-ico"><ShieldAlert size={15} /></span>
+                    <span class="acp-perm-label">Permission Request</span>
+                    {#if perm.tool_kind}
+                      <span class="acp-perm-kind">{perm.tool_kind}</span>
+                    {/if}
+                  </div>
+                  <div class="acp-perm-title">{perm.tool_title}</div>
+                  <div class="acp-perm-actions">
+                    {#each perm.options as opt (opt.option_id)}
+                      <button
+                        type="button"
+                        class="acp-perm-btn"
+                        class:allow={opt.kind?.toLowerCase().includes('allow')}
+                        disabled={busy}
+                        onclick={() =>
+                          handleAcpPermission(thread.id, perm.request_id, 'selected', opt.option_id)}
+                      >
+                        {opt.name}
+                      </button>
+                    {/each}
+                    <button
+                      type="button"
+                      class="acp-perm-btn deny"
+                      disabled={busy}
+                      onclick={() =>
+                        handleAcpPermission(thread.id, perm.request_id, 'cancelled', null)}
+                    >
+                      Deny
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
         </div>
       </div>
 
-      {#if !isNearBottom && store.threadMessages.length > 0}
+      {#if !isNearBottom && visibleMessages.length > 0}
         <button
           class="scroll-bottom-btn"
           onclick={() => scrollToBottom(true)}
@@ -2196,28 +2336,6 @@
     color: #ffffff;
   }
 
-  .typing-dots {
-    display: inline-flex;
-    gap: 5px;
-    padding: 6px 2px;
-  }
-
-  .typing-dots span {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: #8e8e93;
-    animation: pulse-dot 1.1s ease-in-out infinite;
-  }
-
-  .typing-dots span:nth-child(2) {
-    animation-delay: 0.18s;
-  }
-
-  .typing-dots span:nth-child(3) {
-    animation-delay: 0.36s;
-  }
-
   /* Thread Info Right Drawer */
   .info-drawer {
     width: 304px;
@@ -3058,5 +3176,198 @@
   .side-thread-pill.active {
     border-color: var(--accent-color);
     filter: brightness(1.06);
+  }
+
+  /* Antigravity ACP Swarm header pill, stop button & permission cards */
+  .acp-swarm-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+    background: rgba(168, 85, 247, 0.14);
+    border: 1px solid rgba(168, 85, 247, 0.34);
+    color: #c084fc;
+  }
+
+  .acp-session-badge {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(168, 85, 247, 0.18);
+    color: #e9d5ff;
+  }
+
+  .stop-swarm-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.38);
+    color: #f87171;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .stop-swarm-btn:hover {
+    background: rgba(239, 68, 68, 0.24);
+    border-color: rgba(239, 68, 68, 0.6);
+    color: #fca5a5;
+  }
+
+  .acp-perms-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 12px 0 6px;
+  }
+
+  .acp-perm-card {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.34);
+    color: var(--text-primary);
+  }
+
+  .acp-perm-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .acp-perm-ico {
+    display: inline-flex;
+    align-items: center;
+    color: #f59e0b;
+    flex-shrink: 0;
+  }
+
+  .acp-perm-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: #f59e0b;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .acp-perm-kind {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--text-secondary);
+  }
+
+  .acp-perm-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    line-height: 1.4;
+    word-break: break-word;
+  }
+
+  .acp-perm-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 7px;
+    padding-top: 4px;
+  }
+
+  .acp-perm-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 500;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
+    color: var(--text-primary);
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .acp-perm-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .acp-perm-btn.allow {
+    background: rgba(34, 197, 94, 0.14);
+    border-color: rgba(34, 197, 94, 0.4);
+    color: #4ade80;
+    font-weight: 600;
+  }
+
+  .acp-perm-btn.allow:hover:not(:disabled) {
+    background: rgba(34, 197, 94, 0.24);
+    border-color: #22c55e;
+  }
+
+  .acp-perm-btn.deny {
+    background: rgba(239, 68, 68, 0.12);
+    border-color: rgba(239, 68, 68, 0.34);
+    color: #f87171;
+  }
+
+  .acp-perm-btn.deny:hover:not(:disabled) {
+    background: rgba(239, 68, 68, 0.22);
+    border-color: rgba(239, 68, 68, 0.58);
+  }
+
+  .acp-perm-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .working-status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 13px;
+    margin: 6px 0;
+    border-radius: 11px;
+    background: var(--bg-surface);
+    border: 1px solid rgba(245, 158, 11, 0.28);
+  }
+
+  .working-status-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .working-actor {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .working-label {
+    font-size: 12.5px;
+    color: var(--text-secondary);
   }
 </style>

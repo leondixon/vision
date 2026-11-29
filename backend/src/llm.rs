@@ -284,11 +284,18 @@ fn resolve_thread_system_prompt(
         })
         .collect();
 
+    let is_main_thread = thread.parent_thread_id.is_none() && thread.decision_id.is_none();
+    let guidance = if is_main_thread {
+        "The user only sees concise status updates and decisions that need their input in this main thread (raw bot-to-bot chatter is hidden). Keep your status update brief (1-3 sentences on what you did, what is in progress, or what is blocked). Tag teammates with `@Bot Name` when handing off a concrete next step behind the scenes, and put any user-facing choices or questions under a `### Open Decisions` heading using `- **Title**: context/options` bullets."
+    } else {
+        "Keep your response concise, actionable, and collaborative. You can tag teammates with `@Bot Name` when handing off a concrete next step."
+    };
+
     let mut extra = format!(
-        "You are participating in a multi-bot Slack-like thread: #{} ({}).\n\
+        "You are participating in a multi-bot thread: #{} ({}).\n\
          Topic: {}\n\
          Participants: {}\n\
-         Keep your response concise, actionable, and collaborative. You can tag teammates with `@Bot Name` when handing off a concrete next step.",
+         {}",
         thread.slug,
         thread.title,
         if thread.topic.trim().is_empty() {
@@ -296,7 +303,8 @@ fn resolve_thread_system_prompt(
         } else {
             thread.topic.trim()
         },
-        participant_list.join(", ")
+        participant_list.join(", "),
+        guidance
     );
     if let Some(ws) = workspace_context {
         if !ws.trim().is_empty() {
@@ -889,18 +897,10 @@ pub fn stream_reply_with_context(
                 )
                 .await
             }
-            "antigravity" => {
-                let prompt = format_dm_prompt(&history);
-                integrations::stream_antigravity(
-                    &sys,
-                    &prompt,
-                    Some(model.as_str()),
-                    bot.working_dir.as_deref(),
-                    &settings,
-                    &tx,
-                )
-                .await
-            }
+            "antigravity" => Err(
+                "Legacy Antigravity DM/orchestrated execution has been removed for §6 compliance. Use New Thread → Antigravity Swarm (ACP) for Antigravity, or switch this bot to Claude Code / an API provider."
+                    .to_string(),
+            ),
             "xai" => {
                 if api_key.is_empty() {
                     Err("No API key configured for xAI. Add one in Settings → AI Models.".to_string())
@@ -1028,18 +1028,10 @@ pub fn stream_thread_reply(
                 )
                 .await
             }
-            "antigravity" => {
-                let prompt = format_thread_prompt(&thread, &history, &bot.name);
-                integrations::stream_antigravity(
-                    &sys,
-                    &prompt,
-                    Some(model.as_str()),
-                    bot.working_dir.as_deref(),
-                    &settings,
-                    &tx,
-                )
-                .await
-            }
+            "antigravity" => Err(
+                "Legacy Antigravity DM/orchestrated execution has been removed for §6 compliance. Use New Thread → Antigravity Swarm (ACP) for Antigravity, or switch this bot to Claude Code / an API provider."
+                    .to_string(),
+            ),
             "xai" => {
                 if api_key.is_empty() {
                     Err("No API key configured for xAI. Add one in Settings → AI Models.".to_string())

@@ -157,6 +157,18 @@ pub async fn run_routine_now(db: &Database, routine_id: &str) -> Result<(Message
         .ok_or_else(|| "Bot not found".to_string())?;
     let skills = db.list_skills(&bot.id)?;
     let settings = db.get_settings()?;
+    let effective_provider = bot
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(settings.provider.trim());
+    if effective_provider == "antigravity" {
+        return Err(
+            "Scheduled routines cannot run on Antigravity. Switch this bot to Claude Code, Ollama, or an API provider."
+                .to_string(),
+        );
+    }
     let mut history = db.list_messages(&bot.id)?;
     history.push(Message {
         id: "routine-trigger".into(),
@@ -307,5 +319,43 @@ mod tests {
         assert_eq!(parse_schedule_time("Midnight 12:00 AM"), Some((0, 0)));
         assert_eq!(parse_schedule_time("Noon 12:00 PM"), Some((12, 0)));
         assert_eq!(parse_schedule_time("Every 30 minutes"), None);
+    }
+
+    #[tokio::test]
+    async fn test_run_routine_rejects_antigravity_provider() {
+        use crate::models::{CreateBotReq, CreateRoutineReq};
+
+        let db = Database::open_in_memory().unwrap();
+        let bot = db
+            .create_bot(CreateBotReq {
+                name: "Legacy Agy".into(),
+                shape: "star".into(),
+                color: "#4285f4".into(),
+                description: "Legacy bot".into(),
+                system_prompt: String::new(),
+                role: Some("specialist".into()),
+                provider: Some("antigravity".into()),
+                model: None,
+                working_dir: None,
+            })
+            .unwrap();
+        let routine = db
+            .create_routine(
+                &bot.id,
+                CreateRoutineReq {
+                    title: "Morning check".into(),
+                    schedule_label: "Daily at 9:00 AM".into(),
+                    prompt: "Check status".into(),
+                    enabled: true,
+                    interval_minutes: 1440,
+                },
+            )
+            .unwrap();
+
+        let err = run_routine_now(&db, &routine.id).await.unwrap_err();
+        assert!(
+            err.contains("Scheduled routines cannot run on Antigravity"),
+            "unexpected error: {err}"
+        );
     }
 }

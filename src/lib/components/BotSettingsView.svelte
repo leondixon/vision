@@ -627,7 +627,11 @@
                 onchange={(e) => handleProviderChange(e.currentTarget.value)}
               >
                 {#if isLegacyProvider && bot.provider}
-                  <option value={bot.provider}>{bot.provider} (legacy)</option>
+                  <option value={bot.provider} disabled={bot.provider === 'antigravity'}>
+                    {bot.provider === 'antigravity'
+                      ? 'Antigravity (Legacy — switch provider or use ACP Swarm thread)'
+                      : `${bot.provider} (legacy)`}
+                  </option>
                 {/if}
                 {#each PROVIDER_OPTIONS as opt (opt.id)}
                   <option value={opt.id}>{opt.label}</option>
