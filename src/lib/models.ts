@@ -1,4 +1,6 @@
 import type {
+  AgentEngine,
+  AppSettings,
   BotShape,
   IntegrationsModelsResponse,
   ProviderModelOption,
@@ -281,16 +283,209 @@ function findLiveModelOption(
   return null;
 }
 
+export function isClaudeModelId(model: string): boolean {
+  const m = model.trim().toLowerCase();
+  if (!m || /\s/.test(m)) return false;
+  return (
+    m.includes('claude') ||
+    m.includes('anthropic') ||
+    m.startsWith('arn:aws:bedrock:') ||
+    m === 'sonnet' ||
+    m === 'opus' ||
+    m === 'haiku' ||
+    m.startsWith('sonnet[') ||
+    m.startsWith('opus[') ||
+    m.startsWith('haiku[')
+  );
+}
+
+export function getEngineModels(
+  engine: AgentEngine,
+  liveModels: IntegrationsModelsResponse | null,
+  claudeProvider?: string | null
+): ProviderModelsGroup | null {
+  if (!liveModels) return null;
+  if (engine === 'antigravity') return liveModels.antigravity;
+  const prov = (claudeProvider || '').trim().toLowerCase();
+  if (prov === 'anthropic') return liveModels.anthropic;
+  return liveModels.claude_code;
+}
+
+export function getDefaultEngineModelId(
+  engine: AgentEngine,
+  settings?: Pick<AppSettings, 'provider' | 'model' | 'claude_model' | 'antigravity_model'> | null,
+  liveModels?: IntegrationsModelsResponse | null
+): string {
+  if (engine === 'antigravity') {
+    const configured = (settings?.antigravity_model || '').trim();
+    if (configured) return configured;
+    return liveModels?.antigravity?.current_model_id || 'flash';
+  }
+  const configuredClaude = (settings?.claude_model || '').trim();
+  if (configuredClaude) return configuredClaude;
+  const fallbackModel = (settings?.model || '').trim();
+  if (fallbackModel && isClaudeModelId(fallbackModel)) return fallbackModel;
+  return liveModels?.claude_code?.current_model_id || 'sonnet';
+}
+
+export function getDefaultEngineModelLabel(
+  engine: AgentEngine,
+  settings?: Pick<AppSettings, 'provider' | 'model' | 'claude_model' | 'antigravity_model'> | null,
+  liveModels?: IntegrationsModelsResponse | null
+): string {
+  const id = getDefaultEngineModelId(engine, settings, liveModels);
+  const provider = engine === 'antigravity' ? 'antigravity' : settings?.provider === 'anthropic' ? 'anthropic' : 'claude_code';
+  const live = findLiveModelOption(id, provider, liveModels);
+  if (live) return live.name;
+  const lower = id.toLowerCase();
+  if (lower === 'opus') return 'Claude Opus (Latest)';
+  if (lower === 'sonnet') return 'Claude Sonnet (Latest)';
+  if (lower === 'haiku') return 'Claude Haiku (Latest)';
+  if (engine === 'antigravity' && lower === 'flash') return 'Flash (ACP Default)';
+  return id || (engine === 'antigravity' ? 'ACP Default' : 'Claude Sonnet (Latest)');
+}
+
+export function getEffectiveEngineModel(
+  bot: {
+    model?: string | null;
+    claude_model?: string | null;
+    antigravity_model?: string | null;
+  },
+  engine: AgentEngine,
+  settings?: Pick<AppSettings, 'provider' | 'model' | 'claude_model' | 'antigravity_model'> | null,
+  liveModels?: IntegrationsModelsResponse | null
+): { modelId: string; isOverride: boolean } {
+  if (engine === 'antigravity') {
+    const ov = (bot.antigravity_model || '').trim();
+    if (ov) return { modelId: ov, isOverride: true };
+    return { modelId: getDefaultEngineModelId('antigravity', settings, liveModels), isOverride: false };
+  }
+  const claudeOv = (bot.claude_model || '').trim();
+  if (claudeOv) return { modelId: claudeOv, isOverride: true };
+  const legacyModel = (bot.model || '').trim();
+  if (legacyModel && isClaudeModelId(legacyModel)) {
+    return { modelId: legacyModel, isOverride: true };
+  }
+  return { modelId: getDefaultEngineModelId('claude', settings, liveModels), isOverride: false };
+}
+
+export function buildEngineQuickModelOptions(
+  engine: AgentEngine,
+  liveModels: IntegrationsModelsResponse | null,
+  settings?: Pick<AppSettings, 'provider' | 'model' | 'claude_model' | 'antigravity_model'> | null
+): QuickModelOption[] {
+  const defaultLabel = getDefaultEngineModelLabel(engine, settings, liveModels);
+  const out: QuickModelOption[] = [
+    {
+      provider: null,
+      model: null,
+      label: `Default (${shortenModelLabel(defaultLabel)})`,
+      group: 'Default'
+    }
+  ];
+
+  if (engine === 'antigravity') {
+    if (liveModels?.antigravity?.models?.length) {
+      const geminiModels = liveModels.antigravity.models.filter(isGeminiModel);
+      const otherModels = liveModels.antigravity.models.filter((m) => !isGeminiModel(m));
+      for (const m of geminiModels) {
+        out.push({
+          provider: 'antigravity',
+          model: m.id,
+          label: m.name,
+          group: 'Antigravity · Gemini Models'
+        });
+      }
+      for (const m of otherModels) {
+        out.push({
+          provider: 'antigravity',
+          model: m.id,
+          label: m.name,
+          group: 'Antigravity · Other Models'
+        });
+      }
+    } else {
+      out.push(
+        { provider: 'antigravity', model: 'flash', label: 'Flash', group: 'Antigravity (ACP)' },
+        { provider: 'antigravity', model: 'pro', label: 'Pro', group: 'Antigravity (ACP)' },
+        { provider: 'antigravity', model: 'flash_lite', label: 'Flash Lite', group: 'Antigravity (ACP)' }
+      );
+    }
+    return out;
+  }
+
+  const claudeProv = settings?.provider === 'anthropic' ? 'anthropic' : 'claude_code';
+  const group = claudeProv === 'anthropic' ? liveModels?.anthropic : liveModels?.claude_code;
+  const groupLabel = claudeProv === 'anthropic' ? 'Anthropic (API)' : 'Anthropic (Claude Code)';
+
+  if (group?.models?.length) {
+    for (const m of group.models) {
+      out.push({
+        provider: claudeProv,
+        model: m.id,
+        label: m.name,
+        group: groupLabel
+      });
+    }
+  } else {
+    out.push(
+      { provider: 'claude_code', model: 'opus', label: 'Claude Opus (Latest)', group: 'Anthropic (Claude Code)' },
+      { provider: 'claude_code', model: 'sonnet', label: 'Claude Sonnet (Latest)', group: 'Anthropic (Claude Code)' },
+      { provider: 'claude_code', model: 'haiku', label: 'Claude Haiku (Latest)', group: 'Anthropic (Claude Code)' }
+    );
+  }
+
+  return out;
+}
+
 export function formatModelBadge(
-  bot: { provider?: string | null; model?: string | null },
-  settings?: { provider?: string; model?: string },
+  bot: {
+    provider?: string | null;
+    model?: string | null;
+    claude_model?: string | null;
+    antigravity_model?: string | null;
+  },
+  settings?: {
+    agent_engine?: AgentEngine | string;
+    provider?: string;
+    model?: string;
+    claude_model?: string;
+    antigravity_model?: string;
+  },
   liveModels?: IntegrationsModelsResponse | null
 ): ModelBadge | null {
+  const isAntigravity = settings?.agent_engine === 'antigravity';
+
+  if (isAntigravity) {
+    const rawModel = (
+      bot.antigravity_model ||
+      settings?.antigravity_model ||
+      liveModels?.antigravity?.current_model_id ||
+      ''
+    ).trim();
+    if (rawModel) {
+      const live = findLiveModelOption(rawModel, 'antigravity', liveModels);
+      return {
+        label: live ? shortenModelLabel(live.name) : shortenModelLabel(rawModel),
+        kind: 'agy'
+      };
+    }
+    return { label: 'Antigravity', kind: 'agy' };
+  }
+
   const explicitProvider = (bot.provider || '').trim().toLowerCase();
-  const effectiveProvider = explicitProvider || (settings?.provider || '').trim().toLowerCase();
+  const effectiveProvider =
+    (explicitProvider && explicitProvider !== 'antigravity' ? explicitProvider : '') ||
+    (settings?.provider && settings.provider !== 'antigravity' && settings.provider !== 'local_smart'
+      ? settings.provider.trim().toLowerCase()
+      : 'claude_code');
+
   const rawModel = (
-    bot.model ||
-    (!explicitProvider ? settings?.model || '' : '')
+    bot.claude_model ||
+    (bot.model && (effectiveProvider !== 'claude_code' || isClaudeModelId(bot.model)) ? bot.model : '') ||
+    settings?.claude_model ||
+    (!explicitProvider && settings?.model && isClaudeModelId(settings.model) ? settings.model : '') ||
+    'sonnet'
   ).trim();
   const m = rawModel.toLowerCase();
 
@@ -299,13 +494,13 @@ export function formatModelBadge(
     if (live) {
       return {
         label: shortenModelLabel(live.name),
-        kind: providerToKind(explicitProvider || live.provider || effectiveProvider)
+        kind: providerToKind(effectiveProvider)
       };
     }
 
-    if (m === 'opus') return { label: 'Claude Opus', kind: explicitProvider === 'claude_code' ? 'claude' : 'anthropic' };
-    if (m === 'sonnet') return { label: 'Claude Sonnet', kind: explicitProvider === 'claude_code' ? 'claude' : 'anthropic' };
-    if (m === 'haiku') return { label: 'Claude Haiku', kind: explicitProvider === 'claude_code' ? 'claude' : 'anthropic' };
+    if (m === 'opus') return { label: 'Claude Opus', kind: effectiveProvider === 'anthropic' ? 'anthropic' : 'claude' };
+    if (m === 'sonnet') return { label: 'Claude Sonnet', kind: effectiveProvider === 'anthropic' ? 'anthropic' : 'claude' };
+    if (m === 'haiku') return { label: 'Claude Haiku', kind: effectiveProvider === 'anthropic' ? 'anthropic' : 'claude' };
 
     return {
       label: shortenModelLabel(rawModel),
@@ -313,29 +508,8 @@ export function formatModelBadge(
     };
   }
 
-  if (explicitProvider === 'antigravity') {
-    const defId = liveModels?.antigravity?.current_model_id;
-    const live = defId ? findLiveModelOption(defId, 'antigravity', liveModels) : null;
-    return {
-      label: live ? shortenModelLabel(live.name) : 'Antigravity',
-      kind: 'agy'
-    };
-  }
-  if (explicitProvider === 'claude_code') {
-    return { label: 'Claude Code', kind: 'claude' };
-  }
-  if (explicitProvider === 'anthropic') {
+  if (effectiveProvider === 'anthropic') {
     return { label: 'Anthropic', kind: 'anthropic' };
   }
-
-  if (effectiveProvider && effectiveProvider !== 'local_smart') {
-    const providerLabel =
-      PROVIDER_OPTIONS.find((p) => p.id === effectiveProvider)?.label || effectiveProvider;
-    return {
-      label: shortenModelLabel(providerLabel),
-      kind: providerToKind(effectiveProvider)
-    };
-  }
-
-  return null;
+  return { label: 'Claude Code', kind: 'claude' };
 }

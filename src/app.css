@@ -587,6 +587,21 @@ button {
   margin: 6px 0;
   padding-left: 18px;
 }
+.md-content .task-list {
+  list-style: none;
+  padding-left: 4px;
+}
+.md-content .task-list-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.md-content h1,
+.md-content h2,
+.md-content h3,
+.md-content h4 {
+  scroll-margin-top: 16px;
+}
 .md-content a {
   color: #6ab0ff;
   text-decoration: none;

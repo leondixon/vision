@@ -407,6 +407,30 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_team_members_team ON team_members(team_id);
 
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                path TEXT NOT NULL,
+                color TEXT NOT NULL DEFAULT '#1884fc',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS team_projects (
+                team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                added_at TEXT NOT NULL,
+                PRIMARY KEY (team_id, project_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_team_projects_team ON team_projects(team_id);
+            CREATE TABLE IF NOT EXISTS thread_projects (
+                thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                added_at TEXT NOT NULL,
+                PRIMARY KEY (thread_id, project_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_thread_projects_thread ON thread_projects(thread_id);
+
             CREATE TABLE IF NOT EXISTS thread_decisions (
                 id TEXT PRIMARY KEY,
                 thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -423,6 +447,28 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_thread_decisions_thread ON thread_decisions(thread_id, status, created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_thread_decisions_side ON thread_decisions(side_thread_id, status, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS artifacts (
+                id TEXT PRIMARY KEY,
+                scope_type TEXT NOT NULL DEFAULT 'global',
+                scope_id TEXT,
+                message_id TEXT,
+                created_by_bot_id TEXT,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                url TEXT,
+                file_path TEXT,
+                content TEXT,
+                language TEXT,
+                preview_token TEXT NOT NULL UNIQUE,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_artifacts_scope ON artifacts(scope_type, scope_id, pinned DESC, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_artifacts_message ON artifacts(message_id, created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_artifacts_preview_token ON artifacts(preview_token);
             ",
         )
         .map_err(|e| format!("init schema: {e}"))?;
@@ -431,6 +477,8 @@ impl Database {
         ensure_column(&conn, "bots", "provider", "TEXT")?;
         ensure_column(&conn, "bots", "model", "TEXT")?;
         ensure_column(&conn, "bots", "working_dir", "TEXT")?;
+        ensure_column(&conn, "bots", "claude_model", "TEXT")?;
+        ensure_column(&conn, "bots", "antigravity_model", "TEXT")?;
         ensure_column(&conn, "messages", "thread_ref_json", "TEXT")?;
         ensure_column(&conn, "connectors", "credentials", "TEXT")?;
         ensure_column(&conn, "threads", "parent_thread_id", "TEXT")?;
@@ -1295,6 +1343,8 @@ impl Database {
             provider: r.get(20)?,
             model: r.get(21)?,
             working_dir: r.get(22)?,
+            claude_model: r.get(23)?,
+            antigravity_model: r.get(24)?,
         })
     }
 
@@ -1308,14 +1358,14 @@ impl Database {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir
+                    role, provider, model, working_dir, claude_model, antigravity_model
              FROM bots
              ORDER BY pinned DESC, last_message_at DESC"
         } else {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir
+                    role, provider, model, working_dir, claude_model, antigravity_model
              FROM bots
              WHERE hidden = 0
              ORDER BY pinned DESC, last_message_at DESC"
@@ -1339,7 +1389,7 @@ impl Database {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir
+                    role, provider, model, working_dir, claude_model, antigravity_model
              FROM bots WHERE id = ?1",
             params![id],
             Self::row_to_bot,
@@ -1362,9 +1412,9 @@ impl Database {
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.execute(
-                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, ?11)",
-                params![id, name, req.shape, req.color, req.description, req.system_prompt, now, role, req.provider, req.model, req.working_dir],
+                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir, claude_model, antigravity_model)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![id, name, req.shape, req.color, req.description, req.system_prompt, now, role, req.provider, req.model, req.working_dir, req.claude_model, req.antigravity_model],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1395,6 +1445,8 @@ impl Database {
         let provider = req.provider.unwrap_or(existing.provider);
         let model = req.model.unwrap_or(existing.model);
         let working_dir = req.working_dir.unwrap_or(existing.working_dir);
+        let claude_model = req.claude_model.unwrap_or(existing.claude_model);
+        let antigravity_model = req.antigravity_model.unwrap_or(existing.antigravity_model);
 
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -1402,8 +1454,8 @@ impl Database {
                 "UPDATE bots SET name=?1, shape=?2, color=?3, description=?4, system_prompt=?5,
                  is_private=?6, pinned=?7, section=?8, hidden=?9, unread_count=?10,
                  voice=?11, voice_speed=?12, language=?13, computer_status=?14, updated_at=?15,
-                 role=?16, provider=?17, model=?18, working_dir=?19
-                 WHERE id=?20",
+                 role=?16, provider=?17, model=?18, working_dir=?19, claude_model=?20, antigravity_model=?21
+                 WHERE id=?22",
                 params![
                     name,
                     shape,
@@ -1424,6 +1476,8 @@ impl Database {
                     provider,
                     model,
                     working_dir,
+                    claude_model,
+                    antigravity_model,
                     id
                 ],
             )
@@ -1441,6 +1495,11 @@ impl Database {
             .map_err(|e| e.to_string())?;
         tx.execute(
             "UPDATE threads SET created_by_bot_id = NULL WHERE created_by_bot_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM artifacts WHERE scope_type = 'bot' AND scope_id = ?1",
             params![id],
         )
         .map_err(|e| e.to_string())?;
@@ -1468,6 +1527,7 @@ impl Database {
             request_id: r.get(8)?,
             created_at: r.get(9)?,
             thread_ref: tref_str.and_then(|s| serde_json::from_str(&s).ok()),
+            artifacts: Vec::new(),
         })
     }
 
@@ -1524,19 +1584,36 @@ impl Database {
                 out.push(row.map_err(|e| e.to_string())?);
             }
         }
+        if !out.is_empty() {
+            let ids: Vec<String> = out.iter().map(|m| m.id.clone()).collect();
+            let art_map = Self::load_artifacts_by_message_ids_conn(&conn, &ids)?;
+            for msg in &mut out {
+                if let Some(arts) = art_map.get(&msg.id) {
+                    msg.artifacts = arts.clone();
+                }
+            }
+        }
         Ok(out)
     }
 
     pub fn get_message(&self, id: &str) -> Result<Option<Message>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.query_row(
-            "SELECT id, bot_id, role, content, reply_to_id, attachments_json, card_json, reactions_json, request_id, created_at, thread_ref_json
-             FROM messages WHERE id = ?1",
-            params![id],
-            Self::row_to_message,
-        )
-        .optional()
-        .map_err(|e| e.to_string())
+        let mut msg = conn
+            .query_row(
+                "SELECT id, bot_id, role, content, reply_to_id, attachments_json, card_json, reactions_json, request_id, created_at, thread_ref_json
+                 FROM messages WHERE id = ?1",
+                params![id],
+                Self::row_to_message,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(ref mut m) = msg {
+            let art_map = Self::load_artifacts_by_message_ids_conn(&conn, &[m.id.clone()])?;
+            if let Some(arts) = art_map.get(&m.id) {
+                m.artifacts = arts.clone();
+            }
+        }
+        Ok(msg)
     }
 
     pub fn update_message(&self, id: &str, content: &str) -> Result<Option<Message>, String> {
@@ -1753,6 +1830,7 @@ impl Database {
             request_id,
             created_at: now,
             thread_ref,
+            artifacts: Vec::new(),
         })
     }
 
@@ -2434,6 +2512,14 @@ impl Database {
             None => AppSettings::default(),
         };
 
+        settings.agent_engine = normalize_agent_engine(&settings.agent_engine);
+        settings.antigravity_mode = "acp".to_string();
+        if settings.claude_model.trim().is_empty()
+            && crate::integrations::is_valid_claude_model(&settings.model)
+        {
+            settings.claude_model = settings.model.clone();
+        }
+
         // Decrypt secrets at rest
         if !settings.api_key.is_empty() {
             match decrypt_secret(&self.secret_key, &settings.api_key) {
@@ -2506,6 +2592,9 @@ impl Database {
 
     pub fn patch_settings(&self, req: PatchSettingsReq) -> Result<AppSettings, String> {
         let mut s = self.get_settings()?;
+        let explicit_provider = req.provider.is_some();
+        let explicit_model = req.model.is_some();
+        let explicit_claude_model = req.claude_model.is_some();
         if let Some(v) = req.user_name {
             s.user_name = v;
         }
@@ -2552,7 +2641,46 @@ impl Database {
             s.provider = v;
         }
         if let Some(v) = req.model {
+            if !explicit_claude_model
+                && s.provider == "claude_code"
+                && (v.trim().is_empty() || crate::integrations::is_valid_claude_model(&v))
+            {
+                s.claude_model = v.clone();
+            }
             s.model = v;
+        }
+        if let Some(v) = req.claude_model {
+            if !explicit_model && s.provider == "claude_code" {
+                s.model = v.clone();
+            }
+            s.claude_model = v;
+        }
+        if let Some(v) = req.agent_engine {
+            let normalized = normalize_agent_engine(&v);
+            s.agent_engine = normalized.clone();
+            if normalized == "claude" {
+                if !explicit_provider
+                    && (s.provider.trim().is_empty()
+                        || s.provider == "local_smart"
+                        || s.provider == "antigravity")
+                {
+                    s.provider = "claude_code".to_string();
+                }
+                if s.provider == "claude_code"
+                    && !explicit_model
+                    && !crate::integrations::is_valid_claude_model(&s.model)
+                {
+                    s.model = s.claude_model.clone();
+                }
+            } else if normalized == "antigravity" {
+                if !explicit_provider
+                    && (s.provider.trim().is_empty()
+                        || s.provider == "local_smart"
+                        || s.provider == "claude_code")
+                {
+                    s.provider = "antigravity".to_string();
+                }
+            }
         }
         if let Some(v) = req.api_key {
             s.api_key = v;
@@ -2569,8 +2697,8 @@ impl Database {
         if let Some(v) = req.claude_permission_mode {
             s.claude_permission_mode = v;
         }
-        if let Some(v) = req.antigravity_mode {
-            s.antigravity_mode = v;
+        if req.antigravity_mode.is_some() {
+            s.antigravity_mode = "acp".to_string();
         }
         if let Some(v) = req.antigravity_cli_path {
             s.antigravity_cli_path = v;
@@ -2680,6 +2808,7 @@ impl Database {
             execution_mode: Self::normalize_execution_mode(raw_mode.as_deref()),
             acp_session_id: r.get(21)?,
             acp_working_dir: r.get(22)?,
+            projects: Vec::new(),
         })
     }
 
@@ -2738,6 +2867,7 @@ impl Database {
         let mut out = Vec::with_capacity(raw.len());
         for mut t in raw {
             t.participants = Self::list_thread_participants_conn(&conn, &t.id)?;
+            t.projects = Self::list_thread_projects_conn(&conn, &t.id)?;
             out.push(t);
         }
         Ok(out)
@@ -2772,6 +2902,7 @@ impl Database {
         match found {
             Some(mut t) => {
                 t.participants = Self::list_thread_participants_conn(&conn, &t.id)?;
+            t.projects = Self::list_thread_projects_conn(&conn, &t.id)?;
                 Ok(Some(t))
             }
             None => Ok(None),
@@ -2812,6 +2943,7 @@ impl Database {
         let mut out = Vec::with_capacity(raw.len());
         for mut t in raw {
             t.participants = Self::list_thread_participants_conn(&conn, &t.id)?;
+            t.projects = Self::list_thread_projects_conn(&conn, &t.id)?;
             out.push(t);
         }
         Ok(out)
@@ -2853,6 +2985,7 @@ impl Database {
         match found {
             Some(mut t) => {
                 t.participants = Self::list_thread_participants_conn(&conn, &t.id)?;
+            t.projects = Self::list_thread_projects_conn(&conn, &t.id)?;
                 Ok(Some(t))
             }
             None => Ok(None),
@@ -2955,6 +3088,7 @@ impl Database {
             topic: Some(topic),
             participant_ids,
             team_ids: Vec::new(),
+            project_ids: root_parent.projects.iter().map(|p| p.id.clone()).collect(),
             created_by_bot_id: None,
             origin_message_id: None,
             initial_message: req.initial_message,
@@ -2979,7 +3113,18 @@ impl Database {
     }
 
     pub fn create_thread(&self, req: CreateThreadReq) -> Result<Thread, String> {
-        let title = req.title.trim().to_string();
+        let topic = req.topic.unwrap_or_default().trim().to_string();
+        let raw_title = req.title.trim();
+        let title = if !raw_title.is_empty() {
+            raw_title.to_string()
+        } else {
+            topic
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
         if title.is_empty() {
             return Err("Thread title cannot be empty".to_string());
         }
@@ -2989,8 +3134,20 @@ impl Database {
             .filter(|s| !s.trim().is_empty())
             .map(orchestrator::slugify)
             .unwrap_or_else(|| orchestrator::slugify(&title));
-        let topic = req.topic.unwrap_or_default().trim().to_string();
-        let execution_mode = Self::normalize_execution_mode(req.execution_mode.as_deref());
+        let execution_mode = match req.execution_mode.as_deref() {
+            Some(raw) => Self::normalize_execution_mode(Some(raw)),
+            None => {
+                let engine = self
+                    .get_settings()
+                    .map(|s| s.agent_engine)
+                    .unwrap_or_else(|_| "claude".to_string());
+                if engine == "antigravity" {
+                    "acp_swarm".to_string()
+                } else {
+                    "orchestrated".to_string()
+                }
+            }
+        };
         let acp_working_dir = req
             .acp_working_dir
             .as_deref()
@@ -3098,6 +3255,50 @@ impl Database {
                     params![id, pid, is_lead, now],
                 )
                 .map_err(|e| e.to_string())?;
+            }
+
+            // Merge explicit project_ids + projects attached to any requested team_ids
+            let mut merged_project_ids: Vec<String> = Vec::new();
+            for pid in &req.project_ids {
+                if !merged_project_ids.contains(pid) {
+                    merged_project_ids.push(pid.clone());
+                }
+            }
+            for team_id in &req.team_ids {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT tp.project_id
+                         FROM team_projects tp
+                         INNER JOIN projects p ON p.id = tp.project_id
+                         WHERE tp.team_id = ?1
+                         ORDER BY tp.added_at ASC, p.name ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![team_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let pid = row.map_err(|e| e.to_string())?;
+                    if !merged_project_ids.contains(&pid) {
+                        merged_project_ids.push(pid);
+                    }
+                }
+            }
+            for (idx, pid) in merged_project_ids.iter().enumerate() {
+                let exists: i64 = tx
+                    .query_row("SELECT COUNT(*) FROM projects WHERE id = ?1", params![pid], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or(0);
+                if exists > 0 {
+                    let added_at = (Utc::now() + Duration::milliseconds(idx as i64)).to_rfc3339();
+                    tx.execute(
+                        "INSERT OR IGNORE INTO thread_projects (thread_id, project_id, added_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![id, pid, added_at],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
             }
 
             if let Some(ref initial) = req.initial_message {
@@ -3223,6 +3424,11 @@ impl Database {
     pub fn delete_thread(&self, id: &str) -> Result<bool, String> {
         let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM artifacts WHERE scope_type = 'thread' AND scope_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM threads WHERE parent_thread_id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         let n = tx
@@ -3329,6 +3535,7 @@ impl Database {
             side_thread_reply_count: 0,
             decision_count: 0,
             open_decision_count: 0,
+            artifacts: Vec::new(),
         })
     }
 
@@ -3464,6 +3671,14 @@ impl Database {
                     msg.open_decision_count = open;
                 }
             }
+
+            let ids: Vec<String> = out.iter().map(|m| m.id.clone()).collect();
+            let art_map = Self::load_artifacts_by_message_ids_conn(&conn, &ids)?;
+            for msg in &mut out {
+                if let Some(arts) = art_map.get(&msg.id) {
+                    msg.artifacts = arts.clone();
+                }
+            }
         }
 
         Ok(out)
@@ -3471,15 +3686,23 @@ impl Database {
 
     pub fn get_thread_message(&self, id: &str) -> Result<Option<ThreadMessage>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.query_row(
-            "SELECT id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider,
-                    content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at
-             FROM thread_messages WHERE id = ?1",
-            params![id],
-            Self::row_to_thread_message,
-        )
-        .optional()
-        .map_err(|e| e.to_string())
+        let mut msg = conn
+            .query_row(
+                "SELECT id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider,
+                        content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at
+                 FROM thread_messages WHERE id = ?1",
+                params![id],
+                Self::row_to_thread_message,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(ref mut m) = msg {
+            let art_map = Self::load_artifacts_by_message_ids_conn(&conn, &[m.id.clone()])?;
+            if let Some(arts) = art_map.get(&m.id) {
+                m.artifacts = arts.clone();
+            }
+        }
+        Ok(msg)
     }
 
     pub fn update_thread_message(&self, id: &str, content: &str) -> Result<Option<ThreadMessage>, String> {
@@ -3690,6 +3913,7 @@ impl Database {
             side_thread_reply_count: 0,
             decision_count: 0,
             open_decision_count: 0,
+            artifacts: Vec::new(),
         })
     }
 
@@ -4194,7 +4418,12 @@ impl Database {
             .or_else(|| self.get_thread(&decision.thread_id).ok().flatten());
 
         let participant_ids: Vec<String> = source_thread
-            .map(|t| t.participants.into_iter().map(|p| p.bot_id).collect())
+            .as_ref()
+            .map(|t| t.participants.iter().map(|p| p.bot_id.clone()).collect())
+            .unwrap_or_default();
+        let parent_project_ids: Vec<String> = source_thread
+            .as_ref()
+            .map(|t| t.projects.iter().map(|p| p.id.clone()).collect())
             .unwrap_or_default();
 
         let topic = if !decision.summary.trim().is_empty() {
@@ -4219,6 +4448,7 @@ impl Database {
             topic: Some(topic),
             participant_ids,
             team_ids: Vec::new(),
+            project_ids: parent_project_ids,
             created_by_bot_id: None,
             origin_message_id: None,
             initial_message: Some(initial_sys),
@@ -4797,7 +5027,7 @@ impl Database {
                 "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                         section, hidden, unread_count, voice, voice_speed, language, computer_status,
                         last_message_preview, last_message_at, created_at, updated_at,
-                        role, provider, model, working_dir
+                        role, provider, model, working_dir, claude_model, antigravity_model
                  FROM bots
                  WHERE updated_at > ?1
                  ORDER BY pinned DESC, last_message_at DESC",
@@ -4840,6 +5070,7 @@ impl Database {
         let mut updated_threads = Vec::with_capacity(raw_threads.len());
         for mut t in raw_threads {
             t.participants = Self::list_thread_participants_conn(&conn, &t.id)?;
+            t.projects = Self::list_thread_projects_conn(&conn, &t.id)?;
             updated_threads.push(t);
         }
 
@@ -4849,6 +5080,345 @@ impl Database {
             updated_threads,
             pending_approvals,
         })
+    }
+
+    // ========================================================================
+    // Projects CRUD & Workspace Resolution
+    // ========================================================================
+
+    fn resolve_or_create_project_path_conn(
+        conn: &Connection,
+        name: &str,
+        requested_path: Option<&str>,
+    ) -> Result<String, String> {
+        let trimmed = requested_path.map(str::trim).unwrap_or("");
+        if !trimmed.is_empty() {
+            let expanded = if trimmed == "~" {
+                dirs::home_dir().ok_or_else(|| "Unable to resolve home directory".to_string())?
+            } else if let Some(rest) = trimmed.strip_prefix("~/") {
+                dirs::home_dir()
+                    .ok_or_else(|| "Unable to resolve home directory".to_string())?
+                    .join(rest)
+            } else {
+                std::path::PathBuf::from(trimmed)
+            };
+            if expanded.is_file() {
+                return Err("Project path must be a directory, not a file".to_string());
+            }
+            fs::create_dir_all(&expanded).map_err(|e| {
+                format!(
+                    "Failed to create project directory {}: {e}",
+                    expanded.display()
+                )
+            })?;
+            return Ok(expanded.to_string_lossy().to_string());
+        }
+
+        let base = std::env::var("CLANKERS_WORKSPACES_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join("Clankers").join("workspaces")))
+            .unwrap_or_else(|| std::path::PathBuf::from("workspaces"));
+
+        let base_slug = orchestrator::slugify(name);
+        let mut candidate = base.join(&base_slug);
+        let mut suffix = 2u32;
+        loop {
+            let cand_str = candidate.to_string_lossy().to_string();
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM projects WHERE path = ?1",
+                    params![cand_str],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if exists == 0 {
+                break;
+            }
+            candidate = base.join(format!("{}-{}", base_slug, suffix));
+            suffix += 1;
+        }
+        fs::create_dir_all(&candidate).map_err(|e| {
+            format!(
+                "Failed to create workspace directory {}: {e}",
+                candidate.display()
+            )
+        })?;
+        Ok(candidate.to_string_lossy().to_string())
+    }
+
+    fn load_team_projects_conn(conn: &Connection, team_id: &str) -> Result<Vec<Project>, String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.id, p.name, p.description, p.path, p.color, p.created_at, p.updated_at
+                 FROM team_projects tp
+                 INNER JOIN projects p ON p.id = tp.project_id
+                 WHERE tp.team_id = ?1
+                 ORDER BY tp.added_at ASC, p.name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![team_id], |r| {
+                Ok(Project {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    description: r.get(2)?,
+                    path: r.get(3)?,
+                    color: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut projects = Vec::new();
+        for row in rows {
+            projects.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(projects)
+    }
+
+    fn list_thread_projects_conn(
+        conn: &Connection,
+        thread_id: &str,
+    ) -> Result<Vec<Project>, String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.id, p.name, p.description, p.path, p.color, p.created_at, p.updated_at
+                 FROM thread_projects tp
+                 INNER JOIN projects p ON p.id = tp.project_id
+                 WHERE tp.thread_id = ?1
+                 ORDER BY tp.added_at ASC, p.name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![thread_id], |r| {
+                Ok(Project {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    description: r.get(2)?,
+                    path: r.get(3)?,
+                    color: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut projects = Vec::new();
+        for row in rows {
+            projects.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(projects)
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<Project>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, description, path, color, created_at, updated_at
+                 FROM projects
+                 ORDER BY created_at ASC, name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Project {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    description: r.get(2)?,
+                    path: r.get(3)?,
+                    color: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_project(&self, id: &str) -> Result<Option<Project>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, name, description, path, color, created_at, updated_at
+             FROM projects WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(Project {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    description: r.get(2)?,
+                    path: r.get(3)?,
+                    color: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn create_project(&self, req: CreateProjectReq) -> Result<Project, String> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err("Project name cannot be empty".to_string());
+        }
+        let description = req.description.trim().to_string();
+        let color_trimmed = req.color.trim();
+        let color = if color_trimmed.is_empty() {
+            "#1884fc".to_string()
+        } else {
+            color_trimmed.to_string()
+        };
+        let id = format!("proj-{}", Uuid::new_v4());
+        let now_str = Utc::now().to_rfc3339();
+
+        let path = {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let resolved =
+                Self::resolve_or_create_project_path_conn(&conn, &name, req.path.as_deref())?;
+            conn.execute(
+                "INSERT INTO projects (id, name, description, path, color, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                params![id, name, description, resolved, color, now_str],
+            )
+            .map_err(|e| e.to_string())?;
+            resolved
+        };
+
+        Ok(Project {
+            id,
+            name,
+            description,
+            path,
+            color,
+            created_at: now_str.clone(),
+            updated_at: now_str,
+        })
+    }
+
+    pub fn update_project(
+        &self,
+        id: &str,
+        req: UpdateProjectReq,
+    ) -> Result<Option<Project>, String> {
+        let existing = match self.get_project(id)? {
+            Some(p) => p,
+            None => return Ok(None),
+        };
+        let name = match req.name {
+            Some(n) => {
+                let t = n.trim().to_string();
+                if t.is_empty() {
+                    return Err("Project name cannot be empty".to_string());
+                }
+                t
+            }
+            None => existing.name,
+        };
+        let description = match req.description {
+            Some(d) => d.trim().to_string(),
+            None => existing.description,
+        };
+        let color = match req.color {
+            Some(c) => {
+                let t = c.trim();
+                if t.is_empty() {
+                    existing.color
+                } else {
+                    t.to_string()
+                }
+            }
+            None => existing.color,
+        };
+        let now_str = Utc::now().to_rfc3339();
+
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let path = match req.path {
+                Some(ref p) => {
+                    Self::resolve_or_create_project_path_conn(&conn, &name, Some(p.as_str()))?
+                }
+                None => existing.path,
+            };
+            conn.execute(
+                "UPDATE projects SET name = ?1, description = ?2, path = ?3, color = ?4, updated_at = ?5 WHERE id = ?6",
+                params![name, description, path, color, now_str, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.get_project(id)
+    }
+
+    pub fn delete_project(&self, id: &str) -> Result<bool, String> {
+        // Deletes DB metadata and associations only — never deletes user files on disk.
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute("DELETE FROM projects WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn add_thread_project(
+        &self,
+        thread_id: &str,
+        project_id: &str,
+    ) -> Result<Option<(Project, Thread)>, String> {
+        if self.get_thread(thread_id)?.is_none() {
+            return Ok(None);
+        }
+        let Some(project) = self.get_project(project_id)? else {
+            return Err("Project not found".to_string());
+        };
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT OR IGNORE INTO thread_projects (thread_id, project_id, added_at)
+                 VALUES (?1, ?2, ?3)",
+                params![thread_id, project_id, now],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
+                params![now, thread_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let updated = self
+            .get_thread(thread_id)?
+            .ok_or_else(|| "Thread not found".to_string())?;
+        Ok(Some((project, updated)))
+    }
+
+    pub fn remove_thread_project(
+        &self,
+        thread_id: &str,
+        project_id: &str,
+    ) -> Result<Option<Thread>, String> {
+        if self.get_thread(thread_id)?.is_none() {
+            return Ok(None);
+        }
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "DELETE FROM thread_projects WHERE thread_id = ?1 AND project_id = ?2",
+                params![thread_id, project_id],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
+                params![now, thread_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.get_thread(thread_id)
     }
 
     // ========================================================================
@@ -4902,6 +5472,7 @@ impl Database {
                     description: r.get(2)?,
                     color: r.get(3)?,
                     members: Vec::new(),
+                    projects: Vec::new(),
                     created_at: r.get(4)?,
                     updated_at: r.get(5)?,
                 })
@@ -4911,6 +5482,7 @@ impl Database {
         for row in rows {
             let mut team = row.map_err(|e| e.to_string())?;
             team.members = Self::load_team_members_conn(&conn, &team.id)?;
+            team.projects = Self::load_team_projects_conn(&conn, &team.id)?;
             teams.push(team);
         }
         Ok(teams)
@@ -4930,6 +5502,7 @@ impl Database {
                         description: r.get(2)?,
                         color: r.get(3)?,
                         members: Vec::new(),
+                        projects: Vec::new(),
                         created_at: r.get(4)?,
                         updated_at: r.get(5)?,
                     })
@@ -4940,6 +5513,7 @@ impl Database {
         match team_opt {
             Some(mut team) => {
                 team.members = Self::load_team_members_conn(&conn, &team.id)?;
+                team.projects = Self::load_team_projects_conn(&conn, &team.id)?;
                 Ok(Some(team))
             }
             None => Ok(None),
@@ -4990,6 +5564,56 @@ impl Database {
                     )
                     .map_err(|e| e.to_string())?;
                 }
+            }
+
+            let mut attached_projects = Vec::new();
+            for (idx, pid) in req.project_ids.iter().enumerate() {
+                if attached_projects.contains(pid) {
+                    continue;
+                }
+                let exists: i64 = tx
+                    .query_row("SELECT COUNT(*) FROM projects WHERE id = ?1", params![pid], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or(0);
+                if exists > 0 {
+                    attached_projects.push(pid.clone());
+                    let added_at = (now + Duration::milliseconds(idx as i64)).to_rfc3339();
+                    tx.execute(
+                        "INSERT OR IGNORE INTO team_projects (team_id, project_id, added_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![id, pid, added_at],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+
+            let custom_ws = req
+                .workspace_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if custom_ws.is_some() || (attached_projects.is_empty() && req.auto_create_workspace) {
+                let resolved_path =
+                    Self::resolve_or_create_project_path_conn(&tx, &name, custom_ws)?;
+                let proj_id = format!("proj-{}", Uuid::new_v4());
+                let proj_desc = if description.is_empty() {
+                    format!("Workspace for {}", name)
+                } else {
+                    description.clone()
+                };
+                tx.execute(
+                    "INSERT INTO projects (id, name, description, path, color, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                    params![proj_id, name, proj_desc, resolved_path, color, now_str],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO team_projects (team_id, project_id, added_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![id, proj_id, now_str],
+                )
+                .map_err(|e| e.to_string())?;
             }
             tx.commit().map_err(|e| e.to_string())?;
         }
@@ -5064,6 +5688,34 @@ impl Database {
                 }
             }
 
+            if let Some(project_ids) = req.project_ids {
+                tx.execute("DELETE FROM team_projects WHERE team_id = ?1", params![id])
+                    .map_err(|e| e.to_string())?;
+                let mut seen = Vec::new();
+                for (idx, pid) in project_ids.iter().enumerate() {
+                    if seen.contains(pid) {
+                        continue;
+                    }
+                    let exists: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM projects WHERE id = ?1",
+                            params![pid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if exists > 0 {
+                        seen.push(pid.clone());
+                        let added_at = (now + Duration::milliseconds(idx as i64)).to_rfc3339();
+                        tx.execute(
+                            "INSERT OR IGNORE INTO team_projects (team_id, project_id, added_at)
+                             VALUES (?1, ?2, ?3)",
+                            params![id, pid, added_at],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+
             tx.commit().map_err(|e| e.to_string())?;
         }
 
@@ -5074,6 +5726,313 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let n = conn
             .execute("DELETE FROM teams WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    // ========================================================================
+    // Artifacts CRUD
+    // ========================================================================
+
+    fn row_to_artifact(r: &rusqlite::Row<'_>) -> rusqlite::Result<Artifact> {
+        let kind: String = r.get(6)?;
+        let source_type: String = r.get(7)?;
+        let preview_token: String = r.get(12)?;
+        let preview_url = crate::artifacts::compute_preview_url(&source_type, &kind, &preview_token);
+        Ok(Artifact {
+            id: r.get(0)?,
+            scope_type: r.get(1)?,
+            scope_id: r.get(2)?,
+            message_id: r.get(3)?,
+            created_by_bot_id: r.get(4)?,
+            title: r.get(5)?,
+            kind,
+            source_type,
+            url: r.get(8)?,
+            file_path: r.get(9)?,
+            content: r.get(10)?,
+            language: r.get(11)?,
+            preview_token,
+            preview_url,
+            pinned: r.get::<_, i64>(13)? != 0,
+            truncated: false,
+            file_size: None,
+            created_at: r.get(14)?,
+            updated_at: r.get(15)?,
+        })
+    }
+
+    fn load_artifacts_by_message_ids_conn(
+        conn: &rusqlite::Connection,
+        message_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<Artifact>>, String> {
+        let mut map: std::collections::HashMap<String, Vec<Artifact>> =
+            std::collections::HashMap::new();
+        if message_ids.is_empty() {
+            return Ok(map);
+        }
+        let placeholders: Vec<String> = (1..=message_ids.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "SELECT id, scope_type, scope_id, message_id, created_by_bot_id, title, kind, source_type,
+                    url, file_path, content, language, preview_token, pinned, created_at, updated_at
+             FROM artifacts
+             WHERE message_id IN ({})
+             ORDER BY created_at ASC, rowid ASC",
+            placeholders.join(", ")
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let param_refs: Vec<&dyn rusqlite::ToSql> = message_ids
+            .iter()
+            .map(|id| id as &dyn rusqlite::ToSql)
+            .collect();
+        let rows = stmt
+            .query_map(param_refs.as_slice(), Self::row_to_artifact)
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let art = row.map_err(|e| e.to_string())?;
+            if let Some(ref mid) = art.message_id {
+                map.entry(mid.clone()).or_default().push(art);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn list_artifacts_by_message_ids(
+        &self,
+        message_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<Artifact>>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        Self::load_artifacts_by_message_ids_conn(&conn, message_ids)
+    }
+
+    pub fn create_artifact(&self, req: CreateArtifactReq) -> Result<Artifact, String> {
+        let id = format!("art-{}", Uuid::new_v4());
+        let preview_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let now = Utc::now().to_rfc3339();
+        let pinned_int: i64 = if req.pinned { 1 } else { 0 };
+        let preview_url =
+            crate::artifacts::compute_preview_url(&req.source_type, &req.kind, &preview_token);
+
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO artifacts (
+                    id, scope_type, scope_id, message_id, created_by_bot_id, title, kind, source_type,
+                    url, file_path, content, language, preview_token, pinned, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![
+                    id,
+                    req.scope_type,
+                    req.scope_id,
+                    req.message_id,
+                    req.created_by_bot_id,
+                    req.title,
+                    req.kind,
+                    req.source_type,
+                    req.url,
+                    req.file_path,
+                    req.content,
+                    req.language,
+                    preview_token,
+                    pinned_int,
+                    now,
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let file_size = req.content.as_ref().map(|c| c.len() as u64);
+        Ok(Artifact {
+            id,
+            scope_type: req.scope_type,
+            scope_id: req.scope_id,
+            message_id: req.message_id,
+            created_by_bot_id: req.created_by_bot_id,
+            title: req.title,
+            kind: req.kind,
+            source_type: req.source_type,
+            url: req.url,
+            file_path: req.file_path,
+            content: req.content,
+            language: req.language,
+            preview_token,
+            preview_url,
+            pinned: req.pinned,
+            truncated: false,
+            file_size,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn get_artifact(&self, id: &str) -> Result<Option<Artifact>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, scope_type, scope_id, message_id, created_by_bot_id, title, kind, source_type,
+                    url, file_path, content, language, preview_token, pinned, created_at, updated_at
+             FROM artifacts WHERE id = ?1",
+            params![id],
+            Self::row_to_artifact,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn get_artifact_by_preview_token(&self, token: &str) -> Result<Option<Artifact>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, scope_type, scope_id, message_id, created_by_bot_id, title, kind, source_type,
+                    url, file_path, content, language, preview_token, pinned, created_at, updated_at
+             FROM artifacts WHERE preview_token = ?1",
+            params![token],
+            Self::row_to_artifact,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_artifacts(
+        &self,
+        scope_type: Option<&str>,
+        scope_id: Option<&str>,
+    ) -> Result<Vec<Artifact>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        match (
+            scope_type.map(str::trim).filter(|s| !s.is_empty()),
+            scope_id.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (Some(st), Some(sid)) => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, scope_type, scope_id, message_id, created_by_bot_id, title, kind, source_type,
+                                url, file_path, content, language, preview_token, pinned, created_at, updated_at
+                         FROM artifacts
+                         WHERE scope_type = ?1 AND scope_id = ?2
+                         ORDER BY pinned DESC, updated_at DESC, rowid DESC
+                         LIMIT 200",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![st, sid], Self::row_to_artifact)
+                    .map_err(|e| e.to_string())?;
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+            }
+            (Some(st), None) => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, scope_type, scope_id, message_id, created_by_bot_id, title, kind, source_type,
+                                url, file_path, content, language, preview_token, pinned, created_at, updated_at
+                         FROM artifacts
+                         WHERE scope_type = ?1
+                         ORDER BY pinned DESC, updated_at DESC, rowid DESC
+                         LIMIT 200",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![st], Self::row_to_artifact)
+                    .map_err(|e| e.to_string())?;
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+            }
+            _ => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, scope_type, scope_id, message_id, created_by_bot_id, title, kind, source_type,
+                                url, file_path, content, language, preview_token, pinned, created_at, updated_at
+                         FROM artifacts
+                         ORDER BY pinned DESC, updated_at DESC, rowid DESC
+                         LIMIT 200",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], Self::row_to_artifact)
+                    .map_err(|e| e.to_string())?;
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn attach_artifacts_to_message(
+        &self,
+        artifact_ids: &[String],
+        message_id: &str,
+    ) -> Result<Vec<Artifact>, String> {
+        if artifact_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            for art_id in artifact_ids {
+                conn.execute(
+                    "UPDATE artifacts SET message_id = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![message_id, now, art_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        let map = self.list_artifacts_by_message_ids(&[message_id.to_string()])?;
+        Ok(map.get(message_id).cloned().unwrap_or_default())
+    }
+
+    pub fn update_artifact(
+        &self,
+        id: &str,
+        req: UpdateArtifactReq,
+    ) -> Result<Option<Artifact>, String> {
+        let Some(existing) = self.get_artifact(id)? else {
+            return Ok(None);
+        };
+        let title = match req.title {
+            Some(t) => {
+                let trimmed = t.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err("Artifact title cannot be empty".to_string());
+                }
+                trimmed
+            }
+            None => existing.title,
+        };
+        let content = match req.content {
+            Some(c) => {
+                if c.len() > crate::artifacts::MAX_INLINE_ARTIFACT_BYTES {
+                    return Err("Artifact content exceeds maximum size".to_string());
+                }
+                Some(c)
+            }
+            None => existing.content,
+        };
+        let language = match req.language {
+            Some(l) => l,
+            None => existing.language,
+        };
+        let pinned = req.pinned.unwrap_or(existing.pinned);
+        let pinned_int: i64 = if pinned { 1 } else { 0 };
+        let now = Utc::now().to_rfc3339();
+
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE artifacts SET title = ?1, content = ?2, language = ?3, pinned = ?4, updated_at = ?5 WHERE id = ?6",
+                params![title, content, language, pinned_int, now, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.get_artifact(id)
+    }
+
+    pub fn delete_artifact(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute("DELETE FROM artifacts WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
     }
@@ -5132,6 +6091,8 @@ mod tests {
                 provider: Some("claude_code".into()),
                 model: Some("claude-sonnet-4-6".into()),
                 working_dir: Some("/tmp".into()),
+                claude_model: None,
+                antigravity_model: None,
             })
             .unwrap();
         assert_eq!(created.name, "Test Bot");
@@ -5221,6 +6182,7 @@ mod tests {
                 topic: Some("Investigate 502 spikes".into()),
                 participant_ids: vec!["bot-builder".into()],
                 team_ids: vec![],
+                project_ids: vec![],
                 created_by_bot_id: Some("bot-chief-of-staff".into()),
                 origin_message_id: None,
                 initial_message: Some("Thread created for API reliability.".into()),
@@ -5495,6 +6457,8 @@ mod tests {
                 provider: None,
                 model: None,
                 working_dir: None,
+                claude_model: None,
+                antigravity_model: None,
             })
             .unwrap();
 
@@ -5773,6 +6737,7 @@ mod tests {
                 topic: Some("Finalize checkout v2 architecture".into()),
                 participant_ids: vec!["bot-tech-lead".into(), "bot-builder".into()],
                 team_ids: vec![],
+                project_ids: vec![],
                 created_by_bot_id: Some("bot-chief-of-staff".into()),
                 origin_message_id: None,
                 initial_message: Some("System kickoff".into()),
@@ -6008,6 +6973,9 @@ mod tests {
                 description: "Invalid".into(),
                 color: "#1884fc".into(),
                 bot_ids: vec![],
+                project_ids: vec![],
+                workspace_path: None,
+                auto_create_workspace: false,
             })
             .is_err());
 
@@ -6022,6 +6990,9 @@ mod tests {
                     "bot-chief-of-staff".into(),
                     "bot-builder".into(),
                 ],
+                project_ids: vec![],
+                workspace_path: None,
+                auto_create_workspace: false,
             })
             .unwrap();
         assert_eq!(created.name, "Platform Team");
@@ -6056,6 +7027,7 @@ mod tests {
                         "bot-missing".into(),
                         "bot-qa-reviewer".into(),
                     ]),
+                    project_ids: None,
                 },
             )
             .unwrap()
@@ -6075,6 +7047,7 @@ mod tests {
                 topic: Some("Coordinate product + research".into()),
                 participant_ids: vec!["bot-researcher".into(), "bot-builder".into()],
                 team_ids: vec!["team-product".into()],
+                project_ids: vec![],
                 created_by_bot_id: None,
                 origin_message_id: None,
                 initial_message: None,
@@ -6130,6 +7103,7 @@ mod tests {
                 topic: Some("Move to short-lived JWTs".into()),
                 participant_ids: vec!["bot-tech-lead".into(), "bot-builder".into()],
                 team_ids: vec![],
+                project_ids: vec![],
                 created_by_bot_id: None,
                 origin_message_id: None,
                 initial_message: None,
@@ -6325,6 +7299,7 @@ mod tests {
                 topic: Some("Run native swarm".into()),
                 participant_ids: vec!["bot-builder".into()],
                 team_ids: vec![],
+                project_ids: vec![],
                 created_by_bot_id: None,
                 origin_message_id: None,
                 initial_message: None,
@@ -6350,6 +7325,7 @@ mod tests {
                 topic: None,
                 participant_ids: vec![],
                 team_ids: vec![],
+                project_ids: vec![],
                 created_by_bot_id: None,
                 origin_message_id: None,
                 initial_message: None,
@@ -6455,5 +7431,296 @@ mod tests {
             .unwrap();
         assert_eq!(all2.len(), 1);
         assert!(created2.is_empty());
+
+        // Empty title should fall back to goal/topic
+        let untitled = db
+            .create_thread(CreateThreadReq {
+                title: "   ".into(),
+                slug: None,
+                topic: Some("Build a website about apples\nWith orchard photos".into()),
+                participant_ids: vec!["bot-builder".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        assert_eq!(untitled.title, "Build a website about apples");
+        assert_eq!(untitled.slug, "build-a-website-about-apples");
+    }
+
+    #[test]
+    fn test_projects_crud_team_auto_workspace_and_thread_inheritance() {
+        let tmp_base =
+            std::env::temp_dir().join(format!("clankers-projects-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_base).unwrap();
+        std::env::set_var("CLANKERS_WORKSPACES_DIR", &tmp_base);
+
+        let db = Database::open_in_memory().unwrap();
+
+        // 1. Create a project with no explicit path -> auto-creates folder under CLANKERS_WORKSPACES_DIR
+        let p1 = db
+            .create_project(CreateProjectReq {
+                name: "Apples Site".into(),
+                description: "Static site about apples".into(),
+                path: None,
+                color: "#22c55e".into(),
+            })
+            .unwrap();
+        assert_eq!(p1.name, "Apples Site");
+        assert!(std::path::Path::new(&p1.path).is_dir());
+        assert!(p1.path.ends_with("apples-site"));
+
+        // 2. Create a team with auto_create_workspace = true -> auto-creates a project & attaches it
+        let team = db
+            .create_team(CreateTeamReq {
+                name: "Web Studio".into(),
+                description: "Builds web apps".into(),
+                color: "#1884fc".into(),
+                bot_ids: vec!["bot-builder".into()],
+                project_ids: vec![],
+                workspace_path: None,
+                auto_create_workspace: true,
+            })
+            .unwrap();
+        assert_eq!(team.projects.len(), 1);
+        assert_eq!(team.projects[0].name, "Web Studio");
+        assert!(std::path::Path::new(&team.projects[0].path).is_dir());
+
+        // 3. Create thread with team_ids + explicit project_ids -> inherits & dedupes (explicit first)
+        let thr = db
+            .create_thread(CreateThreadReq {
+                title: "Launch Apples".into(),
+                slug: None,
+                topic: Some("Ship apples site".into()),
+                participant_ids: vec![],
+                team_ids: vec![team.id.clone()],
+                project_ids: vec![p1.id.clone()],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        assert_eq!(thr.projects.len(), 2);
+        assert_eq!(thr.projects[0].id, p1.id);
+        assert_eq!(thr.projects[1].id, team.projects[0].id);
+
+        // 4. Remove & re-add project on thread
+        let after_rm = db.remove_thread_project(&thr.id, &p1.id).unwrap().unwrap();
+        assert_eq!(after_rm.projects.len(), 1);
+        let (_, after_add) = db.add_thread_project(&thr.id, &p1.id).unwrap().unwrap();
+        assert_eq!(after_add.projects.len(), 2);
+
+        // 5. Delete project removes DB record & joins without deleting disk folder
+        assert!(db.delete_project(&p1.id).unwrap());
+        assert!(std::path::Path::new(&p1.path).is_dir());
+        let thr_after_del = db.get_thread(&thr.id).unwrap().unwrap();
+        assert_eq!(thr_after_del.projects.len(), 1);
+
+        std::env::remove_var("CLANKERS_WORKSPACES_DIR");
+        let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn test_artifacts_crud_hydration_and_cleanup() {
+        let db = Database::open_in_memory().unwrap();
+        let bot = db
+            .create_bot(CreateBotReq {
+                name: "Spec Bot".into(),
+                shape: "hexagon".into(),
+                color: "#1884fc".into(),
+                description: String::new(),
+                system_prompt: String::new(),
+                role: None,
+                provider: None,
+                model: None,
+                working_dir: None,
+                claude_model: None,
+                antigravity_model: None,
+            })
+            .unwrap();
+
+        let msg = db
+            .insert_message(&bot.id, "assistant", "Here is the spec.", None, vec![], None, true)
+            .unwrap();
+
+        let art = db
+            .create_artifact(CreateArtifactReq {
+                scope_type: "bot".into(),
+                scope_id: Some(bot.id.clone()),
+                message_id: None,
+                created_by_bot_id: Some(bot.id.clone()),
+                title: "API Spec".into(),
+                kind: "markdown".into(),
+                source_type: "inline".into(),
+                url: None,
+                file_path: None,
+                content: Some("# API Spec\n\nDetails.".into()),
+                language: Some("markdown".into()),
+                pinned: false,
+            })
+            .unwrap();
+        assert!(!art.preview_token.is_empty());
+        assert_eq!(art.preview_url, None);
+
+        // Preview token lookup
+        let by_tok = db
+            .get_artifact_by_preview_token(&art.preview_token)
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_tok.id, art.id);
+
+        // Attach to message & verify list_messages hydration
+        let attached = db
+            .attach_artifacts_to_message(&[art.id.clone()], &msg.id)
+            .unwrap();
+        assert_eq!(attached.len(), 1);
+        assert_eq!(attached[0].message_id.as_deref(), Some(msg.id.as_str()));
+
+        let msgs = db.list_messages(&bot.id).unwrap();
+        let hydrated = msgs.iter().find(|m| m.id == msg.id).unwrap();
+        assert_eq!(hydrated.artifacts.len(), 1);
+        assert_eq!(hydrated.artifacts[0].title, "API Spec");
+
+        // Update title & pin
+        let updated = db
+            .update_artifact(
+                &art.id,
+                UpdateArtifactReq {
+                    title: Some("API Spec v2".into()),
+                    pinned: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.title, "API Spec v2");
+        assert!(updated.pinned);
+
+        // Scoped listing
+        let list = db.list_artifacts(Some("bot"), Some(&bot.id)).unwrap();
+        assert_eq!(list.len(), 1);
+
+        // Delete bot cleans up scoped artifacts
+        assert!(db.delete_bot(&bot.id).unwrap());
+        let list_after = db.list_artifacts(Some("bot"), Some(&bot.id)).unwrap();
+        assert!(list_after.is_empty());
+    }
+
+    #[test]
+    fn test_global_agent_engine_and_per_engine_bot_models() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Default settings start on claude with default models
+        let s0 = db.get_settings().unwrap();
+        assert_eq!(s0.agent_engine, "claude");
+        assert_eq!(s0.claude_model, "sonnet");
+        assert_eq!(s0.antigravity_model, "flash");
+
+        // Switching to antigravity normalizes aliases and defaults new threads to acp_swarm
+        let s1 = db
+            .patch_settings(PatchSettingsReq {
+                agent_engine: Some("AGY".into()),
+                antigravity_model: Some("gemini-4-neon-high".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(s1.agent_engine, "antigravity");
+        assert_eq!(s1.provider, "antigravity");
+        assert_eq!(s1.antigravity_mode, "acp");
+        assert_eq!(s1.antigravity_model, "gemini-4-neon-high");
+
+        let t_agy = db
+            .create_thread(CreateThreadReq {
+                title: "Global Agy Thread".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        assert_eq!(t_agy.execution_mode, "acp_swarm");
+
+        // Switching back to claude promotes local_smart -> claude_code and syncs claude_model
+        let s2 = db
+            .patch_settings(PatchSettingsReq {
+                agent_engine: Some("claude".into()),
+                claude_model: Some("opus".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(s2.agent_engine, "claude");
+        assert_eq!(s2.provider, "claude_code");
+        assert_eq!(s2.claude_model, "opus");
+        assert_eq!(s2.model, "opus");
+
+        let t_claude = db
+            .create_thread(CreateThreadReq {
+                title: "Global Claude Thread".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        assert_eq!(t_claude.execution_mode, "orchestrated");
+
+        // Bots persist independent claude_model and antigravity_model overrides
+        let bot = db
+            .create_bot(CreateBotReq {
+                name: "Dual Model Bot".into(),
+                shape: "hexagon".into(),
+                color: "#1884fc".into(),
+                description: String::new(),
+                system_prompt: String::new(),
+                role: None,
+                provider: None,
+                model: None,
+                working_dir: None,
+                claude_model: Some("opus".into()),
+                antigravity_model: Some("gemini-4-neon-high".into()),
+            })
+            .unwrap();
+        assert_eq!(bot.claude_model.as_deref(), Some("opus"));
+        assert_eq!(bot.antigravity_model.as_deref(), Some("gemini-4-neon-high"));
+
+        let updated = db
+            .update_bot(
+                &bot.id,
+                UpdateBotReq {
+                    claude_model: Some(None),
+                    antigravity_model: Some(Some("pro".into())),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.claude_model, None);
+        assert_eq!(updated.antigravity_model.as_deref(), Some("pro"));
     }
 }

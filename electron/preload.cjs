@@ -1,8 +1,10 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('clankers', {
+  isElectron: true,
   getBackendUrl: () => ipcRenderer.invoke('get-backend-url'),
   getAuthToken: () => ipcRenderer.invoke('get-auth-token'),
+  openExternal: (url) => ipcRenderer.invoke('open-external', url),
   openNewWindow: (botId) => ipcRenderer.invoke('open-new-window', botId),
   pickFiles: () => ipcRenderer.invoke('pick-files'),
   pickDirectory: () => ipcRenderer.invoke('pick-directory'),
@@ -14,6 +16,11 @@ contextBridge.exposeInMainWorld('clankers', {
     const handler = (_event, dir) => callback(dir);
     ipcRenderer.on('nav-command', handler);
     return () => ipcRenderer.removeListener('nav-command', handler);
+  },
+  onViewerOpenUrl: (callback) => {
+    const handler = (_event, url) => callback(url);
+    ipcRenderer.on('viewer-open-url', handler);
+    return () => ipcRenderer.removeListener('viewer-open-url', handler);
   },
   platform: process.platform
 });

@@ -328,7 +328,8 @@ function createWindow(botId = null) {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true
+      sandbox: true,
+      webviewTag: true
     }
   });
 
@@ -381,6 +382,20 @@ function createWindow(botId = null) {
     });
   }
 
+  win.webContents.on('will-attach-webview', (event, webPreferences, params) => {
+    delete webPreferences.preload;
+    delete webPreferences.preloadURL;
+    webPreferences.nodeIntegration = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.sandbox = true;
+    webPreferences.webSecurity = true;
+
+    const src = typeof params.src === 'string' ? params.src.trim() : '';
+    if (src && src !== 'about:blank' && !isAllowedExternalUrl(src)) {
+      event.preventDefault();
+    }
+  });
+
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (isAllowedExternalUrl(url)) {
       shell.openExternal(url);
@@ -403,6 +418,13 @@ function createWindow(botId = null) {
 ipcMain.handle('get-backend-url', () => BACKEND_URL);
 
 ipcMain.handle('get-auth-token', () => AUTH_TOKEN);
+
+ipcMain.handle('open-external', (_event, url) => {
+  const raw = String(url || '').trim();
+  if (!isAllowedExternalUrl(raw)) return false;
+  shell.openExternal(raw);
+  return true;
+});
 
 ipcMain.handle('open-new-window', (_event, botId) => {
   createWindow(botId || null);
@@ -495,6 +517,21 @@ if (gotSingleInstanceLock) {
     } else {
       createWindow();
     }
+  });
+
+  app.on('web-contents-created', (_event, contents) => {
+    if (contents.getType() !== 'webview') return;
+    contents.setWindowOpenHandler(({ url }) => {
+      if (isAllowedExternalUrl(url)) {
+        const host = contents.hostWebContents;
+        if (host && !host.isDestroyed()) {
+          host.send('viewer-open-url', url);
+        } else {
+          shell.openExternal(url);
+        }
+      }
+      return { action: 'deny' };
+    });
   });
 
   app.whenReady().then(async () => {

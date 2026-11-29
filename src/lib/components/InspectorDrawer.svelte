@@ -10,7 +10,8 @@
     Trash2,
     Power,
     Pencil,
-    RefreshCw
+    RefreshCw,
+    Globe
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { api, resolveAttachmentUrl } from '../api';
@@ -86,7 +87,7 @@
     if (f.is_image) {
       store.lightboxAttachment = f;
     } else {
-      window.open(resolveAttachmentUrl(f.url), '_blank', 'noopener,noreferrer');
+      store.openAttachmentInViewer(f);
     }
   }
 
@@ -477,6 +478,38 @@
             bind:value={libraryQuery}
           />
         {/if}
+
+        <div class="section-head">
+          <span>Artifacts &amp; Viewer</span>
+          <button
+            type="button"
+            class="lib-open-viewer"
+            onclick={() => {
+              store.viewerLauncherOpen = true;
+              store.viewerOpen = true;
+            }}
+          >
+            Open Viewer
+          </button>
+        </div>
+        <div class="card-group lib-list">
+          {#if store.artifacts.length === 0}
+            <div class="empty-card">No artifacts yet</div>
+          {:else}
+            {#each store.artifacts as art (art.id)}
+              <button class="lib-row" onclick={() => store.openArtifactInViewer(art)}>
+                <span class="lib-ico">
+                  {#if art.kind === 'website'}
+                    <Globe size={14} />
+                  {:else}
+                    <FileText size={14} />
+                  {/if}
+                </span>
+                <span class="lib-name">{art.title}</span>
+              </button>
+            {/each}
+          {/if}
+        </div>
 
         <div class="section-head"><span>Private to you</span></div>
         <div class="card-group lib-list">
@@ -998,6 +1031,18 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .lib-open-viewer {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent-color);
+    padding: 2px 6px;
+    border-radius: 6px;
+  }
+
+  .lib-open-viewer:hover {
+    background: var(--accent-soft);
   }
 
   :global(.spin) {

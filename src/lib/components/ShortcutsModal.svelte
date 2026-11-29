@@ -23,6 +23,7 @@
       ['Dictate message', `${m} D`],
       ['Open Settings', `${m} ,`],
       ['Toggle Bot inspector drawer', `${m} I`],
+      ['Toggle Website & Artifact Viewer', `${m} E`],
       ['Send message', sendWithMod ? `${m} + Enter` : 'Enter'],
       ['New line in composer', sendWithMod ? 'Enter' : 'Shift + Enter'],
       ['Close modal or drawer', 'Esc']

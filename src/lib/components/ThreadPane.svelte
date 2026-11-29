@@ -27,7 +27,9 @@
     ChevronDown,
     MessageSquare,
     Zap,
-    ShieldAlert
+    ShieldAlert,
+    Folder,
+    Globe
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import ThreadComposer from './ThreadComposer.svelte';
@@ -37,13 +39,15 @@
   import StatusUpdateCard from './StatusUpdateCard.svelte';
   import DecisionNeededCard from './DecisionNeededCard.svelte';
   import DecisionsPanel from './DecisionsPanel.svelte';
+  import ArtifactCard from './ArtifactCard.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
   import { isLargeMessage } from '../messageSummary';
   import {
     formatClockTime,
     formatMessageTimestamp,
-    renderThreadMarkdown
+    renderThreadMarkdown,
+    handleMarkdownClickEvent
   } from '../markdown';
   import { formatModelBadge, type ModelBadge } from '../models';
   import type { ThreadMessage } from '../types';
@@ -73,7 +77,7 @@
   const quickEmojis = ['👍', '🔥', '✅', '👀', '🎉'];
 
   const thread = $derived(store.activeThread);
-  const isAcpSwarm = $derived(thread?.execution_mode === 'acp_swarm');
+  const isAcpSwarm = $derived(store.isAntigravity);
   const pendingPermissions = $derived(
     thread && isAcpSwarm ? (store.pendingAcpPermissions[thread.id] ?? []) : []
   );
@@ -99,6 +103,14 @@
 
   const invitableTeams = $derived(
     store.teams.filter((t) => t.members.some((m) => !participantIdSet.has(m.bot_id)))
+  );
+
+  const attachedProjectIds = $derived(
+    new Set((thread?.projects ?? []).map((p) => p.id))
+  );
+
+  const attachableProjects = $derived(
+    store.projects.filter((p) => !attachedProjectIds.has(p.id))
   );
 
   const openDecisionsCount = $derived(
@@ -225,12 +237,16 @@
   });
 
   function handleMarkdownClick(e: MouseEvent) {
-    const target = e.target as HTMLElement | null;
-    const btn = target?.closest<HTMLButtonElement>('.code-copy-btn');
-    if (!btn) return;
-    e.stopPropagation();
-    const code = btn.dataset.code ?? '';
-    store.copyText(code, 'Code copied');
+    handleMarkdownClickEvent(e, {
+      onCopyCode: (code) => store.copyText(code, 'Code copied'),
+      onOpenUrl: (href, openExternal) => {
+        if (openExternal) {
+          void store.openExternalUrl(href);
+        } else {
+          store.openUrlInViewer(href);
+        }
+      }
+    });
   }
 
   function getBotModelBadge(
@@ -474,6 +490,20 @@
         </div>
 
         <div class="header-actions">
+          {#if (thread.projects?.length ?? 0) > 0}
+            {#each (thread.projects ?? []).slice(0, 2) as proj (proj.id)}
+              <button
+                type="button"
+                class="project-hdr-pill"
+                title="{proj.name} — {proj.path}"
+                onclick={() => (store.threadInfoOpen = true)}
+              >
+                <span class="project-hdr-ico" style:color={proj.color}><Folder size={12} /></span>
+                <span>{proj.name}</span>
+              </button>
+            {/each}
+          {/if}
+
           {#if isAcpSwarm}
             <span
               class="acp-swarm-pill"
@@ -807,6 +837,22 @@
           </button>
 
           <button
+            type="button"
+            class="hdr-btn viewer-hdr-btn"
+            class:active={store.viewerOpen}
+            onclick={() => store.toggleViewer()}
+            title="Toggle Website & Artifact Viewer (⌘E)"
+          >
+            <Globe size={14} />
+            <span>Viewer</span>
+            {#if store.artifacts.length > 0 || store.viewerTabs.length > 0}
+              <span class="viewer-hdr-badge">
+                {store.artifacts.length || store.viewerTabs.length}
+              </span>
+            {/if}
+          </button>
+
+          <button
             class="hdr-icon-btn"
             class:active={store.threadInfoOpen}
             onclick={() => (store.threadInfoOpen = !store.threadInfoOpen)}
@@ -874,6 +920,13 @@
                   status={msg.metadata.status}
                   summary={msg.metadata.summary || msg.content}
                 />
+                {#if (msg.artifacts?.length ?? 0) > 0}
+                  <div class="artifacts-wrap">
+                    {#each msg.artifacts ?? [] as art (art.id)}
+                      <ArtifactCard artifact={art} />
+                    {/each}
+                  </div>
+                {/if}
               </div>
             {:else if msg.metadata?.kind === 'decision_needed'}
               <div
@@ -894,6 +947,13 @@
                   onDiscuss={(id) => store.openDecisionSubChat(id)}
                   onResolve={(id, res) => store.resolveDecision(id, res)}
                 />
+                {#if (msg.artifacts?.length ?? 0) > 0}
+                  <div class="artifacts-wrap">
+                    {#each msg.artifacts ?? [] as art (art.id)}
+                      <ArtifactCard artifact={art} />
+                    {/each}
+                  </div>
+                {/if}
               </div>
             {:else if msg.metadata?.kind === 'handoff_pickup'}
               <div
@@ -905,6 +965,13 @@
                   metadata={msg.metadata}
                   fallbackText={msg.content}
                 />
+                {#if (msg.artifacts?.length ?? 0) > 0}
+                  <div class="artifacts-wrap">
+                    {#each msg.artifacts ?? [] as art (art.id)}
+                      <ArtifactCard artifact={art} />
+                    {/each}
+                  </div>
+                {/if}
               </div>
             {:else if msg.metadata?.kind === 'decision_resolved'}
               <div
@@ -1129,16 +1196,23 @@
                             <img src={resolveAttachmentUrl(att.url)} alt={att.original_name} />
                           </button>
                         {:else}
-                          <a
+                          <button
+                            type="button"
                             class="file-card"
-                            href={resolveAttachmentUrl(att.url)}
-                            target="_blank"
-                            rel="noopener noreferrer"
+                            onclick={() => store.openAttachmentInViewer(att)}
                           >
                             <FileText size={15} />
                             <span>{att.original_name}</span>
-                          </a>
+                          </button>
                         {/if}
+                      {/each}
+                    </div>
+                  {/if}
+
+                  {#if (msg.artifacts?.length ?? 0) > 0}
+                    <div class="artifacts-wrap">
+                      {#each msg.artifacts ?? [] as art (art.id)}
+                        <ArtifactCard artifact={art} />
                       {/each}
                     </div>
                   {/if}
@@ -1187,7 +1261,7 @@
                   >
                     <GitBranch size={14} />
                   </button>
-                  {#if msg.sender_type === 'bot'}
+                  {#if msg.sender_type === 'bot' && !isAcpSwarm}
                     <button
                       class="tb-btn"
                       title="Regenerate"
@@ -1427,6 +1501,102 @@
                 <span>Archived</span>
               </button>
             </div>
+          </div>
+
+          <div class="info-section">
+            <div class="info-label-row">
+              <span class="info-label">Projects ({thread.projects?.length ?? 0})</span>
+              <button class="edit-link" onclick={() => store.openCreateProject()}>New</button>
+            </div>
+            {#if (thread.projects?.length ?? 0) > 0}
+              <div class="drawer-roster">
+                {#each thread.projects ?? [] as proj, pIdx (proj.id)}
+                  <div class="roster-row">
+                    <span class="proj-drawer-ico" style:color={proj.color}><Folder size={16} /></span>
+                    <div class="roster-meta">
+                      <span class="roster-name">
+                        {proj.name}
+                        {#if pIdx === 0}
+                          <span class="lead-tag">Primary</span>
+                        {/if}
+                      </span>
+                      <span class="roster-sub" title={proj.path}>
+                        {proj.path.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~')}
+                      </span>
+                    </div>
+                    <button
+                      class="pop-icon-btn danger"
+                      title="Remove project from thread"
+                      onclick={() => store.removeThreadProject(thread.id, proj.id)}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <p class="info-topic">No project folders attached yet.</p>
+            {/if}
+
+            {#if attachableProjects.length > 0}
+              <div class="invite-wrap">
+                <div class="invite-lbl">Add project</div>
+                <div class="invite-chips">
+                  {#each attachableProjects as proj (proj.id)}
+                    <button
+                      class="invite-chip"
+                      title={proj.path}
+                      onclick={() => store.addThreadProject(thread.id, proj.id)}
+                    >
+                      <span style:color={proj.color} style="display:inline-flex"><Folder size={12} /></span>
+                      <span>{proj.name}</span>
+                      <Plus size={12} />
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          </div>
+
+          <div class="info-section">
+            <div class="info-label-row">
+              <span class="info-label">Artifacts ({store.artifacts.length})</span>
+              <button
+                type="button"
+                class="edit-link"
+                onclick={() => {
+                  store.viewerLauncherOpen = true;
+                  store.viewerOpen = true;
+                }}
+              >
+                Browse Files
+              </button>
+            </div>
+            {#if store.artifacts.length > 0}
+              <div class="drawer-roster">
+                {#each store.artifacts as art (art.id)}
+                  <button
+                    type="button"
+                    class="roster-row artifact-drawer-row"
+                    onclick={() => store.openArtifactInViewer(art)}
+                  >
+                    <span class="proj-drawer-ico">
+                      {#if art.kind === 'website'}
+                        <Globe size={15} />
+                      {:else}
+                        <FileText size={15} />
+                      {/if}
+                    </span>
+                    <div class="roster-meta">
+                      <span class="roster-name">{art.title}</span>
+                      <span class="roster-sub">{art.kind}</span>
+                    </div>
+                  </button>
+                {/each}
+              </div>
+            {:else}
+              <p class="info-topic">No artifacts yet. Open the Viewer to preview websites, specs, or workspace files.</p>
+            {/if}
           </div>
 
           <div class="info-section">
@@ -3369,5 +3539,68 @@
   .working-label {
     font-size: 12.5px;
     color: var(--text-secondary);
+  }
+
+  .project-hdr-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 500;
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .project-hdr-pill:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+  }
+
+  .project-hdr-ico,
+  .proj-drawer-ico {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .viewer-hdr-badge {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 0 5px;
+    min-width: 17px;
+    height: 17px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent-color);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .artifacts-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .artifact-drawer-row {
+    width: 100%;
+    text-align: left;
+    cursor: pointer;
+    border-radius: 8px;
+    padding: 6px 8px;
+  }
+
+  .artifact-drawer-row:hover {
+    background: var(--bg-surface-hover);
   }
 </style>

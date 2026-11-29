@@ -1,3 +1,21 @@
+export interface MarkdownHeading {
+  id: string;
+  level: number;
+  text: string;
+}
+
+export interface RenderMarkdownOptions {
+  enableMentions?: boolean;
+  botNames?: string[];
+  imageBaseUrl?: string;
+}
+
+export interface MarkdownClickHandlers {
+  onCopyCode?: (code: string) => void;
+  onOpenUrl?: (url: string, external: boolean) => void;
+  onAnchor?: (id: string) => void;
+}
+
 function escapeHtml(str: string): string {
   return str
     .replace(/&/g, '&amp;')
@@ -14,13 +32,120 @@ function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function formatInline(text: string): string {
-  let out = text;
+function unescapeBasicEntities(str: string): string {
+  return str
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, '>')
+    .replace(/&lt;/g, '<')
+    .replace(/&amp;/g, '&');
+}
 
-  // Markdown links
+function stripInlineSyntaxForPlainText(raw: string): string {
+  return raw
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
+    .replace(/~~([^~\n]+?)~~/g, '$1')
+    .replace(/(?<![\\*\w])\*([^*\n]+?)\*(?![*\w])/g, '$1')
+    .trim();
+}
+
+function slugifyHeading(plainText: string, usedIds: Map<string, number>): string {
+  const base =
+    plainText
+      .toLowerCase()
+      .replace(/[^a-z0-9\s-]/g, '')
+      .replace(/\s+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '') || 'section';
+  const count = usedIds.get(base) ?? 0;
+  usedIds.set(base, count + 1);
+  return count === 0 ? base : `${base}-${count + 1}`;
+}
+
+function sanitizeImageSrc(raw: string, imageBaseUrl?: string): string | null {
+  const trimmed = unescapeBasicEntities(raw).trim();
+  if (!trimmed || /[\s"'<>]/.test(trimmed)) return null;
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+
+  if (
+    /^data:image\/(png|jpe?g|gif|webp|avif|bmp|ico);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)
+  ) {
+    return trimmed;
+  }
+
+  if (trimmed.startsWith('/preview/') && !trimmed.includes('..')) {
+    if (imageBaseUrl && /^https?:\/\//i.test(imageBaseUrl)) {
+      const origin = imageBaseUrl.replace(/^(https?:\/\/[^/]+).*$/i, '$1');
+      return `${origin}${trimmed}`;
+    }
+    return trimmed;
+  }
+
+  // Safe relative path (no scheme, no protocol-relative //, no root-absolute /, no traversal)
+  if (
+    !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) &&
+    !trimmed.startsWith('//') &&
+    !trimmed.startsWith('/') &&
+    !trimmed.split('/').includes('..')
+  ) {
+    if (imageBaseUrl) {
+      const base = imageBaseUrl.endsWith('/') ? imageBaseUrl : `${imageBaseUrl}/`;
+      return `${base}${trimmed.replace(/^\.\//, '')}`;
+    }
+    return trimmed;
+  }
+
+  return null;
+}
+
+function formatInline(text: string, imageBaseUrl?: string): string {
+  let out = text;
+  const linkPlaceholders: string[] = [];
+
+  // Images: ![alt](src) — processed before links
+  out = out.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (full, alt: string, src: string) => {
+    const safeSrc = sanitizeImageSrc(src, imageBaseUrl);
+    if (!safeSrc) return full;
+    const idx = linkPlaceholders.length;
+    linkPlaceholders.push(
+      `<img class="md-img" src="${escapeAttr(safeSrc)}" alt="${escapeAttr(unescapeBasicEntities(alt))}" loading="lazy">`
+    );
+    return `@@MDLINK_${idx}@@`;
+  });
+
+  // Markdown links: http(s):// or same-doc #anchor
   out = out.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+|#[A-Za-z0-9_-]+)\)/g,
+    (_m, label: string, href: string) => {
+      const idx = linkPlaceholders.length;
+      if (href.startsWith('#')) {
+        linkPlaceholders.push(`<a href="${escapeAttr(href)}" data-md-anchor="true">${label}</a>`);
+      } else {
+        const cleanHref = unescapeBasicEntities(href);
+        linkPlaceholders.push(
+          `<a href="${escapeAttr(cleanHref)}" target="_blank" rel="noopener noreferrer" data-md-link="true">${label}</a>`
+        );
+      }
+      return `@@MDLINK_${idx}@@`;
+    }
+  );
+
+  // Bare http(s) URLs outside existing links
+  out = out.replace(
+    /(^|[\s(>])((?:https?:\/\/)[^\s<>"'()]+[^\s<>"'().,;:!?])/g,
+    (_m, prefix: string, rawUrl: string) => {
+      const idx = linkPlaceholders.length;
+      const cleanHref = unescapeBasicEntities(rawUrl);
+      linkPlaceholders.push(
+        `<a href="${escapeAttr(cleanHref)}" target="_blank" rel="noopener noreferrer" data-md-link="true">${rawUrl}</a>`
+      );
+      return `${prefix}@@MDLINK_${idx}@@`;
+    }
   );
 
   // Bold
@@ -31,6 +156,11 @@ function formatInline(text: string): string {
 
   // Italic (avoid corrupting intraword asterisks like a*b*c)
   out = out.replace(/(?<![\\*\w])\*([^*\n]+?)\*(?![*\w])/g, '<em>$1</em>');
+
+  // Restore links/images
+  linkPlaceholders.forEach((snippet, idx) => {
+    out = out.replace(`@@MDLINK_${idx}@@`, () => snippet);
+  });
 
   return out;
 }
@@ -59,15 +189,108 @@ function parseTableAlignments(sepLine: string): Array<'left' | 'center' | 'right
 }
 
 const CODEBLOCK_LINE_RE = /^@@CODEBLOCK_(\d+)@@$/;
-const HEADING_RE = /^(#{1,4})\s+(.+)$/;
+const HEADING_RE = /^(#{1,6})\s+(.+?)\s*#*$/;
 const HR_RE = /^\s*(?:---+|___+|\*\*\*+)\s*$/;
-const UL_RE = /^\s*[-*+]\s+(.+)$/;
-const OL_RE = /^\s*\d+\.\s+(.+)$/;
+const LIST_ITEM_RE = /^([ \t]*)([-*+]|\d+\.)\s+(.*)$/;
+const TASK_ITEM_RE = /^\[( |x|X)\]\s+(.*)$/;
 const BLOCKQUOTE_RE = /^\s*&gt;\s?(.*)$/;
 
-function renderBlocks(text: string): string {
+function getIndentWidth(ws: string): number {
+  let width = 0;
+  for (const ch of ws) {
+    width += ch === '\t' ? 2 : 1;
+  }
+  return width;
+}
+
+function renderListBlock(
+  lines: string[],
+  startIndex: number,
+  imageBaseUrl?: string
+): { html: string; nextIndex: number } {
+  interface ListFrame {
+    indent: number;
+    tag: 'ul' | 'ol';
+    liOpen: boolean;
+  }
+
+  const stack: ListFrame[] = [];
+  const parts: string[] = [];
+  let i = startIndex;
+
+  while (i < lines.length) {
+    const match = lines[i].match(LIST_ITEM_RE);
+    if (!match) break;
+
+    const indent = getIndentWidth(match[1]);
+    const marker = match[2];
+    const body = match[3];
+    const tag: 'ul' | 'ol' = marker.endsWith('.') ? 'ol' : 'ul';
+
+    const taskMatch = tag === 'ul' ? body.match(TASK_ITEM_RE) : null;
+    const liHtml = taskMatch
+      ? (() => {
+          const checked = taskMatch[1].toLowerCase() === 'x';
+          return `<li class="task-list-item"><input type="checkbox" class="task-checkbox" disabled${checked ? ' checked' : ''}><span>${formatInline(taskMatch[2], imageBaseUrl)}</span>`;
+        })()
+      : `<li>${formatInline(body, imageBaseUrl)}`;
+
+    if (stack.length === 0) {
+      const cls = taskMatch ? ' class="task-list"' : '';
+      parts.push(`<${tag}${cls}>`);
+      stack.push({ indent, tag, liOpen: false });
+    } else {
+      let top = stack[stack.length - 1];
+      if (indent > top.indent) {
+        // Nest inside the currently open <li>
+        const cls = taskMatch ? ' class="task-list"' : '';
+        parts.push(`<${tag}${cls}>`);
+        stack.push({ indent, tag, liOpen: false });
+      } else {
+        // Close deeper levels
+        while (stack.length > 1 && indent < stack[stack.length - 1].indent) {
+          const popped = stack.pop()!;
+          if (popped.liOpen) parts.push('</li>');
+          parts.push(`</${popped.tag}>`);
+        }
+        top = stack[stack.length - 1];
+        if (top.liOpen) {
+          parts.push('</li>');
+          top.liOpen = false;
+        }
+        if (top.tag !== tag) {
+          parts.push(`</${top.tag}>`);
+          stack.pop();
+          const cls = taskMatch ? ' class="task-list"' : '';
+          parts.push(`<${tag}${cls}>`);
+          stack.push({ indent, tag, liOpen: false });
+        }
+      }
+    }
+
+    const current = stack[stack.length - 1];
+    parts.push(liHtml);
+    current.liOpen = true;
+    i += 1;
+  }
+
+  while (stack.length > 0) {
+    const popped = stack.pop()!;
+    if (popped.liOpen) parts.push('</li>');
+    parts.push(`</${popped.tag}>`);
+  }
+
+  return { html: parts.join(''), nextIndex: i };
+}
+
+function renderBlocks(
+  text: string,
+  inlineCodeRaw: string[],
+  imageBaseUrl?: string
+): string {
   const lines = text.split('\n');
   const htmlParts: string[] = [];
+  const usedHeadingIds = new Map<string, number>();
   let i = 0;
 
   while (i < lines.length) {
@@ -93,11 +316,22 @@ function renderBlocks(text: string): string {
       continue;
     }
 
-    // Headings h1-h4
+    // Headings h1-h6 with deterministic anchor IDs
     const headingMatch = trimmed.match(HEADING_RE);
     if (headingMatch) {
       const level = headingMatch[1].length;
-      htmlParts.push(`<h${level}>${formatInline(headingMatch[2].trim())}</h${level}>`);
+      const rawContent = headingMatch[2].trim();
+      const restoredForSlug = rawContent.replace(
+        /@@INLINECODE_(\d+)@@/g,
+        (_m, idxStr: string) => inlineCodeRaw[Number(idxStr)] ?? ''
+      );
+      const plainHeading = stripInlineSyntaxForPlainText(
+        unescapeBasicEntities(restoredForSlug)
+      );
+      const id = slugifyHeading(plainHeading, usedHeadingIds);
+      htmlParts.push(
+        `<h${level} id="${escapeAttr(id)}">${formatInline(rawContent, imageBaseUrl)}</h${level}>`
+      );
       i += 1;
       continue;
     }
@@ -118,7 +352,7 @@ function renderBlocks(text: string): string {
         .map((cell, idx) => {
           const align = alignments[idx] || 'left';
           const style = align !== 'left' ? ` style="text-align:${align}"` : '';
-          return `<th${style}>${formatInline(cell)}</th>`;
+          return `<th${style}>${formatInline(cell, imageBaseUrl)}</th>`;
         })
         .join('');
       const tbodyHtml = rows
@@ -127,7 +361,7 @@ function renderBlocks(text: string): string {
             .map((_, idx) => {
               const align = alignments[idx] || 'left';
               const style = align !== 'left' ? ` style="text-align:${align}"` : '';
-              return `<td${style}>${formatInline(row[idx] ?? '')}</td>`;
+              return `<td${style}>${formatInline(row[idx] ?? '', imageBaseUrl)}</td>`;
             })
             .join('');
           return `<tr>${tds}</tr>`;
@@ -143,36 +377,18 @@ function renderBlocks(text: string): string {
       while (i < lines.length) {
         const m = lines[i].match(BLOCKQUOTE_RE);
         if (!m) break;
-        quoteLines.push(formatInline(m[1]));
+        quoteLines.push(formatInline(m[1], imageBaseUrl));
         i += 1;
       }
       htmlParts.push(`<blockquote>${quoteLines.join('<br>')}</blockquote>`);
       continue;
     }
 
-    // Unordered list
-    if (UL_RE.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length) {
-        const m = lines[i].match(UL_RE);
-        if (!m) break;
-        items.push(`<li>${formatInline(m[1])}</li>`);
-        i += 1;
-      }
-      htmlParts.push(`<ul>${items.join('')}</ul>`);
-      continue;
-    }
-
-    // Ordered list
-    if (OL_RE.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length) {
-        const m = lines[i].match(OL_RE);
-        if (!m) break;
-        items.push(`<li>${formatInline(m[1])}</li>`);
-        i += 1;
-      }
-      htmlParts.push(`<ol>${items.join('')}</ol>`);
+    // Lists (nested ul/ol + task lists)
+    if (LIST_ITEM_RE.test(line)) {
+      const { html, nextIndex } = renderListBlock(lines, i, imageBaseUrl);
+      htmlParts.push(html);
+      i = nextIndex;
       continue;
     }
 
@@ -187,13 +403,12 @@ function renderBlocks(text: string): string {
         HR_RE.test(curTrim) ||
         HEADING_RE.test(curTrim) ||
         BLOCKQUOTE_RE.test(cur) ||
-        UL_RE.test(cur) ||
-        OL_RE.test(cur) ||
+        LIST_ITEM_RE.test(cur) ||
         (curTrim.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
       ) {
         break;
       }
-      paraLines.push(formatInline(cur));
+      paraLines.push(formatInline(cur, imageBaseUrl));
       i += 1;
     }
     if (paraLines.length > 0) {
@@ -204,7 +419,7 @@ function renderBlocks(text: string): string {
   return htmlParts.join('');
 }
 
-function renderCore(input: string, options?: { enableMentions?: boolean; botNames?: string[] }): string {
+function renderCore(input: string, options?: RenderMarkdownOptions): string {
   if (!input) return '';
 
   // Normalize CRLF -> LF
@@ -224,8 +439,10 @@ function renderCore(input: string, options?: { enableMentions?: boolean; botName
 
   // 2. Protect inline code BEFORE escaping and before bold/italic/strikethrough/mentions
   const inlineCodes: string[] = [];
+  const inlineCodeRaw: string[] = [];
   text = text.replace(/`([^`\n]+)`/g, (_m, code: string) => {
     const idx = inlineCodes.length;
+    inlineCodeRaw.push(code);
     inlineCodes.push(`<code>${escapeHtml(code)}</code>`);
     return `@@INLINECODE_${idx}@@`;
   });
@@ -272,7 +489,7 @@ function renderCore(input: string, options?: { enableMentions?: boolean; botName
   }
 
   // 5. Render blocks and inline formatting
-  let html = renderBlocks(text);
+  let html = renderBlocks(text, inlineCodeRaw, options?.imageBaseUrl);
 
   // 6. Restore placeholders (use callback to avoid $-replacement issues)
   mentionPlaceholders.forEach((pill, idx) => {
@@ -288,8 +505,66 @@ function renderCore(input: string, options?: { enableMentions?: boolean; botName
   return html;
 }
 
-export function renderMarkdown(input: string): string {
-  return renderCore(input);
+export function extractMarkdownHeadings(input: string): MarkdownHeading[] {
+  if (!input) return [];
+  const normalized = input.replace(/\r\n/g, '\n');
+  // Strip fenced code blocks so `#` comments inside code are never treated as headings
+  const withoutFences = normalized.replace(/```[\w.+-]*[ \t]*\n[\s\S]*?```/g, '\n');
+  const lines = withoutFences.split('\n');
+  const usedIds = new Map<string, number>();
+  const headings: MarkdownHeading[] = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const match = trimmed.match(HEADING_RE);
+    if (!match) continue;
+    const level = match[1].length;
+    const plain = stripInlineSyntaxForPlainText(match[2].trim());
+    if (!plain) continue;
+    const id = slugifyHeading(plain, usedIds);
+    headings.push({ id, level, text: plain });
+  }
+
+  return headings;
+}
+
+export function handleMarkdownClickEvent(
+  e: MouseEvent,
+  handlers: MarkdownClickHandlers
+): boolean {
+  const target = e.target as HTMLElement | null;
+  if (!target) return false;
+
+  const copyBtn = target.closest<HTMLButtonElement>('.code-copy-btn');
+  if (copyBtn) {
+    e.stopPropagation();
+    handlers.onCopyCode?.(copyBtn.dataset.code ?? '');
+    return true;
+  }
+
+  const link = target.closest<HTMLAnchorElement>('a[href]');
+  if (link) {
+    const href = link.getAttribute('href') || '';
+    if (href.startsWith('#')) {
+      e.preventDefault();
+      e.stopPropagation();
+      handlers.onAnchor?.(href.slice(1));
+      return true;
+    }
+    if (/^https?:\/\//i.test(href)) {
+      e.preventDefault();
+      e.stopPropagation();
+      const openExternal = Boolean(e.metaKey || e.ctrlKey);
+      handlers.onOpenUrl?.(href, openExternal);
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function renderMarkdown(input: string, options?: { imageBaseUrl?: string }): string {
+  return renderCore(input, { imageBaseUrl: options?.imageBaseUrl });
 }
 
 export function renderThreadMarkdown(raw: string, botNames?: string[]): string {

@@ -1,10 +1,11 @@
+use crate::artifacts;
 use crate::computer;
 use crate::db::Database;
 use crate::integrations;
 use crate::macos;
 use crate::models::{
-    AppSettings, Attachment, Bot, CardOption, InteractiveCard, MacQueryReq, Message, Skill, Thread,
-    ThreadMessage, UpdateBotReq,
+    AppSettings, Artifact, Attachment, Bot, CardOption, CreateArtifactReq, InteractiveCard,
+    MacQueryReq, Message, Skill, Thread, ThreadMessage, UpdateBotReq,
 };
 use crate::orchestrator;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -14,7 +15,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -173,26 +174,91 @@ pub fn build_onboarding_greeting(bot: &Bot, user_name: &str) -> (String, Interac
 }
 
 pub fn resolve_effective_provider_model(bot: &Bot, settings: &AppSettings) -> (String, String) {
-    let provider = bot
+    let settings_provider = settings.provider.trim();
+    let bot_provider = bot
         .provider
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| settings.provider.trim())
-        .to_string();
-    let model = bot
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if provider == settings.provider.trim() {
-                settings.model.trim()
-            } else {
-                ""
-            }
-        })
-        .to_string();
+        .filter(|s| !(*s == "antigravity" && settings.agent_engine == "claude"))
+        .filter(|s| !(*s == "claude_code" && settings.agent_engine == "antigravity"));
+
+    let raw_provider = bot_provider.unwrap_or(settings_provider);
+    let provider = if raw_provider == "antigravity" && settings.agent_engine == "claude" {
+        "claude_code".to_string()
+    } else if settings.agent_engine == "antigravity"
+        && matches!(raw_provider, "" | "local_smart" | "claude_code" | "antigravity")
+    {
+        "antigravity".to_string()
+    } else {
+        raw_provider.to_string()
+    };
+
+    let model = if provider == "claude_code" || provider == "anthropic" {
+        bot.claude_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                bot.model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && integrations::is_valid_claude_model(s))
+            })
+            .or_else(|| {
+                let cm = settings.claude_model.trim();
+                if !cm.is_empty() {
+                    Some(cm)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                let sm = settings.model.trim();
+                if !sm.is_empty() && integrations::is_valid_claude_model(sm) {
+                    Some(sm)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or("sonnet")
+            .to_string()
+    } else if provider == "antigravity" {
+        bot.antigravity_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let am = settings.antigravity_model.trim();
+                if !am.is_empty() {
+                    Some(am)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                bot.model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("")
+            .to_string()
+    } else {
+        bot.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if provider == settings_provider {
+                    settings.model.trim()
+                } else {
+                    ""
+                }
+            })
+            .to_string()
+    };
+
     (provider, model)
 }
 
@@ -262,6 +328,7 @@ pub(crate) fn resolve_system_prompt(
     if !active_skills.is_empty() {
         parts.push(format!("Active skills:\n{}", active_skills.join("\n")));
     }
+    parts.push(artifacts::ARTIFACT_PROMPT_HINT.to_string());
     parts.join("\n\n")
 }
 
@@ -715,13 +782,48 @@ fn format_thread_prompt(thread: &Thread, history: &[ThreadMessage], bot_name: &s
 }
 
 // ============================================================================
-// Tool Calling Support (run_computer_command, query_macos_app)
+// Tool Calling Support (run_computer_command, query_macos_app, open_website, create_artifact)
 // ============================================================================
+
+#[derive(Clone)]
+pub struct ArtifactToolHook {
+    pub scope_type: String,
+    pub scope_id: Option<String>,
+    pub artifact_tx: Option<mpsc::Sender<(Artifact, bool)>>,
+    pub created_artifact_ids: Arc<Mutex<Vec<String>>>,
+}
+
+impl ArtifactToolHook {
+    pub fn new(
+        scope_type: impl Into<String>,
+        scope_id: Option<String>,
+        artifact_tx: Option<mpsc::Sender<(Artifact, bool)>>,
+    ) -> Self {
+        Self {
+            scope_type: scope_type.into(),
+            scope_id,
+            artifact_tx,
+            created_artifact_ids: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn take_created_ids(&self) -> Vec<String> {
+        self.created_artifact_ids
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+}
 
 struct ToolContext {
     db: Database,
     bot: Bot,
     settings: AppSettings,
+    working_dir_override: Option<String>,
+    scope_type: String,
+    scope_id: Option<String>,
+    artifact_tx: Option<mpsc::Sender<(Artifact, bool)>>,
+    created_artifact_ids: Arc<Mutex<Vec<String>>>,
 }
 
 fn openai_tool_definitions() -> Value {
@@ -754,6 +856,46 @@ fn openai_tool_definitions() -> Value {
                     "required": ["app"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "open_website",
+                "description": "Open a website URL (http:// or https://) or a local static site directory (containing index.html) inside the user's in-app Viewer pane.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Short display title for the viewer tab" },
+                        "url": { "type": "string", "description": "External or localhost http:// or https:// URL to open" },
+                        "path": { "type": "string", "description": "Relative or absolute path to a local static site directory (or index.html) inside the workspace" },
+                        "auto_open": { "type": "boolean", "description": "Whether to open the viewer pane immediately (default true)" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "create_artifact",
+                "description": "Create and display an artifact (markdown spec, design doc, HTML/SVG interactive preview, code/JSON/text document, or workspace file) in the user's in-app Viewer pane.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Display title for the artifact" },
+                        "kind": {
+                            "type": "string",
+                            "enum": ["markdown", "html", "svg", "code", "json", "text", "website", "file"],
+                            "description": "Artifact type (e.g. markdown for specs, html/svg for live previews, code/json for source files)"
+                        },
+                        "content": { "type": "string", "description": "Inline text/markdown/HTML/SVG/code content for the artifact" },
+                        "path": { "type": "string", "description": "Workspace file or directory path to open as a live file-backed artifact" },
+                        "url": { "type": "string", "description": "Optional http:// or https:// URL when kind is website" },
+                        "language": { "type": "string", "description": "Optional syntax language (e.g. typescript, rust, json)" },
+                        "auto_open": { "type": "boolean", "description": "Whether to open the viewer pane immediately (default true)" }
+                    },
+                    "required": ["title"]
+                }
+            }
         }
     ])
 }
@@ -782,6 +924,40 @@ fn anthropic_tool_definitions() -> Value {
                 },
                 "required": ["app"]
             }
+        },
+        {
+            "name": "open_website",
+            "description": "Open a website URL (http:// or https://) or a local static site directory (containing index.html) inside the user's in-app Viewer pane.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Short display title for the viewer tab" },
+                    "url": { "type": "string", "description": "External or localhost http:// or https:// URL to open" },
+                    "path": { "type": "string", "description": "Relative or absolute path to a local static site directory (or index.html) inside the workspace" },
+                    "auto_open": { "type": "boolean", "description": "Whether to open the viewer pane immediately (default true)" }
+                }
+            }
+        },
+        {
+            "name": "create_artifact",
+            "description": "Create and display an artifact (markdown spec, design doc, HTML/SVG interactive preview, code/JSON/text document, or workspace file) in the user's in-app Viewer pane.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Display title for the artifact" },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["markdown", "html", "svg", "code", "json", "text", "website", "file"],
+                        "description": "Artifact type (e.g. markdown for specs, html/svg for live previews, code/json for source files)"
+                    },
+                    "content": { "type": "string", "description": "Inline text/markdown/HTML/SVG/code content for the artifact" },
+                    "path": { "type": "string", "description": "Workspace file or directory path to open as a live file-backed artifact" },
+                    "url": { "type": "string", "description": "Optional http:// or https:// URL when kind is website" },
+                    "language": { "type": "string", "description": "Optional syntax language (e.g. typescript, rust, json)" },
+                    "auto_open": { "type": "boolean", "description": "Whether to open the viewer pane immediately (default true)" }
+                },
+                "required": ["title"]
+            }
         }
     ])
 }
@@ -800,7 +976,11 @@ async fn execute_tool_call(ctx: &ToolContext, name: &str, args: &Value) -> Strin
                 })
                 .to_string();
             }
-            let cwd = computer::resolve_working_dir(None, &ctx.bot, &ctx.settings);
+            let cwd = computer::resolve_working_dir(
+                ctx.working_dir_override.as_deref(),
+                &ctx.bot,
+                &ctx.settings,
+            );
             let cwd_str = cwd.to_string_lossy().to_string();
 
             if ctx.settings.execution_mode == "Auto-approve safe tasks"
@@ -853,6 +1033,133 @@ async fn execute_tool_call(ctx: &ToolContext, name: &str, args: &Value) -> Strin
             let resp = macos::query_mac_app(&ctx.db, &ctx.settings, MacQueryReq { app, query }).await;
             serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_string())
         }
+        "open_website" | "create_artifact" => {
+            let url = args["url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let path = args["path"]
+                .as_str()
+                .or_else(|| args["file_path"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let content = args["content"].as_str().map(str::to_string);
+            let language = args["language"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let auto_open = args["auto_open"].as_bool().unwrap_or(true);
+
+            let title = args["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    path.as_deref().and_then(|p| {
+                        Path::new(p)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string)
+                    })
+                })
+                .or_else(|| url.clone())
+                .unwrap_or_else(|| {
+                    if name == "open_website" {
+                        "Website".to_string()
+                    } else {
+                        "Artifact".to_string()
+                    }
+                });
+
+            let (source_type, kind) = if let Some(_) = url {
+                (
+                    "url".to_string(),
+                    args["kind"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("website")
+                        .to_string(),
+                )
+            } else if let Some(ref p) = path {
+                let default_kind = if name == "open_website" {
+                    "website".to_string()
+                } else {
+                    let (inferred, _) = artifacts::infer_kind_and_language(Path::new(p));
+                    inferred.to_string()
+                };
+                let kind = args["kind"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or(default_kind);
+                let source_type = if name == "open_website" || kind == "website" {
+                    "directory".to_string()
+                } else {
+                    "file".to_string()
+                };
+                (source_type, kind)
+            } else if content.is_some() {
+                (
+                    "inline".to_string(),
+                    args["kind"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("markdown")
+                        .to_string(),
+                )
+            } else {
+                return json!({
+                    "ok": false,
+                    "error": "Provide at least one of `url`, `path`, or `content`."
+                })
+                .to_string();
+            };
+
+            let req = CreateArtifactReq {
+                scope_type: ctx.scope_type.clone(),
+                scope_id: ctx.scope_id.clone(),
+                message_id: None,
+                created_by_bot_id: Some(ctx.bot.id.clone()),
+                title,
+                kind,
+                source_type,
+                url,
+                file_path: path,
+                content,
+                language,
+                pinned: false,
+            };
+
+            match artifacts::create_validated_artifact(&ctx.db, req) {
+                Ok(mut art) => {
+                    let _ = artifacts::hydrate_artifact_content(&ctx.db, &mut art);
+                    if let Ok(mut ids) = ctx.created_artifact_ids.lock() {
+                        ids.push(art.id.clone());
+                    }
+                    if let Some(ref tx) = ctx.artifact_tx {
+                        let _ = tx.send((art.clone(), auto_open)).await;
+                    }
+                    json!({
+                        "ok": true,
+                        "artifact_id": art.id,
+                        "title": art.title,
+                        "kind": art.kind,
+                        "source_type": art.source_type,
+                        "url": art.url,
+                        "preview_url": art.preview_url
+                    })
+                    .to_string()
+                }
+                Err((_status, err)) => json!({ "ok": false, "error": err }).to_string(),
+            }
+        }
         other => json!({ "ok": false, "error": format!("Unknown tool: {other}") }).to_string(),
     }
 }
@@ -869,6 +1176,7 @@ pub fn stream_reply_with_context(
     extra_system_context: Option<String>,
     workspace_bots: Vec<Bot>,
     db: Option<Database>,
+    artifact_hook: Option<ArtifactToolHook>,
 ) -> mpsc::Receiver<Result<String, String>> {
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
@@ -878,10 +1186,31 @@ pub fn stream_reply_with_context(
         let sys = resolve_system_prompt(&bot, &skills, &settings, extra_system_context.as_deref());
         let turns = build_dm_turns(&history);
         let attachments_dir = db.as_ref().map(|d| d.attachments_dir.clone());
-        let tool_ctx = db.map(|d| ToolContext {
-            db: d,
-            bot: bot.clone(),
-            settings: settings.clone(),
+        let tool_ctx = db.map(|d| {
+            let (scope_type, scope_id, artifact_tx, created_artifact_ids) = match artifact_hook {
+                Some(h) => (
+                    h.scope_type,
+                    h.scope_id,
+                    h.artifact_tx,
+                    h.created_artifact_ids,
+                ),
+                None => (
+                    "bot".to_string(),
+                    Some(bot.id.clone()),
+                    None,
+                    Arc::new(Mutex::new(Vec::new())),
+                ),
+            };
+            ToolContext {
+                db: d,
+                bot: bot.clone(),
+                settings: settings.clone(),
+                working_dir_override: None,
+                scope_type,
+                scope_id,
+                artifact_tx,
+                created_artifact_ids,
+            }
         });
 
         let result = match provider.as_str() {
@@ -897,10 +1226,19 @@ pub fn stream_reply_with_context(
                 )
                 .await
             }
-            "antigravity" => Err(
-                "Legacy Antigravity DM/orchestrated execution has been removed for §6 compliance. Use New Thread → Antigravity Swarm (ACP) for Antigravity, or switch this bot to Claude Code / an API provider."
-                    .to_string(),
-            ),
+            "antigravity" => {
+                let prompt = format_dm_prompt(&history);
+                let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
+                integrations::stream_antigravity_acp(
+                    &sys,
+                    &prompt,
+                    model_opt,
+                    bot.working_dir.as_deref(),
+                    &settings,
+                    &tx,
+                )
+                .await
+            }
             "xai" => {
                 if api_key.is_empty() {
                     Err("No API key configured for xAI. Add one in Settings → AI Models.".to_string())
@@ -994,6 +1332,7 @@ pub fn stream_thread_reply(
     settings: AppSettings,
     workspace_context: Option<String>,
     db: Option<Database>,
+    artifact_hook: Option<ArtifactToolHook>,
 ) -> mpsc::Receiver<Result<String, String>> {
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
@@ -1009,10 +1348,50 @@ pub fn stream_thread_reply(
         );
         let turns = build_thread_turns(&history, &bot.id);
         let attachments_dir = db.as_ref().map(|d| d.attachments_dir.clone());
-        let tool_ctx = db.map(|d| ToolContext {
-            db: d,
-            bot: bot.clone(),
-            settings: settings.clone(),
+        let effective_working_dir: Option<String> = thread
+            .acp_working_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+            .map(str::to_string)
+            .or_else(|| {
+                thread
+                    .projects
+                    .iter()
+                    .map(|p| p.path.trim())
+                    .find(|s| !s.is_empty() && Path::new(s).is_dir())
+                    .map(str::to_string)
+            })
+            .or_else(|| bot.working_dir.clone());
+        let tool_ctx = db.map(|d| {
+            let root_id = thread
+                .parent_thread_id
+                .clone()
+                .unwrap_or_else(|| thread.id.clone());
+            let (scope_type, scope_id, artifact_tx, created_artifact_ids) = match artifact_hook {
+                Some(h) => (
+                    h.scope_type,
+                    h.scope_id,
+                    h.artifact_tx,
+                    h.created_artifact_ids,
+                ),
+                None => (
+                    "thread".to_string(),
+                    Some(root_id),
+                    None,
+                    Arc::new(Mutex::new(Vec::new())),
+                ),
+            };
+            ToolContext {
+                db: d,
+                bot: bot.clone(),
+                settings: settings.clone(),
+                working_dir_override: effective_working_dir.clone(),
+                scope_type,
+                scope_id,
+                artifact_tx,
+                created_artifact_ids,
+            }
         });
 
         let result = match provider.as_str() {
@@ -1022,16 +1401,25 @@ pub fn stream_thread_reply(
                     &sys,
                     &prompt,
                     Some(model.as_str()),
-                    bot.working_dir.as_deref(),
+                    effective_working_dir.as_deref(),
                     &settings,
                     &tx,
                 )
                 .await
             }
-            "antigravity" => Err(
-                "Legacy Antigravity DM/orchestrated execution has been removed for §6 compliance. Use New Thread → Antigravity Swarm (ACP) for Antigravity, or switch this bot to Claude Code / an API provider."
-                    .to_string(),
-            ),
+            "antigravity" => {
+                let prompt = format_thread_prompt(&thread, &history, &bot.name);
+                let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
+                integrations::stream_antigravity_acp(
+                    &sys,
+                    &prompt,
+                    model_opt,
+                    effective_working_dir.as_deref(),
+                    &settings,
+                    &tx,
+                )
+                .await
+            }
             "xai" => {
                 if api_key.is_empty() {
                     Err("No API key configured for xAI. Add one in Settings → AI Models.".to_string())
@@ -1132,6 +1520,7 @@ pub async fn generate_complete_reply_with_context(
         extra_system_context,
         workspace_bots,
         db,
+        None,
     );
     let mut full = String::new();
     while let Some(chunk) = rx.recv().await {
@@ -1871,6 +2260,153 @@ mod tests {
         assert_eq!(
             effective_base_url_for("anthropic", &settings),
             "https://proxy.anthropic.local"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_open_website_and_create_artifact_tools() {
+        let db = Database::open_in_memory().unwrap();
+        let bot = db
+            .create_bot(crate::models::CreateBotReq {
+                name: "Tool Bot".into(),
+                shape: "hexagon".into(),
+                color: "#1884fc".into(),
+                description: String::new(),
+                system_prompt: String::new(),
+                role: None,
+                provider: None,
+                model: None,
+                working_dir: None,
+                claude_model: None,
+                antigravity_model: None,
+            })
+            .unwrap();
+        let (art_tx, mut art_rx) = mpsc::channel(8);
+        let hook = ArtifactToolHook::new("bot", Some(bot.id.clone()), Some(art_tx));
+        let ctx = ToolContext {
+            db: db.clone(),
+            bot: bot.clone(),
+            settings: AppSettings::default(),
+            working_dir_override: None,
+            scope_type: hook.scope_type.clone(),
+            scope_id: hook.scope_id.clone(),
+            artifact_tx: hook.artifact_tx.clone(),
+            created_artifact_ids: hook.created_artifact_ids.clone(),
+        };
+
+        // 1. open_website rejects javascript:
+        let bad = execute_tool_call(
+            &ctx,
+            "open_website",
+            &json!({ "title": "Bad", "url": "javascript:alert(1)" }),
+        )
+        .await;
+        let bad_v: Value = serde_json::from_str(&bad).unwrap();
+        assert_eq!(bad_v["ok"], false);
+
+        // 2. open_website succeeds for https://
+        let ok_web = execute_tool_call(
+            &ctx,
+            "open_website",
+            &json!({ "title": "Rust Docs", "url": "https://doc.rust-lang.org" }),
+        )
+        .await;
+        let ok_web_v: Value = serde_json::from_str(&ok_web).unwrap();
+        assert_eq!(ok_web_v["ok"], true);
+        let (emitted_web, auto_open) = art_rx.recv().await.unwrap();
+        assert_eq!(emitted_web.kind, "website");
+        assert!(auto_open);
+
+        // 3. create_artifact creates inline markdown spec
+        let ok_spec = execute_tool_call(
+            &ctx,
+            "create_artifact",
+            &json!({
+                "title": "Auth Spec",
+                "kind": "markdown",
+                "content": "# Auth\n\nUse JWTs.",
+                "auto_open": false
+            }),
+        )
+        .await;
+        let ok_spec_v: Value = serde_json::from_str(&ok_spec).unwrap();
+        assert_eq!(ok_spec_v["ok"], true);
+        let (emitted_spec, spec_auto) = art_rx.recv().await.unwrap();
+        assert_eq!(emitted_spec.title, "Auth Spec");
+        assert!(!spec_auto);
+        assert_eq!(hook.take_created_ids().len(), 2);
+    }
+
+    #[test]
+    fn test_resolve_effective_provider_model_uses_claude_defaults_and_overrides() {
+        let mut settings = AppSettings::default();
+        settings.agent_engine = "claude".into();
+        settings.provider = "claude_code".into();
+        settings.claude_model = "opus".into();
+        settings.model = "grok-3-mini".into();
+
+        let mut bot = Bot {
+            id: "bot-1".into(),
+            name: "Builder".into(),
+            shape: "hexagon".into(),
+            color: "#f9670e".into(),
+            description: String::new(),
+            system_prompt: String::new(),
+            is_private: true,
+            pinned: false,
+            section: None,
+            hidden: false,
+            unread_count: 0,
+            voice: String::new(),
+            voice_speed: String::new(),
+            language: String::new(),
+            computer_status: "asleep".into(),
+            last_message_preview: String::new(),
+            last_message_at: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            role: "specialist".into(),
+            provider: None,
+            model: None,
+            working_dir: None,
+            claude_model: None,
+            antigravity_model: Some("gemini-4-neon-high".into()),
+        };
+
+        // Inherits global claude_model when bot has no Claude override
+        assert_eq!(
+            resolve_effective_provider_model(&bot, &settings),
+            ("claude_code".to_string(), "opus".to_string())
+        );
+
+        // Explicit bot.claude_model overrides global claude_model
+        bot.claude_model = Some("haiku".into());
+        assert_eq!(
+            resolve_effective_provider_model(&bot, &settings),
+            ("claude_code".to_string(), "haiku".to_string())
+        );
+
+        // Legacy bot.provider == "antigravity" is ignored when global engine is claude
+        bot.provider = Some("antigravity".into());
+        bot.claude_model = None;
+        assert_eq!(
+            resolve_effective_provider_model(&bot, &settings),
+            ("claude_code".to_string(), "opus".to_string())
+        );
+
+        // Switching global engine to antigravity routes to antigravity ACP & uses antigravity_model
+        settings.agent_engine = "antigravity".into();
+        settings.antigravity_model = "flash".into();
+        bot.provider = Some("claude_code".into());
+        bot.antigravity_model = None;
+        assert_eq!(
+            resolve_effective_provider_model(&bot, &settings),
+            ("antigravity".to_string(), "flash".to_string())
+        );
+        bot.antigravity_model = Some("gemini-4-neon-high".into());
+        assert_eq!(
+            resolve_effective_provider_model(&bot, &settings),
+            ("antigravity".to_string(), "gemini-4-neon-high".to_string())
         );
     }
 }

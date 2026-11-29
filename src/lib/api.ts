@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  Artifact,
   Attachment,
   Bot,
   BotMember,
@@ -7,6 +8,7 @@ import type {
   ComputerLog,
   ComputerStateResponse,
   Connector,
+  CreateArtifactRequest,
   IntegrationCheck,
   IntegrationsModelsResponse,
   IntegrationsStatusResponse,
@@ -14,6 +16,7 @@ import type {
   MacAppStatus,
   MacQueryResponse,
   Message,
+  Project,
   Routine,
   SearchResults,
   Skill,
@@ -23,8 +26,10 @@ import type {
   Thread,
   ThreadDecision,
   ThreadMessage,
+  UpdateArtifactRequest,
   UpdatesResponse,
-  VaultEntry
+  VaultEntry,
+  WorkspaceFilesResponse
 } from './types';
 
 let baseUrl = 'http://127.0.0.1:47821';
@@ -54,6 +59,24 @@ export function resolveAttachmentUrl(url: string): string {
   if (!authToken) return full;
   const sep = full.includes('?') ? '&' : '?';
   return `${full}${sep}token=${encodeURIComponent(authToken)}`;
+}
+
+/**
+ * Resolve a `/preview/{preview_token}` path (or raw token) against the backend origin.
+ * SECURITY: NEVER append `CLANKERS_AUTH_TOKEN` (`?token=`) to `/preview/` URLs —
+ * preview routes authenticate solely via their per-artifact `preview_token`.
+ */
+export function resolvePreviewUrl(previewPathOrToken: string | null | undefined): string | null {
+  if (!previewPathOrToken) return null;
+  const trimmed = previewPathOrToken.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    return trimmed;
+  }
+  const path = trimmed.startsWith('/preview/')
+    ? trimmed
+    : `/preview/${encodeURIComponent(trimmed)}`;
+  return `${baseUrl.replace(/\/+$/, '')}${path}`;
 }
 
 function buildAuthHeaders(extra?: HeadersInit): Record<string, string> {
@@ -136,6 +159,8 @@ export const api = {
     provider?: string | null;
     model?: string | null;
     working_dir?: string | null;
+    claude_model?: string | null;
+    antigravity_model?: string | null;
     is_private?: boolean;
     section?: string | null;
   }) => jsonFetch<Bot>('/api/bots', { method: 'POST', body: JSON.stringify(body) }),
@@ -242,6 +267,7 @@ export const api = {
     topic?: string;
     participant_ids: string[];
     team_ids?: string[];
+    project_ids?: string[];
     created_by_bot_id?: string | null;
     origin_message_id?: string | null;
     initial_message?: string;
@@ -260,12 +286,42 @@ export const api = {
     jsonFetch<{ cancelled: boolean }>(`/api/threads/${threadId}/acp/cancel`, {
       method: 'POST'
     }),
+  listProjects: () => jsonFetch<Project[]>('/api/projects'),
+  createProject: (body: {
+    name: string;
+    description?: string;
+    path?: string | null;
+    color?: string;
+  }) => jsonFetch<Project>('/api/projects', { method: 'POST', body: JSON.stringify(body) }),
+  updateProject: (
+    id: string,
+    body: {
+      name?: string;
+      description?: string;
+      path?: string;
+      color?: string;
+    }
+  ) => jsonFetch<Project>(`/api/projects/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteProject: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
+  addThreadProject: (threadId: string, project_id: string) =>
+    jsonFetch<{ project: Project; thread: Thread }>(`/api/threads/${threadId}/projects`, {
+      method: 'POST',
+      body: JSON.stringify({ project_id })
+    }),
+  removeThreadProject: (threadId: string, projectId: string) =>
+    jsonFetch<{ thread: Thread }>(`/api/threads/${threadId}/projects/${projectId}`, {
+      method: 'DELETE'
+    }),
   listTeams: () => jsonFetch<Team[]>('/api/teams'),
   createTeam: (body: {
     name: string;
     description?: string;
     color?: string;
     bot_ids?: string[];
+    project_ids?: string[];
+    workspace_path?: string | null;
+    auto_create_workspace?: boolean;
   }) => jsonFetch<Team>('/api/teams', { method: 'POST', body: JSON.stringify(body) }),
   updateTeam: (
     id: string,
@@ -274,6 +330,7 @@ export const api = {
       description?: string;
       color?: string;
       bot_ids?: string[];
+      project_ids?: string[];
     }
   ) => jsonFetch<Team>(`/api/teams/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteTeam: (id: string) =>
@@ -470,6 +527,58 @@ export const api = {
     jsonFetch<UpdatesResponse>(
       since ? `/api/events/updates?since=${encodeURIComponent(since)}` : '/api/events/updates'
     ),
+
+  // ---- Artifacts & Workspace Files ----
+
+  listArtifacts: (scopeType?: string, scopeId?: string | null) => {
+    const params = new URLSearchParams();
+    if (scopeType) params.set('scope_type', scopeType);
+    if (scopeId) params.set('scope_id', scopeId);
+    const qs = params.toString();
+    return jsonFetch<Artifact[]>(qs ? `/api/artifacts?${qs}` : '/api/artifacts');
+  },
+  createArtifact: (body: CreateArtifactRequest) =>
+    jsonFetch<Artifact>('/api/artifacts', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  getArtifact: (id: string) => jsonFetch<Artifact>(`/api/artifacts/${encodeURIComponent(id)}`),
+  updateArtifact: (id: string, body: UpdateArtifactRequest) =>
+    jsonFetch<Artifact>(`/api/artifacts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body)
+    }),
+  deleteArtifact: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/artifacts/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    }),
+  listWorkspaceFiles: (params: {
+    scope_type?: string;
+    scope_id?: string | null;
+    root?: string | null;
+    subpath?: string | null;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.scope_type) qs.set('scope_type', params.scope_type);
+    if (params.scope_id) qs.set('scope_id', params.scope_id);
+    if (params.root) qs.set('root', params.root);
+    if (params.subpath) qs.set('subpath', params.subpath);
+    const q = qs.toString();
+    return jsonFetch<WorkspaceFilesResponse>(
+      q ? `/api/workspace/files?${q}` : '/api/workspace/files'
+    );
+  },
+  async fetchAttachmentText(url: string): Promise<string> {
+    const full =
+      url.startsWith('http://') || url.startsWith('https://') ? url : `${baseUrl}${url}`;
+    const headers: Record<string, string> = {};
+    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+    const res = await fetch(full, { headers });
+    if (!res.ok) {
+      throw new Error(await parseErrorResponse(res));
+    }
+    return res.text();
+  },
 
   async streamSse(
     path: string,

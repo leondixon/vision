@@ -1,3 +1,4 @@
+use crate::artifacts;
 use crate::computer;
 use crate::db::Database;
 use crate::integrations;
@@ -47,6 +48,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots/{id}", get(get_bot).patch(update_bot).delete(delete_bot))
         .route("/api/teams", get(list_teams).post(create_team))
         .route("/api/teams/{id}", get(get_team).patch(update_team).delete(delete_team))
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route("/api/projects/{id}", get(get_project).patch(update_project).delete(delete_project))
         .route("/api/bots/{id}/messages", get(list_messages).delete(clear_bot_messages))
         .route("/api/bots/{id}/messages/stream", post(stream_message))
         .route("/api/bots/{id}/messages/regenerate/stream", post(regenerate_message_stream))
@@ -114,6 +117,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/decisions/{id}/sub-chat", post(open_decision_sub_chat))
         .route("/api/threads/{id}/participants", post(add_thread_participant))
         .route("/api/threads/{id}/participants/{bot_id}", delete(remove_thread_participant))
+        .route("/api/threads/{id}/projects", post(add_thread_project))
+        .route("/api/threads/{id}/projects/{project_id}", delete(remove_thread_project))
         .route("/api/threads/{id}/messages", get(list_thread_messages))
         .route("/api/threads/{id}/messages/stream", post(stream_thread_message))
         .route(
@@ -130,6 +135,17 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/thread-messages/{id}/reactions", post(toggle_thread_reaction))
         .route("/api/search", get(search))
+        .route("/api/artifacts", get(list_artifacts_route).post(create_artifact_route))
+        .route(
+            "/api/artifacts/{id}",
+            get(get_artifact_route)
+                .patch(update_artifact_route)
+                .delete(delete_artifact_route),
+        )
+        .route("/api/workspace/files", get(list_workspace_files_route))
+        .route("/preview/{token}", get(serve_preview_root))
+        .route("/preview/{token}/", get(serve_preview_dir_index))
+        .route("/preview/{token}/{*path}", get(serve_preview_subpath))
         .with_state(state)
 }
 
@@ -237,6 +253,78 @@ async fn delete_team(State(state): State<AppState>, Path(id): Path<String>) -> R
     match state.db.delete_team(&id) {
         Ok(true) => Json(json!({ "deleted": true })).into_response(),
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "Team not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn list_projects(State(state): State<AppState>) -> Response {
+    match state.db.list_projects() {
+        Ok(projects) => Json(projects).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn get_project(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.get_project(&id) {
+        Ok(Some(project)) => Json(project).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Project not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    Json(req): Json<CreateProjectReq>,
+) -> Response {
+    match state.db.create_project(req) {
+        Ok(project) => (StatusCode::CREATED, Json(project)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn update_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateProjectReq>,
+) -> Response {
+    match state.db.update_project(&id, req) {
+        Ok(Some(project)) => Json(project).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Project not found".into()),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_project(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.delete_project(&id) {
+        Ok(true) => Json(json!({ "deleted": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Project not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn add_thread_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<AddThreadProjectReq>,
+) -> Response {
+    match state.db.add_thread_project(&id, &req.project_id) {
+        Ok(Some((project, thread))) => Json(json!({
+            "project": project,
+            "thread": thread
+        }))
+        .into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn remove_thread_project(
+    State(state): State<AppState>,
+    Path((id, project_id)): Path<(String, String)>,
+) -> Response {
+    match state.db.remove_thread_project(&id, &project_id) {
+        Ok(Some(thread)) => Json(json!({ "thread": thread })).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -392,6 +480,7 @@ fn spawn_kickoff_specialist_replies(
                 settings.clone(),
                 ws_ctx,
                 Some(db.clone()),
+                None,
             );
             let mut full_text = String::new();
             let mut had_error = false;
@@ -466,6 +555,7 @@ async fn apply_chief_thread_plan(
             topic: Some(plan.topic.clone()),
             participant_ids: participant_ids.clone(),
             team_ids: Vec::new(),
+            project_ids: Vec::new(),
             created_by_bot_id: Some(bot.id.clone()),
             origin_message_id: origin_msg_id,
             initial_message: None,
@@ -641,6 +731,8 @@ async fn stream_message(
             .await;
         let _ = tx.send(send_ev(StreamEvent::Thinking {})).await;
 
+        let (art_tx, mut art_rx) = mpsc::channel::<(Artifact, bool)>(16);
+        let art_hook = llm::ArtifactToolHook::new("bot", Some(bot.id.clone()), Some(art_tx));
         let mut llm_rx = llm::stream_reply_with_context(
             bot.clone(),
             history,
@@ -649,41 +741,71 @@ async fn stream_message(
             extra_ctx,
             workspace_bots.clone(),
             Some(db.clone()),
+            Some(art_hook.clone()),
         );
         let mut full_text = String::new();
         let mut plan_filter = orchestrator::ThreadPlanStreamFilter::new();
-        while let Some(chunk) = llm_rx.recv().await {
-            match chunk {
-                Ok(delta) => {
-                    full_text.push_str(&delta);
-                    let visible = if is_chief {
-                        plan_filter.push(&delta)
-                    } else {
-                        delta
-                    };
-                    if !visible.is_empty()
-                        && tx
-                            .send(send_ev(StreamEvent::Delta { text: visible }))
-                            .await
-                            .is_err()
-                    {
-                        return;
+        let mut art_filter = artifacts::ArtifactBlockStreamFilter::new();
+        loop {
+            tokio::select! {
+                biased;
+                Some((art, auto_open)) = art_rx.recv() => {
+                    let _ = tx
+                        .send(send_ev(StreamEvent::ArtifactCreated {
+                            artifact: art,
+                            auto_open,
+                        }))
+                        .await;
+                }
+                chunk = llm_rx.recv() => {
+                    let Some(chunk) = chunk else { break; };
+                    match chunk {
+                        Ok(delta) => {
+                            full_text.push_str(&delta);
+                            let after_plan = if is_chief {
+                                plan_filter.push(&delta)
+                            } else {
+                                delta
+                            };
+                            let visible = art_filter.push(&after_plan);
+                            if !visible.is_empty()
+                                && tx
+                                    .send(send_ev(StreamEvent::Delta { text: visible }))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(send_ev(StreamEvent::Error { error: err })).await;
+                            return;
+                        }
                     }
                 }
-                Err(err) => {
-                    let _ = tx.send(send_ev(StreamEvent::Error { error: err })).await;
-                    return;
-                }
             }
         }
+        while let Ok((art, auto_open)) = art_rx.try_recv() {
+            let _ = tx
+                .send(send_ev(StreamEvent::ArtifactCreated {
+                    artifact: art,
+                    auto_open,
+                }))
+                .await;
+        }
+        let mut tail = String::new();
         if is_chief {
-            let tail = plan_filter.finish();
-            if !tail.is_empty() {
-                let _ = tx.send(send_ev(StreamEvent::Delta { text: tail })).await;
+            let plan_tail = plan_filter.finish();
+            if !plan_tail.is_empty() {
+                tail.push_str(&art_filter.push(&plan_tail));
             }
+        }
+        tail.push_str(&art_filter.finish());
+        if !tail.is_empty() {
+            let _ = tx.send(send_ev(StreamEvent::Delta { text: tail })).await;
         }
 
-        let (final_content, thread_ref) = if is_chief {
+        let (raw_final_content, thread_ref) = if is_chief {
             apply_chief_thread_plan(
                 &db,
                 &bot,
@@ -700,6 +822,17 @@ async fn stream_message(
             (full_text, None)
         };
 
+        let (cleaned_content, artifact_blocks) = artifacts::parse_artifact_blocks(&raw_final_content);
+        let final_content = if cleaned_content.trim().is_empty() {
+            if !artifact_blocks.is_empty() {
+                "Opened in Viewer.".to_string()
+            } else {
+                "Done.".to_string()
+            }
+        } else {
+            cleaned_content
+        };
+
         match db.insert_message_with_thread_ref(
             &bot.id,
             "assistant",
@@ -710,7 +843,31 @@ async fn stream_message(
             thread_ref,
             true,
         ) {
-            Ok(assistant_msg) => {
+            Ok(mut assistant_msg) => {
+                let tool_art_ids = art_hook.take_created_ids();
+                let mut attached = db
+                    .attach_artifacts_to_message(&tool_art_ids, &assistant_msg.id)
+                    .unwrap_or_default();
+                if !artifact_blocks.is_empty() {
+                    let persisted = artifacts::persist_parsed_artifact_blocks(
+                        &db,
+                        "bot",
+                        Some(&bot.id),
+                        Some(&assistant_msg.id),
+                        Some(&bot.id),
+                        &artifact_blocks,
+                    );
+                    for (art, auto_open) in persisted {
+                        attached.push(art.clone());
+                        let _ = tx
+                            .send(send_ev(StreamEvent::ArtifactCreated {
+                                artifact: art,
+                                auto_open,
+                            }))
+                            .await;
+                    }
+                }
+                assistant_msg.artifacts = attached;
                 if let Ok(Some(updated_bot)) = db.get_bot(&bot.id) {
                     let _ = tx
                         .send(send_ev(StreamEvent::Done {
@@ -1814,6 +1971,8 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
             provider: None,
             model: None,
             working_dir: None,
+            claude_model: None,
+            antigravity_model: None,
         };
         let prompt_msg = Message {
             id: "summarize-req".into(),
@@ -1834,6 +1993,7 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
             request_id: "summarize".into(),
             created_at: Utc::now().to_rfc3339(),
             thread_ref: None,
+            artifacts: vec![],
         };
         match llm::generate_complete_reply_with_context(
             summarizer_bot,
@@ -1879,6 +2039,19 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
         "thread": updated_thread
     }))
     .into_response()
+}
+
+fn working_bot_from_bot(bot: &Bot, activity: Option<String>) -> WorkingBot {
+    WorkingBot {
+        id: bot.id.clone(),
+        bot_id: Some(bot.id.clone()),
+        name: bot.name.clone(),
+        shape: bot.shape.clone(),
+        color: bot.color.clone(),
+        provider: bot.provider.clone(),
+        status: "working".to_string(),
+        activity,
+    }
 }
 
 async fn stream_thread_message(
@@ -1938,7 +2111,7 @@ async fn stream_thread_message(
 
         let mut thread = db.get_thread(&id).ok().flatten().unwrap_or(initial_thread);
 
-        if thread.execution_mode == "acp_swarm" {
+        if settings.agent_engine == "antigravity" {
             crate::acp_swarm::handle_thread_turn(
                 db.clone(),
                 acp_swarm_mgr.clone(),
@@ -2085,11 +2258,20 @@ async fn stream_thread_message(
                     bot_provider: responder.provider.clone(),
                 }))
                 .await;
+            let _ = tx
+                .send(send_ev(ThreadStreamEvent::WorkingBotsUpdated {
+                    thread_id: thread.id.clone(),
+                    bots: vec![working_bot_from_bot(&responder, None)],
+                }))
+                .await;
 
             let mut history = db.list_thread_messages(&thread.id).unwrap_or_default();
             history.extend(turn_transcript.iter().cloned());
             let skills = db.list_skills(&responder.id).unwrap_or_default();
             let ws_ctx = build_thread_bot_context(&db, &responder, &thread);
+            let (art_tx, mut art_rx) = mpsc::channel::<(Artifact, bool)>(16);
+            let art_hook =
+                llm::ArtifactToolHook::new("thread", Some(root_thread_id.clone()), Some(art_tx));
             let mut llm_rx = llm::stream_thread_reply(
                 responder.clone(),
                 thread.clone(),
@@ -2098,38 +2280,75 @@ async fn stream_thread_message(
                 settings.clone(),
                 ws_ctx,
                 Some(db.clone()),
+                Some(art_hook.clone()),
             );
 
             let mut full_text = String::new();
+            let mut art_filter = artifacts::ArtifactBlockStreamFilter::new();
             let mut had_error = false;
-            while let Some(chunk) = llm_rx.recv().await {
-                match chunk {
-                    Ok(delta) => {
-                        full_text.push_str(&delta);
-                        // In main threads, do not stream raw bot prose deltas to the chat
-                        if !is_main_thread {
-                            if tx
-                                .send(send_ev(ThreadStreamEvent::BotDelta {
-                                    bot_id: responder.id.clone(),
-                                    text: delta,
-                                }))
-                                .await
-                                .is_err()
-                            {
-                                return;
+            loop {
+                tokio::select! {
+                    biased;
+                    Some((art, auto_open)) = art_rx.recv() => {
+                        let _ = tx
+                            .send(send_ev(ThreadStreamEvent::ArtifactCreated {
+                                artifact: art,
+                                auto_open,
+                            }))
+                            .await;
+                    }
+                    chunk = llm_rx.recv() => {
+                        let Some(chunk) = chunk else { break; };
+                        match chunk {
+                            Ok(delta) => {
+                                full_text.push_str(&delta);
+                                // In main threads, do not stream raw bot prose deltas to the chat
+                                if !is_main_thread {
+                                    let visible = art_filter.push(&delta);
+                                    if !visible.is_empty()
+                                        && tx
+                                            .send(send_ev(ThreadStreamEvent::BotDelta {
+                                                bot_id: responder.id.clone(),
+                                                text: visible,
+                                            }))
+                                            .await
+                                            .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                had_error = true;
+                                let _ = tx
+                                    .send(send_ev(ThreadStreamEvent::Error {
+                                        bot_id: Some(responder.id.clone()),
+                                        error: err,
+                                    }))
+                                    .await;
+                                break;
                             }
                         }
                     }
-                    Err(err) => {
-                        had_error = true;
-                        let _ = tx
-                            .send(send_ev(ThreadStreamEvent::Error {
-                                bot_id: Some(responder.id.clone()),
-                                error: err,
-                            }))
-                            .await;
-                        break;
-                    }
+                }
+            }
+            while let Ok((art, auto_open)) = art_rx.try_recv() {
+                let _ = tx
+                    .send(send_ev(ThreadStreamEvent::ArtifactCreated {
+                        artifact: art,
+                        auto_open,
+                    }))
+                    .await;
+            }
+            if !is_main_thread && !had_error {
+                let tail = art_filter.finish();
+                if !tail.is_empty() {
+                    let _ = tx
+                        .send(send_ev(ThreadStreamEvent::BotDelta {
+                            bot_id: responder.id.clone(),
+                            text: tail,
+                        }))
+                        .await;
                 }
             }
 
@@ -2137,12 +2356,18 @@ async fn stream_thread_message(
                 continue;
             }
 
-            let final_content = if full_text.trim().is_empty() {
-                "Done.".to_string()
+            let (stripped_content, artifact_blocks) = artifacts::parse_artifact_blocks(&full_text);
+            let final_content = if stripped_content.trim().is_empty() {
+                if !artifact_blocks.is_empty() {
+                    "Opened in Viewer.".to_string()
+                } else {
+                    "Done.".to_string()
+                }
             } else {
-                full_text
+                stripped_content
             };
             let (reply_mentions, _) = orchestrator::extract_mentions(&final_content, &all_bots);
+            let tool_art_ids = art_hook.take_created_ids();
 
             if is_main_thread {
                 // Keep full bot output in memory only so downstream handoff hops have full context
@@ -2167,6 +2392,7 @@ async fn stream_thread_message(
                     side_thread_reply_count: 0,
                     decision_count: 0,
                     open_decision_count: 0,
+                    artifacts: vec![],
                 });
                 replied_bot_ids.push(responder.id.clone());
 
@@ -2183,13 +2409,21 @@ async fn stream_thread_message(
                 };
 
                 let mut status_msg_id: Option<String> = None;
-                if !status_text.is_empty() || extracted.is_empty() {
+                if !status_text.is_empty()
+                    || extracted.is_empty()
+                    || !artifact_blocks.is_empty()
+                    || !tool_art_ids.is_empty()
+                {
                     let effective_text = if status_text.is_empty() {
-                        "Working on it.".to_string()
+                        if !artifact_blocks.is_empty() || !tool_art_ids.is_empty() {
+                            "Shared an artifact in the Viewer.".to_string()
+                        } else {
+                            "Working on it.".to_string()
+                        }
                     } else {
                         status_text
                     };
-                    if let Ok(status_msg) = db.insert_thread_message(
+                    if let Ok(mut status_msg) = db.insert_thread_message(
                         &thread.id,
                         "bot",
                         Some(responder.id.clone()),
@@ -2209,6 +2443,29 @@ async fn stream_thread_message(
                         true,
                     ) {
                         status_msg_id = Some(status_msg.id.clone());
+                        let mut attached = db
+                            .attach_artifacts_to_message(&tool_art_ids, &status_msg.id)
+                            .unwrap_or_default();
+                        if !artifact_blocks.is_empty() {
+                            let persisted = artifacts::persist_parsed_artifact_blocks(
+                                &db,
+                                "thread",
+                                Some(&root_thread_id),
+                                Some(&status_msg.id),
+                                Some(&responder.id),
+                                &artifact_blocks,
+                            );
+                            for (art, auto_open) in persisted {
+                                attached.push(art.clone());
+                                let _ = tx
+                                    .send(send_ev(ThreadStreamEvent::ArtifactCreated {
+                                        artifact: art,
+                                        auto_open,
+                                    }))
+                                    .await;
+                            }
+                        }
+                        status_msg.artifacts = attached;
                         thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
                         let _ = tx
                             .send(send_ev(ThreadStreamEvent::BotDone {
@@ -2287,7 +2544,7 @@ async fn stream_thread_message(
                     &mut queued_bot_ids,
                     &mut handoff_queue,
                 );
-            } else if let Ok(bot_msg) = db.insert_thread_message(
+            } else if let Ok(mut bot_msg) = db.insert_thread_message(
                 &thread.id,
                 "bot",
                 Some(responder.id.clone()),
@@ -2302,6 +2559,29 @@ async fn stream_thread_message(
                 None,
                 true,
             ) {
+                let mut attached = db
+                    .attach_artifacts_to_message(&tool_art_ids, &bot_msg.id)
+                    .unwrap_or_default();
+                if !artifact_blocks.is_empty() {
+                    let persisted = artifacts::persist_parsed_artifact_blocks(
+                        &db,
+                        "thread",
+                        Some(&root_thread_id),
+                        Some(&bot_msg.id),
+                        Some(&responder.id),
+                        &artifact_blocks,
+                    );
+                    for (art, auto_open) in persisted {
+                        attached.push(art.clone());
+                        let _ = tx
+                            .send(send_ev(ThreadStreamEvent::ArtifactCreated {
+                                artifact: art,
+                                auto_open,
+                            }))
+                            .await;
+                    }
+                }
+                bot_msg.artifacts = attached;
                 replied_bot_ids.push(responder.id.clone());
                 thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
                 let _ = tx
@@ -2412,10 +2692,36 @@ async fn stream_thread_message(
             };
 
             // 2. Run handed-off bot silently (no raw BotDelta chatter, no handoff_response stored)
+            let _ = tx
+                .send(send_ev(ThreadStreamEvent::BotThinking {
+                    bot_id: responder.id.clone(),
+                    bot_name: responder.name.clone(),
+                    bot_shape: responder.shape.clone(),
+                    bot_color: responder.color.clone(),
+                    bot_provider: responder.provider.clone(),
+                }))
+                .await;
+            let _ = tx
+                .send(send_ev(ThreadStreamEvent::WorkingBotsUpdated {
+                    thread_id: thread.id.clone(),
+                    bots: vec![working_bot_from_bot(
+                        &responder,
+                        if task.task_summary.trim().is_empty() {
+                            None
+                        } else {
+                            Some(task.task_summary.clone())
+                        },
+                    )],
+                }))
+                .await;
+
             let mut history = db.list_thread_messages(&thread.id).unwrap_or_default();
             history.extend(turn_transcript.iter().cloned());
             let skills = db.list_skills(&responder.id).unwrap_or_default();
             let ws_ctx = build_thread_bot_context(&db, &responder, &thread);
+            let (art_tx, mut art_rx) = mpsc::channel::<(Artifact, bool)>(16);
+            let art_hook =
+                llm::ArtifactToolHook::new("thread", Some(root_thread_id.clone()), Some(art_tx));
             let mut llm_rx = llm::stream_thread_reply(
                 responder.clone(),
                 thread.clone(),
@@ -2424,26 +2730,49 @@ async fn stream_thread_message(
                 settings.clone(),
                 ws_ctx,
                 Some(db.clone()),
+                Some(art_hook.clone()),
             );
 
             let mut full_text = String::new();
             let mut had_error = false;
-            while let Some(chunk) = llm_rx.recv().await {
-                match chunk {
-                    Ok(delta) => {
-                        full_text.push_str(&delta);
-                    }
-                    Err(err) => {
-                        had_error = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    Some((art, auto_open)) = art_rx.recv() => {
                         let _ = tx
-                            .send(send_ev(ThreadStreamEvent::Error {
-                                bot_id: Some(responder.id.clone()),
-                                error: err,
+                            .send(send_ev(ThreadStreamEvent::ArtifactCreated {
+                                artifact: art,
+                                auto_open,
                             }))
                             .await;
-                        break;
+                    }
+                    chunk = llm_rx.recv() => {
+                        let Some(chunk) = chunk else { break; };
+                        match chunk {
+                            Ok(delta) => {
+                                full_text.push_str(&delta);
+                            }
+                            Err(err) => {
+                                had_error = true;
+                                let _ = tx
+                                    .send(send_ev(ThreadStreamEvent::Error {
+                                        bot_id: Some(responder.id.clone()),
+                                        error: err,
+                                    }))
+                                    .await;
+                                break;
+                            }
+                        }
                     }
                 }
+            }
+            while let Ok((art, auto_open)) = art_rx.try_recv() {
+                let _ = tx
+                    .send(send_ev(ThreadStreamEvent::ArtifactCreated {
+                        artifact: art,
+                        auto_open,
+                    }))
+                    .await;
             }
 
             if had_error {
@@ -2464,12 +2793,18 @@ async fn stream_thread_message(
                 continue;
             }
 
-            let final_content = if full_text.trim().is_empty() {
-                "Done.".to_string()
+            let (stripped_content, artifact_blocks) = artifacts::parse_artifact_blocks(&full_text);
+            let final_content = if stripped_content.trim().is_empty() {
+                if !artifact_blocks.is_empty() {
+                    "Opened in Viewer.".to_string()
+                } else {
+                    "Done.".to_string()
+                }
             } else {
-                full_text
+                stripped_content
             };
             let (reply_mentions, _) = orchestrator::extract_mentions(&final_content, &all_bots);
+            let tool_art_ids = art_hook.take_created_ids();
 
             // Preserve full output in memory only for any subsequent hop
             turn_transcript.push(ThreadMessage {
@@ -2493,6 +2828,7 @@ async fn stream_thread_message(
                 side_thread_reply_count: 0,
                 decision_count: 0,
                 open_decision_count: 0,
+                artifacts: vec![],
             });
             replied_bot_ids.push(responder.id.clone());
 
@@ -2512,12 +2848,52 @@ async fn stream_thread_message(
                         obj.insert("outcome_summary".to_string(), json!(sig.summary));
                     }
                 }
-                if let Ok(Some(updated_pickup)) =
+                if let Ok(Some(mut updated_pickup)) =
                     db.update_thread_message_metadata(&pmsg.id, pickup_meta)
                 {
+                    let mut attached = db
+                        .attach_artifacts_to_message(&tool_art_ids, &pmsg.id)
+                        .unwrap_or_default();
+                    if !artifact_blocks.is_empty() {
+                        let persisted = artifacts::persist_parsed_artifact_blocks(
+                            &db,
+                            "thread",
+                            Some(&root_thread_id),
+                            Some(&pmsg.id),
+                            Some(&responder.id),
+                            &artifact_blocks,
+                        );
+                        for (art, auto_open) in persisted {
+                            attached.push(art.clone());
+                            let _ = tx
+                                .send(send_ev(ThreadStreamEvent::ArtifactCreated {
+                                    artifact: art,
+                                    auto_open,
+                                }))
+                                .await;
+                        }
+                    }
+                    updated_pickup.artifacts = attached;
                     let _ = tx
                         .send(send_ev(ThreadStreamEvent::MessageUpdated {
                             message: updated_pickup,
+                        }))
+                        .await;
+                }
+            } else if !artifact_blocks.is_empty() {
+                let persisted = artifacts::persist_parsed_artifact_blocks(
+                    &db,
+                    "thread",
+                    Some(&root_thread_id),
+                    None,
+                    Some(&responder.id),
+                    &artifact_blocks,
+                );
+                for (art, auto_open) in persisted {
+                    let _ = tx
+                        .send(send_ev(ThreadStreamEvent::ArtifactCreated {
+                            artifact: art,
+                            auto_open,
                         }))
                         .await;
                 }
@@ -2648,10 +3024,15 @@ async fn regenerate_thread_message_stream(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
 
-    if thread.execution_mode == "acp_swarm" {
+    let settings = state
+        .db
+        .get_settings()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    if settings.agent_engine == "antigravity" {
         return Err(err_resp(
             StatusCode::BAD_REQUEST,
-            "ACP Swarm threads use manual follow-ups or retry rather than automatic regeneration"
+            "Antigravity Swarm threads use manual follow-ups or retry rather than automatic regeneration"
                 .into(),
         ));
     }
@@ -2712,7 +3093,20 @@ async fn regenerate_thread_message_stream(
                 bot_provider: responder.provider.clone(),
             }))
             .await;
+        let _ = tx
+            .send(send_ev(ThreadStreamEvent::WorkingBotsUpdated {
+                thread_id: thread.id.clone(),
+                bots: vec![working_bot_from_bot(&responder, None)],
+            }))
+            .await;
 
+        let root_thread_id = thread
+            .parent_thread_id
+            .clone()
+            .unwrap_or_else(|| thread.id.clone());
+        let (art_tx, mut art_rx) = mpsc::channel::<(Artifact, bool)>(16);
+        let art_hook =
+            llm::ArtifactToolHook::new("thread", Some(root_thread_id.clone()), Some(art_tx));
         let mut llm_rx = llm::stream_thread_reply(
             responder.clone(),
             thread.clone(),
@@ -2721,45 +3115,111 @@ async fn regenerate_thread_message_stream(
             settings,
             ws_ctx,
             Some(db.clone()),
+            Some(art_hook.clone()),
         );
 
         let mut full_text = String::new();
-        while let Some(chunk) = llm_rx.recv().await {
-            match chunk {
-                Ok(delta) => {
-                    full_text.push_str(&delta);
-                    if tx
-                        .send(send_ev(ThreadStreamEvent::BotDelta {
-                            bot_id: responder.id.clone(),
-                            text: delta,
-                        }))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                Err(err) => {
+        let mut art_filter = artifacts::ArtifactBlockStreamFilter::new();
+        loop {
+            tokio::select! {
+                biased;
+                Some((art, auto_open)) = art_rx.recv() => {
                     let _ = tx
-                        .send(send_ev(ThreadStreamEvent::Error {
-                            bot_id: Some(responder.id.clone()),
-                            error: err,
+                        .send(send_ev(ThreadStreamEvent::ArtifactCreated {
+                            artifact: art,
+                            auto_open,
                         }))
                         .await;
-                    return;
+                }
+                chunk = llm_rx.recv() => {
+                    let Some(chunk) = chunk else { break; };
+                    match chunk {
+                        Ok(delta) => {
+                            full_text.push_str(&delta);
+                            let visible = art_filter.push(&delta);
+                            if !visible.is_empty()
+                                && tx
+                                    .send(send_ev(ThreadStreamEvent::BotDelta {
+                                        bot_id: responder.id.clone(),
+                                        text: visible,
+                                    }))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx
+                                .send(send_ev(ThreadStreamEvent::Error {
+                                    bot_id: Some(responder.id.clone()),
+                                    error: err,
+                                }))
+                                .await;
+                            return;
+                        }
+                    }
                 }
             }
         }
+        while let Ok((art, auto_open)) = art_rx.try_recv() {
+            let _ = tx
+                .send(send_ev(ThreadStreamEvent::ArtifactCreated {
+                    artifact: art,
+                    auto_open,
+                }))
+                .await;
+        }
+        let tail = art_filter.finish();
+        if !tail.is_empty() {
+            let _ = tx
+                .send(send_ev(ThreadStreamEvent::BotDelta {
+                    bot_id: responder.id.clone(),
+                    text: tail,
+                }))
+                .await;
+        }
 
-        let final_content = if full_text.trim().is_empty() {
-            "Done.".to_string()
+        let (stripped_content, artifact_blocks) = artifacts::parse_artifact_blocks(&full_text);
+        let final_content = if stripped_content.trim().is_empty() {
+            if !artifact_blocks.is_empty() {
+                "Opened in Viewer.".to_string()
+            } else {
+                "Done.".to_string()
+            }
         } else {
-            full_text
+            stripped_content
         };
         let (reply_mentions, _) = orchestrator::extract_mentions(&final_content, &all_bots);
 
         match db.replace_thread_message_content(&target_msg.id, &final_content, reply_mentions) {
-            Ok(Some(updated_msg)) => {
+            Ok(Some(mut updated_msg)) => {
+                let tool_art_ids = art_hook.take_created_ids();
+                let mut attached = db
+                    .attach_artifacts_to_message(&tool_art_ids, &updated_msg.id)
+                    .unwrap_or_default();
+                if !artifact_blocks.is_empty() {
+                    let persisted = artifacts::persist_parsed_artifact_blocks(
+                        &db,
+                        "thread",
+                        Some(&root_thread_id),
+                        Some(&updated_msg.id),
+                        Some(&responder.id),
+                        &artifact_blocks,
+                    );
+                    for (art, auto_open) in persisted {
+                        attached.push(art.clone());
+                        let _ = tx
+                            .send(send_ev(ThreadStreamEvent::ArtifactCreated {
+                                artifact: art,
+                                auto_open,
+                            }))
+                            .await;
+                    }
+                }
+                if !attached.is_empty() {
+                    updated_msg.artifacts = attached;
+                }
                 let updated_thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
                 let _ = tx
                     .send(send_ev(ThreadStreamEvent::BotDone {
@@ -2840,6 +3300,27 @@ pub(crate) fn build_thread_bot_context(
         if !ws.trim().is_empty() {
             parts.push(ws);
         }
+    }
+    if !thread.projects.is_empty() {
+        let mut proj_lines = vec!["ATTACHED PROJECTS (WORKSPACES):".to_string()];
+        for (idx, p) in thread.projects.iter().enumerate() {
+            let role_tag = if idx == 0 { " (primary working directory)" } else { "" };
+            if p.description.trim().is_empty() {
+                proj_lines.push(format!("- {}{}: `{}`", p.name, role_tag, p.path));
+            } else {
+                proj_lines.push(format!(
+                    "- {}{}: `{}` — {}",
+                    p.name,
+                    role_tag,
+                    p.path,
+                    p.description.trim()
+                ));
+            }
+        }
+        proj_lines.push(
+            "Read and write project files inside these attached project directories.".to_string(),
+        );
+        parts.push(proj_lines.join("\n"));
     }
     if let Some(ref dec_id) = thread.decision_id {
         if let Ok(Some(decision)) = db.get_decision(dec_id) {
@@ -2972,6 +3453,8 @@ async fn regenerate_message_stream(
 
         let _ = tx.send(send_ev(StreamEvent::Thinking {})).await;
 
+        let (art_tx, mut art_rx) = mpsc::channel::<(Artifact, bool)>(16);
+        let art_hook = llm::ArtifactToolHook::new("bot", Some(bot.id.clone()), Some(art_tx));
         let mut llm_rx = llm::stream_reply_with_context(
             bot.clone(),
             history,
@@ -2980,41 +3463,71 @@ async fn regenerate_message_stream(
             extra_ctx,
             workspace_bots.clone(),
             Some(db.clone()),
+            Some(art_hook.clone()),
         );
         let mut full_text = String::new();
         let mut plan_filter = orchestrator::ThreadPlanStreamFilter::new();
-        while let Some(chunk) = llm_rx.recv().await {
-            match chunk {
-                Ok(delta) => {
-                    full_text.push_str(&delta);
-                    let visible = if is_chief {
-                        plan_filter.push(&delta)
-                    } else {
-                        delta
-                    };
-                    if !visible.is_empty()
-                        && tx
-                            .send(send_ev(StreamEvent::Delta { text: visible }))
-                            .await
-                            .is_err()
-                    {
-                        return;
+        let mut art_filter = artifacts::ArtifactBlockStreamFilter::new();
+        loop {
+            tokio::select! {
+                biased;
+                Some((art, auto_open)) = art_rx.recv() => {
+                    let _ = tx
+                        .send(send_ev(StreamEvent::ArtifactCreated {
+                            artifact: art,
+                            auto_open,
+                        }))
+                        .await;
+                }
+                chunk = llm_rx.recv() => {
+                    let Some(chunk) = chunk else { break; };
+                    match chunk {
+                        Ok(delta) => {
+                            full_text.push_str(&delta);
+                            let after_plan = if is_chief {
+                                plan_filter.push(&delta)
+                            } else {
+                                delta
+                            };
+                            let visible = art_filter.push(&after_plan);
+                            if !visible.is_empty()
+                                && tx
+                                    .send(send_ev(StreamEvent::Delta { text: visible }))
+                                    .await
+                                    .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(send_ev(StreamEvent::Error { error: err })).await;
+                            return;
+                        }
                     }
                 }
-                Err(err) => {
-                    let _ = tx.send(send_ev(StreamEvent::Error { error: err })).await;
-                    return;
-                }
             }
         }
+        while let Ok((art, auto_open)) = art_rx.try_recv() {
+            let _ = tx
+                .send(send_ev(StreamEvent::ArtifactCreated {
+                    artifact: art,
+                    auto_open,
+                }))
+                .await;
+        }
+        let mut tail = String::new();
         if is_chief {
-            let tail = plan_filter.finish();
-            if !tail.is_empty() {
-                let _ = tx.send(send_ev(StreamEvent::Delta { text: tail })).await;
+            let plan_tail = plan_filter.finish();
+            if !plan_tail.is_empty() {
+                tail.push_str(&art_filter.push(&plan_tail));
             }
+        }
+        tail.push_str(&art_filter.finish());
+        if !tail.is_empty() {
+            let _ = tx.send(send_ev(StreamEvent::Delta { text: tail })).await;
         }
 
-        let (final_content, thread_ref) = if is_chief {
+        let (raw_final_content, thread_ref) = if is_chief {
             apply_chief_thread_plan(
                 &db,
                 &bot,
@@ -3031,9 +3544,46 @@ async fn regenerate_message_stream(
             (full_text, None)
         };
 
+        let (cleaned_content, artifact_blocks) = artifacts::parse_artifact_blocks(&raw_final_content);
+        let final_content = if cleaned_content.trim().is_empty() {
+            if !artifact_blocks.is_empty() {
+                "Opened in Viewer.".to_string()
+            } else {
+                "Done.".to_string()
+            }
+        } else {
+            cleaned_content
+        };
+
         // Replace in-place preserving id, created_at, and ordering
         match db.replace_message_content(&target_msg_id, &final_content, thread_ref) {
-            Ok(Some(assistant_msg)) => {
+            Ok(Some(mut assistant_msg)) => {
+                let tool_art_ids = art_hook.take_created_ids();
+                let mut attached = db
+                    .attach_artifacts_to_message(&tool_art_ids, &assistant_msg.id)
+                    .unwrap_or_default();
+                if !artifact_blocks.is_empty() {
+                    let persisted = artifacts::persist_parsed_artifact_blocks(
+                        &db,
+                        "bot",
+                        Some(&bot.id),
+                        Some(&assistant_msg.id),
+                        Some(&bot.id),
+                        &artifact_blocks,
+                    );
+                    for (art, auto_open) in persisted {
+                        attached.push(art.clone());
+                        let _ = tx
+                            .send(send_ev(StreamEvent::ArtifactCreated {
+                                artifact: art,
+                                auto_open,
+                            }))
+                            .await;
+                    }
+                }
+                if !attached.is_empty() {
+                    assistant_msg.artifacts = attached;
+                }
                 if let Ok(Some(updated_bot)) = db.get_bot(&bot.id) {
                     let _ = tx
                         .send(send_ev(StreamEvent::Done {
@@ -3426,6 +3976,255 @@ async fn get_updates(
     }
 }
 
+// ============================================================================
+// Artifacts, Workspace Files & Capability-Token Preview Server
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+struct ListArtifactsQuery {
+    scope_type: Option<String>,
+    scope_id: Option<String>,
+}
+
+async fn list_artifacts_route(
+    State(state): State<AppState>,
+    Query(q): Query<ListArtifactsQuery>,
+) -> Response {
+    if let Some(ref st) = q.scope_type {
+        if !st.trim().is_empty() {
+            if let Err(e) = artifacts::validate_scope_type(st) {
+                return err_resp(StatusCode::BAD_REQUEST, e);
+            }
+        }
+    }
+    match state
+        .db
+        .list_artifacts(q.scope_type.as_deref(), q.scope_id.as_deref())
+    {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn create_artifact_route(
+    State(state): State<AppState>,
+    Json(req): Json<CreateArtifactReq>,
+) -> Response {
+    match artifacts::create_validated_artifact(&state.db, req) {
+        Ok(mut art) => {
+            if art.source_type == "file" {
+                let _ = artifacts::hydrate_artifact_content(&state.db, &mut art);
+            }
+            (StatusCode::CREATED, Json(art)).into_response()
+        }
+        Err((status, msg)) => err_resp(status, msg),
+    }
+}
+
+async fn get_artifact_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let mut art = match state.db.get_artifact(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Artifact not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    if let Err((status, msg)) = artifacts::hydrate_artifact_content(&state.db, &mut art) {
+        return err_resp(status, msg);
+    }
+    Json(art).into_response()
+}
+
+async fn update_artifact_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateArtifactReq>,
+) -> Response {
+    match state.db.update_artifact(&id, req) {
+        Ok(Some(art)) => Json(art).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Artifact not found".into()),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_artifact_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.delete_artifact(&id) {
+        Ok(true) => Json(json!({ "deleted": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Artifact not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct WorkspaceFilesQuery {
+    scope_type: Option<String>,
+    scope_id: Option<String>,
+    root: Option<String>,
+    subpath: Option<String>,
+}
+
+async fn list_workspace_files_route(
+    State(state): State<AppState>,
+    Query(q): Query<WorkspaceFilesQuery>,
+) -> Response {
+    let scope_type = q.scope_type.as_deref().unwrap_or("global");
+    match artifacts::list_scoped_workspace_files(
+        &state.db,
+        scope_type,
+        q.scope_id.as_deref(),
+        q.root.as_deref(),
+        q.subpath.as_deref(),
+    ) {
+        Ok(resp) => Json(resp).into_response(),
+        Err((status, msg)) => err_resp(status, msg),
+    }
+}
+
+fn build_preview_bytes_response(bytes: Vec<u8>, content_type: &'static str) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+fn read_preview_file_bounded(path: &std::path::Path) -> Result<Vec<u8>, (StatusCode, String)> {
+    let meta = fs::metadata(path)
+        .map_err(|_| (StatusCode::NOT_FOUND, "Preview file not found".into()))?;
+    if !meta.is_file() {
+        return Err((StatusCode::NOT_FOUND, "Preview target is not a file".into()));
+    }
+    if meta.len() as usize > artifacts::MAX_PREVIEW_ASSET_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Preview asset exceeds size limit".into(),
+        ));
+    }
+    fs::read(path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read failed: {e}")))
+}
+
+fn serve_preview_impl(
+    state: &AppState,
+    token: &str,
+    subpath: Option<&str>,
+    has_trailing_slash: bool,
+) -> Response {
+    let artifact = match state.db.get_artifact_by_preview_token(token) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Preview not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    match artifact.source_type.as_str() {
+        "directory" => {
+            if subpath.is_none() && !has_trailing_slash {
+                let loc = format!("/preview/{}/", token);
+                return (
+                    StatusCode::TEMPORARY_REDIRECT,
+                    [(header::LOCATION, loc)],
+                )
+                    .into_response();
+            }
+            let Some(ref raw_dir) = artifact.file_path else {
+                return err_resp(StatusCode::NOT_FOUND, "Preview directory not configured".into());
+            };
+            let allowed_roots: Vec<PathBuf> = artifacts::resolve_allowed_workspace_roots(
+                &state.db,
+                &artifact.scope_type,
+                artifact.scope_id.as_deref(),
+            )
+            .into_iter()
+            .map(|r| PathBuf::from(r.path))
+            .collect();
+            let canon_dir = match artifacts::resolve_contained_path(raw_dir, &allowed_roots) {
+                Ok(p) => p,
+                Err((status, msg)) => return err_resp(status, msg),
+            };
+            let rel = subpath.unwrap_or("");
+            let asset = match artifacts::resolve_preview_asset(&canon_dir, rel) {
+                Ok(p) => p,
+                Err((status, msg)) => return err_resp(status, msg),
+            };
+            let bytes = match read_preview_file_bounded(&asset) {
+                Ok(b) => b,
+                Err((status, msg)) => return err_resp(status, msg),
+            };
+            build_preview_bytes_response(bytes, artifacts::guess_mime_type(&asset))
+        }
+        "inline" => {
+            if subpath.is_some() {
+                return err_resp(StatusCode::NOT_FOUND, "Preview asset not found".into());
+            }
+            let mime = match artifact.kind.as_str() {
+                "html" => "text/html; charset=utf-8",
+                "svg" => "image/svg+xml",
+                _ => return err_resp(StatusCode::NOT_FOUND, "Artifact is not previewable".into()),
+            };
+            let content = artifact.content.unwrap_or_default();
+            build_preview_bytes_response(content.into_bytes(), mime)
+        }
+        "file" => {
+            if subpath.is_some() {
+                return err_resp(StatusCode::NOT_FOUND, "Preview asset not found".into());
+            }
+            if !matches!(artifact.kind.as_str(), "html" | "svg" | "website") {
+                return err_resp(StatusCode::NOT_FOUND, "Artifact is not previewable".into());
+            }
+            let Some(ref raw_file) = artifact.file_path else {
+                return err_resp(StatusCode::NOT_FOUND, "Preview file not configured".into());
+            };
+            let allowed_roots: Vec<PathBuf> = artifacts::resolve_allowed_workspace_roots(
+                &state.db,
+                &artifact.scope_type,
+                artifact.scope_id.as_deref(),
+            )
+            .into_iter()
+            .map(|r| PathBuf::from(r.path))
+            .collect();
+            let canon_file = match artifacts::resolve_contained_path(raw_file, &allowed_roots) {
+                Ok(p) => p,
+                Err((status, msg)) => return err_resp(status, msg),
+            };
+            let bytes = match read_preview_file_bounded(&canon_file) {
+                Ok(b) => b,
+                Err((status, msg)) => return err_resp(status, msg),
+            };
+            build_preview_bytes_response(bytes, artifacts::guess_mime_type(&canon_file))
+        }
+        _ => err_resp(StatusCode::NOT_FOUND, "Artifact is not previewable".into()),
+    }
+}
+
+async fn serve_preview_root(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Response {
+    serve_preview_impl(&state, &token, None, false)
+}
+
+async fn serve_preview_dir_index(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Response {
+    serve_preview_impl(&state, &token, None, true)
+}
+
+async fn serve_preview_subpath(
+    State(state): State<AppState>,
+    Path((token, subpath)): Path<(String, String)>,
+) -> Response {
+    serve_preview_impl(&state, &token, Some(&subpath), true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3491,6 +4290,7 @@ mod tests {
                 topic: Some("Design API v2".into()),
                 participant_ids: vec!["bot-tech-lead".into(), "bot-builder".into()],
                 team_ids: vec![],
+                project_ids: vec![],
                 created_by_bot_id: None,
                 origin_message_id: None,
                 initial_message: None,
@@ -3553,5 +4353,103 @@ mod tests {
         let meta = resolved_msg.metadata.as_ref().unwrap();
         assert_eq!(meta.get("decision_id").and_then(|v| v.as_str()), Some(dec.id.as_str()));
         assert_eq!(meta.get("sub_thread_id").and_then(|v| v.as_str()), Some(sub_thread.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn test_artifacts_routes_and_preview_server() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            db: db.clone(),
+            acp_swarm: crate::acp_swarm::AcpSwarmManager::new(),
+        };
+        let base = std::env::temp_dir().join(format!("clankers-route-art-{}", Uuid::new_v4()));
+        let site = base.join("demo");
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join("index.html"), "<h1>Hello Preview</h1>").unwrap();
+        fs::write(site.join("app.css"), "h1 { color: blue; }").unwrap();
+
+        let proj = db
+            .create_project(CreateProjectReq {
+                name: "DemoProj".into(),
+                description: String::new(),
+                path: Some(base.to_string_lossy().to_string()),
+                color: "#1884fc".into(),
+            })
+            .unwrap();
+        let thread = db
+            .create_thread(CreateThreadReq {
+                title: "Preview Test".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![proj.id.clone()],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        // Create directory website artifact
+        let art = artifacts::create_validated_artifact(
+            &db,
+            CreateArtifactReq {
+                scope_type: "thread".into(),
+                scope_id: Some(thread.id.clone()),
+                message_id: None,
+                created_by_bot_id: None,
+                title: "Demo Site".into(),
+                kind: "website".into(),
+                source_type: "directory".into(),
+                url: None,
+                file_path: Some("demo".into()),
+                content: None,
+                language: None,
+                pinned: false,
+            },
+        )
+        .unwrap();
+
+        // /preview/{token} redirects to /preview/{token}/
+        let redir = serve_preview_root(State(state.clone()), Path(art.preview_token.clone())).await;
+        assert_eq!(redir.status(), StatusCode::TEMPORARY_REDIRECT);
+
+        // /preview/{token}/ serves index.html
+        let idx = serve_preview_dir_index(State(state.clone()), Path(art.preview_token.clone())).await;
+        assert_eq!(idx.status(), StatusCode::OK);
+        assert_eq!(
+            idx.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+
+        // /preview/{token}/app.css serves CSS
+        let css = serve_preview_subpath(
+            State(state.clone()),
+            Path((art.preview_token.clone(), "app.css".into())),
+        )
+        .await;
+        assert_eq!(css.status(), StatusCode::OK);
+        assert_eq!(
+            css.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("text/css; charset=utf-8")
+        );
+
+        // Path traversal rejected
+        let bad = serve_preview_subpath(
+            State(state.clone()),
+            Path((art.preview_token.clone(), "../secret.txt".into())),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+
+        // Unknown token -> 404
+        let missing = serve_preview_root(State(state), Path("nonexistent-token".into())).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

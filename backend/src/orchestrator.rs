@@ -1803,6 +1803,8 @@ mod tests {
             provider: None,
             model: model.map(|s| s.to_string()),
             working_dir: None,
+            claude_model: None,
+            antigravity_model: None,
         };
         vec![
             make(
@@ -1971,6 +1973,8 @@ mod tests {
             provider: None,
             model: None,
             working_dir: None,
+            claude_model: None,
+            antigravity_model: None,
         });
 
         let (ids, all) = extract_mentions("İstanbul @data-wizard and @Data Wizard please check 🚀", &bots);
@@ -2026,6 +2030,7 @@ mod tests {
             execution_mode: "orchestrated".to_string(),
             acp_session_id: None,
             acp_working_dir: None,
+            projects: vec![],
         };
         let msg = ThreadMessage {
             id: "tmsg-1".into(),
@@ -2048,6 +2053,7 @@ mod tests {
             side_thread_reply_count: 0,
             decision_count: 0,
             open_decision_count: 0,
+            artifacts: vec![],
         };
 
         let ctx = build_side_thread_context(&parent, Some(&msg));

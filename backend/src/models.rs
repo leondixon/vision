@@ -42,6 +42,10 @@ pub struct Bot {
     pub model: Option<String>,
     #[serde(default)]
     pub working_dir: Option<String>,
+    #[serde(default)]
+    pub claude_model: Option<String>,
+    #[serde(default)]
+    pub antigravity_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -61,6 +65,10 @@ pub struct CreateBotReq {
     pub model: Option<String>,
     #[serde(default)]
     pub working_dir: Option<String>,
+    #[serde(default)]
+    pub claude_model: Option<String>,
+    #[serde(default)]
+    pub antigravity_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -87,6 +95,10 @@ pub struct UpdateBotReq {
     pub model: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub working_dir: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub claude_model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub antigravity_model: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +159,8 @@ pub struct Message {
     pub created_at: String,
     #[serde(default)]
     pub thread_ref: Option<ThreadRef>,
+    #[serde(default)]
+    pub artifacts: Vec<Artifact>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -320,6 +334,21 @@ pub struct PatchVaultReq {
     pub url: Option<String>,
 }
 
+pub fn normalize_agent_engine(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "antigravity" | "agy" | "acp" | "acp_swarm" => "antigravity".to_string(),
+        _ => "claude".to_string(),
+    }
+}
+
+fn default_agent_engine() -> String {
+    "claude".to_string()
+}
+
+fn default_claude_model() -> String {
+    "sonnet".to_string()
+}
+
 fn default_claude_cli_path() -> String {
     "claude".to_string()
 }
@@ -362,6 +391,10 @@ pub struct AppSettings {
     pub base_url: String,
     pub weekly_usage_pct: i64,
     pub messages_sent: i64,
+    #[serde(default = "default_agent_engine")]
+    pub agent_engine: String, // "claude" | "antigravity"
+    #[serde(default = "default_claude_model")]
+    pub claude_model: String, // default model for bots when using Claude
     #[serde(default = "default_claude_cli_path")]
     pub claude_cli_path: String,
     #[serde(default)]
@@ -407,6 +440,8 @@ impl Default for AppSettings {
             base_url: String::new(),
             weekly_usage_pct: 0,
             messages_sent: 0,
+            agent_engine: default_agent_engine(),
+            claude_model: default_claude_model(),
             claude_cli_path: default_claude_cli_path(),
             claude_working_dir: String::new(),
             claude_permission_mode: default_claude_permission_mode(),
@@ -441,6 +476,8 @@ pub struct PatchSettingsReq {
     pub model: Option<String>,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
+    pub agent_engine: Option<String>,
+    pub claude_model: Option<String>,
     pub claude_cli_path: Option<String>,
     pub claude_working_dir: Option<String>,
     pub claude_permission_mode: Option<String>,
@@ -530,6 +567,8 @@ pub struct Thread {
     pub acp_session_id: Option<String>,
     #[serde(default)]
     pub acp_working_dir: Option<String>,
+    #[serde(default)]
+    pub projects: Vec<Project>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -558,6 +597,8 @@ pub struct ThreadMessage {
     pub decision_count: i64,
     #[serde(default)]
     pub open_decision_count: i64,
+    #[serde(default)]
+    pub artifacts: Vec<Artifact>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -611,6 +652,8 @@ pub struct CreateThreadReq {
     pub participant_ids: Vec<String>,
     #[serde(default)]
     pub team_ids: Vec<String>,
+    #[serde(default)]
+    pub project_ids: Vec<String>,
     pub created_by_bot_id: Option<String>,
     pub origin_message_id: Option<String>,
     pub initial_message: Option<String>,
@@ -720,9 +763,23 @@ pub enum StreamEvent {
     Thinking {},
     Delta { text: String },
     ThreadCreated { thread: Thread },
+    ArtifactCreated { artifact: Artifact, auto_open: bool },
     Done { message: Message, bot: Bot },
     Card { message: Message, bot: Bot },
     Error { error: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingBot {
+    pub id: String,
+    pub bot_id: Option<String>,
+    pub name: String,
+    pub shape: String,
+    pub color: String,
+    pub provider: Option<String>,
+    pub status: String, // "working" | "waiting"
+    #[serde(default)]
+    pub activity: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -744,6 +801,10 @@ pub enum ThreadStreamEvent {
         bot_shape: String,
         bot_color: String,
         bot_provider: Option<String>,
+    },
+    WorkingBotsUpdated {
+        thread_id: String,
+        bots: Vec<WorkingBot>,
     },
     BotDelta {
         bot_id: String,
@@ -778,6 +839,10 @@ pub enum ThreadStreamEvent {
     PermissionResolved {
         request_id: String,
         outcome: String,
+    },
+    ArtifactCreated {
+        artifact: Artifact,
+        auto_open: bool,
     },
     StreamComplete {
         thread: Thread,
@@ -972,6 +1037,50 @@ pub struct IntegrationsModelsResponse {
 }
 
 // ============================================================================
+// ============================================================================
+// Projects DTOs
+// ============================================================================
+
+fn default_project_color() -> String {
+    "#1884fc".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    pub color: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateProjectReq {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default = "default_project_color")]
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UpdateProjectReq {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub path: Option<String>,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AddThreadProjectReq {
+    pub project_id: String,
+}
+
+// ============================================================================
 // Teams DTOs
 // ============================================================================
 
@@ -995,6 +1104,8 @@ pub struct Team {
     pub description: String,
     pub color: String,
     pub members: Vec<TeamMember>,
+    #[serde(default)]
+    pub projects: Vec<Project>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1008,6 +1119,12 @@ pub struct CreateTeamReq {
     pub color: String,
     #[serde(default)]
     pub bot_ids: Vec<String>,
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_create_workspace: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -1016,4 +1133,100 @@ pub struct UpdateTeamReq {
     pub description: Option<String>,
     pub color: Option<String>,
     pub bot_ids: Option<Vec<String>>,
+    pub project_ids: Option<Vec<String>>,
+}
+
+// ============================================================================
+// Artifacts & Workspace Viewer DTOs
+// ============================================================================
+
+fn default_artifact_scope_type() -> String {
+    "global".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Artifact {
+    pub id: String,
+    pub scope_type: String, // "thread" | "bot" | "global"
+    pub scope_id: Option<String>,
+    pub message_id: Option<String>,
+    pub created_by_bot_id: Option<String>,
+    pub title: String,
+    pub kind: String, // "website" | "markdown" | "html" | "svg" | "code" | "json" | "text" | "file"
+    pub source_type: String, // "url" | "inline" | "file" | "directory" | "attachment"
+    pub url: Option<String>,
+    pub file_path: Option<String>,
+    pub content: Option<String>,
+    pub language: Option<String>,
+    pub preview_token: String,
+    #[serde(default)]
+    pub preview_url: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub file_size: Option<u64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateArtifactReq {
+    #[serde(default = "default_artifact_scope_type")]
+    pub scope_type: String,
+    #[serde(default)]
+    pub scope_id: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub created_by_bot_id: Option<String>,
+    pub title: String,
+    pub kind: String,
+    pub source_type: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UpdateArtifactReq {
+    pub title: Option<String>,
+    pub content: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub language: Option<Option<String>>,
+    pub pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceRootInfo {
+    pub label: String,
+    pub path: String,
+    pub source: String, // "project" | "bot_working_dir" | "acp_working_dir"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFileEntry {
+    pub name: String,
+    pub path: String,
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    #[serde(default)]
+    pub has_index_html: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceFilesResponse {
+    pub roots: Vec<WorkspaceRootInfo>,
+    pub active_root: Option<String>,
+    pub subpath: String,
+    pub entries: Vec<WorkspaceFileEntry>,
 }

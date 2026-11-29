@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Users, X, Check, Trash2 } from 'lucide-svelte';
+  import { Users, X, Check, Trash2, Folder, FolderOpen, Plus } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { BOT_SWATCHES } from '../colors';
   import { store } from '../stores/app.svelte';
@@ -16,8 +16,22 @@
         ? [store.chiefOfStaffBot.id]
         : []
   );
+  let selectedProjectIds = $state<string[]>(
+    store.editingTeam ? (store.editingTeam.projects ?? []).map((p) => p.id) : []
+  );
+  let autoCreateWorkspace = $state(!store.editingTeam);
+  let workspacePath = $state('');
   let saving = $state(false);
   let deleting = $state(false);
+
+  const teamSlugPreview = $derived.by(() => {
+    const s = name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    return s || 'new-team';
+  });
 
   const canSubmit = $derived(Boolean(name.trim() && !saving && !deleting));
 
@@ -35,21 +49,50 @@
     }
   }
 
+  function toggleProject(id: string) {
+    if (selectedProjectIds.includes(id)) {
+      selectedProjectIds = selectedProjectIds.filter((x) => x !== id);
+    } else {
+      selectedProjectIds = [...selectedProjectIds, id];
+    }
+  }
+
+  async function pickWorkspaceDir() {
+    if (!window.clankers?.pickDirectory) return;
+    try {
+      const picked = await window.clankers.pickDirectory();
+      if (picked) {
+        workspacePath = picked;
+        autoCreateWorkspace = true;
+      }
+    } catch {
+      // ignore picker errors
+    }
+  }
+
   async function submit() {
     const trimmedName = name.trim();
     if (!trimmedName || saving || deleting) return;
     saving = true;
     try {
-      const payload = {
-        name: trimmedName,
-        description: description.trim(),
-        color,
-        bot_ids: selectedBotIds
-      };
       if (editing) {
-        await store.updateTeam(editing.id, payload);
+        await store.updateTeam(editing.id, {
+          name: trimmedName,
+          description: description.trim(),
+          color,
+          bot_ids: selectedBotIds,
+          project_ids: selectedProjectIds
+        });
       } else {
-        await store.createTeam(payload);
+        await store.createTeam({
+          name: trimmedName,
+          description: description.trim(),
+          color,
+          bot_ids: selectedBotIds,
+          project_ids: selectedProjectIds,
+          workspace_path: workspacePath.trim() || null,
+          auto_create_workspace: selectedProjectIds.length === 0 && autoCreateWorkspace
+        });
       }
     } catch (e: any) {
       store.showToast(e?.message || 'Failed to save team');
@@ -71,7 +114,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !store.projectModalOpen) {
       e.preventDefault();
       e.stopPropagation();
       closeModal();
@@ -153,6 +196,71 @@
             </button>
           {/each}
         </div>
+      </div>
+
+      <div class="field">
+        <div class="sub-hdr">
+          <span class="lbl">Projects ({selectedProjectIds.length} selected)</span>
+          <button
+            type="button"
+            class="new-link"
+            onclick={() => store.openCreateProject()}
+          >
+            <Plus size={12} />
+            <span>New project</span>
+          </button>
+        </div>
+        {#if store.projects.length > 0}
+          <div class="bot-pills">
+            {#each store.projects as proj (proj.id)}
+              {@const active = selectedProjectIds.includes(proj.id)}
+              <button
+                type="button"
+                class="bot-pill"
+                class:active
+                title={proj.path}
+                onclick={() => toggleProject(proj.id)}
+              >
+                <span class="proj-ico" style:color={proj.color}><Folder size={14} /></span>
+                <span class="pill-name">{proj.name}</span>
+                {#if active}
+                  <span class="pill-check"><Check size={12} strokeWidth={2.6} /></span>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {:else}
+          <div class="empty-note">No projects yet. Create one or auto-create a team workspace below.</div>
+        {/if}
+
+        {#if !editing && selectedProjectIds.length === 0}
+          <div class="ws-box">
+            <label class="ws-check-row">
+              <input type="checkbox" bind:checked={autoCreateWorkspace} />
+              <span>Auto-create workspace project for this team</span>
+            </label>
+            {#if autoCreateWorkspace}
+              <div class="dir-row">
+                <input
+                  class="input selectable"
+                  placeholder="~/Clankers/workspaces/{teamSlugPreview}"
+                  bind:value={workspacePath}
+                />
+                {#if typeof window !== 'undefined' && window.clankers?.pickDirectory}
+                  <button
+                    type="button"
+                    class="dir-browse-btn"
+                    onclick={pickWorkspaceDir}
+                    title="Pick an existing repo or folder"
+                  >
+                    <FolderOpen size={14} />
+                    <span>Browse</span>
+                  </button>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/if}
       </div>
 
       <div class="field">
@@ -486,5 +594,78 @@
   .btn-create:disabled {
     opacity: 0.45;
     cursor: default;
+  }
+
+  .sub-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .new-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--accent-color);
+    padding: 2px 7px;
+    border-radius: 999px;
+  }
+
+  .new-link:hover {
+    background: var(--accent-soft);
+  }
+
+  .proj-ico {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .ws-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 4px;
+    padding: 10px 12px;
+    border-radius: 11px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .ws-check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .dir-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .dir-browse-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 36px;
+    padding: 0 11px;
+    border-radius: 10px;
+    background: var(--bg-chat);
+    border: 1px solid var(--border-medium);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  .dir-browse-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
   }
 </style>

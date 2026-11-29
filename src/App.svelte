@@ -4,10 +4,12 @@
   import ChatPane from './lib/components/ChatPane.svelte';
   import ThreadPane from './lib/components/ThreadPane.svelte';
   import InspectorDrawer from './lib/components/InspectorDrawer.svelte';
+  import ViewerPane from './lib/components/ViewerPane.svelte';
   import BotSettingsView from './lib/components/BotSettingsView.svelte';
   import CreateBotModal from './lib/components/CreateBotModal.svelte';
   import CreateThreadModal from './lib/components/CreateThreadModal.svelte';
   import TeamModal from './lib/components/TeamModal.svelte';
+  import ProjectModal from './lib/components/ProjectModal.svelte';
   import SearchModal from './lib/components/SearchModal.svelte';
   import ConnectAppsModal from './lib/components/ConnectAppsModal.svelte';
   import SettingsModal from './lib/components/SettingsModal.svelte';
@@ -73,9 +75,13 @@
         void navHistory.forward(applyNavEntry);
       }
     });
+    const detachViewerUrl = window.clankers?.onViewerOpenUrl?.((url) => {
+      store.openUrlInViewer(url);
+    });
     return () => {
       clearInterval(pollTimer);
       detachNav();
+      detachViewerUrl?.();
     };
   });
 
@@ -139,6 +145,9 @@
         } else {
           store.inspectorOpen = !store.inspectorOpen;
         }
+      } else if (k === 'e') {
+        e.preventDefault();
+        store.toggleViewer();
       }
     } else if (e.key === 'Escape') {
       if (store.lightboxAttachment) store.lightboxAttachment = null;
@@ -149,7 +158,10 @@
       else if (store.teamBotsOpen) store.teamBotsOpen = false;
       else if (store.voiceOverlayOpen) store.voiceOverlayOpen = false;
       else if (store.shortcutsOpen) store.shortcutsOpen = false;
-      else if (store.teamModalOpen) {
+      else if (store.projectModalOpen) {
+        store.projectModalOpen = false;
+        store.editingProject = null;
+      } else if (store.teamModalOpen) {
         store.teamModalOpen = false;
         store.editingTeam = null;
       } else if (store.createThreadOpen) {
@@ -161,6 +173,8 @@
       else if (store.connectAppsOpen) store.connectAppsOpen = false;
       else if (store.settingsOpen) store.settingsOpen = false;
       else if (store.botSettingsOpen) store.botSettingsOpen = false;
+      else if (store.viewerMaximized) store.viewerMaximized = false;
+      else if (store.viewerOpen) store.closeViewer();
       else if (store.threadInfoOpen) store.threadInfoOpen = false;
       else if (store.inspectorOpen) store.inspectorOpen = false;
     }
@@ -169,18 +183,24 @@
 
 <svelte:window onkeydown={handleGlobalKeydown} />
 
-<main class="shell">
+<main class="shell" class:viewer-max={store.viewerOpen && store.viewerMaximized}>
   <Sidebar />
 
-  {#if store.botSettingsOpen}
-    <BotSettingsView />
-  {:else if store.activeView === 'thread'}
-    <ThreadPane />
-  {:else}
-    <ChatPane />
-    {#if store.inspectorOpen}
-      <InspectorDrawer />
+  <div class="workspace-main">
+    {#if store.botSettingsOpen}
+      <BotSettingsView />
+    {:else if store.activeView === 'thread'}
+      <ThreadPane />
+    {:else}
+      <ChatPane />
+      {#if store.inspectorOpen}
+        <InspectorDrawer />
+      {/if}
     {/if}
+  </div>
+
+  {#if store.viewerOpen && !store.botSettingsOpen}
+    <ViewerPane />
   {/if}
 </main>
 
@@ -194,6 +214,10 @@
 
 {#if store.teamModalOpen}
   <TeamModal />
+{/if}
+
+{#if store.projectModalOpen}
+  <ProjectModal />
 {/if}
 
 {#if store.searchOpen}
@@ -259,6 +283,18 @@
     display: flex;
     overflow: hidden;
     background: var(--bg-sidebar);
+  }
+
+  .workspace-main {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .shell.viewer-max .workspace-main {
+    display: none;
   }
 
   .init-error-banner {

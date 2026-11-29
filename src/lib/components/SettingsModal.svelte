@@ -29,10 +29,12 @@
   import { api, getApiBase } from '../api';
   import {
     GLOBAL_PROVIDER_OPTIONS,
-    buildQuickModelOptions,
+    buildEngineQuickModelOptions,
     formatModelBadge,
+    getDefaultEngineModelLabel,
     getModelsForProvider,
-    groupModelsForProvider
+    groupModelsForProvider,
+    isClaudeModelId
   } from '../models';
   import { store } from '../stores/app.svelte';
   import type { Bot, VaultEntry } from '../types';
@@ -360,7 +362,9 @@
     store.settingsOpen = false;
   }
 
-  const quickModelOptions = $derived(buildQuickModelOptions(store.providerModels));
+  const quickModelOptions = $derived(
+    buildEngineQuickModelOptions(store.agentEngine, store.providerModels, store.settings)
+  );
   const quickModelGroups = $derived.by(() => {
     const map = new Map<string, typeof quickModelOptions>();
     for (const opt of quickModelOptions) {
@@ -374,6 +378,21 @@
   const antigravityGroupedModels = $derived(
     groupModelsForProvider('antigravity', antigravityLiveModels)
   );
+  const claudeLiveModels = $derived.by(() => {
+    const list = store.providerModels?.claude_code?.models ?? [];
+    if (list.length > 0) return list;
+    return [
+      { id: 'opus', name: 'Claude Opus (Latest)', provider: 'claude_code', is_default: false },
+      { id: 'sonnet', name: 'Claude Sonnet (Latest)', provider: 'claude_code', is_default: true },
+      { id: 'haiku', name: 'Claude Haiku (Latest)', provider: 'claude_code', is_default: false }
+    ];
+  });
+  const claudeDefaultModelLabel = $derived(
+    getDefaultEngineModelLabel('claude', store.settings, store.providerModels)
+  );
+  const antigravityDefaultModelLabel = $derived(
+    getDefaultEngineModelLabel('antigravity', store.settings, store.providerModels)
+  );
   const globalProviderGroup = $derived(
     getModelsForProvider(store.settings.provider, store.providerModels)
   );
@@ -386,19 +405,44 @@
     return `${provider ?? ''}::${model ?? ''}`;
   }
 
+  function currentBotEngineModel(bot: Bot): string | null {
+    if (store.isAntigravity) {
+      return (bot.antigravity_model || '').trim() || null;
+    }
+    const explicit = (bot.claude_model || '').trim();
+    if (explicit) return explicit;
+    const legacy = (bot.model || '').trim();
+    if (legacy && isClaudeModelId(legacy)) return legacy;
+    return null;
+  }
+
+  function currentBotQuickKey(bot: Bot): string {
+    const m = currentBotEngineModel(bot);
+    if (!m) return quickModelKey(null, null);
+    const prov = store.isAntigravity
+      ? 'antigravity'
+      : store.settings.provider === 'anthropic'
+        ? 'anthropic'
+        : 'claude_code';
+    return quickModelKey(prov, m);
+  }
+
   function hasQuickModelMatch(bot: Bot): boolean {
-    const key = quickModelKey(bot.provider, bot.model);
+    const key = currentBotQuickKey(bot);
     return quickModelOptions.some((q) => quickModelKey(q.provider, q.model) === key);
   }
 
   async function assignQuickModel(bot: Bot, key: string) {
     const sep = key.indexOf('::');
-    const prov = sep >= 0 ? key.slice(0, sep) : '';
     const mod = sep >= 0 ? key.slice(sep + 2) : '';
-    const nextProvider = prov || null;
     const nextModel = mod || null;
-    if (nextProvider === (bot.provider ?? null) && nextModel === (bot.model ?? null)) return;
-    await store.updateBot(bot.id, { provider: nextProvider, model: nextModel });
+    if (store.isAntigravity) {
+      if (nextModel === (bot.antigravity_model ?? null)) return;
+      await store.updateBot(bot.id, { antigravity_model: nextModel });
+    } else {
+      if (nextModel === currentBotEngineModel(bot)) return;
+      await store.updateBot(bot.id, { claude_model: nextModel, model: nextModel });
+    }
   }
 
   async function handleDuplicateBot(bot: Bot) {
@@ -726,6 +770,28 @@
               bind:value={botSearch}
             />
           </div>
+          <div class="vis-filter" role="radiogroup" aria-label="Global Engine">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={!store.isAntigravity}
+              class="vis-pill"
+              class:active={!store.isAntigravity}
+              onclick={() => store.setAgentEngine('claude')}
+            >
+              Claude
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={store.isAntigravity}
+              class="vis-pill"
+              class:active={store.isAntigravity}
+              onclick={() => store.setAgentEngine('antigravity')}
+            >
+              Antigravity
+            </button>
+          </div>
           <div class="vis-filter">
             <button
               class="vis-pill"
@@ -761,7 +827,7 @@
           {:else}
             {#each filteredBots as b (b.id)}
               {@const badge = formatModelBadge(b, store.settings, store.providerModels)}
-              {@const currentModelKey = quickModelKey(b.provider, b.model)}
+              {@const currentModelKey = currentBotQuickKey(b)}
               <div class="row bot-mgmt-row">
                 <div class="acct-left bot-mgmt-info">
                   <BotAvatar shape={b.shape} color={b.color} size={34} />
@@ -880,6 +946,57 @@
       {:else if store.settingsTab === 'models'}
         <h2>AI Models &amp; Integrations</h2>
 
+        <div class="sec-lbl">Global Agent Engine</div>
+        <div class="card engine-choice-card">
+          <div class="engine-choice-copy">
+            <div class="r-title">Active engine for all threads</div>
+            <div class="r-sub">
+              Switching applies immediately to existing and new threads. Each engine keeps its own default models for your bots.
+            </div>
+          </div>
+          <div class="global-engine-grid" role="radiogroup" aria-label="Global Agent Engine">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={!store.isAntigravity}
+              class="global-engine-opt claude"
+              class:active={!store.isAntigravity}
+              onclick={() => store.setAgentEngine('claude')}
+            >
+              <div class="ge-head">
+                <span class="ge-icon claude"><Terminal size={14} /></span>
+                <span class="ge-name">Claude</span>
+                {#if !store.isAntigravity}
+                  <span class="ge-check"><Check size={12} strokeWidth={2.6} /></span>
+                {/if}
+              </div>
+              <div class="ge-sub">
+                Claude Code / Anthropic API · Default: {claudeDefaultModelLabel}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={store.isAntigravity}
+              class="global-engine-opt antigravity"
+              class:active={store.isAntigravity}
+              onclick={() => store.setAgentEngine('antigravity')}
+            >
+              <div class="ge-head">
+                <span class="ge-icon antigravity">✦</span>
+                <span class="ge-name">Antigravity</span>
+                {#if store.isAntigravity}
+                  <span class="ge-check"><Check size={12} strokeWidth={2.6} /></span>
+                {/if}
+              </div>
+              <div class="ge-sub">
+                Antigravity Swarm (agy acp) · Default: {antigravityDefaultModelLabel}
+              </div>
+            </button>
+          </div>
+        </div>
+
         <div class="sec-head-row">
           <div class="sec-lbl">Connected Agent Runtimes</div>
           <button
@@ -901,7 +1018,12 @@
                 <Terminal size={15} />
               </span>
               <div>
-                <div class="r-title">Claude Code CLI</div>
+                <div class="r-title runtime-title-flex">
+                  <span>Claude Code CLI</span>
+                  {#if !store.isAntigravity}
+                    <span class="badge-active claude">Active</span>
+                  {/if}
+                </div>
                 <div class="r-sub">
                   {claudeCheck?.detail || 'Local Claude Code agentic CLI runtime'}
                 </div>
@@ -955,6 +1077,29 @@
           </div>
 
           <div class="row">
+            <div>
+              <div class="r-title">Default Claude model</div>
+              <div class="r-sub">
+                Default model for bots when Claude is active
+              </div>
+            </div>
+            <select
+              class="dark-sel"
+              value={store.settings.claude_model}
+              onchange={(e) => store.updateSettings({ claude_model: e.currentTarget.value })}
+            >
+              {#if store.settings.claude_model && !claudeLiveModels.some((m) => m.id === store.settings.claude_model)}
+                <option value={store.settings.claude_model}>
+                  {store.settings.claude_model}
+                </option>
+              {/if}
+              {#each claudeLiveModels as m (m.id)}
+                <option value={m.id}>{m.name}</option>
+              {/each}
+            </select>
+          </div>
+
+          <div class="row">
             <span
               class="r-sub test-msg"
               class:test-ok={claudeTestResult?.ok === true}
@@ -975,7 +1120,12 @@
             <div class="runtime-id">
               <span class="rt-icon rt-ag">✦</span>
               <div>
-                <div class="r-title">Antigravity</div>
+                <div class="r-title runtime-title-flex">
+                  <span>Antigravity</span>
+                  {#if store.isAntigravity}
+                    <span class="badge-active antigravity">Active</span>
+                  {/if}
+                </div>
                 <div class="r-sub">
                   {antigravityCheck?.detail || 'Subscription-backed local agent via agy acp (run agy acp --login)'}
                 </div>
@@ -998,17 +1148,7 @@
 
           <div class="row">
             <span class="r-title">Transport mode</span>
-            <select
-              class="dark-sel"
-              value={store.settings.antigravity_mode}
-              onchange={(e) => store.updateSettings({ antigravity_mode: e.currentTarget.value })}
-            >
-              <option value="acp">ACP — Subscription (agy acp)</option>
-              <option value="auto">Auto-detect (ACP first)</option>
-              <option value="conversation_service">Local Server (ConversationService)</option>
-              <option value="cli">CLI one-shot (agy -p)</option>
-              <option value="sdk">Python SDK (google-antigravity)</option>
-            </select>
+            <span class="r-sub">ACP — Subscription (<code>agy acp</code>)</span>
           </div>
 
           <div class="row">
@@ -1021,39 +1161,16 @@
             />
           </div>
 
-          {#if store.settings.antigravity_mode === 'conversation_service' || store.settings.antigravity_mode === 'auto'}
-            <div class="row">
-              <span class="r-title">Local server address</span>
-              <input
-                class="dark-in selectable"
-                value={store.settings.antigravity_address}
-                onchange={(e) => store.updateSettings({ antigravity_address: e.currentTarget.value })}
-                placeholder="Auto from ANTIGRAVITY_LS_ADDRESS"
-              />
-            </div>
-
-            <div class="row">
-              <span class="r-title">CSRF token</span>
-              <input
-                class="dark-in selectable"
-                type="password"
-                value={store.settings.antigravity_token}
-                onchange={(e) => store.updateSettings({ antigravity_token: e.currentTarget.value })}
-                placeholder="Auto from ANTIGRAVITY_CSRF_TOKEN"
-              />
-            </div>
-          {/if}
-
           <div class="row">
             <div>
-              <div class="r-title">Default ACP model</div>
+              <div class="r-title">Default Antigravity model</div>
               <div class="r-sub">
                 {#if store.loadingProviderModels}
                   Fetching live models from Antigravity ACP...
                 {:else if antigravityLiveModels.length > 0}
-                  {antigravityLiveModels.length} live models from Antigravity ACP
+                  Default model for bots &amp; swarm sessions ({antigravityLiveModels.length} live ACP models)
                 {:else}
-                  Run `agy acp --login` and click Refresh to load live models
+                  Default model for bots &amp; swarm sessions · run `agy acp --login` and click Refresh
                 {/if}
               </div>
             </div>
@@ -1788,6 +1905,132 @@
     font-size: 12px;
     font-weight: 500;
     white-space: nowrap;
+  }
+
+  .runtime-title-flex {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .badge-active {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+
+  .badge-active.claude {
+    background: rgba(217, 119, 87, 0.18);
+    color: #f6b299;
+    border: 1px solid rgba(217, 119, 87, 0.35);
+  }
+
+  .badge-active.antigravity {
+    background: rgba(99, 102, 241, 0.2);
+    color: #c7d2fe;
+    border: 1px solid rgba(129, 140, 248, 0.4);
+  }
+
+  .engine-choice-card {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+
+  .engine-choice-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .global-engine-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+
+  .global-engine-opt {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px 13px;
+    border-radius: 11px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-surface);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+  }
+
+  .global-engine-opt:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .global-engine-opt.claude.active {
+    border-color: rgba(217, 119, 87, 0.65);
+    background: rgba(217, 119, 87, 0.1);
+    box-shadow: 0 0 0 1px rgba(217, 119, 87, 0.25);
+  }
+
+  .global-engine-opt.antigravity.active {
+    border-color: rgba(129, 140, 248, 0.7);
+    background: rgba(99, 102, 241, 0.12);
+    box-shadow: 0 0 0 1px rgba(129, 140, 248, 0.28);
+  }
+
+  .ge-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .ge-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    flex-shrink: 0;
+  }
+
+  .ge-icon.claude {
+    background: rgba(217, 119, 87, 0.2);
+    color: #f6b299;
+  }
+
+  .ge-icon.antigravity {
+    background: rgba(99, 102, 241, 0.22);
+    color: #c7d2fe;
+  }
+
+  .ge-name {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    flex: 1;
+  }
+
+  .ge-check {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.12);
+    color: var(--text-strong);
+  }
+
+  .ge-sub {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.35;
   }
 
   /* Bots tab */

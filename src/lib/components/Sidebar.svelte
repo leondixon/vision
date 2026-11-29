@@ -25,17 +25,22 @@
     CheckCircle2,
     CircleDot,
     RotateCcw,
-    GitBranch
+    GitBranch,
+    Folder,
+    Terminal,
+    Sparkles
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
+  import { getDefaultEngineModelLabel } from '../models';
   import { store } from '../stores/app.svelte';
-  import type { Bot, Team, Thread } from '../types';
+  import type { Bot, Project, Team, Thread } from '../types';
 
   let plusMenuOpen = $state(false);
   let userMenuOpen = $state(false);
   let botContextMenu = $state<{ bot: Bot; x: number; y: number } | null>(null);
   let threadContextMenu = $state<{ thread: Thread; x: number; y: number } | null>(null);
   let teamContextMenu = $state<{ team: Team; x: number; y: number } | null>(null);
+  let projectContextMenu = $state<{ project: Project; x: number; y: number } | null>(null);
 
   let renamingBotId = $state<string | null>(null);
   let renameBotValue = $state('');
@@ -75,6 +80,13 @@
   const activeThreads = $derived(topLevelThreads.filter((t) => t.status !== 'archived'));
   const archivedThreads = $derived(topLevelThreads.filter((t) => t.status === 'archived'));
   const visibleThreads = $derived(showArchivedThreads ? archivedThreads : activeThreads);
+
+  const claudeDefaultLabel = $derived(
+    getDefaultEngineModelLabel('claude', store.settings, store.providerModels)
+  );
+  const antigravityDefaultLabel = $derived(
+    getDefaultEngineModelLabel('antigravity', store.settings, store.providerModels)
+  );
 
   function clampMenuPos(rawX: number, rawY: number, menuW = 230, menuH = 340) {
     const maxW = typeof window !== 'undefined' ? window.innerWidth : 1200;
@@ -128,13 +140,32 @@
     teamContextMenu = { team, x, y };
   }
 
-  function closeMenus() {
+  function openProjectContext(e: MouseEvent, project: Project) {
+    e.preventDefault();
     plusMenuOpen = false;
     userMenuOpen = false;
     botContextMenu = null;
     threadContextMenu = null;
     teamContextMenu = null;
     sectionPopover = null;
+    const { x, y } = clampMenuPos(e.clientX, e.clientY, 224, 150);
+    projectContextMenu = { project, x, y };
+  }
+
+  function closeMenus() {
+    plusMenuOpen = false;
+    userMenuOpen = false;
+    botContextMenu = null;
+    threadContextMenu = null;
+    teamContextMenu = null;
+    projectContextMenu = null;
+    sectionPopover = null;
+  }
+
+  function shortenPath(rawPath: string): string {
+    const clean = (rawPath || '').trim();
+    if (!clean) return '';
+    return clean.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~');
   }
 
   function startRenameBot(bot: Bot) {
@@ -256,6 +287,16 @@
             >
               <Users size={15} />
               <span>New Team</span>
+            </button>
+            <button
+              class="menu-item"
+              onclick={() => {
+                plusMenuOpen = false;
+                store.openCreateProject();
+              }}
+            >
+              <Folder size={15} />
+              <span>New Project</span>
             </button>
             <button
               class="menu-item"
@@ -469,6 +510,16 @@
             </div>
           {/if}
 
+          {#if (team.projects?.length ?? 0) > 0}
+            <span
+              class="team-proj-badge"
+              title={(team.projects ?? []).map((p) => `${p.name}: ${p.path}`).join('\n')}
+            >
+              <Folder size={10} />
+              <span>{team.projects?.length}</span>
+            </span>
+          {/if}
+
           <span class="team-count">{team.members.length}</span>
 
           <button
@@ -479,6 +530,58 @@
             onclick={(e) => {
               e.stopPropagation();
               store.openEditTeam(team);
+            }}
+          >
+            <Pencil size={12} />
+          </button>
+        </div>
+      {/each}
+    {/if}
+
+    <!-- Projects Section -->
+    <div class="section-header-row teams-hdr">
+      <span class="section-label">Projects</span>
+      <div class="section-hdr-actions">
+        <button
+          class="section-plus"
+          title="New Project"
+          onclick={() => store.openCreateProject()}
+          aria-label="Create new project"
+        >
+          <Plus size={13} strokeWidth={2.2} />
+        </button>
+      </div>
+    </div>
+
+    {#if store.projects.length === 0}
+      <button class="empty-threads-btn" onclick={() => store.openCreateProject()}>
+        <Folder size={13} />
+        <span>Add a project folder</span>
+      </button>
+    {:else}
+      {#each store.projects as project (project.id)}
+        <div
+          class="team-row"
+          role="button"
+          tabindex="0"
+          title={project.path}
+          onclick={() => store.openEditProject(project)}
+          oncontextmenu={(e) => openProjectContext(e, project)}
+          onkeydown={(e) => e.key === 'Enter' && store.openEditProject(project)}
+        >
+          <span class="proj-row-ico" style:color={project.color}><Folder size={13} /></span>
+          <div class="proj-row-copy">
+            <span class="team-name">{project.name}</span>
+            <span class="proj-row-path">{shortenPath(project.path)}</span>
+          </div>
+          <button
+            type="button"
+            class="team-edit-btn"
+            title="Edit project"
+            aria-label="Edit {project.name}"
+            onclick={(e) => {
+              e.stopPropagation();
+              store.openEditProject(project);
             }}
           >
             <Pencil size={12} />
@@ -546,6 +649,36 @@
         {/each}
       {/each}
     {/if}
+  </div>
+
+  <!-- Global AI Engine Quick Switcher -->
+  <div class="engine-switch-bar">
+    <div class="engine-switch" role="radiogroup" aria-label="Global AI Engine">
+      <button
+        type="button"
+        role="radio"
+        aria-checked={!store.isAntigravity}
+        class="engine-seg claude"
+        class:active={!store.isAntigravity}
+        title="Claude · Default: {claudeDefaultLabel} (applies to all threads)"
+        onclick={() => store.setAgentEngine('claude')}
+      >
+        <Terminal size={12} strokeWidth={2.1} />
+        <span>Claude</span>
+      </button>
+      <button
+        type="button"
+        role="radio"
+        aria-checked={store.isAntigravity}
+        class="engine-seg antigravity"
+        class:active={store.isAntigravity}
+        title="Antigravity · Default: {antigravityDefaultLabel} (applies to all threads)"
+        onclick={() => store.setAgentEngine('antigravity')}
+      >
+        <Sparkles size={12} strokeWidth={2.1} />
+        <span>Antigravity</span>
+      </button>
+    </div>
   </div>
 
   <!-- Bottom User & Apps Bar -->
@@ -966,6 +1099,56 @@
     >
       <Trash2 size={15} />
       <span>Delete team</span>
+    </button>
+  </div>
+{/if}
+
+{#if projectContextMenu}
+  {@const project = projectContextMenu.project}
+  <div
+    class="dropdown-menu ctx-menu"
+    role="menu"
+    tabindex="-1"
+    style:left="{projectContextMenu.x}px"
+    style:top="{projectContextMenu.y}px"
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => e.key === 'Escape' && closeMenus()}
+  >
+    <button
+      class="menu-item"
+      onclick={() => {
+        const target = project;
+        projectContextMenu = null;
+        store.openEditProject(target);
+      }}
+    >
+      <Pencil size={15} />
+      <span>Edit project</span>
+    </button>
+    <button
+      class="menu-item"
+      onclick={() => {
+        const target = project;
+        projectContextMenu = null;
+        store.copyText(target.path, 'Folder path copied');
+      }}
+    >
+      <Copy size={15} />
+      <span>Copy folder path</span>
+    </button>
+
+    <div class="menu-divider"></div>
+
+    <button
+      class="menu-item danger"
+      onclick={() => {
+        const target = project;
+        projectContextMenu = null;
+        store.deleteProject(target.id);
+      }}
+    >
+      <Trash2 size={15} />
+      <span>Remove project</span>
     </button>
   </div>
 {/if}
@@ -1511,6 +1694,74 @@
     margin-left: 4px;
   }
 
+  .engine-switch-bar {
+    padding: 8px 12px 4px;
+    flex-shrink: 0;
+  }
+
+  .engine-switch {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+  }
+
+  .engine-seg {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+    cursor: pointer;
+  }
+
+  .engine-seg:hover:not(.active) {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  .engine-seg.claude.active {
+    background: rgba(217, 119, 87, 0.18);
+    color: #f6b299;
+    box-shadow: inset 0 0 0 1px rgba(217, 119, 87, 0.35);
+  }
+
+  .engine-seg.antigravity.active {
+    background: rgba(99, 102, 241, 0.22);
+    color: #c7d2fe;
+    box-shadow: inset 0 0 0 1px rgba(129, 140, 248, 0.4);
+  }
+
+  :global([data-theme='light']) .engine-switch {
+    background: rgba(15, 23, 42, 0.05);
+    border-color: rgba(15, 23, 42, 0.08);
+  }
+
+  :global([data-theme='light']) .engine-seg:hover:not(.active) {
+    background: rgba(15, 23, 42, 0.04);
+  }
+
+  :global([data-theme='light']) .engine-seg.claude.active {
+    background: #ffffff;
+    color: #c2410c;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), inset 0 0 0 1px rgba(217, 119, 87, 0.35);
+  }
+
+  :global([data-theme='light']) .engine-seg.antigravity.active {
+    background: #ffffff;
+    color: #4338ca;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), inset 0 0 0 1px rgba(99, 102, 241, 0.35);
+  }
+
   .sidebar-footer {
     height: 58px;
     padding: 0 12px 6px 14px;
@@ -1699,6 +1950,42 @@
     font-size: 10.5px;
     font-weight: 600;
     flex-shrink: 0;
+  }
+
+  .team-proj-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 5px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 10px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .proj-row-ico {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .proj-row-copy {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+    gap: 1px;
+  }
+
+  .proj-row-path {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .side-count-pill {

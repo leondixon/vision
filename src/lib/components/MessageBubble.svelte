@@ -12,7 +12,8 @@
     Trash2
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
-  import { renderMarkdown } from '../markdown';
+  import ArtifactCard from './ArtifactCard.svelte';
+  import { renderMarkdown, handleMarkdownClickEvent } from '../markdown';
   import { resolveAttachmentUrl } from '../api';
   import { getEffectiveSwatch } from '../colors';
   import { store } from '../stores/app.svelte';
@@ -105,12 +106,16 @@
   }
 
   function handleMarkdownClick(e: MouseEvent) {
-    const target = e.target as HTMLElement | null;
-    const btn = target?.closest<HTMLButtonElement>('.code-copy-btn');
-    if (!btn) return;
-    e.stopPropagation();
-    const code = btn.dataset.code ?? '';
-    store.copyText(code, 'Code copied');
+    handleMarkdownClickEvent(e, {
+      onCopyCode: (code) => store.copyText(code, 'Code copied'),
+      onOpenUrl: (href, openExternal) => {
+        if (openExternal) {
+          void store.openExternalUrl(href);
+        } else {
+          store.openUrlInViewer(href);
+        }
+      }
+    });
   }
 </script>
 
@@ -250,16 +255,23 @@
                 <img src={resolveAttachmentUrl(att.url)} alt={att.original_name} />
               </button>
             {:else}
-              <a
+              <button
+                type="button"
                 class="file-card"
-                href={resolveAttachmentUrl(att.url)}
-                target="_blank"
-                rel="noopener noreferrer"
+                onclick={() => store.openAttachmentInViewer(att)}
               >
                 <FileText size={16} />
                 <span>{att.original_name}</span>
-              </a>
+              </button>
             {/if}
+          {/each}
+        </div>
+      {/if}
+
+      {#if (message.artifacts?.length ?? 0) > 0}
+        <div class="artifacts-wrap" class:is-user={isUser}>
+          {#each message.artifacts ?? [] as art (art.id)}
+            <ArtifactCard artifact={art} />
           {/each}
         </div>
       {/if}
@@ -903,5 +915,17 @@
   .tr-open-btn:hover {
     background: rgba(246, 148, 18, 0.28);
     color: #ffd591;
+  }
+
+  .artifacts-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 6px;
+    align-items: flex-start;
+  }
+
+  .artifacts-wrap.is-user {
+    align-items: flex-end;
   }
 </style>

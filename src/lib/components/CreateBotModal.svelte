@@ -6,7 +6,8 @@
     PROVIDER_OPTIONS,
     PERSONA_PRESETS,
     formatModelBadge,
-    getModelsForProvider,
+    getDefaultEngineModelLabel,
+    getEngineModels,
     groupModelsForProvider,
     type PersonaPreset,
     type PersonaPresetId
@@ -40,13 +41,32 @@
   const row2Swatches = BOT_SWATCHES.slice(6, 11);
 
   const canCreate = $derived(name.trim().length > 0 && !creating);
-  const isLocalRuntime = $derived(provider === 'claude_code' || provider === 'antigravity');
-  const providerGroup = $derived(
-    getModelsForProvider(provider, store.providerModels, store.settings.provider)
+  const isLocalRuntime = $derived(
+    store.isAntigravity || provider === 'claude_code' || provider === 'antigravity'
   );
-  const availableModels = $derived(providerGroup?.models ?? []);
+  const providerGroup = $derived(
+    getEngineModels(
+      store.agentEngine,
+      store.providerModels,
+      provider || store.settings.provider
+    )
+  );
+  const availableModels = $derived.by(() => {
+    const list = providerGroup?.models ?? [];
+    if (list.length > 0) return list;
+    if (store.isAntigravity) return [];
+    return [
+      { id: 'opus', name: 'Claude Opus (Latest)', provider: 'claude_code', is_default: false },
+      { id: 'sonnet', name: 'Claude Sonnet (Latest)', provider: 'claude_code', is_default: true },
+      { id: 'haiku', name: 'Claude Haiku (Latest)', provider: 'claude_code', is_default: false }
+    ];
+  });
   const groupedModels = $derived(
-    groupModelsForProvider(provider, availableModels, store.settings.provider)
+    groupModelsForProvider(
+      store.isAntigravity ? 'antigravity' : provider || store.settings.provider,
+      availableModels,
+      store.settings.provider
+    )
   );
   const modelInList = $derived(
     model.trim().length > 0 && availableModels.some((m) => m.id === model.trim())
@@ -59,24 +79,23 @@
   );
   const assignedBadge = $derived(
     formatModelBadge(
-      { provider: provider || null, model: model.trim() || null },
+      {
+        provider: provider || null,
+        model: !store.isAntigravity ? model.trim() || null : null,
+        claude_model: !store.isAntigravity ? model.trim() || null : null,
+        antigravity_model: store.isAntigravity ? model.trim() || null : null
+      },
       store.settings,
       store.providerModels
     )
   );
-  const defaultModelHint = $derived.by(() => {
-    if (providerGroup?.current_model_id) {
-      return (
-        providerGroup.models.find((m) => m.id === providerGroup.current_model_id)?.name ??
-        providerGroup.current_model_id
-      );
-    }
-    return '';
-  });
+  const defaultModelHint = $derived(
+    getDefaultEngineModelLabel(store.agentEngine, store.settings, store.providerModels)
+  );
   const modelPlaceholder = $derived(
-    provider === 'antigravity'
-      ? 'Enter ACP model ID'
-      : 'Enter Anthropic model ID (e.g. opus, sonnet)'
+    store.isAntigravity
+      ? 'Enter Antigravity ACP model ID'
+      : 'Enter Claude model ID (e.g. opus, sonnet)'
   );
 
   function closeModal() {
@@ -106,7 +125,11 @@
 
   function handleProviderChange(nextProvider: string) {
     provider = nextProvider;
-    const nextGroup = getModelsForProvider(nextProvider, store.providerModels, store.settings.provider);
+    const nextGroup = getEngineModels(
+      store.agentEngine,
+      store.providerModels,
+      nextProvider || store.settings.provider
+    );
     const nextModels = nextGroup?.models ?? [];
     if (model.trim() && !nextModels.some((m) => m.id === model.trim())) {
       model = '';
@@ -128,12 +151,15 @@
     creating = true;
     errorMsg = null;
     try {
+      const trimmedModel = model.trim() || null;
       const extras: CreateBotExtras & { is_private?: boolean } = {
         role,
         description: description.trim() || undefined,
         system_prompt: systemPrompt.trim() || undefined,
         provider: provider || null,
-        model: model.trim() || null,
+        model: !store.isAntigravity ? trimmedModel : null,
+        claude_model: !store.isAntigravity ? trimmedModel : null,
+        antigravity_model: store.isAntigravity ? trimmedModel : null,
         working_dir: workingDir.trim() || null,
         is_private: isPrivate
       };

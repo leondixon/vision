@@ -1,6 +1,9 @@
 import { api, initApiBase } from '../api';
 import type {
+  AgentEngine,
   AppSettings,
+  Artifact,
+  ArtifactKind,
   Attachment,
   Bot,
   BotMember,
@@ -13,6 +16,7 @@ import type {
   MacAppStatus,
   Message,
   PendingAcpPermission,
+  Project,
   Routine,
   Skill,
   TeachTaskReq,
@@ -20,7 +24,8 @@ import type {
   Thread,
   ThreadDecision,
   ThreadMessage,
-  VaultEntry
+  VaultEntry,
+  ViewerTab
 } from '../types';
 
 export interface CreateBotExtras {
@@ -30,6 +35,8 @@ export interface CreateBotExtras {
   provider?: string | null;
   model?: string | null;
   working_dir?: string | null;
+  claude_model?: string | null;
+  antigravity_model?: string | null;
 }
 
 export interface ThreadThinkingBot {
@@ -47,6 +54,7 @@ interface PersistedUiState {
   inspectorOpen?: boolean;
   inspectorTab?: 'activity' | 'library';
   threadInfoOpen?: boolean;
+  viewerWidth?: number;
 }
 
 const UI_STATE_STORAGE_KEY = 'clankers:ui-state:v1';
@@ -95,6 +103,15 @@ export class AppStore {
   private _inspectorOpen = $state(false);
   private _inspectorTab = $state<'activity' | 'library'>('activity');
   private _threadInfoOpen = $state(false);
+  private _viewerOpen = $state(false);
+  private _viewerWidth = $state(560);
+
+  // Viewer & Artifacts state
+  artifacts = $state<Artifact[]>([]);
+  viewerTabs = $state<ViewerTab[]>([]);
+  activeViewerTabId = $state<string | null>(null);
+  viewerMaximized = $state(false);
+  viewerLauncherOpen = $state(false);
 
   bots = $state<Bot[]>([]);
   messages = $state<Message[]>([]);
@@ -109,8 +126,11 @@ export class AppStore {
   // Threads, Teams & Integrations state
   threads = $state<Thread[]>([]);
   teams = $state<Team[]>([]);
+  projects = $state<Project[]>([]);
   teamModalOpen = $state(false);
   editingTeam = $state<Team | null>(null);
+  projectModalOpen = $state(false);
+  editingProject = $state<Project | null>(null);
   createThreadPresetTeamId = $state<string | null>(null);
   threadMessages = $state<ThreadMessage[]>([]);
   sideThreads = $state<Thread[]>([]);
@@ -153,6 +173,8 @@ export class AppStore {
     model: 'grok-3-mini',
     api_key: '',
     base_url: '',
+    agent_engine: 'claude',
+    claude_model: 'sonnet',
     claude_cli_path: 'claude',
     claude_working_dir: '',
     claude_permission_mode: 'default',
@@ -230,6 +252,15 @@ export class AppStore {
       this._inspectorTab = savedUi.inspectorTab;
     }
     if (savedUi.threadInfoOpen !== undefined) this._threadInfoOpen = !!savedUi.threadInfoOpen;
+    if (
+      typeof savedUi.viewerWidth === 'number' &&
+      Number.isFinite(savedUi.viewerWidth) &&
+      savedUi.viewerWidth >= 340
+    ) {
+      this._viewerWidth = Math.round(savedUi.viewerWidth);
+    } else if (typeof window !== 'undefined') {
+      this._viewerWidth = Math.round(Math.min(760, Math.max(420, window.innerWidth * 0.46)));
+    }
   }
 
   private persistUiState() {
@@ -239,7 +270,8 @@ export class AppStore {
       activeThreadId: this._activeThreadId,
       inspectorOpen: this._inspectorOpen,
       inspectorTab: this._inspectorTab,
-      threadInfoOpen: this._threadInfoOpen
+      threadInfoOpen: this._threadInfoOpen,
+      viewerWidth: this._viewerWidth
     } satisfies PersistedUiState);
   }
 
@@ -273,6 +305,10 @@ export class AppStore {
   }
   set inspectorOpen(val: boolean) {
     this._inspectorOpen = val;
+    if (val) {
+      this._viewerOpen = false;
+      this.viewerMaximized = false;
+    }
     this.persistUiState();
   }
 
@@ -290,6 +326,8 @@ export class AppStore {
   set threadInfoOpen(val: boolean) {
     this._threadInfoOpen = val;
     if (val) {
+      this._viewerOpen = false;
+      this.viewerMaximized = false;
       this.activeSideThreadId = null;
       this.sideThreadReplyTo = null;
       this.sideThreadPendingAttachments = [];
@@ -301,6 +339,43 @@ export class AppStore {
     }
     this.persistUiState();
   }
+
+  get viewerOpen(): boolean {
+    return this._viewerOpen;
+  }
+  set viewerOpen(val: boolean) {
+    this._viewerOpen = val;
+    if (val) {
+      this._inspectorOpen = false;
+      this._threadInfoOpen = false;
+      this.activeSideThreadId = null;
+      this.sideThreadReplyTo = null;
+      this.sideThreadPendingAttachments = [];
+      this.activeDecisionId = null;
+      this.activeDecisionThread = null;
+      this.decisionMessages = [];
+      this.decisionReplyTo = null;
+      this.decisionPendingAttachments = [];
+      this.persistUiState();
+    } else {
+      this.viewerMaximized = false;
+      this.viewerLauncherOpen = false;
+    }
+  }
+
+  get viewerWidth(): number {
+    return this._viewerWidth;
+  }
+  set viewerWidth(val: number) {
+    const clamped = Math.round(Math.max(360, Math.min(1200, val)));
+    this._viewerWidth = clamped;
+    this.persistUiState();
+  }
+
+  activeViewerTab = $derived.by(() => {
+    if (!this.activeViewerTabId) return null;
+    return this.viewerTabs.find((t) => t.id === this.activeViewerTabId) ?? null;
+  });
 
   // Backward-compatible computed streaming getters
   get thinkingBotId(): string | null {
@@ -510,11 +585,12 @@ export class AppStore {
     this.initError = null;
     try {
       await initApiBase();
-      const [bots, threads, teams, settings, connectors, vault, integrationStatus] =
+      const [bots, threads, teams, projects, settings, connectors, vault, integrationStatus] =
         await Promise.all([
           api.listBots(),
           api.listThreads().catch(() => [] as Thread[]),
           api.listTeams().catch(() => [] as Team[]),
+          api.listProjects().catch(() => [] as Project[]),
           api.getSettings(),
           api.listConnectors(),
           api.listVault(),
@@ -523,6 +599,7 @@ export class AppStore {
       this.bots = bots;
       this.threads = threads;
       this.teams = teams;
+      this.projects = projects;
       this.settings = { ...this.settings, ...settings };
       this.globalConnectors = connectors;
       this.allVault = vault;
@@ -630,7 +707,7 @@ export class AppStore {
     const bot = this.bots.find((b) => b.id === id);
     this.unreadBannerCount = bot?.unread_count ?? 0;
 
-    const [messages, routines, skills, library, botConnectors, botVault, botMembers, computerState] =
+    const [messages, routines, skills, library, botConnectors, botVault, botMembers, computerState, artifacts] =
       await Promise.all([
         api.listMessages(id),
         api.listRoutines(id),
@@ -639,7 +716,8 @@ export class AppStore {
         api.listBotConnectors(id),
         api.listVault(id),
         api.listBotMembers(id).catch(() => [] as BotMember[]),
-        api.getComputerState(id).catch(() => null)
+        api.getComputerState(id).catch(() => null),
+        api.listArtifacts('bot', id).catch(() => [] as Artifact[])
       ]);
 
     if (this._activeBotId !== id) return;
@@ -651,6 +729,7 @@ export class AppStore {
     this.botVault = botVault;
     this.botMembers = botMembers;
     this.computerState = computerState;
+    this.artifacts = artifacts;
     if (computerState) {
       this.pendingApprovalsCount = computerState.pending_count;
     }
@@ -706,6 +785,7 @@ export class AppStore {
     this.botConnectors = [];
     this.botVault = [];
     this.library = { private_files: [], bot_files: [] };
+    this.artifacts = [];
     this.unreadBannerCount = 0;
 
     // Trigger authentic onboarding stream (pulsing dot -> greeting -> interactive card)
@@ -821,6 +901,8 @@ export class AppStore {
           } else if (ev.type === 'thread_created' && ev.thread) {
             this.patchThreadInList(ev.thread);
             this.showToast(`Created thread #${ev.thread.slug}`);
+          } else if (ev.type === 'artifact_created' && ev.artifact) {
+            this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
           } else if (ev.type === 'done') {
             this.clearBotStreamState(bot.id);
             if (isViewing && ev.message) {
@@ -1290,11 +1372,12 @@ export class AppStore {
     this.decisionPendingAttachments = [];
     this.persistUiState();
 
-    const [thread, messages, sideThreads, decisions] = await Promise.all([
+    const [thread, messages, sideThreads, decisions, artifacts] = await Promise.all([
       api.getThread(id).catch(() => this.threads.find((t) => t.id === id) ?? null),
       api.listThreadMessages(id),
       api.listSideThreads(id).catch(() => [] as Thread[]),
-      api.listThreadDecisions(id).catch(() => [] as ThreadDecision[])
+      api.listThreadDecisions(id).catch(() => [] as ThreadDecision[]),
+      api.listArtifacts('thread', id).catch(() => [] as Artifact[])
     ]);
 
     if (this._activeThreadId !== id) return;
@@ -1305,6 +1388,7 @@ export class AppStore {
     this.sideThreads = sideThreads;
     this.threadDecisions = this.sortDecisions(decisions);
     this.syncThreadDecisionCounts(id, decisions);
+    this.artifacts = artifacts;
 
     const current = thread ?? this.threads.find((t) => t.id === id);
     if (current && current.unread_count > 0) {
@@ -1328,14 +1412,106 @@ export class AppStore {
     this.teamModalOpen = true;
   }
 
+  openCreateProject() {
+    this.editingProject = null;
+    this.projectModalOpen = true;
+  }
+
+  openEditProject(project: Project) {
+    this.editingProject = project;
+    this.projectModalOpen = true;
+  }
+
+  async createProject(body: {
+    name: string;
+    description?: string;
+    path?: string | null;
+    color?: string;
+  }) {
+    const created = await api.createProject(body);
+    this.projects = [...this.projects, created];
+    this.projectModalOpen = false;
+    this.editingProject = null;
+    this.showToast(`Created project "${created.name}"`);
+    return created;
+  }
+
+  async updateProject(
+    id: string,
+    body: {
+      name?: string;
+      description?: string;
+      path?: string;
+      color?: string;
+    }
+  ) {
+    const updated = await api.updateProject(id, body);
+    this.projects = this.projects.map((p) => (p.id === id ? updated : p));
+    this.teams = this.teams.map((t) => ({
+      ...t,
+      projects: (t.projects ?? []).map((p) => (p.id === id ? updated : p))
+    }));
+    this.threads = this.threads.map((t) => ({
+      ...t,
+      projects: (t.projects ?? []).map((p) => (p.id === id ? updated : p))
+    }));
+    this.projectModalOpen = false;
+    this.editingProject = null;
+    this.showToast(`Updated project "${updated.name}"`);
+    return updated;
+  }
+
+  async deleteProject(id: string) {
+    const target = this.projects.find((p) => p.id === id);
+    await api.deleteProject(id);
+    this.projects = this.projects.filter((p) => p.id !== id);
+    this.teams = this.teams.map((t) => ({
+      ...t,
+      projects: (t.projects ?? []).filter((p) => p.id !== id)
+    }));
+    this.threads = this.threads.map((t) => ({
+      ...t,
+      projects: (t.projects ?? []).filter((p) => p.id !== id)
+    }));
+    if (this.editingProject?.id === id) {
+      this.editingProject = null;
+      this.projectModalOpen = false;
+    }
+    this.showToast(`Removed project "${target?.name ?? 'project'}"`);
+  }
+
+  async addThreadProject(threadId: string, projectId: string) {
+    const res = await api.addThreadProject(threadId, projectId);
+    this.patchThreadInList(res.thread);
+    this.showToast(`Added project "${res.project.name}"`);
+    return res;
+  }
+
+  async removeThreadProject(threadId: string, projectId: string) {
+    const res = await api.removeThreadProject(threadId, projectId);
+    this.patchThreadInList(res.thread);
+    this.showToast('Removed project from thread');
+    return res;
+  }
+
   async createTeam(body: {
     name: string;
     description?: string;
     color?: string;
     bot_ids?: string[];
+    project_ids?: string[];
+    workspace_path?: string | null;
+    auto_create_workspace?: boolean;
   }) {
     const created = await api.createTeam(body);
     this.teams = [...this.teams, created];
+    if (created.projects && created.projects.length > 0) {
+      const existingIds = new Set(this.projects.map((p) => p.id));
+      const newOnes = created.projects.filter((p) => !existingIds.has(p.id));
+      if (newOnes.length > 0) {
+        this.projects = [...this.projects, ...newOnes];
+      }
+    }
     this.teamModalOpen = false;
     this.editingTeam = null;
     this.showToast(`Created team "${created.name}"`);
@@ -1349,6 +1525,7 @@ export class AppStore {
       description?: string;
       color?: string;
       bot_ids?: string[];
+      project_ids?: string[];
     }
   ) {
     const updated = await api.updateTeam(id, body);
@@ -1420,18 +1597,25 @@ export class AppStore {
     topic?: string;
     participant_ids: string[];
     team_ids?: string[];
+    project_ids?: string[];
     created_by_bot_id?: string | null;
     origin_message_id?: string | null;
     initial_message?: string;
     execution_mode?: 'orchestrated' | 'acp_swarm';
     acp_working_dir?: string | null;
   }) {
-    const created = await api.createThread(body);
+    const { initial_message, ...createPayload } = body;
+    const kickoffPrompt =
+      initial_message?.trim() || body.topic?.trim() || body.title.trim();
+    const created = await api.createThread(createPayload);
     this.patchThreadInList(created);
     this.createThreadOpen = false;
     this.createThreadPresetTeamId = null;
     await this.selectThread(created.id);
     this.showToast(`Created #${created.slug}`);
+    if (kickoffPrompt) {
+      void this.sendThreadMessage(kickoffPrompt);
+    }
     return created;
   }
 
@@ -1604,6 +1788,8 @@ export class AppStore {
             }
           } else if (ev.type === 'participant_added' && ev.thread) {
             this.patchThreadInList(ev.thread);
+          } else if (ev.type === 'artifact_created' && ev.artifact) {
+            this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
           } else if (ev.type === 'bot_thinking') {
             this.threadThinkingBots = {
               ...this.threadThinkingBots,
@@ -1760,6 +1946,8 @@ export class AppStore {
               ...this.threadStreamingTexts,
               [thread.id]: (this.threadStreamingTexts[thread.id] ?? '') + (ev.text || '')
             };
+          } else if (ev.type === 'artifact_created' && ev.artifact) {
+            this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
           } else if (ev.type === 'bot_done' || ev.type === 'done') {
             replaced = true;
             this.clearThreadStreamState(thread.id);
@@ -1905,6 +2093,8 @@ export class AppStore {
 
   async openSideThread(sideThreadId: string) {
     this._threadInfoOpen = false;
+    this._viewerOpen = false;
+    this.viewerMaximized = false;
     this.activeSideThreadId = sideThreadId;
     this.sideThreadReplyTo = null;
     this.sideThreadPendingAttachments = [];
@@ -2065,6 +2255,8 @@ export class AppStore {
             }
           } else if (ev.type === 'participant_added' && ev.thread) {
             this.patchThreadInList(ev.thread);
+          } else if (ev.type === 'artifact_created' && ev.artifact) {
+            this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
           } else if (ev.type === 'bot_thinking') {
             this.threadThinkingBots = {
               ...this.threadThinkingBots,
@@ -2205,6 +2397,8 @@ export class AppStore {
               ...this.threadStreamingTexts,
               [side.id]: (this.threadStreamingTexts[side.id] ?? '') + (ev.text || '')
             };
+          } else if (ev.type === 'artifact_created' && ev.artifact) {
+            this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
           } else if (ev.type === 'bot_done' || ev.type === 'done') {
             replaced = true;
             this.clearThreadStreamState(side.id);
@@ -2414,6 +2608,8 @@ export class AppStore {
     try {
       const res = await api.openDecisionSubChat(decisionId);
       this._threadInfoOpen = false;
+      this._viewerOpen = false;
+      this.viewerMaximized = false;
       this.persistUiState();
       this.activeDecisionId = res.decision.id;
       this.activeDecisionThread = res.thread;
@@ -2555,6 +2751,8 @@ export class AppStore {
             }
           } else if (ev.type === 'participant_added' && ev.thread) {
             this.patchThreadInList(ev.thread);
+          } else if (ev.type === 'artifact_created' && ev.artifact) {
+            this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
           } else if (ev.type === 'bot_thinking') {
             this.threadThinkingBots = {
               ...this.threadThinkingBots,
@@ -2695,6 +2893,8 @@ export class AppStore {
               [decisionThread.id]:
                 (this.threadStreamingTexts[decisionThread.id] ?? '') + (ev.text || '')
             };
+          } else if (ev.type === 'artifact_created' && ev.artifact) {
+            this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
           } else if (ev.type === 'bot_done' || ev.type === 'done') {
             replaced = true;
             this.clearThreadStreamState(decisionThread.id);
@@ -2821,6 +3021,28 @@ export class AppStore {
       origin_message_id: msg.id,
       initial_message: msg.content
     });
+  }
+
+  get agentEngine(): AgentEngine {
+    return this.settings.agent_engine === 'antigravity' ? 'antigravity' : 'claude';
+  }
+
+  get isAntigravity(): boolean {
+    return this.agentEngine === 'antigravity';
+  }
+
+  async setAgentEngine(engine: AgentEngine) {
+    if (this.agentEngine === engine) return;
+    await this.updateSettings({ agent_engine: engine });
+    if (this.settings.agent_engine !== engine) {
+      this.showToast('Backend is out of date — restart the app to enable global engine switching');
+      return;
+    }
+    this.showToast(
+      engine === 'antigravity'
+        ? 'Switched globally to Antigravity'
+        : 'Switched globally to Claude'
+    );
   }
 
   async updateSettings(patch: Partial<AppSettings>) {
@@ -3016,6 +3238,8 @@ export class AppStore {
           } else if (ev.type === 'thread_created' && ev.thread) {
             this.patchThreadInList(ev.thread);
             this.showToast(`Created thread #${ev.thread.slug}`);
+          } else if (ev.type === 'artifact_created' && ev.artifact) {
+            this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
           } else if (ev.type === 'done') {
             replaced = true;
             this.clearBotStreamState(bot.id);
@@ -3317,6 +3541,355 @@ export class AppStore {
       await navigator.clipboard.writeText(text);
     }
     this.showToast(label);
+  }
+
+  // ---- In-App Website & Artifact Viewer ----
+
+  async openExternalUrl(url: string) {
+    const trimmed = url.trim();
+    if (!/^https?:\/\//i.test(trimmed)) {
+      this.showToast('Only http(s) URLs can be opened externally');
+      return;
+    }
+    if (window.clankers?.openExternal) {
+      try {
+        await window.clankers.openExternal(trimmed);
+        return;
+      } catch {
+        // fall through to window.open
+      }
+    }
+    window.open(trimmed, '_blank', 'noopener,noreferrer');
+  }
+
+  private inferKindFromPath(filePath: string, isDir = false): { kind: ArtifactKind; language: string | null } {
+    if (isDir) return { kind: 'website', language: null };
+    const lower = filePath.toLowerCase();
+    const dot = lower.lastIndexOf('.');
+    const ext = dot >= 0 ? lower.slice(dot + 1) : '';
+    if (ext === 'md' || ext === 'markdown' || ext === 'mdx') {
+      return { kind: 'markdown', language: 'markdown' };
+    }
+    if (ext === 'html' || ext === 'htm') {
+      return { kind: 'html', language: 'html' };
+    }
+    if (ext === 'svg') {
+      return { kind: 'svg', language: 'svg' };
+    }
+    if (ext === 'json' || ext === 'jsonl') {
+      return { kind: 'json', language: 'json' };
+    }
+    if (ext === 'txt' || ext === 'log' || ext === 'csv' || ext === 'env') {
+      return { kind: 'text', language: ext };
+    }
+    const codeExts = new Set([
+      'ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'svelte', 'vue',
+      'rs', 'py', 'go', 'java', 'kt', 'swift', 'c', 'h', 'cpp', 'hpp', 'cs',
+      'rb', 'php', 'sh', 'bash', 'zsh', 'sql', 'css', 'scss', 'less',
+      'yaml', 'yml', 'toml', 'xml', 'ini', 'dockerfile', 'makefile'
+    ]);
+    if (codeExts.has(ext)) {
+      return { kind: 'code', language: ext };
+    }
+    return { kind: 'text', language: ext || null };
+  }
+
+  private upsertScopedArtifact(artifact: Artifact) {
+    const matchesScope =
+      (this._activeView === 'thread' &&
+        artifact.scope_type === 'thread' &&
+        artifact.scope_id === this._activeThreadId) ||
+      (this._activeView === 'bot' &&
+        artifact.scope_type === 'bot' &&
+        artifact.scope_id === this._activeBotId) ||
+      artifact.scope_type === 'global';
+
+    if (matchesScope) {
+      const idx = this.artifacts.findIndex((a) => a.id === artifact.id);
+      if (idx >= 0) {
+        this.artifacts = this.artifacts.map((a) => (a.id === artifact.id ? artifact : a));
+      } else {
+        this.artifacts = [artifact, ...this.artifacts];
+      }
+    }
+
+    // Keep open viewer tabs synced if this artifact is already open
+    if (this.viewerTabs.some((t) => t.type === 'artifact' && t.artifact?.id === artifact.id)) {
+      this.viewerTabs = this.viewerTabs.map((t) =>
+        t.type === 'artifact' && t.artifact?.id === artifact.id
+          ? { ...t, title: artifact.title || t.title, artifact }
+          : t
+      );
+    }
+
+    // Attach to matching message if already rendered
+    if (artifact.message_id) {
+      const attachToList = <T extends { id: string; artifacts?: Artifact[] }>(list: T[]): T[] => {
+        if (!list.some((m) => m.id === artifact.message_id)) return list;
+        return list.map((m) => {
+          if (m.id !== artifact.message_id) return m;
+          const existing = m.artifacts ?? [];
+          if (existing.some((a) => a.id === artifact.id)) {
+            return { ...m, artifacts: existing.map((a) => (a.id === artifact.id ? artifact : a)) };
+          }
+          return { ...m, artifacts: [...existing, artifact] };
+        });
+      };
+      this.messages = attachToList(this.messages);
+      this.threadMessages = attachToList(this.threadMessages);
+      this.sideThreadMessages = attachToList(this.sideThreadMessages);
+      this.decisionMessages = attachToList(this.decisionMessages);
+    }
+  }
+
+  handleArtifactCreated(artifact: Artifact, autoOpen = true) {
+    this.upsertScopedArtifact(artifact);
+    if (autoOpen) {
+      this.openArtifactInViewer(artifact);
+    }
+  }
+
+  async loadScopedArtifacts() {
+    try {
+      if (this._activeView === 'thread' && this._activeThreadId) {
+        const id = this._activeThreadId;
+        const list = await api.listArtifacts('thread', id);
+        if (this._activeView === 'thread' && this._activeThreadId === id) {
+          this.artifacts = list;
+        }
+      } else if (this._activeView === 'bot' && this._activeBotId) {
+        const id = this._activeBotId;
+        const list = await api.listArtifacts('bot', id);
+        if (this._activeView === 'bot' && this._activeBotId === id) {
+          this.artifacts = list;
+        }
+      }
+    } catch {
+      // ignore background refresh error
+    }
+  }
+
+  openUrlInViewer(url: string, title?: string) {
+    let normalized = url.trim();
+    if (!normalized) return;
+    if (!/^https?:\/\//i.test(normalized)) {
+      if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(normalized)) {
+        normalized = `http://${normalized}`;
+      } else {
+        normalized = `https://${normalized}`;
+      }
+    }
+    try {
+      const parsed = new URL(normalized);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        this.showToast('Only http:// and https:// URLs are supported');
+        return;
+      }
+    } catch {
+      this.showToast('Invalid URL');
+      return;
+    }
+
+    const existing = this.viewerTabs.find((t) => t.type === 'url' && t.url === normalized);
+    if (existing) {
+      this.activeViewerTabId = existing.id;
+      this.viewerLauncherOpen = false;
+      this.viewerOpen = true;
+      return;
+    }
+
+    let derivedTitle = title?.trim();
+    if (!derivedTitle) {
+      try {
+        const u = new URL(normalized);
+        derivedTitle = u.host + (u.pathname && u.pathname !== '/' ? u.pathname : '');
+      } catch {
+        derivedTitle = normalized;
+      }
+    }
+
+    const tab: ViewerTab = {
+      id: `url:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`,
+      type: 'url',
+      title: derivedTitle,
+      url: normalized
+    };
+    this.viewerTabs = [...this.viewerTabs, tab];
+    this.activeViewerTabId = tab.id;
+    this.viewerLauncherOpen = false;
+    this.viewerOpen = true;
+  }
+
+  openArtifactInViewer(artifact: Artifact) {
+    this.upsertScopedArtifact(artifact);
+    if (
+      (artifact.source_type === 'file' || artifact.source_type === 'directory') &&
+      artifact.content == null &&
+      artifact.kind !== 'website'
+    ) {
+      void this.refreshArtifactInViewer(artifact.id);
+    }
+    const existing = this.viewerTabs.find(
+      (t) => t.type === 'artifact' && t.artifact?.id === artifact.id
+    );
+    if (existing) {
+      this.activeViewerTabId = existing.id;
+      this.viewerLauncherOpen = false;
+      this.viewerOpen = true;
+      return;
+    }
+    const tab: ViewerTab = {
+      id: `art:${artifact.id}`,
+      type: 'artifact',
+      title: artifact.title || 'Artifact',
+      artifact
+    };
+    this.viewerTabs = [...this.viewerTabs, tab];
+    this.activeViewerTabId = tab.id;
+    this.viewerLauncherOpen = false;
+    this.viewerOpen = true;
+  }
+
+  openAttachmentInViewer(att: Attachment) {
+    if (att.is_image) {
+      this.lightboxAttachment = att;
+      return;
+    }
+    const existing = this.viewerTabs.find(
+      (t) => t.type === 'attachment' && t.attachment?.id === att.id
+    );
+    if (existing) {
+      this.activeViewerTabId = existing.id;
+      this.viewerLauncherOpen = false;
+      this.viewerOpen = true;
+      return;
+    }
+    const tab: ViewerTab = {
+      id: `att:${att.id}`,
+      type: 'attachment',
+      title: att.original_name || att.filename,
+      attachment: att
+    };
+    this.viewerTabs = [...this.viewerTabs, tab];
+    this.activeViewerTabId = tab.id;
+    this.viewerLauncherOpen = false;
+    this.viewerOpen = true;
+  }
+
+  async openWorkspaceFileInViewer(filePath: string, title?: string, isDir = false) {
+    const scope_type = this._activeView === 'thread' && this._activeThreadId ? 'thread' : 'bot';
+    const scope_id = scope_type === 'thread' ? this._activeThreadId : this._activeBotId;
+
+    // Reuse an existing scoped artifact pointing at the exact same file_path
+    const existing = this.artifacts.find(
+      (a) =>
+        a.file_path === filePath &&
+        ((isDir && a.source_type === 'directory') || (!isDir && a.source_type === 'file'))
+    );
+    if (existing) {
+      this.openArtifactInViewer(existing);
+      return existing;
+    }
+
+    const baseName = filePath.split(/[\\/]/).filter(Boolean).pop() || filePath;
+    const inferred = this.inferKindFromPath(filePath, isDir);
+    try {
+      const created = await api.createArtifact({
+        scope_type,
+        scope_id,
+        title: title?.trim() || baseName,
+        kind: inferred.kind,
+        source_type: isDir ? 'directory' : 'file',
+        file_path: filePath,
+        language: inferred.language
+      });
+      this.openArtifactInViewer(created);
+      return created;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Unable to open file in viewer');
+      return null;
+    }
+  }
+
+  async refreshArtifactInViewer(artifactId: string): Promise<Artifact | null> {
+    try {
+      const fresh = await api.getArtifact(artifactId);
+      this.upsertScopedArtifact(fresh);
+      return fresh;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to reload artifact');
+      return null;
+    }
+  }
+
+  async deleteArtifact(id: string) {
+    try {
+      await api.deleteArtifact(id);
+      this.artifacts = this.artifacts.filter((a) => a.id !== id);
+      const strip = <T extends { artifacts?: Artifact[] }>(list: T[]): T[] =>
+        list.map((m) =>
+          m.artifacts?.some((a) => a.id === id)
+            ? { ...m, artifacts: m.artifacts.filter((a) => a.id !== id) }
+            : m
+        );
+      this.messages = strip(this.messages);
+      this.threadMessages = strip(this.threadMessages);
+      this.sideThreadMessages = strip(this.sideThreadMessages);
+      this.decisionMessages = strip(this.decisionMessages);
+
+      const tab = this.viewerTabs.find((t) => t.type === 'artifact' && t.artifact?.id === id);
+      if (tab) {
+        this.closeViewerTab(tab.id);
+      }
+      this.showToast('Artifact removed');
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to delete artifact');
+    }
+  }
+
+  selectViewerTab(tabId: string) {
+    if (this.viewerTabs.some((t) => t.id === tabId)) {
+      this.activeViewerTabId = tabId;
+      this.viewerLauncherOpen = false;
+      this.viewerOpen = true;
+    }
+  }
+
+  closeViewerTab(tabId: string) {
+    const idx = this.viewerTabs.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    const nextTabs = this.viewerTabs.filter((t) => t.id !== tabId);
+    this.viewerTabs = nextTabs;
+    if (this.activeViewerTabId === tabId) {
+      if (nextTabs.length === 0) {
+        this.activeViewerTabId = null;
+        this.viewerLauncherOpen = true;
+      } else {
+        const nextIdx = Math.min(idx, nextTabs.length - 1);
+        this.activeViewerTabId = nextTabs[nextIdx].id;
+      }
+    }
+  }
+
+  updateViewerTab(tabId: string, patch: Partial<ViewerTab>) {
+    this.viewerTabs = this.viewerTabs.map((t) => (t.id === tabId ? { ...t, ...patch } : t));
+  }
+
+  toggleViewer() {
+    if (this.viewerOpen) {
+      this.viewerOpen = false;
+    } else {
+      if (this.viewerTabs.length === 0) {
+        this.viewerLauncherOpen = true;
+      } else if (!this.activeViewerTabId) {
+        this.activeViewerTabId = this.viewerTabs[0].id;
+      }
+      this.viewerOpen = true;
+    }
+  }
+
+  closeViewer() {
+    this.viewerOpen = false;
   }
 }
 

@@ -29,12 +29,14 @@
   import HandoffCard from './HandoffCard.svelte';
   import StatusUpdateCard from './StatusUpdateCard.svelte';
   import DecisionNeededCard from './DecisionNeededCard.svelte';
+  import ArtifactCard from './ArtifactCard.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
   import {
     formatClockTime,
     formatMessageTimestamp,
-    renderThreadMarkdown
+    renderThreadMarkdown,
+    handleMarkdownClickEvent
   } from '../markdown';
   import { formatModelBadge, type ModelBadge } from '../models';
   import type { ThreadMessage } from '../types';
@@ -78,7 +80,28 @@
     isDecisionMode ? store.activeDecisionStreamingText : store.activeSideThreadStreamingText
   );
   const parentThread = $derived(store.activeThread);
+  const isAcpSwarm = $derived(store.isAntigravity);
+  const pendingPermissions = $derived(
+    activePaneThread && isAcpSwarm ? (store.pendingAcpPermissions[activePaneThread.id] ?? []) : []
+  );
+  let respondingPermIds = $state<Record<string, boolean>>({});
   const knownBotNames = $derived(store.bots.map((b) => b.name));
+
+  async function respondSidePermission(
+    requestId: string,
+    outcome: 'selected' | 'cancelled',
+    optionId?: string | null
+  ) {
+    if (!activePaneThread || respondingPermIds[requestId]) return;
+    respondingPermIds = { ...respondingPermIds, [requestId]: true };
+    try {
+      await store.respondAcpPermission(activePaneThread.id, requestId, outcome, optionId);
+    } finally {
+      const next = { ...respondingPermIds };
+      delete next[requestId];
+      respondingPermIds = next;
+    }
+  }
   const isStreaming = $derived(
     activePaneThread !== null &&
       (store.isThreadStreaming(activePaneThread.id) || activeThinkingBot !== null)
@@ -153,12 +176,16 @@
   });
 
   function handleMarkdownClick(e: MouseEvent) {
-    const target = e.target as HTMLElement | null;
-    const btn = target?.closest<HTMLButtonElement>('.code-copy-btn');
-    if (!btn) return;
-    e.stopPropagation();
-    const code = btn.dataset.code ?? '';
-    store.copyText(code, 'Code copied');
+    handleMarkdownClickEvent(e, {
+      onCopyCode: (code) => store.copyText(code, 'Code copied'),
+      onOpenUrl: (href, openExternal) => {
+        if (openExternal) {
+          void store.openExternalUrl(href);
+        } else {
+          store.openUrlInViewer(href);
+        }
+      }
+    });
   }
 
   function getBotModelBadge(
@@ -905,16 +932,23 @@
                           <img src={resolveAttachmentUrl(att.url)} alt={att.original_name} />
                         </button>
                       {:else}
-                        <a
+                        <button
+                          type="button"
                           class="file-card"
-                          href={resolveAttachmentUrl(att.url)}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                          onclick={() => store.openAttachmentInViewer(att)}
                         >
                           <FileText size={14} />
                           <span>{att.original_name}</span>
-                        </a>
+                        </button>
                       {/if}
+                    {/each}
+                  </div>
+                {/if}
+
+                {#if (msg.artifacts?.length ?? 0) > 0}
+                  <div class="artifacts-wrap">
+                    {#each msg.artifacts ?? [] as art (art.id)}
+                      <ArtifactCard artifact={art} />
                     {/each}
                   </div>
                 {/if}
@@ -1020,7 +1054,10 @@
                 <span class="typing-label">thinking…</span>
                 <button
                   class="stop-stream-pill"
-                  onclick={() => store.stopStreaming(activePaneThread.id)}
+                  onclick={() =>
+                    isAcpSwarm
+                      ? store.cancelAcpTurn(activePaneThread.id)
+                      : store.stopStreaming(activePaneThread.id)}
                   title="Stop generating"
                 >
                   <Square size={9} fill="currentColor" />
@@ -1045,12 +1082,45 @@
             <span class="typing-label">Responding…</span>
             <button
               class="stop-stream-pill"
-              onclick={() => store.stopStreaming(activePaneThread.id)}
+              onclick={() =>
+                isAcpSwarm
+                  ? store.cancelAcpTurn(activePaneThread.id)
+                  : store.stopStreaming(activePaneThread.id)}
               title="Stop generating"
             >
               <Square size={9} fill="currentColor" />
               <span>Stop</span>
             </button>
+          </div>
+        {/if}
+
+        {#if isAcpSwarm && pendingPermissions.length > 0}
+          <div class="side-acp-perm-stack">
+            {#each pendingPermissions as perm (perm.request_id)}
+              <div class="side-acp-perm-card" role="alert">
+                <div class="side-acp-perm-title">{perm.tool_title}</div>
+                <div class="side-acp-perm-actions">
+                  {#each perm.options as opt (opt.option_id)}
+                    <button
+                      type="button"
+                      class="side-acp-perm-btn"
+                      disabled={respondingPermIds[perm.request_id]}
+                      onclick={() => respondSidePermission(perm.request_id, 'selected', opt.option_id)}
+                    >
+                      {opt.name}
+                    </button>
+                  {/each}
+                  <button
+                    type="button"
+                    class="side-acp-perm-btn cancel"
+                    disabled={respondingPermIds[perm.request_id]}
+                    onclick={() => respondSidePermission(perm.request_id, 'cancelled', null)}
+                  >
+                    Deny
+                  </button>
+                </div>
+              </div>
+            {/each}
           </div>
         {/if}
       </div>
@@ -2353,5 +2423,56 @@
   .mark-resolved-btn:disabled {
     opacity: 0.5;
     cursor: not-allowed;
+  }
+
+  .artifacts-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .side-acp-perm-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .side-acp-perm-card {
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(129, 140, 248, 0.35);
+    background: rgba(99, 102, 241, 0.1);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .side-acp-perm-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .side-acp-perm-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .side-acp-perm-btn {
+    padding: 5px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 500;
+    background: rgba(99, 102, 241, 0.22);
+    color: var(--text-strong);
+    border: 1px solid rgba(129, 140, 248, 0.4);
+  }
+
+  .side-acp-perm-btn.cancel {
+    background: transparent;
+    color: var(--text-secondary);
+    border-color: var(--border-medium);
   }
 </style>

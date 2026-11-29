@@ -28,7 +28,13 @@
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
   import { BOT_SHAPES, BOT_SWATCHES, getEffectiveSwatch } from '../colors';
-  import { PROVIDER_OPTIONS, getModelsForProvider, groupModelsForProvider } from '../models';
+  import {
+    PROVIDER_OPTIONS,
+    getDefaultEngineModelLabel,
+    getEngineModels,
+    groupModelsForProvider,
+    isClaudeModelId
+  } from '../models';
   import type { Skill, VaultEntry } from '../types';
 
   let shareOpen = $state(false);
@@ -40,8 +46,10 @@
   let editingAbout = $state(false);
   let descDraft = $state('');
   let promptDraft = $state('');
-  let modelDraft = $state('');
-  let customModelMode = $state(false);
+  let claudeModelDraft = $state('');
+  let customClaudeModelMode = $state(false);
+  let antigravityModelDraft = $state('');
+  let customAntigravityModelMode = $state(false);
   let workingDirDraft = $state('');
   let savingModel = $state(false);
   let savingWorkingDir = $state(false);
@@ -82,40 +90,72 @@
   const swatch = $derived(
     getEffectiveSwatch(bot?.color || '#a16b39', store.settings.accent)
   );
-  const providerGroup = $derived(
-    getModelsForProvider(bot?.provider, store.providerModels, store.settings.provider)
+  const effectiveClaudeProvider = $derived(
+    bot?.provider === 'anthropic' || (!bot?.provider && store.settings.provider === 'anthropic')
+      ? 'anthropic'
+      : 'claude_code'
   );
-  const availableModels = $derived(providerGroup?.models ?? []);
-  const groupedModels = $derived(
-    groupModelsForProvider(bot?.provider, availableModels, store.settings.provider)
+  const claudeProviderGroup = $derived(
+    getEngineModels('claude', store.providerModels, effectiveClaudeProvider)
   );
-  const modelInList = $derived(
-    Boolean(bot?.model && availableModels.some((m) => m.id === bot.model))
+  const claudeAvailableModels = $derived.by(() => {
+    const list = claudeProviderGroup?.models ?? [];
+    if (list.length > 0) return list;
+    return [
+      { id: 'opus', name: 'Claude Opus (Latest)', provider: 'claude_code', is_default: false },
+      { id: 'sonnet', name: 'Claude Sonnet (Latest)', provider: 'claude_code', is_default: true },
+      { id: 'haiku', name: 'Claude Haiku (Latest)', provider: 'claude_code', is_default: false }
+    ];
+  });
+  const effectiveBotClaudeModel = $derived.by(() => {
+    const explicit = (bot?.claude_model || '').trim();
+    if (explicit) return explicit;
+    const legacy = (bot?.model || '').trim();
+    if (legacy && isClaudeModelId(legacy)) return legacy;
+    return '';
+  });
+  const claudeModelInList = $derived(
+    Boolean(effectiveBotClaudeModel && claudeAvailableModels.some((m) => m.id === effectiveBotClaudeModel))
   );
+  const showCustomClaudeModelInput = $derived(
+    customClaudeModelMode || (Boolean(effectiveBotClaudeModel) && !claudeModelInList)
+  );
+  const claudeModelSelectValue = $derived(
+    showCustomClaudeModelInput ? '__custom__' : claudeModelInList ? effectiveBotClaudeModel : ''
+  );
+  const claudeDefaultLabel = $derived(
+    getDefaultEngineModelLabel('claude', store.settings, store.providerModels)
+  );
+
+  const antigravityProviderGroup = $derived(getEngineModels('antigravity', store.providerModels));
+  const antigravityAvailableModels = $derived(antigravityProviderGroup?.models ?? []);
+  const antigravityGroupedModels = $derived(
+    groupModelsForProvider('antigravity', antigravityAvailableModels)
+  );
+  const effectiveBotAntigravityModel = $derived((bot?.antigravity_model || '').trim());
+  const antigravityModelInList = $derived(
+    Boolean(
+      effectiveBotAntigravityModel &&
+        antigravityAvailableModels.some((m) => m.id === effectiveBotAntigravityModel)
+    )
+  );
+  const showCustomAntigravityModelInput = $derived(
+    customAntigravityModelMode || (Boolean(effectiveBotAntigravityModel) && !antigravityModelInList)
+  );
+  const antigravityModelSelectValue = $derived(
+    showCustomAntigravityModelInput
+      ? '__custom__'
+      : antigravityModelInList
+        ? effectiveBotAntigravityModel
+        : ''
+  );
+  const antigravityDefaultLabel = $derived(
+    getDefaultEngineModelLabel('antigravity', store.settings, store.providerModels)
+  );
+
   const isLegacyProvider = $derived(
     Boolean(bot?.provider && !PROVIDER_OPTIONS.some((p) => p.id === bot.provider))
   );
-  const showCustomModelInput = $derived(
-    customModelMode || (Boolean(bot?.model) && !modelInList)
-  );
-  const modelSelectValue = $derived(
-    showCustomModelInput ? '__custom__' : modelInList ? (bot?.model ?? '') : ''
-  );
-  const modelSourceHint = $derived.by(() => {
-    if (store.loadingProviderModels) return 'Fetching live models...';
-    if (!providerGroup) return 'Select Antigravity (ACP) or Anthropic to load live models';
-    if (providerGroup.error) return providerGroup.error;
-    if (providerGroup.models.length > 0) {
-      const src =
-        providerGroup.source === 'acp'
-          ? 'Antigravity ACP'
-          : providerGroup.source === 'anthropic_api'
-            ? 'Anthropic API'
-            : 'Claude Code CLI';
-      return `${providerGroup.models.length} live models via ${src}`;
-    }
-    return 'No models returned — click refresh or enter a custom model ID';
-  });
   const botRuntimeCheck = $derived.by(() => {
     if (!bot || !store.integrationStatus) return null;
     if (bot.provider === 'claude_code') return store.integrationStatus.claude_code;
@@ -152,13 +192,15 @@
   let lastBotId = '';
   $effect(() => {
     const currentId = bot?.id ?? '';
-    modelDraft = bot?.model ?? '';
+    claudeModelDraft = effectiveBotClaudeModel;
+    antigravityModelDraft = effectiveBotAntigravityModel;
     workingDirDraft = bot?.working_dir ?? '';
     if (currentId !== lastBotId) {
       lastBotId = currentId;
       editingName = false;
       confirmingClear = false;
-      customModelMode = false;
+      customClaudeModelMode = false;
+      customAntigravityModelMode = false;
     }
   });
 
@@ -188,42 +230,64 @@
   async function handleProviderChange(nextProvider: string) {
     if (!bot) return;
     const normalized = nextProvider || null;
-    const nextGroup = getModelsForProvider(normalized, store.providerModels, store.settings.provider);
-    const nextModels = nextGroup?.models ?? [];
-    const patch: Record<string, unknown> = { provider: normalized };
-    if (bot.model && !nextModels.some((m) => m.id === bot.model)) {
-      patch.model = null;
-      modelDraft = '';
-      customModelMode = false;
-    }
-    await store.updateBot(bot.id, patch);
+    await store.updateBot(bot.id, { provider: normalized });
   }
 
-  async function handleModelSelectChange(val: string) {
+  async function handleClaudeModelSelectChange(val: string) {
     if (!bot || savingModel) return;
     if (val === '__custom__') {
-      customModelMode = true;
+      customClaudeModelMode = true;
       return;
     }
-    customModelMode = false;
-    modelDraft = val;
+    customClaudeModelMode = false;
+    claudeModelDraft = val;
     const next = val.trim() || null;
-    if (next === (bot.model ?? null)) return;
+    if (next === (effectiveBotClaudeModel || null)) return;
     savingModel = true;
     try {
-      await store.updateBot(bot.id, { model: next });
+      await store.updateBot(bot.id, { claude_model: next, model: next });
     } finally {
       savingModel = false;
     }
   }
 
-  async function saveModelOverride() {
+  async function saveClaudeModelOverride() {
     if (!bot || savingModel) return;
-    const next = modelDraft.trim() || null;
-    if (next === (bot.model ?? null)) return;
+    const next = claudeModelDraft.trim() || null;
+    if (next === (effectiveBotClaudeModel || null)) return;
     savingModel = true;
     try {
-      await store.updateBot(bot.id, { model: next });
+      await store.updateBot(bot.id, { claude_model: next, model: next });
+    } finally {
+      savingModel = false;
+    }
+  }
+
+  async function handleAntigravityModelSelectChange(val: string) {
+    if (!bot || savingModel) return;
+    if (val === '__custom__') {
+      customAntigravityModelMode = true;
+      return;
+    }
+    customAntigravityModelMode = false;
+    antigravityModelDraft = val;
+    const next = val.trim() || null;
+    if (next === (bot.antigravity_model ?? null)) return;
+    savingModel = true;
+    try {
+      await store.updateBot(bot.id, { antigravity_model: next });
+    } finally {
+      savingModel = false;
+    }
+  }
+
+  async function saveAntigravityModelOverride() {
+    if (!bot || savingModel) return;
+    const next = antigravityModelDraft.trim() || null;
+    if (next === (bot.antigravity_model ?? null)) return;
+    savingModel = true;
+    try {
+      await store.updateBot(bot.id, { antigravity_model: next });
     } finally {
       savingModel = false;
     }
@@ -640,42 +704,35 @@
             </div>
           </div>
 
-          <div class="card-row" class:align-top={showCustomModelInput}>
-            <div class="row-left" class:align-top={showCustomModelInput}>
+          <div class="card-row" class:align-top={showCustomClaudeModelInput}>
+            <div class="row-left" class:align-top={showCustomClaudeModelInput}>
               <span class="ico-box"><Sparkles size={15} /></span>
               <div class="row-text">
-                <div class="row-title">Assigned model</div>
-                <div class="row-sub">{modelSourceHint}</div>
+                <div class="row-title runtime-title-row">
+                  <span>Claude model</span>
+                  {#if !store.isAntigravity}
+                    <span class="rt-pill ok">Active</span>
+                  {/if}
+                </div>
+                <div class="row-sub">Used when global engine is Claude</div>
               </div>
             </div>
             <div class="control-col">
               <div class="dir-input-group">
                 <select
                   class="dark-sel"
-                  value={modelSelectValue}
+                  value={claudeModelSelectValue}
                   disabled={savingModel}
-                  onchange={(e) => handleModelSelectChange(e.currentTarget.value)}
+                  onchange={(e) => handleClaudeModelSelectChange(e.currentTarget.value)}
                 >
-                  <option value="">
-                    {providerGroup?.current_model_id
-                      ? `Default (${providerGroup.models.find((m) => m.id === providerGroup.current_model_id)?.name ?? providerGroup.current_model_id})`
-                      : 'Provider default'}
-                  </option>
-                  {#if groupedModels}
-                    {#each groupedModels as grp (grp.label)}
-                      <optgroup label={grp.label}>
-                        {#each grp.models as m (m.id)}
-                          <option value={m.id}>{m.name}</option>
-                        {/each}
-                      </optgroup>
-                    {/each}
-                  {:else}
-                    {#each availableModels as m (m.id)}
-                      <option value={m.id}>{m.name}</option>
-                    {/each}
-                  {/if}
+                  <option value="">Default ({claudeDefaultLabel})</option>
+                  {#each claudeAvailableModels as m (m.id)}
+                    <option value={m.id}>{m.name}</option>
+                  {/each}
                   <option value="__custom__">
-                    {bot.model && !modelInList ? `Custom (${bot.model})` : 'Custom model ID...'}
+                    {effectiveBotClaudeModel && !claudeModelInList
+                      ? `Custom (${effectiveBotClaudeModel})`
+                      : 'Custom model ID...'}
                   </option>
                 </select>
                 <button
@@ -689,15 +746,81 @@
                   <RefreshCw size={14} class={store.loadingProviderModels ? 'spin' : ''} />
                 </button>
               </div>
-              {#if showCustomModelInput}
+              {#if showCustomClaudeModelInput}
                 <input
                   class="dark-in selectable"
-                  bind:value={modelDraft}
-                  onblur={saveModelOverride}
+                  bind:value={claudeModelDraft}
+                  onblur={saveClaudeModelOverride}
                   onkeydown={(e) => {
                     if (e.key === 'Enter') e.currentTarget.blur();
                   }}
-                  placeholder={bot.provider === 'antigravity' ? 'Enter ACP model ID' : 'Enter Anthropic model ID'}
+                  placeholder="Enter Claude model ID (e.g. opus, sonnet)"
+                />
+              {/if}
+            </div>
+          </div>
+
+          <div class="card-row" class:align-top={showCustomAntigravityModelInput}>
+            <div class="row-left" class:align-top={showCustomAntigravityModelInput}>
+              <span class="ico-box"><Sparkles size={15} /></span>
+              <div class="row-text">
+                <div class="row-title runtime-title-row">
+                  <span>Antigravity model</span>
+                  {#if store.isAntigravity}
+                    <span class="rt-pill ok">Active</span>
+                  {/if}
+                </div>
+                <div class="row-sub">Used when global engine is Antigravity</div>
+              </div>
+            </div>
+            <div class="control-col">
+              <div class="dir-input-group">
+                <select
+                  class="dark-sel"
+                  value={antigravityModelSelectValue}
+                  disabled={savingModel}
+                  onchange={(e) => handleAntigravityModelSelectChange(e.currentTarget.value)}
+                >
+                  <option value="">Default ({antigravityDefaultLabel})</option>
+                  {#if antigravityGroupedModels}
+                    {#each antigravityGroupedModels as grp (grp.label)}
+                      <optgroup label={grp.label}>
+                        {#each grp.models as m (m.id)}
+                          <option value={m.id}>{m.name}</option>
+                        {/each}
+                      </optgroup>
+                    {/each}
+                  {:else}
+                    {#each antigravityAvailableModels as m (m.id)}
+                      <option value={m.id}>{m.name}</option>
+                    {/each}
+                  {/if}
+                  <option value="__custom__">
+                    {effectiveBotAntigravityModel && !antigravityModelInList
+                      ? `Custom (${effectiveBotAntigravityModel})`
+                      : 'Custom model ID...'}
+                  </option>
+                </select>
+                <button
+                  class="dir-pick-btn"
+                  type="button"
+                  title="Refresh live model list"
+                  aria-label="Refresh live model list"
+                  disabled={store.loadingProviderModels}
+                  onclick={() => store.loadProviderModels(true)}
+                >
+                  <RefreshCw size={14} class={store.loadingProviderModels ? 'spin' : ''} />
+                </button>
+              </div>
+              {#if showCustomAntigravityModelInput}
+                <input
+                  class="dark-in selectable"
+                  bind:value={antigravityModelDraft}
+                  onblur={saveAntigravityModelOverride}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter') e.currentTarget.blur();
+                  }}
+                  placeholder="Enter Antigravity ACP model ID"
                 />
               {/if}
             </div>

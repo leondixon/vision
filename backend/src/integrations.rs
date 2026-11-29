@@ -737,81 +737,433 @@ async fn check_antigravity_sdk() -> Result<IntegrationCheck, String> {
 }
 
 pub async fn check_antigravity(settings: &AppSettings) -> IntegrationCheck {
-    let mode = settings.antigravity_mode.trim();
-    match mode {
-        "acp" => match check_antigravity_acp(settings).await {
-            Ok(c) => c,
-            Err(detail) => IntegrationCheck {
-                id: "antigravity".to_string(),
-                name: "Antigravity".to_string(),
-                available: false,
-                active_transport: "none".to_string(),
-                version: None,
-                detail,
-                binary_path: None,
-            },
+    match check_antigravity_acp(settings).await {
+        Ok(c) => c,
+        Err(detail) => IntegrationCheck {
+            id: "antigravity".to_string(),
+            name: "Antigravity".to_string(),
+            available: false,
+            active_transport: "none".to_string(),
+            version: None,
+            detail,
+            binary_path: None,
         },
-        "conversation_service" => match check_antigravity_service(settings).await {
-            Ok(c) => c,
-            Err(detail) => IntegrationCheck {
-                id: "antigravity".to_string(),
-                name: "Antigravity".to_string(),
-                available: false,
-                active_transport: "none".to_string(),
-                version: None,
-                detail,
-                binary_path: None,
-            },
-        },
-        "cli" => match check_antigravity_cli(settings).await {
-            Ok(c) => c,
-            Err(detail) => IntegrationCheck {
-                id: "antigravity".to_string(),
-                name: "Antigravity".to_string(),
-                available: false,
-                active_transport: "none".to_string(),
-                version: None,
-                detail,
-                binary_path: None,
-            },
-        },
-        "sdk" => match check_antigravity_sdk().await {
-            Ok(c) => c,
-            Err(detail) => IntegrationCheck {
-                id: "antigravity".to_string(),
-                name: "Antigravity".to_string(),
-                available: false,
-                active_transport: "none".to_string(),
-                version: None,
-                detail,
-                binary_path: None,
-            },
-        },
-        _ => {
-            // "auto": prefer ACP (subscription) -> conversation_service -> cli -> sdk
-            if let Ok(c) = check_antigravity_acp(settings).await {
-                return c;
+    }
+}
+
+fn match_acp_available_model(session_resp: &Value, desired: &str) -> Option<String> {
+    let desired_trimmed = desired.trim();
+    if desired_trimmed.is_empty() {
+        return None;
+    }
+    let models_obj = session_resp.get("result").and_then(|r| r.get("models"))?;
+    let arr = models_obj
+        .get("availableModels")
+        .and_then(|a| a.as_array())?;
+    if arr.is_empty() {
+        return None;
+    }
+
+    let desired_lower = desired_trimmed.to_lowercase();
+    let matched = arr
+        .iter()
+        .filter_map(|item| item.get("modelId").and_then(|id| id.as_str()))
+        .find(|id| id.eq_ignore_ascii_case(desired_trimmed))
+        .or_else(|| {
+            arr.iter()
+                .find(|item| {
+                    item.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|n| n.eq_ignore_ascii_case(desired_trimmed))
+                        .unwrap_or(false)
+                })
+                .and_then(|item| item.get("modelId").and_then(|id| id.as_str()))
+        })
+        .or_else(|| {
+            arr.iter()
+                .filter_map(|item| item.get("modelId").and_then(|id| id.as_str()))
+                .find(|id| id.to_lowercase().contains(&desired_lower))
+        })?
+        .to_string();
+
+    if let Some(cur) = models_obj
+        .get("currentModelId")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if cur.eq_ignore_ascii_case(&matched) {
+            return None;
+        }
+    }
+
+    Some(matched)
+}
+
+fn extract_acp_chunk_texts(content: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(obj) = content.as_object() {
+        if let Some(text) = obj.get("text").and_then(|t| t.as_str()) {
+            if !text.is_empty() {
+                out.push(text.to_string());
             }
-            if let Ok(c) = check_antigravity_service(settings).await {
-                return c;
-            }
-            if let Ok(c) = check_antigravity_cli(settings).await {
-                return c;
-            }
-            if let Ok(c) = check_antigravity_sdk().await {
-                return c;
-            }
-            IntegrationCheck {
-                id: "antigravity".to_string(),
-                name: "Antigravity".to_string(),
-                available: false,
-                active_transport: "none".to_string(),
-                version: None,
-                detail: "No Antigravity transport detected. Install `agy` and run `agy acp --login` for subscription ACP, or configure ConversationService / Python SDK.".to_string(),
-                binary_path: None,
+        }
+    } else if let Some(arr) = content.as_array() {
+        for item in arr {
+            if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
+                if !text.is_empty() {
+                    out.push(text.to_string());
+                }
             }
         }
     }
+    out
+}
+
+async fn send_acp_jsonrpc(
+    stdin: &mut tokio::process::ChildStdin,
+    payload: &Value,
+) -> Result<(), String> {
+    let mut line = serde_json::to_string(payload).map_err(|e| format!("JSON encode error: {e}"))?;
+    line.push('\n');
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("Failed writing to `agy acp` stdin: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("Failed flushing `agy acp` stdin: {e}"))?;
+    Ok(())
+}
+
+/// Streams a single-turn response from Antigravity via `agy acp` (JSON-RPC 2.0 over stdio).
+/// Used for 1:1 bot DMs, message regeneration, thread kickoffs, summarization, and routines.
+pub async fn stream_antigravity_acp(
+    system_prompt: &str,
+    user_prompt: &str,
+    model_override: Option<&str>,
+    working_dir: Option<&str>,
+    settings: &AppSettings,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> Result<(), String> {
+    let Some(bin) = resolve_antigravity_cli(settings) else {
+        return Err(
+            "Antigravity CLI (`agy`) not found. Install Antigravity CLI and run `agy acp --login`."
+                .to_string(),
+        );
+    };
+
+    let cwd = if let Some(explicit) = working_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(explicit);
+        if !p.is_dir() {
+            return Err(format!("Working directory does not exist: {}", p.display()));
+        }
+        p
+    } else if !settings.claude_working_dir.trim().is_empty()
+        && Path::new(settings.claude_working_dir.trim()).is_dir()
+    {
+        PathBuf::from(settings.claude_working_dir.trim())
+    } else {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+    };
+    let cwd_str = cwd.to_string_lossy().to_string();
+
+    let mut cmd = Command::new(&bin);
+    cmd.arg("acp")
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn `agy acp` ({}): {e}", bin.display()))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed to capture `agy acp` stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture `agy acp` stdout".to_string())?;
+    let stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(se) = stderr {
+            let mut reader = BufReader::new(se).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(&line);
+            }
+        }
+        buf
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+
+    // 1. initialize
+    send_acp_jsonrpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false
+                },
+                "clientInfo": { "name": "clankers", "version": "1.0.0" }
+            }
+        }),
+    )
+    .await?;
+
+    let init_resp = read_acp_response(&mut lines, 1, Duration::from_secs(15)).await?;
+    if let Some(err) = init_resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("ACP initialize failed");
+        let _ = child.kill().await;
+        return Err(format!("ACP initialize failed: {msg}"));
+    }
+
+    // 2. session/new
+    send_acp_jsonrpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd_str,
+                "mcpServers": []
+            }
+        }),
+    )
+    .await?;
+
+    let session_resp = read_acp_response(&mut lines, 2, Duration::from_secs(15)).await?;
+    if let Some(err) = session_resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("ACP session/new failed");
+        let _ = child.kill().await;
+        return Err(format!(
+            "ACP session/new failed: {msg}. Ensure you are signed in via `agy acp --login`."
+        ));
+    }
+
+    let session_id = session_resp
+        .get("result")
+        .and_then(|r| r.get("sessionId"))
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "ACP session/new did not return a sessionId".to_string())?
+        .to_string();
+
+    // 2b. Best-effort session/set_model
+    let mut next_rpc_id: u64 = 3;
+    let desired_model = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(settings.antigravity_model.trim());
+    if let Some(model_id) = match_acp_available_model(&session_resp, desired_model) {
+        let set_model_id = next_rpc_id;
+        next_rpc_id += 1;
+        if send_acp_jsonrpc(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": set_model_id,
+                "method": "session/set_model",
+                "params": {
+                    "sessionId": session_id,
+                    "modelId": model_id
+                }
+            }),
+        )
+        .await
+        .is_ok()
+        {
+            let _ = read_acp_response(&mut lines, set_model_id, Duration::from_secs(5)).await;
+        }
+    }
+
+    // 3. session/prompt
+    let combined_prompt = if system_prompt.trim().is_empty() {
+        user_prompt.trim().to_string()
+    } else {
+        format!("{}\n\n{}", system_prompt.trim(), user_prompt.trim())
+    };
+    let prompt_rpc_id = next_rpc_id;
+    send_acp_jsonrpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": prompt_rpc_id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": combined_prompt }]
+            }
+        }),
+    )
+    .await?;
+
+    let mut emitted_any = false;
+    let mut prompt_err: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+
+    loop {
+        let line_opt = tokio::select! {
+            res = lines.next_line() => {
+                match res {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        prompt_err = Some(format!("ACP stdout read error: {e}"));
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                prompt_err = Some("Timed out waiting for Antigravity ACP response".to_string());
+                break;
+            }
+        };
+
+        let Some(line) = line_opt else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        if jsonrpc_id_matches(&v, prompt_rpc_id) && v.get("method").is_none() {
+            if let Some(err) = v.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("ACP session/prompt failed");
+                prompt_err = Some(msg.to_string());
+            }
+            break;
+        }
+
+        let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        if method == "session/update" {
+            if let Some(update) = v.get("params").and_then(|p| p.get("update")) {
+                let kind = update
+                    .get("sessionUpdate")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                if kind == "agent_message_chunk" {
+                    if let Some(content) = update.get("content") {
+                        for text in extract_acp_chunk_texts(content) {
+                            emitted_any = true;
+                            if tx.send(Ok(text)).await.is_err() {
+                                let _ = child.kill().await;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Agent-initiated JSON-RPC request
+        if let Some(rpc_req_id) = v.get("id") {
+            if !method.is_empty() {
+                if method == "session/request_permission" {
+                    let outcome_val = if settings.execution_mode == "Off" {
+                        json!({ "outcome": "cancelled" })
+                    } else {
+                        let options = v
+                            .get("params")
+                            .and_then(|p| p.get("options"))
+                            .and_then(|o| o.as_array());
+                        let chosen = options.and_then(|arr| {
+                            arr.iter()
+                                .find(|item| {
+                                    item.get("kind").and_then(|k| k.as_str()) == Some("allow_once")
+                                })
+                                .or_else(|| {
+                                    arr.iter().find(|item| {
+                                        item.get("kind").and_then(|k| k.as_str())
+                                            == Some("allow_always")
+                                    })
+                                })
+                                .or_else(|| arr.first())
+                                .and_then(|item| item.get("optionId").and_then(|id| id.as_str()))
+                        });
+                        if let Some(opt_id) = chosen {
+                            json!({ "outcome": "selected", "optionId": opt_id })
+                        } else {
+                            json!({ "outcome": "cancelled" })
+                        }
+                    };
+                    let _ = send_acp_jsonrpc(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_req_id,
+                            "result": { "outcome": outcome_val }
+                        }),
+                    )
+                    .await;
+                } else {
+                    let _ = send_acp_jsonrpc(
+                        &mut stdin,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_req_id,
+                            "error": { "code": -32601, "message": "Method not supported by client" }
+                        }),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+        .await
+        .ok()
+        .and_then(|r| r.ok());
+    let _ = child.kill().await;
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if let Some(err) = prompt_err {
+        return Err(err);
+    }
+    if !emitted_any {
+        if let Some(st) = status {
+            if !st.success() {
+                let detail = stderr_text.trim();
+                if !detail.is_empty() {
+                    return Err(format!("Antigravity ACP failed: {detail}"));
+                }
+                return Err(format!("Antigravity ACP exited with status {st}"));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ============================================================================
@@ -1457,16 +1809,115 @@ mod tests {
     async fn test_check_all_integrations_returns_valid_checks() {
         let mut settings = AppSettings::default();
         settings.claude_cli_path = "/nonexistent/path/to/claude".to_string();
-        settings.antigravity_mode = "conversation_service".to_string();
-        settings.antigravity_address = "127.0.0.1:1".to_string();
-        settings.antigravity_token = "test-invalid-token".to_string();
+        settings.antigravity_mode = "acp".to_string();
+        settings.antigravity_cli_path = "/nonexistent/path/to/agy".to_string();
 
         let status = check_all_integrations(&settings).await;
         assert_eq!(status.claude_code.id, "claude_code");
         assert_eq!(status.anthropic.id, "anthropic");
         assert_eq!(status.antigravity.id, "antigravity");
-        assert!(!status.antigravity.available);
-        assert_eq!(status.antigravity.active_transport, "none");
+        if status.antigravity.available {
+            assert_eq!(status.antigravity.active_transport, "acp");
+        } else {
+            assert_eq!(status.antigravity.active_transport, "none");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_stream_antigravity_acp_streams_chunks_sets_model_and_handles_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script_path = std::env::temp_dir().join(format!(
+            "mock-agy-stream-{}.py",
+            uuid::Uuid::new_v4()
+        ));
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+if len(sys.argv) < 2 or sys.argv[1] != "acp":
+    sys.stderr.write("expected acp subcommand\n")
+    sys.exit(2)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+chosen_model = None
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1}})
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": "sess-dm-1",
+                "models": {
+                    "currentModelId": "flash",
+                    "availableModels": [
+                        {"modelId": "flash", "name": "Flash"},
+                        {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}
+                    ]
+                }
+            }
+        })
+    elif method == "session/set_model":
+        chosen_model = msg.get("params", {}).get("modelId")
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}})
+    elif method == "session/prompt":
+        send({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "session/request_permission",
+            "params": {
+                "toolCall": {"title": "Read file"},
+                "options": [{"optionId": "allow-1", "name": "Allow once", "kind": "allow_once"}]
+            }
+        })
+        perm_reply = json.loads(sys.stdin.readline())
+        outcome = perm_reply.get("result", {}).get("outcome", {}).get("outcome")
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-dm-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"Hello from ACP ({chosen_model}, {outcome})"}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        break
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
+        settings.antigravity_model = "gemini-4-neon-high".to_string();
+
+        let (tx, mut rx) = mpsc::channel(16);
+        stream_antigravity_acp("System prompt", "Hi bot", Some("gemini-4-neon-high"), None, &settings, &tx)
+            .await
+            .expect("stream_antigravity_acp should succeed");
+        drop(tx);
+
+        let mut collected = String::new();
+        while let Some(item) = rx.recv().await {
+            collected.push_str(&item.unwrap());
+        }
+        assert_eq!(collected, "Hello from ACP (gemini-4-neon-high, selected)");
+
+        let _ = std::fs::remove_file(&script_path);
     }
 
     #[test]

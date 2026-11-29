@@ -13,6 +13,8 @@ export type BotShape =
   | 'star'
   | 'hexagon';
 
+export type AgentEngine = 'claude' | 'antigravity';
+
 export interface Bot {
   id: string;
   name: string;
@@ -24,6 +26,8 @@ export interface Bot {
   provider: string | null;
   model: string | null;
   working_dir: string | null;
+  claude_model?: string | null;
+  antigravity_model?: string | null;
   is_private: boolean;
   pinned: boolean;
   section: string | null;
@@ -77,6 +81,100 @@ export interface ThreadRef {
   participant_ids: string[];
 }
 
+export type ArtifactScopeType = 'thread' | 'bot' | 'global';
+
+export type ArtifactKind =
+  | 'website'
+  | 'markdown'
+  | 'html'
+  | 'svg'
+  | 'code'
+  | 'json'
+  | 'text'
+  | 'file';
+
+export type ArtifactSourceType =
+  | 'url'
+  | 'inline'
+  | 'file'
+  | 'directory'
+  | 'attachment';
+
+export interface Artifact {
+  id: string;
+  scope_type: ArtifactScopeType | string;
+  scope_id: string | null;
+  message_id: string | null;
+  created_by_bot_id: string | null;
+  title: string;
+  kind: ArtifactKind | string;
+  source_type: ArtifactSourceType | string;
+  url: string | null;
+  file_path: string | null;
+  content: string | null;
+  language: string | null;
+  preview_token: string;
+  preview_url: string | null;
+  pinned: boolean;
+  truncated?: boolean;
+  file_size?: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateArtifactRequest {
+  scope_type: ArtifactScopeType | string;
+  scope_id?: string | null;
+  message_id?: string | null;
+  created_by_bot_id?: string | null;
+  title: string;
+  kind: ArtifactKind | string;
+  source_type: ArtifactSourceType | string;
+  url?: string | null;
+  file_path?: string | null;
+  content?: string | null;
+  language?: string | null;
+  pinned?: boolean;
+}
+
+export interface UpdateArtifactRequest {
+  title?: string;
+  content?: string;
+  language?: string | null;
+  pinned?: boolean;
+}
+
+export interface WorkspaceRootInfo {
+  label: string;
+  path: string;
+  source: 'project' | 'bot_working_dir' | 'acp_working_dir' | string;
+}
+
+export interface WorkspaceFileEntry {
+  name: string;
+  path: string;
+  rel_path: string;
+  is_dir: boolean;
+  size: number;
+  has_index_html?: boolean;
+}
+
+export interface WorkspaceFilesResponse {
+  roots: WorkspaceRootInfo[];
+  active_root: string | null;
+  subpath: string;
+  entries: WorkspaceFileEntry[];
+}
+
+export interface ViewerTab {
+  id: string;
+  type: 'url' | 'artifact' | 'attachment';
+  title: string;
+  url?: string;
+  artifact?: Artifact;
+  attachment?: Attachment;
+}
+
 export interface Message {
   id: string;
   bot_id: string;
@@ -84,6 +182,7 @@ export interface Message {
   content: string;
   reply_to_id: string | null;
   attachments: Attachment[];
+  artifacts?: Artifact[];
   card: InteractiveCard | null;
   reactions: Reaction[];
   thread_ref?: ThreadRef | null;
@@ -154,6 +253,8 @@ export interface AppSettings {
   model: string;
   api_key: string;
   base_url: string;
+  agent_engine: AgentEngine;
+  claude_model: string;
   claude_cli_path: string;
   claude_working_dir: string;
   claude_permission_mode: string;
@@ -203,12 +304,23 @@ export interface TeamMember {
   role: string;
 }
 
+export interface Project {
+  id: string;
+  name: string;
+  description: string;
+  path: string;
+  color: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface Team {
   id: string;
   name: string;
   description: string;
   color: string;
   members: TeamMember[];
+  projects?: Project[];
   created_at: string;
   updated_at: string;
 }
@@ -252,6 +364,7 @@ export interface Thread {
   execution_mode?: 'orchestrated' | 'acp_swarm' | string;
   acp_session_id?: string | null;
   acp_working_dir?: string | null;
+  projects?: Project[];
   created_by_bot_id: string | null;
   origin_message_id: string | null;
   parent_thread_id?: string | null;
@@ -283,6 +396,7 @@ export interface ThreadMessage {
   reply_to_id: string | null;
   mentions: string[];
   attachments: Attachment[];
+  artifacts?: Artifact[];
   reactions: Reaction[];
   metadata: Record<string, any> | null;
   request_id: string;
@@ -429,11 +543,27 @@ export interface UpdatesResponse {
   pending_approvals: number;
 }
 
+export interface ElectronWebviewElement extends HTMLElement {
+  src: string;
+  partition: string;
+  goBack: () => void;
+  goForward: () => void;
+  canGoBack: () => boolean;
+  canGoForward: () => boolean;
+  reload: () => void;
+  stop: () => void;
+  loadURL: (url: string) => Promise<void> | void;
+  getURL: () => string;
+  getTitle: () => string;
+}
+
 declare global {
   interface Window {
     clankers?: {
+      isElectron?: boolean;
       getBackendUrl: () => Promise<string>;
       getAuthToken?: () => Promise<string>;
+      openExternal?: (url: string) => Promise<boolean>;
       openNewWindow: (botId?: string) => Promise<boolean>;
       pickFiles: () => Promise<Array<{ name: string; mime: string; size: number; base64: string }>>;
       pickDirectory?: () => Promise<string | null>;
@@ -447,6 +577,7 @@ declare global {
         osVersion: string;
       }>;
       onNavCommand?: (cb: (dir: 'back' | 'forward') => void) => () => void;
+      onViewerOpenUrl?: (cb: (url: string) => void) => () => void;
       platform: string;
     };
   }

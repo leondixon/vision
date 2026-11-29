@@ -13,7 +13,8 @@
     Trash2,
     Eraser,
     Users,
-    Sparkles
+    Sparkles,
+    Globe
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import MessageBubble from './MessageBubble.svelte';
@@ -21,7 +22,11 @@
   import SharePopover from './SharePopover.svelte';
   import { store } from '../stores/app.svelte';
   import { getEffectiveSwatch } from '../colors';
-  import { formatMessageTimestamp, renderMarkdown } from '../markdown';
+  import {
+    formatMessageTimestamp,
+    renderMarkdown,
+    handleMarkdownClickEvent
+  } from '../markdown';
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let shareOpen = $state(false);
@@ -112,12 +117,16 @@
   }
 
   function handleMarkdownClick(e: MouseEvent) {
-    const target = e.target as HTMLElement | null;
-    const btn = target?.closest<HTMLButtonElement>('.code-copy-btn');
-    if (!btn) return;
-    e.stopPropagation();
-    const code = btn.dataset.code ?? '';
-    store.copyText(code, 'Code copied');
+    handleMarkdownClickEvent(e, {
+      onCopyCode: (code) => store.copyText(code, 'Code copied'),
+      onOpenUrl: (href, openExternal) => {
+        if (openExternal) {
+          void store.openExternalUrl(href);
+        } else {
+          store.openUrlInViewer(href);
+        }
+      }
+    });
   }
 
   function shouldShowTimestamp(idx: number): boolean {
@@ -220,6 +229,21 @@
       </div>
 
       <div class="header-right">
+        <button
+          type="button"
+          class="viewer-hdr-pill"
+          class:active={store.viewerOpen}
+          onclick={() => store.toggleViewer()}
+          title="Toggle Website & Artifact Viewer (⌘E)"
+        >
+          <Globe size={13} strokeWidth={2} />
+          {#if !store.inspectorOpen}
+            <span>Viewer</span>
+          {/if}
+          {#if store.artifacts.length > 0}
+            <span class="viewer-hdr-count">{store.artifacts.length}</span>
+          {/if}
+        </button>
         {#if isChief}
           <button
             class="new-thread-pill"
@@ -831,6 +855,46 @@
     justify-content: center;
     z-index: 60;
     pointer-events: none;
+  }
+
+  .viewer-hdr-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-weight: 500;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .viewer-hdr-pill:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+  }
+
+  .viewer-hdr-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
+  }
+
+  .viewer-hdr-count {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 0 5px;
+    min-width: 17px;
+    height: 17px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent-color);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
 
   .drop-box {

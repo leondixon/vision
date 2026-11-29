@@ -157,18 +157,6 @@ pub async fn run_routine_now(db: &Database, routine_id: &str) -> Result<(Message
         .ok_or_else(|| "Bot not found".to_string())?;
     let skills = db.list_skills(&bot.id)?;
     let settings = db.get_settings()?;
-    let effective_provider = bot
-        .provider
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(settings.provider.trim());
-    if effective_provider == "antigravity" {
-        return Err(
-            "Scheduled routines cannot run on Antigravity. Switch this bot to Claude Code, Ollama, or an API provider."
-                .to_string(),
-        );
-    }
     let mut history = db.list_messages(&bot.id)?;
     history.push(Message {
         id: "routine-trigger".into(),
@@ -182,6 +170,7 @@ pub async fn run_routine_now(db: &Database, routine_id: &str) -> Result<(Message
         request_id: "routine".into(),
         created_at: Utc::now().to_rfc3339(),
         thread_ref: None,
+        artifacts: vec![],
     });
 
     let workspace_ctx = routes::build_bot_workspace_context(db, &bot);
@@ -322,21 +311,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_run_routine_rejects_antigravity_provider() {
-        use crate::models::{CreateBotReq, CreateRoutineReq};
+    async fn test_run_routine_runs_on_antigravity_acp() {
+        use crate::models::{CreateBotReq, CreateRoutineReq, PatchSettingsReq};
+        use std::os::unix::fs::PermissionsExt;
+
+        let script_path = std::env::temp_dir().join(format!(
+            "mock-agy-routine-{}.py",
+            uuid::Uuid::new_v4()
+        ));
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "sess-routine-1"}})
+    elif m == "session/prompt":
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-routine-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Routine completed via ACP."}
+                }
+            }
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        break
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
 
         let db = Database::open_in_memory().unwrap();
+        db.patch_settings(PatchSettingsReq {
+            agent_engine: Some("antigravity".into()),
+            antigravity_cli_path: Some(script_path.to_string_lossy().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+
         let bot = db
             .create_bot(CreateBotReq {
-                name: "Legacy Agy".into(),
+                name: "ACP Bot".into(),
                 shape: "star".into(),
                 color: "#4285f4".into(),
-                description: "Legacy bot".into(),
+                description: "ACP bot".into(),
                 system_prompt: String::new(),
                 role: Some("specialist".into()),
                 provider: Some("antigravity".into()),
                 model: None,
                 working_dir: None,
+                claude_model: None,
+                antigravity_model: None,
             })
             .unwrap();
         let routine = db
@@ -352,10 +393,11 @@ mod tests {
             )
             .unwrap();
 
-        let err = run_routine_now(&db, &routine.id).await.unwrap_err();
-        assert!(
-            err.contains("Scheduled routines cannot run on Antigravity"),
-            "unexpected error: {err}"
-        );
+        let (msg, _) = run_routine_now(&db, &routine.id)
+            .await
+            .expect("routine should run via ACP");
+        assert_eq!(msg.content, "Routine completed via ACP.");
+
+        let _ = std::fs::remove_file(&script_path);
     }
 }

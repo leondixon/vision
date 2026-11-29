@@ -1,5 +1,7 @@
 use crate::db::Database;
-use crate::models::{AcpPermissionOption, AppSettings, Bot, Thread, ThreadStreamEvent};
+use crate::models::{
+    AcpPermissionOption, AppSettings, Bot, Project, Thread, ThreadStreamEvent, WorkingBot,
+};
 use axum::response::sse::Event;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -298,6 +300,15 @@ fn resolve_thread_cwd(
             }
         }
     }
+    for proj in &thread.projects {
+        let trimmed = proj.path.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                return p;
+            }
+        }
+    }
     if let Some(first_bot) = participant_bots.first() {
         if let Some(ref d) = first_bot.working_dir {
             let trimmed = d.trim();
@@ -322,25 +333,160 @@ fn resolve_thread_cwd(
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+pub(crate) fn resolve_antigravity_model_for_bot(bot: &Bot, settings: &AppSettings) -> String {
+    if let Some(m) = bot
+        .antigravity_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return m.to_string();
+    }
+    let global = settings.antigravity_model.trim();
+    if !global.is_empty() {
+        return global.to_string();
+    }
+    String::new()
+}
+
+fn resolve_coordinator_antigravity_model(participant_bots: &[Bot], settings: &AppSettings) -> String {
+    if let Some(lead) = participant_bots
+        .iter()
+        .find(|b| b.role == "chief_of_staff")
+        .and_then(|b| {
+            b.antigravity_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    {
+        return lead.to_string();
+    }
+    settings.antigravity_model.trim().to_string()
+}
+
+fn match_acp_available_model(session_resp: &Value, desired: &str) -> Option<String> {
+    let desired_trimmed = desired.trim();
+    if desired_trimmed.is_empty() {
+        return None;
+    }
+    let models_obj = session_resp.get("result").and_then(|r| r.get("models"))?;
+    let arr = models_obj
+        .get("availableModels")
+        .and_then(|a| a.as_array())?;
+    if arr.is_empty() {
+        return None;
+    }
+
+    let desired_lower = desired_trimmed.to_lowercase();
+    let matched = arr
+        .iter()
+        .filter_map(|item| item.get("modelId").and_then(|id| id.as_str()))
+        .find(|id| id.eq_ignore_ascii_case(desired_trimmed))
+        .or_else(|| {
+            arr.iter()
+                .find(|item| {
+                    item.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|n| n.eq_ignore_ascii_case(desired_trimmed))
+                        .unwrap_or(false)
+                })
+                .and_then(|item| item.get("modelId").and_then(|id| id.as_str()))
+        })
+        .or_else(|| {
+            arr.iter()
+                .filter_map(|item| item.get("modelId").and_then(|id| id.as_str()))
+                .find(|id| id.to_lowercase().contains(&desired_lower))
+        })?
+        .to_string();
+
+    if let Some(cur) = models_obj
+        .get("currentModelId")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if cur.eq_ignore_ascii_case(&matched) {
+            return None;
+        }
+    }
+
+    Some(matched)
+}
+
 fn build_turn1_prompt(
     user_content: &str,
     synced_skills: &[(String, String, PathBuf)],
     workspace_dir: &Path,
+    projects: &[Project],
+) -> String {
+    build_turn1_prompt_with_context(
+        user_content,
+        synced_skills,
+        workspace_dir,
+        projects,
+        &HashMap::new(),
+        None,
+    )
+}
+
+fn build_turn1_prompt_with_context(
+    user_content: &str,
+    synced_skills: &[(String, String, PathBuf)],
+    workspace_dir: &Path,
+    projects: &[Project],
+    bot_models: &HashMap<String, String>,
+    prior_context: Option<&str>,
 ) -> String {
     let mut prompt = format!("/swarm {}", user_content.trim());
+    if let Some(ctx) = prior_context {
+        let trimmed = ctx.trim();
+        if !trimmed.is_empty() {
+            prompt.push_str("\n\nPrior thread context (earlier messages before switching to Antigravity):\n");
+            prompt.push_str(trimmed);
+        }
+    }
+    if !projects.is_empty() {
+        prompt.push_str("\n\nThread Projects (Workspaces):");
+        for (idx, p) in projects.iter().enumerate() {
+            let tag = if idx == 0 { " (primary)" } else { "" };
+            if p.description.trim().is_empty() {
+                prompt.push_str(&format!("\n- {}{}: {}", p.name, tag, p.path));
+            } else {
+                prompt.push_str(&format!(
+                    "\n- {}{}: {} — {}",
+                    p.name,
+                    tag,
+                    p.path,
+                    p.description.trim()
+                ));
+            }
+        }
+    }
     if !synced_skills.is_empty() {
         prompt.push_str("\n\nSwarm roster & workspace skills:");
-        for (_bot_id, slug, skill_path) in synced_skills {
+        for (bot_id, slug, skill_path) in synced_skills {
             let rel_path = skill_path
                 .strip_prefix(workspace_dir)
                 .unwrap_or(skill_path)
                 .to_string_lossy();
-            prompt.push_str(&format!("\n- @{} ({})", slug, rel_path));
+            if let Some(model) = bot_models.get(bot_id).filter(|m| !m.trim().is_empty()) {
+                prompt.push_str(&format!(
+                    "\n- @{} ({}) [preferred model: {}]",
+                    slug,
+                    rel_path,
+                    model.trim()
+                ));
+            } else {
+                prompt.push_str(&format!("\n- @{} ({})", slug, rel_path));
+            }
         }
     }
     prompt.push_str(
         "\n\nThe user only sees concise status updates and decisions that need their input (raw bot-to-bot chatter is hidden). Keep your final response to a crisp status update, and list any choices or questions needing user input under a `### Open Decisions` heading using `- **Title**: summary` bullets.",
     );
+    prompt.push_str("\n\n");
+    prompt.push_str(crate::artifacts::ARTIFACT_PROMPT_HINT);
     prompt.push_str(
         "\n\nWhen finished, kill all spawned workers (including monitor) before concluding.",
     );
@@ -384,6 +530,47 @@ fn parse_board_jsonl_content(raw: &str) -> Vec<BoardEntry> {
     entries
 }
 
+fn resolve_swarm_dir(session_id: &str) -> Option<PathBuf> {
+    if let Ok(override_dir) = env::var("CLANKERS_SWARM_BOARD_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            let base = PathBuf::from(trimmed);
+            let candidates = [
+                base.join(session_id)
+                    .join(".system_generated")
+                    .join("swarm"),
+                base.join(session_id),
+                base,
+            ];
+            for cand in candidates {
+                if cand.join("board.jsonl").is_file() || cand.join("members.json").is_file() {
+                    return Some(cand);
+                }
+            }
+            return None;
+        }
+    }
+
+    let home = dirs::home_dir()?;
+    let candidates = [
+        home.join(".gemini")
+            .join("antigravity")
+            .join("brain")
+            .join(session_id)
+            .join(".system_generated")
+            .join("swarm"),
+        home.join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(session_id)
+            .join(".system_generated")
+            .join("swarm"),
+    ];
+    candidates
+        .into_iter()
+        .find(|d| d.join("board.jsonl").is_file() || d.join("members.json").is_file())
+}
+
 fn resolve_board_jsonl_path(session_id: &str) -> Option<PathBuf> {
     if let Ok(override_dir) = env::var("CLANKERS_SWARM_BOARD_DIR") {
         let trimmed = override_dir.trim();
@@ -424,6 +611,204 @@ fn resolve_board_jsonl_path(session_id: &str) -> Option<PathBuf> {
             .join("board.jsonl"),
     ];
     candidates.into_iter().find(|p| p.is_file())
+}
+
+fn humanize_agent_name(agent: &str) -> String {
+    let words: Vec<String> = agent
+        .split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        agent.trim().to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
+fn coordinator_working_bot() -> WorkingBot {
+    WorkingBot {
+        id: COORDINATOR_BOT_ID.to_string(),
+        bot_id: Some(COORDINATOR_BOT_ID.to_string()),
+        name: COORDINATOR_BOT_NAME.to_string(),
+        shape: COORDINATOR_BOT_SHAPE.to_string(),
+        color: COORDINATOR_BOT_COLOR.to_string(),
+        provider: Some("antigravity".to_string()),
+        status: "working".to_string(),
+        activity: None,
+    }
+}
+
+fn truncate_activity(raw: &str, max_chars: usize) -> Option<String> {
+    let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return None;
+    }
+    if clean.chars().count() > max_chars {
+        let clipped: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        Some(format!("{}…", clipped.trim_end()))
+    } else {
+        Some(clean)
+    }
+}
+
+fn parse_swarm_working_bots(
+    members_raw: &str,
+    plan_raw: Option<&str>,
+    participant_bots: &[Bot],
+) -> Vec<WorkingBot> {
+    let Ok(root) = serde_json::from_str::<Value>(members_raw) else {
+        return Vec::new();
+    };
+    let Some(members) = root.get("members").and_then(|m| m.as_object()) else {
+        return Vec::new();
+    };
+
+    let plan_tasks: HashMap<String, String> = plan_raw
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v.get("tasks").and_then(|t| t.as_object()).cloned())
+        .map(|map| {
+            map.into_iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut working_workers: Vec<WorkingBot> = Vec::new();
+
+    for (agent_key, info) in members {
+        if info.get("killed").and_then(|b| b.as_bool()) == Some(true) {
+            continue;
+        }
+        if info
+            .get("phase")
+            .and_then(|s| s.as_str())
+            .map(|s| s.eq_ignore_ascii_case("KILLED"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if info
+            .get("desired_state")
+            .and_then(|s| s.as_str())
+            .map(|s| s.eq_ignore_ascii_case("KILLED"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+
+        let agent_trimmed = agent_key.trim();
+        let agent_lower = agent_trimmed.to_lowercase();
+        if agent_trimmed.is_empty() || agent_lower.starts_with("monitor") {
+            continue;
+        }
+
+        let is_coordinator = agent_lower == "coordinator"
+            || info.get("role").and_then(|r| r.as_str()) == Some("coordinator");
+        if is_coordinator {
+            continue;
+        }
+
+        let is_working = info
+            .get("wake_mode")
+            .and_then(|w| w.as_str())
+            .map(|w| w.eq_ignore_ascii_case("working"))
+            .unwrap_or(false);
+        if !is_working {
+            continue;
+        }
+
+        let activity = plan_tasks
+            .get(agent_trimmed)
+            .and_then(|t| truncate_activity(t, 110));
+
+        let (bot_id, name, shape, color) =
+            if let Some(bot) = match_agent_to_bot(agent_trimmed, participant_bots) {
+                let bot_slug = crate::orchestrator::slugify(&bot.name);
+                let agent_slug = crate::orchestrator::slugify(agent_trimmed);
+                let display_name = if !bot_slug.is_empty()
+                    && agent_slug != bot_slug
+                    && agent_slug.starts_with(&format!("{bot_slug}-"))
+                {
+                    let suffix = &agent_slug[bot_slug.len() + 1..];
+                    format!("{} ({})", bot.name, suffix)
+                } else {
+                    bot.name.clone()
+                };
+                (
+                    Some(bot.id.clone()),
+                    display_name,
+                    bot.shape.clone(),
+                    bot.color.clone(),
+                )
+            } else {
+                (
+                    None,
+                    humanize_agent_name(agent_trimmed),
+                    "hexagon".to_string(),
+                    "#8b5cf6".to_string(),
+                )
+            };
+
+        working_workers.push(WorkingBot {
+            id: format!("swarm:{}", agent_trimmed),
+            bot_id,
+            name,
+            shape,
+            color,
+            provider: Some("antigravity".to_string()),
+            status: "working".to_string(),
+            activity,
+        });
+    }
+
+    working_workers.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    if !working_workers.is_empty() {
+        working_workers
+    } else {
+        vec![coordinator_working_bot()]
+    }
+}
+
+async fn poll_swarm_working_bots(
+    session_id: &str,
+    thread_id: &str,
+    participant_bots: &[Bot],
+    last_working: &mut Vec<WorkingBot>,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+) {
+    let Some(swarm_dir) = resolve_swarm_dir(session_id) else {
+        return;
+    };
+    let members_path = swarm_dir.join("members.json");
+    let Ok(members_raw) = fs::read_to_string(&members_path) else {
+        return;
+    };
+    let plan_raw = fs::read_to_string(swarm_dir.join("plan.json")).ok();
+    let next = parse_swarm_working_bots(&members_raw, plan_raw.as_deref(), participant_bots);
+    if !next.is_empty() && next != *last_working {
+        *last_working = next.clone();
+        let _ = emit_event(
+            tx,
+            ThreadStreamEvent::WorkingBotsUpdated {
+                thread_id: thread_id.to_string(),
+                bots: next,
+            },
+        )
+        .await;
+    }
 }
 
 fn match_agent_to_bot<'a>(agent: &str, bots: &'a [Bot]) -> Option<&'a Bot> {
@@ -476,8 +861,13 @@ async fn poll_and_ingest_board(
             max_seen_seq = entry.seq;
         }
 
-        let signal = crate::orchestrator::classify_swarm_board_entry(&entry.agent, &entry.text);
-        if matches!(signal, crate::orchestrator::SwarmBoardSignal::Drop) {
+        let (cleaned_entry_text, entry_artifact_blocks) =
+            crate::artifacts::parse_artifact_blocks(&entry.text);
+        let signal =
+            crate::orchestrator::classify_swarm_board_entry(&entry.agent, &cleaned_entry_text);
+        if matches!(signal, crate::orchestrator::SwarmBoardSignal::Drop)
+            && entry_artifact_blocks.is_empty()
+        {
             continue;
         }
 
@@ -499,12 +889,33 @@ async fn poll_and_ingest_board(
             };
 
         match signal {
-            crate::orchestrator::SwarmBoardSignal::Drop => {}
+            crate::orchestrator::SwarmBoardSignal::Drop => {
+                if !entry_artifact_blocks.is_empty() {
+                    let persisted = crate::artifacts::persist_parsed_artifact_blocks(
+                        db,
+                        "thread",
+                        Some(&thread.id),
+                        None,
+                        sender_bot_id.as_deref(),
+                        &entry_artifact_blocks,
+                    );
+                    for (art, auto_open) in persisted {
+                        let _ = emit_event(
+                            tx,
+                            ThreadStreamEvent::ArtifactCreated {
+                                artifact: art,
+                                auto_open,
+                            },
+                        )
+                        .await;
+                    }
+                }
+            }
             crate::orchestrator::SwarmBoardSignal::StatusUpdate(sig) => {
-                if let Ok(msg) = db.insert_thread_message(
+                if let Ok(mut msg) = db.insert_thread_message(
                     &thread.id,
                     "bot",
-                    sender_bot_id,
+                    sender_bot_id.clone(),
                     &sender_name,
                     sender_shape,
                     sender_color,
@@ -522,6 +933,27 @@ async fn poll_and_ingest_board(
                     })),
                     true,
                 ) {
+                    if !entry_artifact_blocks.is_empty() {
+                        let persisted = crate::artifacts::persist_parsed_artifact_blocks(
+                            db,
+                            "thread",
+                            Some(&thread.id),
+                            Some(&msg.id),
+                            sender_bot_id.as_deref(),
+                            &entry_artifact_blocks,
+                        );
+                        for (art, auto_open) in persisted {
+                            msg.artifacts.push(art.clone());
+                            let _ = emit_event(
+                                tx,
+                                ThreadStreamEvent::ArtifactCreated {
+                                    artifact: art,
+                                    auto_open,
+                                },
+                            )
+                            .await;
+                        }
+                    }
                     if let Ok(Some(updated)) = db.get_thread(&thread.id) {
                         *thread = updated;
                     }
@@ -952,13 +1384,73 @@ pub async fn handle_thread_turn(
             },
         )
         .await;
+
+        // 2b. Best-effort session/set_model for coordinator default Antigravity model
+        let desired_model = resolve_coordinator_antigravity_model(&participant_bots, &settings);
+        if let Some(model_id) = match_acp_available_model(&session_resp, &desired_model) {
+            let set_model_rpc_id = next_rpc_id;
+            next_rpc_id += 1;
+            let set_model_req = json!({
+                "jsonrpc": "2.0",
+                "id": set_model_rpc_id,
+                "method": "session/set_model",
+                "params": {
+                    "sessionId": session_id,
+                    "modelId": model_id
+                }
+            });
+            if send_jsonrpc(&mut stdin, &set_model_req).await.is_ok() {
+                let _ = read_acp_response(&mut lines, set_model_rpc_id, Duration::from_secs(5)).await;
+            }
+        }
     }
 
-    // 3. Prompt construction (Turn 1: /swarm + roster; Turn 2+: raw user_content verbatim)
+    // 3. Prompt construction (Turn 1: /swarm + roster + prior context; Turn 2+: raw user_content verbatim)
     let prompt_text = if is_resumed {
         user_content.clone()
     } else {
-        build_turn1_prompt(&user_content, &synced_skills, &cwd)
+        let mut bot_models: HashMap<String, String> = HashMap::new();
+        for b in &participant_bots {
+            let m = resolve_antigravity_model_for_bot(b, &settings);
+            if !m.is_empty() {
+                bot_models.insert(b.id.clone(), m);
+            }
+        }
+        let prior_context = db.list_thread_messages(&thread.id).ok().and_then(|msgs| {
+            // Exclude the just-inserted latest user message (last entry)
+            let prior_slice = if msgs.len() > 1 {
+                &msgs[..msgs.len() - 1]
+            } else {
+                &[]
+            };
+            let lines: Vec<String> = prior_slice
+                .iter()
+                .filter(|m| m.sender_type != "system" && !m.content.trim().is_empty())
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|m| {
+                    let body = m.content.trim();
+                    let snippet: String = body.chars().take(400).collect();
+                    format!("[{}]: {}", m.sender_name, snippet)
+                })
+                .collect();
+            if lines.is_empty() {
+                None
+            } else {
+                Some(lines.join("\n"))
+            }
+        });
+        build_turn1_prompt_with_context(
+            &user_content,
+            &synced_skills,
+            &cwd,
+            &thread.projects,
+            &bot_models,
+            prior_context.as_deref(),
+        )
     };
 
     let prompt_rpc_id = next_rpc_id;
@@ -992,7 +1484,7 @@ pub async fn handle_thread_turn(
         thread_id: thread.id.clone(),
     };
 
-    // Emit BotThinking for the Antigravity coordinator
+    // Emit BotThinking & initial WorkingBotsUpdated for the Antigravity coordinator
     let _ = emit_event(
         &tx,
         ThreadStreamEvent::BotThinking {
@@ -1001,6 +1493,16 @@ pub async fn handle_thread_turn(
             bot_shape: COORDINATOR_BOT_SHAPE.to_string(),
             bot_color: COORDINATOR_BOT_COLOR.to_string(),
             bot_provider: Some("antigravity".to_string()),
+        },
+    )
+    .await;
+
+    let mut last_working_bots = vec![coordinator_working_bot()];
+    let _ = emit_event(
+        &tx,
+        ThreadStreamEvent::WorkingBotsUpdated {
+            thread_id: thread.id.clone(),
+            bots: last_working_bots.clone(),
         },
     )
     .await;
@@ -1020,6 +1522,7 @@ pub async fn handle_thread_turn(
     board_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut coordinator_reply = String::new();
+    let mut art_filter = crate::artifacts::ArtifactBlockStreamFilter::new();
     let mut prompt_err: Option<String> = None;
     let mut cancelled = false;
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(ACP_TURN_TIMEOUT_SECS);
@@ -1069,14 +1572,16 @@ pub async fn handle_thread_turn(
                             if let Some(content) = update.get("content") {
                                 for text in extract_acp_chunk_texts(content) {
                                     coordinator_reply.push_str(&text);
-                                    if !emit_event(
-                                        &tx,
-                                        ThreadStreamEvent::BotDelta {
-                                            bot_id: COORDINATOR_BOT_ID.to_string(),
-                                            text,
-                                        },
-                                    )
-                                    .await
+                                    let visible = art_filter.push(&text);
+                                    if !visible.is_empty()
+                                        && !emit_event(
+                                            &tx,
+                                            ThreadStreamEvent::BotDelta {
+                                                bot_id: COORDINATOR_BOT_ID.to_string(),
+                                                text: visible,
+                                            },
+                                        )
+                                        .await
                                     {
                                         let _ = child.kill().await;
                                         return;
@@ -1156,6 +1661,14 @@ pub async fn handle_thread_turn(
                                             &tx,
                                         )
                                         .await;
+                                        poll_swarm_working_bots(
+                                            &session_id,
+                                            &thread.id,
+                                            &participant_bots,
+                                            &mut last_working_bots,
+                                            &tx,
+                                        )
+                                        .await;
                                     }
                                     _ = tokio::time::sleep_until(deadline) => {
                                         manager.remove_permission(&request_id);
@@ -1221,6 +1734,14 @@ pub async fn handle_thread_turn(
                     &tx,
                 )
                 .await;
+                poll_swarm_working_bots(
+                    &session_id,
+                    &thread.id,
+                    &participant_bots,
+                    &mut last_working_bots,
+                    &tx,
+                )
+                .await;
             }
             _ = tokio::time::sleep_until(deadline) => {
                 if !cancelled {
@@ -1251,24 +1772,40 @@ pub async fn handle_thread_turn(
     let _ = child.kill().await;
     let stderr_text = stderr_task.await.unwrap_or_default();
 
+    let tail = art_filter.finish();
+    if !tail.is_empty() {
+        let _ = emit_event(
+            &tx,
+            ThreadStreamEvent::BotDelta {
+                bot_id: COORDINATOR_BOT_ID.to_string(),
+                text: tail,
+            },
+        )
+        .await;
+    }
+
     // Persist coordinator status update and/or decision_needed cards if non-empty
     if !coordinator_reply.trim().is_empty() {
-        let extracted = crate::orchestrator::extract_decisions_from_markdown(&coordinator_reply);
-        let cleaned = crate::orchestrator::strip_decision_sections(&coordinator_reply);
+        let (stripped_reply, coord_artifact_blocks) =
+            crate::artifacts::parse_artifact_blocks(&coordinator_reply);
+        let extracted = crate::orchestrator::extract_decisions_from_markdown(&stripped_reply);
+        let cleaned = crate::orchestrator::strip_decision_sections(&stripped_reply);
         let sig =
-            crate::orchestrator::extract_status_summary(&coordinator_reply, COORDINATOR_BOT_NAME);
+            crate::orchestrator::extract_status_summary(&stripped_reply, COORDINATOR_BOT_NAME);
 
         let mut status_msg_id: Option<String> = None;
-        if !cleaned.trim().is_empty() || extracted.is_empty() {
+        if !cleaned.trim().is_empty() || extracted.is_empty() || !coord_artifact_blocks.is_empty() {
             let status_text = if cleaned.trim().chars().count() <= 320 && !cleaned.trim().is_empty()
             {
                 cleaned.trim().to_string()
             } else if !sig.summary.is_empty() {
                 sig.summary.clone()
+            } else if !coord_artifact_blocks.is_empty() {
+                "Shared an artifact in the Viewer.".to_string()
             } else {
-                coordinator_reply.trim().to_string()
+                stripped_reply.trim().to_string()
             };
-            if let Ok(msg) = db.insert_thread_message(
+            if let Ok(mut msg) = db.insert_thread_message(
                 &thread.id,
                 "bot",
                 Some(COORDINATOR_BOT_ID.to_string()),
@@ -1290,6 +1827,27 @@ pub async fn handle_thread_turn(
                 true,
             ) {
                 status_msg_id = Some(msg.id.clone());
+                if !coord_artifact_blocks.is_empty() {
+                    let persisted = crate::artifacts::persist_parsed_artifact_blocks(
+                        &db,
+                        "thread",
+                        Some(&thread.id),
+                        Some(&msg.id),
+                        Some(COORDINATOR_BOT_ID),
+                        &coord_artifact_blocks,
+                    );
+                    for (art, auto_open) in persisted {
+                        msg.artifacts.push(art.clone());
+                        let _ = emit_event(
+                            &tx,
+                            ThreadStreamEvent::ArtifactCreated {
+                                artifact: art,
+                                auto_open,
+                            },
+                        )
+                        .await;
+                    }
+                }
                 if let Ok(Some(updated)) = db.get_thread(&thread.id) {
                     thread = updated;
                 }
@@ -1492,6 +2050,7 @@ not-valid-json
                 topic: Some("Test dedup".to_string()),
                 participant_ids: vec!["bot-builder".to_string()],
                 team_ids: vec![],
+                project_ids: vec![],
                 created_by_bot_id: None,
                 origin_message_id: None,
                 initial_message: None,
@@ -1607,6 +2166,17 @@ for raw in sys.stdin:
                 bf.write(json.dumps({{"seq": 3, "agent": "monitor", "text": "All workers active, checking in"}}) + "\n")
                 bf.write(json.dumps({{"seq": 4, "agent": "qa-reviewer", "text": "@builder can you check line 42?"}}) + "\n")
                 bf.write(json.dumps({{"seq": 5, "agent": "tech-lead", "text": "### Open Decisions\n- **Token TTL**: Choose 15m vs 1h expiry"}}) + "\n")
+            with open(os.path.join(bpath, "members.json"), "w") as mf:
+                json.dump({{
+                    "title": "E2E Swarm",
+                    "members": {{
+                        "coordinator": {{"role": "coordinator", "phase": "RUNNING", "desired_state": "RUNNING", "wake_mode": "working", "killed": False}},
+                        "builder-backend": {{"role": "worker", "phase": "RUNNING", "desired_state": "RUNNING", "wake_mode": "working", "killed": False}},
+                        "monitor": {{"role": "worker", "phase": "RUNNING", "desired_state": "RUNNING", "wake_mode": "working", "killed": False}}
+                    }}
+                }}, mf)
+            with open(os.path.join(bpath, "plan.json"), "w") as pf:
+                json.dump({{"tasks": {{"builder-backend": "Implement API endpoints"}}}}, pf)
 
             # Request permission from client
             send({{
@@ -1700,6 +2270,7 @@ for raw in sys.stdin:
                 topic: Some("Test ACP Swarm".to_string()),
                 participant_ids: vec!["bot-builder".to_string()],
                 team_ids: vec![],
+                project_ids: vec![],
                 created_by_bot_id: None,
                 origin_message_id: None,
                 initial_message: None,
@@ -1728,6 +2299,7 @@ for raw in sys.stdin:
         ));
 
         let mut saw_session_ready = false;
+        let mut saw_working_bots_updated = false;
         let mut saw_permission_resolved = false;
         let mut saw_complete = false;
 
@@ -1737,6 +2309,9 @@ for raw in sys.stdin:
             // Actually, let's check via manager pending_permissions when PermissionRequest arrives!
             if ev_debug.contains("acp_session_ready") {
                 saw_session_ready = true;
+            }
+            if ev_debug.contains("working_bots_updated") {
+                saw_working_bots_updated = true;
             }
             if ev_debug.contains("permission_request") {
                 // Find the pending request_id in manager and resolve it
@@ -1764,6 +2339,7 @@ for raw in sys.stdin:
         turn1_handle.await.expect("turn 1 join");
 
         assert!(saw_session_ready, "should emit AcpSessionReady");
+        assert!(saw_working_bots_updated, "should emit WorkingBotsUpdated");
         assert!(saw_permission_resolved, "should emit PermissionResolved");
         assert!(saw_complete, "should emit StreamComplete");
 
@@ -1929,5 +2505,286 @@ for raw in sys.stdin:
 
         env::remove_var("CLANKERS_SWARM_BOARD_DIR");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_thread_cwd_and_prompt_use_attached_projects() {
+        let tmp = env::temp_dir().join(format!("clankers-acp-proj-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("create project dir");
+
+        let db = Database::open_in_memory().expect("open db");
+        let proj = db
+            .create_project(crate::models::CreateProjectReq {
+                name: "Partful Web".into(),
+                description: "Frontend repo".into(),
+                path: Some(tmp.to_string_lossy().to_string()),
+                color: "#1884fc".into(),
+            })
+            .expect("create project");
+
+        let thread = db
+            .create_thread(CreateThreadReq {
+                title: "Partful Work".into(),
+                slug: None,
+                topic: Some("Ship landing page".into()),
+                participant_ids: vec!["bot-builder".into()],
+                team_ids: vec![],
+                project_ids: vec![proj.id.clone()],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: Some("acp_swarm".into()),
+                acp_working_dir: None,
+            })
+            .expect("create thread");
+
+        let settings = AppSettings::default();
+        let cwd = resolve_thread_cwd(&thread, &[], &settings);
+        assert_eq!(cwd, tmp);
+
+        let prompt = build_turn1_prompt("Build hero section", &[], &cwd, &thread.projects);
+        assert!(prompt.contains("Thread Projects (Workspaces):"));
+        assert!(prompt.contains("Partful Web (primary)"));
+        assert!(prompt.contains(&tmp.to_string_lossy().to_string()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_match_acp_available_model_and_bot_model_resolution() {
+        let mut settings = AppSettings::default();
+        settings.antigravity_model = "flash".into();
+
+        let mut bot = Bot {
+            id: "bot-1".into(),
+            name: "Tech Lead".into(),
+            shape: "flower".into(),
+            color: "#1884fc".into(),
+            description: String::new(),
+            system_prompt: String::new(),
+            is_private: true,
+            pinned: false,
+            section: None,
+            hidden: false,
+            unread_count: 0,
+            voice: String::new(),
+            voice_speed: String::new(),
+            language: String::new(),
+            computer_status: "asleep".into(),
+            last_message_preview: String::new(),
+            last_message_at: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            role: "specialist".into(),
+            provider: None,
+            model: None,
+            working_dir: None,
+            claude_model: Some("opus".into()),
+            antigravity_model: None,
+        };
+
+        assert_eq!(resolve_antigravity_model_for_bot(&bot, &settings), "flash");
+        bot.antigravity_model = Some("gemini-4-neon-high".into());
+        assert_eq!(
+            resolve_antigravity_model_for_bot(&bot, &settings),
+            "gemini-4-neon-high"
+        );
+
+        let session_resp = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "sessionId": "sess_1",
+                "models": {
+                    "currentModelId": "gemini-4-flash",
+                    "availableModels": [
+                        { "modelId": "gemini-4-flash", "name": "Gemini 4 Flash" },
+                        { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" }
+                    ]
+                }
+            }
+        });
+
+        // Already current -> None (no redundant set_model)
+        assert_eq!(match_acp_available_model(&session_resp, "flash"), None);
+        // Substring / exact match to non-current model -> Some(modelId)
+        assert_eq!(
+            match_acp_available_model(&session_resp, "neon").as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            match_acp_available_model(&session_resp, "Gemini 4 Neon (High)").as_deref(),
+            Some("gemini-4-neon-high")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_acp_swarm_sends_set_model_when_available_models_match() {
+        let tmp = env::temp_dir().join(format!("clankers-acp-setmodel-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).expect("create tmp");
+        let mock_agy_path = tmp.join("mock_agy_model.py");
+        let rpc_log_path = tmp.join("rpc.log");
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import sys, json
+
+rpc_log = {rpc_log:?}
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open(rpc_log, "a") as f:
+        f.write(json.dumps(msg) + "\n")
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1}}}})
+    elif m == "session/new":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"sess_m1","models":{{"currentModelId":"gemini-4-flash","availableModels":[{{"modelId":"gemini-4-flash","name":"Gemini 4 Flash"}},{{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"}}]}}}}}})
+    elif m == "session/set_model":
+        send({{"jsonrpc":"2.0","id":mid,"result":{{}}}})
+    elif m == "session/prompt":
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Done with neon"}}}}}}}})
+        send({{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}})
+"#,
+            rpc_log = rpc_log_path.to_string_lossy().to_string()
+        );
+        fs::write(&mock_agy_path, script).expect("write script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&mock_agy_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&mock_agy_path, perms).unwrap();
+        }
+
+        let db = Database::open_in_memory().expect("db");
+        let thread = db
+            .create_thread(crate::models::CreateThreadReq {
+                title: "Model Test".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec!["bot-builder".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: Some(tmp.to_string_lossy().to_string()),
+            })
+            .expect("thread");
+
+        let all_bots = db.list_bots().expect("bots");
+        let mut settings = AppSettings::default();
+        settings.agent_engine = "antigravity".into();
+        settings.antigravity_model = "gemini-4-neon-high".into();
+        settings.antigravity_cli_path = mock_agy_path.to_string_lossy().to_string();
+
+        let mgr = AcpSwarmManager::new();
+        let (tx, mut rx) = mpsc::channel(64);
+        handle_thread_turn(
+            db.clone(),
+            mgr,
+            thread,
+            all_bots,
+            settings,
+            "Test model selection".into(),
+            tx,
+        )
+        .await;
+        while rx.recv().await.is_some() {}
+
+        let log_raw = fs::read_to_string(&rpc_log_path).expect("read rpc log");
+        let set_model_entry = log_raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v.get("method").and_then(|m| m.as_str()) == Some("session/set_model"));
+        assert!(
+            set_model_entry.is_some(),
+            "expected session/set_model RPC in log: {log_raw}"
+        );
+        assert_eq!(
+            set_model_entry.unwrap()["params"]["modelId"],
+            "gemini-4-neon-high"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_swarm_working_bots_maps_active_shards_and_excludes_killed_idle_monitor() {
+        let db = Database::open_in_memory().expect("open db");
+        let bots = db.list_bots().expect("list bots");
+
+        let members_json = r#"{
+            "title": "Viewer Build",
+            "members": {
+                "coordinator": { "role": "coordinator", "phase": "RUNNING", "desired_state": "RUNNING", "wake_mode": "working", "killed": false },
+                "monitor": { "role": "worker", "phase": "RUNNING", "desired_state": "RUNNING", "wake_mode": "working", "killed": false },
+                "builder-backend": { "role": "worker", "phase": "RUNNING", "desired_state": "RUNNING", "wake_mode": "working", "killed": false },
+                "builder-frontend": { "role": "worker", "phase": "RUNNING", "desired_state": "RUNNING", "wake_mode": "working", "killed": false },
+                "tech-lead": { "role": "worker", "phase": "RUNNING", "desired_state": "RUNNING", "wake_mode": "working", "killed": false },
+                "research": { "role": "worker", "phase": "RUNNING", "desired_state": "RUNNING", "wake_mode": "mentions", "killed": false },
+                "qa-reviewer": { "role": "worker", "phase": "KILLED", "desired_state": "KILLED", "wake_mode": "working", "killed": true }
+            }
+        }"#;
+        let plan_json = r#"{
+            "tasks": {
+                "builder-backend": "Implement Rust artifact APIs",
+                "builder-frontend": "Build Svelte ViewerPane",
+                "tech-lead": "Review architecture and verify"
+            }
+        }"#;
+
+        let working = parse_swarm_working_bots(members_json, Some(plan_json), &bots);
+        assert_eq!(working.len(), 3, "expected 3 active workers: {working:?}");
+
+        assert_eq!(working[0].id, "swarm:builder-backend");
+        assert_eq!(working[0].bot_id.as_deref(), Some("bot-builder"));
+        assert_eq!(working[0].name, "Builder (backend)");
+        assert_eq!(
+            working[0].activity.as_deref(),
+            Some("Implement Rust artifact APIs")
+        );
+
+        assert_eq!(working[1].id, "swarm:builder-frontend");
+        assert_eq!(working[1].bot_id.as_deref(), Some("bot-builder"));
+        assert_eq!(working[1].name, "Builder (frontend)");
+        assert_eq!(
+            working[1].activity.as_deref(),
+            Some("Build Svelte ViewerPane")
+        );
+
+        assert_eq!(working[2].id, "swarm:tech-lead");
+        assert_eq!(working[2].bot_id.as_deref(), Some("bot-tech-lead"));
+        assert_eq!(working[2].name, "Tech Lead");
+        assert_eq!(
+            working[2].activity.as_deref(),
+            Some("Review architecture and verify")
+        );
+
+        // When no non-coordinator workers are actively working, fall back to Antigravity Coordinator
+        let idle_members_json = r#"{
+            "members": {
+                "coordinator": { "role": "coordinator", "phase": "RUNNING", "desired_state": "RUNNING", "wake_mode": "working", "killed": false },
+                "builder": { "role": "worker", "phase": "RUNNING", "desired_state": "RUNNING", "wake_mode": "mentions", "killed": false },
+                "monitor": { "role": "worker", "phase": "RUNNING", "desired_state": "RUNNING", "wake_mode": "working", "killed": false }
+            }
+        }"#;
+        let fallback = parse_swarm_working_bots(idle_members_json, None, &bots);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id, COORDINATOR_BOT_ID);
+        assert_eq!(fallback[0].name, COORDINATOR_BOT_NAME);
     }
 }

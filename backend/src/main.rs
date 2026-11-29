@@ -1,4 +1,5 @@
 mod acp_swarm;
+mod artifacts;
 mod computer;
 mod db;
 mod integrations;

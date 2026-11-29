@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Hash, X, Check, Plus, FolderOpen, Zap, Cpu } from 'lucide-svelte';
+  import { Hash, X, Check, Plus, Folder, FolderOpen } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
   import type { Team } from '../types';
@@ -7,7 +7,6 @@
   let title = $state('');
   let topic = $state('');
   let initialMessage = $state('');
-  let executionMode = $state<'orchestrated' | 'acp_swarm'>('orchestrated');
   let acpWorkingDir = $state('');
   let creating = $state(false);
 
@@ -51,7 +50,31 @@
     return ids;
   }
 
+  function defaultProjects(): string[] {
+    const validProjectIds = new Set(store.projects.map((p) => p.id));
+    if (store.createThreadPresetTeamId) {
+      const preset = store.teams.find((t) => t.id === store.createThreadPresetTeamId);
+      if (preset && preset.projects && preset.projects.length > 0) {
+        return preset.projects.map((p) => p.id).filter((id) => validProjectIds.has(id));
+      }
+    }
+    const productTeam = store.teams.find(
+      (t) => t.id === 'team-product' || t.name.toLowerCase() === 'product team'
+    );
+    if (productTeam && productTeam.projects && productTeam.projects.length > 0) {
+      return productTeam.projects.map((p) => p.id).filter((id) => validProjectIds.has(id));
+    }
+    return [];
+  }
+
   let selectedIds = $state<string[]>(defaultParticipants());
+  let selectedProjectIds = $state<string[]>(defaultProjects());
+
+  const primarySelectedProject = $derived(
+    selectedProjectIds.length > 0
+      ? (store.projects.find((p) => p.id === selectedProjectIds[0]) ?? null)
+      : null
+  );
 
   function isTeamSelected(team: Team): boolean {
     if (team.members.length === 0) return false;
@@ -62,8 +85,12 @@
     store.teams.filter((t) => isTeamSelected(t)).map((t) => t.id)
   );
 
+  const effectiveTitle = $derived(
+    title.trim() || (topic.split('\n').find((l) => l.trim())?.trim() ?? '')
+  );
+
   const slugPreview = $derived.by(() => {
-    const s = title
+    const s = effectiveTitle
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '')
@@ -72,7 +99,7 @@
   });
 
   const canSubmit = $derived(
-    Boolean(title.trim() && selectedIds.length >= 1 && store.bots.length > 0 && !creating)
+    Boolean(effectiveTitle && selectedIds.length >= 1 && store.bots.length > 0 && !creating)
   );
 
   function closeModal() {
@@ -91,6 +118,19 @@
       const next = new Set(selectedIds);
       for (const id of memberIds) next.add(id);
       selectedIds = Array.from(next);
+      if (team.projects && team.projects.length > 0) {
+        const nextProjs = new Set(selectedProjectIds);
+        for (const p of team.projects) nextProjs.add(p.id);
+        selectedProjectIds = Array.from(nextProjs);
+      }
+    }
+  }
+
+  function toggleProject(id: string) {
+    if (selectedProjectIds.includes(id)) {
+      selectedProjectIds = selectedProjectIds.filter((x) => x !== id);
+    } else {
+      selectedProjectIds = [...selectedProjectIds, id];
     }
   }
 
@@ -113,7 +153,7 @@
   }
 
   async function submit() {
-    const trimmedTitle = title.trim();
+    const trimmedTitle = effectiveTitle;
     if (!trimmedTitle || selectedIds.length === 0 || creating) return;
     creating = true;
     try {
@@ -123,11 +163,10 @@
         topic: topic.trim(),
         participant_ids: selectedIds,
         team_ids: activeTeamIds,
+        project_ids: selectedProjectIds,
         created_by_bot_id: store.chiefOfStaffBot?.id ?? null,
         initial_message: initialMessage.trim() || undefined,
-        execution_mode: executionMode,
-        acp_working_dir:
-          executionMode === 'acp_swarm' ? acpWorkingDir.trim() || undefined : undefined
+        acp_working_dir: acpWorkingDir.trim() || undefined
       });
     } catch (e: any) {
       store.showToast(e?.message || 'Failed to create thread');
@@ -137,7 +176,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && !store.teamModalOpen) {
+    if (e.key === 'Escape' && !store.teamModalOpen && !store.projectModalOpen) {
       e.preventDefault();
       closeModal();
     }
@@ -184,7 +223,7 @@
     {:else}
       <div class="modal-body">
         <label class="field">
-          <span class="lbl">Title</span>
+          <span class="lbl">Title <span class="opt">(optional — defaults to goal)</span></span>
           <!-- svelte-ignore a11y_autofocus -->
           <input
             class="input selectable"
@@ -205,61 +244,24 @@
             rows="2"
             placeholder="What should the bots collaborate on?"
             bind:value={topic}
+            onkeydown={(e) => {
+              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && canSubmit) {
+                e.preventDefault();
+                submit();
+              }
+            }}
           ></textarea>
         </label>
 
-        <div class="field">
-          <span class="lbl">Execution Engine</span>
-          <div class="engine-grid" role="radiogroup" aria-label="Execution Engine">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={executionMode === 'orchestrated'}
-              class="engine-card"
-              class:active={executionMode === 'orchestrated'}
-              onclick={() => (executionMode = 'orchestrated')}
-            >
-              <div class="engine-card-head">
-                <span class="engine-ico"><Cpu size={14} /></span>
-                <span class="engine-title">Orchestrated (Claude / API)</span>
-                {#if executionMode === 'orchestrated'}
-                  <span class="engine-check"><Check size={12} strokeWidth={2.6} /></span>
-                {/if}
-              </div>
-              <span class="engine-desc">
-                Full Clankers control across Claude Code, API keys &amp; Ollama
-              </span>
-            </button>
-
-            <button
-              type="button"
-              role="radio"
-              aria-checked={executionMode === 'acp_swarm'}
-              class="engine-card"
-              class:active={executionMode === 'acp_swarm'}
-              onclick={() => (executionMode = 'acp_swarm')}
-            >
-              <div class="engine-card-head">
-                <span class="engine-ico swarm"><Zap size={14} /></span>
-                <span class="engine-title">Antigravity Swarm (ACP)</span>
-                {#if executionMode === 'acp_swarm'}
-                  <span class="engine-check"><Check size={12} strokeWidth={2.6} /></span>
-                {/if}
-              </div>
-              <span class="engine-desc">
-                Native /swarm over stateful agy acp (1× subscription rate, skills-based roles)
-              </span>
-            </button>
-          </div>
-        </div>
-
-        {#if executionMode === 'acp_swarm'}
+        {#if store.isAntigravity}
           <label class="field">
             <span class="lbl">Workspace Directory <span class="opt">(optional)</span></span>
             <div class="dir-input-row">
               <input
                 class="input selectable"
-                placeholder="e.g. /path/to/repo (defaults to server workspace)"
+                placeholder={primarySelectedProject
+                  ? `Defaults to ${primarySelectedProject.path}`
+                  : 'e.g. /path/to/repo (defaults to server workspace)'}
                 bind:value={acpWorkingDir}
               />
               {#if typeof window !== 'undefined' && window.clankers?.pickDirectory}
@@ -276,6 +278,42 @@
             </div>
           </label>
         {/if}
+
+        <div class="field">
+          <div class="sub-hdr">
+            <span class="lbl">Projects ({selectedProjectIds.length} selected)</span>
+            <button
+              type="button"
+              class="new-team-link"
+              onclick={() => store.openCreateProject()}
+            >
+              <Plus size={12} />
+              <span>New project</span>
+            </button>
+          </div>
+          {#if store.projects.length > 0}
+            <div class="team-pills">
+              {#each store.projects as proj (proj.id)}
+                {@const active = selectedProjectIds.includes(proj.id)}
+                <button
+                  type="button"
+                  class="team-pill"
+                  class:active
+                  title={proj.path}
+                  onclick={() => toggleProject(proj.id)}
+                >
+                  <span style:color={proj.color} style="display:inline-flex"><Folder size={13} /></span>
+                  <span class="team-pill-name">{proj.name}</span>
+                  {#if active}
+                    <span class="pill-check"><Check size={12} strokeWidth={2.6} /></span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          {:else}
+            <div class="empty-teams-hint">No projects yet. Add a project folder so bots build in the right workspace.</div>
+          {/if}
+        </div>
 
         <div class="field">
           <div class="sub-hdr">
@@ -356,7 +394,7 @@
           <textarea
             class="textarea selectable"
             rows="2"
-            placeholder="Post an opening prompt or context for the room..."
+            placeholder="Opening prompt for the bots (defaults to your title/topic if left blank)..."
             bind:value={initialMessage}
           ></textarea>
         </label>
@@ -704,79 +742,6 @@
   .btn-create:disabled {
     opacity: 0.45;
     cursor: default;
-  }
-
-  .engine-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
-
-  .engine-card {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 5px;
-    padding: 10px 11px;
-    border-radius: 12px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-primary);
-    text-align: left;
-    transition: background 0.12s ease, border-color 0.12s ease;
-  }
-
-  .engine-card:hover {
-    background: var(--bg-surface-hover);
-  }
-
-  .engine-card.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--text-strong);
-  }
-
-  .engine-card-head {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .engine-ico {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--text-secondary);
-    flex-shrink: 0;
-  }
-
-  .engine-card.active .engine-ico {
-    color: var(--accent-color);
-  }
-
-  .engine-ico.swarm {
-    color: #a855f7;
-  }
-
-  .engine-title {
-    font-size: 12.5px;
-    font-weight: 600;
-    line-height: 1.25;
-    flex: 1;
-    min-width: 0;
-  }
-
-  .engine-check {
-    color: var(--accent-color);
-    display: inline-flex;
-    flex-shrink: 0;
-  }
-
-  .engine-desc {
-    font-size: 11px;
-    line-height: 1.38;
-    color: var(--text-muted);
   }
 
   .dir-input-row {
