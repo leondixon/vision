@@ -547,6 +547,8 @@ pub struct CreateThreadReq {
     pub topic: Option<String>,
     #[serde(default)]
     pub participant_ids: Vec<String>,
+    #[serde(default)]
+    pub team_ids: Vec<String>,
     pub created_by_bot_id: Option<String>,
     pub origin_message_id: Option<String>,
     pub initial_message: Option<String>,
@@ -864,4 +866,51 @@ pub struct IntegrationsModelsResponse {
     pub anthropic: ProviderModelsGroup,
     pub claude_code: ProviderModelsGroup,
     pub fetched_at: String,
+}
+
+// ============================================================================
+// Teams DTOs
+// ============================================================================
+
+fn default_team_color() -> String {
+    "#1884fc".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamMember {
+    pub bot_id: String,
+    pub name: String,
+    pub shape: String,
+    pub color: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Team {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub color: String,
+    pub members: Vec<TeamMember>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateTeamReq {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_team_color")]
+    pub color: String,
+    #[serde(default)]
+    pub bot_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UpdateTeamReq {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub color: Option<String>,
+    pub bot_ids: Option<Vec<String>>,
 }

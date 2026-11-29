@@ -209,6 +209,7 @@ impl Database {
         db.seed_if_empty()?;
         db.ensure_v2_seed()?;
         db.ensure_v3_persona_migration()?;
+        db.ensure_v4_teams_seed()?;
         Ok(db)
     }
 
@@ -227,6 +228,7 @@ impl Database {
         db.seed_if_empty()?;
         db.ensure_v2_seed()?;
         db.ensure_v3_persona_migration()?;
+        db.ensure_v4_teams_seed()?;
         Ok(db)
     }
 
@@ -388,6 +390,22 @@ impl Database {
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_bot_members_bot_created ON bot_members(bot_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS teams (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                color TEXT NOT NULL DEFAULT '#1884fc',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS team_members (
+                team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+                added_at TEXT NOT NULL,
+                PRIMARY KEY (team_id, bot_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_team_members_team ON team_members(team_id);
             ",
         )
         .map_err(|e| format!("init schema: {e}"))?;
@@ -421,7 +439,7 @@ impl Database {
                 .map_err(|e| e.to_string())?;
             let seeded_flag: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM settings WHERE key IN ('seeded_v1', 'migration_v2_chief_threads', 'migration_v3_personas')",
+                    "SELECT COUNT(*) FROM settings WHERE key IN ('seeded_v1', 'migration_v2_chief_threads', 'migration_v3_personas', 'migration_v4_teams')",
                     [],
                     |r| r.get(0),
                 )
@@ -1041,6 +1059,180 @@ impl Database {
             [],
         )
         .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    pub fn ensure_v4_teams_seed(&self) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let already: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'migration_v4_teams'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if already.is_some() {
+            return Ok(());
+        }
+
+        let team_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM teams", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+
+        if team_count == 0 {
+            let existing_bots: Vec<(String, String, String, String)> = {
+                let mut stmt = conn
+                    .prepare("SELECT id, name, description, role FROM bots ORDER BY created_at ASC, id ASC")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?
+                                .unwrap_or_else(|| "specialist".to_string()),
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(|e| e.to_string())?);
+                }
+                out
+            };
+
+            let find_bot = |pred: &dyn Fn(&str, &str, &str) -> bool| -> Option<String> {
+                existing_bots
+                    .iter()
+                    .find(|(id, name, _desc, role)| pred(id, name, role))
+                    .map(|(id, _, _, _)| id.clone())
+            };
+
+            let chief_id = find_bot(&|id, name, role| {
+                role == "chief_of_staff"
+                    || id == "bot-chief-of-staff"
+                    || name.to_lowercase().contains("chief of staff")
+            });
+            let tech_lead_id = find_bot(&|id, name, _role| {
+                id == "bot-tech-lead"
+                    || id == "bot-antigravity"
+                    || name.to_lowercase().contains("tech lead")
+            });
+            let builder_id = find_bot(&|id, name, _role| {
+                id == "bot-builder"
+                    || id == "bot-claude-code"
+                    || name.to_lowercase().contains("builder")
+            });
+            let qa_id = find_bot(&|id, name, _role| {
+                id == "bot-qa-reviewer"
+                    || id == "bot-qa-tester"
+                    || name.to_lowercase().contains("qa")
+            });
+            let researcher_id = find_bot(&|id, name, _role| {
+                id == "bot-researcher"
+                    || id == "bot-research-scout"
+                    || name.to_lowercase().contains("research")
+            });
+
+            let mut product_members: Vec<String> = Vec::new();
+            for opt in [&chief_id, &tech_lead_id, &builder_id, &qa_id] {
+                if let Some(bid) = opt {
+                    if !product_members.contains(bid) {
+                        product_members.push(bid.clone());
+                    }
+                }
+            }
+
+            let mut marketing_members: Vec<String> = Vec::new();
+            for opt in [&chief_id, &researcher_id] {
+                if let Some(bid) = opt {
+                    if !marketing_members.contains(bid) {
+                        marketing_members.push(bid.clone());
+                    }
+                }
+            }
+            for (id, name, desc, _role) in &existing_bots {
+                let hay = format!("{} {}", name.to_lowercase(), desc.to_lowercase());
+                if (hay.contains("marketing")
+                    || hay.contains("growth")
+                    || hay.contains("copy")
+                    || hay.contains("content"))
+                    && !marketing_members.contains(id)
+                {
+                    marketing_members.push(id.clone());
+                }
+            }
+
+            let mut research_members: Vec<String> = Vec::new();
+            for opt in [&chief_id, &researcher_id, &tech_lead_id] {
+                if let Some(bid) = opt {
+                    if !research_members.contains(bid) {
+                        research_members.push(bid.clone());
+                    }
+                }
+            }
+
+            let now = Utc::now();
+            let seed_teams = [
+                (
+                    "team-product",
+                    "Product Team",
+                    "Architecture, implementation, and QA delivery.",
+                    "#1884fc",
+                    product_members,
+                ),
+                (
+                    "team-marketing",
+                    "Marketing Team",
+                    "Campaigns, positioning, messaging, and audience research.",
+                    "#f9670e",
+                    marketing_members,
+                ),
+                (
+                    "team-research",
+                    "Research Team",
+                    "Deep dives, benchmarks, and strategic synthesis.",
+                    "#905afb",
+                    research_members,
+                ),
+            ];
+
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            for (t_idx, (tid, name, desc, color, members)) in seed_teams.iter().enumerate() {
+                let ts = (now + Duration::milliseconds(t_idx as i64)).to_rfc3339();
+                tx.execute(
+                    "INSERT OR IGNORE INTO teams (id, name, description, color, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                    params![tid, name, desc, color, ts],
+                )
+                .map_err(|e| e.to_string())?;
+
+                for (m_idx, bid) in members.iter().enumerate() {
+                    let m_ts = (now + Duration::milliseconds((t_idx * 100 + m_idx) as i64)).to_rfc3339();
+                    tx.execute(
+                        "INSERT OR IGNORE INTO team_members (team_id, bot_id, added_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![tid, bid, m_ts],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('migration_v4_teams', '\"done\"')",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('migration_v4_teams', '\"done\"')",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
 
         Ok(())
     }
@@ -2658,6 +2850,7 @@ impl Database {
             slug: None,
             topic: Some(topic),
             participant_ids,
+            team_ids: Vec::new(),
             created_by_bot_id: None,
             origin_message_id: None,
             initial_message: req.initial_message,
@@ -2718,24 +2911,67 @@ impl Database {
                 }
             }
 
-            // Add requested participants
-            for (idx, pid) in req.participant_ids.iter().enumerate() {
-                let exists: i64 = tx
-                    .query_row("SELECT COUNT(*) FROM bots WHERE id = ?1", params![pid], |r| r.get(0))
-                    .unwrap_or(0);
-                if exists > 0 {
-                    let is_lead = if req.created_by_bot_id.is_none() && idx == 0 {
-                        1i64
-                    } else {
-                        0i64
-                    };
-                    tx.execute(
-                        "INSERT OR IGNORE INTO thread_participants (thread_id, bot_id, is_lead, joined_at)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![id, pid, is_lead, now],
+            // Expand any requested team_ids into their member bot_ids and merge (deduped) with participant_ids
+            let mut merged_ids: Vec<String> = Vec::new();
+            for pid in &req.participant_ids {
+                if !merged_ids.contains(pid) {
+                    merged_ids.push(pid.clone());
+                }
+            }
+            for team_id in &req.team_ids {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT tm.bot_id
+                         FROM team_members tm
+                         INNER JOIN bots b ON b.id = tm.bot_id
+                         WHERE tm.team_id = ?1
+                         ORDER BY CASE WHEN b.role = 'chief_of_staff' THEN 0 ELSE 1 END, tm.added_at ASC, b.name ASC",
                     )
                     .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![team_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let bid = row.map_err(|e| e.to_string())?;
+                    if !merged_ids.contains(&bid) {
+                        merged_ids.push(bid);
+                    }
                 }
+            }
+
+            // Resolve existing bots and their roles
+            let mut resolved_participants: Vec<(String, String)> = Vec::new();
+            for pid in &merged_ids {
+                let role_opt: Option<Option<String>> = tx
+                    .query_row("SELECT role FROM bots WHERE id = ?1", params![pid], |r| r.get(0))
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                if let Some(role) = role_opt {
+                    resolved_participants.push((
+                        pid.clone(),
+                        role.unwrap_or_else(|| "specialist".to_string()),
+                    ));
+                }
+            }
+            let has_chief_in_participants = resolved_participants
+                .iter()
+                .any(|(_, role)| role == "chief_of_staff");
+
+            // Add requested participants (marking any chief_of_staff as lead)
+            for (idx, (pid, role)) in resolved_participants.iter().enumerate() {
+                let is_lead = if role == "chief_of_staff"
+                    || (req.created_by_bot_id.is_none() && !has_chief_in_participants && idx == 0)
+                {
+                    1i64
+                } else {
+                    0i64
+                };
+                tx.execute(
+                    "INSERT OR IGNORE INTO thread_participants (thread_id, bot_id, is_lead, joined_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, pid, is_lead, now],
+                )
+                .map_err(|e| e.to_string())?;
             }
 
             if let Some(ref initial) = req.initial_message {
@@ -3761,6 +3997,233 @@ impl Database {
             pending_approvals,
         })
     }
+
+    // ========================================================================
+    // Teams CRUD
+    // ========================================================================
+
+    fn load_team_members_conn(conn: &Connection, team_id: &str) -> Result<Vec<TeamMember>, String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT b.id, b.name, b.shape, b.color, b.role
+                 FROM team_members tm
+                 INNER JOIN bots b ON b.id = tm.bot_id
+                 WHERE tm.team_id = ?1
+                 ORDER BY CASE WHEN b.role = 'chief_of_staff' THEN 0 ELSE 1 END, tm.added_at ASC, b.name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![team_id], |r| {
+                Ok(TeamMember {
+                    bot_id: r.get(0)?,
+                    name: r.get(1)?,
+                    shape: r.get(2)?,
+                    color: r.get(3)?,
+                    role: r
+                        .get::<_, Option<String>>(4)?
+                        .unwrap_or_else(|| "specialist".to_string()),
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_teams(&self) -> Result<Vec<Team>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, description, color, created_at, updated_at
+                 FROM teams
+                 ORDER BY created_at ASC, name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Team {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    description: r.get(2)?,
+                    color: r.get(3)?,
+                    members: Vec::new(),
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut teams = Vec::new();
+        for row in rows {
+            let mut team = row.map_err(|e| e.to_string())?;
+            team.members = Self::load_team_members_conn(&conn, &team.id)?;
+            teams.push(team);
+        }
+        Ok(teams)
+    }
+
+    pub fn get_team(&self, id: &str) -> Result<Option<Team>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let team_opt: Option<Team> = conn
+            .query_row(
+                "SELECT id, name, description, color, created_at, updated_at
+                 FROM teams WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(Team {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        description: r.get(2)?,
+                        color: r.get(3)?,
+                        members: Vec::new(),
+                        created_at: r.get(4)?,
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match team_opt {
+            Some(mut team) => {
+                team.members = Self::load_team_members_conn(&conn, &team.id)?;
+                Ok(Some(team))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn create_team(&self, req: CreateTeamReq) -> Result<Team, String> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err("Team name cannot be empty".to_string());
+        }
+        let description = req.description.trim().to_string();
+        let color_trimmed = req.color.trim();
+        let color = if color_trimmed.is_empty() {
+            "#1884fc".to_string()
+        } else {
+            color_trimmed.to_string()
+        };
+        let id = format!("team-{}", Uuid::new_v4());
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+
+        {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO teams (id, name, description, color, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![id, name, description, color, now_str],
+            )
+            .map_err(|e| e.to_string())?;
+
+            let mut seen = Vec::new();
+            for (idx, bid) in req.bot_ids.iter().enumerate() {
+                if seen.contains(bid) {
+                    continue;
+                }
+                let exists: i64 = tx
+                    .query_row("SELECT COUNT(*) FROM bots WHERE id = ?1", params![bid], |r| r.get(0))
+                    .unwrap_or(0);
+                if exists > 0 {
+                    seen.push(bid.clone());
+                    let added_at = (now + Duration::milliseconds(idx as i64)).to_rfc3339();
+                    tx.execute(
+                        "INSERT OR IGNORE INTO team_members (team_id, bot_id, added_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![id, bid, added_at],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+
+        self.get_team(&id)?.ok_or_else(|| "Team not found".to_string())
+    }
+
+    pub fn update_team(&self, id: &str, req: UpdateTeamReq) -> Result<Option<Team>, String> {
+        let existing = match self.get_team(id)? {
+            Some(t) => t,
+            None => return Ok(None),
+        };
+        let name = match req.name {
+            Some(n) => {
+                let trimmed = n.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err("Team name cannot be empty".to_string());
+                }
+                trimmed
+            }
+            None => existing.name,
+        };
+        let description = match req.description {
+            Some(d) => d.trim().to_string(),
+            None => existing.description,
+        };
+        let color = match req.color {
+            Some(c) => {
+                let trimmed = c.trim();
+                if trimmed.is_empty() {
+                    existing.color
+                } else {
+                    trimmed.to_string()
+                }
+            }
+            None => existing.color,
+        };
+
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+
+        {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE teams SET name = ?1, description = ?2, color = ?3, updated_at = ?4 WHERE id = ?5",
+                params![name, description, color, now_str, id],
+            )
+            .map_err(|e| e.to_string())?;
+
+            if let Some(bot_ids) = req.bot_ids {
+                tx.execute("DELETE FROM team_members WHERE team_id = ?1", params![id])
+                    .map_err(|e| e.to_string())?;
+                let mut seen = Vec::new();
+                for (idx, bid) in bot_ids.iter().enumerate() {
+                    if seen.contains(bid) {
+                        continue;
+                    }
+                    let exists: i64 = tx
+                        .query_row("SELECT COUNT(*) FROM bots WHERE id = ?1", params![bid], |r| r.get(0))
+                        .unwrap_or(0);
+                    if exists > 0 {
+                        seen.push(bid.clone());
+                        let added_at = (now + Duration::milliseconds(idx as i64)).to_rfc3339();
+                        tx.execute(
+                            "INSERT OR IGNORE INTO team_members (team_id, bot_id, added_at)
+                             VALUES (?1, ?2, ?3)",
+                            params![id, bid, added_at],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+
+        self.get_team(id)
+    }
+
+    pub fn delete_team(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute("DELETE FROM teams WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
 }
 
 #[cfg(test)]
@@ -3904,6 +4367,7 @@ mod tests {
                 slug: None,
                 topic: Some("Investigate 502 spikes".into()),
                 participant_ids: vec!["bot-builder".into()],
+                team_ids: vec![],
                 created_by_bot_id: Some("bot-chief-of-staff".into()),
                 origin_message_id: None,
                 initial_message: Some("Thread created for API reliability.".into()),
@@ -4453,6 +4917,7 @@ mod tests {
                 slug: None,
                 topic: Some("Finalize checkout v2 architecture".into()),
                 participant_ids: vec!["bot-tech-lead".into(), "bot-builder".into()],
+                team_ids: vec![],
                 created_by_bot_id: Some("bot-chief-of-staff".into()),
                 origin_message_id: None,
                 initial_message: Some("System kickoff".into()),
@@ -4640,5 +5105,158 @@ mod tests {
         assert!(db.get_thread(&side1.id).unwrap().is_none());
         assert!(db.get_thread(&side2.id).unwrap().is_none());
         assert!(db.list_thread_messages(&side1.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_teams_seed_crud_thread_expansion_and_cascade() {
+        let db = Database::open_in_memory().unwrap();
+
+        // 1. Verify seeded default teams
+        let teams = db.list_teams().unwrap();
+        assert_eq!(teams.len(), 3);
+        let names: Vec<&str> = teams.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["Product Team", "Marketing Team", "Research Team"]);
+
+        let product = db.get_team("team-product").unwrap().unwrap();
+        assert_eq!(product.color, "#1884fc");
+        assert_eq!(product.members.len(), 4);
+        // Chief of Staff is ordered first
+        assert_eq!(product.members[0].bot_id, "bot-chief-of-staff");
+        assert_eq!(product.members[0].role, "chief_of_staff");
+        let product_member_ids: Vec<&str> = product.members.iter().map(|m| m.bot_id.as_str()).collect();
+        assert!(product_member_ids.contains(&"bot-tech-lead"));
+        assert!(product_member_ids.contains(&"bot-builder"));
+        assert!(product_member_ids.contains(&"bot-qa-reviewer"));
+
+        let marketing = db.get_team("team-marketing").unwrap().unwrap();
+        assert_eq!(marketing.color, "#f9670e");
+        assert_eq!(marketing.members[0].bot_id, "bot-chief-of-staff");
+        assert!(marketing.members.iter().any(|m| m.bot_id == "bot-researcher"));
+
+        let research = db.get_team("team-research").unwrap().unwrap();
+        assert_eq!(research.color, "#905afb");
+        assert_eq!(research.members.len(), 3);
+        assert_eq!(research.members[0].bot_id, "bot-chief-of-staff");
+        assert!(research.members.iter().any(|m| m.bot_id == "bot-researcher"));
+        assert!(research.members.iter().any(|m| m.bot_id == "bot-tech-lead"));
+
+        // Re-running seed is idempotent
+        db.ensure_v4_teams_seed().unwrap();
+        assert_eq!(db.list_teams().unwrap().len(), 3);
+
+        // 2. Team CRUD + validation
+        assert!(db
+            .create_team(CreateTeamReq {
+                name: "   ".into(),
+                description: "Invalid".into(),
+                color: "#1884fc".into(),
+                bot_ids: vec![],
+            })
+            .is_err());
+
+        let created = db
+            .create_team(CreateTeamReq {
+                name: "Platform Team".into(),
+                description: "Infra and reliability".into(),
+                color: "#13b8a3".into(),
+                bot_ids: vec![
+                    "bot-builder".into(),
+                    "bot-nonexistent".into(),
+                    "bot-chief-of-staff".into(),
+                    "bot-builder".into(),
+                ],
+            })
+            .unwrap();
+        assert_eq!(created.name, "Platform Team");
+        assert_eq!(created.description, "Infra and reliability");
+        assert_eq!(created.color, "#13b8a3");
+        // Nonexistent bot ignored, duplicate deduped, Chief of Staff ordered first
+        assert_eq!(created.members.len(), 2);
+        assert_eq!(created.members[0].bot_id, "bot-chief-of-staff");
+        assert_eq!(created.members[1].bot_id, "bot-builder");
+
+        // Reject empty name on update
+        assert!(db
+            .update_team(
+                &created.id,
+                UpdateTeamReq {
+                    name: Some("  ".into()),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+
+        // Update fields and replace members
+        let updated = db
+            .update_team(
+                &created.id,
+                UpdateTeamReq {
+                    name: Some("Core Platform".into()),
+                    description: Some("Core infra".into()),
+                    color: Some("#fc2c3e".into()),
+                    bot_ids: Some(vec![
+                        "bot-tech-lead".into(),
+                        "bot-missing".into(),
+                        "bot-qa-reviewer".into(),
+                    ]),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.name, "Core Platform");
+        assert_eq!(updated.description, "Core infra");
+        assert_eq!(updated.color, "#fc2c3e");
+        assert_eq!(updated.members.len(), 2);
+        assert_eq!(updated.members[0].bot_id, "bot-tech-lead");
+        assert_eq!(updated.members[1].bot_id, "bot-qa-reviewer");
+
+        // 3. create_thread with team_ids expands members, dedupes with participant_ids, and marks Chief of Staff as lead
+        let thr = db
+            .create_thread(CreateThreadReq {
+                title: "Q4 Launch".into(),
+                slug: None,
+                topic: Some("Coordinate product + research".into()),
+                participant_ids: vec!["bot-researcher".into(), "bot-builder".into()],
+                team_ids: vec!["team-product".into()],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+            })
+            .unwrap();
+        // Product Team (4 bots: chief, tech-lead, builder, qa) + Researcher = 5 unique participants
+        assert_eq!(thr.participants.len(), 5);
+        let chief_p = thr
+            .participants
+            .iter()
+            .find(|p| p.bot_id == "bot-chief-of-staff")
+            .unwrap();
+        assert!(chief_p.is_lead);
+        for p in thr
+            .participants
+            .iter()
+            .filter(|p| p.bot_id != "bot-chief-of-staff")
+        {
+            assert!(!p.is_lead);
+        }
+
+        // 4. Deleting a bot cascades removal from team_members
+        assert!(db.delete_bot("bot-qa-reviewer").unwrap());
+        let product_after = db.get_team("team-product").unwrap().unwrap();
+        assert!(!product_after
+            .members
+            .iter()
+            .any(|m| m.bot_id == "bot-qa-reviewer"));
+        assert_eq!(product_after.members.len(), 3);
+
+        let platform_after = db.get_team(&created.id).unwrap().unwrap();
+        assert_eq!(platform_after.members.len(), 1);
+        assert_eq!(platform_after.members[0].bot_id, "bot-tech-lead");
+
+        // 5. Delete team
+        assert!(db.delete_team(&created.id).unwrap());
+        assert!(!db.delete_team(&created.id).unwrap());
+        assert!(db.get_team(&created.id).unwrap().is_none());
     }
 }
