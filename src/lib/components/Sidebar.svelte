@@ -1589,9 +1589,9 @@
     gap: 3px;
     padding: 1px 6px;
     border-radius: 999px;
-    background: rgba(77, 155, 255, 0.13);
-    border: 1px solid rgba(77, 155, 255, 0.24);
-    color: #8cc4ff;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-color);
     font-size: 10.5px;
     font-weight: 600;
     flex-shrink: 0;

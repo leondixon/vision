@@ -2519,7 +2519,7 @@
   }
 
   .slug-row-btn:hover {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--bg-surface);
   }
 
   .slug-row-btn :global(.slug-caret) {
@@ -2533,9 +2533,9 @@
   }
 
   .side-threads-btn.active {
-    background: rgba(77, 155, 255, 0.16);
-    border-color: rgba(77, 155, 255, 0.38);
-    color: #8cc4ff;
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
   }
 
   .st-count-badge {
@@ -2546,8 +2546,8 @@
     height: 17px;
     padding: 0 5px;
     border-radius: 999px;
-    background: rgba(77, 155, 255, 0.24);
-    color: #9ed0ff;
+    background: var(--accent-soft);
+    color: var(--accent-color);
     font-size: 11px;
     font-weight: 600;
   }
@@ -2557,11 +2557,11 @@
     top: calc(100% + 8px);
     right: 0;
     width: 320px;
-    background: #1d1d20;
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
     border-radius: 14px;
     padding: 10px;
-    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.72);
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.32);
     z-index: 90;
     display: flex;
     flex-direction: column;
@@ -2591,14 +2591,14 @@
     gap: 4px;
     padding: 4px 8px;
     border-radius: 7px;
-    background: rgba(77, 155, 255, 0.16);
-    color: #8cc4ff;
+    background: var(--accent-soft);
+    color: var(--accent-color);
     font-size: 11.5px;
     font-weight: 600;
   }
 
   .st-new-btn:hover {
-    background: rgba(77, 155, 255, 0.25);
+    filter: brightness(1.08);
   }
 
   .st-create-form {
@@ -2607,14 +2607,14 @@
     gap: 6px;
     padding: 8px;
     border-radius: 10px;
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--bg-chat);
+    border: 1px solid var(--border-subtle);
   }
 
   .st-input {
     width: 100%;
-    background: #141416;
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: var(--bg-composer);
+    border: 1px solid var(--border-medium);
     border-radius: 7px;
     padding: 6px 9px;
     font-size: 12.5px;
@@ -2623,7 +2623,7 @@
   }
 
   .st-input:focus {
-    border-color: rgba(77, 155, 255, 0.55);
+    border-color: var(--accent-color);
   }
 
   .st-form-actions {
@@ -2661,12 +2661,12 @@
   }
 
   .st-row:hover {
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--bg-surface-hover);
   }
 
   .st-row.active {
-    background: rgba(77, 155, 255, 0.16);
-    color: #fff;
+    background: var(--accent-soft);
+    color: var(--text-strong);
   }
 
   .st-row-body {
@@ -2696,7 +2696,7 @@
     font-size: 11px;
     font-weight: 600;
     color: var(--text-secondary);
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--bg-surface-hover);
     padding: 2px 7px;
     border-radius: 999px;
     flex-shrink: 0;
@@ -2710,38 +2710,40 @@
     margin: 2px 0 6px;
     padding: 3px 9px;
     border-radius: 999px;
-    background: rgba(52, 211, 153, 0.12);
-    border: 1px solid rgba(52, 211, 153, 0.28);
-    color: #6ee7b7;
+    background: rgba(16, 185, 129, 0.13);
+    border: 1px solid rgba(16, 185, 129, 0.3);
+    color: #34d399;
     font-size: 11.5px;
     font-weight: 600;
     transition: background 0.12s ease, border-color 0.12s ease;
   }
 
+  :global(:root[data-theme="light"]) .decision-chip {
+    color: #047857;
+  }
+
   .decision-chip:hover {
-    background: rgba(52, 211, 153, 0.22);
-    border-color: rgba(52, 211, 153, 0.45);
+    background: rgba(16, 185, 129, 0.22);
+    border-color: rgba(16, 185, 129, 0.45);
   }
 
   /* Long Message Overview Card */
   .long-msg-card {
     margin-top: 4px;
     border-radius: 12px;
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     overflow: hidden;
     cursor: pointer;
     transition: border-color 0.14s ease, background 0.14s ease;
   }
 
   .long-msg-card:hover {
-    border-color: rgba(77, 155, 255, 0.35);
-    background: rgba(255, 255, 255, 0.045);
+    border-color: var(--accent-border);
   }
 
   .long-msg-card.side-open {
-    border-color: rgba(77, 155, 255, 0.55);
-    background: rgba(77, 155, 255, 0.05);
+    border-color: var(--accent-color);
   }
 
   .long-msg-preview {
@@ -2761,7 +2763,7 @@
     right: 0;
     bottom: 0;
     height: 54px;
-    background: linear-gradient(to bottom, rgba(24, 24, 27, 0), rgba(24, 24, 27, 0.96));
+    background: linear-gradient(to bottom, transparent, var(--bg-surface));
     pointer-events: none;
   }
 
@@ -2771,8 +2773,8 @@
     justify-content: space-between;
     gap: 10px;
     padding: 7px 12px;
-    border-top: 1px solid rgba(255, 255, 255, 0.07);
-    background: rgba(255, 255, 255, 0.025);
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-chat);
   }
 
   .lm-open-btn {
@@ -2781,14 +2783,14 @@
     gap: 6px;
     font-size: 12px;
     font-weight: 600;
-    color: #8cc4ff;
+    color: var(--accent-color);
     padding: 3px 6px;
     margin-left: -6px;
     border-radius: 6px;
   }
 
   .lm-open-btn:hover {
-    background: rgba(77, 155, 255, 0.14);
+    background: var(--accent-soft);
   }
 
   .lm-expand-btn {
@@ -2803,8 +2805,8 @@
   }
 
   .lm-expand-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
-    color: #fff;
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
   }
 
   /* Short Message Side Thread Pill */
@@ -2815,9 +2817,9 @@
     margin-top: 6px;
     padding: 4px 10px;
     border-radius: 999px;
-    background: rgba(77, 155, 255, 0.11);
-    border: 1px solid rgba(77, 155, 255, 0.25);
-    color: #8cc4ff;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-color);
     font-size: 12px;
     font-weight: 500;
     transition: background 0.12s ease, border-color 0.12s ease;
@@ -2825,7 +2827,7 @@
 
   .side-thread-pill:hover,
   .side-thread-pill.active {
-    background: rgba(77, 155, 255, 0.2);
-    border-color: rgba(77, 155, 255, 0.45);
+    border-color: var(--accent-color);
+    filter: brightness(1.06);
   }
 </style>
