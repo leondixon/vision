@@ -3,6 +3,7 @@ import type {
   Attachment,
   Bot,
   BotMember,
+  ComputerFileResponse,
   ComputerLog,
   ComputerStateResponse,
   Connector,
@@ -24,10 +25,18 @@ import type {
 } from './types';
 
 let baseUrl = 'http://127.0.0.1:47821';
+let authToken = '';
 
 export async function initApiBase(): Promise<string> {
   if (window.clankers?.getBackendUrl) {
     baseUrl = await window.clankers.getBackendUrl();
+  }
+  if (window.clankers?.getAuthToken) {
+    try {
+      authToken = (await window.clankers.getAuthToken()) || '';
+    } catch {
+      authToken = '';
+    }
   }
   return baseUrl;
 }
@@ -37,23 +46,78 @@ export function getApiBase(): string {
 }
 
 export function resolveAttachmentUrl(url: string): string {
-  if (url.startsWith('http://') || url.startsWith('https://')) return url;
-  return `${baseUrl}${url}`;
+  const full =
+    url.startsWith('http://') || url.startsWith('https://') ? url : `${baseUrl}${url}`;
+  if (!authToken) return full;
+  const sep = full.includes('?') ? '&' : '?';
+  return `${full}${sep}token=${encodeURIComponent(authToken)}`;
+}
+
+function buildAuthHeaders(extra?: HeadersInit): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json'
+  };
+  if (authToken) {
+    headers['Authorization'] = `Bearer ${authToken}`;
+  }
+  if (extra) {
+    if (extra instanceof Headers) {
+      extra.forEach((value, key) => {
+        headers[key] = value;
+      });
+    } else if (Array.isArray(extra)) {
+      for (const [key, value] of extra) {
+        headers[key] = value;
+      }
+    } else {
+      Object.assign(headers, extra);
+    }
+  }
+  return headers;
+}
+
+async function parseErrorResponse(res: Response): Promise<string> {
+  try {
+    const text = (await res.text()).trim();
+    if (!text) return `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim();
+        if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim();
+      }
+    } catch {
+      // Not JSON — return raw text
+    }
+    return text;
+  } catch {
+    return `HTTP ${res.status}`;
+  }
 }
 
 async function jsonFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${baseUrl}${path}`, {
     ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers || {})
-    }
+    headers: buildAuthHeaders(init?.headers)
   });
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+    throw new Error(await parseErrorResponse(res));
   }
   return res.json() as Promise<T>;
+}
+
+function dispatchSsePart(part: string, onEvent: (ev: any) => void) {
+  for (const line of part.split('\n')) {
+    if (line.startsWith('data:')) {
+      const payload = line.slice(5).trim();
+      if (!payload) continue;
+      try {
+        onEvent(JSON.parse(payload));
+      } catch {
+        // ignore keep-alive or malformed lines
+      }
+    }
+  }
 }
 
 export const api = {
@@ -69,6 +133,8 @@ export const api = {
     provider?: string | null;
     model?: string | null;
     working_dir?: string | null;
+    is_private?: boolean;
+    section?: string | null;
   }) => jsonFetch<Bot>('/api/bots', { method: 'POST', body: JSON.stringify(body) }),
   updateBot: (id: string, body: Record<string, unknown>) =>
     jsonFetch<Bot>(`/api/bots/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
@@ -76,6 +142,15 @@ export const api = {
     jsonFetch<{ deleted: boolean }>(`/api/bots/${id}`, { method: 'DELETE' }),
 
   listMessages: (botId: string) => jsonFetch<Message[]>(`/api/bots/${botId}/messages`),
+  editMessage: (msgId: string, content: string) =>
+    jsonFetch<Message>(`/api/messages/${msgId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ content })
+    }),
+  deleteMessage: (msgId: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/messages/${msgId}`, { method: 'DELETE' }),
+  clearMessages: (botId: string) =>
+    jsonFetch<{ deleted: number }>(`/api/bots/${botId}/messages`, { method: 'DELETE' }),
   toggleReaction: (msgId: string, emoji: string) =>
     jsonFetch<Message>(`/api/messages/${msgId}/reactions`, {
       method: 'POST',
@@ -91,6 +166,10 @@ export const api = {
     jsonFetch<Attachment>(`/api/bots/${botId}/attachments`, {
       method: 'POST',
       body: JSON.stringify(file)
+    }),
+  deleteAttachment: (filename: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/attachments/${encodeURIComponent(filename)}`, {
+      method: 'DELETE'
     }),
   getLibrary: (botId: string) => jsonFetch<LibraryResponse>(`/api/bots/${botId}/library`),
 
@@ -115,6 +194,11 @@ export const api = {
   listConnectors: () => jsonFetch<Connector[]>('/api/connectors'),
   toggleConnector: (id: string) =>
     jsonFetch<Connector>(`/api/connectors/${id}/toggle`, { method: 'POST' }),
+  saveConnectorCredentials: (id: string, body: { token?: string; config_json?: string }) =>
+    jsonFetch<Connector>(`/api/connectors/${id}/credentials`, {
+      method: 'PATCH',
+      body: JSON.stringify(body)
+    }),
   listBotConnectors: (botId: string) => jsonFetch<Connector[]>(`/api/bots/${botId}/connectors`),
   addBotConnector: (botId: string, body: { app_id: string; name: string; subtitle?: string; category?: string; icon_key?: string }) =>
     jsonFetch<Connector>(`/api/bots/${botId}/connectors`, { method: 'POST', body: JSON.stringify(body) }),
@@ -125,6 +209,8 @@ export const api = {
     jsonFetch<VaultEntry[]>(botId ? `/api/vault?bot_id=${encodeURIComponent(botId)}` : '/api/vault'),
   createVault: (body: { bot_id?: string | null; label: string; url?: string; username: string; password: string }) =>
     jsonFetch<VaultEntry>('/api/vault', { method: 'POST', body: JSON.stringify(body) }),
+  updateVaultEntry: (id: string, body: { label?: string; url?: string; username?: string; password?: string }) =>
+    jsonFetch<VaultEntry>(`/api/vault/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteVault: (id: string) =>
     jsonFetch<{ deleted: boolean }>(`/api/vault/${id}`, { method: 'DELETE' }),
 
@@ -168,6 +254,25 @@ export const api = {
     ),
   listThreadMessages: (threadId: string) =>
     jsonFetch<ThreadMessage[]>(`/api/threads/${threadId}/messages`),
+  editThreadMessage: (msgId: string, content: string) =>
+    jsonFetch<ThreadMessage>(`/api/thread-messages/${msgId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ content })
+    }),
+  deleteThreadMessage: (msgId: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/thread-messages/${msgId}`, { method: 'DELETE' }),
+  regenerateThreadMessageStream: (
+    threadId: string,
+    messageId: string,
+    onEvent: (ev: any) => void,
+    signal?: AbortSignal
+  ) =>
+    api.streamSse(
+      `/api/threads/${threadId}/messages/regenerate/stream`,
+      { message_id: messageId },
+      onEvent,
+      signal
+    ),
   uploadThreadAttachment: (
     threadId: string,
     file: { name: string; mime: string; base64: string; source?: string }
@@ -190,6 +295,15 @@ export const api = {
 
   getComputerState: (botId: string) =>
     jsonFetch<ComputerStateResponse>(`/api/bots/${botId}/computer`),
+  readComputerFile: (botId: string, path: string) =>
+    jsonFetch<ComputerFileResponse>(
+      `/api/bots/${botId}/computer/file?path=${encodeURIComponent(path)}`
+    ),
+  setComputerStatus: (botId: string, status: 'awake' | 'sleeping' | string) =>
+    jsonFetch<ComputerStateResponse>(`/api/bots/${botId}/computer/status`, {
+      method: 'POST',
+      body: JSON.stringify({ status })
+    }),
   execComputer: (botId: string, body: { command: string; working_dir?: string }) =>
     jsonFetch<{ log: ComputerLog; requires_approval: boolean; bot: Bot }>(
       `/api/bots/${botId}/computer/exec`,
@@ -211,6 +325,11 @@ export const api = {
     jsonFetch<BotMember>(`/api/bots/${botId}/members`, {
       method: 'POST',
       body: JSON.stringify(body)
+    }),
+  updateBotMemberRole: (botId: string, memberId: string, role: string) =>
+    jsonFetch<BotMember>(`/api/bots/${botId}/members/${memberId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role })
     }),
   deleteBotMember: (botId: string, memberId: string) =>
     jsonFetch<{ deleted: boolean }>(`/api/bots/${botId}/members/${memberId}`, {
@@ -238,14 +357,19 @@ export const api = {
   async streamSse(
     path: string,
     body: unknown,
-    onEvent: (ev: any) => void
+    onEvent: (ev: any) => void,
+    signal?: AbortSignal
   ): Promise<void> {
     const res = await fetch(`${baseUrl}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: body !== undefined ? JSON.stringify(body) : undefined
+      headers: buildAuthHeaders(),
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal
     });
-    if (!res.ok || !res.body) {
+    if (!res.ok) {
+      throw new Error(await parseErrorResponse(res));
+    }
+    if (!res.body) {
       throw new Error(`Stream failed: ${res.status}`);
     }
     const reader = res.body.getReader();
@@ -254,21 +378,22 @@ export const api = {
 
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      if (done) {
+        buffer += decoder.decode().replace(/\r\n/g, '\n');
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
       const parts = buffer.split('\n\n');
       buffer = parts.pop() || '';
       for (const part of parts) {
-        for (const line of part.split('\n')) {
-          if (line.startsWith('data:')) {
-            const payload = line.slice(5).trim();
-            if (!payload) continue;
-            try {
-              onEvent(JSON.parse(payload));
-            } catch {
-              // ignore keep-alive or malformed lines
-            }
-          }
+        dispatchSsePart(part, onEvent);
+      }
+    }
+
+    if (buffer.trim()) {
+      for (const part of buffer.split('\n\n')) {
+        if (part.trim()) {
+          dispatchSsePart(part, onEvent);
         }
       }
     }

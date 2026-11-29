@@ -122,6 +122,7 @@ export interface Connector {
   category: string;
   icon_key: string;
   connected: boolean;
+  has_credentials?: boolean;
 }
 
 export interface VaultEntry {
@@ -163,6 +164,8 @@ export interface AppSettings {
   antigravity_model: string;
   weekly_usage_pct: number;
   messages_sent: number;
+  provider_keys?: Record<string, string>;
+  provider_base_urls?: Record<string, string>;
 }
 
 export interface IntegrationCheck {
@@ -280,6 +283,12 @@ export interface ComputerFileEntry {
   size: number;
 }
 
+export interface ComputerFileResponse {
+  path: string;
+  content: string;
+  truncated: boolean;
+}
+
 export interface ComputerStateResponse {
   bot_id: string;
   status: string;
@@ -339,10 +348,19 @@ declare global {
   interface Window {
     clankers?: {
       getBackendUrl: () => Promise<string>;
+      getAuthToken?: () => Promise<string>;
       openNewWindow: (botId?: string) => Promise<boolean>;
       pickFiles: () => Promise<Array<{ name: string; mime: string; size: number; base64: string }>>;
+      pickDirectory?: () => Promise<string | null>;
       copyText: (text: string) => Promise<boolean>;
       notify?: (title: string, body: string) => Promise<boolean>;
+      getAppVersion?: () => Promise<string>;
+      getDeviceInfo?: () => Promise<{
+        hostname: string;
+        platform: string;
+        arch: string;
+        osVersion: string;
+      }>;
       platform: string;
     };
   }

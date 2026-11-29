@@ -14,9 +14,48 @@
   --text-secondary: #8e8e93;
   --text-muted: #6e6e73;
   --unread-dot: #4d9bff;
+  --accent-color: #4d9bff;
+  --accent-soft: rgba(77, 155, 255, 0.16);
+  --accent-border: rgba(77, 155, 255, 0.28);
   --danger: #e53945;
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", system-ui, sans-serif;
   --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
+}
+
+:root[data-accent="Blue"] {
+  --accent-color: #2584f4;
+  --accent-soft: rgba(37, 132, 244, 0.16);
+  --accent-border: rgba(37, 132, 244, 0.34);
+  --unread-dot: #2584f4;
+}
+
+:root[data-accent="Graphite"] {
+  --accent-color: #8e8e93;
+  --accent-soft: rgba(142, 142, 147, 0.18);
+  --accent-border: rgba(142, 142, 147, 0.34);
+  --unread-dot: #8e8e93;
+}
+
+:root[data-accent="Blue"] .sw.on,
+:root[data-accent="Blue"] .bar-fill {
+  background: var(--accent-color) !important;
+}
+
+:root[data-accent="Graphite"] .sw.on,
+:root[data-accent="Graphite"] .bar-fill {
+  background: var(--accent-color) !important;
+}
+
+:root[data-accent="Blue"] .md-content a,
+:root[data-accent="Graphite"] .md-content a {
+  color: var(--accent-color);
+}
+
+:root[data-accent="Blue"] .md-content .mention-pill:not(.mention-all),
+:root[data-accent="Graphite"] .md-content .mention-pill:not(.mention-all) {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-color);
 }
 
 :root[data-theme="light"] {
@@ -73,6 +112,10 @@
 }
 
 :root[data-theme="light"] .modal,
+:root[data-theme="light"] .dialog,
+:root[data-theme="light"] .drawer,
+:root[data-theme="light"] .info-drawer,
+:root[data-theme="light"] .inspector,
 :root[data-theme="light"] .palette,
 :root[data-theme="light"] .dropdown-menu,
 :root[data-theme="light"] .share-pop,
@@ -82,6 +125,66 @@
   border-color: rgba(0, 0, 0, 0.12) !important;
   color: #18181b !important;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.14) !important;
+}
+
+:root[data-theme="light"] .inspector,
+:root[data-theme="light"] .info-drawer,
+:root[data-theme="light"] .drawer {
+  box-shadow: none !important;
+  border-left-color: rgba(0, 0, 0, 0.1) !important;
+}
+
+:root[data-theme="light"] .dialog h2,
+:root[data-theme="light"] .dialog h3,
+:root[data-theme="light"] .drawer h2,
+:root[data-theme="light"] .drawer h3,
+:root[data-theme="light"] .info-drawer .drawer-title,
+:root[data-theme="light"] .inspector h2,
+:root[data-theme="light"] .inspector h3 {
+  color: #18181b !important;
+}
+
+:root[data-theme="light"] .modal input,
+:root[data-theme="light"] .modal textarea,
+:root[data-theme="light"] .modal select,
+:root[data-theme="light"] .dialog input,
+:root[data-theme="light"] .dialog textarea,
+:root[data-theme="light"] .dialog select,
+:root[data-theme="light"] .drawer input,
+:root[data-theme="light"] .drawer textarea,
+:root[data-theme="light"] .drawer select,
+:root[data-theme="light"] .inspector input,
+:root[data-theme="light"] .inspector textarea,
+:root[data-theme="light"] .inspector select {
+  background: #f4f4f5 !important;
+  border-color: rgba(0, 0, 0, 0.14) !important;
+  color: #18181b !important;
+}
+
+:root[data-theme="light"] .modal .modal-header,
+:root[data-theme="light"] .modal .modal-head,
+:root[data-theme="light"] .modal .modal-footer,
+:root[data-theme="light"] .modal .modal-foot,
+:root[data-theme="light"] .drawer .drawer-head,
+:root[data-theme="light"] .info-drawer .drawer-head {
+  border-color: rgba(0, 0, 0, 0.08) !important;
+}
+
+:root[data-theme="light"] .dialog .cancel-btn,
+:root[data-theme="light"] .modal .cancel-btn,
+:root[data-theme="light"] .modal .secondary-btn,
+:root[data-theme="light"] .info-drawer .drawer-action-btn:not(.primary) {
+  background: #e4e4e7 !important;
+  border-color: rgba(0, 0, 0, 0.1) !important;
+  color: #18181b !important;
+}
+
+:root[data-theme="light"] .dialog .cancel-btn:hover,
+:root[data-theme="light"] .modal .cancel-btn:hover,
+:root[data-theme="light"] .modal .secondary-btn:hover,
+:root[data-theme="light"] .info-drawer .drawer-action-btn:not(.primary):hover {
+  background: #d4d4d8 !important;
+  color: #09090b !important;
 }
 
 :root[data-theme="light"] .modal .nav-col {
@@ -217,6 +320,65 @@
   border-color: rgba(0, 0, 0, 0.1);
 }
 
+:root[data-theme="light"] .md-content .code-block {
+  background: #f4f4f5;
+  border-color: rgba(0, 0, 0, 0.1);
+}
+
+:root[data-theme="light"] .md-content .code-header {
+  background: #e4e4e7;
+  border-bottom-color: rgba(0, 0, 0, 0.08);
+  color: #52525b;
+}
+
+:root[data-theme="light"] .md-content .code-copy-btn {
+  background: rgba(0, 0, 0, 0.06);
+  color: #27272a;
+}
+
+:root[data-theme="light"] .md-content .code-copy-btn:hover {
+  background: rgba(0, 0, 0, 0.12);
+  color: #09090b;
+}
+
+:root[data-theme="light"] .md-content h1,
+:root[data-theme="light"] .md-content h2,
+:root[data-theme="light"] .md-content h3,
+:root[data-theme="light"] .md-content h4 {
+  color: #09090b;
+}
+
+:root[data-theme="light"] .md-content blockquote {
+  border-left-color: rgba(0, 0, 0, 0.2);
+  color: #52525b;
+  background: rgba(0, 0, 0, 0.03);
+}
+
+:root[data-theme="light"] .md-content table {
+  border-color: rgba(0, 0, 0, 0.12);
+}
+
+:root[data-theme="light"] .md-content th {
+  background: #f4f4f5;
+  color: #09090b;
+}
+
+:root[data-theme="light"] .md-content th,
+:root[data-theme="light"] .md-content td {
+  border-color: rgba(0, 0, 0, 0.1);
+}
+
+:root[data-theme="light"] .md-content hr {
+  border-top-color: rgba(0, 0, 0, 0.12);
+}
+
+:root[data-theme="light"] .init-error-banner {
+  background: #fef2f2;
+  border-color: rgba(229, 57, 69, 0.35);
+  color: #991b1b;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14);
+}
+
 :root[data-theme="light"] .md-content strong {
   color: #09090b;
 }
@@ -318,6 +480,103 @@ button {
   background: transparent;
   padding: 0;
   font-size: 12px;
+}
+.md-content .code-block {
+  margin: 8px 0;
+  background: #141414;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.md-content .code-block pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+.md-content .code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.md-content .code-lang {
+  font-family: var(--font-mono);
+  text-transform: lowercase;
+  letter-spacing: 0.02em;
+}
+.md-content .code-copy-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+.md-content .code-copy-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+.md-content h1,
+.md-content h2,
+.md-content h3,
+.md-content h4 {
+  margin: 12px 0 6px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-strong);
+}
+.md-content h1:first-child,
+.md-content h2:first-child,
+.md-content h3:first-child,
+.md-content h4:first-child {
+  margin-top: 0;
+}
+.md-content h1 { font-size: 1.28em; }
+.md-content h2 { font-size: 1.15em; }
+.md-content h3 { font-size: 1.05em; }
+.md-content h4 { font-size: 0.98em; }
+.md-content blockquote {
+  margin: 8px 0;
+  padding: 6px 12px;
+  border-left: 3px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 0 6px 6px 0;
+  color: var(--text-secondary);
+}
+.md-content hr {
+  border: none;
+  border-top: 1px solid var(--border-medium);
+  margin: 12px 0;
+}
+.md-content del {
+  opacity: 0.72;
+  text-decoration: line-through;
+}
+.md-content table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0;
+  font-size: 12.5px;
+  border: 1px solid var(--border-medium);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.md-content th,
+.md-content td {
+  padding: 6px 10px;
+  border: 1px solid var(--border-subtle);
+  text-align: left;
+}
+.md-content th {
+  background: rgba(255, 255, 255, 0.05);
+  font-weight: 600;
+  color: var(--text-strong);
 }
 .md-content strong {
   font-weight: 600;
