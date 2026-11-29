@@ -398,6 +398,15 @@ impl Database {
         ensure_column(&conn, "bots", "working_dir", "TEXT")?;
         ensure_column(&conn, "messages", "thread_ref_json", "TEXT")?;
         ensure_column(&conn, "connectors", "credentials", "TEXT")?;
+        ensure_column(&conn, "threads", "parent_thread_id", "TEXT")?;
+        ensure_column(&conn, "threads", "parent_message_id", "TEXT")?;
+        conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id, last_message_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_threads_parent_msg ON threads(parent_message_id);
+            ",
+        )
+        .map_err(|e| format!("create side thread indexes: {e}"))?;
         Ok(())
     }
 
@@ -2412,36 +2421,57 @@ impl Database {
         Ok(out)
     }
 
+    fn row_to_thread(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
+        Ok(Thread {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            slug: r.get(2)?,
+            topic: r.get(3)?,
+            status: r.get(4)?,
+            created_by_bot_id: r.get(5)?,
+            origin_message_id: r.get(6)?,
+            pinned: r.get::<_, i64>(7)? != 0,
+            unread_count: r.get(8)?,
+            last_message_preview: r.get(9)?,
+            last_message_at: r.get(10)?,
+            created_at: r.get(11)?,
+            updated_at: r.get(12)?,
+            participants: Vec::new(),
+            parent_thread_id: r.get(13)?,
+            parent_message_id: r.get(14)?,
+            side_thread_count: r.get(15)?,
+            message_count: r.get(16)?,
+        })
+    }
+
     pub fn list_threads(&self) -> Result<Vec<Thread>, String> {
+        self.list_threads_filtered(false)
+    }
+
+    pub fn list_threads_filtered(&self, include_side_threads: bool) -> Result<Vec<Thread>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, title, slug, topic, status, created_by_bot_id, origin_message_id,
-                        pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at
-                 FROM threads
-                 ORDER BY pinned DESC, last_message_at DESC",
-            )
-            .map_err(|e| e.to_string())?;
+        let sql = if include_side_threads {
+            "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
+                    t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
+                    t.parent_thread_id, t.parent_message_id,
+                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS side_thread_count,
+                    (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count
+             FROM threads t
+             ORDER BY t.pinned DESC, t.last_message_at DESC"
+        } else {
+            "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
+                    t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
+                    t.parent_thread_id, t.parent_message_id,
+                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS side_thread_count,
+                    (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count
+             FROM threads t
+             WHERE t.parent_thread_id IS NULL
+             ORDER BY t.pinned DESC, t.last_message_at DESC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
 
         let raw: Vec<Thread> = stmt
-            .query_map([], |r| {
-                Ok(Thread {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    slug: r.get(2)?,
-                    topic: r.get(3)?,
-                    status: r.get(4)?,
-                    created_by_bot_id: r.get(5)?,
-                    origin_message_id: r.get(6)?,
-                    pinned: r.get::<_, i64>(7)? != 0,
-                    unread_count: r.get(8)?,
-                    last_message_preview: r.get(9)?,
-                    last_message_at: r.get(10)?,
-                    created_at: r.get(11)?,
-                    updated_at: r.get(12)?,
-                    participants: Vec::new(),
-                })
-            })
+            .query_map([], Self::row_to_thread)
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
@@ -2458,28 +2488,14 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let found: Option<Thread> = conn
             .query_row(
-                "SELECT id, title, slug, topic, status, created_by_bot_id, origin_message_id,
-                        pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at
-                 FROM threads WHERE id = ?1",
+                "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
+                        t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
+                        t.parent_thread_id, t.parent_message_id,
+                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS side_thread_count,
+                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count
+                 FROM threads t WHERE t.id = ?1",
                 params![id],
-                |r| {
-                    Ok(Thread {
-                        id: r.get(0)?,
-                        title: r.get(1)?,
-                        slug: r.get(2)?,
-                        topic: r.get(3)?,
-                        status: r.get(4)?,
-                        created_by_bot_id: r.get(5)?,
-                        origin_message_id: r.get(6)?,
-                        pinned: r.get::<_, i64>(7)? != 0,
-                        unread_count: r.get(8)?,
-                        last_message_preview: r.get(9)?,
-                        last_message_at: r.get(10)?,
-                        created_at: r.get(11)?,
-                        updated_at: r.get(12)?,
-                        participants: Vec::new(),
-                    })
-                },
+                Self::row_to_thread,
             )
             .optional()
             .map_err(|e| e.to_string())?;
@@ -2491,6 +2507,165 @@ impl Database {
             }
             None => Ok(None),
         }
+    }
+
+    pub fn list_side_threads(&self, parent_thread_id: &str) -> Result<Vec<Thread>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
+                        t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
+                        t.parent_thread_id, t.parent_message_id,
+                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS side_thread_count,
+                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count
+                 FROM threads t
+                 WHERE t.parent_thread_id = ?1
+                 ORDER BY t.last_message_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let raw: Vec<Thread> = stmt
+            .query_map(params![parent_thread_id], Self::row_to_thread)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        let mut out = Vec::with_capacity(raw.len());
+        for mut t in raw {
+            t.participants = Self::list_thread_participants_conn(&conn, &t.id)?;
+            out.push(t);
+        }
+        Ok(out)
+    }
+
+    pub fn find_side_thread_by_message(
+        &self,
+        parent_thread_id: &str,
+        parent_message_id: &str,
+    ) -> Result<Option<Thread>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let found: Option<Thread> = conn
+            .query_row(
+                "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
+                        t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
+                        t.parent_thread_id, t.parent_message_id,
+                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS side_thread_count,
+                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count
+                 FROM threads t
+                 WHERE t.parent_thread_id = ?1 AND t.parent_message_id = ?2
+                 ORDER BY t.created_at ASC
+                 LIMIT 1",
+                params![parent_thread_id, parent_message_id],
+                Self::row_to_thread,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        match found {
+            Some(mut t) => {
+                t.participants = Self::list_thread_participants_conn(&conn, &t.id)?;
+                Ok(Some(t))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn derive_side_thread_title(
+        explicit_title: Option<&str>,
+        anchored_message: Option<&ThreadMessage>,
+    ) -> String {
+        if let Some(t) = explicit_title.map(str::trim).filter(|s| !s.is_empty()) {
+            return t.to_string();
+        }
+        if let Some(msg) = anchored_message {
+            for line in msg.content.lines() {
+                let cleaned: String = line
+                    .chars()
+                    .filter(|c| !matches!(c, '#' | '*' | '`' | '>' | '_' | '~' | '[' | ']'))
+                    .collect();
+                let normalized = cleaned
+                    .trim_start_matches(|c: char| c == '-' || c == '•' || c.is_whitespace())
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !normalized.is_empty() {
+                    let truncated: String = normalized.chars().take(54).collect();
+                    return truncated.trim().to_string();
+                }
+            }
+        }
+        "Side Thread".to_string()
+    }
+
+    pub fn create_or_get_side_thread(
+        &self,
+        parent_thread_id: &str,
+        req: CreateSideThreadReq,
+    ) -> Result<(Thread, bool), String> {
+        let parent = self
+            .get_thread(parent_thread_id)?
+            .ok_or_else(|| "Parent thread not found".to_string())?;
+
+        // Keep nesting 1-level deep by attaching to the root parent if parent is already a side thread
+        let root_parent = if let Some(ref grand_parent_id) = parent.parent_thread_id {
+            self.get_thread(grand_parent_id)?.unwrap_or(parent)
+        } else {
+            parent
+        };
+
+        let parent_message_id = req
+            .parent_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let anchored_message = if let Some(ref msg_id) = parent_message_id {
+            let msg = self
+                .get_thread_message(msg_id)?
+                .filter(|m| m.thread_id == root_parent.id)
+                .ok_or_else(|| "Parent message not found in thread".to_string())?;
+            if let Some(existing) = self.find_side_thread_by_message(&root_parent.id, msg_id)? {
+                return Ok((existing, false));
+            }
+            Some(msg)
+        } else {
+            None
+        };
+
+        let title =
+            Self::derive_side_thread_title(req.title.as_deref(), anchored_message.as_ref());
+        let topic = req
+            .topic
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| root_parent.topic.clone());
+
+        let participant_ids = if req.participant_ids.is_empty() {
+            root_parent
+                .participants
+                .iter()
+                .map(|p| p.bot_id.clone())
+                .collect()
+        } else {
+            req.participant_ids
+        };
+
+        let created = self.create_thread(CreateThreadReq {
+            title,
+            slug: None,
+            topic: Some(topic),
+            participant_ids,
+            created_by_bot_id: None,
+            origin_message_id: None,
+            initial_message: req.initial_message,
+            parent_thread_id: Some(root_parent.id.clone()),
+            parent_message_id,
+        })?;
+
+        Ok((created, true))
     }
 
     pub fn create_thread(&self, req: CreateThreadReq) -> Result<Thread, String> {
@@ -2512,9 +2687,19 @@ impl Database {
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             tx.execute(
-                "INSERT INTO threads (id, title, slug, topic, status, created_by_bot_id, origin_message_id, pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, 0, 0, '', ?7, ?7, ?7)",
-                params![id, title, slug, topic, req.created_by_bot_id, req.origin_message_id, now],
+                "INSERT INTO threads (id, title, slug, topic, status, created_by_bot_id, origin_message_id, pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at, parent_thread_id, parent_message_id)
+                 VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, 0, 0, '', ?7, ?7, ?7, ?8, ?9)",
+                params![
+                    id,
+                    title,
+                    slug,
+                    topic,
+                    req.created_by_bot_id,
+                    req.origin_message_id,
+                    now,
+                    req.parent_thread_id,
+                    req.parent_message_id
+                ],
             )
             .map_err(|e| e.to_string())?;
 
@@ -2611,10 +2796,14 @@ impl Database {
     }
 
     pub fn delete_thread(&self, id: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let n = conn
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM threads WHERE parent_thread_id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        let n = tx
             .execute("DELETE FROM threads WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(n > 0)
     }
 
@@ -2711,6 +2900,8 @@ impl Database {
             metadata: meta_str.and_then(|s| serde_json::from_str(&s).ok()),
             request_id: r.get(14)?,
             created_at: r.get(15)?,
+            side_thread_id: None,
+            side_thread_reply_count: 0,
         })
     }
 
@@ -2778,6 +2969,40 @@ impl Database {
                 out.push(r.map_err(|e| e.to_string())?);
             }
         }
+
+        if !out.is_empty() {
+            let mut side_stmt = conn
+                .prepare(
+                    "SELECT t.parent_message_id, t.id,
+                            (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS reply_count
+                     FROM threads t
+                     WHERE t.parent_thread_id = ?1 AND t.parent_message_id IS NOT NULL
+                     ORDER BY t.created_at ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let mut side_map: std::collections::HashMap<String, (String, i64)> =
+                std::collections::HashMap::new();
+            let side_rows = side_stmt
+                .query_map(params![thread_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in side_rows {
+                let (parent_msg_id, side_id, reply_count) = r.map_err(|e| e.to_string())?;
+                side_map.entry(parent_msg_id).or_insert((side_id, reply_count));
+            }
+            for msg in &mut out {
+                if let Some((side_id, reply_count)) = side_map.get(&msg.id) {
+                    msg.side_thread_id = Some(side_id.clone());
+                    msg.side_thread_reply_count = *reply_count;
+                }
+            }
+        }
+
         Ok(out)
     }
 
@@ -2998,6 +3223,8 @@ impl Database {
             metadata,
             request_id,
             created_at: now,
+            side_thread_id: None,
+            side_thread_reply_count: 0,
         })
     }
 
@@ -3505,32 +3732,18 @@ impl Database {
 
         let mut thr_stmt = conn
             .prepare(
-                "SELECT id, title, slug, topic, status, created_by_bot_id, origin_message_id,
-                        pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at
-                 FROM threads
-                 WHERE updated_at > ?1
-                 ORDER BY pinned DESC, last_message_at DESC",
+                "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
+                        t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
+                        t.parent_thread_id, t.parent_message_id,
+                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS side_thread_count,
+                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count
+                 FROM threads t
+                 WHERE t.updated_at > ?1
+                 ORDER BY t.pinned DESC, t.last_message_at DESC",
             )
             .map_err(|e| e.to_string())?;
         let raw_threads: Vec<Thread> = thr_stmt
-            .query_map(params![since_trimmed], |r| {
-                Ok(Thread {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    slug: r.get(2)?,
-                    topic: r.get(3)?,
-                    status: r.get(4)?,
-                    created_by_bot_id: r.get(5)?,
-                    origin_message_id: r.get(6)?,
-                    pinned: r.get::<_, i64>(7)? != 0,
-                    unread_count: r.get(8)?,
-                    last_message_preview: r.get(9)?,
-                    last_message_at: r.get(10)?,
-                    created_at: r.get(11)?,
-                    updated_at: r.get(12)?,
-                    participants: Vec::new(),
-                })
-            })
+            .query_map(params![since_trimmed], Self::row_to_thread)
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
@@ -3694,6 +3907,8 @@ mod tests {
                 created_by_bot_id: Some("bot-chief-of-staff".into()),
                 origin_message_id: None,
                 initial_message: Some("Thread created for API reliability.".into()),
+                parent_thread_id: None,
+                parent_message_id: None,
             })
             .unwrap();
         assert_eq!(created.slug, "api-reliability");
@@ -4225,5 +4440,205 @@ mod tests {
         assert!(tmsgs[0].content.contains("@Tech Lead"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_side_threads_lifecycle_and_counts() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Create a parent thread with 2 participants
+        let parent = db
+            .create_thread(CreateThreadReq {
+                title: "Checkout Redesign".into(),
+                slug: None,
+                topic: Some("Finalize checkout v2 architecture".into()),
+                participant_ids: vec!["bot-tech-lead".into(), "bot-builder".into()],
+                created_by_bot_id: Some("bot-chief-of-staff".into()),
+                origin_message_id: None,
+                initial_message: Some("System kickoff".into()),
+                parent_thread_id: None,
+                parent_message_id: None,
+            })
+            .unwrap();
+        assert_eq!(parent.parent_thread_id, None);
+        assert_eq!(parent.side_thread_count, 0);
+        // System initial message is excluded from message_count
+        assert_eq!(parent.message_count, 0);
+
+        // Add a long markdown message to the parent thread
+        let anchored = db
+            .insert_thread_message(
+                &parent.id,
+                "bot",
+                Some("bot-tech-lead".into()),
+                "Tech Lead",
+                Some("flower".into()),
+                Some("#1884fc".into()),
+                None,
+                "## **Payment** `Retry` Strategy — Deep Dive Architecture Spec With Extra Details Beyond Fifty Four Chars\n\nSecond paragraph.",
+                None,
+                vec![],
+                vec![],
+                None,
+                false,
+            )
+            .unwrap();
+
+        let parent_after_msg = db.get_thread(&parent.id).unwrap().unwrap();
+        assert_eq!(parent_after_msg.message_count, 1);
+
+        // 1. Create a message-anchored side thread (with empty title & participant_ids to test derivation & inheritance)
+        let (side1, created1) = db
+            .create_or_get_side_thread(
+                &parent.id,
+                CreateSideThreadReq {
+                    title: None,
+                    topic: None,
+                    parent_message_id: Some(anchored.id.clone()),
+                    participant_ids: vec![],
+                    initial_message: None,
+                },
+            )
+            .unwrap();
+        assert!(created1);
+        assert_eq!(side1.parent_thread_id.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(side1.parent_message_id.as_deref(), Some(anchored.id.as_str()));
+        assert_eq!(side1.topic, "Finalize checkout v2 architecture");
+        assert!(side1.title.chars().count() <= 54);
+        assert!(side1.title.starts_with("Payment Retry Strategy"));
+        assert!(!side1.title.contains('#'));
+        assert!(!side1.title.contains('*'));
+        assert!(!side1.title.contains('`'));
+        // Inherited all 3 participants from parent (chief + tech-lead + builder)
+        assert_eq!(side1.participants.len(), 3);
+
+        // 2. Idempotent open-or-create for the same anchored message
+        let (side1_again, created_again) = db
+            .create_or_get_side_thread(
+                &parent.id,
+                CreateSideThreadReq {
+                    title: Some("Ignored Title".into()),
+                    topic: None,
+                    parent_message_id: Some(anchored.id.clone()),
+                    participant_ids: vec![],
+                    initial_message: None,
+                },
+            )
+            .unwrap();
+        assert!(!created_again);
+        assert_eq!(side1_again.id, side1.id);
+
+        // 3. 1-level nesting enforcement: creating a side thread on a side thread attaches to root parent
+        let (side2, created2) = db
+            .create_or_get_side_thread(
+                &side1.id,
+                CreateSideThreadReq {
+                    title: Some("Webhook Idempotency".into()),
+                    topic: Some("Dedupe Stripe events".into()),
+                    parent_message_id: None,
+                    participant_ids: vec!["bot-qa-reviewer".into()],
+                    initial_message: Some("Side thread opened".into()),
+                },
+            )
+            .unwrap();
+        assert!(created2);
+        assert_eq!(side2.parent_thread_id.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(side2.parent_message_id, None);
+        assert_eq!(side2.title, "Webhook Idempotency");
+        assert_eq!(side2.topic, "Dedupe Stripe events");
+        assert_eq!(side2.participants.len(), 1);
+        assert_eq!(side2.participants[0].bot_id, "bot-qa-reviewer");
+
+        // 4. Default list_threads excludes side threads; filtered(true) includes them
+        let top_level = db.list_threads().unwrap();
+        assert!(!top_level.iter().any(|t| t.id == side1.id || t.id == side2.id));
+        let parent_listed = top_level.iter().find(|t| t.id == parent.id).unwrap();
+        assert_eq!(parent_listed.side_thread_count, 2);
+        assert_eq!(parent_listed.message_count, 1);
+
+        let all_threads = db.list_threads_filtered(true).unwrap();
+        assert!(all_threads.iter().any(|t| t.id == side1.id));
+        assert!(all_threads.iter().any(|t| t.id == side2.id));
+
+        let side_list = db.list_side_threads(&parent.id).unwrap();
+        assert_eq!(side_list.len(), 2);
+
+        // 5. Add 1 system + 2 non-system replies in side1 and verify parent message metadata
+        db.insert_thread_message(
+            &side1.id,
+            "system",
+            None,
+            "System",
+            None,
+            None,
+            None,
+            "System note",
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        )
+        .unwrap();
+        db.insert_thread_message(
+            &side1.id,
+            "user",
+            None,
+            "User",
+            None,
+            None,
+            None,
+            "Should we use exponential backoff?",
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        )
+        .unwrap();
+        db.insert_thread_message(
+            &side1.id,
+            "bot",
+            Some("bot-tech-lead".into()),
+            "Tech Lead",
+            Some("flower".into()),
+            Some("#1884fc".into()),
+            None,
+            "Yes, capped at 30s with jitter.",
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        )
+        .unwrap();
+
+        let parent_msgs = db.list_thread_messages_paginated(&parent.id, None, None).unwrap();
+        let anchored_loaded = parent_msgs.iter().find(|m| m.id == anchored.id).unwrap();
+        assert_eq!(anchored_loaded.side_thread_id.as_deref(), Some(side1.id.as_str()));
+        assert_eq!(anchored_loaded.side_thread_reply_count, 2);
+
+        let side1_reloaded = db.get_thread(&side1.id).unwrap().unwrap();
+        assert_eq!(side1_reloaded.message_count, 2);
+
+        // 6. Reject anchoring to a message that does not belong to parent
+        let bad_anchor = db.create_or_get_side_thread(
+            &parent.id,
+            CreateSideThreadReq {
+                title: None,
+                topic: None,
+                parent_message_id: Some("tmsg-does-not-exist".into()),
+                participant_ids: vec![],
+                initial_message: None,
+            },
+        );
+        assert!(bad_anchor.is_err());
+
+        // 7. Cascade delete parent thread removes child side threads and their messages
+        assert!(db.delete_thread(&parent.id).unwrap());
+        assert!(db.get_thread(&parent.id).unwrap().is_none());
+        assert!(db.get_thread(&side1.id).unwrap().is_none());
+        assert!(db.get_thread(&side2.id).unwrap().is_none());
+        assert!(db.list_thread_messages(&side1.id).unwrap().is_empty());
     }
 }

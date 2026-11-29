@@ -506,6 +506,14 @@ pub struct Thread {
     pub created_at: String,
     pub updated_at: String,
     pub participants: Vec<ThreadParticipant>,
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub parent_message_id: Option<String>,
+    #[serde(default)]
+    pub side_thread_count: i64,
+    #[serde(default)]
+    pub message_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,6 +534,10 @@ pub struct ThreadMessage {
     pub metadata: Option<serde_json::Value>,
     pub request_id: String,
     pub created_at: String,
+    #[serde(default)]
+    pub side_thread_id: Option<String>,
+    #[serde(default)]
+    pub side_thread_reply_count: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -538,6 +550,26 @@ pub struct CreateThreadReq {
     pub created_by_bot_id: Option<String>,
     pub origin_message_id: Option<String>,
     pub initial_message: Option<String>,
+    #[serde(default)]
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub parent_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CreateSideThreadReq {
+    pub title: Option<String>,
+    pub topic: Option<String>,
+    pub parent_message_id: Option<String>,
+    #[serde(default)]
+    pub participant_ids: Vec<String>,
+    pub initial_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct PostDecisionReq {
+    #[serde(default)]
+    pub content: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

@@ -90,6 +90,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/integrations/test", post(test_integration))
         .route("/api/threads", get(list_threads).post(create_thread))
         .route("/api/threads/{id}", get(get_thread).patch(update_thread).delete(delete_thread))
+        .route(
+            "/api/threads/{id}/side-threads",
+            get(list_side_threads).post(create_side_thread),
+        )
+        .route("/api/threads/{id}/post-decision", post(post_side_thread_decision))
         .route("/api/threads/{id}/participants", post(add_thread_participant))
         .route("/api/threads/{id}/participants/{bot_id}", delete(remove_thread_participant))
         .route("/api/threads/{id}/messages", get(list_thread_messages))
@@ -395,6 +400,8 @@ async fn apply_chief_thread_plan(
             created_by_bot_id: Some(bot.id.clone()),
             origin_message_id: origin_msg_id,
             initial_message: None,
+            parent_thread_id: None,
+            parent_message_id: None,
         };
         if let Ok(created_thread) = db.create_thread(create_req) {
             let sys_text = if created_thread.topic.is_empty() {
@@ -1135,11 +1142,148 @@ async fn test_integration(
 // Threads Endpoints
 // ============================================================================
 
-async fn list_threads(State(state): State<AppState>) -> Response {
-    match state.db.list_threads() {
+#[derive(Deserialize, Default)]
+struct ListThreadsQuery {
+    #[serde(default)]
+    include_side_threads: bool,
+}
+
+async fn list_threads(
+    State(state): State<AppState>,
+    Query(q): Query<ListThreadsQuery>,
+) -> Response {
+    match state.db.list_threads_filtered(q.include_side_threads) {
         Ok(threads) => Json(threads).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+async fn list_side_threads(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.get_thread(&id) {
+        Ok(Some(_)) => match state.db.list_side_threads(&id) {
+            Ok(threads) => Json(threads).into_response(),
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        },
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn create_side_thread(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<CreateSideThreadReq>>,
+) -> Response {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    match state.db.create_or_get_side_thread(&id, req) {
+        Ok((thread, created)) => {
+            let status = if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            (status, Json(thread)).into_response()
+        }
+        Err(e) => {
+            let status = if e.to_lowercase().contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            err_resp(status, e)
+        }
+    }
+}
+
+async fn post_side_thread_decision(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<PostDecisionReq>>,
+) -> Response {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let side = match state.db.get_thread(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let Some(parent_id) = side.parent_thread_id.clone() else {
+        return err_resp(StatusCode::BAD_REQUEST, "Thread is not a side thread".into());
+    };
+
+    match state.db.get_thread(&parent_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Parent thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+
+    let decision = if !req.content.trim().is_empty() {
+        req.content.trim().to_string()
+    } else {
+        let msgs = match state.db.list_thread_messages(&id) {
+            Ok(m) => m,
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        match msgs
+            .iter()
+            .rev()
+            .find(|m| m.sender_type != "system" && !m.content.trim().is_empty())
+        {
+            Some(m) => m.content.trim().to_string(),
+            None => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "No decision content or messages in side thread".into(),
+                )
+            }
+        }
+    };
+
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let formatted = format!(
+        "**Decision from side thread \"{}\"**\n\n{}",
+        side.title, decision
+    );
+    let metadata = json!({
+        "kind": "side_thread_decision",
+        "side_thread_id": side.id,
+        "side_thread_title": side.title,
+    });
+
+    let posted_msg = match state.db.insert_thread_message(
+        &parent_id,
+        "user",
+        None,
+        &settings.user_name,
+        None,
+        None,
+        None,
+        &formatted,
+        side.parent_message_id.clone(),
+        vec![],
+        vec![],
+        Some(metadata),
+        false,
+    ) {
+        Ok(m) => m,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let updated_parent = match state.db.get_thread(&parent_id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Parent thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    Json(json!({
+        "message": posted_msg,
+        "parent_thread": updated_parent,
+    }))
+    .into_response()
 }
 
 async fn create_thread(
@@ -1593,7 +1737,7 @@ async fn stream_thread_message(
 
             let history = db.list_thread_messages(&thread.id).unwrap_or_default();
             let skills = db.list_skills(&responder.id).unwrap_or_default();
-            let ws_ctx = build_bot_workspace_context(&db, &responder);
+            let ws_ctx = build_thread_bot_context(&db, &responder, &thread);
             let mut llm_rx = llm::stream_thread_reply(
                 responder.clone(),
                 thread.clone(),
@@ -1716,7 +1860,7 @@ async fn stream_thread_message(
 
                 let history = db.list_thread_messages(&thread.id).unwrap_or_default();
                 let skills = db.list_skills(&responder.id).unwrap_or_default();
-                let ws_ctx = build_bot_workspace_context(&db, &responder);
+                let ws_ctx = build_thread_bot_context(&db, &responder, &thread);
                 let mut llm_rx = llm::stream_thread_reply(
                     responder.clone(),
                     thread.clone(),
@@ -1852,7 +1996,7 @@ async fn regenerate_thread_message_stream(
         .get_settings()
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let all_bots = state.db.list_bots().unwrap_or_default();
-    let ws_ctx = build_bot_workspace_context(&state.db, &responder);
+    let ws_ctx = build_thread_bot_context(&state.db, &responder, &thread);
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let db = state.db.clone();
@@ -1987,6 +2131,37 @@ pub(crate) fn build_bot_workspace_context(db: &Database, bot: &Bot) -> Option<St
     }
 
     llm::build_workspace_context(bot, &connected_apps, &vault_labels)
+}
+
+pub(crate) fn build_thread_bot_context(
+    db: &Database,
+    bot: &Bot,
+    thread: &Thread,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ws) = build_bot_workspace_context(db, bot) {
+        if !ws.trim().is_empty() {
+            parts.push(ws);
+        }
+    }
+    if let Some(ref parent_id) = thread.parent_thread_id {
+        if let Ok(Some(parent_thread)) = db.get_thread(parent_id) {
+            let anchored_msg = thread
+                .parent_message_id
+                .as_deref()
+                .and_then(|mid| db.get_thread_message(mid).ok().flatten());
+            let side_ctx =
+                orchestrator::build_side_thread_context(&parent_thread, anchored_msg.as_ref());
+            if !side_ctx.trim().is_empty() {
+                parts.push(side_ctx);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
 }
 
 // ============================================================================
