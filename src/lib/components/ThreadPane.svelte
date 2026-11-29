@@ -78,6 +78,10 @@
     store.bots.filter((b) => !participantIdSet.has(b.id))
   );
 
+  const invitableTeams = $derived(
+    store.teams.filter((t) => t.members.some((m) => !participantIdSet.has(m.bot_id)))
+  );
+
   // Sync drafts & scroll state when active thread changes
   $effect(() => {
     const id = thread?.id ?? null;
@@ -498,6 +502,25 @@
                     </div>
                   {/each}
                 </div>
+
+                {#if invitableTeams.length > 0}
+                  <div class="pop-divider"></div>
+                  <div class="pop-subtitle">Add a team</div>
+                  <div class="pop-list">
+                    {#each invitableTeams as team (team.id)}
+                      {@const remaining = team.members.filter((m) => !participantIdSet.has(m.bot_id)).length}
+                      <button
+                        class="pop-add-row"
+                        onclick={() => store.addTeamToThread(thread.id, team)}
+                      >
+                        <span class="pop-team-dot" style:background={team.color}></span>
+                        <span class="pop-name">{team.name}</span>
+                        <span class="pop-team-rem">+{remaining}</span>
+                        <span class="add-plus"><Plus size={13} /></span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
 
                 {#if invitableBots.length > 0}
                   <div class="pop-divider"></div>
@@ -1158,6 +1181,26 @@
               {/each}
             </div>
 
+            {#if invitableTeams.length > 0}
+              <div class="invite-wrap">
+                <div class="invite-lbl">Add a team</div>
+                <div class="invite-chips">
+                  {#each invitableTeams as team (team.id)}
+                    {@const remaining = team.members.filter((m) => !participantIdSet.has(m.bot_id)).length}
+                    <button
+                      class="invite-chip"
+                      onclick={() => store.addTeamToThread(thread.id, team)}
+                    >
+                      <span class="pop-team-dot" style:background={team.color}></span>
+                      <span>{team.name}</span>
+                      <span class="chip-rem">+{remaining}</span>
+                      <Plus size={12} />
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
             {#if invitableBots.length > 0}
               <div class="invite-wrap">
                 <div class="invite-lbl">Add to thread</div>
@@ -1617,6 +1660,20 @@
     margin-left: auto;
     color: #7cc0ff;
     display: flex;
+  }
+
+  .pop-team-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .pop-team-rem,
+  .chip-rem {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-weight: 500;
   }
 
   .pop-divider {
