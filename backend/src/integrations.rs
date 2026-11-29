@@ -105,12 +105,24 @@ async fn run_version_check(bin: &Path) -> Result<String, String> {
     }
 }
 
+const STREAM_TIMEOUT_SECS: u64 = 180;
+
 pub fn is_valid_claude_model(model: &str) -> bool {
     let m = model.trim().to_lowercase();
-    if m.is_empty() {
+    if m.is_empty() || m.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    m.starts_with("claude") || m == "sonnet" || m == "opus" || m == "haiku"
+    // Accept direct Anthropic IDs, aliases (sonnet/opus/haiku + [1m]),
+    // AWS Bedrock IDs/ARNs, Google Vertex AI IDs, and custom Anthropic gateway IDs.
+    m.contains("claude")
+        || m.contains("anthropic")
+        || m.starts_with("arn:aws:bedrock:")
+        || m == "sonnet"
+        || m == "opus"
+        || m == "haiku"
+        || m.starts_with("sonnet[")
+        || m.starts_with("opus[")
+        || m.starts_with("haiku[")
 }
 
 fn resolve_working_dir(bot_dir: Option<&str>, settings_dir: &str) -> Option<PathBuf> {
@@ -131,6 +143,16 @@ fn resolve_working_dir(bot_dir: Option<&str>, settings_dir: &str) -> Option<Path
         }
     }
     None
+}
+
+fn validate_explicit_working_dir(working_dir: Option<&str>) -> Result<(), String> {
+    if let Some(d) = working_dir {
+        let trimmed = d.trim();
+        if !trimmed.is_empty() && !Path::new(trimmed).is_dir() {
+            return Err(format!("Working directory does not exist: {}", trimmed));
+        }
+    }
+    Ok(())
 }
 
 pub async fn check_claude_code(settings: &AppSettings) -> IntegrationCheck {
@@ -179,6 +201,8 @@ pub async fn stream_claude_code(
         "Claude Code CLI not found. Install `claude` or configure its path in Settings → Integrations.".to_string()
     })?;
 
+    validate_explicit_working_dir(working_dir)?;
+
     let mut cmd = Command::new(&bin);
     cmd.arg("-p")
         .arg("--output-format")
@@ -202,7 +226,9 @@ pub async fn stream_claude_code(
     }
 
     if let Some(dir) = resolve_working_dir(working_dir, &settings.claude_working_dir) {
-        cmd.current_dir(dir);
+        if dir.is_dir() {
+            cmd.current_dir(dir);
+        }
     }
 
     cmd.stdin(Stdio::piped())
@@ -243,8 +269,29 @@ pub async fn stream_claude_code(
     let mut emitted_via_delta = false;
     let mut emitted_any = false;
     let mut error_message: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(STREAM_TIMEOUT_SECS);
+    let mut timed_out = false;
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        let next = tokio::time::timeout(remaining, lines.next_line()).await;
+        let line = match next {
+            Ok(Ok(Some(l))) => l,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                error_message = Some(format!("Failed reading Claude Code stdout: {e}"));
+                break;
+            }
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+        };
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -256,8 +303,42 @@ pub async fn stream_claude_code(
         let msg_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
         match msg_type {
             "stream_event" => {
-                if let Some(text) = v
-                    .get("event")
+                let event = v.get("event");
+                let event_type = event
+                    .and_then(|e| e.get("type"))
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                if event_type == "content_block_start" {
+                    if let Some(cb) = event.and_then(|e| e.get("content_block")) {
+                        match cb.get("type").and_then(|t| t.as_str()) {
+                            Some("tool_use") => {
+                                let name = cb
+                                    .get("name")
+                                    .and_then(|n| n.as_str())
+                                    .unwrap_or("tool");
+                                emitted_via_delta = true;
+                                emitted_any = true;
+                                if tx
+                                    .send(Ok(format!("\n_[Using tool: {}]_\n", name)))
+                                    .await
+                                    .is_err()
+                                {
+                                    let _ = child.kill().await;
+                                    return Ok(());
+                                }
+                            }
+                            Some("thinking") => {
+                                emitted_via_delta = true;
+                                emitted_any = true;
+                                if tx.send(Ok("\n_[Thinking...]_\n".to_string())).await.is_err() {
+                                    let _ = child.kill().await;
+                                    return Ok(());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let Some(text) = event
                     .and_then(|e| e.get("delta"))
                     .and_then(|d| d.get("text"))
                     .and_then(|t| t.as_str())
@@ -266,6 +347,7 @@ pub async fn stream_claude_code(
                         emitted_via_delta = true;
                         emitted_any = true;
                         if tx.send(Ok(text.to_string())).await.is_err() {
+                            let _ = child.kill().await;
                             return Ok(());
                         }
                     }
@@ -279,15 +361,45 @@ pub async fn stream_claude_code(
                         .and_then(|c| c.as_array())
                     {
                         for block in content {
-                            if block.get("type").and_then(|t| t.as_str()) == Some("text") {
-                                if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                                    if !text.is_empty() {
-                                        emitted_any = true;
-                                        if tx.send(Ok(text.to_string())).await.is_err() {
-                                            return Ok(());
+                            match block.get("type").and_then(|t| t.as_str()) {
+                                Some("text") => {
+                                    if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
+                                        if !text.is_empty() {
+                                            emitted_any = true;
+                                            if tx.send(Ok(text.to_string())).await.is_err() {
+                                                let _ = child.kill().await;
+                                                return Ok(());
+                                            }
                                         }
                                     }
                                 }
+                                Some("tool_use") => {
+                                    let name = block
+                                        .get("name")
+                                        .and_then(|n| n.as_str())
+                                        .unwrap_or("tool");
+                                    emitted_any = true;
+                                    if tx
+                                        .send(Ok(format!("\n_[Using tool: {}]_\n", name)))
+                                        .await
+                                        .is_err()
+                                    {
+                                        let _ = child.kill().await;
+                                        return Ok(());
+                                    }
+                                }
+                                Some("thinking") => {
+                                    emitted_any = true;
+                                    if tx
+                                        .send(Ok("\n_[Thinking...]_\n".to_string()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        let _ = child.kill().await;
+                                        return Ok(());
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -315,19 +427,51 @@ pub async fn stream_claude_code(
         }
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("Failed waiting on Claude Code CLI: {e}"))?;
+    if timed_out {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let stderr_text = stderr_task.await.unwrap_or_default();
+        let mut msg = format!(
+            "Claude Code CLI timed out after {} seconds",
+            STREAM_TIMEOUT_SECS
+        );
+        if !stderr_text.trim().is_empty() {
+            msg.push_str(&format!(": {}", stderr_text.trim()));
+        }
+        return Err(msg);
+    }
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let status = match tokio::time::timeout(remaining, child.wait()).await {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => return Err(format!("Failed waiting on Claude Code CLI: {e}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stderr_text = stderr_task.await.unwrap_or_default();
+            let mut msg = format!(
+                "Claude Code CLI timed out after {} seconds while exiting",
+                STREAM_TIMEOUT_SECS
+            );
+            if !stderr_text.trim().is_empty() {
+                msg.push_str(&format!(": {}", stderr_text.trim()));
+            }
+            return Err(msg);
+        }
+    };
     let stderr_text = stderr_task.await.unwrap_or_default();
 
     if let Some(err) = error_message {
         return Err(err);
     }
 
-    if !status.success() && !emitted_any {
+    if !status.success() {
         let detail = if !stderr_text.trim().is_empty() {
-            stderr_text.trim().to_string()
+            format!(
+                "Claude Code exited with status {}: {}",
+                status,
+                stderr_text.trim()
+            )
         } else {
             format!("Claude Code exited with status {}", status)
         };
@@ -480,6 +624,110 @@ async fn read_acp_response(
     })
     .await
     .map_err(|_| format!("Timed out waiting for ACP response (id={expected_id})"))?
+}
+
+fn is_safe_acp_tool_call(params: &Value) -> bool {
+    let Some(tool_call) = params.get("toolCall") else {
+        // When the agent does not attach toolCall metadata, defer to option kind filtering.
+        return true;
+    };
+
+    if let Some(kind) = tool_call.get("kind").and_then(|k| k.as_str()) {
+        let k = kind.trim().to_lowercase();
+        if !matches!(k.as_str(), "read" | "search" | "think" | "list" | "fetch") {
+            return false;
+        }
+    }
+
+    if let Some(title) = tool_call.get("title").and_then(|t| t.as_str()) {
+        let lower = title.to_lowercase();
+        let unsafe_markers = [
+            "delete",
+            "remove",
+            "rm ",
+            "write",
+            "edit",
+            "modify",
+            "execute",
+            "shell",
+            "terminal",
+            "run command",
+        ];
+        if unsafe_markers.iter().any(|m| lower.contains(m)) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn select_acp_permission_outcome(params: &Value, execution_mode: &str) -> (Value, Option<String>) {
+    let tool_label = params
+        .get("toolCall")
+        .and_then(|tc| tc.get("title"))
+        .and_then(|t| t.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    if execution_mode != "Auto-approve safe tasks" {
+        let reason = if execution_mode == "Off" {
+            "computer execution is turned off"
+        } else {
+            "execution mode is set to ask every time"
+        };
+        let notice = match tool_label {
+            Some(label) => format!("\n_[Permission cancelled for '{}': {}]_\n", label, reason),
+            None => format!("\n_[Permission request cancelled: {}]_\n", reason),
+        };
+        return (json!({ "outcome": "cancelled" }), Some(notice));
+    }
+
+    if !is_safe_acp_tool_call(params) {
+        let notice = match tool_label {
+            Some(label) => format!(
+                "\n_[Permission cancelled for '{}': non-read-only action not auto-approved]_\n",
+                label
+            ),
+            None => "\n_[Permission request cancelled: action is not explicitly read-only]_\n"
+                .to_string(),
+        };
+        return (json!({ "outcome": "cancelled" }), Some(notice));
+    }
+
+    let options = params.get("options").and_then(|o| o.as_array());
+    let opt_id = options.and_then(|arr| {
+        arr.iter()
+            .find(|o| {
+                let kind = o
+                    .get("kind")
+                    .and_then(|k| k.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let name = o
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                // Only select an explicitly safe/read-only single-use allow option; never fall back to arr.first().
+                (kind == "allow_once" || kind == "allow_read" || kind == "allow_readonly")
+                    && !name.contains("always")
+            })
+            .and_then(|o| o.get("optionId").and_then(|id| id.as_str()))
+    });
+
+    if let Some(id) = opt_id {
+        (json!({ "outcome": "selected", "optionId": id }), None)
+    } else {
+        let notice = match tool_label {
+            Some(label) => format!(
+                "\n_[Permission cancelled for '{}': no safe allow_once option available]_\n",
+                label
+            ),
+            None => "\n_[Permission request cancelled: no safe allow_once option available]_\n"
+                .to_string(),
+        };
+        (json!({ "outcome": "cancelled" }), Some(notice))
+    }
 }
 
 fn extract_acp_chunk_texts(content: &Value) -> Vec<String> {
@@ -761,31 +1009,13 @@ async fn stream_antigravity_acp(
         if let Some(req_id) = v.get("id") {
             if !method.is_empty() {
                 if method == "session/request_permission" {
-                    let auto_approve = settings.execution_mode == "Auto-approve safe tasks";
-                    let outcome = if auto_approve {
-                        let options = v
-                            .get("params")
-                            .and_then(|p| p.get("options"))
-                            .and_then(|o| o.as_array());
-                        let opt_id = options.and_then(|arr| {
-                            arr.iter()
-                                .find(|o| {
-                                    o.get("kind")
-                                        .and_then(|k| k.as_str())
-                                        .map(|k| k.starts_with("allow"))
-                                        .unwrap_or(false)
-                                })
-                                .or_else(|| arr.first())
-                                .and_then(|o| o.get("optionId").and_then(|id| id.as_str()))
-                        });
-                        if let Some(id) = opt_id {
-                            json!({ "outcome": "selected", "optionId": id })
-                        } else {
-                            json!({ "outcome": "cancelled" })
-                        }
-                    } else {
-                        json!({ "outcome": "cancelled" })
-                    };
+                    let params = v.get("params").unwrap_or(&Value::Null);
+                    let (outcome, notice) =
+                        select_acp_permission_outcome(params, &settings.execution_mode);
+                    if let Some(msg) = notice {
+                        emitted_any = true;
+                        let _ = tx.send(Ok(msg)).await;
+                    }
                     let _ = send_jsonrpc(
                         &mut stdin,
                         &json!({
@@ -1179,6 +1409,8 @@ async fn stream_antigravity_cli(
     let bin = resolve_antigravity_cli(settings)
         .ok_or_else(|| "Antigravity CLI (`agy`) not found.".to_string())?;
 
+    validate_explicit_working_dir(working_dir)?;
+
     let full_prompt = if system_prompt.trim().is_empty() {
         prompt.to_string()
     } else {
@@ -1188,7 +1420,9 @@ async fn stream_antigravity_cli(
     let mut cmd = Command::new(&bin);
     cmd.arg("-p").arg(&full_prompt);
     if let Some(dir) = resolve_working_dir(working_dir, &settings.claude_working_dir) {
-        cmd.current_dir(dir);
+        if dir.is_dir() {
+            cmd.current_dir(dir);
+        }
     }
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1202,22 +1436,101 @@ async fn stream_antigravity_cli(
         .stdout
         .take()
         .ok_or_else(|| "Failed to capture Antigravity CLI stdout".to_string())?;
-    let mut lines = BufReader::new(stdout).lines();
-    let mut emitted_any = false;
+    let stderr = child.stderr.take();
 
-    while let Ok(Some(line)) = lines.next_line().await {
-        emitted_any = true;
-        if tx.send(Ok(format!("{line}\n"))).await.is_err() {
-            return Ok(());
+    let stderr_task = tokio::spawn(async move {
+        let mut err_buf = String::new();
+        if let Some(se) = stderr {
+            let mut reader = BufReader::new(se).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !err_buf.is_empty() {
+                    err_buf.push('\n');
+                }
+                err_buf.push_str(&line);
+            }
+        }
+        err_buf
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(STREAM_TIMEOUT_SECS);
+    let mut timed_out = false;
+    let mut read_err: Option<String> = None;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        match tokio::time::timeout(remaining, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                if tx.send(Ok(format!("{line}\n"))).await.is_err() {
+                    let _ = child.kill().await;
+                    return Ok(());
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                read_err = Some(format!("Failed reading Antigravity CLI stdout: {e}"));
+                break;
+            }
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
         }
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("Failed waiting on Antigravity CLI: {e}"))?;
-    if !status.success() && !emitted_any {
-        return Err(format!("Antigravity CLI exited with status {}", status));
+    if timed_out {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let stderr_text = stderr_task.await.unwrap_or_default();
+        let mut msg = format!(
+            "Antigravity CLI timed out after {} seconds",
+            STREAM_TIMEOUT_SECS
+        );
+        if !stderr_text.trim().is_empty() {
+            msg.push_str(&format!(": {}", stderr_text.trim()));
+        }
+        return Err(msg);
+    }
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let status = match tokio::time::timeout(remaining, child.wait()).await {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => return Err(format!("Failed waiting on Antigravity CLI: {e}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stderr_text = stderr_task.await.unwrap_or_default();
+            let mut msg = format!(
+                "Antigravity CLI timed out after {} seconds while exiting",
+                STREAM_TIMEOUT_SECS
+            );
+            if !stderr_text.trim().is_empty() {
+                msg.push_str(&format!(": {}", stderr_text.trim()));
+            }
+            return Err(msg);
+        }
+    };
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+
+    if !status.success() {
+        let detail = if !stderr_text.trim().is_empty() {
+            format!(
+                "Antigravity CLI exited with status {}: {}",
+                status,
+                stderr_text.trim()
+            )
+        } else {
+            format!("Antigravity CLI exited with status {}", status)
+        };
+        return Err(detail);
     }
     Ok(())
 }
@@ -1277,21 +1590,101 @@ asyncio.run(main())
         .stdout
         .take()
         .ok_or_else(|| "Failed to capture SDK stdout".to_string())?;
+    let stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut err_buf = String::new();
+        if let Some(se) = stderr {
+            let mut reader = BufReader::new(se).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !err_buf.is_empty() {
+                    err_buf.push('\n');
+                }
+                err_buf.push_str(&line);
+            }
+        }
+        err_buf
+    });
+
     let mut lines = BufReader::new(stdout).lines();
-    let mut emitted_any = false;
-    while let Ok(Some(line)) = lines.next_line().await {
-        emitted_any = true;
-        if tx.send(Ok(format!("{line}\n"))).await.is_err() {
-            return Ok(());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(STREAM_TIMEOUT_SECS);
+    let mut timed_out = false;
+    let mut read_err: Option<String> = None;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            timed_out = true;
+            break;
+        }
+        match tokio::time::timeout(remaining, lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                if tx.send(Ok(format!("{line}\n"))).await.is_err() {
+                    let _ = child.kill().await;
+                    return Ok(());
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => {
+                read_err = Some(format!("Failed reading Antigravity SDK stdout: {e}"));
+                break;
+            }
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
         }
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("Failed waiting on Antigravity SDK bridge: {e}"))?;
-    if !status.success() && !emitted_any {
-        return Err(format!("Antigravity SDK bridge exited with status {}", status));
+    if timed_out {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let stderr_text = stderr_task.await.unwrap_or_default();
+        let mut msg = format!(
+            "Antigravity SDK bridge timed out after {} seconds",
+            STREAM_TIMEOUT_SECS
+        );
+        if !stderr_text.trim().is_empty() {
+            msg.push_str(&format!(": {}", stderr_text.trim()));
+        }
+        return Err(msg);
+    }
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let status = match tokio::time::timeout(remaining, child.wait()).await {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => return Err(format!("Failed waiting on Antigravity SDK bridge: {e}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let stderr_text = stderr_task.await.unwrap_or_default();
+            let mut msg = format!(
+                "Antigravity SDK bridge timed out after {} seconds while exiting",
+                STREAM_TIMEOUT_SECS
+            );
+            if !stderr_text.trim().is_empty() {
+                msg.push_str(&format!(": {}", stderr_text.trim()));
+            }
+            return Err(msg);
+        }
+    };
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+
+    if !status.success() {
+        let detail = if !stderr_text.trim().is_empty() {
+            format!(
+                "Antigravity SDK bridge exited with status {}: {}",
+                status,
+                stderr_text.trim()
+            )
+        } else {
+            format!("Antigravity SDK bridge exited with status {}", status)
+        };
+        return Err(detail);
     }
     Ok(())
 }
@@ -1305,88 +1698,156 @@ pub async fn stream_antigravity(
     tx: &mpsc::Sender<Result<String, String>>,
 ) -> Result<(), String> {
     let check = check_antigravity(settings).await;
-    let res = match check.active_transport.as_str() {
+    match check.active_transport.as_str() {
         "acp" => stream_antigravity_acp(system_prompt, prompt, model, working_dir, settings, tx).await,
         "conversation_service" => {
             stream_antigravity_service(system_prompt, prompt, model, settings, tx).await
         }
         "cli" => stream_antigravity_cli(system_prompt, prompt, working_dir, settings, tx).await,
         "sdk" => stream_antigravity_sdk(system_prompt, prompt, model, settings, tx).await,
-        _ => {
-            // Concise setup hint + helpful local fallback reply so threads never break
-            let snippet: String = prompt.trim().chars().take(160).collect();
-            let fallback = format!(
-                "I'm **Antigravity** (running in local fallback mode because no Antigravity transport is connected yet).\n\n\
-                 **Setup hint:** Install `agy` and run `agy acp --login` to use your subscription via **ACP**, or switch transport mode in **Settings → AI Models & Integrations**.\n\n\
-                 In the meantime, I've captured your request (\"{}\") and can help structure next steps, research questions, and workspace handoffs.",
-                snippet
-            );
-            for word in fallback.split_inclusive(' ') {
-                if tx.send(Ok(word.to_string())).await.is_err() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(16)).await;
-            }
-            return Ok(());
-        }
-    };
-
-    if let Err(err) = res {
-        let fallback = format!(
-            "Antigravity transport (`{}`) hit an error: `{}`.\n\n\
-             Verify your connection in **Settings → Integrations**, or continue collaborating here while I stay in fallback mode.",
-            check.active_transport, err
-        );
-        for word in fallback.split_inclusive(' ') {
-            if tx.send(Ok(word.to_string())).await.is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(14)).await;
-        }
+        _ => Err(check.detail),
     }
-    Ok(())
 }
 
 // ============================================================================
 // Anthropic API Integration Check
 // ============================================================================
 
-pub fn check_anthropic(settings: &AppSettings) -> IntegrationCheck {
-    let has_settings_key =
-        settings.provider == "anthropic" && !settings.api_key.trim().is_empty();
-    let has_env_key = env::var("ANTHROPIC_API_KEY")
-        .map(|k| !k.trim().is_empty())
-        .unwrap_or(false);
-    let available = has_settings_key || has_env_key;
-    let detail = if has_settings_key {
-        "Anthropic API key configured in Settings.".to_string()
-    } else if has_env_key {
-        "Anthropic API key detected via ANTHROPIC_API_KEY environment variable.".to_string()
+async fn check_anthropic_at_base(settings: &AppSettings, base_url: &str) -> IntegrationCheck {
+    let (key, source) = if settings.provider == "anthropic" && !settings.api_key.trim().is_empty() {
+        (settings.api_key.trim().to_string(), "Settings")
+    } else if let Ok(env_key) = env::var("ANTHROPIC_API_KEY") {
+        let trimmed = env_key.trim().to_string();
+        if !trimmed.is_empty() {
+            (trimmed, "ANTHROPIC_API_KEY")
+        } else {
+            (String::new(), "")
+        }
     } else {
-        "No Anthropic API key configured. Add one in Settings → AI Models or set ANTHROPIC_API_KEY.".to_string()
+        (String::new(), "")
     };
 
-    IntegrationCheck {
-        id: "anthropic".to_string(),
-        name: "Anthropic API".to_string(),
-        available,
-        active_transport: if available {
-            "https".to_string()
+    if key.is_empty() {
+        return IntegrationCheck {
+            id: "anthropic".to_string(),
+            name: "Anthropic API".to_string(),
+            available: false,
+            active_transport: "none".to_string(),
+            version: None,
+            detail: "No Anthropic API key configured. Add one in Settings → AI Models or set ANTHROPIC_API_KEY.".to_string(),
+            binary_path: None,
+        };
+    }
+
+    let trimmed_base = base_url.trim().trim_end_matches('/');
+    let url = if trimmed_base.ends_with("/v1") {
+        format!("{}/models", trimmed_base)
+    } else {
+        format!("{}/v1/models", trimmed_base)
+    };
+
+    let client = reqwest::Client::new();
+    let resp = match client
+        .get(&url)
+        .header("x-api-key", &key)
+        .header("anthropic-version", "2023-06-01")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return IntegrationCheck {
+                id: "anthropic".to_string(),
+                name: "Anthropic API".to_string(),
+                available: false,
+                active_transport: "none".to_string(),
+                version: None,
+                detail: format!("Anthropic API live check failed ({}): {}", source, e),
+                binary_path: None,
+            };
+        }
+    };
+
+    let status = resp.status();
+    if status.is_success() {
+        let model_count = resp
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(|a| a.len()));
+        let detail = match model_count {
+            Some(n) => format!(
+                "Anthropic API verified via {} ({} models accessible).",
+                source, n
+            ),
+            None => format!("Anthropic API verified via {}.", source),
+        };
+        IntegrationCheck {
+            id: "anthropic".to_string(),
+            name: "Anthropic API".to_string(),
+            available: true,
+            active_transport: "https".to_string(),
+            version: None,
+            detail,
+            binary_path: None,
+        }
+    } else {
+        let body = resp.text().await.unwrap_or_default();
+        let err_hint = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| {
+                let s = body.trim();
+                if s.len() > 160 {
+                    format!("{}...", &s[..160])
+                } else {
+                    s.to_string()
+                }
+            });
+        let detail = if err_hint.is_empty() {
+            format!(
+                "Anthropic API key ({}) rejected with HTTP {}.",
+                source, status
+            )
         } else {
-            "none".to_string()
-        },
-        version: None,
-        detail,
-        binary_path: None,
+            format!(
+                "Anthropic API key ({}) failed with HTTP {}: {}",
+                source, status, err_hint
+            )
+        };
+        IntegrationCheck {
+            id: "anthropic".to_string(),
+            name: "Anthropic API".to_string(),
+            available: false,
+            active_transport: "none".to_string(),
+            version: None,
+            detail,
+            binary_path: None,
+        }
     }
 }
 
+pub async fn check_anthropic(settings: &AppSettings) -> IntegrationCheck {
+    let base = if settings.provider == "anthropic" && !settings.base_url.trim().is_empty() {
+        settings.base_url.trim()
+    } else {
+        "https://api.anthropic.com"
+    };
+    check_anthropic_at_base(settings, base).await
+}
+
 pub async fn check_all_integrations(settings: &AppSettings) -> IntegrationsStatusResponse {
-    let (claude_code, antigravity) = tokio::join!(
+    let (claude_code, anthropic, antigravity) = tokio::join!(
         check_claude_code(settings),
+        check_anthropic(settings),
         check_antigravity(settings),
     );
-    let anthropic = check_anthropic(settings);
     IntegrationsStatusResponse {
         claude_code,
         anthropic,
@@ -1401,7 +1862,7 @@ pub async fn test_integration(
     match integration.trim() {
         "claude_code" => Ok(check_claude_code(settings).await),
         "antigravity" => Ok(check_antigravity(settings).await),
-        "anthropic" => Ok(check_anthropic(settings)),
+        "anthropic" => Ok(check_anthropic(settings).await),
         other => Err(format!("Unknown integration: {other}")),
     }
 }
@@ -1431,8 +1892,194 @@ mod tests {
         assert!(is_valid_claude_model("claude-sonnet-4-6"));
         assert!(is_valid_claude_model("sonnet"));
         assert!(is_valid_claude_model("opus"));
+        assert!(is_valid_claude_model("haiku"));
+        assert!(is_valid_claude_model("sonnet[1m]"));
+        assert!(is_valid_claude_model("us.anthropic.claude-sonnet-4-20250514-v1:0"));
+        assert!(is_valid_claude_model("anthropic.claude-3-5-sonnet-20241022-v2:0"));
+        assert!(is_valid_claude_model("claude-3-5-sonnet-v2@20241022"));
+        assert!(is_valid_claude_model("publishers/anthropic/models/claude-sonnet-4@20250514"));
+        assert!(is_valid_claude_model("arn:aws:bedrock:us-east-1:123456789012:inference-profile/my-profile"));
         assert!(!is_valid_claude_model("grok-3-mini"));
         assert!(!is_valid_claude_model(""));
+        assert!(!is_valid_claude_model("claude sonnet"));
+    }
+
+    #[test]
+    fn test_select_acp_permission_outcome() {
+        // Auto-approve safe allow_once option
+        let safe_params = json!({
+            "toolCall": { "title": "Read README.md", "kind": "read" },
+            "options": [
+                { "optionId": "reject_once", "kind": "reject_once", "name": "Reject" },
+                { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" }
+            ]
+        });
+        let (outcome, notice) =
+            select_acp_permission_outcome(&safe_params, "Auto-approve safe tasks");
+        assert_eq!(outcome["outcome"], "selected");
+        assert_eq!(outcome["optionId"], "allow_once");
+        assert!(notice.is_none());
+
+        // Never blindly fall back to arr.first() when no safe allow_once option exists
+        let only_always = json!({
+            "options": [
+                { "optionId": "allow_always", "kind": "allow_always", "name": "Allow always" }
+            ]
+        });
+        let (outcome2, notice2) =
+            select_acp_permission_outcome(&only_always, "Auto-approve safe tasks");
+        assert_eq!(outcome2["outcome"], "cancelled");
+        assert!(notice2.is_some());
+
+        // Destructive toolCall must be cancelled even in Auto-approve safe tasks
+        let destructive = json!({
+            "toolCall": { "title": "Execute shell command", "kind": "execute" },
+            "options": [
+                { "optionId": "allow_once", "kind": "allow_once", "name": "Allow once" }
+            ]
+        });
+        let (outcome3, notice3) =
+            select_acp_permission_outcome(&destructive, "Auto-approve safe tasks");
+        assert_eq!(outcome3["outcome"], "cancelled");
+        assert!(notice3.is_some());
+
+        // Ask every time cancels and reports cancellation cleanly
+        let (outcome4, notice4) = select_acp_permission_outcome(&safe_params, "Ask every time");
+        assert_eq!(outcome4["outcome"], "cancelled");
+        assert!(notice4.unwrap_or_default().contains("ask every time"));
+    }
+
+    #[tokio::test]
+    async fn test_stream_antigravity_propagates_error_no_fallback() {
+        let mut settings = AppSettings::default();
+        settings.antigravity_mode = "conversation_service".to_string();
+        settings.antigravity_address = "127.0.0.1:1".to_string();
+        settings.antigravity_token = "invalid".to_string();
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let res = stream_antigravity("", "Hello", None, None, &settings, &tx).await;
+        assert!(res.is_err(), "expected real error propagation, not Ok(()) fallback");
+        drop(tx);
+        assert!(rx.recv().await.is_none(), "no fake fallback text should be streamed");
+    }
+
+    #[tokio::test]
+    async fn test_check_anthropic_live_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Handle 2 sequential requests: first returns 200, second returns 401
+            for (status_line, body) in [
+                (
+                    "HTTP/1.1 200 OK",
+                    r#"{"data":[{"id":"claude-sonnet-4-6"}]}"#,
+                ),
+                (
+                    "HTTP/1.1 401 Unauthorized",
+                    r#"{"error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                assert!(req.contains("get /v1/models"));
+                assert!(req.contains("x-api-key:"));
+                assert!(req.contains("anthropic-version: 2023-06-01"));
+
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut settings = AppSettings::default();
+        settings.provider = "anthropic".to_string();
+        settings.api_key = "sk-ant-test-key".to_string();
+        let base_url = format!("http://{}", addr);
+
+        let ok_check = check_anthropic_at_base(&settings, &base_url).await;
+        assert!(ok_check.available, "expected available, got: {:?}", ok_check);
+        assert_eq!(ok_check.active_transport, "https");
+        assert!(ok_check.detail.contains("1 models"));
+
+        let bad_check = check_anthropic_at_base(&settings, &base_url).await;
+        assert!(!bad_check.available);
+        assert_eq!(bad_check.active_transport, "none");
+        assert!(bad_check.detail.contains("401"));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_claude_code_markers_and_nonzero_exit_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script_path = std::env::temp_dir().join(format!(
+            "mock-claude-code-{}.py",
+            uuid::Uuid::new_v4()
+        ));
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+_ = sys.stdin.read()
+events = [
+    {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "thinking"}}},
+    {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "tool_use", "name": "Read"}}},
+    {"type": "stream_event", "event": {"delta": {"text": "Partial output"}}}
+]
+for ev in events:
+    sys.stdout.write(json.dumps(ev) + "\n")
+    sys.stdout.flush()
+sys.stderr.write("fatal claude error\n")
+sys.stderr.flush()
+sys.exit(1)
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.claude_cli_path = script_path.to_string_lossy().to_string();
+
+        // Nonexistent working_dir should fail before spawning
+        let (tx0, _rx0) = mpsc::channel(8);
+        let dir_err = stream_claude_code(
+            "",
+            "hi",
+            None,
+            Some("/nonexistent/working/dir/clankers"),
+            &settings,
+            &tx0,
+        )
+        .await
+        .unwrap_err();
+        assert!(dir_err.contains("Working directory does not exist"));
+
+        // Non-zero exit must return Err even after emitting text & markers
+        let (tx, mut rx) = mpsc::channel(16);
+        let err = stream_claude_code("", "hi", Some("us.anthropic.claude-sonnet-4-20250514-v1:0"), None, &settings, &tx)
+            .await
+            .unwrap_err();
+        drop(tx);
+        assert!(err.contains("fatal claude error"));
+
+        let mut chunks = String::new();
+        while let Some(c) = rx.recv().await {
+            chunks.push_str(&c.unwrap());
+        }
+        assert!(chunks.contains("_[Thinking...]_"));
+        assert!(chunks.contains("_[Using tool: Read]_"));
+        assert!(chunks.contains("Partial output"));
+
+        let _ = std::fs::remove_file(&script_path);
     }
 
     #[tokio::test]
