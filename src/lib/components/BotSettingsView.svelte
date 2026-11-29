@@ -17,6 +17,7 @@
     FolderOpen,
     Search,
     RotateCcw,
+    RefreshCw,
     Eraser,
     FileText
   } from 'lucide-svelte';
@@ -25,7 +26,7 @@
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
   import { BOT_SHAPES, BOT_SWATCHES, getEffectiveSwatch } from '../colors';
-  import { PROVIDER_OPTIONS, formatModelBadge, getPresetsForProvider } from '../models';
+  import { PROVIDER_OPTIONS, formatModelBadge, getModelsForProvider } from '../models';
   import type { Skill, VaultEntry } from '../types';
 
   let shareOpen = $state(false);
@@ -79,19 +80,40 @@
   const swatch = $derived(
     getEffectiveSwatch(bot?.color || '#a16b39', store.settings.accent)
   );
-  const assignedBadge = $derived(bot ? formatModelBadge(bot, store.settings) : null);
-  const availableModels = $derived(
-    getPresetsForProvider(bot?.provider, store.settings.provider)
+  const assignedBadge = $derived(
+    bot ? formatModelBadge(bot, store.settings, store.providerModels) : null
   );
-  const modelInPresets = $derived(
+  const providerGroup = $derived(
+    getModelsForProvider(bot?.provider, store.providerModels, store.settings.provider)
+  );
+  const availableModels = $derived(providerGroup?.models ?? []);
+  const modelInList = $derived(
     Boolean(bot?.model && availableModels.some((m) => m.id === bot.model))
   );
+  const isLegacyProvider = $derived(
+    Boolean(bot?.provider && !PROVIDER_OPTIONS.some((p) => p.id === bot.provider))
+  );
   const showCustomModelInput = $derived(
-    customModelMode || (Boolean(bot?.model) && !modelInPresets)
+    customModelMode || (Boolean(bot?.model) && !modelInList)
   );
   const modelSelectValue = $derived(
-    showCustomModelInput ? '__custom__' : modelInPresets ? (bot?.model ?? '') : ''
+    showCustomModelInput ? '__custom__' : modelInList ? (bot?.model ?? '') : ''
   );
+  const modelSourceHint = $derived.by(() => {
+    if (store.loadingProviderModels) return 'Fetching live models...';
+    if (!providerGroup) return 'Select Antigravity (ACP) or Anthropic to load live models';
+    if (providerGroup.error) return providerGroup.error;
+    if (providerGroup.models.length > 0) {
+      const src =
+        providerGroup.source === 'acp'
+          ? 'Antigravity ACP'
+          : providerGroup.source === 'anthropic_api'
+            ? 'Anthropic API'
+            : 'Claude Code CLI';
+      return `${providerGroup.models.length} live models via ${src}`;
+    }
+    return 'No models returned — click refresh or enter a custom model ID';
+  });
   const botRuntimeCheck = $derived.by(() => {
     if (!bot || !store.integrationStatus) return null;
     if (bot.provider === 'claude_code') return store.integrationStatus.claude_code;
@@ -164,9 +186,10 @@
   async function handleProviderChange(nextProvider: string) {
     if (!bot) return;
     const normalized = nextProvider || null;
-    const nextPresets = getPresetsForProvider(normalized, store.settings.provider);
+    const nextGroup = getModelsForProvider(normalized, store.providerModels, store.settings.provider);
+    const nextModels = nextGroup?.models ?? [];
     const patch: Record<string, unknown> = { provider: normalized };
-    if (bot.model && !nextPresets.some((m) => m.id === bot.model)) {
+    if (bot.model && !nextModels.some((m) => m.id === bot.model)) {
       patch.model = null;
       modelDraft = '';
       customModelMode = false;
@@ -601,6 +624,9 @@
               value={bot.provider ?? ''}
               onchange={(e) => handleProviderChange(e.currentTarget.value)}
             >
+              {#if isLegacyProvider && bot.provider}
+                <option value={bot.provider}>{bot.provider} (legacy)</option>
+              {/if}
               {#each PROVIDER_OPTIONS as opt (opt.id)}
                 <option value={opt.id}>{opt.label}</option>
               {/each}
@@ -610,25 +636,39 @@
           <div class="card-row align-top">
             <div>
               <div class="row-title">Assigned model</div>
-              <div class="row-sub">Pick a curated model or enter a custom model ID</div>
+              <div class="row-sub">{modelSourceHint}</div>
             </div>
             <div class="model-controls">
-              <select
-                class="dark-sel"
-                value={modelSelectValue}
-                disabled={savingModel}
-                onchange={(e) => handleModelSelectChange(e.currentTarget.value)}
-              >
-                <option value="">
-                  {!bot.provider && store.settings.model
-                    ? `Default (${store.settings.model})`
-                    : 'Provider default'}
-                </option>
-                {#each availableModels as m (m.id)}
-                  <option value={m.id}>{m.label}</option>
-                {/each}
-                <option value="__custom__">Custom...</option>
-              </select>
+              <div class="dir-input-group">
+                <select
+                  class="dark-sel"
+                  value={modelSelectValue}
+                  disabled={savingModel}
+                  onchange={(e) => handleModelSelectChange(e.currentTarget.value)}
+                >
+                  <option value="">
+                    {providerGroup?.current_model_id
+                      ? `Default (${providerGroup.models.find((m) => m.id === providerGroup.current_model_id)?.name ?? providerGroup.current_model_id})`
+                      : 'Provider default'}
+                  </option>
+                  {#each availableModels as m (m.id)}
+                    <option value={m.id}>{m.name}</option>
+                  {/each}
+                  <option value="__custom__">
+                    {bot.model && !modelInList ? `Custom (${bot.model})` : 'Custom model ID...'}
+                  </option>
+                </select>
+                <button
+                  class="dir-pick-btn"
+                  type="button"
+                  title="Refresh live model list"
+                  aria-label="Refresh live model list"
+                  disabled={store.loadingProviderModels}
+                  onclick={() => store.loadProviderModels(true)}
+                >
+                  <RefreshCw size={14} class={store.loadingProviderModels ? 'spin' : ''} />
+                </button>
+              </div>
               {#if showCustomModelInput}
                 <input
                   class="dark-in selectable"
@@ -637,7 +677,7 @@
                   onkeydown={(e) => {
                     if (e.key === 'Enter') e.currentTarget.blur();
                   }}
-                  placeholder={bot.provider === 'antigravity' ? 'e.g. flash, pro' : 'e.g. claude-sonnet-4-6'}
+                  placeholder={bot.provider === 'antigravity' ? 'Enter ACP model ID' : 'Enter Anthropic model ID'}
                 />
               {/if}
             </div>

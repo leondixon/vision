@@ -289,6 +289,29 @@ export interface ComputerFileResponse {
   truncated: boolean;
 }
 
+export interface ProviderModelOption {
+  id: string;
+  name: string;
+  provider: string;
+  is_default?: boolean;
+}
+
+export interface ProviderModelsGroup {
+  provider: string;
+  available: boolean;
+  source: string;
+  current_model_id: string | null;
+  models: ProviderModelOption[];
+  error: string | null;
+}
+
+export interface IntegrationsModelsResponse {
+  antigravity: ProviderModelsGroup;
+  anthropic: ProviderModelsGroup;
+  claude_code: ProviderModelsGroup;
+  fetched_at: string;
+}
+
 export interface ComputerStateResponse {
   bot_id: string;
   status: string;

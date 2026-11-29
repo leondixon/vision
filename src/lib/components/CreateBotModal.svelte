@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { X, Lock, Users } from 'lucide-svelte';
+  import { X, Lock, Users, RefreshCw } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { BOT_SHAPES, BOT_SWATCHES } from '../colors';
   import {
     PROVIDER_OPTIONS,
     PERSONA_PRESETS,
     formatModelBadge,
-    getPresetsForProvider,
+    getModelsForProvider,
     type PersonaPreset,
     type PersonaPresetId
   } from '../models';
@@ -40,34 +40,39 @@
 
   const canCreate = $derived(name.trim().length > 0 && !creating);
   const isLocalRuntime = $derived(provider === 'claude_code' || provider === 'antigravity');
-  const availableModels = $derived(getPresetsForProvider(provider, store.settings.provider));
-  const modelInPresets = $derived(
+  const providerGroup = $derived(
+    getModelsForProvider(provider, store.providerModels, store.settings.provider)
+  );
+  const availableModels = $derived(providerGroup?.models ?? []);
+  const modelInList = $derived(
     model.trim().length > 0 && availableModels.some((m) => m.id === model.trim())
   );
   const showCustomModelInput = $derived(
-    customModelMode || (model.trim().length > 0 && !modelInPresets)
+    customModelMode || (model.trim().length > 0 && !modelInList)
   );
   const modelSelectValue = $derived(
-    showCustomModelInput ? '__custom__' : modelInPresets ? model.trim() : ''
+    showCustomModelInput ? '__custom__' : modelInList ? model.trim() : ''
   );
   const assignedBadge = $derived(
-    formatModelBadge({ provider: provider || null, model: model.trim() || null }, store.settings)
+    formatModelBadge(
+      { provider: provider || null, model: model.trim() || null },
+      store.settings,
+      store.providerModels
+    )
   );
-  const defaultModelHint = $derived(
-    !provider && store.settings.model ? store.settings.model : ''
-  );
+  const defaultModelHint = $derived.by(() => {
+    if (providerGroup?.current_model_id) {
+      return (
+        providerGroup.models.find((m) => m.id === providerGroup.current_model_id)?.name ??
+        providerGroup.current_model_id
+      );
+    }
+    return '';
+  });
   const modelPlaceholder = $derived(
-    provider === 'claude_code'
-      ? 'e.g. claude-sonnet-4-6'
-      : provider === 'antigravity'
-        ? 'e.g. flash, pro, flash_lite'
-        : provider === 'openai'
-          ? 'e.g. gpt-4.1, o3-mini'
-          : provider === 'xai'
-            ? 'e.g. grok-3'
-            : provider === 'ollama'
-              ? 'e.g. llama3.3, qwen2.5-coder:32b'
-              : 'e.g. claude-sonnet-4-6'
+    provider === 'antigravity'
+      ? 'Enter ACP model ID'
+      : 'Enter Anthropic model ID (e.g. opus, sonnet)'
   );
 
   function closeModal() {
@@ -97,8 +102,9 @@
 
   function handleProviderChange(nextProvider: string) {
     provider = nextProvider;
-    const nextPresets = getPresetsForProvider(nextProvider, store.settings.provider);
-    if (model.trim() && !nextPresets.some((m) => m.id === model.trim())) {
+    const nextGroup = getModelsForProvider(nextProvider, store.providerModels, store.settings.provider);
+    const nextModels = nextGroup?.models ?? [];
+    if (model.trim() && !nextModels.some((m) => m.id === model.trim())) {
       model = '';
       customModelMode = false;
     }
@@ -330,9 +336,21 @@
       <div class="engine-section">
         <div class="section-head-row">
           <span class="section-title">Assigned Model</span>
-          {#if assignedBadge}
-            <span class="model-badge kind-{assignedBadge.kind}">{assignedBadge.label}</span>
-          {/if}
+          <div style="display:flex;align-items:center;gap:6px;">
+            {#if assignedBadge}
+              <span class="model-badge kind-{assignedBadge.kind}">{assignedBadge.label}</span>
+            {/if}
+            <button
+              type="button"
+              class="close-btn"
+              title="Refresh live models"
+              aria-label="Refresh live models"
+              disabled={store.loadingProviderModels}
+              onclick={() => store.loadProviderModels(true)}
+            >
+              <RefreshCw size={13} />
+            </button>
+          </div>
         </div>
 
         <div class="two-col">
@@ -360,7 +378,7 @@
                 {defaultModelHint ? `Default (${defaultModelHint})` : 'Provider default'}
               </option>
               {#each availableModels as m (m.id)}
-                <option value={m.id}>{m.label}</option>
+                <option value={m.id}>{m.name}</option>
               {/each}
               <option value="__custom__">Custom model ID...</option>
             </select>

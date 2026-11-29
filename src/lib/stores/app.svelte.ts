@@ -7,6 +7,7 @@ import type {
   ComputerFileResponse,
   ComputerStateResponse,
   Connector,
+  IntegrationsModelsResponse,
   IntegrationsStatusResponse,
   LibraryResponse,
   MacAppStatus,
@@ -108,6 +109,8 @@ export class AppStore {
   createThreadOpen = $state(false);
   deleteThreadTarget = $state<Thread | null>(null);
   integrationStatus = $state<IntegrationsStatusResponse | null>(null);
+  providerModels = $state<IntegrationsModelsResponse | null>(null);
+  loadingProviderModels = $state(false);
   threadReplyTo = $state<ThreadMessage | null>(null);
   threadPendingAttachments = $state<Attachment[]>([]);
   summarizingThread = $state(false);
@@ -464,6 +467,7 @@ export class AppStore {
 
       this.loadHiddenBots().catch(() => {});
       this.loadMacStatus().catch(() => {});
+      this.loadProviderModels().catch(() => {});
 
       const savedUi = loadJsonStorage<PersistedUiState>(UI_STATE_STORAGE_KEY, {});
       const params = new URLSearchParams(window.location.search);
@@ -511,6 +515,18 @@ export class AppStore {
       this.integrationStatus = await api.getIntegrationsStatus();
     } catch {
       // keep previous status if backend unreachable
+    }
+    this.loadProviderModels(true).catch(() => {});
+  }
+
+  async loadProviderModels(refresh = false) {
+    this.loadingProviderModels = true;
+    try {
+      this.providerModels = await api.getIntegrationModels(refresh);
+    } catch {
+      // keep previous models if fetch fails
+    } finally {
+      this.loadingProviderModels = false;
     }
   }
 

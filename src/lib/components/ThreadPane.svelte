@@ -144,10 +144,10 @@
   ): ModelBadge | null {
     const bot = botId ? store.bots.find((b) => b.id === botId) : null;
     if (bot) {
-      return formatModelBadge(bot, store.settings);
+      return formatModelBadge(bot, store.settings, store.providerModels);
     }
     if (fallbackProvider) {
-      return formatModelBadge({ provider: fallbackProvider, model: null }, store.settings);
+      return formatModelBadge({ provider: fallbackProvider, model: null }, store.settings, store.providerModels);
     }
     return null;
   }

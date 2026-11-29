@@ -806,3 +806,30 @@ pub struct ComputerFileResponse {
     pub content: String,
     pub truncated: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderModelOption {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderModelsGroup {
+    pub provider: String,
+    pub available: bool,
+    pub source: String,
+    pub current_model_id: Option<String>,
+    pub models: Vec<ProviderModelOption>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrationsModelsResponse {
+    pub antigravity: ProviderModelsGroup,
+    pub anthropic: ProviderModelsGroup,
+    pub claude_code: ProviderModelsGroup,
+    pub fetched_at: String,
+}

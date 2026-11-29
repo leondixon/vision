@@ -34,7 +34,7 @@
       name: 'Tech Lead',
       category: 'Engineering',
       provider: null,
-      suggestedModel: 'claude-opus-4-6',
+      suggestedModel: null,
       shape: 'hexagon',
       color: '#f9670e',
       description: 'Owns system architecture, technical trade-offs, ADRs, and design reviews.',
@@ -52,7 +52,7 @@
       name: 'Builder',
       category: 'Engineering',
       provider: null,
-      suggestedModel: 'claude-sonnet-4-6',
+      suggestedModel: null,
       shape: 'flower',
       color: '#1884fc',
       description: 'Ships features end-to-end with clean code, tests, and fast pragmatic iterations.',
@@ -70,7 +70,7 @@
       name: 'QA Reviewer',
       category: 'Engineering',
       provider: null,
-      suggestedModel: 'gpt-4.1',
+      suggestedModel: null,
       shape: 'splat',
       color: '#14c370',
       description: 'Hunts for regressions, edge cases, race conditions, and missing test coverage.',
@@ -88,7 +88,7 @@
       name: 'Researcher',
       category: 'Research',
       provider: null,
-      suggestedModel: 'grok-3',
+      suggestedModel: null,
       shape: 'star',
       color: '#905afb',
       description: 'Synthesizes technical docs, benchmarks, and competitive product signals.',
@@ -106,7 +106,7 @@
       name: 'PR Reviewer',
       category: 'Engineering',
       provider: null,
-      suggestedModel: 'claude-sonnet-4-6',
+      suggestedModel: null,
       shape: 'triangle',
       color: '#f69412',
       description: 'Audits diffs for correctness, edge cases, security issues, and test coverage.',
@@ -124,7 +124,7 @@
       name: 'Incident Commander',
       category: 'Operations',
       provider: null,
-      suggestedModel: 'claude-opus-4-6',
+      suggestedModel: null,
       shape: 'bean',
       color: '#fc2c3e',
       description: 'Leads rapid triage, status updates, root-cause hypotheses, and postmortems.',
@@ -142,7 +142,7 @@
       name: 'Release Manager',
       category: 'Operations',
       provider: null,
-      suggestedModel: 'gpt-4o',
+      suggestedModel: null,
       shape: 'pentagon',
       color: '#13b8a3',
       description: 'Coordinates cut branches, changelogs, QA gates, and rollout verification.',
@@ -160,7 +160,7 @@
       name: 'macOS Assistant',
       category: 'macOS',
       provider: null,
-      suggestedModel: 'claude-haiku-4-5',
+      suggestedModel: null,
       shape: 'cloud',
       color: '#fb3499',
       description: 'Organizes Apple Notes, Calendar prep, Reminders, and Messages context.',
@@ -413,7 +413,7 @@
           {#each filteredTemplates as tpl (tpl.id)}
             {@const existingBot = installedByTemplateId.get(tpl.id)}
             {@const confirmingDup = confirmDuplicateId === tpl.id}
-            {@const modelBadge = formatModelBadge({ provider: tpl.provider, model: tpl.suggestedModel }, store.settings)}
+            {@const modelBadge = formatModelBadge({ provider: tpl.provider, model: tpl.suggestedModel }, store.settings, store.providerModels)}
             <div class="tpl-card" class:installed={Boolean(existingBot)}>
               <div class="tpl-top">
                 <BotAvatar shape={tpl.shape} color={tpl.color} size={40} />

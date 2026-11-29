@@ -27,7 +27,12 @@
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { api, getApiBase } from '../api';
-  import { ALL_QUICK_MODELS, formatModelBadge } from '../models';
+  import {
+    GLOBAL_PROVIDER_OPTIONS,
+    buildQuickModelOptions,
+    formatModelBadge,
+    getModelsForProvider
+  } from '../models';
   import { store } from '../stores/app.svelte';
   import type { Bot, VaultEntry } from '../types';
 
@@ -354,13 +359,29 @@
     store.settingsOpen = false;
   }
 
+  const quickModelOptions = $derived(buildQuickModelOptions(store.providerModels));
+  const quickModelGroups = $derived.by(() => {
+    const map = new Map<string, typeof quickModelOptions>();
+    for (const opt of quickModelOptions) {
+      const list = map.get(opt.group);
+      if (list) list.push(opt);
+      else map.set(opt.group, [opt]);
+    }
+    return Array.from(map.entries());
+  });
+  const antigravityLiveModels = $derived(store.providerModels?.antigravity?.models ?? []);
+  const globalProviderGroup = $derived(
+    getModelsForProvider(store.settings.provider, store.providerModels)
+  );
+  const globalProviderModels = $derived(globalProviderGroup?.models ?? []);
+
   function quickModelKey(provider: string | null | undefined, model: string | null | undefined): string {
     return `${provider ?? ''}::${model ?? ''}`;
   }
 
   function hasQuickModelMatch(bot: Bot): boolean {
     const key = quickModelKey(bot.provider, bot.model);
-    return ALL_QUICK_MODELS.some((q) => quickModelKey(q.provider, q.model) === key);
+    return quickModelOptions.some((q) => quickModelKey(q.provider, q.model) === key);
   }
 
   async function assignQuickModel(bot: Bot, key: string) {
@@ -666,16 +687,27 @@
       {:else if store.settingsTab === 'bots'}
         <div class="bots-header-row">
           <h2>Bots</h2>
-          <button
-            class="pill-btn primary create-bot-btn"
-            onclick={() => {
-              store.settingsOpen = false;
-              store.createBotOpen = true;
-            }}
-          >
-            <Plus size={14} />
-            <span>Create Bot</span>
-          </button>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <button
+              class="refresh-btn"
+              disabled={store.loadingProviderModels}
+              onclick={() => store.loadProviderModels(true)}
+              title="Refresh live models from Antigravity ACP & Anthropic"
+            >
+              <RefreshCw size={12} class={store.loadingProviderModels ? 'spin' : ''} />
+              <span>{store.loadingProviderModels ? 'Loading models...' : 'Refresh models'}</span>
+            </button>
+            <button
+              class="pill-btn primary create-bot-btn"
+              onclick={() => {
+                store.settingsOpen = false;
+                store.createBotOpen = true;
+              }}
+            >
+              <Plus size={14} />
+              <span>Create Bot</span>
+            </button>
+          </div>
         </div>
 
         <div class="bots-toolbar">
@@ -721,7 +753,7 @@
             </div>
           {:else}
             {#each filteredBots as b (b.id)}
-              {@const badge = formatModelBadge(b, store.settings)}
+              {@const badge = formatModelBadge(b, store.settings, store.providerModels)}
               {@const currentModelKey = quickModelKey(b.provider, b.model)}
               <div class="row bot-mgmt-row">
                 <div class="acct-left bot-mgmt-info">
@@ -760,8 +792,18 @@
                         {badge ? `${badge.label} (custom)` : 'Custom model'}
                       </option>
                     {/if}
-                    {#each ALL_QUICK_MODELS as q (quickModelKey(q.provider, q.model))}
-                      <option value={quickModelKey(q.provider, q.model)}>{q.label}</option>
+                    {#each quickModelGroups as [groupLabel, opts] (groupLabel)}
+                      {#if groupLabel === 'Default'}
+                        {#each opts as q (quickModelKey(q.provider, q.model))}
+                          <option value={quickModelKey(q.provider, q.model)}>{q.label}</option>
+                        {/each}
+                      {:else}
+                        <optgroup label={groupLabel}>
+                          {#each opts as q (quickModelKey(q.provider, q.model))}
+                            <option value={quickModelKey(q.provider, q.model)}>{q.label}</option>
+                          {/each}
+                        </optgroup>
+                      {/if}
                     {/each}
                   </select>
                   <button
@@ -996,15 +1038,35 @@
           {/if}
 
           <div class="row">
-            <span class="r-title">Model tier</span>
+            <div>
+              <div class="r-title">Default ACP model</div>
+              <div class="r-sub">
+                {#if store.loadingProviderModels}
+                  Fetching live models from Antigravity ACP...
+                {:else if antigravityLiveModels.length > 0}
+                  {antigravityLiveModels.length} live models from Antigravity ACP
+                {:else}
+                  Run `agy acp --login` and click Refresh to load live models
+                {/if}
+              </div>
+            </div>
             <select
               class="dark-sel"
               value={store.settings.antigravity_model}
               onchange={(e) => store.updateSettings({ antigravity_model: e.currentTarget.value })}
             >
-              <option value="flash">Flash</option>
-              <option value="pro">Pro</option>
-              <option value="flash_lite">Flash Lite</option>
+              {#if store.settings.antigravity_model && !antigravityLiveModels.some((m) => m.id === store.settings.antigravity_model)}
+                <option value={store.settings.antigravity_model}>
+                  {store.settings.antigravity_model}
+                </option>
+              {/if}
+              {#if antigravityLiveModels.length > 0}
+                {#each antigravityLiveModels as m (m.id)}
+                  <option value={m.id}>{m.name}</option>
+                {/each}
+              {:else}
+                <option value="">ACP Default</option>
+              {/if}
             </select>
           </div>
 
@@ -1037,27 +1099,44 @@
               value={store.settings.provider}
               onchange={(e) => handleProviderChange(e.currentTarget.value)}
             >
-              <option value="local_smart">Local Smart (No API key)</option>
-              <option value="claude_code">Claude Code (Local CLI)</option>
-              <option value="antigravity">Antigravity (Local Agent)</option>
-              <option value="anthropic">Anthropic (Claude API)</option>
-              <option value="xai">xAI (Grok API)</option>
-              <option value="openai">OpenAI Compatible</option>
-              <option value="ollama">Ollama (Local)</option>
+              {#if !GLOBAL_PROVIDER_OPTIONS.some((p) => p.id === store.settings.provider)}
+                <option value={store.settings.provider}>
+                  {store.settings.provider} (legacy)
+                </option>
+              {/if}
+              {#each GLOBAL_PROVIDER_OPTIONS as opt (opt.id)}
+                <option value={opt.id}>{opt.label}</option>
+              {/each}
             </select>
           </div>
 
           <div class="row">
-            <span class="r-title">Model</span>
-            <input
-              class="dark-in selectable"
-              value={store.settings.model}
-              onchange={(e) => store.updateSettings({ model: e.currentTarget.value })}
-              placeholder="e.g. claude-sonnet-4-6"
-            />
+            <span class="r-title">Default Model</span>
+            {#if globalProviderModels.length > 0}
+              <select
+                class="dark-sel"
+                value={store.settings.model}
+                onchange={(e) => store.updateSettings({ model: e.currentTarget.value })}
+              >
+                <option value="">Provider default</option>
+                {#if store.settings.model && !globalProviderModels.some((m) => m.id === store.settings.model)}
+                  <option value={store.settings.model}>{store.settings.model} (custom)</option>
+                {/if}
+                {#each globalProviderModels as m (m.id)}
+                  <option value={m.id}>{m.name}</option>
+                {/each}
+              </select>
+            {:else}
+              <input
+                class="dark-in selectable"
+                value={store.settings.model}
+                onchange={(e) => store.updateSettings({ model: e.currentTarget.value })}
+                placeholder="Provider default (optional)"
+              />
+            {/if}
           </div>
 
-          {#if ['anthropic', 'xai', 'openai'].includes(activeProvider)}
+          {#if activeProvider === 'anthropic'}
             <div class="row">
               <div>
                 <div class="r-title">API Key</div>

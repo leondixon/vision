@@ -481,7 +481,7 @@ impl Database {
                 0i64,
                 "One change on staging today: in a real browser...",
                 &t_qa_3,
-                "claude-sonnet-4-6",
+                None::<&str>,
             ),
             (
                 "bot-researcher",
@@ -493,7 +493,7 @@ impl Database {
                 0i64,
                 "Nothing from yesterday's benchmark run flagged...",
                 &t_research,
-                "grok-3",
+                None::<&str>,
             ),
         ];
 
@@ -619,7 +619,7 @@ impl Database {
         // Seed Chief of Staff, Tech Lead, and Builder personas
         conn.execute(
             "INSERT OR IGNORE INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, 0, 0, ?7, ?8, ?8, ?8, 'chief_of_staff', NULL, ?9, NULL)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, 0, 0, ?7, ?8, ?8, ?8, 'chief_of_staff', NULL, NULL, NULL)",
             params![
                 "bot-chief-of-staff",
                 "Chief of Staff",
@@ -628,8 +628,7 @@ impl Database {
                 "Orientates your work, breaks down initiatives, and spins up focused Slack-like threads with your personas.",
                 "You are the user's Chief of Staff. Orientate incoming work, break down initiatives, and spin up focused multi-bot threads with the right specialists.",
                 "Drop any initiative or messy task here and I'll spin up a focused thread with the right personas.",
-                t_cos,
-                "claude-opus-4-6"
+                t_cos
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -646,7 +645,7 @@ impl Database {
 
         conn.execute(
             "INSERT OR IGNORE INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, ?7, ?8, ?8, ?8, 'specialist', NULL, ?9, NULL)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, ?7, ?8, ?8, ?8, 'specialist', NULL, NULL, NULL)",
             params![
                 "bot-tech-lead",
                 "Tech Lead",
@@ -655,8 +654,7 @@ impl Database {
                 "Architecture, system design, trade-off analysis, and technical reviews.",
                 "You are Tech Lead, a principal systems architect specializing in architecture, system design, engineering trade-offs, and high-signal technical reviews.",
                 "Ready for architecture reviews, system design, and engineering trade-offs.",
-                t_lead,
-                "claude-opus-4-6"
+                t_lead
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -673,7 +671,7 @@ impl Database {
 
         conn.execute(
             "INSERT OR IGNORE INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, ?7, ?8, ?8, ?8, 'specialist', NULL, ?9, NULL)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, ?7, ?8, ?8, ?8, 'specialist', NULL, NULL, NULL)",
             params![
                 "bot-builder",
                 "Builder",
@@ -682,8 +680,7 @@ impl Database {
                 "Pragmatic full-stack implementation, debugging, refactoring, and shipping code.",
                 "You are Builder, a pragmatic full-stack software engineer focused on clean implementation, debugging, refactoring, and shipping reliable code.",
                 "Ready for full-stack implementation, debugging, refactoring, and shipping code.",
-                t_builder,
-                "claude-sonnet-4-6"
+                t_builder
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -912,7 +909,7 @@ impl Database {
                  system_prompt = 'You are Builder, a pragmatic full-stack software engineer focused on clean implementation, debugging, refactoring, and shipping reliable code.',
                  last_message_preview = 'Ready for full-stack implementation, debugging, refactoring, and shipping code.',
                  provider = NULL,
-                 model = 'claude-sonnet-4-6'
+                 model = NULL
              WHERE id = 'bot-claude-code' AND name = 'Claude Code'",
             [],
         )
@@ -925,7 +922,7 @@ impl Database {
                  system_prompt = 'You are Tech Lead, a principal systems architect specializing in architecture, system design, engineering trade-offs, and high-signal technical reviews.',
                  last_message_preview = 'Ready for architecture reviews, system design, and engineering trade-offs.',
                  provider = NULL,
-                 model = 'claude-opus-4-6'
+                 model = NULL
              WHERE id = 'bot-antigravity' AND name = 'Antigravity'",
             [],
         )
@@ -935,8 +932,7 @@ impl Database {
             "UPDATE bots
              SET name = 'QA Reviewer',
                  description = 'Audits diffs, hunts edge cases, writes tests, and verifies staging builds and regressions.',
-                 system_prompt = 'You are QA Reviewer, a meticulous quality engineer who audits diffs, hunts edge cases, writes targeted tests, and verifies staging deployments for regressions.',
-                 model = COALESCE(model, 'claude-sonnet-4-6')
+                 system_prompt = 'You are QA Reviewer, a meticulous quality engineer who audits diffs, hunts edge cases, writes targeted tests, and verifies staging deployments for regressions.'
              WHERE id = 'bot-qa-tester' AND name = 'QA Monitor'",
             [],
         )
@@ -946,17 +942,8 @@ impl Database {
             "UPDATE bots
              SET name = 'Researcher',
                  description = 'Runs deep technical research, benchmarks, competitive analysis, and crisp synthesis.',
-                 system_prompt = 'You are Researcher, a deep technical analyst specializing in benchmarks, competitive analysis, primary-source investigation, and concise synthesis.',
-                 model = COALESCE(model, 'grok-3')
+                 system_prompt = 'You are Researcher, a deep technical analyst specializing in benchmarks, competitive analysis, primary-source investigation, and concise synthesis.'
              WHERE id = 'bot-research-scout' AND name = 'Research Scout'",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
-
-        conn.execute(
-            "UPDATE bots
-             SET model = COALESCE(model, 'claude-opus-4-6')
-             WHERE id = 'bot-chief-of-staff' AND name = 'Chief of Staff'",
             [],
         )
         .map_err(|e| e.to_string())?;
@@ -3578,31 +3565,31 @@ mod tests {
                 && b.name == "Chief of Staff"
                 && b.role == "chief_of_staff"
                 && b.provider.is_none()
-                && b.model.as_deref() == Some("claude-opus-4-6")
+                && b.model.is_none()
         }));
         assert!(bots.iter().any(|b| {
             b.id == "bot-tech-lead"
                 && b.name == "Tech Lead"
                 && b.provider.is_none()
-                && b.model.as_deref() == Some("claude-opus-4-6")
+                && b.model.is_none()
         }));
         assert!(bots.iter().any(|b| {
             b.id == "bot-builder"
                 && b.name == "Builder"
                 && b.provider.is_none()
-                && b.model.as_deref() == Some("claude-sonnet-4-6")
+                && b.model.is_none()
         }));
         assert!(bots.iter().any(|b| {
             b.id == "bot-qa-reviewer"
                 && b.name == "QA Reviewer"
                 && b.provider.is_none()
-                && b.model.as_deref() == Some("claude-sonnet-4-6")
+                && b.model.is_none()
         }));
         assert!(bots.iter().any(|b| {
             b.id == "bot-researcher"
                 && b.name == "Researcher"
                 && b.provider.is_none()
-                && b.model.as_deref() == Some("grok-3")
+                && b.model.is_none()
         }));
 
         let created = db
@@ -4210,16 +4197,16 @@ mod tests {
         let builder = db.get_bot("bot-claude-code").unwrap().unwrap();
         assert_eq!(builder.name, "Builder");
         assert!(builder.provider.is_none());
-        assert_eq!(builder.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert!(builder.model.is_none());
 
         let tech_lead = db.get_bot("bot-antigravity").unwrap().unwrap();
         assert_eq!(tech_lead.name, "Tech Lead");
         assert!(tech_lead.provider.is_none());
-        assert_eq!(tech_lead.model.as_deref(), Some("claude-opus-4-6"));
+        assert!(tech_lead.model.is_none());
 
         let qa = db.get_bot("bot-qa-tester").unwrap().unwrap();
         assert_eq!(qa.name, "QA Reviewer");
-        assert_eq!(qa.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert!(qa.model.is_none());
 
         let cos_msgs = db.list_messages("bot-chief-of-staff").unwrap();
         assert!(cos_msgs[0].content.contains("@Tech Lead"));

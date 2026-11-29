@@ -1,12 +1,18 @@
-use crate::models::{AppSettings, IntegrationCheck, IntegrationsStatusResponse};
+use crate::models::{
+    AppSettings, IntegrationCheck, IntegrationsModelsResponse, IntegrationsStatusResponse,
+    ProviderModelOption, ProviderModelsGroup,
+};
+use chrono::Utc;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, RwLock};
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let trimmed = name.trim();
@@ -889,6 +895,16 @@ async fn stream_antigravity_acp(
                     .find(|id| id.eq_ignore_ascii_case(desired_model))
                     .or_else(|| {
                         arr.iter()
+                            .find(|item| {
+                                item.get("name")
+                                    .and_then(|n| n.as_str())
+                                    .map(|n| n.eq_ignore_ascii_case(desired_model))
+                                    .unwrap_or(false)
+                            })
+                            .and_then(|item| item.get("modelId").and_then(|id| id.as_str()))
+                    })
+                    .or_else(|| {
+                        arr.iter()
                             .filter_map(|item| item.get("modelId").and_then(|id| id.as_str()))
                             .find(|id| id.to_lowercase().contains(&desired_lower))
                     })
@@ -1713,19 +1729,40 @@ pub async fn stream_antigravity(
 // Anthropic API Integration Check
 // ============================================================================
 
-async fn check_anthropic_at_base(settings: &AppSettings, base_url: &str) -> IntegrationCheck {
-    let (key, source) = if settings.provider == "anthropic" && !settings.api_key.trim().is_empty() {
-        (settings.api_key.trim().to_string(), "Settings")
-    } else if let Ok(env_key) = env::var("ANTHROPIC_API_KEY") {
-        let trimmed = env_key.trim().to_string();
+fn resolve_anthropic_api_key(settings: &AppSettings) -> (String, &'static str) {
+    if let Some(k) = settings.provider_keys.get("anthropic") {
+        let trimmed = k.trim();
         if !trimmed.is_empty() {
-            (trimmed, "ANTHROPIC_API_KEY")
-        } else {
-            (String::new(), "")
+            return (trimmed.to_string(), "Settings");
         }
-    } else {
-        (String::new(), "")
-    };
+    }
+    if settings.provider == "anthropic" && !settings.api_key.trim().is_empty() {
+        return (settings.api_key.trim().to_string(), "Settings");
+    }
+    if let Ok(env_key) = env::var("ANTHROPIC_API_KEY") {
+        let trimmed = env_key.trim();
+        if !trimmed.is_empty() {
+            return (trimmed.to_string(), "ANTHROPIC_API_KEY");
+        }
+    }
+    (String::new(), "")
+}
+
+fn resolve_anthropic_base_url(settings: &AppSettings) -> String {
+    if let Some(u) = settings.provider_base_urls.get("anthropic") {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if settings.provider == "anthropic" && !settings.base_url.trim().is_empty() {
+        return settings.base_url.trim().to_string();
+    }
+    "https://api.anthropic.com".to_string()
+}
+
+async fn check_anthropic_at_base(settings: &AppSettings, base_url: &str) -> IntegrationCheck {
+    let (key, source) = resolve_anthropic_api_key(settings);
 
     if key.is_empty() {
         return IntegrationCheck {
@@ -1834,12 +1871,468 @@ async fn check_anthropic_at_base(settings: &AppSettings, base_url: &str) -> Inte
 }
 
 pub async fn check_anthropic(settings: &AppSettings) -> IntegrationCheck {
-    let base = if settings.provider == "anthropic" && !settings.base_url.trim().is_empty() {
-        settings.base_url.trim()
-    } else {
-        "https://api.anthropic.com"
+    let base = resolve_anthropic_base_url(settings);
+    check_anthropic_at_base(settings, &base).await
+}
+
+// ============================================================================
+// Live Model Discovery (Antigravity ACP + Anthropic API + Claude Code CLI)
+// ============================================================================
+
+const MODELS_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn models_cache() -> &'static RwLock<Option<(Instant, IntegrationsModelsResponse)>> {
+    static CACHE: OnceLock<RwLock<Option<(Instant, IntegrationsModelsResponse)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+fn parse_acp_models_from_session_result(
+    session_resp: &Value,
+) -> (Option<String>, Vec<ProviderModelOption>) {
+    let models_obj = session_resp.get("result").and_then(|r| r.get("models"));
+    let current_model_id = models_obj
+        .and_then(|m| m.get("currentModelId"))
+        .and_then(|s| s.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = models_obj
+        .and_then(|m| m.get("availableModels"))
+        .and_then(|a| a.as_array())
+    {
+        for item in arr {
+            let id = match item.get("modelId").and_then(|v| v.as_str()) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => continue,
+            };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| id.clone());
+            let is_default = current_model_id
+                .as_deref()
+                .map(|cur| cur.eq_ignore_ascii_case(&id))
+                .unwrap_or(false);
+            out.push(ProviderModelOption {
+                id,
+                name,
+                provider: "antigravity".to_string(),
+                is_default,
+            });
+        }
+    }
+    (current_model_id, out)
+}
+
+fn parse_anthropic_models_payload(payload: &Value) -> Vec<ProviderModelOption> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = payload.get("data").and_then(|d| d.as_array()) {
+        for (idx, item) in arr.iter().enumerate() {
+            let id = match item.get("id").and_then(|v| v.as_str()) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => continue,
+            };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let name = item
+                .get("display_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| id.clone());
+            out.push(ProviderModelOption {
+                id,
+                name,
+                provider: "anthropic".to_string(),
+                is_default: idx == 0,
+            });
+        }
+    }
+    out
+}
+
+pub async fn list_antigravity_acp_models(settings: &AppSettings) -> ProviderModelsGroup {
+    let bin = match resolve_antigravity_cli(settings) {
+        Some(b) => b,
+        None => {
+            return ProviderModelsGroup {
+                provider: "antigravity".to_string(),
+                available: false,
+                source: "unavailable".to_string(),
+                current_model_id: None,
+                models: vec![],
+                error: Some(
+                    "Antigravity CLI (`agy`) not found in PATH. Install `agy` to pull live ACP models."
+                        .to_string(),
+                ),
+            };
+        }
     };
-    check_anthropic_at_base(settings, base).await
+
+    let cwd_str = env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".".to_string());
+
+    let mut child = match Command::new(&bin)
+        .arg("acp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ProviderModelsGroup {
+                provider: "antigravity".to_string(),
+                available: false,
+                source: "unavailable".to_string(),
+                current_model_id: None,
+                models: vec![],
+                error: Some(format!("Failed to launch `agy acp`: {e}")),
+            };
+        }
+    };
+
+    let mut stdin = match child.stdin.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill().await;
+            return ProviderModelsGroup {
+                provider: "antigravity".to_string(),
+                available: false,
+                source: "unavailable".to_string(),
+                current_model_id: None,
+                models: vec![],
+                error: Some("Failed to open `agy acp` stdin".to_string()),
+            };
+        }
+    };
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            let _ = child.kill().await;
+            return ProviderModelsGroup {
+                provider: "antigravity".to_string(),
+                available: false,
+                source: "unavailable".to_string(),
+                current_model_id: None,
+                models: vec![],
+                error: Some("Failed to open `agy acp` stdout".to_string()),
+            };
+        }
+    };
+
+    let mut lines = BufReader::new(stdout).lines();
+
+    let init_ok = send_jsonrpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false
+                },
+                "clientInfo": { "name": "clankers", "version": "1.0.0" }
+            }
+        }),
+    )
+    .await;
+
+    if let Err(e) = init_ok {
+        let _ = child.kill().await;
+        return ProviderModelsGroup {
+            provider: "antigravity".to_string(),
+            available: false,
+            source: "unavailable".to_string(),
+            current_model_id: None,
+            models: vec![],
+            error: Some(format!("ACP initialize write failed: {e}")),
+        };
+    }
+
+    match read_acp_response(&mut lines, 1, Duration::from_secs(10)).await {
+        Ok(resp) if resp.get("error").is_none() => {}
+        Ok(resp) => {
+            let msg = resp
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("ACP initialize failed");
+            let _ = child.kill().await;
+            return ProviderModelsGroup {
+                provider: "antigravity".to_string(),
+                available: false,
+                source: "unavailable".to_string(),
+                current_model_id: None,
+                models: vec![],
+                error: Some(format!("ACP initialize failed: {msg}")),
+            };
+        }
+        Err(e) => {
+            let _ = child.kill().await;
+            return ProviderModelsGroup {
+                provider: "antigravity".to_string(),
+                available: false,
+                source: "unavailable".to_string(),
+                current_model_id: None,
+                models: vec![],
+                error: Some(e),
+            };
+        }
+    }
+
+    if let Err(e) = send_jsonrpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd_str,
+                "mcpServers": []
+            }
+        }),
+    )
+    .await
+    {
+        let _ = child.kill().await;
+        return ProviderModelsGroup {
+            provider: "antigravity".to_string(),
+            available: false,
+            source: "unavailable".to_string(),
+            current_model_id: None,
+            models: vec![],
+            error: Some(format!("ACP session/new write failed: {e}")),
+        };
+    }
+
+    let session_resp = read_acp_response(&mut lines, 2, Duration::from_secs(15)).await;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    match session_resp {
+        Ok(resp) => {
+            if let Some(err) = resp.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("ACP session/new failed");
+                return ProviderModelsGroup {
+                    provider: "antigravity".to_string(),
+                    available: false,
+                    source: "unavailable".to_string(),
+                    current_model_id: None,
+                    models: vec![],
+                    error: Some(format!(
+                        "ACP session/new failed: {msg}. Ensure you are signed in via `agy acp --login`."
+                    )),
+                };
+            }
+            let (current_model_id, models) = parse_acp_models_from_session_result(&resp);
+            ProviderModelsGroup {
+                provider: "antigravity".to_string(),
+                available: true,
+                source: "acp".to_string(),
+                current_model_id,
+                models,
+                error: None,
+            }
+        }
+        Err(e) => ProviderModelsGroup {
+            provider: "antigravity".to_string(),
+            available: false,
+            source: "unavailable".to_string(),
+            current_model_id: None,
+            models: vec![],
+            error: Some(e),
+        },
+    }
+}
+
+pub async fn list_anthropic_api_models(settings: &AppSettings) -> ProviderModelsGroup {
+    let (key, _source) = resolve_anthropic_api_key(settings);
+    if key.is_empty() {
+        return ProviderModelsGroup {
+            provider: "anthropic".to_string(),
+            available: false,
+            source: "no_key".to_string(),
+            current_model_id: None,
+            models: vec![],
+            error: Some(
+                "Add an Anthropic API key in Settings to load Anthropic API models, or use Anthropic (Claude Code)."
+                    .to_string(),
+            ),
+        };
+    }
+
+    let base = resolve_anthropic_base_url(settings);
+    let trimmed_base = base.trim().trim_end_matches('/');
+    let url = if trimmed_base.ends_with("/v1") {
+        format!("{}/models?limit=100", trimmed_base)
+    } else {
+        format!("{}/v1/models?limit=100", trimmed_base)
+    };
+
+    let client = reqwest::Client::new();
+    match client
+        .get(&url)
+        .header("x-api-key", &key)
+        .header("anthropic-version", "2023-06-01")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(payload) => {
+                let models = parse_anthropic_models_payload(&payload);
+                let current_model_id = models.first().map(|m| m.id.clone());
+                ProviderModelsGroup {
+                    provider: "anthropic".to_string(),
+                    available: true,
+                    source: "anthropic_api".to_string(),
+                    current_model_id,
+                    models,
+                    error: None,
+                }
+            }
+            Err(e) => ProviderModelsGroup {
+                provider: "anthropic".to_string(),
+                available: false,
+                source: "anthropic_api".to_string(),
+                current_model_id: None,
+                models: vec![],
+                error: Some(format!("Failed to parse Anthropic /v1/models response: {e}")),
+            },
+        },
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            ProviderModelsGroup {
+                provider: "anthropic".to_string(),
+                available: false,
+                source: "anthropic_api".to_string(),
+                current_model_id: None,
+                models: vec![],
+                error: Some(format!(
+                    "Anthropic /v1/models returned HTTP {}: {}",
+                    status,
+                    body.trim().chars().take(160).collect::<String>()
+                )),
+            }
+        }
+        Err(e) => ProviderModelsGroup {
+            provider: "anthropic".to_string(),
+            available: false,
+            source: "anthropic_api".to_string(),
+            current_model_id: None,
+            models: vec![],
+            error: Some(format!("Anthropic /v1/models request failed: {e}")),
+        },
+    }
+}
+
+pub async fn list_claude_code_models(
+    settings: &AppSettings,
+    anthropic_api_models: &[ProviderModelOption],
+) -> ProviderModelsGroup {
+    let check = check_claude_code(settings).await;
+    if !check.available {
+        return ProviderModelsGroup {
+            provider: "claude_code".to_string(),
+            available: false,
+            source: "unavailable".to_string(),
+            current_model_id: None,
+            models: vec![],
+            error: Some(check.detail),
+        };
+    }
+
+    let mut models = vec![
+        ProviderModelOption {
+            id: "opus".to_string(),
+            name: "Claude Opus (Latest)".to_string(),
+            provider: "claude_code".to_string(),
+            is_default: false,
+        },
+        ProviderModelOption {
+            id: "sonnet".to_string(),
+            name: "Claude Sonnet (Latest)".to_string(),
+            provider: "claude_code".to_string(),
+            is_default: true,
+        },
+        ProviderModelOption {
+            id: "haiku".to_string(),
+            name: "Claude Haiku (Latest)".to_string(),
+            provider: "claude_code".to_string(),
+            is_default: false,
+        },
+    ];
+
+    let mut seen: HashSet<String> = models.iter().map(|m| m.id.clone()).collect();
+    for m in anthropic_api_models {
+        if seen.insert(m.id.clone()) {
+            models.push(ProviderModelOption {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                provider: "claude_code".to_string(),
+                is_default: false,
+            });
+        }
+    }
+
+    ProviderModelsGroup {
+        provider: "claude_code".to_string(),
+        available: true,
+        source: "claude_cli".to_string(),
+        current_model_id: Some("sonnet".to_string()),
+        models,
+        error: None,
+    }
+}
+
+pub async fn fetch_all_integration_models(
+    settings: &AppSettings,
+    force_refresh: bool,
+) -> IntegrationsModelsResponse {
+    if !force_refresh {
+        let guard = models_cache().read().await;
+        if let Some((ts, cached)) = guard.as_ref() {
+            if ts.elapsed() < MODELS_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let (antigravity, anthropic) = tokio::join!(
+        list_antigravity_acp_models(settings),
+        list_anthropic_api_models(settings),
+    );
+    let claude_code = list_claude_code_models(settings, &anthropic.models).await;
+
+    let res = IntegrationsModelsResponse {
+        antigravity,
+        anthropic,
+        claude_code,
+        fetched_at: Utc::now().to_rfc3339(),
+    };
+
+    let mut guard = models_cache().write().await;
+    *guard = Some((Instant::now(), res.clone()));
+    res
 }
 
 pub async fn check_all_integrations(settings: &AppSettings) -> IntegrationsStatusResponse {
@@ -2211,5 +2704,49 @@ for raw in sys.stdin:
         assert_eq!(full, "Hello from Antigravity ACP!");
 
         let _ = std::fs::remove_file(&script_path);
+    }
+
+    #[test]
+    fn test_parse_acp_models_from_session_result() {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "sessionId": "sess_1",
+                "models": {
+                    "currentModelId": "gemini-4-neon-high",
+                    "availableModels": [
+                        { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
+                        { "modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)" },
+                        { "modelId": "gemini-4-neon-high", "name": "Duplicate ignored" }
+                    ]
+                }
+            }
+        });
+        let (current, models) = parse_acp_models_from_session_result(&payload);
+        assert_eq!(current.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "gemini-4-neon-high");
+        assert_eq!(models[0].name, "Gemini 4 Neon (High)");
+        assert!(models[0].is_default);
+        assert_eq!(models[1].id, "claude-opus-5-5-high");
+        assert!(!models[1].is_default);
+    }
+
+    #[test]
+    fn test_parse_anthropic_models_payload() {
+        let payload = json!({
+            "data": [
+                { "id": "claude-opus-5-5-20260901", "display_name": "Claude Opus 5.5" },
+                { "id": "claude-sonnet-5-5-20260901", "display_name": "Claude Sonnet 5.5" }
+            ]
+        });
+        let models = parse_anthropic_models_payload(&payload);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "claude-opus-5-5-20260901");
+        assert_eq!(models[0].name, "Claude Opus 5.5");
+        assert!(models[0].is_default);
+        assert_eq!(models[1].id, "claude-sonnet-5-5-20260901");
+        assert!(!models[1].is_default);
     }
 }

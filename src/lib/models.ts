@@ -1,20 +1,20 @@
-import type { BotShape } from './types';
+import type {
+  BotShape,
+  IntegrationsModelsResponse,
+  ProviderModelOption,
+  ProviderModelsGroup
+} from './types';
 
 export interface ProviderOption {
   id: string;
   label: string;
 }
 
-export interface ModelPreset {
-  id: string;
-  label: string;
-  hint?: string;
-}
-
 export interface QuickModelOption {
   provider: string | null;
   model: string | null;
   label: string;
+  group: string;
 }
 
 export type PersonaPresetId =
@@ -39,9 +39,6 @@ export interface PersonaPreset {
 
 export type ModelBadgeKind =
   | 'anthropic'
-  | 'openai'
-  | 'xai'
-  | 'ollama'
   | 'claude'
   | 'agy'
   | 'default';
@@ -53,65 +50,15 @@ export interface ModelBadge {
 
 export const PROVIDER_OPTIONS: ProviderOption[] = [
   { id: '', label: 'Inherit global default' },
-  { id: 'anthropic', label: 'Anthropic' },
-  { id: 'openai', label: 'OpenAI' },
-  { id: 'xai', label: 'xAI' },
-  { id: 'ollama', label: 'Ollama Local' },
-  { id: 'claude_code', label: 'Claude Code CLI' },
-  { id: 'antigravity', label: 'Antigravity Agent' },
-  { id: 'local_smart', label: 'Local Demo' }
+  { id: 'antigravity', label: 'Antigravity (ACP)' },
+  { id: 'claude_code', label: 'Anthropic (Claude Code)' },
+  { id: 'anthropic', label: 'Anthropic (API)' }
 ];
 
-export const MODEL_PRESETS: Record<string, ModelPreset[]> = {
-  anthropic: [
-    { id: 'claude-opus-4-6', label: 'Claude Opus 4.6', hint: 'Deep reasoning & architecture' },
-    { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', hint: 'Balanced coding & analysis' },
-    { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', hint: 'Fast & lightweight' }
-  ],
-  openai: [
-    { id: 'gpt-4.1', label: 'GPT-4.1', hint: 'Coding & instruction following' },
-    { id: 'gpt-4o', label: 'GPT-4o', hint: 'Fast multimodal flagship' },
-    { id: 'o3-mini', label: 'o3-mini', hint: 'Reasoning & verification' }
-  ],
-  xai: [
-    { id: 'grok-3', label: 'Grok 3', hint: 'Flagship reasoning & research' },
-    { id: 'grok-3-mini', label: 'Grok 3 Mini', hint: 'Fast & concise' }
-  ],
-  ollama: [
-    { id: 'llama3.3', label: 'Llama 3.3', hint: 'General local model' },
-    { id: 'qwen2.5-coder:32b', label: 'Qwen 2.5 Coder 32B', hint: 'Local coding specialist' },
-    { id: 'deepseek-r1', label: 'DeepSeek R1', hint: 'Local reasoning' }
-  ],
-  claude_code: [
-    { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6', hint: 'Default Claude CLI model' },
-    { id: 'claude-opus-4-6', label: 'Opus 4.6', hint: 'Heavy-duty Claude CLI model' }
-  ],
-  antigravity: [
-    { id: 'pro', label: 'Gemini Pro', hint: 'Deep planning & coding' },
-    { id: 'flash', label: 'Gemini Flash', hint: 'Fast agentic execution' },
-    { id: 'flash_lite', label: 'Gemini Flash Lite', hint: 'Lightweight tasks' }
-  ]
-};
-
-export const ALL_QUICK_MODELS: QuickModelOption[] = [
-  { provider: null, model: null, label: 'Inherit global default' },
-  { provider: 'anthropic', model: 'claude-opus-4-6', label: 'Anthropic · Opus 4.6' },
-  { provider: 'anthropic', model: 'claude-sonnet-4-6', label: 'Anthropic · Sonnet 4.6' },
-  { provider: 'anthropic', model: 'claude-haiku-4-5', label: 'Anthropic · Haiku 4.5' },
-  { provider: 'openai', model: 'gpt-4.1', label: 'OpenAI · GPT-4.1' },
-  { provider: 'openai', model: 'gpt-4o', label: 'OpenAI · GPT-4o' },
-  { provider: 'openai', model: 'o3-mini', label: 'OpenAI · o3-mini' },
-  { provider: 'xai', model: 'grok-3', label: 'xAI · Grok 3' },
-  { provider: 'xai', model: 'grok-3-mini', label: 'xAI · Grok 3 Mini' },
-  { provider: 'ollama', model: 'llama3.3', label: 'Ollama · Llama 3.3' },
-  { provider: 'ollama', model: 'qwen2.5-coder:32b', label: 'Ollama · Qwen 2.5 Coder 32B' },
-  { provider: 'ollama', model: 'deepseek-r1', label: 'Ollama · DeepSeek R1' },
-  { provider: 'claude_code', model: 'claude-sonnet-4-6', label: 'Claude CLI · Sonnet 4.6' },
-  { provider: 'claude_code', model: 'claude-opus-4-6', label: 'Claude CLI · Opus 4.6' },
-  { provider: 'antigravity', model: 'pro', label: 'Antigravity · Gemini Pro' },
-  { provider: 'antigravity', model: 'flash', label: 'Antigravity · Gemini Flash' },
-  { provider: 'antigravity', model: 'flash_lite', label: 'Antigravity · Gemini Flash Lite' },
-  { provider: 'local_smart', model: 'local-smart', label: 'Local Demo' }
+export const GLOBAL_PROVIDER_OPTIONS: ProviderOption[] = [
+  { id: 'antigravity', label: 'Antigravity (ACP)' },
+  { id: 'claude_code', label: 'Anthropic (Claude Code)' },
+  { id: 'anthropic', label: 'Anthropic (API)' }
 ];
 
 export const PERSONA_PRESETS: PersonaPreset[] = [
@@ -130,74 +77,137 @@ export const PERSONA_PRESETS: PersonaPreset[] = [
     id: 'tech_lead',
     label: 'Tech Lead',
     name: 'Tech Lead',
-    shape: 'hexagon',
-    color: '#f9670e',
+    shape: 'flower',
+    color: '#1884fc',
     role: 'specialist',
     description: 'Owns system architecture, technical trade-offs, and design reviews.',
     system_prompt:
       'You are a pragmatic Tech Lead. Evaluate architectures with clear trade-offs, failure modes, and crisp implementation plans. Push for simplicity and maintainability.',
-    suggestedModel: 'claude-opus-4-6'
+    suggestedModel: null
   },
   {
     id: 'builder',
     label: 'Builder',
     name: 'Builder',
-    shape: 'flower',
-    color: '#1884fc',
+    shape: 'hexagon',
+    color: '#f9670e',
     role: 'specialist',
     description: 'Ships features end-to-end with clean code, tests, and fast iterations.',
     system_prompt:
       'You are a fast, thorough software Builder. Turn specs into clean, well-tested code, keep diffs focused, and call out any assumptions or edge cases.',
-    suggestedModel: 'claude-sonnet-4-6'
+    suggestedModel: null
   },
   {
     id: 'qa_reviewer',
     label: 'QA Reviewer',
     name: 'QA Reviewer',
-    shape: 'splat',
-    color: '#14c370',
+    shape: 'square',
+    color: '#fc2c3e',
     role: 'specialist',
     description: 'Audits diffs for regressions, edge cases, security risks, and test gaps.',
     system_prompt:
       'You are a detail-oriented QA Reviewer. Hunt for bugs, edge cases, race conditions, security flaws, and missing test coverage. Give concise, actionable findings.',
-    suggestedModel: 'gpt-4.1'
+    suggestedModel: null
   },
   {
     id: 'researcher',
     label: 'Researcher',
     name: 'Researcher',
     shape: 'star',
-    color: '#905afb',
+    color: '#13b8a3',
     role: 'specialist',
     description: 'Synthesizes technical docs, benchmarks, and competitive landscape.',
     system_prompt:
       'You are a sharp technical Researcher. Synthesize information into structured briefs with concrete evidence, comparisons, and clear recommendations.',
-    suggestedModel: 'grok-3'
+    suggestedModel: null
   },
   {
     id: 'chief_of_staff',
     label: 'Chief of Staff',
     name: 'Chief of Staff',
-    shape: 'circle',
-    color: '#13b8a3',
+    shape: 'star',
+    color: '#f69412',
     role: 'chief_of_staff',
     description: 'Coordinates priorities, delegates to specialists, and keeps threads aligned.',
     system_prompt:
       'You are a Chief of Staff. Orient work, break ambiguous goals into clear tasks, coordinate specialist personas, and keep summaries crisp and decision-oriented.',
-    suggestedModel: 'claude-sonnet-4-6'
+    suggestedModel: null
   }
 ];
+
+export function getModelsForProvider(
+  provider: string | null | undefined,
+  liveModels: IntegrationsModelsResponse | null,
+  globalProvider?: string | null
+): ProviderModelsGroup | null {
+  if (!liveModels) return null;
+  const key = (provider || globalProvider || '').trim().toLowerCase();
+  if (key === 'antigravity') return liveModels.antigravity;
+  if (key === 'anthropic') return liveModels.anthropic;
+  if (key === 'claude_code') return liveModels.claude_code;
+  return null;
+}
+
+export function buildQuickModelOptions(
+  liveModels: IntegrationsModelsResponse | null
+): QuickModelOption[] {
+  const out: QuickModelOption[] = [
+    { provider: null, model: null, label: 'Inherit global default', group: 'Default' }
+  ];
+
+  if (liveModels?.antigravity?.models?.length) {
+    for (const m of liveModels.antigravity.models) {
+      out.push({
+        provider: 'antigravity',
+        model: m.id,
+        label: m.name,
+        group: 'Antigravity (ACP)'
+      });
+    }
+  } else {
+    out.push({
+      provider: 'antigravity',
+      model: null,
+      label: 'Antigravity (Default)',
+      group: 'Antigravity (ACP)'
+    });
+  }
+
+  if (liveModels?.claude_code?.models?.length) {
+    for (const m of liveModels.claude_code.models) {
+      out.push({
+        provider: 'claude_code',
+        model: m.id,
+        label: m.name,
+        group: 'Anthropic (Claude Code)'
+      });
+    }
+  } else {
+    out.push(
+      { provider: 'claude_code', model: 'opus', label: 'Claude Opus (Latest)', group: 'Anthropic (Claude Code)' },
+      { provider: 'claude_code', model: 'sonnet', label: 'Claude Sonnet (Latest)', group: 'Anthropic (Claude Code)' },
+      { provider: 'claude_code', model: 'haiku', label: 'Claude Haiku (Latest)', group: 'Anthropic (Claude Code)' }
+    );
+  }
+
+  if (liveModels?.anthropic?.models?.length) {
+    for (const m of liveModels.anthropic.models) {
+      out.push({
+        provider: 'anthropic',
+        model: m.id,
+        label: m.name,
+        group: 'Anthropic (API)'
+      });
+    }
+  }
+
+  return out;
+}
 
 function providerToKind(provider: string): ModelBadgeKind {
   switch (provider) {
     case 'anthropic':
       return 'anthropic';
-    case 'openai':
-      return 'openai';
-    case 'xai':
-      return 'xai';
-    case 'ollama':
-      return 'ollama';
     case 'claude_code':
       return 'claude';
     case 'antigravity':
@@ -207,14 +217,38 @@ function providerToKind(provider: string): ModelBadgeKind {
   }
 }
 
-function shortenCustomModel(model: string): string {
-  const leaf = model.includes('/') ? model.slice(model.lastIndexOf('/') + 1) : model;
-  return leaf.length > 20 ? `${leaf.slice(0, 19)}…` : leaf;
+function shortenModelLabel(label: string): string {
+  const leaf = label.includes('/') ? label.slice(label.lastIndexOf('/') + 1) : label;
+  return leaf.length > 24 ? `${leaf.slice(0, 23)}…` : leaf;
+}
+
+function findLiveModelOption(
+  modelId: string,
+  provider: string,
+  liveModels?: IntegrationsModelsResponse | null
+): ProviderModelOption | null {
+  if (!liveModels || !modelId) return null;
+  const groups: ProviderModelsGroup[] =
+    provider === 'antigravity'
+      ? [liveModels.antigravity]
+      : provider === 'claude_code'
+        ? [liveModels.claude_code, liveModels.anthropic]
+        : provider === 'anthropic'
+          ? [liveModels.anthropic, liveModels.claude_code]
+          : [liveModels.antigravity, liveModels.claude_code, liveModels.anthropic];
+
+  const lower = modelId.toLowerCase();
+  for (const g of groups) {
+    const match = g.models.find((m) => m.id.toLowerCase() === lower);
+    if (match) return match;
+  }
+  return null;
 }
 
 export function formatModelBadge(
   bot: { provider?: string | null; model?: string | null },
-  settings?: { provider?: string; model?: string }
+  settings?: { provider?: string; model?: string },
+  liveModels?: IntegrationsModelsResponse | null
 ): ModelBadge | null {
   const explicitProvider = (bot.provider || '').trim().toLowerCase();
   const effectiveProvider = explicitProvider || (settings?.provider || '').trim().toLowerCase();
@@ -224,85 +258,48 @@ export function formatModelBadge(
   ).trim();
   const m = rawModel.toLowerCase();
 
-  if (explicitProvider === 'claude_code' || (!rawModel && effectiveProvider === 'claude_code')) {
-    if (!m) return { label: 'Claude CLI', kind: 'claude' };
-    if (m.includes('opus-4-6') || m.includes('opus-4.6')) {
-      return { label: 'Claude CLI · Opus 4.6', kind: 'claude' };
-    }
-    if (m.includes('sonnet-4-6') || m.includes('sonnet-4.6')) {
-      return { label: 'Claude CLI · Sonnet 4.6', kind: 'claude' };
-    }
-    return { label: `Claude CLI · ${shortenCustomModel(rawModel)}`, kind: 'claude' };
-  }
-
-  if (explicitProvider === 'antigravity' || (!rawModel && effectiveProvider === 'antigravity')) {
-    if (!m) return { label: 'Antigravity', kind: 'agy' };
-    if (m === 'pro' || m.includes('gemini-pro')) return { label: 'Agy Pro', kind: 'agy' };
-    if (m === 'flash_lite' || m === 'flash-lite') return { label: 'Agy Lite', kind: 'agy' };
-    if (m === 'flash' || m.includes('gemini-flash')) return { label: 'Agy Flash', kind: 'agy' };
-    return { label: `Agy ${shortenCustomModel(rawModel)}`, kind: 'agy' };
-  }
-
-  if (m) {
-    if (m === 'claude-opus-4-6' || m.includes('opus-4-6') || m.includes('opus-4.6')) {
-      return { label: 'Opus 4.6', kind: 'anthropic' };
-    }
-    if (m === 'claude-sonnet-4-6' || m.includes('sonnet-4-6') || m.includes('sonnet-4.6')) {
-      return { label: 'Sonnet 4.6', kind: 'anthropic' };
-    }
-    if (m === 'claude-haiku-4-5' || m.includes('haiku-4-5') || m.includes('haiku-4.5')) {
-      return { label: 'Haiku 4.5', kind: 'anthropic' };
-    }
-    if (m.startsWith('claude')) {
-      return { label: shortenCustomModel(rawModel), kind: 'anthropic' };
+  if (rawModel) {
+    const live = findLiveModelOption(rawModel, effectiveProvider, liveModels);
+    if (live) {
+      return {
+        label: shortenModelLabel(live.name),
+        kind: providerToKind(explicitProvider || live.provider || effectiveProvider)
+      };
     }
 
-    if (m === 'gpt-4.1') return { label: 'GPT-4.1', kind: 'openai' };
-    if (m === 'gpt-4o-mini') return { label: 'GPT-4o Mini', kind: 'openai' };
-    if (m === 'gpt-4o') return { label: 'GPT-4o', kind: 'openai' };
-    if (m === 'o3-mini') return { label: 'o3-mini', kind: 'openai' };
-    if (m.startsWith('gpt-') || m.startsWith('o1') || m.startsWith('o3') || m.startsWith('o4')) {
-      return { label: shortenCustomModel(rawModel), kind: 'openai' };
-    }
-
-    if (m === 'grok-3-mini') return { label: 'Grok 3 Mini', kind: 'xai' };
-    if (m === 'grok-3') return { label: 'Grok 3', kind: 'xai' };
-    if (m.startsWith('grok')) {
-      return { label: shortenCustomModel(rawModel), kind: 'xai' };
-    }
-
-    if (m === 'llama3.3' || m.startsWith('llama3.3')) return { label: 'Llama 3.3', kind: 'ollama' };
-    if (m === 'llama3.2' || m.startsWith('llama3.2')) return { label: 'Llama 3.2', kind: 'ollama' };
-    if (m.startsWith('qwen2.5-coder')) return { label: 'Qwen 2.5 Coder', kind: 'ollama' };
-    if (m.startsWith('deepseek-r1')) return { label: 'DeepSeek R1', kind: 'ollama' };
-
-    if (m === 'local-smart') return { label: 'Local Demo', kind: 'default' };
-    if (m === 'pro') return { label: 'Agy Pro', kind: 'agy' };
-    if (m === 'flash') return { label: 'Agy Flash', kind: 'agy' };
-    if (m === 'flash_lite') return { label: 'Agy Lite', kind: 'agy' };
+    if (m === 'opus') return { label: 'Claude Opus', kind: explicitProvider === 'claude_code' ? 'claude' : 'anthropic' };
+    if (m === 'sonnet') return { label: 'Claude Sonnet', kind: explicitProvider === 'claude_code' ? 'claude' : 'anthropic' };
+    if (m === 'haiku') return { label: 'Claude Haiku', kind: explicitProvider === 'claude_code' ? 'claude' : 'anthropic' };
 
     return {
-      label: shortenCustomModel(rawModel),
+      label: shortenModelLabel(rawModel),
       kind: providerToKind(effectiveProvider)
     };
   }
 
-  if (effectiveProvider) {
+  if (explicitProvider === 'antigravity') {
+    const defId = liveModels?.antigravity?.current_model_id;
+    const live = defId ? findLiveModelOption(defId, 'antigravity', liveModels) : null;
+    return {
+      label: live ? shortenModelLabel(live.name) : 'Antigravity',
+      kind: 'agy'
+    };
+  }
+  if (explicitProvider === 'claude_code') {
+    return { label: 'Claude Code', kind: 'claude' };
+  }
+  if (explicitProvider === 'anthropic') {
+    return { label: 'Anthropic', kind: 'anthropic' };
+  }
+
+  if (effectiveProvider && effectiveProvider !== 'local_smart') {
     const providerLabel =
       PROVIDER_OPTIONS.find((p) => p.id === effectiveProvider)?.label || effectiveProvider;
     return {
-      label: providerLabel,
+      label: shortenModelLabel(providerLabel),
       kind: providerToKind(effectiveProvider)
     };
   }
 
   return null;
-}
-
-export function getPresetsForProvider(
-  provider: string | null | undefined,
-  fallbackProvider?: string | null
-): ModelPreset[] {
-  const key = (provider || fallbackProvider || '').trim().toLowerCase();
-  return MODEL_PRESETS[key] ?? [];
 }

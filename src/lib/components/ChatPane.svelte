@@ -38,7 +38,9 @@
   const isThinking = $derived(bot !== null && store.thinkingBotId === bot.id);
   const isOnboarding = $derived(bot !== null && store.onboardingBotId === bot.id);
 
-  const modelBadge = $derived(bot ? formatModelBadge(bot, store.settings) : null);
+  const modelBadge = $derived(
+    bot ? formatModelBadge(bot, store.settings, store.providerModels) : null
+  );
 
   function handleScroll() {
     if (!scrollEl) return;

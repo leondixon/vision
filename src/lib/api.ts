@@ -8,6 +8,7 @@ import type {
   ComputerStateResponse,
   Connector,
   IntegrationCheck,
+  IntegrationsModelsResponse,
   IntegrationsStatusResponse,
   LibraryResponse,
   MacAppStatus,
@@ -221,6 +222,10 @@ export const api = {
     jsonFetch<{ ok: boolean; message: string }>('/api/settings/test-provider', { method: 'POST' }),
 
   getIntegrationsStatus: () => jsonFetch<IntegrationsStatusResponse>('/api/integrations/status'),
+  getIntegrationModels: (refresh = false) =>
+    jsonFetch<IntegrationsModelsResponse>(
+      refresh ? '/api/integrations/models?refresh=true' : '/api/integrations/models'
+    ),
   testIntegration: (integration: 'claude_code' | 'antigravity' | 'anthropic') =>
     jsonFetch<{ ok: boolean; message: string; check: IntegrationCheck }>('/api/integrations/test', {
       method: 'POST',

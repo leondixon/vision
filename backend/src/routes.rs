@@ -86,6 +86,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/settings", get(get_settings).patch(patch_settings))
         .route("/api/settings/test-provider", post(test_provider))
         .route("/api/integrations/status", get(integrations_status))
+        .route("/api/integrations/models", get(integrations_models))
         .route("/api/integrations/test", post(test_integration))
         .route("/api/threads", get(list_threads).post(create_thread))
         .route("/api/threads/{id}", get(get_thread).patch(update_thread).delete(delete_thread))
@@ -1084,6 +1085,12 @@ async fn search(State(state): State<AppState>, Query(q): Query<SearchQuery>) -> 
 // Integrations Endpoints
 // ============================================================================
 
+#[derive(Deserialize, Default)]
+struct IntegrationModelsQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
 async fn integrations_status(State(state): State<AppState>) -> Response {
     let settings = match state.db.get_settings() {
         Ok(s) => s,
@@ -1091,6 +1098,18 @@ async fn integrations_status(State(state): State<AppState>) -> Response {
     };
     let status = integrations::check_all_integrations(&settings).await;
     Json(status).into_response()
+}
+
+async fn integrations_models(
+    State(state): State<AppState>,
+    Query(q): Query<IntegrationModelsQuery>,
+) -> Response {
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let res = integrations::fetch_all_integration_models(&settings, q.refresh).await;
+    Json(res).into_response()
 }
 
 async fn test_integration(

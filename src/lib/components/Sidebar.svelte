@@ -277,7 +277,7 @@
   <div class="bot-list">
     <!-- Chief of Staff Spotlight -->
     {#if chief}
-      {@const chiefBadge = formatModelBadge(chief, store.settings)}
+      {@const chiefBadge = formatModelBadge(chief, store.settings, store.providerModels)}
       <div
         class="bot-row chief-row"
         class:selected={store.activeView === 'bot' && store.activeBot?.id === chief.id}
@@ -874,7 +874,7 @@
 {/if}
 
 {#snippet botRow(bot: Bot)}
-  {@const badge = formatModelBadge(bot, store.settings)}
+  {@const badge = formatModelBadge(bot, store.settings, store.providerModels)}
   <div
     class="bot-row"
     class:selected={store.activeView === 'bot' && store.activeBot?.id === bot.id}
