@@ -28,13 +28,13 @@
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
-  import { formatModelBadge } from '../models';
-  import type { Bot, Thread } from '../types';
+  import type { Bot, Team, Thread } from '../types';
 
   let plusMenuOpen = $state(false);
   let userMenuOpen = $state(false);
   let botContextMenu = $state<{ bot: Bot; x: number; y: number } | null>(null);
   let threadContextMenu = $state<{ thread: Thread; x: number; y: number } | null>(null);
+  let teamContextMenu = $state<{ team: Team; x: number; y: number } | null>(null);
 
   let renamingBotId = $state<string | null>(null);
   let renameBotValue = $state('');
@@ -88,6 +88,7 @@
     plusMenuOpen = false;
     userMenuOpen = false;
     threadContextMenu = null;
+    teamContextMenu = null;
     sectionPopover = null;
     const { x, y } = clampMenuPos(rawX, rawY, 230, 390);
     botContextMenu = { bot, x, y };
@@ -109,9 +110,21 @@
     plusMenuOpen = false;
     userMenuOpen = false;
     botContextMenu = null;
+    teamContextMenu = null;
     sectionPopover = null;
     const { x, y } = clampMenuPos(e.clientX, e.clientY, 230, 320);
     threadContextMenu = { thread, x, y };
+  }
+
+  function openTeamContext(e: MouseEvent, team: Team) {
+    e.preventDefault();
+    plusMenuOpen = false;
+    userMenuOpen = false;
+    botContextMenu = null;
+    threadContextMenu = null;
+    sectionPopover = null;
+    const { x, y } = clampMenuPos(e.clientX, e.clientY, 224, 170);
+    teamContextMenu = { team, x, y };
   }
 
   function closeMenus() {
@@ -119,6 +132,7 @@
     userMenuOpen = false;
     botContextMenu = null;
     threadContextMenu = null;
+    teamContextMenu = null;
     sectionPopover = null;
   }
 
@@ -207,6 +221,7 @@
             userMenuOpen = false;
             botContextMenu = null;
             threadContextMenu = null;
+            teamContextMenu = null;
             plusMenuOpen = !plusMenuOpen;
           }}
         >
@@ -225,21 +240,31 @@
               class="menu-item"
               onclick={() => {
                 plusMenuOpen = false;
-                store.createBotOpen = true;
+                store.openCreateThread();
               }}
             >
-              <Plus size={15} />
-              <span>Create a Bot</span>
+              <Hash size={15} />
+              <span>New Thread</span>
             </button>
             <button
               class="menu-item"
               onclick={() => {
                 plusMenuOpen = false;
-                store.createThreadOpen = true;
+                store.openCreateTeam();
               }}
             >
-              <Hash size={15} />
-              <span>New Thread</span>
+              <Users size={15} />
+              <span>New Team</span>
+            </button>
+            <button
+              class="menu-item"
+              onclick={() => {
+                plusMenuOpen = false;
+                store.createBotOpen = true;
+              }}
+            >
+              <Plus size={15} />
+              <span>Create a Bot</span>
             </button>
             <button
               class="menu-item"
@@ -277,77 +302,8 @@
 
   <!-- Main Scrollable Navigation -->
   <div class="bot-list">
-    <!-- Chief of Staff Spotlight -->
-    {#if chief}
-      {@const chiefBadge = formatModelBadge(chief, store.settings, store.providerModels)}
-      <div
-        class="bot-row chief-row"
-        class:selected={store.activeView === 'bot' && store.activeBot?.id === chief.id}
-        role="button"
-        tabindex="0"
-        onclick={() => store.selectBot(chief.id)}
-        oncontextmenu={(e) => openBotContext(e, chief)}
-        onkeydown={(e) => e.key === 'Enter' && store.selectBot(chief.id)}
-      >
-        <div class="avatar-col">
-          <BotAvatar
-            shape={chief.shape}
-            color={chief.color}
-            size={38}
-            pulsing={store.onboardingBotId === chief.id}
-            expression={store.happyBotId === chief.id ? 'happy' : 'neutral'}
-          />
-        </div>
-
-        <div class="bot-meta">
-          {#if renamingBotId === chief.id}
-            <!-- svelte-ignore a11y_autofocus -->
-            <input
-              class="rename-input"
-              autofocus
-              bind:value={renameBotValue}
-              onclick={(e) => e.stopPropagation()}
-              onblur={() => commitRenameBot(chief)}
-              onkeydown={(e) => {
-                if (e.key === 'Enter') commitRenameBot(chief);
-                if (e.key === 'Escape') renamingBotId = null;
-              }}
-            />
-          {:else}
-            <div class="name-line">
-              <span class="bot-name">{chief.name}</span>
-              <span class="chief-badge" title="Chief of Staff">
-                <Crown size={11} />
-              </span>
-              {#if chiefBadge}
-                <span class="bot-engine-tag" data-kind={chiefBadge.kind} title={chiefBadge.label}>
-                  {chiefBadge.label}
-                </span>
-              {/if}
-            </div>
-          {/if}
-          {#if chief.last_message_preview}
-            <div class="bot-preview">{chief.last_message_preview}</div>
-          {/if}
-        </div>
-
-        <button
-          class="row-more-btn"
-          title="Bot actions"
-          aria-label="Actions for {chief.name}"
-          onclick={(e) => openBotContextFromButton(e, chief)}
-        >
-          <MoreHorizontal size={15} />
-        </button>
-
-        {#if chief.unread_count > 0 && !(store.activeView === 'bot' && store.activeBot?.id === chief.id)}
-          <span class="unread-dot"></span>
-        {/if}
-      </div>
-    {/if}
-
-    <!-- Threads Section -->
-    <div class="section-header-row">
+    <!-- Threads Section (Primary) -->
+    <div class="section-header-row threads-hdr">
       <span class="section-label">
         {showArchivedThreads ? 'Archived Threads' : 'Threads'}
       </span>
@@ -366,7 +322,7 @@
         <button
           class="section-plus"
           title="New Thread"
-          onclick={() => (store.createThreadOpen = true)}
+          onclick={() => store.openCreateThread()}
           aria-label="Create new thread"
         >
           <Plus size={13} strokeWidth={2.2} />
@@ -375,7 +331,7 @@
     </div>
 
     {#if topLevelThreads.length === 0}
-      <button class="empty-threads-btn" onclick={() => (store.createThreadOpen = true)}>
+      <button class="empty-threads-btn" onclick={() => store.openCreateThread()}>
         <Hash size={13} />
         <span>Start your first thread</span>
       </button>
@@ -458,7 +414,69 @@
       {/each}
     {/if}
 
-    <!-- Specialist Bots Section -->
+    <!-- Teams Section -->
+    <div class="section-header-row teams-hdr">
+      <span class="section-label">Teams</span>
+      <div class="section-hdr-actions">
+        <button
+          class="section-plus"
+          title="New Team"
+          onclick={() => store.openCreateTeam()}
+          aria-label="Create new team"
+        >
+          <Plus size={13} strokeWidth={2.2} />
+        </button>
+      </div>
+    </div>
+
+    {#if store.teams.length === 0}
+      <button class="empty-threads-btn" onclick={() => store.openCreateTeam()}>
+        <Users size={13} />
+        <span>Create your first team</span>
+      </button>
+    {:else}
+      {#each store.teams as team (team.id)}
+        <div
+          class="team-row"
+          role="button"
+          tabindex="0"
+          title={team.description || `Start thread with ${team.name}`}
+          onclick={() => store.openCreateThread(team.id)}
+          oncontextmenu={(e) => openTeamContext(e, team)}
+          onkeydown={(e) => e.key === 'Enter' && store.openCreateThread(team.id)}
+        >
+          <span class="team-dot" style:background={team.color}></span>
+          <span class="team-name">{team.name}</span>
+
+          {#if team.members.length > 0}
+            <div class="mini-stack team-stack">
+              {#each team.members.slice(0, 3) as m (m.bot_id)}
+                <span class="mini-av">
+                  <BotAvatar shape={m.shape} color={m.color} size={16} outlined={true} />
+                </span>
+              {/each}
+            </div>
+          {/if}
+
+          <span class="team-count">{team.members.length}</span>
+
+          <button
+            type="button"
+            class="team-edit-btn"
+            title="Edit team"
+            aria-label="Edit {team.name}"
+            onclick={(e) => {
+              e.stopPropagation();
+              store.openEditTeam(team);
+            }}
+          >
+            <Pencil size={12} />
+          </button>
+        </div>
+      {/each}
+    {/if}
+
+    <!-- Bots Section (All Workspace Bots) -->
     <div class="section-header-row bots-hdr">
       <span class="section-label">Bots</span>
       <div class="section-hdr-actions">
@@ -496,6 +514,10 @@
         </div>
       </div>
     {:else}
+      {#if chief}
+        {@render botRow(chief)}
+      {/if}
+
       {#if pinnedSpecialists.length > 0}
         {#each pinnedSpecialists as bot (bot.id)}
           {@render botRow(bot)}
@@ -525,6 +547,7 @@
           plusMenuOpen = false;
           botContextMenu = null;
           threadContextMenu = null;
+          teamContextMenu = null;
           userMenuOpen = !userMenuOpen;
         }}
       >
@@ -885,8 +908,58 @@
   </div>
 {/if}
 
+<!-- Right-click Team Context Menu -->
+{#if teamContextMenu}
+  {@const team = teamContextMenu.team}
+  <div
+    class="dropdown-menu ctx-menu"
+    role="menu"
+    tabindex="-1"
+    style:left="{teamContextMenu.x}px"
+    style:top="{teamContextMenu.y}px"
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => e.key === 'Escape' && closeMenus()}
+  >
+    <button
+      class="menu-item"
+      onclick={() => {
+        const target = team;
+        teamContextMenu = null;
+        store.openCreateThread(target.id);
+      }}
+    >
+      <Hash size={15} />
+      <span>Start thread with team</span>
+    </button>
+    <button
+      class="menu-item"
+      onclick={() => {
+        const target = team;
+        teamContextMenu = null;
+        store.openEditTeam(target);
+      }}
+    >
+      <Pencil size={15} />
+      <span>Edit team</span>
+    </button>
+
+    <div class="menu-divider"></div>
+
+    <button
+      class="menu-item danger"
+      onclick={() => {
+        const target = team;
+        teamContextMenu = null;
+        store.deleteTeam(target.id);
+      }}
+    >
+      <Trash2 size={15} />
+      <span>Delete team</span>
+    </button>
+  </div>
+{/if}
+
 {#snippet botRow(bot: Bot)}
-  {@const badge = formatModelBadge(bot, store.settings, store.providerModels)}
   <div
     class="bot-row"
     class:selected={store.activeView === 'bot' && store.activeBot?.id === bot.id}
@@ -923,9 +996,9 @@
       {:else}
         <div class="name-line">
           <span class="bot-name">{bot.name}</span>
-          {#if badge}
-            <span class="bot-engine-tag" data-kind={badge.kind} title={badge.label}>
-              {badge.label}
+          {#if bot.role === 'chief_of_staff'}
+            <span class="chief-badge" title="Chief of Staff">
+              <Crown size={11} />
             </span>
           {/if}
         </div>
@@ -1019,6 +1092,11 @@
     padding: 10px 8px 4px 10px;
   }
 
+  .section-header-row.threads-hdr {
+    padding-top: 4px;
+  }
+
+  .section-header-row.teams-hdr,
   .section-header-row.bots-hdr {
     padding-top: 12px;
   }
@@ -1164,30 +1242,85 @@
     color: #ffffff;
   }
 
-  .chief-row {
-    background: rgba(246, 148, 18, 0.06);
-    border: 1px solid rgba(246, 148, 18, 0.15);
-    margin-bottom: 4px;
+  .team-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 8px 7px 10px;
+    border-radius: 10px;
+    cursor: pointer;
+    transition: background 0.12s ease;
+    position: relative;
   }
 
-  .chief-row:hover {
-    background: rgba(246, 148, 18, 0.11);
+  .team-row:hover {
+    background: var(--bg-surface-hover);
   }
 
-  .chief-row.selected {
-    background: rgba(246, 148, 18, 0.16);
-    border-color: rgba(246, 148, 18, 0.3);
+  .team-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .team-name {
+    font-size: 13.2px;
+    font-weight: 500;
+    color: var(--text-strong);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .team-stack {
+    margin-right: 2px;
+  }
+
+  .team-count {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-muted);
+    min-width: 14px;
+    text-align: right;
+    flex-shrink: 0;
+  }
+
+  .team-edit-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    opacity: 0;
+    transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+  }
+
+  .team-row:hover .team-edit-btn,
+  .team-row:focus-within .team-edit-btn,
+  .team-edit-btn:focus-visible {
+    opacity: 1;
+  }
+
+  .team-edit-btn:hover {
+    background: var(--bg-surface-active);
+    color: var(--text-strong);
   }
 
   .chief-badge {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 18px;
-    height: 18px;
+    width: 17px;
+    height: 17px;
     border-radius: 999px;
-    background: rgba(246, 148, 18, 0.2);
-    color: #ffbd59;
+    background: rgba(246, 148, 18, 0.16);
+    color: #f5a623;
     flex-shrink: 0;
   }
 
@@ -1336,46 +1469,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     line-height: 1.3;
-  }
-
-  .bot-engine-tag {
-    font-size: 10px;
-    font-weight: 500;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.07);
-    color: #b4b4bc;
-    flex-shrink: 0;
-    white-space: nowrap;
-    max-width: 112px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .bot-engine-tag[data-kind='anthropic'],
-  .bot-engine-tag[data-kind='claude'] {
-    background: rgba(249, 103, 14, 0.16);
-    color: #ff9c5b;
-  }
-
-  .bot-engine-tag[data-kind='openai'] {
-    background: rgba(20, 195, 112, 0.16);
-    color: #5ce09e;
-  }
-
-  .bot-engine-tag[data-kind='xai'] {
-    background: rgba(144, 90, 251, 0.18);
-    color: #b996ff;
-  }
-
-  .bot-engine-tag[data-kind='ollama'] {
-    background: rgba(19, 184, 163, 0.16);
-    color: #5eead4;
-  }
-
-  .bot-engine-tag[data-kind='agy'] {
-    background: rgba(24, 132, 252, 0.16);
-    color: #7cc0ff;
   }
 
   .bot-preview {

@@ -19,6 +19,7 @@ import type {
   Skill,
   TeachTaskReq,
   TeachTaskResponse,
+  Team,
   Thread,
   ThreadMessage,
   UpdatesResponse,
@@ -239,10 +240,29 @@ export const api = {
     slug?: string;
     topic?: string;
     participant_ids: string[];
+    team_ids?: string[];
     created_by_bot_id?: string | null;
     origin_message_id?: string | null;
     initial_message?: string;
   }) => jsonFetch<Thread>('/api/threads', { method: 'POST', body: JSON.stringify(body) }),
+  listTeams: () => jsonFetch<Team[]>('/api/teams'),
+  createTeam: (body: {
+    name: string;
+    description?: string;
+    color?: string;
+    bot_ids?: string[];
+  }) => jsonFetch<Team>('/api/teams', { method: 'POST', body: JSON.stringify(body) }),
+  updateTeam: (
+    id: string,
+    body: {
+      name?: string;
+      description?: string;
+      color?: string;
+      bot_ids?: string[];
+    }
+  ) => jsonFetch<Team>(`/api/teams/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteTeam: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/teams/${id}`, { method: 'DELETE' }),
   updateThread: (id: string, body: Record<string, unknown>) =>
     jsonFetch<Thread>(`/api/threads/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteThread: (id: string) =>

@@ -195,6 +195,24 @@ export interface ThreadParticipant {
   joined_at: string;
 }
 
+export interface TeamMember {
+  bot_id: string;
+  name: string;
+  shape: string;
+  color: string;
+  role: string;
+}
+
+export interface Team {
+  id: string;
+  name: string;
+  description: string;
+  color: string;
+  members: TeamMember[];
+  created_at: string;
+  updated_at: string;
+}
+
 export interface Thread {
   id: string;
   title: string;

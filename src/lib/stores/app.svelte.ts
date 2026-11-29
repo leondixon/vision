@@ -15,6 +15,7 @@ import type {
   Routine,
   Skill,
   TeachTaskReq,
+  Team,
   Thread,
   ThreadMessage,
   VaultEntry
@@ -103,8 +104,12 @@ export class AppStore {
   allVault = $state<VaultEntry[]>([]);
   library = $state<LibraryResponse>({ private_files: [], bot_files: [] });
 
-  // Threads & Integrations state
+  // Threads, Teams & Integrations state
   threads = $state<Thread[]>([]);
+  teams = $state<Team[]>([]);
+  teamModalOpen = $state(false);
+  editingTeam = $state<Team | null>(null);
+  createThreadPresetTeamId = $state<string | null>(null);
   threadMessages = $state<ThreadMessage[]>([]);
   sideThreads = $state<Thread[]>([]);
   activeSideThreadId = $state<string | null>(null);
@@ -476,16 +481,19 @@ export class AppStore {
     this.initError = null;
     try {
       await initApiBase();
-      const [bots, threads, settings, connectors, vault, integrationStatus] = await Promise.all([
-        api.listBots(),
-        api.listThreads().catch(() => [] as Thread[]),
-        api.getSettings(),
-        api.listConnectors(),
-        api.listVault(),
-        api.getIntegrationsStatus().catch(() => null)
-      ]);
+      const [bots, threads, teams, settings, connectors, vault, integrationStatus] =
+        await Promise.all([
+          api.listBots(),
+          api.listThreads().catch(() => [] as Thread[]),
+          api.listTeams().catch(() => [] as Team[]),
+          api.getSettings(),
+          api.listConnectors(),
+          api.listVault(),
+          api.getIntegrationsStatus().catch(() => null)
+        ]);
       this.bots = bots;
       this.threads = threads;
+      this.teams = teams;
       this.settings = { ...this.settings, ...settings };
       this.globalConnectors = connectors;
       this.allVault = vault;
@@ -500,6 +508,10 @@ export class AppStore {
       const paramBot = params.get('botId');
       const paramThread = params.get('threadId');
 
+      const topLevelThreads = threads.filter((t) => !t.parent_thread_id);
+      const firstActiveThread =
+        topLevelThreads.find((t) => t.status !== 'archived') ?? topLevelThreads[0] ?? null;
+
       if (paramThread && threads.some((t) => t.id === paramThread)) {
         await this.selectThread(paramThread);
       } else if (paramBot && bots.some((b) => b.id === paramBot)) {
@@ -511,7 +523,7 @@ export class AppStore {
       ) {
         await this.selectThread(savedUi.activeThreadId);
         if (savedUi.threadInfoOpen) this.threadInfoOpen = true;
-      } else {
+      } else if (savedUi.activeView === 'bot') {
         const savedBot =
           savedUi.activeBotId && bots.find((b) => b.id === savedUi.activeBotId)?.id;
         const initial = savedBot || this.chiefOfStaffBot?.id || bots[0]?.id || null;
@@ -521,6 +533,13 @@ export class AppStore {
           if (savedUi.inspectorTab === 'activity' || savedUi.inspectorTab === 'library') {
             this.inspectorTab = savedUi.inspectorTab;
           }
+        }
+      } else if (firstActiveThread) {
+        await this.selectThread(firstActiveThread.id);
+      } else {
+        const initial = this.chiefOfStaffBot?.id || bots[0]?.id || null;
+        if (initial) {
+          await this.selectBot(initial);
         }
       }
       this.ready = true;
@@ -888,6 +907,11 @@ export class AppStore {
         ? { ...t, participants: t.participants.filter((p) => p.bot_id !== id) }
         : t
     );
+    this.teams = this.teams.map((team) =>
+      team.members.some((m) => m.bot_id === id)
+        ? { ...team, members: team.members.filter((m) => m.bot_id !== id) }
+        : team
+    );
     this.setDraft(`bot:${id}`, '');
     this.deleteTarget = null;
 
@@ -1234,11 +1258,94 @@ export class AppStore {
     }
   }
 
+  openCreateThread(presetTeamId: string | null = null) {
+    this.createThreadPresetTeamId = presetTeamId;
+    this.createThreadOpen = true;
+  }
+
+  openCreateTeam() {
+    this.editingTeam = null;
+    this.teamModalOpen = true;
+  }
+
+  openEditTeam(team: Team) {
+    this.editingTeam = team;
+    this.teamModalOpen = true;
+  }
+
+  async createTeam(body: {
+    name: string;
+    description?: string;
+    color?: string;
+    bot_ids?: string[];
+  }) {
+    const created = await api.createTeam(body);
+    this.teams = [...this.teams, created];
+    this.teamModalOpen = false;
+    this.editingTeam = null;
+    this.showToast(`Created team "${created.name}"`);
+    return created;
+  }
+
+  async updateTeam(
+    id: string,
+    body: {
+      name?: string;
+      description?: string;
+      color?: string;
+      bot_ids?: string[];
+    }
+  ) {
+    const updated = await api.updateTeam(id, body);
+    this.teams = this.teams.map((t) => (t.id === id ? updated : t));
+    this.teamModalOpen = false;
+    this.editingTeam = null;
+    this.showToast(`Updated team "${updated.name}"`);
+    return updated;
+  }
+
+  async deleteTeam(id: string) {
+    const target = this.teams.find((t) => t.id === id);
+    await api.deleteTeam(id);
+    this.teams = this.teams.filter((t) => t.id !== id);
+    if (this.editingTeam?.id === id) {
+      this.editingTeam = null;
+      this.teamModalOpen = false;
+    }
+    if (this.createThreadPresetTeamId === id) {
+      this.createThreadPresetTeamId = null;
+    }
+    this.showToast(`Deleted team "${target?.name ?? 'team'}"`);
+  }
+
+  async addTeamToThread(threadId: string, team: Team) {
+    const thread = this.threads.find((t) => t.id === threadId);
+    const existingIds = new Set((thread?.participants ?? []).map((p) => p.bot_id));
+    const toAdd = team.members.filter((m) => !existingIds.has(m.bot_id));
+    if (toAdd.length === 0) {
+      this.showToast(`All members of "${team.name}" are already in this thread`);
+      return;
+    }
+    let added = 0;
+    for (const m of toAdd) {
+      try {
+        await this.addThreadParticipant(threadId, m.bot_id, m.role === 'chief_of_staff');
+        added += 1;
+      } catch {
+        // continue adding remaining members
+      }
+    }
+    if (added > 0) {
+      this.showToast(`Added ${team.name} (${added} ${added === 1 ? 'bot' : 'bots'})`);
+    }
+  }
+
   async createThread(body: {
     title: string;
     slug?: string;
     topic?: string;
     participant_ids: string[];
+    team_ids?: string[];
     created_by_bot_id?: string | null;
     origin_message_id?: string | null;
     initial_message?: string;
@@ -1246,6 +1353,7 @@ export class AppStore {
     const created = await api.createThread(body);
     this.patchThreadInList(created);
     this.createThreadOpen = false;
+    this.createThreadPresetTeamId = null;
     await this.selectThread(created.id);
     this.showToast(`Created #${created.slug}`);
     return created;

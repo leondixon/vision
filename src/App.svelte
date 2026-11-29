@@ -7,6 +7,7 @@
   import BotSettingsView from './lib/components/BotSettingsView.svelte';
   import CreateBotModal from './lib/components/CreateBotModal.svelte';
   import CreateThreadModal from './lib/components/CreateThreadModal.svelte';
+  import TeamModal from './lib/components/TeamModal.svelte';
   import SearchModal from './lib/components/SearchModal.svelte';
   import ConnectAppsModal from './lib/components/ConnectAppsModal.svelte';
   import SettingsModal from './lib/components/SettingsModal.svelte';
@@ -118,7 +119,7 @@
         store.searchOpen = !store.searchOpen;
       } else if (k === 'n' && e.shiftKey) {
         e.preventDefault();
-        store.createThreadOpen = true;
+        store.openCreateThread();
       } else if (k === 'n') {
         e.preventDefault();
         store.createBotOpen = true;
@@ -148,7 +149,13 @@
       else if (store.teamBotsOpen) store.teamBotsOpen = false;
       else if (store.voiceOverlayOpen) store.voiceOverlayOpen = false;
       else if (store.shortcutsOpen) store.shortcutsOpen = false;
-      else if (store.createThreadOpen) store.createThreadOpen = false;
+      else if (store.teamModalOpen) {
+        store.teamModalOpen = false;
+        store.editingTeam = null;
+      } else if (store.createThreadOpen) {
+        store.createThreadOpen = false;
+        store.createThreadPresetTeamId = null;
+      }
       else if (store.createBotOpen) store.createBotOpen = false;
       else if (store.searchOpen) store.searchOpen = false;
       else if (store.connectAppsOpen) store.connectAppsOpen = false;
@@ -183,6 +190,10 @@
 
 {#if store.createThreadOpen}
   <CreateThreadModal />
+{/if}
+
+{#if store.teamModalOpen}
+  <TeamModal />
 {/if}
 
 {#if store.searchOpen}

@@ -1,15 +1,38 @@
 <script lang="ts">
-  import { Hash, X, Check } from 'lucide-svelte';
+  import { Hash, X, Check, Plus } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
+  import type { Team } from '../types';
 
   let title = $state('');
   let topic = $state('');
   let initialMessage = $state('');
   let creating = $state(false);
 
-  // Pre-select Chief of Staff, Claude Code, and Antigravity when available
+  // Pre-select preset team, or Product Team if present, or Chief of Staff + core specialists
   function defaultParticipants(): string[] {
+    const validBotIds = new Set(store.bots.map((b) => b.id));
+
+    if (store.createThreadPresetTeamId) {
+      const preset = store.teams.find((t) => t.id === store.createThreadPresetTeamId);
+      if (preset) {
+        const presetIds = preset.members
+          .map((m) => m.bot_id)
+          .filter((id) => validBotIds.has(id));
+        if (presetIds.length > 0) return presetIds;
+      }
+    }
+
+    const productTeam = store.teams.find(
+      (t) => t.id === 'team-product' || t.name.toLowerCase() === 'product team'
+    );
+    if (productTeam) {
+      const teamIds = productTeam.members
+        .map((m) => m.bot_id)
+        .filter((id) => validBotIds.has(id));
+      if (teamIds.length > 0) return teamIds;
+    }
+
     const ids: string[] = [];
     for (const b of store.bots) {
       if (
@@ -28,6 +51,15 @@
 
   let selectedIds = $state<string[]>(defaultParticipants());
 
+  function isTeamSelected(team: Team): boolean {
+    if (team.members.length === 0) return false;
+    return team.members.every((m) => selectedIds.includes(m.bot_id));
+  }
+
+  const activeTeamIds = $derived(
+    store.teams.filter((t) => isTeamSelected(t)).map((t) => t.id)
+  );
+
   const slugPreview = $derived.by(() => {
     const s = title
       .toLowerCase()
@@ -44,6 +76,20 @@
   function closeModal() {
     if (creating) return;
     store.createThreadOpen = false;
+    store.createThreadPresetTeamId = null;
+  }
+
+  function toggleTeam(team: Team) {
+    const memberIds = team.members.map((m) => m.bot_id);
+    if (memberIds.length === 0) return;
+    if (isTeamSelected(team)) {
+      const toRemove = new Set(memberIds);
+      selectedIds = selectedIds.filter((id) => !toRemove.has(id));
+    } else {
+      const next = new Set(selectedIds);
+      for (const id of memberIds) next.add(id);
+      selectedIds = Array.from(next);
+    }
   }
 
   function toggleBot(id: string) {
@@ -52,13 +98,6 @@
     } else {
       selectedIds = [...selectedIds, id];
     }
-  }
-
-  function providerTag(provider: string | null, role: string): string | null {
-    if (role === 'chief_of_staff') return 'Lead';
-    if (provider === 'claude_code') return 'Claude';
-    if (provider === 'antigravity') return 'Antigravity';
-    return null;
   }
 
   async function submit() {
@@ -71,6 +110,7 @@
         slug: slugPreview,
         topic: topic.trim(),
         participant_ids: selectedIds,
+        team_ids: activeTeamIds,
         created_by_bot_id: store.chiefOfStaffBot?.id ?? null,
         initial_message: initialMessage.trim() || undefined
       });
@@ -82,7 +122,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !store.teamModalOpen) {
       e.preventDefault();
       closeModal();
     }
@@ -154,11 +194,57 @@
         </label>
 
         <div class="field">
-          <span class="lbl">Participants ({selectedIds.length} selected)</span>
+          <div class="sub-hdr">
+            <span class="lbl">Teams</span>
+            <button
+              type="button"
+              class="new-team-link"
+              onclick={() => store.openCreateTeam()}
+            >
+              <Plus size={12} />
+              <span>New team</span>
+            </button>
+          </div>
+          {#if store.teams.length > 0}
+            <div class="team-pills">
+              {#each store.teams as team (team.id)}
+                {@const active = isTeamSelected(team)}
+                <button
+                  type="button"
+                  class="team-pill"
+                  class:active
+                  disabled={team.members.length === 0}
+                  title={team.description || team.name}
+                  onclick={() => toggleTeam(team)}
+                >
+                  <span class="team-dot" style:background={team.color}></span>
+                  <span class="team-pill-name">{team.name}</span>
+                  {#if team.members.length > 0}
+                    <span class="team-mini-stack">
+                      {#each team.members.slice(0, 3) as m (m.bot_id)}
+                        <span class="team-mini-av">
+                          <BotAvatar shape={m.shape} color={m.color} size={15} outlined={true} />
+                        </span>
+                      {/each}
+                    </span>
+                  {/if}
+                  <span class="team-pill-count">{team.members.length}</span>
+                  {#if active}
+                    <span class="pill-check"><Check size={12} strokeWidth={2.6} /></span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          {:else}
+            <div class="empty-teams-hint">No teams yet. Create a team to add groups of bots in one click.</div>
+          {/if}
+        </div>
+
+        <div class="field">
+          <span class="lbl">Individual Bots ({selectedIds.length} selected)</span>
           <div class="bot-pills">
             {#each store.bots as bot (bot.id)}
               {@const active = selectedIds.includes(bot.id)}
-              {@const tag = providerTag(bot.provider, bot.role)}
               <button
                 type="button"
                 class="bot-pill"
@@ -167,8 +253,8 @@
               >
                 <BotAvatar shape={bot.shape} color={bot.color} size={20} />
                 <span class="pill-name">{bot.name}</span>
-                {#if tag}
-                  <span class="pill-tag">{tag}</span>
+                {#if bot.role === 'chief_of_staff'}
+                  <span class="pill-tag">Orchestrator</span>
                 {/if}
                 {#if active}
                   <span class="pill-check"><Check size={12} strokeWidth={2.6} /></span>
@@ -177,7 +263,7 @@
             {/each}
           </div>
           {#if selectedIds.length === 0}
-            <span class="participant-warn">Select at least one Bot participant to create a Thread.</span>
+            <span class="participant-warn">Select at least one Team or Bot participant to create a Thread.</span>
           {/if}
         </div>
 
@@ -346,6 +432,99 @@
   .slug-hint strong {
     color: var(--accent-color);
     font-weight: 500;
+  }
+
+  .sub-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .new-team-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--accent-color);
+    padding: 2px 7px;
+    border-radius: 999px;
+    transition: background 0.12s ease;
+  }
+
+  .new-team-link:hover {
+    background: var(--accent-soft);
+  }
+
+  .team-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+  }
+
+  .team-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 10px;
+    border-radius: 11px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .team-pill:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+  }
+
+  .team-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--text-strong);
+  }
+
+  .team-pill:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .team-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .team-pill-name {
+    font-weight: 500;
+  }
+
+  .team-mini-stack {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .team-mini-av {
+    display: inline-flex;
+    margin-left: -4px;
+  }
+
+  .team-mini-av:first-child {
+    margin-left: 0;
+  }
+
+  .team-pill-count {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  .empty-teams-hint {
+    font-size: 12px;
+    color: var(--text-muted);
   }
 
   .bot-pills {
