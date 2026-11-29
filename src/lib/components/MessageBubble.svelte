@@ -1,5 +1,16 @@
 <script lang="ts">
-  import { Smile, Reply, MoreHorizontal, Copy, FileText, Hash, ArrowRight, RefreshCw } from 'lucide-svelte';
+  import {
+    Smile,
+    Reply,
+    MoreHorizontal,
+    Copy,
+    FileText,
+    Hash,
+    ArrowRight,
+    RefreshCw,
+    Pencil,
+    Trash2
+  } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { renderMarkdown } from '../markdown';
   import { resolveAttachmentUrl } from '../api';
@@ -12,11 +23,20 @@
     botColor: string;
     replySource?: Message | null;
     isChiefOfStaff?: boolean;
+    isThread?: boolean;
   }
 
-  let { message, botColor, replySource = null, isChiefOfStaff = false }: Props = $props();
+  let {
+    message,
+    botColor,
+    replySource = null,
+    isChiefOfStaff = false,
+    isThread = false
+  }: Props = $props();
 
   let menuPos = $state<{ x: number; y: number } | null>(null);
+  let editing = $state(false);
+  let editDraft = $state('');
   const quickEmojis = ['👍', '👎', '❤️', '😂', '🎉'];
 
   const swatch = $derived(getEffectiveSwatch(botColor, store.settings.accent));
@@ -43,14 +63,54 @@
 
   function openMenuAt(x: number, y: number) {
     menuPos = {
-      x: Math.min(x, window.innerWidth - 230),
-      y: Math.min(y, window.innerHeight - 190)
+      x: Math.max(8, Math.min(x, window.innerWidth - 230)),
+      y: Math.max(8, Math.min(y, window.innerHeight - 280))
     };
   }
 
   function handleContextMenu(e: MouseEvent) {
     e.preventDefault();
     openMenuAt(e.clientX, e.clientY);
+  }
+
+  function startEdit() {
+    menuPos = null;
+    editDraft = message.content;
+    editing = true;
+  }
+
+  function cancelEdit() {
+    editing = false;
+    editDraft = '';
+  }
+
+  async function saveEdit() {
+    const trimmed = editDraft.trim();
+    editing = false;
+    if (!trimmed || trimmed === message.content) return;
+    if (isThread) {
+      await store.editThreadMessage(message.id, trimmed);
+    } else {
+      await store.editMessage(message.id, trimmed);
+    }
+  }
+
+  async function handleDelete() {
+    menuPos = null;
+    if (isThread) {
+      await store.deleteThreadMessage(message.id);
+    } else {
+      await store.deleteMessage(message.id);
+    }
+  }
+
+  function handleMarkdownClick(e: MouseEvent) {
+    const target = e.target as HTMLElement | null;
+    const btn = target?.closest<HTMLButtonElement>('.code-copy-btn');
+    if (!btn) return;
+    e.stopPropagation();
+    const code = btn.dataset.code ?? '';
+    store.copyText(code, 'Code copied');
   }
 </script>
 
@@ -86,7 +146,29 @@
       </div>
     {:else}
       <div class="bubble-line" class:is-user={isUser}>
-        {#if message.content}
+        {#if editing}
+          <div class="edit-box">
+            <!-- svelte-ignore a11y_autofocus -->
+            <textarea
+              class="edit-textarea selectable"
+              rows="3"
+              autofocus
+              bind:value={editDraft}
+              onkeydown={(e) => {
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  saveEdit();
+                }
+                if (e.key === 'Escape') cancelEdit();
+              }}
+            ></textarea>
+            <div class="edit-actions">
+              <button class="edit-btn ghost" onclick={cancelEdit}>Cancel</button>
+              <button class="edit-btn primary" onclick={saveEdit}>Save</button>
+            </div>
+          </div>
+        {:else if message.content}
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div
             class="bubble selectable"
@@ -94,6 +176,7 @@
             class:bot-bubble={!isUser}
             style:background={isUser ? swatch.bubbleBg : undefined}
             oncontextmenu={handleContextMenu}
+            onclick={handleMarkdownClick}
           >
             {#if isUser}
               {message.content}
@@ -103,47 +186,56 @@
           </div>
         {/if}
 
-        <!-- Inline hover actions matching 17_msg_hover.png -->
-        <div class="hover-actions">
-          <button
-            class="h-btn"
-            title="React"
-            onclick={(e) => {
-              e.stopPropagation();
-              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-              openMenuAt(rect.left, rect.bottom + 6);
-            }}
-          >
-            <Smile size={14} />
-          </button>
-          <button
-            class="h-btn"
-            title="Reply"
-            onclick={() => (store.replyTo = message)}
-          >
-            <Reply size={14} />
-          </button>
-          {#if !isUser && !message.card}
+        {#if !editing}
+          <!-- Inline hover actions matching 17_msg_hover.png -->
+          <div class="hover-actions">
             <button
               class="h-btn"
-              title="Regenerate"
-              onclick={() => store.regenerateMessage(message.id)}
+              title="React"
+              onclick={(e) => {
+                e.stopPropagation();
+                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                openMenuAt(rect.left, rect.bottom + 6);
+              }}
             >
-              <RefreshCw size={14} />
+              <Smile size={14} />
             </button>
-          {/if}
-          <button
-            class="h-btn"
-            title="More"
-            onclick={(e) => {
-              e.stopPropagation();
-              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-              openMenuAt(rect.left, rect.bottom + 6);
-            }}
-          >
-            <MoreHorizontal size={14} />
-          </button>
-        </div>
+            <button
+              class="h-btn"
+              title="Reply"
+              onclick={() => (store.replyTo = message)}
+            >
+              <Reply size={14} />
+            </button>
+            <button
+              class="h-btn"
+              title="Edit"
+              onclick={startEdit}
+            >
+              <Pencil size={14} />
+            </button>
+            {#if !isUser && !message.card}
+              <button
+                class="h-btn"
+                title="Regenerate"
+                onclick={() => store.regenerateMessage(message.id)}
+              >
+                <RefreshCw size={14} />
+              </button>
+            {/if}
+            <button
+              class="h-btn"
+              title="More"
+              onclick={(e) => {
+                e.stopPropagation();
+                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                openMenuAt(rect.left, rect.bottom + 6);
+              }}
+            >
+              <MoreHorizontal size={14} />
+            </button>
+          </div>
+        {/if}
       </div>
 
       {#if message.attachments.length > 0}
@@ -258,6 +350,12 @@
       <Reply size={14} />
       <span>Reply</span>
     </button>
+    {#if !message.card}
+      <button class="ctx-item" onclick={startEdit}>
+        <Pencil size={14} />
+        <span>Edit</span>
+      </button>
+    {/if}
     {#if !isUser && !message.card}
       <button
         class="ctx-item"
@@ -301,6 +399,11 @@
     >
       <Copy size={14} />
       <span>Copy request ID</span>
+    </button>
+    <div class="ctx-div"></div>
+    <button class="ctx-item danger" onclick={handleDelete}>
+      <Trash2 size={14} />
+      <span>Delete</span>
     </button>
   </div>
 {/if}
@@ -380,6 +483,59 @@
     color: #ffffff;
     border-radius: 20px;
     padding: 9px 15px;
+    white-space: pre-wrap;
+  }
+
+  .edit-box {
+    width: min(460px, 70vw);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .edit-textarea {
+    width: 100%;
+    background: var(--bg-surface);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 12px;
+    padding: 9px 12px;
+    font-size: 14px;
+    line-height: 1.45;
+    color: var(--text-strong);
+    resize: vertical;
+    outline: none;
+  }
+
+  .edit-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .edit-btn {
+    padding: 5px 11px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .edit-btn.ghost {
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--text-secondary);
+  }
+
+  .edit-btn.ghost:hover {
+    background: rgba(255, 255, 255, 0.12);
+    color: var(--text-strong);
+  }
+
+  .edit-btn.primary {
+    background: #1884fc;
+    color: #ffffff;
+  }
+
+  .edit-btn.primary:hover {
+    background: #146ed4;
   }
 
   .hover-actions {
@@ -607,6 +763,14 @@
 
   .ctx-item:hover {
     background: rgba(255, 255, 255, 0.08);
+  }
+
+  .ctx-item.danger {
+    color: #f04d58;
+  }
+
+  .ctx-item.danger:hover {
+    background: rgba(240, 77, 88, 0.12);
   }
 
   .thread-ref-card {
