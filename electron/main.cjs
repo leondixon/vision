@@ -1,15 +1,57 @@
-const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Notification } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Notification, Menu, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const http = require('http');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 
+const APP_NAME = 'Clankers';
 const BACKEND_PORT = Number(process.env.CLANKERS_PORT || 47821);
 const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`;
 const IS_DEV = process.env.CLANKERS_DEV === '1';
+const DEV_SERVER_ORIGIN = 'http://127.0.0.1:5173';
+const AUTH_TOKEN = process.env.CLANKERS_AUTH_TOKEN || crypto.randomBytes(32).toString('hex');
+const MAX_PICK_FILE_BYTES = 25 * 1024 * 1024; // 25MB
+const MAX_BACKEND_RESTARTS = 3;
+
+app.setName(APP_NAME);
+
+// Respect hardware_acceleration setting before app.whenReady()
+function shouldDisableHardwareAcceleration() {
+  try {
+    const userData = app.getPath('userData');
+    const candidates = [
+      path.join(userData, 'settings.json'),
+      path.join(userData, 'preferences.json')
+    ];
+    for (const filePath of candidates) {
+      if (!fs.existsSync(filePath)) continue;
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && (parsed.hardware_acceleration === false || parsed.hardwareAcceleration === false)) {
+        return true;
+      }
+    }
+  } catch {
+    // ignore malformed or unreadable preference files
+  }
+  return false;
+}
+
+if (shouldDisableHardwareAcceleration()) {
+  app.disableHardwareAcceleration();
+}
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
 
 let backendProc = null;
+let backendRestartCount = 0;
+let isQuitting = false;
+let isShuttingDownBackend = false;
 
 function buildBackendEnv() {
   const home = os.homedir();
@@ -25,7 +67,8 @@ function buildBackendEnv() {
   return {
     ...process.env,
     PATH: mergedPath,
-    CLANKERS_PORT: String(BACKEND_PORT)
+    CLANKERS_PORT: String(BACKEND_PORT),
+    CLANKERS_AUTH_TOKEN: AUTH_TOKEN
   };
 }
 
@@ -67,40 +110,253 @@ async function ensureBackend() {
   } catch {
     // ignore chmod errors on read-only mounts
   }
-  backendProc = spawn(bin, [], {
+  const proc = spawn(bin, [], {
     env: buildBackendEnv(),
     stdio: ['ignore', 'pipe', 'pipe']
   });
-  backendProc.stdout.on('data', (d) => process.stdout.write(`[rust] ${d}`));
-  backendProc.stderr.on('data', (d) => process.stderr.write(`[rust] ${d}`));
+  backendProc = proc;
+  proc.stdout.on('data', (d) => process.stdout.write(`[rust] ${d}`));
+  proc.stderr.on('data', (d) => process.stderr.write(`[rust] ${d}`));
+
+  proc.on('exit', (code, signal) => {
+    if (backendProc === proc) {
+      backendProc = null;
+    }
+    if (isQuitting) return;
+
+    console.error(`[rust] backend exited unexpectedly (code=${code}, signal=${signal})`);
+    if (backendRestartCount < MAX_BACKEND_RESTARTS) {
+      backendRestartCount += 1;
+      console.warn(`[rust] restarting backend (attempt ${backendRestartCount}/${MAX_BACKEND_RESTARTS})...`);
+      setTimeout(() => {
+        if (isQuitting) return;
+        ensureBackend().catch((err) => {
+          console.error('[rust] backend auto-restart failed:', err);
+        });
+      }, 500);
+    } else {
+      console.error(`[rust] backend exceeded max restarts (${MAX_BACKEND_RESTARTS}); not restarting.`);
+    }
+  });
 
   for (let i = 0; i < 60; i++) {
+    if (proc.exitCode !== null || proc.signalCode !== null) {
+      throw new Error(`Rust backend exited prematurely (code=${proc.exitCode}, signal=${proc.signalCode})`);
+    }
     if (await checkHealth()) return;
     await new Promise((r) => setTimeout(r, 150));
   }
   throw new Error('Timed out waiting for Rust backend to start');
 }
 
+function getWindowStatePath() {
+  return path.join(app.getPath('userData'), 'window-state.json');
+}
+
+function loadWindowState() {
+  const defaults = { width: 1040, height: 760 };
+  try {
+    const raw = fs.readFileSync(getWindowStatePath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return defaults;
+
+    const width = Number.isFinite(parsed.width) && parsed.width >= 780 ? Math.round(parsed.width) : defaults.width;
+    const height = Number.isFinite(parsed.height) && parsed.height >= 540 ? Math.round(parsed.height) : defaults.height;
+    const state = { width, height, isMaximized: Boolean(parsed.isMaximized) };
+
+    if (Number.isFinite(parsed.x) && Number.isFinite(parsed.y)) {
+      const x = Math.round(parsed.x);
+      const y = Math.round(parsed.y);
+      const displays = screen.getAllDisplays();
+      const visible = displays.some((display) => {
+        const wa = display.workArea;
+        return (
+          x < wa.x + wa.width - 50 &&
+          x + width > wa.x + 50 &&
+          y < wa.y + wa.height - 50 &&
+          y + height > wa.y + 50
+        );
+      });
+      if (visible) {
+        state.x = x;
+        state.y = y;
+      }
+    }
+    return state;
+  } catch {
+    return defaults;
+  }
+}
+
+function saveWindowState(win) {
+  if (!win || win.isDestroyed()) return;
+  try {
+    const isMaximized = win.isMaximized();
+    const bounds = isMaximized ? win.getNormalBounds() : win.getBounds();
+    const payload = {
+      width: bounds.width,
+      height: bounds.height,
+      x: bounds.x,
+      y: bounds.y,
+      isMaximized
+    };
+    const filePath = getWindowStatePath();
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf8');
+  } catch {
+    // ignore persistence errors
+  }
+}
+
+function buildApplicationMenu() {
+  const isMac = process.platform === 'darwin';
+  const template = [
+    ...(isMac
+      ? [
+          {
+            label: APP_NAME,
+            submenu: [
+              { role: 'about' },
+              { type: 'separator' },
+              { role: 'services' },
+              { type: 'separator' },
+              { role: 'hide' },
+              { role: 'hideOthers' },
+              { role: 'unhide' },
+              { type: 'separator' },
+              { role: 'quit' }
+            ]
+          }
+        ]
+      : []),
+    {
+      label: 'File',
+      submenu: [
+        {
+          label: 'New Window',
+          accelerator: 'CmdOrCtrl+N',
+          click: () => createWindow()
+        },
+        { type: 'separator' },
+        isMac ? { role: 'close' } : { role: 'quit' }
+      ]
+    },
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        ...(isMac
+          ? [
+              { role: 'pasteAndMatchStyle' },
+              { role: 'delete' },
+              { role: 'selectAll' }
+            ]
+          : [{ role: 'delete' }, { type: 'separator' }, { role: 'selectAll' }])
+      ]
+    },
+    {
+      label: 'View',
+      submenu: [
+        { role: 'reload' },
+        { role: 'forceReload' },
+        { role: 'toggleDevTools' },
+        { type: 'separator' },
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        { type: 'separator' },
+        { role: 'togglefullscreen' }
+      ]
+    },
+    {
+      label: 'Window',
+      submenu: [
+        { role: 'minimize' },
+        { role: 'zoom' },
+        ...(isMac
+          ? [{ type: 'separator' }, { role: 'front' }, { type: 'separator' }, { role: 'window' }]
+          : [{ role: 'close' }])
+      ]
+    }
+  ];
+  const menu = Menu.buildFromTemplate(template);
+  Menu.setApplicationMenu(menu);
+}
+
+function isAllowedExternalUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedNavigationUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'file:') return true;
+    if (IS_DEV && parsed.origin === DEV_SERVER_ORIGIN) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 function createWindow(botId = null) {
+  const existingCount = BrowserWindow.getAllWindows().length;
+  const saved = loadWindowState();
+  const offset = existingCount > 0 ? Math.min(existingCount * 24, 120) : 0;
+
   const win = new BrowserWindow({
-    width: 1040,
-    height: 760,
+    width: saved.width,
+    height: saved.height,
+    x: Number.isFinite(saved.x) ? saved.x + offset : undefined,
+    y: Number.isFinite(saved.y) ? saved.y + offset : undefined,
     minWidth: 780,
     minHeight: 540,
-    title: 'Grok Bot',
+    title: APP_NAME,
     backgroundColor: '#0e0e0e',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     trafficLightPosition: process.platform === 'darwin' ? { x: 16, y: 18 } : undefined,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      sandbox: true
     }
+  });
+
+  if (saved.isMaximized && existingCount === 0) {
+    win.maximize();
+  }
+
+  let saveTimer = null;
+  const scheduleSave = () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      saveWindowState(win);
+    }, 250);
+  };
+  win.on('resize', scheduleSave);
+  win.on('move', scheduleSave);
+  win.on('close', () => {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    saveWindowState(win);
   });
 
   if (IS_DEV) {
     const q = botId ? `?botId=${encodeURIComponent(botId)}` : '';
-    win.loadURL(`http://127.0.0.1:5173/${q}`);
+    win.loadURL(`${DEV_SERVER_ORIGIN}/${q}`);
   } else {
     win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), {
       query: botId ? { botId } : undefined
@@ -108,14 +364,27 @@ function createWindow(botId = null) {
   }
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    if (isAllowedExternalUrl(url)) {
+      shell.openExternal(url);
+    }
     return { action: 'deny' };
+  });
+
+  win.webContents.on('will-navigate', (event, url) => {
+    if (!isAllowedNavigationUrl(url)) {
+      event.preventDefault();
+      if (isAllowedExternalUrl(url)) {
+        shell.openExternal(url);
+      }
+    }
   });
 
   return win;
 }
 
 ipcMain.handle('get-backend-url', () => BACKEND_URL);
+
+ipcMain.handle('get-auth-token', () => AUTH_TOKEN);
 
 ipcMain.handle('open-new-window', (_event, botId) => {
   createWindow(botId || null);
@@ -130,7 +399,7 @@ ipcMain.handle('copy-text', (_event, text) => {
 ipcMain.handle('notify', (_event, { title, body }) => {
   if (Notification.isSupported()) {
     new Notification({
-      title: String(title || 'Grok Bot'),
+      title: String(title || APP_NAME),
       body: String(body || '')
     }).show();
     return true;
@@ -158,39 +427,118 @@ ipcMain.handle('pick-files', async () => {
     txt: 'text/plain',
     md: 'text/markdown',
     json: 'application/json',
-    csv: 'text/csv'
+    csv: 'text/csv',
+    ts: 'text/typescript',
+    js: 'text/javascript',
+    rs: 'text/x-rust'
   };
-  return res.filePaths.map((fp) => {
-    const buf = fs.readFileSync(fp);
+  const results = [];
+  for (const fp of res.filePaths) {
+    const stat = await fs.promises.stat(fp);
+    if (stat.size > MAX_PICK_FILE_BYTES) {
+      throw new Error(`File "${path.basename(fp)}" exceeds the 25MB size limit.`);
+    }
+    const buf = await fs.promises.readFile(fp);
     const ext = path.extname(fp).slice(1).toLowerCase();
-    return {
+    results.push({
       name: path.basename(fp),
       mime: mimeMap[ext] || 'application/octet-stream',
       size: buf.length,
       base64: buf.toString('base64')
-    };
-  });
+    });
+  }
+  return results;
 });
 
-app.whenReady().then(async () => {
-  app.setName('Grok Bot');
-  try {
-    await ensureBackend();
-    createWindow();
-  } catch (err) {
-    console.error('Failed to start Clankers:', err);
-    app.quit();
+ipcMain.handle('pick-directory', async () => {
+  const res = await dialog.showOpenDialog({
+    properties: ['openDirectory', 'createDirectory']
+  });
+  if (res.canceled || !res.filePaths.length) return null;
+  return res.filePaths[0];
+});
+
+ipcMain.handle('get-app-version', () => app.getVersion());
+
+ipcMain.handle('get-device-info', () => ({
+  hostname: os.hostname(),
+  platform: process.platform,
+  arch: process.arch,
+  osVersion: os.release()
+}));
+
+if (gotSingleInstanceLock) {
+  app.on('second-instance', () => {
+    const windows = BrowserWindow.getAllWindows();
+    if (windows.length > 0) {
+      const win = windows[0];
+      if (win.isMinimized()) win.restore();
+      win.focus();
+    } else {
+      createWindow();
+    }
+  });
+
+  app.whenReady().then(async () => {
+    app.setName(APP_NAME);
+    buildApplicationMenu();
+    try {
+      await ensureBackend();
+      createWindow();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error('Failed to start Clankers:', err);
+      dialog.showErrorBox('Clankers Startup Error', `Failed to start the Clankers backend:\n\n${message}`);
+      app.quit();
+    }
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+  });
+}
+
+app.on('before-quit', (event) => {
+  isQuitting = true;
+  if (!backendProc || backendProc.exitCode !== null || backendProc.signalCode !== null) {
+    backendProc = null;
+    return;
+  }
+  if (isShuttingDownBackend) {
+    event.preventDefault();
+    return;
   }
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
-  });
-});
+  event.preventDefault();
+  isShuttingDownBackend = true;
+  const proc = backendProc;
+  backendProc = null;
 
-app.on('before-quit', () => {
-  if (backendProc && !backendProc.killed) {
-    backendProc.kill('SIGTERM');
-    backendProc = null;
+  let finished = false;
+  const finishQuit = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(killTimer);
+    app.quit();
+  };
+
+  proc.once('exit', finishQuit);
+
+  const killTimer = setTimeout(() => {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore if already exited
+      }
+    }
+    finishQuit();
+  }, 2000);
+
+  try {
+    proc.kill('SIGTERM');
+  } catch {
+    finishQuit();
   }
 });
 

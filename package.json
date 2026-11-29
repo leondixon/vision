@@ -10,8 +10,9 @@
     "build:rust": "cargo build --release --manifest-path backend/Cargo.toml",
     "build": "npm run build:web && npm run build:rust",
     "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "cargo test --manifest-path backend/Cargo.toml && bun run check",
     "start": "electron electron/main.cjs",
-    "dev": "CLANKERS_DEV=1 electron electron/main.cjs",
+    "dev": "node scripts/dev.mjs",
     "package:mac": "npm run build && electron-builder --mac --arm64"
   },
   "build": {
@@ -37,7 +38,15 @@
         { "target": "dmg", "arch": ["arm64"] },
         { "target": "zip", "arch": ["arm64"] }
       ],
-      "identity": null
+      "identity": null,
+      "extendInfo": {
+        "NSAppleEventsUsageDescription": "Clankers uses Apple Events to automate macOS apps and workflows you authorize.",
+        "NSContactsUsageDescription": "Clankers accesses your Contacts when you ask an assistant to look up contact information.",
+        "NSCalendarsUsageDescription": "Clankers accesses your Calendars to view and schedule events at your request.",
+        "NSRemindersUsageDescription": "Clankers accesses your Reminders to read and create tasks at your request.",
+        "NSMicrophoneUsageDescription": "Clankers uses your microphone for voice input and conversations.",
+        "NSLocationUsageDescription": "Clankers uses your location when you ask for location-aware assistance."
+      }
     }
   },
   "dependencies": {
