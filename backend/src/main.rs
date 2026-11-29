@@ -10,10 +10,112 @@ mod scheduler;
 
 use crate::db::Database;
 use crate::routes::{build_router, AppState};
+use axum::{
+    extract::Request,
+    http::{header, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use tower_http::cors::{Any, CorsLayer};
+use std::sync::Arc;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(crate) fn check_auth_token(
+    expected: &str,
+    auth_header: Option<&str>,
+    query: Option<&str>,
+) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    let expected_bytes = expected.as_bytes();
+    if let Some(h) = auth_header {
+        if let Some(bearer) = h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")) {
+            if constant_time_eq(bearer.trim().as_bytes(), expected_bytes) {
+                return true;
+            }
+        }
+    }
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some(val) = pair.strip_prefix("token=") {
+                if constant_time_eq(val.as_bytes(), expected_bytes) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+async fn auth_middleware(
+    axum::extract::State(expected_token): axum::extract::State<Arc<String>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if expected_token.is_empty() {
+        return next.run(req).await;
+    }
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    let path = req.uri().path();
+    if path == "/api/health" || !path.starts_with("/api/") {
+        return next.run(req).await;
+    }
+
+    let auth_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let query = req.uri().query();
+
+    if check_auth_token(&expected_token, auth_header, query) {
+        next.run(req).await
+    } else {
+        (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Unauthorized" }))).into_response()
+    }
+}
+
+fn build_cors_layer(port: u16) -> CorsLayer {
+    let origins: Vec<HeaderValue> = vec![
+        "http://127.0.0.1:5173".parse().unwrap(),
+        "http://localhost:5173".parse().unwrap(),
+        "null".parse().unwrap(),
+        format!("http://127.0.0.1:{port}").parse().unwrap(),
+    ];
+
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::ACCEPT,
+        ])
+}
 
 #[tokio::main]
 async fn main() {
@@ -31,15 +133,22 @@ async fn main() {
                 .join("Clankers")
         });
 
+    let auth_token = Arc::new(
+        env::var("CLANKERS_AUTH_TOKEN")
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    );
+
     let db = Database::open(&data_dir).expect("Failed to initialize SQLite database");
     scheduler::spawn_scheduler(db.clone());
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let cors = build_cors_layer(port);
 
-    let app = build_router(AppState { db }).layer(cors);
+    let app = build_router(AppState { db })
+        .layer(middleware::from_fn_with_state(auth_token, auth_middleware))
+        .layer(cors);
+
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     println!("clankers-backend listening on http://{}", addr);
 
@@ -47,4 +156,20 @@ async fn main() {
         .await
         .expect("Failed to bind TCP listener");
     axum::serve(listener, app).await.expect("Server error");
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+
+    #[test]
+    fn test_check_auth_token() {
+        assert!(check_auth_token("", None, None));
+        assert!(!check_auth_token("secret123", None, None));
+        assert!(!check_auth_token("secret123", Some("Bearer wrong"), None));
+        assert!(check_auth_token("secret123", Some("Bearer secret123"), None));
+        assert!(check_auth_token("secret123", Some("bearer secret123"), None));
+        assert!(check_auth_token("secret123", None, Some("foo=1&token=secret123&bar=2")));
+        assert!(!check_auth_token("secret123", None, Some("token=wrong")));
+    }
 }

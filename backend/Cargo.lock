@@ -163,6 +163,7 @@ dependencies = [
  "dirs",
  "futures-util",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

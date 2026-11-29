@@ -23,10 +23,15 @@ use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
 use std::fs;
+use std::io::Read;
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
+
+const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+const MAX_COMPUTER_FILE_BYTES: usize = 128 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -38,24 +43,33 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .route("/api/bots", get(list_bots).post(create_bot))
         .route("/api/bots/{id}", get(get_bot).patch(update_bot).delete(delete_bot))
-        .route("/api/bots/{id}/messages", get(list_messages))
+        .route("/api/bots/{id}/messages", get(list_messages).delete(clear_bot_messages))
         .route("/api/bots/{id}/messages/stream", post(stream_message))
         .route("/api/bots/{id}/messages/regenerate/stream", post(regenerate_message_stream))
         .route("/api/bots/{id}/onboarding/stream", post(stream_onboarding))
         .route("/api/bots/{id}/computer", get(get_bot_computer))
+        .route("/api/bots/{id}/computer/file", get(get_bot_computer_file))
+        .route("/api/bots/{id}/computer/status", post(set_bot_computer_status))
         .route("/api/bots/{id}/computer/exec", post(exec_bot_computer))
         .route("/api/bots/{id}/computer/logs/{log_id}/approve", post(approve_computer_log))
         .route("/api/bots/{id}/computer/logs/{log_id}/reject", post(reject_computer_log))
         .route("/api/bots/{id}/members", get(list_bot_members).post(create_bot_member))
-        .route("/api/bots/{id}/members/{member_id}", delete(delete_bot_member))
+        .route(
+            "/api/bots/{id}/members/{member_id}",
+            patch(update_bot_member).delete(delete_bot_member),
+        )
         .route("/api/bots/{id}/teach", post(teach_task))
         .route("/api/macos/status", get(macos_status))
         .route("/api/macos/query", post(macos_query))
         .route("/api/events/updates", get(get_updates))
+        .route("/api/messages/{id}", patch(update_message).delete(delete_message))
         .route("/api/messages/{id}/reactions", post(toggle_reaction))
         .route("/api/messages/{id}/card-answer", post(answer_card))
         .route("/api/bots/{id}/attachments", post(upload_attachment))
-        .route("/api/attachments/{filename}", get(serve_attachment))
+        .route(
+            "/api/attachments/{filename}",
+            get(serve_attachment).delete(delete_attachment),
+        )
         .route("/api/bots/{id}/library", get(get_library))
         .route("/api/bots/{id}/routines", get(list_routines).post(create_routine))
         .route("/api/routines/{id}", patch(update_routine).delete(delete_routine))
@@ -64,10 +78,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/skills/{id}", patch(update_skill).delete(delete_skill))
         .route("/api/connectors", get(list_global_connectors))
         .route("/api/connectors/{id}/toggle", post(toggle_connector))
+        .route("/api/connectors/{id}/credentials", patch(update_connector_credentials))
         .route("/api/connectors/{id}", delete(delete_connector))
         .route("/api/bots/{id}/connectors", get(list_bot_connectors).post(add_bot_connector))
         .route("/api/vault", get(list_vault).post(create_vault))
-        .route("/api/vault/{id}", delete(delete_vault))
+        .route("/api/vault/{id}", patch(update_vault).delete(delete_vault))
         .route("/api/settings", get(get_settings).patch(patch_settings))
         .route("/api/settings/test-provider", post(test_provider))
         .route("/api/integrations/status", get(integrations_status))
@@ -78,8 +93,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/threads/{id}/participants/{bot_id}", delete(remove_thread_participant))
         .route("/api/threads/{id}/messages", get(list_thread_messages))
         .route("/api/threads/{id}/messages/stream", post(stream_thread_message))
+        .route(
+            "/api/threads/{id}/messages/regenerate/stream",
+            post(regenerate_thread_message_stream),
+        )
         .route("/api/threads/{id}/attachments", post(upload_thread_attachment))
         .route("/api/threads/{id}/summarize", post(summarize_thread))
+        .route(
+            "/api/thread-messages/{id}",
+            patch(update_thread_message).delete(delete_thread_message),
+        )
         .route("/api/thread-messages/{id}/reactions", post(toggle_thread_reaction))
         .route("/api/search", get(search))
         .with_state(state)
@@ -144,9 +167,56 @@ async fn delete_bot(State(state): State<AppState>, Path(id): Path<String>) -> Re
     }
 }
 
-async fn list_messages(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match state.db.list_messages(&id) {
+#[derive(Deserialize, Default)]
+struct PaginationQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_messages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<PaginationQuery>,
+) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    match state.db.list_messages_paginated(&id, q.limit, q.offset) {
         Ok(msgs) => Json(msgs).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn clear_bot_messages(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    match state.db.clear_bot_messages(&id) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn update_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchMessageReq>,
+) -> Response {
+    match state.db.update_message(&id, &req.content) {
+        Ok(Some(msg)) => Json(msg).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Message not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn delete_message(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.delete_message(&id) {
+        Ok(true) => Json(json!({ "deleted": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Message not found".into()),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -176,7 +246,7 @@ async fn stream_onboarding(
         let _ = tx.send(send_ev(StreamEvent::Thinking {})).await;
         tokio::time::sleep(Duration::from_millis(750)).await;
 
-        let (greeting, card) = llm::build_onboarding_greeting(&bot.name, &settings.user_name);
+        let (greeting, card) = llm::build_onboarding_greeting(&bot, &settings.user_name);
         for word in greeting.split_inclusive(' ') {
             if tx
                 .send(send_ev(StreamEvent::Delta {
@@ -215,6 +285,214 @@ async fn stream_onboarding(
     });
 
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
+fn spawn_kickoff_specialist_replies(
+    db: Database,
+    thread: Thread,
+    all_bots: Vec<Bot>,
+    mentioned_ids: Vec<String>,
+    settings: AppSettings,
+) {
+    if mentioned_ids.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut current_thread = thread;
+        let targets: Vec<Bot> = mentioned_ids
+            .iter()
+            .filter_map(|id| all_bots.iter().find(|b| b.id == *id).cloned())
+            .filter(|b| b.role != "chief_of_staff")
+            .collect();
+        for responder in targets {
+            let history = db
+                .list_thread_messages(&current_thread.id)
+                .unwrap_or_default();
+            let skills = db.list_skills(&responder.id).unwrap_or_default();
+            let ws_ctx = build_bot_workspace_context(&db, &responder);
+            let mut llm_rx = llm::stream_thread_reply(
+                responder.clone(),
+                current_thread.clone(),
+                history,
+                skills,
+                settings.clone(),
+                ws_ctx,
+                Some(db.clone()),
+            );
+            let mut full_text = String::new();
+            let mut had_error = false;
+            while let Some(chunk) = llm_rx.recv().await {
+                match chunk {
+                    Ok(delta) => full_text.push_str(&delta),
+                    Err(err) => {
+                        eprintln!(
+                            "[kickoff] Specialist '{}' failed in thread {}: {}",
+                            responder.name, current_thread.id, err
+                        );
+                        had_error = true;
+                        break;
+                    }
+                }
+            }
+            if had_error || full_text.trim().is_empty() {
+                continue;
+            }
+            let (reply_mentions, _) = orchestrator::extract_mentions(&full_text, &all_bots);
+            if let Ok(_) = db.insert_thread_message(
+                &current_thread.id,
+                "bot",
+                Some(responder.id.clone()),
+                &responder.name,
+                Some(responder.shape.clone()),
+                Some(responder.color.clone()),
+                responder.provider.clone(),
+                &full_text,
+                None,
+                reply_mentions,
+                vec![],
+                None,
+                true,
+            ) {
+                current_thread = db
+                    .get_thread(&current_thread.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(current_thread);
+            }
+        }
+    });
+}
+
+async fn apply_chief_thread_plan(
+    db: &Database,
+    bot: &Bot,
+    origin_msg_id: Option<String>,
+    full_text: &str,
+    workspace_bots: &[Bot],
+    settings: &AppSettings,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+) -> (String, Option<ThreadRef>) {
+    let send_ev = |ev: StreamEvent| -> Result<Event, Infallible> {
+        Ok(Event::default().data(serde_json::to_string(&ev).unwrap_or_default()))
+    };
+    let mut thread_ref: Option<ThreadRef> = None;
+    let (cleaned, plan_opt) = orchestrator::parse_thread_plan(full_text);
+    if let Some(plan) = plan_opt {
+        let mut participant_ids: Vec<String> = Vec::new();
+        for token in &plan.participants {
+            if let Some(bid) = orchestrator::resolve_bot_identifier(token, workspace_bots) {
+                if bid != bot.id && !participant_ids.contains(&bid) {
+                    participant_ids.push(bid);
+                }
+            }
+        }
+        let create_req = CreateThreadReq {
+            title: plan.title.clone(),
+            slug: plan.slug.clone(),
+            topic: Some(plan.topic.clone()),
+            participant_ids: participant_ids.clone(),
+            created_by_bot_id: Some(bot.id.clone()),
+            origin_message_id: origin_msg_id,
+            initial_message: None,
+        };
+        if let Ok(created_thread) = db.create_thread(create_req) {
+            let sys_text = if created_thread.topic.is_empty() {
+                format!("{} started #{}", bot.name, created_thread.slug)
+            } else {
+                format!(
+                    "{} started #{} — {}",
+                    bot.name, created_thread.slug, created_thread.topic
+                )
+            };
+            let _ = db.insert_thread_message(
+                &created_thread.id,
+                "system",
+                None,
+                "System",
+                None,
+                None,
+                None,
+                &sys_text,
+                None,
+                vec![],
+                vec![],
+                None,
+                false,
+            );
+
+            let kickoff = if plan.kickoff.trim().is_empty() {
+                format!(
+                    "Kicking off **#{}** — {}",
+                    created_thread.slug, created_thread.topic
+                )
+            } else {
+                plan.kickoff.trim().to_string()
+            };
+            let (kickoff_mentions, _) = orchestrator::extract_mentions(&kickoff, workspace_bots);
+            let _ = db.insert_thread_message(
+                &created_thread.id,
+                "bot",
+                Some(bot.id.clone()),
+                &bot.name,
+                Some(bot.shape.clone()),
+                Some(bot.color.clone()),
+                bot.provider.clone(),
+                &kickoff,
+                None,
+                kickoff_mentions.clone(),
+                vec![],
+                None,
+                false,
+            );
+
+            let refreshed = db
+                .get_thread(&created_thread.id)
+                .ok()
+                .flatten()
+                .unwrap_or(created_thread);
+
+            let tref = ThreadRef {
+                thread_id: refreshed.id.clone(),
+                slug: refreshed.slug.clone(),
+                title: refreshed.title.clone(),
+                topic: refreshed.topic.clone(),
+                participant_ids: refreshed
+                    .participants
+                    .iter()
+                    .map(|p| p.bot_id.clone())
+                    .collect(),
+            };
+            thread_ref = Some(tref);
+
+            // Auto-trigger replies from mentioned specialists (or planned participants if none explicitly mentioned)
+            let trigger_ids = if kickoff_mentions.is_empty() {
+                participant_ids
+            } else {
+                kickoff_mentions
+            };
+            spawn_kickoff_specialist_replies(
+                db.clone(),
+                refreshed.clone(),
+                workspace_bots.to_vec(),
+                trigger_ids,
+                settings.clone(),
+            );
+
+            let _ = tx
+                .send(send_ev(StreamEvent::ThreadCreated { thread: refreshed }))
+                .await;
+        }
+    }
+    let final_content = if cleaned.trim().is_empty() {
+        if let Some(ref tref) = thread_ref {
+            format!("Spun up **#{}** ({}) for this.", tref.slug, tref.title)
+        } else {
+            "Done.".to_string()
+        }
+    } else {
+        cleaned
+    };
+    (final_content, thread_ref)
 }
 
 async fn stream_message(
@@ -288,16 +566,28 @@ async fn stream_message(
             bot.clone(),
             history,
             skills,
-            settings,
+            settings.clone(),
             extra_ctx,
             workspace_bots.clone(),
+            Some(db.clone()),
         );
         let mut full_text = String::new();
+        let mut plan_filter = orchestrator::ThreadPlanStreamFilter::new();
         while let Some(chunk) = llm_rx.recv().await {
             match chunk {
                 Ok(delta) => {
                     full_text.push_str(&delta);
-                    if tx.send(send_ev(StreamEvent::Delta { text: delta })).await.is_err() {
+                    let visible = if is_chief {
+                        plan_filter.push(&delta)
+                    } else {
+                        delta
+                    };
+                    if !visible.is_empty()
+                        && tx
+                            .send(send_ev(StreamEvent::Delta { text: visible }))
+                            .await
+                            .is_err()
+                    {
                         return;
                     }
                 }
@@ -307,112 +597,28 @@ async fn stream_message(
                 }
             }
         }
-
-        let mut thread_ref: Option<ThreadRef> = None;
-        let final_content = if is_chief {
-            let (cleaned, plan_opt) = orchestrator::parse_thread_plan(&full_text);
-            if let Some(plan) = plan_opt {
-                let mut participant_ids: Vec<String> = Vec::new();
-                for token in &plan.participants {
-                    if let Some(bid) = orchestrator::resolve_bot_identifier(token, &workspace_bots) {
-                        if bid != bot.id && !participant_ids.contains(&bid) {
-                            participant_ids.push(bid);
-                        }
-                    }
-                }
-                let create_req = CreateThreadReq {
-                    title: plan.title.clone(),
-                    slug: plan.slug.clone(),
-                    topic: Some(plan.topic.clone()),
-                    participant_ids: participant_ids.clone(),
-                    created_by_bot_id: Some(bot.id.clone()),
-                    origin_message_id: Some(origin_msg_id),
-                    initial_message: None,
-                };
-                if let Ok(created_thread) = db.create_thread(create_req) {
-                    let sys_text = if created_thread.topic.is_empty() {
-                        format!("{} started #{}", bot.name, created_thread.slug)
-                    } else {
-                        format!(
-                            "{} started #{} — {}",
-                            bot.name, created_thread.slug, created_thread.topic
-                        )
-                    };
-                    let _ = db.insert_thread_message(
-                        &created_thread.id,
-                        "system",
-                        None,
-                        "System",
-                        None,
-                        None,
-                        None,
-                        &sys_text,
-                        None,
-                        vec![],
-                        vec![],
-                        None,
-                        false,
-                    );
-
-                    let kickoff = if plan.kickoff.trim().is_empty() {
-                        format!("Kicking off **#{}** — {}", created_thread.slug, created_thread.topic)
-                    } else {
-                        plan.kickoff.trim().to_string()
-                    };
-                    let (kickoff_mentions, _) = orchestrator::extract_mentions(&kickoff, &workspace_bots);
-                    let _ = db.insert_thread_message(
-                        &created_thread.id,
-                        "bot",
-                        Some(bot.id.clone()),
-                        &bot.name,
-                        Some(bot.shape.clone()),
-                        Some(bot.color.clone()),
-                        bot.provider.clone(),
-                        &kickoff,
-                        None,
-                        kickoff_mentions,
-                        vec![],
-                        None,
-                        false,
-                    );
-
-                    let refreshed = db
-                        .get_thread(&created_thread.id)
-                        .ok()
-                        .flatten()
-                        .unwrap_or(created_thread);
-
-                    let tref = ThreadRef {
-                        thread_id: refreshed.id.clone(),
-                        slug: refreshed.slug.clone(),
-                        title: refreshed.title.clone(),
-                        topic: refreshed.topic.clone(),
-                        participant_ids: refreshed
-                            .participants
-                            .iter()
-                            .map(|p| p.bot_id.clone())
-                            .collect(),
-                    };
-                    thread_ref = Some(tref);
-
-                    let _ = tx
-                        .send(send_ev(StreamEvent::ThreadCreated { thread: refreshed }))
-                        .await;
-                }
+        if is_chief {
+            let tail = plan_filter.finish();
+            if !tail.is_empty() {
+                let _ = tx.send(send_ev(StreamEvent::Delta { text: tail })).await;
             }
-            if cleaned.trim().is_empty() {
-                if let Some(ref tref) = thread_ref {
-                    format!("Spun up **#{}** ({}) for this.", tref.slug, tref.title)
-                } else {
-                    "Done.".to_string()
-                }
-            } else {
-                cleaned
-            }
+        }
+
+        let (final_content, thread_ref) = if is_chief {
+            apply_chief_thread_plan(
+                &db,
+                &bot,
+                Some(origin_msg_id),
+                &full_text,
+                &workspace_bots,
+                &settings,
+                &tx,
+            )
+            .await
         } else if full_text.trim().is_empty() {
-            "Done.".to_string()
+            ("Done.".to_string(), None)
         } else {
-            full_text
+            (full_text, None)
         };
 
         match db.insert_message_with_thread_ref(
@@ -423,7 +629,7 @@ async fn stream_message(
             vec![],
             None,
             thread_ref,
-            false,
+            true,
         ) {
             Ok(assistant_msg) => {
                 if let Ok(Some(updated_bot)) = db.get_bot(&bot.id) {
@@ -468,20 +674,44 @@ async fn answer_card(
     }
 }
 
-async fn upload_attachment(
-    State(state): State<AppState>,
-    Path(_bot_id): Path<String>,
-    Json(req): Json<UploadAttachmentReq>,
-) -> Response {
+fn sanitize_attachment_filename(filename: &str) -> Result<&str, String> {
+    if filename.is_empty() || filename.len() > 200 {
+        return Err("Invalid filename".into());
+    }
+    if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
+        return Err("Invalid filename".into());
+    }
+    if !filename
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err("Invalid filename".into());
+    }
+    if filename.starts_with('.') {
+        return Err("Invalid filename".into());
+    }
+    Ok(filename)
+}
+
+fn save_attachment_bytes(state: &AppState, req: UploadAttachmentReq) -> Response {
     let bytes = match STANDARD.decode(req.base64.trim()) {
         Ok(b) => b,
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("Invalid base64: {e}")),
     };
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return err_resp(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "Attachment exceeds maximum allowed size of {} MB",
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ),
+        );
+    }
     let ext = req
         .name
         .rsplit('.')
         .next()
-        .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_alphanumeric()))
+        .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
         .unwrap_or("bin");
     let id = format!("att-{}", Uuid::new_v4());
     let filename = format!("{}.{}", id, ext);
@@ -504,33 +734,98 @@ async fn upload_attachment(
     (StatusCode::CREATED, Json(att)).into_response()
 }
 
+async fn upload_attachment(
+    State(state): State<AppState>,
+    Path(bot_id): Path<String>,
+    Json(req): Json<UploadAttachmentReq>,
+) -> Response {
+    match state.db.get_bot(&bot_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    save_attachment_bytes(&state, req)
+}
+
 async fn serve_attachment(
     State(state): State<AppState>,
     Path(filename): Path<String>,
 ) -> Response {
-    if filename.contains('/') || filename.contains("..") || filename.contains('\\') {
-        return err_resp(StatusCode::BAD_REQUEST, "Invalid filename".into());
-    }
-    let path = state.db.attachments_dir.join(&filename);
+    let safe_name = match sanitize_attachment_filename(&filename) {
+        Ok(n) => n,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let path = state.db.attachments_dir.join(safe_name);
     let bytes = match fs::read(&path) {
         Ok(b) => b,
         Err(_) => return err_resp(StatusCode::NOT_FOUND, "Attachment not found".into()),
     };
-    let mime = match filename.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "pdf" => "application/pdf",
-        "txt" | "md" => "text/plain; charset=utf-8",
-        "json" => "application/json",
-        _ => "application/octet-stream",
+    let ext = safe_name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    let (mime, force_download) = match ext.as_str() {
+        "png" => ("image/png", false),
+        "jpg" | "jpeg" => ("image/jpeg", false),
+        "gif" => ("image/gif", false),
+        "webp" => ("image/webp", false),
+        "svg" => ("image/svg+xml", true),
+        "html" | "htm" => ("text/html; charset=utf-8", true),
+        "pdf" => ("application/pdf", false),
+        "txt" | "md" | "rs" => ("text/plain; charset=utf-8", false),
+        "ts" => ("text/typescript; charset=utf-8", false),
+        "js" => ("text/javascript; charset=utf-8", false),
+        "csv" => ("text/csv; charset=utf-8", false),
+        "json" => ("application/json", false),
+        _ => ("application/octet-stream", true),
     };
-    ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+
+    let mut resp = (
+        [
+            (header::CONTENT_TYPE, mime.to_string()),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; sandbox".to_string(),
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        bytes,
+    )
+        .into_response();
+
+    if force_download {
+        if let Ok(val) = format!("attachment; filename=\"{}\"", safe_name).parse() {
+            resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+        }
+    }
+    resp
+}
+
+async fn delete_attachment(
+    State(state): State<AppState>,
+    Path(filename): Path<String>,
+) -> Response {
+    let safe_name = match sanitize_attachment_filename(&filename) {
+        Ok(n) => n,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let path = state.db.attachments_dir.join(safe_name);
+    if !path.exists() {
+        return err_resp(StatusCode::NOT_FOUND, "Attachment not found".into());
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => Json(json!({ "deleted": true })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Delete failed: {e}")),
+    }
 }
 
 async fn get_library(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
     match state.db.list_library(&id) {
         Ok(lib) => Json(lib).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -538,6 +833,11 @@ async fn get_library(State(state): State<AppState>, Path(id): Path<String>) -> R
 }
 
 async fn list_routines(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
     match state.db.list_routines(&id) {
         Ok(r) => Json(r).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -549,6 +849,11 @@ async fn create_routine(
     Path(id): Path<String>,
     Json(req): Json<CreateRoutineReq>,
 ) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
     match state.db.create_routine(&id, req) {
         Ok(r) => (StatusCode::CREATED, Json(r)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
@@ -583,6 +888,11 @@ async fn run_routine(State(state): State<AppState>, Path(id): Path<String>) -> R
 }
 
 async fn list_skills(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
     match state.db.list_skills(&id) {
         Ok(s) => Json(s).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -594,6 +904,11 @@ async fn create_skill(
     Path(id): Path<String>,
     Json(req): Json<CreateSkillReq>,
 ) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
     match state.db.create_skill(&id, req) {
         Ok(s) => (StatusCode::CREATED, Json(s)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
@@ -628,6 +943,11 @@ async fn list_global_connectors(State(state): State<AppState>) -> Response {
 }
 
 async fn list_bot_connectors(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
     match state.db.list_connectors(Some(&id)) {
         Ok(c) => Json(c).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -639,6 +959,11 @@ async fn add_bot_connector(
     Path(id): Path<String>,
     Json(req): Json<AddBotConnectorReq>,
 ) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
     match state.db.add_bot_connector(&id, req) {
         Ok(c) => (StatusCode::CREATED, Json(c)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
@@ -647,6 +972,21 @@ async fn add_bot_connector(
 
 async fn toggle_connector(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.db.toggle_connector(&id) {
+        Ok(Some(c)) => Json(c).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Connector not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn update_connector_credentials(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchConnectorCredentialsReq>,
+) -> Response {
+    match state
+        .db
+        .update_connector_credentials(&id, req.token, req.config_json)
+    {
         Ok(Some(c)) => Json(c).into_response(),
         Ok(None) => err_resp(StatusCode::NOT_FOUND, "Connector not found".into()),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -677,6 +1017,18 @@ async fn create_vault(State(state): State<AppState>, Json(req): Json<CreateVault
     match state.db.create_vault(req) {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn update_vault(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchVaultReq>,
+) -> Response {
+    match state.db.update_vault(&id, req) {
+        Ok(Some(v)) => Json(v).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Vault entry not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -890,19 +1242,53 @@ async fn remove_thread_participant(
     }
 }
 
-async fn list_thread_messages(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match state.db.list_thread_messages(&id) {
+async fn list_thread_messages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<PaginationQuery>,
+) -> Response {
+    match state.db.get_thread(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    match state.db.list_thread_messages_paginated(&id, q.limit, q.offset) {
         Ok(msgs) => Json(msgs).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn update_thread_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchMessageReq>,
+) -> Response {
+    match state.db.update_thread_message(&id, &req.content) {
+        Ok(Some(msg)) => Json(msg).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread message not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn delete_thread_message(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.delete_thread_message(&id) {
+        Ok(true) => Json(json!({ "deleted": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Thread message not found".into()),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
 async fn upload_thread_attachment(
     State(state): State<AppState>,
-    Path(_thread_id): Path<String>,
+    Path(thread_id): Path<String>,
     Json(req): Json<UploadAttachmentReq>,
 ) -> Response {
-    upload_attachment(State(state), Path(String::new()), Json(req)).await
+    match state.db.get_thread(&thread_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    save_attachment_bytes(&state, req)
 }
 
 async fn toggle_thread_reaction(
@@ -927,35 +1313,114 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
         Ok(m) => m,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
+    let settings = state.db.get_settings().unwrap_or_default();
 
     let participant_names: Vec<String> = thread.participants.iter().map(|p| p.name.clone()).collect();
-    let highlights: Vec<String> = msgs
-        .iter()
-        .filter(|m| m.sender_type != "system" && !m.content.trim().is_empty())
-        .rev()
-        .take(5)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .map(|m| {
-            let line = m.content.lines().next().unwrap_or("").trim();
-            let clipped: String = line.chars().take(120).collect();
-            format!("- **{}**: {}", m.sender_name, clipped)
-        })
-        .collect();
+    let fallback_summary = || {
+        let highlights: Vec<String> = msgs
+            .iter()
+            .filter(|m| m.sender_type != "system" && !m.content.trim().is_empty())
+            .rev()
+            .take(5)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| {
+                let line = m.content.lines().next().unwrap_or("").trim();
+                let clipped: String = line.chars().take(120).collect();
+                format!("- **{}**: {}", m.sender_name, clipped)
+            })
+            .collect();
 
-    let summary = format!(
-        "**Summary of #{} ({})**\nParticipants: {}\nMessages: {}\n\n{}",
-        thread.slug,
-        thread.title,
-        participant_names.join(", "),
-        msgs.len(),
-        if highlights.is_empty() {
-            "No messages yet.".to_string()
-        } else {
-            highlights.join("\n")
+        format!(
+            "**Summary of #{} ({})**\nParticipants: {}\nMessages: {}\n\n{}",
+            thread.slug,
+            thread.title,
+            participant_names.join(", "),
+            msgs.len(),
+            if highlights.is_empty() {
+                "No messages yet.".to_string()
+            } else {
+                highlights.join("\n")
+            }
+        )
+    };
+
+    let summary = if settings.provider != "local_smart" && !msgs.is_empty() {
+        let transcript: String = msgs
+            .iter()
+            .filter(|m| !m.content.trim().is_empty())
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| format!("[{}]: {}", m.sender_name, m.content.trim()))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let summarizer_bot = Bot {
+            id: "bot-summarizer".into(),
+            name: "Thread Summarizer".into(),
+            shape: "star".into(),
+            color: "#1884fc".into(),
+            description: "Concise thread summarizer".into(),
+            system_prompt: "Summarize the following multi-bot thread concisely in Markdown with key decisions, findings, and open next steps.".into(),
+            is_private: true,
+            pinned: false,
+            section: None,
+            hidden: true,
+            unread_count: 0,
+            voice: String::new(),
+            voice_speed: String::new(),
+            language: "Auto-detect".into(),
+            computer_status: "asleep".into(),
+            last_message_preview: String::new(),
+            last_message_at: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            role: "specialist".into(),
+            provider: None,
+            model: None,
+            working_dir: None,
+        };
+        let prompt_msg = Message {
+            id: "summarize-req".into(),
+            bot_id: summarizer_bot.id.clone(),
+            role: "user".into(),
+            content: format!(
+                "Summarize thread #{} ({})\nTopic: {}\nParticipants: {}\n\nTranscript:\n{}",
+                thread.slug,
+                thread.title,
+                thread.topic,
+                participant_names.join(", "),
+                transcript
+            ),
+            reply_to_id: None,
+            attachments: vec![],
+            card: None,
+            reactions: vec![],
+            request_id: "summarize".into(),
+            created_at: Utc::now().to_rfc3339(),
+            thread_ref: None,
+        };
+        match llm::generate_complete_reply_with_context(
+            summarizer_bot,
+            vec![prompt_msg],
+            vec![],
+            settings,
+            None,
+            vec![],
+            None,
+        )
+        .await
+        {
+            Ok(text) if !text.trim().is_empty() => text.trim().to_string(),
+            _ => fallback_summary(),
         }
-    );
+    } else {
+        fallback_summary()
+    };
 
     let sys_msg = match state.db.insert_thread_message(
         &id,
@@ -1109,12 +1574,15 @@ async fn stream_thread_message(
 
             let history = db.list_thread_messages(&thread.id).unwrap_or_default();
             let skills = db.list_skills(&responder.id).unwrap_or_default();
+            let ws_ctx = build_bot_workspace_context(&db, &responder);
             let mut llm_rx = llm::stream_thread_reply(
                 responder.clone(),
                 thread.clone(),
                 history,
                 skills,
                 settings.clone(),
+                ws_ctx,
+                Some(db.clone()),
             );
 
             let mut full_text = String::new();
@@ -1171,7 +1639,7 @@ async fn stream_thread_message(
                 reply_mentions.clone(),
                 vec![],
                 None,
-                false,
+                true,
             ) {
                 replied_bot_ids.push(responder.id.clone());
                 thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
@@ -1229,12 +1697,15 @@ async fn stream_thread_message(
 
                 let history = db.list_thread_messages(&thread.id).unwrap_or_default();
                 let skills = db.list_skills(&responder.id).unwrap_or_default();
+                let ws_ctx = build_bot_workspace_context(&db, &responder);
                 let mut llm_rx = llm::stream_thread_reply(
                     responder.clone(),
                     thread.clone(),
                     history,
                     skills,
                     settings.clone(),
+                    ws_ctx,
+                    Some(db.clone()),
                 );
 
                 let mut full_text = String::new();
@@ -1291,7 +1762,7 @@ async fn stream_thread_message(
                     reply_mentions,
                     vec![],
                     None,
-                    false,
+                    true,
                 ) {
                     thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
                     let _ = tx
@@ -1313,11 +1784,162 @@ async fn stream_thread_message(
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
 
+async fn regenerate_thread_message_stream(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<RegenerateMessageReq>>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let thread = state
+        .db
+        .get_thread(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
+
+    let existing_msgs = state
+        .db
+        .list_thread_messages(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let target_idx = if let Some(mid) = req.message_id {
+        existing_msgs
+            .iter()
+            .position(|m| m.id == mid && m.sender_type == "bot")
+    } else {
+        existing_msgs
+            .iter()
+            .rposition(|m| m.sender_type == "bot")
+    }
+    .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Bot thread message not found".into()))?;
+
+    let target_msg = existing_msgs[target_idx].clone();
+    let bot_id = target_msg
+        .sender_bot_id
+        .clone()
+        .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "Message has no sender bot".into()))?;
+    let responder = state
+        .db
+        .get_bot(&bot_id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Sender bot not found".into()))?;
+
+    let history_before = existing_msgs[..target_idx].to_vec();
+    let skills = state
+        .db
+        .list_skills(&responder.id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let settings = state
+        .db
+        .get_settings()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let all_bots = state.db.list_bots().unwrap_or_default();
+    let ws_ctx = build_bot_workspace_context(&state.db, &responder);
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    let db = state.db.clone();
+
+    tokio::spawn(async move {
+        let send_ev = |ev: ThreadStreamEvent| -> Result<Event, Infallible> {
+            Ok(Event::default().data(serde_json::to_string(&ev).unwrap_or_default()))
+        };
+
+        let _ = tx
+            .send(send_ev(ThreadStreamEvent::BotThinking {
+                bot_id: responder.id.clone(),
+                bot_name: responder.name.clone(),
+                bot_shape: responder.shape.clone(),
+                bot_color: responder.color.clone(),
+                bot_provider: responder.provider.clone(),
+            }))
+            .await;
+
+        let mut llm_rx = llm::stream_thread_reply(
+            responder.clone(),
+            thread.clone(),
+            history_before,
+            skills,
+            settings,
+            ws_ctx,
+            Some(db.clone()),
+        );
+
+        let mut full_text = String::new();
+        while let Some(chunk) = llm_rx.recv().await {
+            match chunk {
+                Ok(delta) => {
+                    full_text.push_str(&delta);
+                    if tx
+                        .send(send_ev(ThreadStreamEvent::BotDelta {
+                            bot_id: responder.id.clone(),
+                            text: delta,
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx
+                        .send(send_ev(ThreadStreamEvent::Error {
+                            bot_id: Some(responder.id.clone()),
+                            error: err,
+                        }))
+                        .await;
+                    return;
+                }
+            }
+        }
+
+        let final_content = if full_text.trim().is_empty() {
+            "Done.".to_string()
+        } else {
+            full_text
+        };
+        let (reply_mentions, _) = orchestrator::extract_mentions(&final_content, &all_bots);
+
+        match db.replace_thread_message_content(&target_msg.id, &final_content, reply_mentions) {
+            Ok(Some(updated_msg)) => {
+                let updated_thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
+                let _ = tx
+                    .send(send_ev(ThreadStreamEvent::BotDone {
+                        message: updated_msg,
+                        thread: updated_thread.clone(),
+                    }))
+                    .await;
+                let _ = tx
+                    .send(send_ev(ThreadStreamEvent::StreamComplete {
+                        thread: updated_thread,
+                    }))
+                    .await;
+            }
+            Ok(None) => {
+                let _ = tx
+                    .send(send_ev(ThreadStreamEvent::Error {
+                        bot_id: Some(responder.id.clone()),
+                        error: "Thread message not found".into(),
+                    }))
+                    .await;
+            }
+            Err(e) => {
+                let _ = tx
+                    .send(send_ev(ThreadStreamEvent::Error {
+                        bot_id: Some(responder.id.clone()),
+                        error: e,
+                    }))
+                    .await;
+            }
+        }
+    });
+
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
 // ============================================================================
 // Workspace Context Helper
 // ============================================================================
 
-fn build_bot_workspace_context(db: &Database, bot: &Bot) -> Option<String> {
+pub(crate) fn build_bot_workspace_context(db: &Database, bot: &Bot) -> Option<String> {
     let mut connected_apps: Vec<String> = Vec::new();
     if let Ok(global_conns) = db.list_connectors(None) {
         for c in global_conns {
@@ -1369,27 +1991,26 @@ async fn regenerate_message_stream(
         .list_messages(&id)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let target_msg_id = if let Some(mid) = req.message_id {
+    let target_idx = if let Some(mid) = req.message_id {
         existing_msgs
             .iter()
-            .find(|m| m.id == mid && m.role == "assistant")
-            .map(|m| m.id.clone())
+            .position(|m| m.id == mid && m.role == "assistant")
     } else {
         existing_msgs
             .iter()
-            .rev()
-            .find(|m| m.role == "assistant")
-            .map(|m| m.id.clone())
-    };
-
-    if let Some(mid) = target_msg_id {
-        let _ = state.db.delete_message(&mid);
+            .rposition(|m| m.role == "assistant")
     }
+    .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Assistant message not found".into()))?;
 
-    let history = state
-        .db
-        .list_messages(&id)
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let target_msg_id = existing_msgs[target_idx].id.clone();
+    // Slice history strictly before the regenerated message
+    let history = existing_msgs[..target_idx].to_vec();
+    let origin_msg_id = history
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.id.clone());
+
     let skills = state
         .db
         .list_skills(&id)
@@ -1428,16 +2049,28 @@ async fn regenerate_message_stream(
             bot.clone(),
             history,
             skills,
-            settings,
+            settings.clone(),
             extra_ctx,
-            workspace_bots,
+            workspace_bots.clone(),
+            Some(db.clone()),
         );
         let mut full_text = String::new();
+        let mut plan_filter = orchestrator::ThreadPlanStreamFilter::new();
         while let Some(chunk) = llm_rx.recv().await {
             match chunk {
                 Ok(delta) => {
                     full_text.push_str(&delta);
-                    if tx.send(send_ev(StreamEvent::Delta { text: delta })).await.is_err() {
+                    let visible = if is_chief {
+                        plan_filter.push(&delta)
+                    } else {
+                        delta
+                    };
+                    if !visible.is_empty()
+                        && tx
+                            .send(send_ev(StreamEvent::Delta { text: visible }))
+                            .await
+                            .is_err()
+                    {
                         return;
                     }
                 }
@@ -1447,15 +2080,33 @@ async fn regenerate_message_stream(
                 }
             }
         }
+        if is_chief {
+            let tail = plan_filter.finish();
+            if !tail.is_empty() {
+                let _ = tx.send(send_ev(StreamEvent::Delta { text: tail })).await;
+            }
+        }
 
-        let final_content = if full_text.trim().is_empty() {
-            "Done.".to_string()
+        let (final_content, thread_ref) = if is_chief {
+            apply_chief_thread_plan(
+                &db,
+                &bot,
+                origin_msg_id,
+                &full_text,
+                &workspace_bots,
+                &settings,
+                &tx,
+            )
+            .await
+        } else if full_text.trim().is_empty() {
+            ("Done.".to_string(), None)
         } else {
-            full_text
+            (full_text, None)
         };
 
-        match db.insert_message(&bot.id, "assistant", &final_content, None, vec![], None, false) {
-            Ok(assistant_msg) => {
+        // Replace in-place preserving id, created_at, and ordering
+        match db.replace_message_content(&target_msg_id, &final_content, thread_ref) {
+            Ok(Some(assistant_msg)) => {
                 if let Ok(Some(updated_bot)) = db.get_bot(&bot.id) {
                     let _ = tx
                         .send(send_ev(StreamEvent::Done {
@@ -1464,6 +2115,13 @@ async fn regenerate_message_stream(
                         }))
                         .await;
                 }
+            }
+            Ok(None) => {
+                let _ = tx
+                    .send(send_ev(StreamEvent::Error {
+                        error: "Message not found".into(),
+                    }))
+                    .await;
             }
             Err(e) => {
                 let _ = tx.send(send_ev(StreamEvent::Error { error: e })).await;
@@ -1489,6 +2147,121 @@ async fn get_bot_computer(State(state): State<AppState>, Path(id): Path<String>)
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     match computer::get_computer_state(&state.db, &bot, &settings) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ComputerFileQuery {
+    path: String,
+}
+
+async fn get_bot_computer_file(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ComputerFileQuery>,
+) -> Response {
+    let bot = match state.db.get_bot(&id) {
+        Ok(Some(b)) => b,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let working_dir = computer::resolve_working_dir(None, &bot, &settings);
+    let canonical_root = match fs::canonicalize(&working_dir) {
+        Ok(p) => p,
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                format!("Workspace directory is not accessible: {e}"),
+            )
+        }
+    };
+
+    let req_path = q.path.trim();
+    if req_path.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Path is required".into());
+    }
+    let candidate = {
+        let p = PathBuf::from(req_path);
+        if p.is_absolute() {
+            p
+        } else {
+            canonical_root.join(p)
+        }
+    };
+    let canonical_target = match fs::canonicalize(&candidate) {
+        Ok(p) => p,
+        Err(_) => return err_resp(StatusCode::NOT_FOUND, "File not found".into()),
+    };
+    if !canonical_target.starts_with(&canonical_root) {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "Access denied: path is outside bot workspace".into(),
+        );
+    }
+    let meta = match fs::metadata(&canonical_target) {
+        Ok(m) => m,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    if meta.is_dir() {
+        return err_resp(StatusCode::BAD_REQUEST, "Path is a directory".into());
+    }
+
+    let file = match fs::File::open(&canonical_target) {
+        Ok(f) => f,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mut buf = Vec::new();
+    let mut limited = file.take((MAX_COMPUTER_FILE_BYTES + 1) as u64);
+    if let Err(e) = limited.read_to_end(&mut buf) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    let truncated = buf.len() > MAX_COMPUTER_FILE_BYTES;
+    if truncated {
+        buf.truncate(MAX_COMPUTER_FILE_BYTES);
+    }
+    let content = String::from_utf8_lossy(&buf).into_owned();
+    Json(ComputerFileResponse {
+        path: canonical_target.to_string_lossy().to_string(),
+        content,
+        truncated,
+    })
+    .into_response()
+}
+
+async fn set_bot_computer_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ComputerStatusReq>,
+) -> Response {
+    let status = req.status.trim();
+    if !matches!(status, "awake" | "sleeping" | "asleep") {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Status must be 'awake' or 'sleeping'".into(),
+        );
+    }
+    let updated_bot = match state.db.update_bot(
+        &id,
+        UpdateBotReq {
+            computer_status: Some(status.to_string()),
+            ..Default::default()
+        },
+    ) {
+        Ok(Some(b)) => b,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match computer::get_computer_state(&state.db, &updated_bot, &settings) {
         Ok(res) => Json(res).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -1544,6 +2317,11 @@ async fn reject_computer_log(
 // ============================================================================
 
 async fn list_bot_members(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
     match state.db.list_bot_members(&id) {
         Ok(members) => Json(members).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1566,11 +2344,23 @@ async fn create_bot_member(
     }
 }
 
+async fn update_bot_member(
+    State(state): State<AppState>,
+    Path((bot_id, member_id)): Path<(String, String)>,
+    Json(req): Json<PatchBotMemberReq>,
+) -> Response {
+    match state.db.update_bot_member(&bot_id, &member_id, &req.role) {
+        Ok(Some(member)) => Json(member).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Member not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 async fn delete_bot_member(
     State(state): State<AppState>,
-    Path((_bot_id, member_id)): Path<(String, String)>,
+    Path((bot_id, member_id)): Path<(String, String)>,
 ) -> Response {
-    match state.db.delete_bot_member(&member_id) {
+    match state.db.delete_bot_member_for_bot(&bot_id, &member_id) {
         Ok(true) => Json(json!({ "deleted": true })).into_response(),
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "Member not found".into()),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1618,18 +2408,13 @@ pub(crate) fn perform_teach_task(
         "Follow this taught task carefully and summarize results concisely.".to_string()
     };
 
-    let skill = db
-        .create_skill(
-            bot_id,
-            CreateSkillReq {
-                name: name.clone(),
-                description,
-                instructions: instructions.clone(),
-            },
-        )
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let skill_req = CreateSkillReq {
+        name: name.clone(),
+        description,
+        instructions: instructions.clone(),
+    };
 
-    let routine = if req.create_routine {
+    let routine_req = if req.create_routine {
         let schedule_label = req
             .schedule_label
             .as_deref()
@@ -1642,24 +2427,19 @@ pub(crate) fn perform_teach_task(
             .filter(|&m| m > 0)
             .unwrap_or(1440);
         let prompt = format!("Run taught task \"{}\":\n{}", name, instructions);
-        let created = db
-            .create_routine(
-                bot_id,
-                CreateRoutineReq {
-                    title: name,
-                    schedule_label,
-                    prompt,
-                    enabled: true,
-                    interval_minutes,
-                },
-            )
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        Some(created)
+        Some(CreateRoutineReq {
+            title: name,
+            schedule_label,
+            prompt,
+            enabled: true,
+            interval_minutes,
+        })
     } else {
         None
     };
 
-    Ok(TeachTaskResponse { skill, routine })
+    db.teach_task_tx(bot_id, skill_req, routine_req)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
 async fn teach_task(
