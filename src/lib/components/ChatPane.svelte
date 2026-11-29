@@ -22,7 +22,6 @@
   import { store } from '../stores/app.svelte';
   import { getEffectiveSwatch } from '../colors';
   import { formatMessageTimestamp, renderMarkdown } from '../markdown';
-  import { formatModelBadge } from '../models';
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let shareOpen = $state(false);
@@ -37,10 +36,6 @@
   const swatch = $derived(getEffectiveSwatch(bot?.color || '#fc2c3e', store.settings.accent));
   const isThinking = $derived(bot !== null && store.thinkingBotId === bot.id);
   const isOnboarding = $derived(bot !== null && store.onboardingBotId === bot.id);
-
-  const modelBadge = $derived(
-    bot ? formatModelBadge(bot, store.settings, store.providerModels) : null
-  );
 
   function handleScroll() {
     if (!scrollEl) return;
@@ -198,20 +193,6 @@
             <BotAvatar shape={bot.shape} color={bot.color} size={22} />
             <span class="pill-title">{bot.name}</span>
           </button>
-          {#if modelBadge}
-            <button
-              class="engine-pill"
-              data-kind={modelBadge.kind}
-              onclick={(e) => {
-                e.stopPropagation();
-                store.botSettingsTab = 'general';
-                store.botSettingsOpen = true;
-              }}
-              title="Change assigned model"
-            >
-              {modelBadge.label}
-            </button>
-          {/if}
         </div>
 
         {#if store.unreadBannerCount > 0}
@@ -474,48 +455,6 @@
     -webkit-app-region: no-drag;
   }
 
-  .engine-pill {
-    font-size: 11px;
-    font-weight: 500;
-    padding: 3px 8px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
-    color: #c4c4cc;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: filter 0.14s ease, background 0.14s ease;
-  }
-
-  .engine-pill:hover {
-    filter: brightness(1.18);
-  }
-
-  .engine-pill[data-kind='anthropic'],
-  .engine-pill[data-kind='claude'] {
-    background: rgba(249, 103, 14, 0.16);
-    color: #ff9c5b;
-  }
-
-  .engine-pill[data-kind='openai'] {
-    background: rgba(20, 195, 112, 0.16);
-    color: #5ce09e;
-  }
-
-  .engine-pill[data-kind='xai'] {
-    background: rgba(144, 90, 251, 0.18);
-    color: #b996ff;
-  }
-
-  .engine-pill[data-kind='ollama'] {
-    background: rgba(19, 184, 163, 0.16);
-    color: #5eead4;
-  }
-
-  .engine-pill[data-kind='agy'] {
-    background: rgba(24, 132, 252, 0.16);
-    color: #7cc0ff;
-  }
-
   .new-thread-pill {
     display: inline-flex;
     align-items: center;
@@ -544,7 +483,7 @@
     align-items: center;
     gap: 6px;
     height: 36px;
-    padding: 0 8px 0 10px;
+    padding: 0 12px 0 10px;
     border-radius: 999px;
     background: rgba(31, 31, 33, 0.88);
     backdrop-filter: blur(14px);
@@ -562,7 +501,7 @@
     align-items: center;
     gap: 8px;
     height: 100%;
-    padding: 0 4px 0 0;
+    padding: 0;
     color: var(--text-strong);
     font-size: 14px;
     font-weight: 500;
