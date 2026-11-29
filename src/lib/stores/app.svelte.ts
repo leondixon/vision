@@ -106,6 +106,12 @@ export class AppStore {
   // Threads & Integrations state
   threads = $state<Thread[]>([]);
   threadMessages = $state<ThreadMessage[]>([]);
+  sideThreads = $state<Thread[]>([]);
+  activeSideThreadId = $state<string | null>(null);
+  sideThreadMessages = $state<ThreadMessage[]>([]);
+  sideThreadReplyTo = $state<ThreadMessage | null>(null);
+  sideThreadPendingAttachments = $state<Attachment[]>([]);
+  postingDecision = $state(false);
   createThreadOpen = $state(false);
   deleteThreadTarget = $state<Thread | null>(null);
   integrationStatus = $state<IntegrationsStatusResponse | null>(null);
@@ -269,6 +275,11 @@ export class AppStore {
   }
   set threadInfoOpen(val: boolean) {
     this._threadInfoOpen = val;
+    if (val) {
+      this.activeSideThreadId = null;
+      this.sideThreadReplyTo = null;
+      this.sideThreadPendingAttachments = [];
+    }
     this.persistUiState();
   }
 
@@ -300,6 +311,16 @@ export class AppStore {
   get activeThreadStreamingText(): string {
     if (!this._activeThreadId) return '';
     return this.threadStreamingTexts[this._activeThreadId] ?? '';
+  }
+
+  get activeSideThreadThinkingBot(): ThreadThinkingBot | null {
+    if (!this.activeSideThreadId) return null;
+    return this.threadThinkingBots[this.activeSideThreadId] ?? null;
+  }
+
+  get activeSideThreadStreamingText(): string {
+    if (!this.activeSideThreadId) return '';
+    return this.threadStreamingTexts[this.activeSideThreadId] ?? '';
   }
 
   isBotStreaming(botId: string): boolean {
@@ -426,6 +447,11 @@ export class AppStore {
     return this.threads.find((t) => t.id === this._activeThreadId) ?? null;
   });
 
+  activeSideThread = $derived.by(() => {
+    if (!this.activeSideThreadId) return null;
+    return this.sideThreads.find((t) => t.id === this.activeSideThreadId) ?? null;
+  });
+
   hasOpenCard = $derived.by(() =>
     this.messages.some((m) => m.card && !m.card.dismissed && m.card.answered_index === null)
   );
@@ -539,6 +565,10 @@ export class AppStore {
     this._activeBotId = id;
     this.botSettingsOpen = false;
     this._threadInfoOpen = false;
+    this.activeSideThreadId = null;
+    this.sideThreadMessages = [];
+    this.sideThreadReplyTo = null;
+    this.sideThreadPendingAttachments = [];
     this.replyTo = null;
     this.pendingAttachments = [];
     this.persistUiState();
@@ -939,7 +969,7 @@ export class AppStore {
 
   async removePendingAttachment(
     attachmentOrFilename: Attachment | string,
-    target: 'bot' | 'thread' = 'bot'
+    target: 'bot' | 'thread' | 'side-thread' = 'bot'
   ) {
     const filename =
       typeof attachmentOrFilename === 'string'
@@ -950,6 +980,10 @@ export class AppStore {
 
     if (target === 'bot') {
       this.pendingAttachments = this.pendingAttachments.filter(
+        (a) => (id ? a.id !== id : a.filename !== filename)
+      );
+    } else if (target === 'side-thread') {
+      this.sideThreadPendingAttachments = this.sideThreadPendingAttachments.filter(
         (a) => (id ? a.id !== id : a.filename !== filename)
       );
     } else {
@@ -1139,6 +1173,21 @@ export class AppStore {
   // ---- Threads ----
 
   patchThreadInList(updated: Thread) {
+    if (updated.parent_thread_id) {
+      if (updated.parent_thread_id === this._activeThreadId) {
+        const idx = this.sideThreads.findIndex((t) => t.id === updated.id);
+        if (idx >= 0) {
+          this.sideThreads[idx] = updated;
+        } else {
+          this.sideThreads = [updated, ...this.sideThreads];
+        }
+        this.sideThreads = [...this.sideThreads].sort((a, b) =>
+          b.last_message_at.localeCompare(a.last_message_at)
+        );
+      }
+      return;
+    }
+
     const idx = this.threads.findIndex((t) => t.id === updated.id);
     if (idx >= 0) {
       this.threads[idx] = updated;
@@ -1158,11 +1207,17 @@ export class AppStore {
     this._inspectorOpen = false;
     this.threadReplyTo = null;
     this.threadPendingAttachments = [];
+    this.activeSideThreadId = null;
+    this.sideThreads = [];
+    this.sideThreadMessages = [];
+    this.sideThreadReplyTo = null;
+    this.sideThreadPendingAttachments = [];
     this.persistUiState();
 
-    const [thread, messages] = await Promise.all([
+    const [thread, messages, sideThreads] = await Promise.all([
       api.getThread(id).catch(() => this.threads.find((t) => t.id === id) ?? null),
-      api.listThreadMessages(id)
+      api.listThreadMessages(id),
+      api.listSideThreads(id).catch(() => [] as Thread[])
     ]);
 
     if (this._activeThreadId !== id) return;
@@ -1170,6 +1225,7 @@ export class AppStore {
       this.patchThreadInList(thread);
     }
     this.threadMessages = messages;
+    this.sideThreads = sideThreads;
 
     const current = thread ?? this.threads.find((t) => t.id === id);
     if (current && current.unread_count > 0) {
@@ -1202,12 +1258,39 @@ export class AppStore {
   }
 
   async deleteThread(id: string) {
+    const sideTarget = this.sideThreads.find((t) => t.id === id);
     await api.deleteThread(id);
-    this.threads = this.threads.filter((t) => t.id !== id);
     this.deleteThreadTarget = null;
+
+    if (sideTarget) {
+      this.sideThreads = this.sideThreads.filter((t) => t.id !== id);
+      if (this.activeSideThreadId === id) {
+        this.closeSideThread();
+      }
+      if (sideTarget.parent_message_id) {
+        this.threadMessages = this.threadMessages.map((m) =>
+          m.id === sideTarget.parent_message_id
+            ? { ...m, side_thread_id: null, side_thread_reply_count: 0 }
+            : m
+        );
+      }
+      if (sideTarget.parent_thread_id) {
+        this.threads = this.threads.map((t) =>
+          t.id === sideTarget.parent_thread_id
+            ? { ...t, side_thread_count: Math.max(0, (t.side_thread_count ?? 1) - 1) }
+            : t
+        );
+      }
+      this.showToast('Side thread deleted');
+      return;
+    }
+
+    this.threads = this.threads.filter((t) => t.id !== id);
     if (this._activeThreadId === id) {
       this.activeThreadId = null;
       this.threadMessages = [];
+      this.sideThreads = [];
+      this.closeSideThread();
       this.threadInfoOpen = false;
       const nextThread = this.threads[0];
       if (nextThread) {
@@ -1538,6 +1621,440 @@ export class AppStore {
     }
   }
 
+  // ---- Side Threads ----
+
+  private syncParentMessageReplyCount(sideThread: Thread, delta?: number) {
+    const parentMsgId = sideThread.parent_message_id;
+    if (!parentMsgId) return;
+    const explicitCount =
+      typeof sideThread.message_count === 'number' ? sideThread.message_count : null;
+    this.threadMessages = this.threadMessages.map((m) => {
+      if (m.id !== parentMsgId) return m;
+      const nextCount =
+        explicitCount !== null
+          ? explicitCount
+          : Math.max(0, (m.side_thread_reply_count ?? 0) + (delta ?? 0));
+      return {
+        ...m,
+        side_thread_id: sideThread.id,
+        side_thread_reply_count: nextCount
+      };
+    });
+  }
+
+  async openSideThread(sideThreadId: string) {
+    this._threadInfoOpen = false;
+    this.activeSideThreadId = sideThreadId;
+    this.sideThreadReplyTo = null;
+    this.sideThreadPendingAttachments = [];
+    this.persistUiState();
+
+    const [sideThread, messages] = await Promise.all([
+      api.getThread(sideThreadId).catch(() => this.sideThreads.find((t) => t.id === sideThreadId) ?? null),
+      api.listThreadMessages(sideThreadId).catch(() => [] as ThreadMessage[])
+    ]);
+
+    if (this.activeSideThreadId !== sideThreadId) return;
+    if (sideThread) {
+      this.patchThreadInList(sideThread);
+    }
+    this.sideThreadMessages = messages;
+  }
+
+  async openSideThreadForMessage(msg: ThreadMessage) {
+    if (msg.side_thread_id) {
+      await this.openSideThread(msg.side_thread_id);
+      return;
+    }
+    try {
+      const created = await api.createSideThread(msg.thread_id, {
+        parent_message_id: msg.id
+      });
+      const alreadyExisted = this.sideThreads.some((t) => t.id === created.id);
+      this.patchThreadInList(created);
+      this.threadMessages = this.threadMessages.map((m) =>
+        m.id === msg.id
+          ? {
+              ...m,
+              side_thread_id: created.id,
+              side_thread_reply_count:
+                typeof created.message_count === 'number'
+                  ? created.message_count
+                  : (m.side_thread_reply_count ?? 0)
+            }
+          : m
+      );
+      if (!alreadyExisted) {
+        const parentId = created.parent_thread_id ?? msg.thread_id;
+        this.threads = this.threads.map((t) =>
+          t.id === parentId
+            ? { ...t, side_thread_count: (t.side_thread_count ?? 0) + 1 }
+            : t
+        );
+      }
+      await this.openSideThread(created.id);
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to open side thread');
+    }
+  }
+
+  async createSideThread(
+    parentThreadId: string,
+    body: {
+      title: string;
+      topic?: string;
+      participant_ids?: string[];
+      initial_message?: string;
+    }
+  ) {
+    const created = await api.createSideThread(parentThreadId, body);
+    const alreadyExisted = this.sideThreads.some((t) => t.id === created.id);
+    this.patchThreadInList(created);
+    if (!alreadyExisted) {
+      const rootParentId = created.parent_thread_id ?? parentThreadId;
+      this.threads = this.threads.map((t) =>
+        t.id === rootParentId
+          ? { ...t, side_thread_count: (t.side_thread_count ?? 0) + 1 }
+          : t
+      );
+    }
+    await this.openSideThread(created.id);
+    this.showToast(`Created side thread "${created.title}"`);
+    return created;
+  }
+
+  closeSideThread() {
+    this.activeSideThreadId = null;
+    this.sideThreadMessages = [];
+    this.sideThreadReplyTo = null;
+    this.sideThreadPendingAttachments = [];
+  }
+
+  async sendSideThreadMessage(content: string, targetBotIds: string[] = []) {
+    const side = this.activeSideThread;
+    if (!side) return;
+    if (this.streamingThreadIds[side.id]) return;
+    const trimmed = content.trim();
+    if (!trimmed && this.sideThreadPendingAttachments.length === 0) return;
+
+    const prevReplyTo = this.sideThreadReplyTo;
+    const replyId = prevReplyTo?.id ?? null;
+    const attachments = [...this.sideThreadPendingAttachments];
+    this.sideThreadReplyTo = null;
+    this.sideThreadPendingAttachments = [];
+    this.setDraft(`side-thread:${side.id}`, '');
+
+    const streamKey = `thread:${side.id}`;
+    this.abortControllers.get(streamKey)?.abort();
+    const controller = new AbortController();
+    this.abortControllers.set(streamKey, controller);
+
+    this.streamingThreadIds = { ...this.streamingThreadIds, [side.id]: true };
+    this.threadStreamingTexts = { ...this.threadStreamingTexts, [side.id]: '' };
+
+    let userMessageSaved = false;
+
+    const restoreOptimistic = () => {
+      if (userMessageSaved) return;
+      if (this.activeSideThreadId === side.id) {
+        this.sideThreadReplyTo = prevReplyTo;
+        this.sideThreadPendingAttachments = attachments;
+      }
+      if (trimmed) {
+        this.setDraft(`side-thread:${side.id}`, trimmed);
+      }
+    };
+
+    try {
+      await api.streamSse(
+        `/api/threads/${side.id}/messages/stream`,
+        {
+          content: trimmed,
+          reply_to_id: replyId,
+          attachments,
+          target_bot_ids: targetBotIds
+        },
+        (ev) => {
+          const isViewing = this.activeSideThreadId === side.id;
+          if (ev.type === 'user_message' && ev.message) {
+            userMessageSaved = true;
+            if (isViewing) {
+              this.sideThreadMessages = [...this.sideThreadMessages, ev.message];
+            }
+            this.syncParentMessageReplyCount(side, 1);
+          } else if (ev.type === 'system_message' && ev.message) {
+            if (isViewing) {
+              this.sideThreadMessages = [...this.sideThreadMessages, ev.message];
+            }
+          } else if (ev.type === 'participant_added' && ev.thread) {
+            this.patchThreadInList(ev.thread);
+          } else if (ev.type === 'bot_thinking') {
+            this.threadThinkingBots = {
+              ...this.threadThinkingBots,
+              [side.id]: {
+                bot_id: ev.bot_id,
+                bot_name: ev.bot_name,
+                bot_shape: ev.bot_shape,
+                bot_color: ev.bot_color,
+                bot_provider: ev.bot_provider ?? null
+              }
+            };
+            this.threadStreamingTexts = { ...this.threadStreamingTexts, [side.id]: '' };
+          } else if (ev.type === 'bot_delta') {
+            this.threadStreamingTexts = {
+              ...this.threadStreamingTexts,
+              [side.id]: (this.threadStreamingTexts[side.id] ?? '') + (ev.text || '')
+            };
+          } else if (ev.type === 'bot_done') {
+            this.threadThinkingBots = { ...this.threadThinkingBots, [side.id]: null };
+            this.threadStreamingTexts = { ...this.threadStreamingTexts, [side.id]: '' };
+            if (isViewing && ev.message) {
+              this.sideThreadMessages = [...this.sideThreadMessages, ev.message];
+            }
+            if (ev.thread) {
+              this.patchThreadInList(ev.thread);
+              this.syncParentMessageReplyCount(ev.thread);
+            } else {
+              this.syncParentMessageReplyCount(side, 1);
+            }
+            if (ev.message?.sender_bot_id) {
+              this.triggerHappyEyes(ev.message.sender_bot_id);
+            }
+          } else if (ev.type === 'stream_complete') {
+            this.clearThreadStreamState(side.id);
+            if (ev.thread) {
+              this.patchThreadInList(ev.thread);
+              this.syncParentMessageReplyCount(ev.thread);
+            }
+            api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
+          } else if (ev.type === 'error') {
+            this.clearThreadStreamState(side.id);
+            restoreOptimistic();
+            this.showToast(`Error: ${ev.error}`);
+          }
+        },
+        controller.signal
+      );
+    } catch (e: any) {
+      this.clearThreadStreamState(side.id);
+      if (e?.name !== 'AbortError') {
+        restoreOptimistic();
+        this.showToast(e?.message || 'Failed to send side thread message');
+      }
+    } finally {
+      if (this.abortControllers.get(streamKey) === controller) {
+        this.abortControllers.delete(streamKey);
+      }
+      this.clearThreadStreamState(side.id);
+    }
+  }
+
+  async editSideThreadMessage(msgId: string, content: string) {
+    const trimmed = content.trim();
+    if (!trimmed) return;
+    const updated = await api.editThreadMessage(msgId, trimmed);
+    this.sideThreadMessages = this.sideThreadMessages.map((m) => (m.id === msgId ? updated : m));
+    this.showToast('Message updated');
+    return updated;
+  }
+
+  async deleteSideThreadMessage(msgId: string) {
+    const side = this.activeSideThread;
+    const target = this.sideThreadMessages.find((m) => m.id === msgId);
+    await api.deleteThreadMessage(msgId);
+    this.sideThreadMessages = this.sideThreadMessages.filter((m) => m.id !== msgId);
+    if (side && target && target.sender_type !== 'system') {
+      const nextCount = Math.max(0, (side.message_count ?? this.sideThreadMessages.length + 1) - 1);
+      const updatedSide = { ...side, message_count: nextCount };
+      this.patchThreadInList(updatedSide);
+      this.syncParentMessageReplyCount(updatedSide);
+    }
+    this.showToast('Message deleted');
+  }
+
+  async toggleSideThreadReaction(msgId: string, emoji: string) {
+    const updated = await api.toggleThreadReaction(msgId, emoji);
+    this.sideThreadMessages = this.sideThreadMessages.map((m) => (m.id === msgId ? updated : m));
+  }
+
+  async regenerateSideThreadMessage(messageId: string) {
+    const side = this.activeSideThread;
+    if (!side || this.streamingThreadIds[side.id]) return;
+
+    const origIdx = this.sideThreadMessages.findIndex((m) => m.id === messageId);
+    const origMsg = origIdx >= 0 ? this.sideThreadMessages[origIdx] : null;
+    if (origIdx >= 0) {
+      this.sideThreadMessages = this.sideThreadMessages.filter((m) => m.id !== messageId);
+    }
+
+    const streamKey = `thread:${side.id}`;
+    this.abortControllers.get(streamKey)?.abort();
+    const controller = new AbortController();
+    this.abortControllers.set(streamKey, controller);
+
+    this.streamingThreadIds = { ...this.streamingThreadIds, [side.id]: true };
+    this.threadStreamingTexts = { ...this.threadStreamingTexts, [side.id]: '' };
+
+    let replaced = false;
+
+    const restoreOriginal = () => {
+      if (replaced || !origMsg || this.activeSideThreadId !== side.id) return;
+      if (this.sideThreadMessages.some((m) => m.id === origMsg.id)) return;
+      const copy = [...this.sideThreadMessages];
+      copy.splice(Math.min(origIdx, copy.length), 0, origMsg);
+      this.sideThreadMessages = copy;
+    };
+
+    try {
+      await api.regenerateThreadMessageStream(
+        side.id,
+        messageId,
+        (ev) => {
+          const isViewing = this.activeSideThreadId === side.id;
+          if (ev.type === 'bot_thinking') {
+            this.threadThinkingBots = {
+              ...this.threadThinkingBots,
+              [side.id]: {
+                bot_id: ev.bot_id,
+                bot_name: ev.bot_name,
+                bot_shape: ev.bot_shape,
+                bot_color: ev.bot_color,
+                bot_provider: ev.bot_provider ?? null
+              }
+            };
+            this.threadStreamingTexts = { ...this.threadStreamingTexts, [side.id]: '' };
+          } else if (ev.type === 'bot_delta' || ev.type === 'delta') {
+            this.threadStreamingTexts = {
+              ...this.threadStreamingTexts,
+              [side.id]: (this.threadStreamingTexts[side.id] ?? '') + (ev.text || '')
+            };
+          } else if (ev.type === 'bot_done' || ev.type === 'done') {
+            replaced = true;
+            this.clearThreadStreamState(side.id);
+            if (isViewing && ev.message) {
+              const copy = [...this.sideThreadMessages];
+              if (origIdx >= 0) {
+                copy.splice(Math.min(origIdx, copy.length), 0, ev.message);
+              } else {
+                copy.push(ev.message);
+              }
+              this.sideThreadMessages = copy;
+            }
+            if (ev.thread) {
+              this.patchThreadInList(ev.thread);
+              this.syncParentMessageReplyCount(ev.thread);
+            }
+            if (ev.message?.sender_bot_id) {
+              this.triggerHappyEyes(ev.message.sender_bot_id);
+            }
+          } else if (ev.type === 'stream_complete') {
+            this.clearThreadStreamState(side.id);
+            if (ev.thread) {
+              this.patchThreadInList(ev.thread);
+              this.syncParentMessageReplyCount(ev.thread);
+            }
+          } else if (ev.type === 'error') {
+            this.clearThreadStreamState(side.id);
+            restoreOriginal();
+            this.showToast(`Error: ${ev.error}`);
+          }
+        },
+        controller.signal
+      );
+      if (!replaced) {
+        restoreOriginal();
+      }
+    } catch (e: any) {
+      this.clearThreadStreamState(side.id);
+      restoreOriginal();
+      if (e?.name !== 'AbortError') {
+        this.showToast(e?.message || 'Failed to regenerate message');
+      }
+    } finally {
+      if (this.abortControllers.get(streamKey) === controller) {
+        this.abortControllers.delete(streamKey);
+      }
+      this.clearThreadStreamState(side.id);
+    }
+  }
+
+  async addSideThreadFilesFromDialog() {
+    const side = this.activeSideThread;
+    if (!side) return;
+    try {
+      if (window.clankers?.pickFiles) {
+        const picked = await window.clankers.pickFiles();
+        for (const f of picked) {
+          if (f.size > MAX_UPLOAD_BYTES) {
+            this.showToast(`${f.name} exceeds 25 MB limit`);
+            continue;
+          }
+          const att = await api.uploadThreadAttachment(side.id, {
+            name: f.name,
+            mime: f.mime,
+            base64: f.base64
+          });
+          this.sideThreadPendingAttachments = [...this.sideThreadPendingAttachments, att];
+        }
+      } else {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.multiple = true;
+        input.onchange = async () => {
+          if (!input.files) return;
+          for (const file of Array.from(input.files)) {
+            if (file.size > MAX_UPLOAD_BYTES) {
+              this.showToast(`${file.name} exceeds 25 MB limit`);
+              continue;
+            }
+            try {
+              const buf = await file.arrayBuffer();
+              const att = await api.uploadThreadAttachment(side.id, {
+                name: file.name,
+                mime: file.type || 'application/octet-stream',
+                base64: arrayBufferToBase64(buf)
+              });
+              this.sideThreadPendingAttachments = [...this.sideThreadPendingAttachments, att];
+            } catch (e: any) {
+              this.showToast(e?.message || `Failed to upload ${file.name}`);
+            }
+          }
+        };
+        input.click();
+      }
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to attach files');
+    }
+  }
+
+  async removeSideThreadPendingAttachment(attachmentOrFilename: Attachment | string) {
+    await this.removePendingAttachment(attachmentOrFilename, 'side-thread');
+  }
+
+  async postSideThreadDecision(content: string) {
+    const side = this.activeSideThread;
+    if (!side || this.postingDecision) return null;
+    this.postingDecision = true;
+    try {
+      const res = await api.postSideThreadDecision(side.id, content);
+      if (res.parent_thread) {
+        this.patchThreadInList(res.parent_thread);
+      }
+      if (res.message && this._activeThreadId === (res.parent_thread?.id ?? side.parent_thread_id)) {
+        if (!this.threadMessages.some((m) => m.id === res.message.id)) {
+          this.threadMessages = [...this.threadMessages, res.message];
+        }
+      }
+      this.showToast('Decision posted to main thread');
+      return res;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to post decision');
+      throw e;
+    } finally {
+      this.postingDecision = false;
+    }
+  }
+
   async spinUpThreadFromMessage(msg: Message) {
     const firstLine = (msg.content || '').split('\n')[0].replace(/[#*`]/g, '').trim();
     const title = firstLine ? firstLine.slice(0, 52) : 'New Initiative';
@@ -1811,7 +2328,7 @@ export class AppStore {
 
   // ---- Drag & Drop Attachments ----
 
-  async uploadDroppedFiles(files: FileList | File[], target: 'bot' | 'thread') {
+  async uploadDroppedFiles(files: FileList | File[], target: 'bot' | 'thread' | 'side-thread') {
     const list = Array.from(files);
     if (list.length === 0) return;
 
@@ -1833,6 +2350,27 @@ export class AppStore {
             base64: arrayBufferToBase64(buf)
           });
           this.pendingAttachments = [...this.pendingAttachments, att];
+          succeeded += 1;
+        } catch (e: any) {
+          this.showToast(e?.message || `Failed to upload ${file.name}`);
+        }
+      }
+    } else if (target === 'side-thread') {
+      const side = this.activeSideThread;
+      if (!side) return;
+      for (const file of list) {
+        if (file.size > MAX_UPLOAD_BYTES) {
+          this.showToast(`${file.name} exceeds 25 MB limit`);
+          continue;
+        }
+        try {
+          const buf = await file.arrayBuffer();
+          const att = await api.uploadThreadAttachment(side.id, {
+            name: file.name,
+            mime: file.type || 'application/octet-stream',
+            base64: arrayBufferToBase64(buf)
+          });
+          this.sideThreadPendingAttachments = [...this.sideThreadPendingAttachments, att];
           succeeded += 1;
         } catch (e: any) {
           this.showToast(e?.message || `Failed to upload ${file.name}`);
@@ -1925,6 +2463,27 @@ export class AppStore {
       }
 
       for (const updatedThread of res.updated_threads ?? []) {
+        if (updatedThread.parent_thread_id) {
+          const prevSide = this.sideThreads.find((t) => t.id === updatedThread.id);
+          const isViewingSide =
+            this._activeView === 'thread' && this.activeSideThreadId === updatedThread.id;
+          const sideAdvanced =
+            prevSide !== undefined &&
+            updatedThread.last_message_at !== prevSide.last_message_at &&
+            updatedThread.last_message_at > prevSide.last_message_at;
+
+          this.patchThreadInList(updatedThread);
+
+          if (isViewingSide && sideAdvanced && !this.streamingThreadIds[updatedThread.id]) {
+            api.listThreadMessages(updatedThread.id).then((msgs) => {
+              if (this._activeView === 'thread' && this.activeSideThreadId === updatedThread.id) {
+                this.sideThreadMessages = msgs;
+              }
+            }).catch(() => {});
+          }
+          continue;
+        }
+
         const prev = this.threads.find((t) => t.id === updatedThread.id);
         const isViewing = this._activeView === 'thread' && this._activeThreadId === updatedThread.id;
         const messageAdvanced =

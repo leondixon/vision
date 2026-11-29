@@ -22,10 +22,15 @@
     RefreshCw,
     Pencil,
     Trash2,
-    Square
+    Square,
+    GitBranch,
+    ChevronDown,
+    ChevronUp,
+    MessageSquare
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import ThreadComposer from './ThreadComposer.svelte';
+  import SideThreadPane from './SideThreadPane.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
   import {
@@ -39,6 +44,12 @@
   let scrollEl: HTMLDivElement | undefined = $state();
   let participantsOpen = $state(false);
   let statusMenuOpen = $state(false);
+  let sideThreadsOpen = $state(false);
+  let creatingSideThread = $state(false);
+  let newSideTitle = $state('');
+  let newSideTopic = $state('');
+  let creatingSideBusy = $state(false);
+  let expandedMsgIds = $state<Record<string, boolean>>({});
   let msgMenu = $state<{ msg: ThreadMessage; x: number; y: number } | null>(null);
   let topicDraft = $state('');
   let editingTopic = $state(false);
@@ -79,6 +90,9 @@
       editingMsgId = null;
       isNearBottom = true;
       statusMenuOpen = false;
+      sideThreadsOpen = false;
+      creatingSideThread = false;
+      expandedMsgIds = {};
       if (scrollEl && !store.highlightMessageId) {
         requestAnimationFrame(() => {
           if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -187,11 +201,50 @@
   function openMsgMenu(x: number, y: number, msg: ThreadMessage) {
     participantsOpen = false;
     statusMenuOpen = false;
+    sideThreadsOpen = false;
     msgMenu = {
       msg,
       x: Math.max(8, Math.min(x, window.innerWidth - 230)),
-      y: Math.max(8, Math.min(y, window.innerHeight - 290))
+      y: Math.max(8, Math.min(y, window.innerHeight - 330))
     };
+  }
+
+  function isLongMessage(content: string): boolean {
+    if (!content) return false;
+    return content.length > 480 || content.split('\n').length > 10;
+  }
+
+  function toggleExpandMsg(msgId: string) {
+    expandedMsgIds = { ...expandedMsgIds, [msgId]: !expandedMsgIds[msgId] };
+  }
+
+  function handleLongCardClick(e: MouseEvent, msg: ThreadMessage) {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('a, button, .code-copy-btn, img')) return;
+    const sel = window.getSelection()?.toString().trim();
+    if (sel) return;
+    store.openSideThreadForMessage(msg);
+  }
+
+  async function submitNewSideThread() {
+    if (!thread || creatingSideBusy) return;
+    const title = newSideTitle.trim();
+    if (!title) return;
+    creatingSideBusy = true;
+    try {
+      await store.createSideThread(thread.id, {
+        title,
+        topic: newSideTopic.trim() || undefined
+      });
+      newSideTitle = '';
+      newSideTopic = '';
+      creatingSideThread = false;
+      sideThreadsOpen = false;
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to create side thread');
+    } finally {
+      creatingSideBusy = false;
+    }
   }
 
   function startEditMsg(msg: ThreadMessage) {
@@ -271,6 +324,7 @@
   onclick={() => {
     participantsOpen = false;
     statusMenuOpen = false;
+    sideThreadsOpen = false;
     msgMenu = null;
   }}
 />
@@ -296,14 +350,26 @@
       <!-- Slack-like Room Header -->
       <header class="thread-header">
         <div class="header-left">
-          <div class="slug-row">
+          <button
+            class="slug-row slug-row-btn"
+            onclick={(e) => {
+              e.stopPropagation();
+              participantsOpen = false;
+              statusMenuOpen = false;
+              msgMenu = null;
+              sideThreadsOpen = !sideThreadsOpen;
+              if (!sideThreadsOpen) creatingSideThread = false;
+            }}
+            title="View or start side threads"
+          >
             <span class="hash-badge"><Hash size={15} strokeWidth={2.2} /></span>
             <h2 class="thread-slug">{thread.slug}</h2>
             {#if thread.title && thread.title.toLowerCase() !== thread.slug.toLowerCase()}
               <span class="thread-title-sep">·</span>
               <span class="thread-title">{thread.title}</span>
             {/if}
-          </div>
+            <ChevronDown size={13} class="slug-caret" />
+          </button>
           {#if thread.topic}
             <p class="thread-topic-line">{thread.topic}</p>
           {/if}
@@ -453,6 +519,116 @@
             {/if}
           </div>
 
+          <div class="side-threads-anchor">
+            <button
+              class="hdr-btn side-threads-btn"
+              class:active={store.activeSideThreadId !== null || sideThreadsOpen}
+              onclick={(e) => {
+                e.stopPropagation();
+                participantsOpen = false;
+                statusMenuOpen = false;
+                msgMenu = null;
+                sideThreadsOpen = !sideThreadsOpen;
+                if (!sideThreadsOpen) creatingSideThread = false;
+              }}
+              title="Side Threads"
+            >
+              <GitBranch size={14} />
+              <span>Side Threads</span>
+              {#if store.sideThreads.length > 0}
+                <span class="st-count-badge">{store.sideThreads.length}</span>
+              {/if}
+            </button>
+
+            {#if sideThreadsOpen}
+              <div
+                class="side-threads-popover"
+                role="dialog"
+                tabindex="-1"
+                onclick={(e) => e.stopPropagation()}
+                onkeydown={(e) => e.key === 'Escape' && (sideThreadsOpen = false)}
+              >
+                <div class="st-pop-head">
+                  <span class="st-pop-title">
+                    <GitBranch size={13} />
+                    <span>Side Threads ({store.sideThreads.length})</span>
+                  </span>
+                  <button
+                    class="st-new-btn"
+                    onclick={() => (creatingSideThread = !creatingSideThread)}
+                  >
+                    <Plus size={12} />
+                    <span>New side thread</span>
+                  </button>
+                </div>
+
+                {#if creatingSideThread}
+                  <div class="st-create-form">
+                    <!-- svelte-ignore a11y_autofocus -->
+                    <input
+                      class="st-input selectable"
+                      autofocus
+                      placeholder="Side thread title..."
+                      bind:value={newSideTitle}
+                      onkeydown={(e) => {
+                        if (e.key === 'Enter') submitNewSideThread();
+                        if (e.key === 'Escape') creatingSideThread = false;
+                      }}
+                    />
+                    <input
+                      class="st-input selectable"
+                      placeholder="Goal or topic (optional)"
+                      bind:value={newSideTopic}
+                      onkeydown={(e) => {
+                        if (e.key === 'Enter') submitNewSideThread();
+                        if (e.key === 'Escape') creatingSideThread = false;
+                      }}
+                    />
+                    <div class="st-form-actions">
+                      <button class="btn-ghost" onclick={() => (creatingSideThread = false)}>Cancel</button>
+                      <button
+                        class="btn-primary"
+                        disabled={!newSideTitle.trim() || creatingSideBusy}
+                        onclick={submitNewSideThread}
+                      >
+                        {creatingSideBusy ? 'Creating…' : 'Create'}
+                      </button>
+                    </div>
+                  </div>
+                {/if}
+
+                {#if store.sideThreads.length === 0}
+                  <div class="st-empty">
+                    No side threads yet. Click any long message or start one above.
+                  </div>
+                {:else}
+                  <div class="st-list">
+                    {#each store.sideThreads as st (st.id)}
+                      <button
+                        class="st-row"
+                        class:active={store.activeSideThreadId === st.id}
+                        onclick={() => {
+                          sideThreadsOpen = false;
+                          store.openSideThread(st.id);
+                        }}
+                      >
+                        <div class="st-row-body">
+                          <span class="st-row-title">{st.title}</span>
+                          {#if st.last_message_preview || st.topic}
+                            <span class="st-row-sub">{st.last_message_preview || st.topic}</span>
+                          {/if}
+                        </div>
+                        {#if (st.message_count ?? 0) > 0}
+                          <span class="st-row-count">{st.message_count}</span>
+                        {/if}
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          </div>
+
           <button
             class="hdr-btn"
             disabled={store.summarizingThread}
@@ -547,6 +723,17 @@
                     </div>
                   {/if}
 
+                  {#if msg.metadata?.kind === 'side_thread_decision' && msg.metadata?.side_thread_id}
+                    <button
+                      class="decision-chip"
+                      onclick={() => store.openSideThread(msg.metadata!.side_thread_id)}
+                      title="Reopen side thread"
+                    >
+                      <GitBranch size={12} />
+                      <span>Decision from "{msg.metadata.side_thread_title || 'side thread'}"</span>
+                    </button>
+                  {/if}
+
                   {#if replySource}
                     <div class="reply-quote">
                       <span class="rq-bar"></span>
@@ -576,12 +763,81 @@
                         <button class="btn-primary" onclick={() => saveEditMsg(msg)}>Save</button>
                       </div>
                     </div>
+                  {:else if msg.content && isLongMessage(msg.content)}
+                    {@const expanded = !!expandedMsgIds[msg.id]}
+                    {@const replyCount = msg.side_thread_reply_count ?? 0}
+                    <!-- svelte-ignore a11y_click_events_have_key_events -->
+                    <!-- svelte-ignore a11y_no_static_element_interactions -->
+                    <div
+                      class="long-msg-card"
+                      class:expanded
+                      class:side-open={store.activeSideThread?.parent_message_id === msg.id}
+                      onclick={(e) => handleLongCardClick(e, msg)}
+                    >
+                      <div
+                        class="long-msg-preview msg-text md-content selectable"
+                        class:clamped={!expanded}
+                        onclick={handleMarkdownClick}
+                      >
+                        {@html renderThreadMarkdown(msg.content, knownBotNames)}
+                      </div>
+                      <div class="long-msg-footer">
+                        <button
+                          class="lm-open-btn"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            store.openSideThreadForMessage(msg);
+                          }}
+                        >
+                          <GitBranch size={13} />
+                          <span>
+                            {#if replyCount > 0}
+                              {replyCount} {replyCount === 1 ? 'reply' : 'replies'} · Open side thread
+                            {:else}
+                              Open side thread
+                            {/if}
+                          </span>
+                        </button>
+                        <button
+                          class="lm-expand-btn"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            toggleExpandMsg(msg.id);
+                          }}
+                        >
+                          {#if expanded}
+                            <ChevronUp size={13} />
+                            <span>Collapse</span>
+                          {:else}
+                            <ChevronDown size={13} />
+                            <span>Expand</span>
+                          {/if}
+                        </button>
+                      </div>
+                    </div>
                   {:else if msg.content}
                     <!-- svelte-ignore a11y_click_events_have_key_events -->
                     <!-- svelte-ignore a11y_no_static_element_interactions -->
                     <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
                       {@html renderThreadMarkdown(msg.content, knownBotNames)}
                     </div>
+                    {#if msg.side_thread_id}
+                      {@const replyCount = msg.side_thread_reply_count ?? 0}
+                      <button
+                        class="side-thread-pill"
+                        class:active={store.activeSideThreadId === msg.side_thread_id}
+                        onclick={() => store.openSideThreadForMessage(msg)}
+                      >
+                        <MessageSquare size={12} />
+                        <span>
+                          {#if replyCount > 0}
+                            {replyCount} {replyCount === 1 ? 'reply' : 'replies'} in side thread · Open
+                          {:else}
+                            Side thread · Open
+                          {/if}
+                        </span>
+                      </button>
+                    {/if}
                   {/if}
 
                   {#if msg.attachments.length > 0}
@@ -646,6 +902,13 @@
                     onclick={() => (store.threadReplyTo = msg)}
                   >
                     <Reply size={14} />
+                  </button>
+                  <button
+                    class="tb-btn"
+                    title="Side thread"
+                    onclick={() => store.openSideThreadForMessage(msg)}
+                  >
+                    <GitBranch size={14} />
                   </button>
                   {#if msg.sender_type === 'bot'}
                     <button
@@ -757,6 +1020,11 @@
       <!-- Bottom Thread Composer -->
       <ThreadComposer />
     </div>
+
+    <!-- Side Thread Split Pane -->
+    {#if store.activeSideThread}
+      <SideThreadPane />
+    {/if}
 
     <!-- Slide-in Thread Info Right Drawer -->
     {#if store.threadInfoOpen}
@@ -980,6 +1248,17 @@
     >
       <Reply size={14} />
       <span>Reply</span>
+    </button>
+    <button
+      class="ctx-item"
+      onclick={() => {
+        const target = m;
+        msgMenu = null;
+        store.openSideThreadForMessage(target);
+      }}
+    >
+      <GitBranch size={14} />
+      <span>{m.side_thread_id ? 'Open side thread' : 'Start side thread'}</span>
     </button>
     {#if m.sender_type === 'bot'}
       <button
@@ -2225,5 +2504,328 @@
 
   .ctx-item:hover {
     background: rgba(255, 255, 255, 0.08);
+  }
+
+  /* Side Threads Header & Popover */
+  .slug-row-btn {
+    background: transparent;
+    border: none;
+    padding: 2px 6px 2px 0;
+    border-radius: 8px;
+    cursor: pointer;
+    text-align: left;
+    max-width: 100%;
+    transition: background 0.12s ease;
+  }
+
+  .slug-row-btn:hover {
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .slug-row-btn :global(.slug-caret) {
+    color: var(--text-muted);
+    flex-shrink: 0;
+    opacity: 0.7;
+  }
+
+  .side-threads-anchor {
+    position: relative;
+  }
+
+  .side-threads-btn.active {
+    background: rgba(77, 155, 255, 0.16);
+    border-color: rgba(77, 155, 255, 0.38);
+    color: #8cc4ff;
+  }
+
+  .st-count-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: rgba(77, 155, 255, 0.24);
+    color: #9ed0ff;
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .side-threads-popover {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    width: 320px;
+    background: #1d1d20;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 14px;
+    padding: 10px;
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.72);
+    z-index: 90;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    animation: fade-in 0.1s ease-out;
+  }
+
+  .st-pop-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .st-pop-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .st-new-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    background: rgba(77, 155, 255, 0.16);
+    color: #8cc4ff;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .st-new-btn:hover {
+    background: rgba(77, 155, 255, 0.25);
+  }
+
+  .st-create-form {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .st-input {
+    width: 100%;
+    background: #141416;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 7px;
+    padding: 6px 9px;
+    font-size: 12.5px;
+    color: var(--text-strong);
+    outline: none;
+  }
+
+  .st-input:focus {
+    border-color: rgba(77, 155, 255, 0.55);
+  }
+
+  .st-form-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .st-empty {
+    font-size: 12.5px;
+    color: var(--text-muted);
+    padding: 12px 6px;
+    text-align: center;
+    line-height: 1.45;
+  }
+
+  .st-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 260px;
+    overflow-y: auto;
+  }
+
+  .st-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 9px;
+    border-radius: 9px;
+    text-align: left;
+    color: var(--text-primary);
+  }
+
+  .st-row:hover {
+    background: rgba(255, 255, 255, 0.07);
+  }
+
+  .st-row.active {
+    background: rgba(77, 155, 255, 0.16);
+    color: #fff;
+  }
+
+  .st-row-body {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .st-row-title {
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .st-row-sub {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .st-row-count {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    background: rgba(255, 255, 255, 0.08);
+    padding: 2px 7px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  /* Decision Chip */
+  .decision-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin: 2px 0 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(52, 211, 153, 0.12);
+    border: 1px solid rgba(52, 211, 153, 0.28);
+    color: #6ee7b7;
+    font-size: 11.5px;
+    font-weight: 600;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .decision-chip:hover {
+    background: rgba(52, 211, 153, 0.22);
+    border-color: rgba(52, 211, 153, 0.45);
+  }
+
+  /* Long Message Overview Card */
+  .long-msg-card {
+    margin-top: 4px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    overflow: hidden;
+    cursor: pointer;
+    transition: border-color 0.14s ease, background 0.14s ease;
+  }
+
+  .long-msg-card:hover {
+    border-color: rgba(77, 155, 255, 0.35);
+    background: rgba(255, 255, 255, 0.045);
+  }
+
+  .long-msg-card.side-open {
+    border-color: rgba(77, 155, 255, 0.55);
+    background: rgba(77, 155, 255, 0.05);
+  }
+
+  .long-msg-preview {
+    padding: 12px 14px 8px;
+    position: relative;
+  }
+
+  .long-msg-preview.clamped {
+    max-height: 210px;
+    overflow: hidden;
+  }
+
+  .long-msg-preview.clamped::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 54px;
+    background: linear-gradient(to bottom, rgba(24, 24, 27, 0), rgba(24, 24, 27, 0.96));
+    pointer-events: none;
+  }
+
+  .long-msg-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 12px;
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+    background: rgba(255, 255, 255, 0.025);
+  }
+
+  .lm-open-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #8cc4ff;
+    padding: 3px 6px;
+    margin-left: -6px;
+    border-radius: 6px;
+  }
+
+  .lm-open-btn:hover {
+    background: rgba(77, 155, 255, 0.14);
+  }
+
+  .lm-expand-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    padding: 3px 7px;
+    border-radius: 6px;
+  }
+
+  .lm-expand-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #fff;
+  }
+
+  /* Short Message Side Thread Pill */
+  .side-thread-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(77, 155, 255, 0.11);
+    border: 1px solid rgba(77, 155, 255, 0.25);
+    color: #8cc4ff;
+    font-size: 12px;
+    font-weight: 500;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .side-thread-pill:hover,
+  .side-thread-pill.active {
+    background: rgba(77, 155, 255, 0.2);
+    border-color: rgba(77, 155, 255, 0.45);
   }
 </style>

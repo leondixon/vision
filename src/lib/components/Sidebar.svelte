@@ -23,7 +23,8 @@
     Hash,
     Crown,
     CheckCircle2,
-    RotateCcw
+    RotateCcw,
+    GitBranch
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
@@ -69,8 +70,9 @@
     return Array.from(groups.entries()).map(([name, bots]) => ({ name, bots }));
   });
 
-  const activeThreads = $derived(store.threads.filter((t) => t.status !== 'archived'));
-  const archivedThreads = $derived(store.threads.filter((t) => t.status === 'archived'));
+  const topLevelThreads = $derived(store.threads.filter((t) => !t.parent_thread_id));
+  const activeThreads = $derived(topLevelThreads.filter((t) => t.status !== 'archived'));
+  const archivedThreads = $derived(topLevelThreads.filter((t) => t.status === 'archived'));
   const visibleThreads = $derived(showArchivedThreads ? archivedThreads : activeThreads);
 
   function clampMenuPos(rawX: number, rawY: number, menuW = 230, menuH = 340) {
@@ -372,7 +374,7 @@
       </div>
     </div>
 
-    {#if store.threads.length === 0}
+    {#if topLevelThreads.length === 0}
       <button class="empty-threads-btn" onclick={() => (store.createThreadOpen = true)}>
         <Hash size={13} />
         <span>Start your first thread</span>
@@ -419,6 +421,16 @@
             {:else if thread.status === 'archived'}
               <span class="archived-pill" title="Archived">
                 <Archive size={11} />
+              </span>
+            {/if}
+
+            {#if (thread.side_thread_count ?? 0) > 0}
+              <span
+                class="side-count-pill"
+                title="{thread.side_thread_count} side {thread.side_thread_count === 1 ? 'thread' : 'threads'}"
+              >
+                <GitBranch size={10} />
+                <span>{thread.side_thread_count}</span>
               </span>
             {/if}
 
@@ -1569,5 +1581,19 @@
 
   .sec-btn.primary:hover {
     background: #146ed4;
+  }
+
+  .side-count-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(77, 155, 255, 0.13);
+    border: 1px solid rgba(77, 155, 255, 0.24);
+    color: #8cc4ff;
+    font-size: 10.5px;
+    font-weight: 600;
+    flex-shrink: 0;
   }
 </style>
