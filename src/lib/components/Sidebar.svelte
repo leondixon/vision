@@ -626,8 +626,9 @@
     <button
       class="menu-item"
       onclick={() => {
+        const target = bot;
         botContextMenu = null;
-        store.updateBot(bot.id, { pinned: !bot.pinned });
+        store.updateBot(target.id, { pinned: !target.pinned });
       }}
     >
       <Pin size={15} />
@@ -644,8 +645,9 @@
     <button
       class="menu-item"
       onclick={() => {
+        const target = bot;
         botContextMenu = null;
-        store.duplicateBot(bot);
+        store.duplicateBot(target);
       }}
     >
       <CopyPlus size={15} />
@@ -657,8 +659,9 @@
     <button
       class="menu-item"
       onclick={() => {
+        const target = bot;
         botContextMenu = null;
-        store.updateBot(bot.id, { unread_count: bot.unread_count > 0 ? 0 : 1 });
+        store.updateBot(target.id, { unread_count: target.unread_count > 0 ? 0 : 1 });
       }}
     >
       <Bell size={15} />
@@ -667,11 +670,12 @@
     <button
       class="menu-item"
       onclick={() => {
+        const target = bot;
         botContextMenu = null;
         if (window.clankers?.openNewWindow) {
-          window.clankers.openNewWindow(bot.id);
+          window.clankers.openNewWindow(target.id);
         } else {
-          window.open(`?botId=${encodeURIComponent(bot.id)}`, '_blank');
+          window.open(`?botId=${encodeURIComponent(target.id)}`, '_blank');
         }
       }}
     >
@@ -681,8 +685,9 @@
     <button
       class="menu-item"
       onclick={() => {
+        const target = bot;
         botContextMenu = null;
-        store.copyText(bot.id, 'Conversation ID copied');
+        store.copyText(target.id, 'Conversation ID copied');
       }}
     >
       <Copy size={15} />
@@ -694,8 +699,9 @@
     <button
       class="menu-item"
       onclick={() => {
+        const target = bot;
         botContextMenu = null;
-        store.updateBot(bot.id, { hidden: true });
+        store.updateBot(target.id, { hidden: true });
       }}
     >
       <EyeOff size={15} />
@@ -704,8 +710,9 @@
     <button
       class="menu-item danger"
       onclick={() => {
+        const target = bot;
         botContextMenu = null;
-        store.deleteTarget = bot;
+        store.deleteTarget = target;
       }}
     >
       <Trash2 size={15} />
@@ -763,8 +770,9 @@
     <button
       class="menu-item"
       onclick={() => {
+        const target = thread;
         threadContextMenu = null;
-        store.updateThread(thread.id, { pinned: !thread.pinned });
+        store.updateThread(target.id, { pinned: !target.pinned });
       }}
     >
       <Pin size={15} />
@@ -773,8 +781,9 @@
     <button
       class="menu-item"
       onclick={() => {
+        const target = thread;
         threadContextMenu = null;
-        store.updateThread(thread.id, { unread_count: thread.unread_count > 0 ? 0 : 1 });
+        store.updateThread(target.id, { unread_count: target.unread_count > 0 ? 0 : 1 });
       }}
     >
       <Bell size={15} />
@@ -783,9 +792,10 @@
     <button
       class="menu-item"
       onclick={() => {
+        const target = thread;
         threadContextMenu = null;
-        const nextStatus = thread.status === 'resolved' ? 'active' : 'resolved';
-        store.updateThread(thread.id, { status: nextStatus });
+        const nextStatus = target.status === 'resolved' ? 'active' : 'resolved';
+        store.updateThread(target.id, { status: nextStatus });
       }}
     >
       {#if thread.status === 'resolved'}
@@ -799,9 +809,10 @@
     <button
       class="menu-item"
       onclick={() => {
+        const target = thread;
         threadContextMenu = null;
-        const nextStatus = thread.status === 'archived' ? 'active' : 'archived';
-        store.updateThread(thread.id, { status: nextStatus });
+        const nextStatus = target.status === 'archived' ? 'active' : 'archived';
+        store.updateThread(target.id, { status: nextStatus });
       }}
     >
       {#if thread.status === 'archived'}
@@ -815,11 +826,12 @@
     <button
       class="menu-item"
       onclick={() => {
+        const target = thread;
         threadContextMenu = null;
         if (window.clankers?.openNewWindow) {
           window.clankers.openNewWindow();
         } else {
-          window.open(`?threadId=${encodeURIComponent(thread.id)}`, '_blank');
+          window.open(`?threadId=${encodeURIComponent(target.id)}`, '_blank');
         }
       }}
     >
@@ -836,8 +848,9 @@
     <button
       class="menu-item"
       onclick={() => {
+        const target = thread;
         threadContextMenu = null;
-        store.copyText(thread.id, 'Thread ID copied');
+        store.copyText(target.id, 'Thread ID copied');
       }}
     >
       <Copy size={15} />
@@ -849,8 +862,9 @@
     <button
       class="menu-item danger"
       onclick={() => {
+        const target = thread;
         threadContextMenu = null;
-        store.deleteThreadTarget = thread;
+        store.deleteThreadTarget = target;
       }}
     >
       <Trash2 size={15} />

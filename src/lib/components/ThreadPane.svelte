@@ -958,8 +958,9 @@
         <button
           class="emoji-btn"
           onclick={() => {
+            const target = m;
             msgMenu = null;
-            store.toggleThreadReaction(m.id, em);
+            store.toggleThreadReaction(target.id, em);
           }}
         >
           {em}
@@ -970,8 +971,9 @@
     <button
       class="ctx-item"
       onclick={() => {
+        const target = m;
         msgMenu = null;
-        store.threadReplyTo = m;
+        store.threadReplyTo = target;
       }}
     >
       <Reply size={14} />
@@ -982,8 +984,9 @@
         class="ctx-item"
         disabled={isStreaming}
         onclick={() => {
+          const target = m;
           msgMenu = null;
-          store.regenerateThreadMessage(m.id);
+          store.regenerateThreadMessage(target.id);
         }}
       >
         <RefreshCw size={14} />
@@ -1000,8 +1003,9 @@
     <button
       class="ctx-item"
       onclick={() => {
+        const target = m;
         msgMenu = null;
-        store.copyText(m.content, 'Message copied');
+        store.copyText(target.content, 'Message copied');
       }}
     >
       <Copy size={14} />
@@ -1010,8 +1014,9 @@
     <button
       class="ctx-item"
       onclick={() => {
+        const target = m;
         msgMenu = null;
-        store.copyText(m.request_id, 'Request ID copied');
+        store.copyText(target.request_id, 'Request ID copied');
       }}
     >
       <Copy size={14} />
@@ -1021,8 +1026,9 @@
     <button
       class="ctx-item danger"
       onclick={() => {
+        const target = m;
         msgMenu = null;
-        store.deleteThreadMessage(m.id);
+        store.deleteThreadMessage(target.id);
       }}
     >
       <Trash2 size={14} />
