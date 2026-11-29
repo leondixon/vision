@@ -1,22 +1,70 @@
 <script lang="ts">
-  import { Settings, Search, X, Clock, Play, Plus, Image, FileText, Trash2, Power } from 'lucide-svelte';
+  import {
+    Settings,
+    Search,
+    X,
+    Clock,
+    Play,
+    Plus,
+    FileText,
+    Trash2,
+    Power,
+    Pencil,
+    RefreshCw
+  } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
+  import { api, resolveAttachmentUrl } from '../api';
   import { store } from '../stores/app.svelte';
   import { getEffectiveSwatch } from '../colors';
-  import { resolveAttachmentUrl } from '../api';
+  import type { Attachment, Routine } from '../types';
 
   let librarySearchOpen = $state(false);
   let libraryQuery = $state('');
+
   let showAddRoutine = $state(false);
   let newTitle = $state('');
   let newSchedule = $state('Weekdays around 9:00 AM');
+  let newIntervalMinutes = $state<number>(0);
   let newPrompt = $state('');
+  let savingRoutine = $state(false);
+
+  let editingRoutineId = $state<string | null>(null);
+  let editTitle = $state('');
+  let editSchedule = $state('');
+  let editIntervalMinutes = $state<number>(0);
+  let editPrompt = $state('');
+  let savingRoutineEdit = $state(false);
+
+  let runningRoutineId = $state<string | null>(null);
+  let togglingComputer = $state(false);
 
   const bot = $derived(store.activeBot);
   const swatch = $derived(getEffectiveSwatch(bot?.color || '#a16b39', store.settings.accent));
   const pendingCount = $derived(
     bot && store.computerState?.bot_id === bot.id ? store.computerState.pending_count : 0
   );
+
+  const canSaveNewRoutine = $derived(
+    newTitle.trim().length > 0 && newPrompt.trim().length > 0
+  );
+  const canSaveEditRoutine = $derived(
+    editTitle.trim().length > 0 && editPrompt.trim().length > 0
+  );
+
+  const voiceOptions = ['Liora', 'Ara', 'Rex', 'Sal', 'Eve'];
+  const speedOptions = ['0.8x', '0.9x', '1.0x', '1.1x', '1.2x', '1.5x'];
+
+  let lastBotId = $state<string | null>(null);
+  $effect(() => {
+    const id = bot?.id ?? null;
+    if (id !== lastBotId) {
+      lastBotId = id;
+      libraryQuery = '';
+      librarySearchOpen = false;
+      showAddRoutine = false;
+      editingRoutineId = null;
+    }
+  });
 
   const filteredPrivate = $derived.by(() => {
     const q = libraryQuery.trim().toLowerCase();
@@ -34,18 +82,93 @@
     );
   });
 
+  function openAttachment(f: Attachment) {
+    if (f.is_image) {
+      store.lightboxAttachment = f;
+    } else {
+      window.open(resolveAttachmentUrl(f.url), '_blank', 'noopener,noreferrer');
+    }
+  }
+
   async function addRoutine() {
-    if (!newTitle.trim() || !newPrompt.trim()) return;
-    await store.createRoutine(newTitle.trim(), newSchedule.trim() || 'Daily 9:00 AM', newPrompt.trim());
-    newTitle = '';
-    newPrompt = '';
-    showAddRoutine = false;
+    if (!bot || !canSaveNewRoutine || savingRoutine) return;
+    savingRoutine = true;
+    try {
+      const interval = Math.max(0, Math.floor(Number(newIntervalMinutes) || 0));
+      const created = await api.createRoutine(bot.id, {
+        title: newTitle.trim(),
+        schedule_label: newSchedule.trim() || (interval > 0 ? `Every ${interval}m` : 'Manual'),
+        prompt: newPrompt.trim(),
+        interval_minutes: interval
+      });
+      if (store.activeBotId === bot.id) {
+        store.routines = [created, ...store.routines];
+      }
+      newTitle = '';
+      newSchedule = 'Weekdays around 9:00 AM';
+      newIntervalMinutes = 0;
+      newPrompt = '';
+      showAddRoutine = false;
+      store.showToast('Routine saved');
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to create routine');
+    } finally {
+      savingRoutine = false;
+    }
+  }
+
+  function startEditRoutine(r: Routine) {
+    editingRoutineId = r.id;
+    editTitle = r.title;
+    editSchedule = r.schedule_label;
+    editIntervalMinutes = r.interval_minutes ?? 0;
+    editPrompt = r.prompt;
+  }
+
+  async function saveEditRoutine() {
+    if (!editingRoutineId || !canSaveEditRoutine || savingRoutineEdit) return;
+    savingRoutineEdit = true;
+    try {
+      const interval = Math.max(0, Math.floor(Number(editIntervalMinutes) || 0));
+      const updated = await api.updateRoutine(editingRoutineId, {
+        title: editTitle.trim(),
+        schedule_label: editSchedule.trim() || (interval > 0 ? `Every ${interval}m` : 'Manual'),
+        prompt: editPrompt.trim(),
+        interval_minutes: interval
+      });
+      store.routines = store.routines.map((x) => (x.id === updated.id ? updated : x));
+      editingRoutineId = null;
+      store.showToast('Routine updated');
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to update routine');
+    } finally {
+      savingRoutineEdit = false;
+    }
+  }
+
+  async function handleRunRoutine(r: Routine) {
+    if (runningRoutineId) return;
+    runningRoutineId = r.id;
+    try {
+      await store.runRoutineNow(r);
+    } catch (e: any) {
+      store.showToast(e?.message || `Failed to run "${r.title}"`);
+    } finally {
+      runningRoutineId = null;
+    }
   }
 
   async function toggleComputer() {
-    if (!bot) return;
-    const next = bot.computer_status === 'awake' ? 'asleep' : 'awake';
-    await store.updateBot(bot.id, { computer_status: next });
+    if (!bot || togglingComputer) return;
+    togglingComputer = true;
+    try {
+      const next = bot.computer_status === 'awake' ? 'sleeping' : 'awake';
+      await store.setComputerStatus(bot.id, next);
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to toggle computer');
+    } finally {
+      togglingComputer = false;
+    }
   }
 </script>
 
@@ -126,12 +249,37 @@
 
         {#if showAddRoutine}
           <div class="add-routine-form">
-            <input class="sm-input" placeholder="Routine title" bind:value={newTitle} />
-            <input class="sm-input" placeholder="Schedule (e.g. Weekdays 9:00 AM)" bind:value={newSchedule} />
-            <input class="sm-input" placeholder="Prompt to run..." bind:value={newPrompt} />
+            <input class="sm-input selectable" placeholder="Routine title *" bind:value={newTitle} />
+            <input
+              class="sm-input selectable"
+              placeholder="Schedule label (e.g. Weekdays 9:00 AM)"
+              bind:value={newSchedule}
+            />
+            <label class="interval-row">
+              <span>Interval (minutes, 0 = manual)</span>
+              <input
+                class="sm-input interval-in selectable"
+                type="number"
+                min="0"
+                step="5"
+                bind:value={newIntervalMinutes}
+              />
+            </label>
+            <textarea
+              class="sm-input sm-ta selectable"
+              rows="2"
+              placeholder="Prompt to run... *"
+              bind:value={newPrompt}
+            ></textarea>
             <div class="form-btns">
               <button class="btn-ghost" onclick={() => (showAddRoutine = false)}>Cancel</button>
-              <button class="btn-white" onclick={addRoutine}>Save</button>
+              <button
+                class="btn-white"
+                disabled={!canSaveNewRoutine || savingRoutine}
+                onclick={addRoutine}
+              >
+                {savingRoutine ? 'Saving...' : 'Save'}
+              </button>
             </div>
           </div>
         {/if}
@@ -141,40 +289,91 @@
             <div class="empty-card">No routines scheduled yet</div>
           {:else}
             {#each store.routines as r (r.id)}
-              <div class="routine-row">
-                <div class="routine-icon">
-                  <Clock size={15} />
+              {#if editingRoutineId === r.id}
+                <div class="edit-routine-form">
+                  <input class="sm-input selectable" placeholder="Routine title *" bind:value={editTitle} />
+                  <input
+                    class="sm-input selectable"
+                    placeholder="Schedule label"
+                    bind:value={editSchedule}
+                  />
+                  <label class="interval-row">
+                    <span>Interval (min, 0 = manual)</span>
+                    <input
+                      class="sm-input interval-in selectable"
+                      type="number"
+                      min="0"
+                      step="5"
+                      bind:value={editIntervalMinutes}
+                    />
+                  </label>
+                  <textarea
+                    class="sm-input sm-ta selectable"
+                    rows="2"
+                    placeholder="Prompt to run... *"
+                    bind:value={editPrompt}
+                  ></textarea>
+                  <div class="form-btns">
+                    <button class="btn-ghost" onclick={() => (editingRoutineId = null)}>Cancel</button>
+                    <button
+                      class="btn-white"
+                      disabled={!canSaveEditRoutine || savingRoutineEdit}
+                      onclick={saveEditRoutine}
+                    >
+                      {savingRoutineEdit ? 'Saving...' : 'Save'}
+                    </button>
+                  </div>
                 </div>
-                <div class="routine-info">
-                  <div class="routine-title">{r.title}</div>
-                  <div class="routine-sub">{r.schedule_label}</div>
+              {:else}
+                <div class="routine-row">
+                  <div class="routine-icon">
+                    <Clock size={15} />
+                  </div>
+                  <div class="routine-info">
+                    <div class="routine-title">{r.title}</div>
+                    <div class="routine-sub">
+                      {r.schedule_label}{#if r.interval_minutes > 0} · {r.interval_minutes}m{/if}
+                    </div>
+                  </div>
+                  <div class="routine-actions">
+                    <button
+                      class="run-mini"
+                      title="Run routine now"
+                      disabled={runningRoutineId !== null}
+                      onclick={() => handleRunRoutine(r)}
+                    >
+                      {#if runningRoutineId === r.id}
+                        <RefreshCw size={11} class="spin" />
+                      {:else}
+                        <Play size={11} />
+                      {/if}
+                    </button>
+                    <button
+                      class="run-mini"
+                      title="Edit routine"
+                      onclick={() => startEditRoutine(r)}
+                    >
+                      <Pencil size={11} />
+                    </button>
+                    <button
+                      class="toggle-switch"
+                      class:on={r.enabled}
+                      style:background={r.enabled ? swatch.btnBg : undefined}
+                      onclick={() => store.toggleRoutine(r)}
+                      aria-label="Toggle routine"
+                    >
+                      <span class="toggle-knob"></span>
+                    </button>
+                    <button
+                      class="run-mini del"
+                      title="Delete routine"
+                      onclick={() => store.deleteRoutine(r.id)}
+                    >
+                      <Trash2 size={11} />
+                    </button>
+                  </div>
                 </div>
-                <div class="routine-actions">
-                  <button
-                    class="run-mini"
-                    title="Run routine now"
-                    onclick={() => store.runRoutineNow(r)}
-                  >
-                    <Play size={11} />
-                  </button>
-                  <button
-                    class="toggle-switch"
-                    class:on={r.enabled}
-                    style:background={r.enabled ? swatch.btnBg : undefined}
-                    onclick={() => store.toggleRoutine(r)}
-                    aria-label="Toggle routine"
-                  >
-                    <span class="toggle-knob"></span>
-                  </button>
-                  <button
-                    class="run-mini del"
-                    title="Delete routine"
-                    onclick={() => store.deleteRoutine(r.id)}
-                  >
-                    <Trash2 size={11} />
-                  </button>
-                </div>
-              </div>
+              {/if}
             {/each}
           {/if}
         </div>
@@ -205,6 +404,7 @@
               <button
                 class="comp-power-btn"
                 class:awake={bot.computer_status === 'awake'}
+                disabled={togglingComputer}
                 title={bot.computer_status === 'awake' ? 'Put to sleep' : 'Wake computer'}
                 onclick={(e) => {
                   e.stopPropagation();
@@ -233,17 +433,24 @@
             <span>Voice</span>
             <select
               class="dark-select"
-              value={`${bot.voice} ${bot.voice_speed}`}
-              onchange={(e) => {
-                const [voice, speed] = (e.currentTarget.value || 'Liora 1.0x').split(' ');
-                store.updateBot(bot.id, { voice, voice_speed: speed || '1.0x' });
-              }}
+              value={bot.voice || 'Liora'}
+              onchange={(e) => store.updateBot(bot.id, { voice: e.currentTarget.value })}
             >
-              <option value="Liora 1.0x">Liora 1.0x</option>
-              <option value="Ara 1.0x">Ara 1.0x</option>
-              <option value="Rex 1.0x">Rex 1.0x</option>
-              <option value="Sal 1.0x">Sal 1.0x</option>
-              <option value="Eve 1.2x">Eve 1.2x</option>
+              {#each voiceOptions as v}
+                <option value={v}>{v}</option>
+              {/each}
+            </select>
+          </div>
+          <div class="voice-row">
+            <span>Speed</span>
+            <select
+              class="dark-select"
+              value={bot.voice_speed || '1.0x'}
+              onchange={(e) => store.updateBot(bot.id, { voice_speed: e.currentTarget.value })}
+            >
+              {#each speedOptions as sp}
+                <option value={sp}>{sp}</option>
+              {/each}
             </select>
           </div>
           <div class="voice-row">
@@ -265,7 +472,7 @@
         <!-- Library Tab -->
         {#if librarySearchOpen}
           <input
-            class="lib-search"
+            class="lib-search selectable"
             placeholder="Filter files..."
             bind:value={libraryQuery}
           />
@@ -277,13 +484,7 @@
             <div class="empty-card">No shared files yet</div>
           {:else}
             {#each filteredPrivate as f (f.id)}
-              <button
-                class="lib-row"
-                onclick={() => {
-                  if (f.is_image) store.lightboxAttachment = f;
-                  else window.open(resolveAttachmentUrl(f.url), '_blank');
-                }}
-              >
+              <button class="lib-row" onclick={() => openAttachment(f)}>
                 {#if f.is_image}
                   <img class="lib-thumb" src={resolveAttachmentUrl(f.url)} alt={f.original_name} />
                 {:else}
@@ -301,11 +502,12 @@
             <div class="empty-card">No files yet</div>
           {:else}
             {#each filteredBotFiles as f (f.id)}
-              <button
-                class="lib-row"
-                onclick={() => (store.lightboxAttachment = f)}
-              >
-                <span class="lib-ico"><Image size={14} /></span>
+              <button class="lib-row" onclick={() => openAttachment(f)}>
+                {#if f.is_image}
+                  <img class="lib-thumb" src={resolveAttachmentUrl(f.url)} alt={f.original_name} />
+                {:else}
+                  <span class="lib-ico"><FileText size={14} /></span>
+                {/if}
                 <span class="lib-name">{f.original_name}</span>
               </button>
             {/each}
@@ -349,9 +551,9 @@
     width: 34px;
     height: 34px;
     border-radius: 50%;
-    background: #1b1b1d;
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    color: #c8c8ce;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -361,8 +563,8 @@
 
   .insp-circle:hover,
   .insp-circle.active {
-    background: #28282b;
-    color: #ffffff;
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
   }
 
   .insp-body {
@@ -382,7 +584,7 @@
   .hero-name {
     font-size: 17px;
     font-weight: 600;
-    color: #f5f5f5;
+    color: var(--text-strong);
     text-align: center;
   }
 
@@ -403,12 +605,12 @@
   }
 
   .tab-pill:hover {
-    color: #e4e4e7;
+    color: var(--text-strong);
   }
 
   .tab-pill.active {
-    background: #232326;
-    color: #ffffff;
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
   }
 
   .section-head {
@@ -431,13 +633,13 @@
   }
 
   .mini-add:hover {
-    background: rgba(255, 255, 255, 0.08);
-    color: #ffffff;
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
   }
 
   .card-group {
-    background: #18181a;
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     border-radius: 14px;
     overflow: hidden;
   }
@@ -451,9 +653,9 @@
   .routine-row {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     padding: 12px 12px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    border-bottom: 1px solid var(--border-subtle);
   }
 
   .routine-row:last-child {
@@ -484,12 +686,15 @@
     font-size: 11.5px;
     color: var(--text-secondary);
     margin-top: 1px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .routine-actions {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
     flex-shrink: 0;
   }
 
@@ -503,20 +708,25 @@
     justify-content: center;
   }
 
-  .run-mini:hover {
-    background: rgba(255, 255, 255, 0.09);
-    color: #ffffff;
+  .run-mini:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
   }
 
-  .run-mini.del:hover {
+  .run-mini:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .run-mini.del:hover:not(:disabled) {
     color: #f04d58;
   }
 
   .toggle-switch {
-    width: 36px;
-    height: 21px;
+    width: 34px;
+    height: 20px;
     border-radius: 999px;
-    background: #323236;
+    background: var(--bg-surface-active);
     padding: 2px;
     display: flex;
     align-items: center;
@@ -524,20 +734,21 @@
   }
 
   .toggle-knob {
-    width: 17px;
-    height: 17px;
+    width: 16px;
+    height: 16px;
     border-radius: 50%;
     background: #ffffff;
     transition: transform 0.16s ease;
   }
 
   .toggle-switch.on .toggle-knob {
-    transform: translateX(15px);
+    transform: translateX(14px);
   }
 
-  .add-routine-form {
-    background: #1a1a1d;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+  .add-routine-form,
+  .edit-routine-form {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
     border-radius: 12px;
     padding: 10px;
     margin-bottom: 10px;
@@ -546,16 +757,41 @@
     gap: 7px;
   }
 
+  .edit-routine-form {
+    border: none;
+    border-radius: 0;
+    margin-bottom: 0;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .interval-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .interval-in {
+    width: 78px !important;
+    text-align: right;
+  }
+
   .sm-input,
   .lib-search {
     width: 100%;
-    background: #131315;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--bg-composer);
+    border: 1px solid var(--border-medium);
     border-radius: 8px;
     padding: 7px 9px;
     font-size: 12.5px;
-    color: #ffffff;
+    color: var(--text-strong);
     outline: none;
+  }
+
+  .sm-ta {
+    resize: vertical;
   }
 
   .lib-search {
@@ -576,19 +812,28 @@
     color: var(--text-secondary);
   }
 
+  .btn-ghost:hover {
+    color: var(--text-strong);
+  }
+
   .btn-white {
     padding: 5px 12px;
     border-radius: 8px;
     font-size: 12px;
     font-weight: 500;
-    background: #f2f2f2;
-    color: #111111;
+    background: var(--text-strong);
+    color: var(--bg-chat);
+  }
+
+  .btn-white:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 
   .computer-card {
     width: 100%;
-    background: #18181a;
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     border-radius: 14px;
     padding: 12px 14px;
     display: flex;
@@ -601,7 +846,7 @@
   }
 
   .computer-card:hover {
-    background: #1f1f22;
+    background: var(--bg-surface-hover);
   }
 
   .comp-info {
@@ -651,17 +896,17 @@
     gap: 4px;
     padding: 2px 8px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.07);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: #d4d4d8;
+    background: var(--bg-surface-hover);
+    border: 1px solid var(--border-medium);
+    color: var(--text-primary);
     font-size: 11px;
     font-weight: 500;
     transition: background 0.12s ease, color 0.12s ease;
   }
 
-  .comp-power-btn:hover {
-    background: rgba(255, 255, 255, 0.14);
-    color: #ffffff;
+  .comp-power-btn:hover:not(:disabled) {
+    background: var(--bg-surface-active);
+    color: var(--text-strong);
   }
 
   .comp-power-btn.awake {
@@ -674,8 +919,8 @@
     width: 64px;
     height: 40px;
     border-radius: 9px;
-    background: linear-gradient(135deg, #2b2b2f 0%, #3d3d42 100%);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--bg-surface-hover);
+    border: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -699,12 +944,12 @@
   }
 
   .dark-select {
-    background: #232326;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--bg-composer);
+    border: 1px solid var(--border-medium);
     border-radius: 8px;
     padding: 5px 10px;
     font-size: 12.5px;
-    color: #e4e4e7;
+    color: var(--text-strong);
     outline: none;
     cursor: pointer;
   }
@@ -724,7 +969,7 @@
   }
 
   .lib-row:hover {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--bg-surface-hover);
   }
 
   .lib-thumb {
@@ -739,7 +984,7 @@
     width: 24px;
     height: 24px;
     border-radius: 6px;
-    background: #262629;
+    background: var(--bg-surface-hover);
     color: var(--text-secondary);
     display: flex;
     align-items: center;
@@ -753,5 +998,18 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  :global(.spin) {
+    animation: insp-spin 0.9s linear infinite;
+  }
+
+  @keyframes insp-spin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
   }
 </style>
