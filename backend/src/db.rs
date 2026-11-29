@@ -400,12 +400,24 @@ impl Database {
     }
 
     fn seed_if_empty(&self) -> Result<(), String> {
-        let count: i64 = {
+        let already_seeded: bool = {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            conn.query_row("SELECT COUNT(*) FROM bots", [], |r| r.get(0))
-                .map_err(|e| e.to_string())?
+            let bot_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM bots", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let settings_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?;
+            let seeded_flag: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM settings WHERE key IN ('seeded_v1', 'migration_v2_chief_threads')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            bot_count > 0 || settings_count > 0 || seeded_flag > 0
         };
-        if count > 0 {
+        if already_seeded {
             return Ok(());
         }
 
@@ -612,6 +624,12 @@ impl Database {
                 params![id, app_id, name, subtitle, cat, icon, connected],
             ).map_err(|e| e.to_string())?;
         }
+
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('seeded_v1', '\"done\"')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
 
         Ok(())
     }
@@ -1063,6 +1081,11 @@ impl Database {
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM vault_entries WHERE bot_id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE threads SET created_by_bot_id = NULL WHERE created_by_bot_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
         let n = tx
             .execute("DELETE FROM bots WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
@@ -3875,5 +3898,75 @@ mod tests {
         assert!(db.delete_bot(&bot.id).unwrap());
         assert!(db.list_connectors(Some(&bot.id)).unwrap().is_empty());
         assert!(db.list_vault(Some(&bot.id)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_delete_seeded_bot_and_no_reseed_on_reopen() {
+        let tmp_dir = std::env::temp_dir().join(format!("clankers-reopen-{}", Uuid::new_v4()));
+        {
+            let db = Database::open(&tmp_dir).unwrap();
+            let all_bots = db.list_bots_with_hidden(true).unwrap();
+            assert_eq!(all_bots.len(), 8);
+
+            // Pick a seeded bot that participates in threads and created them
+            let target_id = "bot-chief-of-staff";
+            db.add_bot_connector(
+                target_id,
+                AddBotConnectorReq {
+                    app_id: "slack".into(),
+                    name: "Slack".into(),
+                    subtitle: String::new(),
+                    category: "Communication".into(),
+                    icon_key: "slack".into(),
+                },
+            )
+            .unwrap();
+            db.create_vault(CreateVaultReq {
+                bot_id: Some(target_id.into()),
+                label: "Chief Secret".into(),
+                url: String::new(),
+                username: "cos".into(),
+                password: "pw".into(),
+            })
+            .unwrap();
+            db.create_skill(
+                target_id,
+                CreateSkillReq {
+                    name: "Triage".into(),
+                    description: "Triage work".into(),
+                    instructions: "Be fast".into(),
+                },
+            )
+            .unwrap();
+
+            assert!(db.delete_bot(target_id).unwrap());
+            assert!(
+                !db.list_bots_with_hidden(true)
+                    .unwrap()
+                    .iter()
+                    .any(|b| b.id == target_id)
+            );
+            assert!(db.list_connectors(Some(target_id)).unwrap().is_empty());
+            assert!(db.list_vault(Some(target_id)).unwrap().is_empty());
+            assert!(db.list_skills(target_id).unwrap().is_empty());
+            for t in db.list_threads().unwrap() {
+                assert!(!t.participants.iter().any(|p| p.bot_id == target_id));
+                assert_ne!(t.created_by_bot_id.as_deref(), Some(target_id));
+            }
+
+            // Delete all remaining bots
+            for b in db.list_bots_with_hidden(true).unwrap() {
+                assert!(db.delete_bot(&b.id).unwrap());
+            }
+            assert!(db.list_bots_with_hidden(true).unwrap().is_empty());
+        }
+
+        // Reopen on the same data_dir — deleted bots must NOT be resurrected
+        {
+            let db2 = Database::open(&tmp_dir).unwrap();
+            assert!(db2.list_bots_with_hidden(true).unwrap().is_empty());
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
