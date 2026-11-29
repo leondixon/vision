@@ -10,5 +10,10 @@ contextBridge.exposeInMainWorld('clankers', {
   notify: (title, body) => ipcRenderer.invoke('notify', { title, body }),
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
   getDeviceInfo: () => ipcRenderer.invoke('get-device-info'),
+  onNavCommand: (callback) => {
+    const handler = (_event, dir) => callback(dir);
+    ipcRenderer.on('nav-command', handler);
+    return () => ipcRenderer.removeListener('nav-command', handler);
+  },
   platform: process.platform
 });

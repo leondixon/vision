@@ -354,6 +354,24 @@ function createWindow(botId = null) {
     saveWindowState(win);
   });
 
+  win.on('app-command', (_event, cmd) => {
+    if (win.isDestroyed()) return;
+    if (cmd === 'browser-backward') {
+      win.webContents.send('nav-command', 'back');
+    } else if (cmd === 'browser-forward') {
+      win.webContents.send('nav-command', 'forward');
+    }
+  });
+
+  win.on('swipe', (_event, direction) => {
+    if (win.isDestroyed()) return;
+    if (direction === 'left') {
+      win.webContents.send('nav-command', 'back');
+    } else if (direction === 'right') {
+      win.webContents.send('nav-command', 'forward');
+    }
+  });
+
   if (IS_DEV) {
     const q = botId ? `?botId=${encodeURIComponent(botId)}` : '';
     win.loadURL(`${DEV_SERVER_ORIGIN}/${q}`);

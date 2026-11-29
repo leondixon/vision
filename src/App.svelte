@@ -18,13 +18,71 @@
   import TeachTaskModal from './lib/components/TeachTaskModal.svelte';
   import TeamBotsModal from './lib/components/TeamBotsModal.svelte';
   import { store } from './lib/stores/app.svelte';
+  import { navHistory, type NavEntry } from './lib/navigation.svelte';
+
+  function getCurrentNavEntry(): NavEntry | null {
+    if (!store.ready) return null;
+    if (store.activeView === 'thread' && store.activeThreadId) {
+      return {
+        view: 'thread',
+        threadId: store.activeThreadId,
+        sideThreadId: (store as any).activeSideThreadId ?? null
+      };
+    }
+    if (store.activeBotId) {
+      return {
+        view: 'bot',
+        botId: store.activeBotId,
+        botSettingsOpen: store.botSettingsOpen,
+        botSettingsTab: store.botSettingsTab
+      };
+    }
+    return null;
+  }
+
+  async function applyNavEntry(entry: NavEntry): Promise<void> {
+    if (entry.view === 'bot') {
+      if (store.activeView !== 'bot' || store.activeBotId !== entry.botId) {
+        await store.selectBot(entry.botId);
+      }
+      store.botSettingsTab = entry.botSettingsTab;
+      store.botSettingsOpen = entry.botSettingsOpen;
+    } else if (entry.view === 'thread') {
+      if (store.activeView !== 'thread' || store.activeThreadId !== entry.threadId) {
+        await store.selectThread(entry.threadId);
+      }
+      store.botSettingsOpen = false;
+      if (entry.sideThreadId && typeof (store as any).openSideThread === 'function') {
+        await (store as any).openSideThread(entry.sideThreadId);
+      } else if (!entry.sideThreadId && typeof (store as any).closeSideThread === 'function') {
+        (store as any).closeSideThread();
+      }
+    }
+  }
 
   onMount(() => {
     store.init();
     const pollTimer = setInterval(() => {
       store.pollUpdates();
     }, 15000);
-    return () => clearInterval(pollTimer);
+    const detachNav = navHistory.attachListeners((dir) => {
+      if (dir === 'back') {
+        void navHistory.back(applyNavEntry);
+      } else {
+        void navHistory.forward(applyNavEntry);
+      }
+    });
+    return () => {
+      clearInterval(pollTimer);
+      detachNav();
+    };
+  });
+
+  $effect(() => {
+    const entry = getCurrentNavEntry();
+    if (entry) {
+      navHistory.record(entry);
+    }
   });
 
   $effect(() => {
