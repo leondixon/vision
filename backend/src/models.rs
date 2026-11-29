@@ -1,4 +1,5 @@
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashMap;
 
 fn default_bot_role() -> String {
     "specialist".to_string()
@@ -262,6 +263,16 @@ pub struct Connector {
     pub category: String,
     pub icon_key: String,
     pub connected: bool,
+    #[serde(default)]
+    pub has_credentials: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PatchConnectorCredentialsReq {
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub config_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -299,6 +310,14 @@ pub struct CreateVaultReq {
     pub url: String,
     pub username: String,
     pub password: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct PatchVaultReq {
+    pub label: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub url: Option<String>,
 }
 
 fn default_claude_cli_path() -> String {
@@ -359,14 +378,18 @@ pub struct AppSettings {
     pub antigravity_token: String,
     #[serde(default = "default_antigravity_model")]
     pub antigravity_model: String, // "flash" | "pro" | "flash_lite"
+    #[serde(default)]
+    pub provider_keys: HashMap<String, String>,
+    #[serde(default)]
+    pub provider_base_urls: HashMap<String, String>,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            user_name: "Leon Dixon".to_string(),
-            user_email: "leon@clankers.local".to_string(),
-            user_initials: "LD".to_string(),
+            user_name: "Local User".to_string(),
+            user_email: "user@clankers.local".to_string(),
+            user_initials: "LU".to_string(),
             theme: "Follow system".to_string(),
             accent: "Bot color".to_string(),
             language: "Follow system".to_string(),
@@ -382,8 +405,8 @@ impl Default for AppSettings {
             model: "grok-3-mini".to_string(),
             api_key: String::new(),
             base_url: String::new(),
-            weekly_usage_pct: 1,
-            messages_sent: 4,
+            weekly_usage_pct: 0,
+            messages_sent: 0,
             claude_cli_path: default_claude_cli_path(),
             claude_working_dir: String::new(),
             claude_permission_mode: default_claude_permission_mode(),
@@ -392,6 +415,8 @@ impl Default for AppSettings {
             antigravity_address: String::new(),
             antigravity_token: String::new(),
             antigravity_model: default_antigravity_model(),
+            provider_keys: HashMap::new(),
+            provider_base_urls: HashMap::new(),
         }
     }
 }
@@ -424,6 +449,8 @@ pub struct PatchSettingsReq {
     pub antigravity_address: Option<String>,
     pub antigravity_token: Option<String>,
     pub antigravity_model: Option<String>,
+    pub provider_keys: Option<HashMap<String, String>>,
+    pub provider_base_urls: Option<HashMap<String, String>>,
 }
 
 // Integration DTOs
@@ -756,4 +783,26 @@ pub struct UpdatesResponse {
 pub struct RegenerateMessageReq {
     #[serde(default)]
     pub message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PatchMessageReq {
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PatchBotMemberReq {
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ComputerStatusReq {
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ComputerFileResponse {
+    pub path: String,
+    pub content: String,
+    pub truncated: bool,
 }

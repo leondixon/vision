@@ -1,11 +1,169 @@
 use crate::models::*;
 use crate::orchestrator;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{Duration, Utc};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+const ENC_PREFIX: &str = "enc:v1:";
+
+fn load_or_create_secret_key(data_dir: &Path) -> Result<[u8; 32], String> {
+    let key_path = data_dir.join(".secret_key");
+    if key_path.exists() {
+        let bytes = fs::read(&key_path).map_err(|e| format!("read .secret_key: {e}"))?;
+        if bytes.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes);
+            return Ok(key);
+        }
+        return Err(format!(
+            "Invalid .secret_key length ({} bytes, expected 32)",
+            bytes.len()
+        ));
+    }
+
+    let rng = SystemRandom::new();
+    let mut key = [0u8; 32];
+    rng.fill(&mut key)
+        .map_err(|_| "Failed to generate random encryption key".to_string())?;
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&key_path)
+            .map_err(|e| format!("create .secret_key: {e}"))?;
+        f.write_all(&key)
+            .map_err(|e| format!("write .secret_key: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&key_path, &key).map_err(|e| format!("write .secret_key: {e}"))?;
+    }
+
+    Ok(key)
+}
+
+pub(crate) fn encrypt_secret(key: &[u8; 32], plaintext: &str) -> Result<String, String> {
+    if plaintext.is_empty() || plaintext.starts_with(ENC_PREFIX) {
+        return Ok(plaintext.to_string());
+    }
+    let unbound = UnboundKey::new(&AES_256_GCM, key)
+        .map_err(|_| "Failed to initialize AES-256-GCM key".to_string())?;
+    let sealing_key = LessSafeKey::new(unbound);
+
+    let rng = SystemRandom::new();
+    let mut nonce_bytes = [0u8; 12];
+    rng.fill(&mut nonce_bytes)
+        .map_err(|_| "Failed to generate nonce".to_string())?;
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+
+    let mut in_out = plaintext.as_bytes().to_vec();
+    sealing_key
+        .seal_in_place_append_tag(nonce, Aad::empty(), &mut in_out)
+        .map_err(|_| "Failed to encrypt secret".to_string())?;
+
+    let mut combined = Vec::with_capacity(12 + in_out.len());
+    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(&in_out);
+
+    Ok(format!("{}{}", ENC_PREFIX, STANDARD.encode(&combined)))
+}
+
+pub(crate) fn decrypt_secret(key: &[u8; 32], stored: &str) -> Result<String, String> {
+    if stored.is_empty() {
+        return Ok(String::new());
+    }
+    let Some(b64) = stored.strip_prefix(ENC_PREFIX) else {
+        // Backwards-compatible with existing plaintext rows
+        return Ok(stored.to_string());
+    };
+    let combined = STANDARD
+        .decode(b64)
+        .map_err(|e| format!("Failed to decode encrypted secret: {e}"))?;
+    if combined.len() < 12 + 16 {
+        return Err("Encrypted secret is too short".to_string());
+    }
+    let (nonce_slice, cipher_slice) = combined.split_at(12);
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(nonce_slice);
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+
+    let unbound = UnboundKey::new(&AES_256_GCM, key)
+        .map_err(|_| "Failed to initialize AES-256-GCM key".to_string())?;
+    let opening_key = LessSafeKey::new(unbound);
+
+    let mut in_out = cipher_slice.to_vec();
+    let plain = opening_key
+        .open_in_place(nonce, Aad::empty(), &mut in_out)
+        .map_err(|_| "Failed to decrypt secret".to_string())?;
+    String::from_utf8(plain.to_vec())
+        .map_err(|e| format!("Decrypted secret is not valid UTF-8: {e}"))
+}
+
+pub(crate) fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_snippet(content: &str, query: &str, max_chars: usize) -> String {
+    let single_line: String = content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let chars: Vec<char> = single_line.chars().collect();
+    if chars.len() <= max_chars {
+        return single_line;
+    }
+
+    let q_lower = query.trim().to_lowercase();
+    let match_char_idx = if q_lower.is_empty() {
+        0
+    } else {
+        let lower_chars: Vec<char> = single_line.to_lowercase().chars().collect();
+        let q_chars: Vec<char> = q_lower.chars().collect();
+        lower_chars
+            .windows(q_chars.len())
+            .position(|w| w == q_chars.as_slice())
+            .unwrap_or(0)
+            .min(chars.len())
+    };
+
+    let half = max_chars / 2;
+    let start = match_char_idx.saturating_sub(half);
+    let end = (start + max_chars).min(chars.len());
+    let adjusted_start = end.saturating_sub(max_chars);
+
+    let mut out = String::new();
+    if adjusted_start > 0 {
+        out.push('…');
+    }
+    for ch in &chars[adjusted_start..end] {
+        out.push(*ch);
+    }
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
 
 fn ensure_column(conn: &Connection, table: &str, col: &str, def: &str) -> Result<(), String> {
     let mut stmt = conn
@@ -30,6 +188,7 @@ fn ensure_column(conn: &Connection, table: &str, col: &str, def: &str) -> Result
 pub struct Database {
     pub conn: Arc<Mutex<Connection>>,
     pub attachments_dir: PathBuf,
+    pub(crate) secret_key: [u8; 32],
 }
 
 impl Database {
@@ -37,12 +196,14 @@ impl Database {
         fs::create_dir_all(data_dir).map_err(|e| format!("create data dir: {e}"))?;
         let attachments_dir = data_dir.join("attachments");
         fs::create_dir_all(&attachments_dir).map_err(|e| format!("create attachments dir: {e}"))?;
+        let secret_key = load_or_create_secret_key(data_dir)?;
 
         let db_path = data_dir.join("clankers.db");
         let conn = Connection::open(db_path).map_err(|e| format!("open sqlite: {e}"))?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             attachments_dir,
+            secret_key,
         };
         db.init_schema()?;
         db.seed_if_empty()?;
@@ -54,10 +215,12 @@ impl Database {
     pub fn open_in_memory() -> Result<Self, String> {
         let tmp = std::env::temp_dir().join(format!("clankers-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        let secret_key = load_or_create_secret_key(&tmp)?;
         let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             attachments_dir: tmp,
+            secret_key,
         };
         db.init_schema()?;
         db.seed_if_empty()?;
@@ -69,6 +232,8 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute_batch(
             "
+            PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS bots (
                 id TEXT PRIMARY KEY,
@@ -230,6 +395,7 @@ impl Database {
         ensure_column(&conn, "bots", "model", "TEXT")?;
         ensure_column(&conn, "bots", "working_dir", "TEXT")?;
         ensure_column(&conn, "messages", "thread_ref_json", "TEXT")?;
+        ensure_column(&conn, "connectors", "credentials", "TEXT")?;
         Ok(())
     }
 
@@ -891,49 +1057,220 @@ impl Database {
     }
 
     pub fn delete_bot(&self, id: &str) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let n = conn
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM connectors WHERE bot_id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM vault_entries WHERE bot_id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        let n = tx
             .execute("DELETE FROM bots WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(n > 0)
     }
 
+    fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+        let att_str: String = r.get(5)?;
+        let card_str: Option<String> = r.get(6)?;
+        let react_str: String = r.get(7)?;
+        let tref_str: Option<String> = r.get(10)?;
+        Ok(Message {
+            id: r.get(0)?,
+            bot_id: r.get(1)?,
+            role: r.get(2)?,
+            content: r.get(3)?,
+            reply_to_id: r.get(4)?,
+            attachments: serde_json::from_str(&att_str).unwrap_or_default(),
+            card: card_str.and_then(|s| serde_json::from_str(&s).ok()),
+            reactions: serde_json::from_str(&react_str).unwrap_or_default(),
+            request_id: r.get(8)?,
+            created_at: r.get(9)?,
+            thread_ref: tref_str.and_then(|s| serde_json::from_str(&s).ok()),
+        })
+    }
+
     pub fn list_messages(&self, bot_id: &str) -> Result<Vec<Message>, String> {
+        self.list_messages_paginated(bot_id, None, None)
+    }
+
+    pub fn list_messages_paginated(
+        &self,
+        bot_id: &str,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<Vec<Message>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, bot_id, role, content, reply_to_id, attachments_json, card_json, reactions_json, request_id, created_at, thread_ref_json
-                 FROM messages WHERE bot_id = ?1 ORDER BY created_at ASC, rowid ASC",
-            )
-            .map_err(|e| e.to_string())?;
-
-        let rows = stmt
-            .query_map(params![bot_id], |r| {
-                let att_str: String = r.get(5)?;
-                let card_str: Option<String> = r.get(6)?;
-                let react_str: String = r.get(7)?;
-                let tref_str: Option<String> = r.get(10)?;
-                Ok(Message {
-                    id: r.get(0)?,
-                    bot_id: r.get(1)?,
-                    role: r.get(2)?,
-                    content: r.get(3)?,
-                    reply_to_id: r.get(4)?,
-                    attachments: serde_json::from_str(&att_str).unwrap_or_default(),
-                    card: card_str.and_then(|s| serde_json::from_str(&s).ok()),
-                    reactions: serde_json::from_str(&react_str).unwrap_or_default(),
-                    request_id: r.get(8)?,
-                    created_at: r.get(9)?,
-                    thread_ref: tref_str.and_then(|s| serde_json::from_str(&s).ok()),
-                })
-            })
-            .map_err(|e| e.to_string())?;
-
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| e.to_string())?);
+        if let Some(lim) = limit {
+            let off = offset.unwrap_or(0) as i64;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, bot_id, role, content, reply_to_id, attachments_json, card_json, reactions_json, request_id, created_at, thread_ref_json
+                     FROM messages WHERE bot_id = ?1 ORDER BY created_at ASC, rowid ASC LIMIT ?2 OFFSET ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![bot_id, lim as i64, off], Self::row_to_message)
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+        } else if let Some(off) = offset {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, bot_id, role, content, reply_to_id, attachments_json, card_json, reactions_json, request_id, created_at, thread_ref_json
+                     FROM messages WHERE bot_id = ?1 ORDER BY created_at ASC, rowid ASC LIMIT -1 OFFSET ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![bot_id, off as i64], Self::row_to_message)
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, bot_id, role, content, reply_to_id, attachments_json, card_json, reactions_json, request_id, created_at, thread_ref_json
+                     FROM messages WHERE bot_id = ?1 ORDER BY created_at ASC, rowid ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![bot_id], Self::row_to_message)
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
         }
         Ok(out)
+    }
+
+    pub fn get_message(&self, id: &str) -> Result<Option<Message>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, bot_id, role, content, reply_to_id, attachments_json, card_json, reactions_json, request_id, created_at, thread_ref_json
+             FROM messages WHERE id = ?1",
+            params![id],
+            Self::row_to_message,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn update_message(&self, id: &str, content: &str) -> Result<Option<Message>, String> {
+        let now = Utc::now().to_rfc3339();
+        let preview: String = content
+            .lines()
+            .next()
+            .unwrap_or("")
+            .replace("**", "")
+            .replace('`', "")
+            .trim()
+            .to_string();
+        {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let bot_id: Option<String> = tx
+                .query_row("SELECT bot_id FROM messages WHERE id = ?1", params![id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(bot_id) = bot_id else {
+                return Ok(None);
+            };
+            tx.execute(
+                "UPDATE messages SET content = ?1 WHERE id = ?2",
+                params![content, id],
+            )
+            .map_err(|e| e.to_string())?;
+            // If this is the latest message for the bot, refresh preview
+            let latest_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM messages WHERE bot_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    params![bot_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if latest_id.as_deref() == Some(id) {
+                tx.execute(
+                    "UPDATE bots SET last_message_preview = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![preview, now, bot_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        self.get_message(id)
+    }
+
+    pub fn replace_message_content(
+        &self,
+        id: &str,
+        content: &str,
+        thread_ref: Option<ThreadRef>,
+    ) -> Result<Option<Message>, String> {
+        let now = Utc::now().to_rfc3339();
+        let preview: String = content
+            .lines()
+            .next()
+            .unwrap_or("")
+            .replace("**", "")
+            .replace('`', "")
+            .trim()
+            .to_string();
+        let thread_ref_json = thread_ref
+            .as_ref()
+            .map(|t| serde_json::to_string(t).unwrap_or_default());
+        {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let bot_id: Option<String> = tx
+                .query_row("SELECT bot_id FROM messages WHERE id = ?1", params![id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(bot_id) = bot_id else {
+                return Ok(None);
+            };
+            tx.execute(
+                "UPDATE messages SET content = ?1, thread_ref_json = ?2 WHERE id = ?3",
+                params![content, thread_ref_json, id],
+            )
+            .map_err(|e| e.to_string())?;
+            let latest_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM messages WHERE bot_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    params![bot_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if latest_id.as_deref() == Some(id) {
+                tx.execute(
+                    "UPDATE bots SET last_message_preview = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![preview, now, bot_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        self.get_message(id)
+    }
+
+    pub fn clear_bot_messages(&self, bot_id: &str) -> Result<usize, String> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let n = tx
+            .execute("DELETE FROM messages WHERE bot_id = ?1", params![bot_id])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE bots SET last_message_preview = '', unread_count = 0, updated_at = ?1 WHERE id = ?2",
+            params![now, bot_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(n)
     }
 
     pub fn insert_message(
@@ -998,8 +1335,9 @@ impl Database {
         };
 
         {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            conn.execute(
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute(
                 "INSERT INTO messages (id, bot_id, role, content, reply_to_id, attachments_json, card_json, reactions_json, request_id, created_at, thread_ref_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '[]', ?8, ?9, ?10)",
                 params![id, bot_id, role, content, reply_to_id, att_json, card_json, request_id, now, thread_ref_json],
@@ -1007,28 +1345,19 @@ impl Database {
             .map_err(|e| e.to_string())?;
 
             if increment_unread {
-                conn.execute(
+                tx.execute(
                     "UPDATE bots SET last_message_preview=?1, last_message_at=?2, updated_at=?2, unread_count = unread_count + 1 WHERE id=?3",
                     params![preview, now, bot_id],
                 )
                 .map_err(|e| e.to_string())?;
             } else {
-                conn.execute(
+                tx.execute(
                     "UPDATE bots SET last_message_preview=?1, last_message_at=?2, updated_at=?2 WHERE id=?3",
                     params![preview, now, bot_id],
                 )
                 .map_err(|e| e.to_string())?;
             }
-        }
-
-        // Increment usage counter for user messages
-        if role == "user" {
-            let mut settings = self.get_settings()?;
-            settings.messages_sent += 1;
-            settings.weekly_usage_pct = ((settings.messages_sent as f64 / 400.0) * 100.0)
-                .ceil()
-                .clamp(1.0, 100.0) as i64;
-            let _ = self.save_settings(&settings);
+            tx.commit().map_err(|e| e.to_string())?;
         }
 
         Ok(Message {
@@ -1047,22 +1376,39 @@ impl Database {
     }
 
     pub fn dismiss_open_cards(&self, bot_id: &str) -> Result<(), String> {
-        let msgs = self.list_messages(bot_id)?;
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        for m in msgs {
-            if let Some(mut card) = m.card {
-                if !card.dismissed && card.answered_index.is_none() {
-                    card.dismissed = true;
-                    card.options.retain(|o| !o.is_other);
-                    let card_json = serde_json::to_string(&card).map_err(|e| e.to_string())?;
-                    conn.execute(
-                        "UPDATE messages SET card_json = ?1 WHERE id = ?2",
-                        params![card_json, m.id],
-                    )
-                    .map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let updates: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, card_json FROM messages WHERE bot_id = ?1 AND card_json IS NOT NULL")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![bot_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut list = Vec::new();
+            for row in rows {
+                let (id, card_str) = row.map_err(|e| e.to_string())?;
+                if let Ok(mut card) = serde_json::from_str::<InteractiveCard>(&card_str) {
+                    if !card.dismissed && card.answered_index.is_none() {
+                        card.dismissed = true;
+                        card.options.retain(|o| !o.is_other);
+                        let card_json = serde_json::to_string(&card).map_err(|e| e.to_string())?;
+                        list.push((id, card_json));
+                    }
                 }
             }
+            list
+        };
+        for (id, card_json) in updates {
+            tx.execute(
+                "UPDATE messages SET card_json = ?1 WHERE id = ?2",
+                params![card_json, id],
+            )
+            .map_err(|e| e.to_string())?;
         }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1407,47 +1753,44 @@ impl Database {
     }
 
     // Connectors
+    fn row_to_connector(r: &rusqlite::Row<'_>) -> rusqlite::Result<Connector> {
+        let creds: Option<String> = r.get(8)?;
+        let has_credentials = creds
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        Ok(Connector {
+            id: r.get(0)?,
+            bot_id: r.get(1)?,
+            app_id: r.get(2)?,
+            name: r.get(3)?,
+            subtitle: r.get(4)?,
+            category: r.get(5)?,
+            icon_key: r.get(6)?,
+            connected: r.get::<_, i64>(7)? != 0,
+            has_credentials,
+        })
+    }
+
     pub fn list_connectors(&self, bot_id: Option<&str>) -> Result<Vec<Connector>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         if let Some(bid) = bot_id {
             let mut stmt = conn
-                .prepare("SELECT id, bot_id, app_id, name, subtitle, category, icon_key, connected FROM connectors WHERE bot_id = ?1")
+                .prepare("SELECT id, bot_id, app_id, name, subtitle, category, icon_key, connected, credentials FROM connectors WHERE bot_id = ?1")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map(params![bid], |r| {
-                    Ok(Connector {
-                        id: r.get(0)?,
-                        bot_id: r.get(1)?,
-                        app_id: r.get(2)?,
-                        name: r.get(3)?,
-                        subtitle: r.get(4)?,
-                        category: r.get(5)?,
-                        icon_key: r.get(6)?,
-                        connected: r.get::<_, i64>(7)? != 0,
-                    })
-                })
+                .query_map(params![bid], Self::row_to_connector)
                 .map_err(|e| e.to_string())?;
             for r in rows {
                 out.push(r.map_err(|e| e.to_string())?);
             }
         } else {
             let mut stmt = conn
-                .prepare("SELECT id, bot_id, app_id, name, subtitle, category, icon_key, connected FROM connectors WHERE bot_id IS NULL")
+                .prepare("SELECT id, bot_id, app_id, name, subtitle, category, icon_key, connected, credentials FROM connectors WHERE bot_id IS NULL")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([], |r| {
-                    Ok(Connector {
-                        id: r.get(0)?,
-                        bot_id: r.get(1)?,
-                        app_id: r.get(2)?,
-                        name: r.get(3)?,
-                        subtitle: r.get(4)?,
-                        category: r.get(5)?,
-                        icon_key: r.get(6)?,
-                        connected: r.get::<_, i64>(7)? != 0,
-                    })
-                })
+                .query_map([], Self::row_to_connector)
                 .map_err(|e| e.to_string())?;
             for r in rows {
                 out.push(r.map_err(|e| e.to_string())?);
@@ -1460,20 +1803,9 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let existing: Option<Connector> = conn
             .query_row(
-                "SELECT id, bot_id, app_id, name, subtitle, category, icon_key, connected FROM connectors WHERE id = ?1",
+                "SELECT id, bot_id, app_id, name, subtitle, category, icon_key, connected, credentials FROM connectors WHERE id = ?1",
                 params![id],
-                |r| {
-                    Ok(Connector {
-                        id: r.get(0)?,
-                        bot_id: r.get(1)?,
-                        app_id: r.get(2)?,
-                        name: r.get(3)?,
-                        subtitle: r.get(4)?,
-                        category: r.get(5)?,
-                        icon_key: r.get(6)?,
-                        connected: r.get::<_, i64>(7)? != 0,
-                    })
-                },
+                Self::row_to_connector,
             )
             .optional()
             .map_err(|e| e.to_string())?;
@@ -1499,8 +1831,8 @@ impl Database {
         };
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO connectors (id, bot_id, app_id, name, subtitle, category, icon_key, connected)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+            "INSERT INTO connectors (id, bot_id, app_id, name, subtitle, category, icon_key, connected, credentials)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, NULL)",
             params![id, bot_id, req.app_id, req.name, req.subtitle, req.category, icon_key],
         )
         .map_err(|e| e.to_string())?;
@@ -1513,7 +1845,53 @@ impl Database {
             category: req.category,
             icon_key,
             connected: true,
+            has_credentials: false,
         })
+    }
+
+    pub fn update_connector_credentials(
+        &self,
+        id: &str,
+        token: Option<String>,
+        config_json: Option<String>,
+    ) -> Result<Option<Connector>, String> {
+        let token_clean = token.and_then(|t| {
+            let tr = t.trim().to_string();
+            if tr.is_empty() { None } else { Some(tr) }
+        });
+        let config_clean = config_json.and_then(|c| {
+            let tr = c.trim().to_string();
+            if tr.is_empty() { None } else { Some(tr) }
+        });
+
+        let encrypted: Option<String> = if token_clean.is_none() && config_clean.is_none() {
+            None
+        } else {
+            let payload = serde_json::json!({
+                "token": token_clean,
+                "config_json": config_clean,
+            })
+            .to_string();
+            Some(encrypt_secret(&self.secret_key, &payload)?)
+        };
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "UPDATE connectors SET credentials = ?1, connected = CASE WHEN ?1 IS NOT NULL THEN 1 ELSE connected END WHERE id = ?2",
+                params![encrypted, id],
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT id, bot_id, app_id, name, subtitle, category, icon_key, connected, credentials FROM connectors WHERE id = ?1",
+            params![id],
+            Self::row_to_connector,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
     }
 
     pub fn delete_connector(&self, id: &str) -> Result<bool, String> {
@@ -1527,7 +1905,7 @@ impl Database {
     // Vault
     pub fn list_vault(&self, bot_id: Option<&str>) -> Result<Vec<VaultEntry>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
+        let mut raw = Vec::new();
         if let Some(bid) = bot_id {
             let mut stmt = conn
                 .prepare("SELECT id, bot_id, label, url, username, password, created_at FROM vault_entries WHERE bot_id = ?1 ORDER BY created_at DESC")
@@ -1546,7 +1924,7 @@ impl Database {
                 })
                 .map_err(|e| e.to_string())?;
             for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
+                raw.push(r.map_err(|e| e.to_string())?);
             }
         } else {
             let mut stmt = conn
@@ -1566,8 +1944,13 @@ impl Database {
                 })
                 .map_err(|e| e.to_string())?;
             for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
+                raw.push(r.map_err(|e| e.to_string())?);
             }
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        for mut entry in raw {
+            entry.password = decrypt_secret(&self.secret_key, &entry.password)?;
+            out.push(entry);
         }
         Ok(out)
     }
@@ -1575,11 +1958,12 @@ impl Database {
     pub fn create_vault(&self, req: CreateVaultReq) -> Result<VaultEntry, String> {
         let id = format!("vlt-{}", Uuid::new_v4());
         let now = Utc::now().to_rfc3339();
+        let enc_password = encrypt_secret(&self.secret_key, &req.password)?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO vault_entries (id, bot_id, label, url, username, password, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, req.bot_id, req.label, req.url, req.username, req.password, now],
+            params![id, req.bot_id, req.label, req.url, req.username, enc_password, now],
         )
         .map_err(|e| e.to_string())?;
         Ok(VaultEntry {
@@ -1591,6 +1975,52 @@ impl Database {
             password: req.password,
             created_at: now,
         })
+    }
+
+    pub fn update_vault(&self, id: &str, req: PatchVaultReq) -> Result<Option<VaultEntry>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let existing: Option<VaultEntry> = conn
+            .query_row(
+                "SELECT id, bot_id, label, url, username, password, created_at FROM vault_entries WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(VaultEntry {
+                        id: r.get(0)?,
+                        bot_id: r.get(1)?,
+                        label: r.get(2)?,
+                        url: r.get(3)?,
+                        username: r.get(4)?,
+                        password: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let Some(mut entry) = existing else {
+            return Ok(None);
+        };
+        entry.password = decrypt_secret(&self.secret_key, &entry.password)?;
+        if let Some(label) = req.label {
+            entry.label = label;
+        }
+        if let Some(url) = req.url {
+            entry.url = url;
+        }
+        if let Some(username) = req.username {
+            entry.username = username;
+        }
+        if let Some(password) = req.password {
+            entry.password = password;
+        }
+        let enc_password = encrypt_secret(&self.secret_key, &entry.password)?;
+        conn.execute(
+            "UPDATE vault_entries SET label=?1, url=?2, username=?3, password=?4 WHERE id=?5",
+            params![entry.label, entry.url, entry.username, enc_password, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Some(entry))
     }
 
     pub fn delete_vault(&self, id: &str) -> Result<bool, String> {
@@ -1612,14 +2042,78 @@ impl Database {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        match val {
-            Some(s) => Ok(serde_json::from_str(&s).unwrap_or_default()),
-            None => Ok(AppSettings::default()),
+        let mut settings: AppSettings = match val {
+            Some(s) => match serde_json::from_str(&s) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    eprintln!("Warning: corrupt settings JSON in database, using defaults: {e}");
+                    AppSettings::default()
+                }
+            },
+            None => AppSettings::default(),
+        };
+
+        // Decrypt secrets at rest
+        if !settings.api_key.is_empty() {
+            match decrypt_secret(&self.secret_key, &settings.api_key) {
+                Ok(plain) => settings.api_key = plain,
+                Err(e) => eprintln!("Warning: failed to decrypt settings.api_key: {e}"),
+            }
         }
+        let mut decrypted_keys = std::collections::HashMap::with_capacity(settings.provider_keys.len());
+        for (k, v) in &settings.provider_keys {
+            match decrypt_secret(&self.secret_key, v) {
+                Ok(plain) => {
+                    decrypted_keys.insert(k.clone(), plain);
+                }
+                Err(e) => {
+                    eprintln!("Warning: failed to decrypt provider_keys[{k}]: {e}");
+                }
+            }
+        }
+        settings.provider_keys = decrypted_keys;
+
+        // Compute rolling 7-day messages_sent & weekly_usage_pct from messages + thread_messages
+        let cutoff = (Utc::now() - Duration::days(7)).to_rfc3339();
+        let dm_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE role = 'user' AND created_at >= ?1",
+                params![cutoff],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let thread_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM thread_messages WHERE sender_type = 'user' AND created_at >= ?1",
+                params![cutoff],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let total_sent = dm_count + thread_count;
+        settings.messages_sent = total_sent;
+        settings.weekly_usage_pct = if total_sent == 0 {
+            0
+        } else {
+            ((total_sent as f64 / 400.0) * 100.0).ceil().clamp(1.0, 100.0) as i64
+        };
+
+        Ok(settings)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
-        let json = serde_json::to_string(settings).map_err(|e| e.to_string())?;
+        let mut to_store = settings.clone();
+        if !to_store.api_key.is_empty() {
+            to_store.api_key = encrypt_secret(&self.secret_key, &to_store.api_key)?;
+        }
+        let mut enc_keys = std::collections::HashMap::with_capacity(to_store.provider_keys.len());
+        for (k, v) in &to_store.provider_keys {
+            if !v.is_empty() {
+                enc_keys.insert(k.clone(), encrypt_secret(&self.secret_key, v)?);
+            }
+        }
+        to_store.provider_keys = enc_keys;
+
+        let json = serde_json::to_string(&to_store).map_err(|e| e.to_string())?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('app', ?1)",
@@ -1708,6 +2202,24 @@ impl Database {
         }
         if let Some(v) = req.antigravity_model {
             s.antigravity_model = v;
+        }
+        if let Some(map) = req.provider_keys {
+            for (k, v) in map {
+                if v.trim().is_empty() {
+                    s.provider_keys.remove(&k);
+                } else {
+                    s.provider_keys.insert(k, v);
+                }
+            }
+        }
+        if let Some(map) = req.provider_base_urls {
+            for (k, v) in map {
+                if v.trim().is_empty() {
+                    s.provider_base_urls.remove(&k);
+                } else {
+                    s.provider_base_urls.insert(k, v);
+                }
+            }
         }
         self.save_settings(&s)?;
         Ok(s)
@@ -1850,8 +2362,9 @@ impl Database {
         let now = Utc::now().to_rfc3339();
 
         {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            conn.execute(
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute(
                 "INSERT INTO threads (id, title, slug, topic, status, created_by_bot_id, origin_message_id, pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, 0, 0, '', ?7, ?7, ?7)",
                 params![id, title, slug, topic, req.created_by_bot_id, req.origin_message_id, now],
@@ -1860,11 +2373,11 @@ impl Database {
 
             // Add creator as lead if specified and exists
             if let Some(ref creator_id) = req.created_by_bot_id {
-                let exists: i64 = conn
+                let exists: i64 = tx
                     .query_row("SELECT COUNT(*) FROM bots WHERE id = ?1", params![creator_id], |r| r.get(0))
                     .unwrap_or(0);
                 if exists > 0 {
-                    conn.execute(
+                    tx.execute(
                         "INSERT OR IGNORE INTO thread_participants (thread_id, bot_id, is_lead, joined_at)
                          VALUES (?1, ?2, 1, ?3)",
                         params![id, creator_id, now],
@@ -1875,7 +2388,7 @@ impl Database {
 
             // Add requested participants
             for (idx, pid) in req.participant_ids.iter().enumerate() {
-                let exists: i64 = conn
+                let exists: i64 = tx
                     .query_row("SELECT COUNT(*) FROM bots WHERE id = ?1", params![pid], |r| r.get(0))
                     .unwrap_or(0);
                 if exists > 0 {
@@ -1884,7 +2397,7 @@ impl Database {
                     } else {
                         0i64
                     };
-                    conn.execute(
+                    tx.execute(
                         "INSERT OR IGNORE INTO thread_participants (thread_id, bot_id, is_lead, joined_at)
                          VALUES (?1, ?2, ?3, ?4)",
                         params![id, pid, is_lead, now],
@@ -1892,26 +2405,35 @@ impl Database {
                     .map_err(|e| e.to_string())?;
                 }
             }
-        }
 
-        if let Some(ref initial) = req.initial_message {
-            if !initial.trim().is_empty() {
-                let _ = self.insert_thread_message(
-                    &id,
-                    "system",
-                    None,
-                    "System",
-                    None,
-                    None,
-                    None,
-                    initial.trim(),
-                    None,
-                    vec![],
-                    vec![],
-                    None,
-                    false,
-                );
+            if let Some(ref initial) = req.initial_message {
+                let trimmed_init = initial.trim();
+                if !trimmed_init.is_empty() {
+                    let msg_id = format!("tmsg-{}", Uuid::new_v4());
+                    let request_id = format!("req_{}", &Uuid::new_v4().to_string()[..12]);
+                    let preview: String = trimmed_init
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .replace("**", "")
+                        .replace('`', "")
+                        .trim()
+                        .to_string();
+                    tx.execute(
+                        "INSERT INTO thread_messages (id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider, content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at)
+                         VALUES (?1, ?2, 'system', NULL, 'System', NULL, NULL, NULL, ?3, NULL, '[]', '[]', '[]', NULL, ?4, ?5)",
+                        params![msg_id, id, trimmed_init, request_id, now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    tx.execute(
+                        "UPDATE threads SET last_message_preview=?1, last_message_at=?2, updated_at=?2 WHERE id=?3",
+                        params![preview, now, id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
             }
+
+            tx.commit().map_err(|e| e.to_string())?;
         }
 
         self.get_thread(&id)?
@@ -2020,50 +2542,213 @@ impl Database {
         self.get_thread(thread_id)
     }
 
+    fn row_to_thread_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadMessage> {
+        let mentions_str: String = r.get(10)?;
+        let att_str: String = r.get(11)?;
+        let react_str: String = r.get(12)?;
+        let meta_str: Option<String> = r.get(13)?;
+        Ok(ThreadMessage {
+            id: r.get(0)?,
+            thread_id: r.get(1)?,
+            sender_type: r.get(2)?,
+            sender_bot_id: r.get(3)?,
+            sender_name: r.get(4)?,
+            sender_shape: r.get(5)?,
+            sender_color: r.get(6)?,
+            sender_provider: r.get(7)?,
+            content: r.get(8)?,
+            reply_to_id: r.get(9)?,
+            mentions: serde_json::from_str(&mentions_str).unwrap_or_default(),
+            attachments: serde_json::from_str(&att_str).unwrap_or_default(),
+            reactions: serde_json::from_str(&react_str).unwrap_or_default(),
+            metadata: meta_str.and_then(|s| serde_json::from_str(&s).ok()),
+            request_id: r.get(14)?,
+            created_at: r.get(15)?,
+        })
+    }
+
     pub fn list_thread_messages(&self, thread_id: &str) -> Result<Vec<ThreadMessage>, String> {
+        self.list_thread_messages_paginated(thread_id, None, None)
+    }
+
+    pub fn list_thread_messages_paginated(
+        &self,
+        thread_id: &str,
+        limit: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<Vec<ThreadMessage>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider,
-                        content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at
-                 FROM thread_messages
-                 WHERE thread_id = ?1
-                 ORDER BY created_at ASC, rowid ASC",
-            )
-            .map_err(|e| e.to_string())?;
-
-        let rows = stmt
-            .query_map(params![thread_id], |r| {
-                let mentions_str: String = r.get(10)?;
-                let att_str: String = r.get(11)?;
-                let react_str: String = r.get(12)?;
-                let meta_str: Option<String> = r.get(13)?;
-                Ok(ThreadMessage {
-                    id: r.get(0)?,
-                    thread_id: r.get(1)?,
-                    sender_type: r.get(2)?,
-                    sender_bot_id: r.get(3)?,
-                    sender_name: r.get(4)?,
-                    sender_shape: r.get(5)?,
-                    sender_color: r.get(6)?,
-                    sender_provider: r.get(7)?,
-                    content: r.get(8)?,
-                    reply_to_id: r.get(9)?,
-                    mentions: serde_json::from_str(&mentions_str).unwrap_or_default(),
-                    attachments: serde_json::from_str(&att_str).unwrap_or_default(),
-                    reactions: serde_json::from_str(&react_str).unwrap_or_default(),
-                    metadata: meta_str.and_then(|s| serde_json::from_str(&s).ok()),
-                    request_id: r.get(14)?,
-                    created_at: r.get(15)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-
         let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+        if let Some(lim) = limit {
+            let off = offset.unwrap_or(0) as i64;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider,
+                            content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at
+                     FROM thread_messages
+                     WHERE thread_id = ?1
+                     ORDER BY created_at ASC, rowid ASC
+                     LIMIT ?2 OFFSET ?3",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![thread_id, lim as i64, off], Self::row_to_thread_message)
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        } else if let Some(off) = offset {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider,
+                            content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at
+                     FROM thread_messages
+                     WHERE thread_id = ?1
+                     ORDER BY created_at ASC, rowid ASC
+                     LIMIT -1 OFFSET ?2",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![thread_id, off as i64], Self::row_to_thread_message)
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider,
+                            content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at
+                     FROM thread_messages
+                     WHERE thread_id = ?1
+                     ORDER BY created_at ASC, rowid ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![thread_id], Self::row_to_thread_message)
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
         }
         Ok(out)
+    }
+
+    pub fn get_thread_message(&self, id: &str) -> Result<Option<ThreadMessage>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider,
+                    content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at
+             FROM thread_messages WHERE id = ?1",
+            params![id],
+            Self::row_to_thread_message,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn update_thread_message(&self, id: &str, content: &str) -> Result<Option<ThreadMessage>, String> {
+        let now = Utc::now().to_rfc3339();
+        let preview: String = content
+            .lines()
+            .next()
+            .unwrap_or("")
+            .replace("**", "")
+            .replace('`', "")
+            .trim()
+            .to_string();
+        {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let thread_id: Option<String> = tx
+                .query_row("SELECT thread_id FROM thread_messages WHERE id = ?1", params![id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(thread_id) = thread_id else {
+                return Ok(None);
+            };
+            tx.execute(
+                "UPDATE thread_messages SET content = ?1 WHERE id = ?2",
+                params![content, id],
+            )
+            .map_err(|e| e.to_string())?;
+            let latest_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM thread_messages WHERE thread_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    params![thread_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if latest_id.as_deref() == Some(id) {
+                tx.execute(
+                    "UPDATE threads SET last_message_preview = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![preview, now, thread_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        self.get_thread_message(id)
+    }
+
+    pub fn replace_thread_message_content(
+        &self,
+        id: &str,
+        content: &str,
+        mentions: Vec<String>,
+    ) -> Result<Option<ThreadMessage>, String> {
+        let now = Utc::now().to_rfc3339();
+        let mentions_json = serde_json::to_string(&mentions).map_err(|e| e.to_string())?;
+        let preview: String = content
+            .lines()
+            .next()
+            .unwrap_or("")
+            .replace("**", "")
+            .replace('`', "")
+            .trim()
+            .to_string();
+        {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let thread_id: Option<String> = tx
+                .query_row("SELECT thread_id FROM thread_messages WHERE id = ?1", params![id], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(thread_id) = thread_id else {
+                return Ok(None);
+            };
+            tx.execute(
+                "UPDATE thread_messages SET content = ?1, mentions_json = ?2 WHERE id = ?3",
+                params![content, mentions_json, id],
+            )
+            .map_err(|e| e.to_string())?;
+            let latest_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM thread_messages WHERE thread_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    params![thread_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if latest_id.as_deref() == Some(id) {
+                tx.execute(
+                    "UPDATE threads SET last_message_preview = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![preview, now, thread_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        self.get_thread_message(id)
+    }
+
+    pub fn delete_thread_message(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute("DELETE FROM thread_messages WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2108,8 +2793,9 @@ impl Database {
         };
 
         {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            conn.execute(
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+            tx.execute(
                 "INSERT INTO thread_messages (id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider, content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '[]', ?13, ?14, ?15)",
                 params![
@@ -2133,27 +2819,19 @@ impl Database {
             .map_err(|e| e.to_string())?;
 
             if increment_unread {
-                conn.execute(
+                tx.execute(
                     "UPDATE threads SET last_message_preview=?1, last_message_at=?2, updated_at=?2, unread_count = unread_count + 1 WHERE id=?3",
                     params![preview, now, thread_id],
                 )
                 .map_err(|e| e.to_string())?;
             } else {
-                conn.execute(
+                tx.execute(
                     "UPDATE threads SET last_message_preview=?1, last_message_at=?2, updated_at=?2 WHERE id=?3",
                     params![preview, now, thread_id],
                 )
                 .map_err(|e| e.to_string())?;
             }
-        }
-
-        if sender_type == "user" {
-            let mut settings = self.get_settings()?;
-            settings.messages_sent += 1;
-            settings.weekly_usage_pct = ((settings.messages_sent as f64 / 400.0) * 100.0)
-                .ceil()
-                .clamp(1.0, 100.0) as i64;
-            let _ = self.save_settings(&settings);
+            tx.commit().map_err(|e| e.to_string())?;
         }
 
         Ok(ThreadMessage {
@@ -2247,26 +2925,27 @@ impl Database {
             .collect();
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let like = format!("%{}%", q);
+        let like = format!("%{}%", escape_like(&q));
         let mut stmt = conn
             .prepare(
                 "SELECT m.id, m.bot_id, b.name, b.shape, b.color, m.content, m.created_at
                  FROM messages m
                  JOIN bots b ON b.id = m.bot_id
-                 WHERE lower(m.content) LIKE ?1 AND b.hidden = 0
+                 WHERE lower(m.content) LIKE ?1 ESCAPE '\\' AND b.hidden = 0
                  ORDER BY m.created_at DESC
                  LIMIT 20",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![like], |r| {
+                let raw_content: String = r.get(5)?;
                 Ok(SearchMessageHit {
                     message_id: r.get(0)?,
                     bot_id: r.get(1)?,
                     bot_name: r.get(2)?,
                     bot_shape: r.get(3)?,
                     bot_color: r.get(4)?,
-                    snippet: r.get(5)?,
+                    snippet: extract_snippet(&raw_content, &q, 160),
                     created_at: r.get(6)?,
                 })
             })
@@ -2281,20 +2960,21 @@ impl Database {
                 "SELECT tm.id, tm.thread_id, t.title, t.slug, tm.sender_name, tm.content, tm.created_at
                  FROM thread_messages tm
                  JOIN threads t ON t.id = tm.thread_id
-                 WHERE lower(tm.content) LIKE ?1
+                 WHERE lower(tm.content) LIKE ?1 ESCAPE '\\'
                  ORDER BY tm.created_at DESC
                  LIMIT 20",
             )
             .map_err(|e| e.to_string())?;
         let trows = tstmt
             .query_map(params![like], |r| {
+                let raw_content: String = r.get(5)?;
                 Ok(SearchThreadMessageHit {
                     message_id: r.get(0)?,
                     thread_id: r.get(1)?,
                     thread_title: r.get(2)?,
                     thread_slug: r.get(3)?,
                     sender_name: r.get(4)?,
-                    snippet: r.get(5)?,
+                    snippet: extract_snippet(&raw_content, &q, 160),
                     created_at: r.get(6)?,
                 })
             })
@@ -2520,12 +3200,124 @@ impl Database {
         })
     }
 
-    pub fn delete_bot_member(&self, id: &str) -> Result<bool, String> {
+    pub fn update_bot_member(
+        &self,
+        bot_id: &str,
+        member_id: &str,
+        role: &str,
+    ) -> Result<Option<BotMember>, String> {
+        let normalized_role = match role.trim() {
+            "manager" => "manager".to_string(),
+            _ => "member".to_string(),
+        };
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let n = conn
-            .execute("DELETE FROM bot_members WHERE id = ?1", params![id])
+            .execute(
+                "UPDATE bot_members SET role = ?1 WHERE id = ?2 AND bot_id = ?3",
+                params![normalized_role, member_id, bot_id],
+            )
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT id, bot_id, name, email, role, created_at FROM bot_members WHERE id = ?1 AND bot_id = ?2",
+            params![member_id, bot_id],
+            |r| {
+                Ok(BotMember {
+                    id: r.get(0)?,
+                    bot_id: r.get(1)?,
+                    name: r.get(2)?,
+                    email: r.get(3)?,
+                    role: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_bot_member_for_bot(&self, bot_id: &str, member_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "DELETE FROM bot_members WHERE id = ?1 AND bot_id = ?2",
+                params![member_id, bot_id],
+            )
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
+    }
+
+    pub fn teach_task_tx(
+        &self,
+        bot_id: &str,
+        skill_req: CreateSkillReq,
+        routine_req: Option<CreateRoutineReq>,
+    ) -> Result<TeachTaskResponse, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+        let skill_id = format!("skl-{}", Uuid::new_v4());
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO skills (id, bot_id, name, description, instructions, enabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+            params![
+                skill_id,
+                bot_id,
+                skill_req.name,
+                skill_req.description,
+                skill_req.instructions,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let skill = Skill {
+            id: skill_id,
+            bot_id: bot_id.to_string(),
+            name: skill_req.name,
+            description: skill_req.description,
+            instructions: skill_req.instructions,
+            enabled: true,
+            created_at: now.clone(),
+        };
+
+        let routine = if let Some(r_req) = routine_req {
+            let rtn_id = format!("rtn-{}", Uuid::new_v4());
+            tx.execute(
+                "INSERT INTO routines (id, bot_id, title, schedule_label, prompt, enabled, interval_minutes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    rtn_id,
+                    bot_id,
+                    r_req.title,
+                    r_req.schedule_label,
+                    r_req.prompt,
+                    r_req.enabled as i64,
+                    r_req.interval_minutes,
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            Some(Routine {
+                id: rtn_id,
+                bot_id: bot_id.to_string(),
+                title: r_req.title,
+                schedule_label: r_req.schedule_label,
+                prompt: r_req.prompt,
+                enabled: r_req.enabled,
+                interval_minutes: r_req.interval_minutes,
+                last_run_at: None,
+                created_at: now,
+            })
+        } else {
+            None
+        };
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(TeachTaskResponse { skill, routine })
     }
 
     // ========================================================================
@@ -2693,6 +3485,7 @@ mod tests {
         let db = Database {
             conn: Arc::new(Mutex::new(conn)),
             attachments_dir: tmp,
+            secret_key: [7u8; 32],
         };
         db.init_schema().unwrap();
         db.ensure_v2_seed().unwrap();
@@ -2878,7 +3671,7 @@ mod tests {
         let members = db.list_bot_members(&bot.id).unwrap();
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].name, "Alice");
-        assert!(db.delete_bot_member(&member.id).unwrap());
+        assert!(db.delete_bot_member_for_bot(&bot.id, &member.id).unwrap());
         assert!(db.list_bot_members(&bot.id).unwrap().is_empty());
 
         // list_updates_since
@@ -2891,5 +3684,196 @@ mod tests {
         let empty_updates = db.list_updates_since(future).unwrap();
         assert!(empty_updates.updated_bots.is_empty());
         assert!(empty_updates.updated_threads.is_empty());
+    }
+
+    #[test]
+    fn test_encryption_at_rest_and_backwards_compat() {
+        let key = [42u8; 32];
+        let enc = encrypt_secret(&key, "super-secret-api-key").unwrap();
+        assert!(enc.starts_with("enc:v1:"));
+        assert!(!enc.contains("super-secret-api-key"));
+        assert_eq!(decrypt_secret(&key, &enc).unwrap(), "super-secret-api-key");
+        // Backwards compatible with existing plaintext
+        assert_eq!(decrypt_secret(&key, "legacy-plaintext").unwrap(), "legacy-plaintext");
+        assert_eq!(decrypt_secret(&key, "").unwrap(), "");
+
+        let db = Database::open_in_memory().unwrap();
+        // Settings api_key and provider_keys encrypted in DB, decrypted on read
+        let mut pkeys = std::collections::HashMap::new();
+        pkeys.insert("openai".to_string(), "sk-openai-123".to_string());
+        let patched = db
+            .patch_settings(PatchSettingsReq {
+                api_key: Some("sk-global-456".into()),
+                provider_keys: Some(pkeys),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(patched.api_key, "sk-global-456");
+        assert_eq!(
+            patched.provider_keys.get("openai").map(String::as_str),
+            Some("sk-openai-123")
+        );
+
+        let raw_settings_json: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT value_json FROM settings WHERE key = 'app'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!raw_settings_json.contains("sk-global-456"));
+        assert!(!raw_settings_json.contains("sk-openai-123"));
+        assert!(raw_settings_json.contains("enc:v1:"));
+
+        // Vault password encrypted in DB, decrypted on read
+        let v = db
+            .create_vault(CreateVaultReq {
+                bot_id: None,
+                label: "Prod".into(),
+                url: "https://prod.local".into(),
+                username: "admin".into(),
+                password: "my-vault-password".into(),
+            })
+            .unwrap();
+        let raw_pw: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT password FROM vault_entries WHERE id = ?1",
+                params![v.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(raw_pw.starts_with("enc:v1:"));
+        assert!(!raw_pw.contains("my-vault-password"));
+        let listed = db.list_vault(None).unwrap();
+        assert_eq!(listed[0].password, "my-vault-password");
+    }
+
+    #[test]
+    fn test_sql_like_escaping_and_snippets() {
+        assert_eq!(escape_like("100%_done\\ok"), "100\\%\\_done\\\\ok");
+
+        let db = Database::open_in_memory().unwrap();
+        let bot = db.list_bots().unwrap().remove(0);
+        db.insert_message(&bot.id, "user", "CPU usage hit 100% on worker_1", None, vec![], None, false)
+            .unwrap();
+        db.insert_message(&bot.id, "user", "CPU usage hit 1000 on workerX1", None, vec![], None, false)
+            .unwrap();
+
+        let hits = db.search("100%").unwrap();
+        assert_eq!(hits.messages.len(), 1);
+        assert!(hits.messages[0].snippet.contains("100%"));
+
+        let hits_u = db.search("worker_1").unwrap();
+        assert_eq!(hits_u.messages.len(), 1);
+        assert!(hits_u.messages[0].snippet.contains("worker_1"));
+    }
+
+    #[test]
+    fn test_new_crud_methods_and_delete_bot_cleanup() {
+        let db = Database::open_in_memory().unwrap();
+        let bot = db
+            .create_bot(CreateBotReq {
+                name: "CRUD Bot".into(),
+                shape: "circle".into(),
+                color: "#1884fc".into(),
+                description: String::new(),
+                system_prompt: String::new(),
+                role: None,
+                provider: None,
+                model: None,
+                working_dir: None,
+            })
+            .unwrap();
+
+        // Messages: insert, edit, paginate, clear, rolling 7-day usage
+        let m1 = db
+            .insert_message(&bot.id, "user", "First", None, vec![], None, false)
+            .unwrap();
+        let m2 = db
+            .insert_message(&bot.id, "assistant", "Second", None, vec![], None, true)
+            .unwrap();
+        let settings = db.get_settings().unwrap();
+        assert!(settings.messages_sent >= 1);
+        assert!(settings.weekly_usage_pct >= 1);
+
+        let updated = db.update_message(&m1.id, "First edited").unwrap().unwrap();
+        assert_eq!(updated.content, "First edited");
+        let page = db.list_messages_paginated(&bot.id, Some(1), Some(1)).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, m2.id);
+
+        let cleared = db.clear_bot_messages(&bot.id).unwrap();
+        assert_eq!(cleared, 2);
+        assert!(db.list_messages(&bot.id).unwrap().is_empty());
+
+        // Vault update + connector credentials + bot member update/ownership
+        let v = db
+            .create_vault(CreateVaultReq {
+                bot_id: Some(bot.id.clone()),
+                label: "Old".into(),
+                url: String::new(),
+                username: "u1".into(),
+                password: "p1".into(),
+            })
+            .unwrap();
+        let v2 = db
+            .update_vault(
+                &v.id,
+                PatchVaultReq {
+                    label: Some("New".into()),
+                    password: Some("p2".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(v2.label, "New");
+        assert_eq!(v2.password, "p2");
+
+        let conn_entry = db
+            .add_bot_connector(
+                &bot.id,
+                AddBotConnectorReq {
+                    app_id: "github".into(),
+                    name: "GitHub".into(),
+                    subtitle: String::new(),
+                    category: "Developer tools".into(),
+                    icon_key: "github".into(),
+                },
+            )
+            .unwrap();
+        assert!(!conn_entry.has_credentials);
+        let conn_with_creds = db
+            .update_connector_credentials(&conn_entry.id, Some("ghp_secret".into()), None)
+            .unwrap()
+            .unwrap();
+        assert!(conn_with_creds.has_credentials);
+
+        let mem = db
+            .create_bot_member(
+                &bot.id,
+                CreateBotMemberReq {
+                    name: "Bob".into(),
+                    email: "bob@local".into(),
+                    role: "member".into(),
+                },
+            )
+            .unwrap();
+        let promoted = db
+            .update_bot_member(&bot.id, &mem.id, "manager")
+            .unwrap()
+            .unwrap();
+        assert_eq!(promoted.role, "manager");
+        // Wrong bot_id must NOT delete member
+        assert!(!db.delete_bot_member_for_bot("bot-other", &mem.id).unwrap());
+
+        // delete_bot cleans up bot connectors and vault_entries
+        assert!(db.delete_bot(&bot.id).unwrap());
+        assert!(db.list_connectors(Some(&bot.id)).unwrap().is_empty());
+        assert!(db.list_vault(Some(&bot.id)).unwrap().is_empty());
     }
 }
