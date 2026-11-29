@@ -406,6 +406,23 @@ impl Database {
                 PRIMARY KEY (team_id, bot_id)
             );
             CREATE INDEX IF NOT EXISTS idx_team_members_team ON team_members(team_id);
+
+            CREATE TABLE IF NOT EXISTS thread_decisions (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                side_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                source_message_id TEXT,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'open',
+                resolution TEXT NOT NULL DEFAULT '',
+                sub_thread_id TEXT REFERENCES threads(id) ON DELETE SET NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                resolved_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_thread_decisions_thread ON thread_decisions(thread_id, status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_thread_decisions_side ON thread_decisions(side_thread_id, status, created_at DESC);
             ",
         )
         .map_err(|e| format!("init schema: {e}"))?;
@@ -418,10 +435,12 @@ impl Database {
         ensure_column(&conn, "connectors", "credentials", "TEXT")?;
         ensure_column(&conn, "threads", "parent_thread_id", "TEXT")?;
         ensure_column(&conn, "threads", "parent_message_id", "TEXT")?;
+        ensure_column(&conn, "threads", "decision_id", "TEXT")?;
         conn.execute_batch(
             "
             CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id, last_message_at DESC);
             CREATE INDEX IF NOT EXISTS idx_threads_parent_msg ON threads(parent_message_id);
+            CREATE INDEX IF NOT EXISTS idx_threads_decision ON threads(decision_id);
             ",
         )
         .map_err(|e| format!("create side thread indexes: {e}"))?;
@@ -2633,6 +2652,9 @@ impl Database {
             parent_message_id: r.get(14)?,
             side_thread_count: r.get(15)?,
             message_count: r.get(16)?,
+            decision_id: r.get(17)?,
+            decision_count: r.get(18)?,
+            open_decision_count: r.get(19)?,
         })
     }
 
@@ -2646,16 +2668,34 @@ impl Database {
             "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
                     t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
                     t.parent_thread_id, t.parent_message_id,
-                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS side_thread_count,
-                    (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count
+                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id AND c.decision_id IS NULL) AS side_thread_count,
+                    (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count,
+                    t.decision_id,
+                    CASE WHEN t.parent_thread_id IS NULL
+                         THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id)
+                         ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id)
+                    END AS decision_count,
+                    CASE WHEN t.parent_thread_id IS NULL
+                         THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
+                         ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
+                    END AS open_decision_count
              FROM threads t
              ORDER BY t.pinned DESC, t.last_message_at DESC"
         } else {
             "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
                     t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
                     t.parent_thread_id, t.parent_message_id,
-                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS side_thread_count,
-                    (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count
+                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id AND c.decision_id IS NULL) AS side_thread_count,
+                    (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count,
+                    t.decision_id,
+                    CASE WHEN t.parent_thread_id IS NULL
+                         THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id)
+                         ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id)
+                    END AS decision_count,
+                    CASE WHEN t.parent_thread_id IS NULL
+                         THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
+                         ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
+                    END AS open_decision_count
              FROM threads t
              WHERE t.parent_thread_id IS NULL
              ORDER BY t.pinned DESC, t.last_message_at DESC"
@@ -2683,8 +2723,17 @@ impl Database {
                 "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
                         t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
                         t.parent_thread_id, t.parent_message_id,
-                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS side_thread_count,
-                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count
+                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id AND c.decision_id IS NULL) AS side_thread_count,
+                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count,
+                        t.decision_id,
+                        CASE WHEN t.parent_thread_id IS NULL
+                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id)
+                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id)
+                        END AS decision_count,
+                        CASE WHEN t.parent_thread_id IS NULL
+                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
+                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
+                        END AS open_decision_count
                  FROM threads t WHERE t.id = ?1",
                 params![id],
                 Self::row_to_thread,
@@ -2708,10 +2757,19 @@ impl Database {
                 "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
                         t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
                         t.parent_thread_id, t.parent_message_id,
-                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS side_thread_count,
-                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count
+                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id AND c.decision_id IS NULL) AS side_thread_count,
+                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count,
+                        t.decision_id,
+                        CASE WHEN t.parent_thread_id IS NULL
+                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id)
+                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id)
+                        END AS decision_count,
+                        CASE WHEN t.parent_thread_id IS NULL
+                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
+                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
+                        END AS open_decision_count
                  FROM threads t
-                 WHERE t.parent_thread_id = ?1
+                 WHERE t.parent_thread_id = ?1 AND t.decision_id IS NULL
                  ORDER BY t.last_message_at DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -2741,10 +2799,19 @@ impl Database {
                 "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
                         t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
                         t.parent_thread_id, t.parent_message_id,
-                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS side_thread_count,
-                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count
+                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id AND c.decision_id IS NULL) AS side_thread_count,
+                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count,
+                        t.decision_id,
+                        CASE WHEN t.parent_thread_id IS NULL
+                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id)
+                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id)
+                        END AS decision_count,
+                        CASE WHEN t.parent_thread_id IS NULL
+                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
+                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
+                        END AS open_decision_count
                  FROM threads t
-                 WHERE t.parent_thread_id = ?1 AND t.parent_message_id = ?2
+                 WHERE t.parent_thread_id = ?1 AND t.parent_message_id = ?2 AND t.decision_id IS NULL
                  ORDER BY t.created_at ASC
                  LIMIT 1",
                 params![parent_thread_id, parent_message_id],
@@ -2818,7 +2885,14 @@ impl Database {
                 .filter(|m| m.thread_id == root_parent.id)
                 .ok_or_else(|| "Parent message not found in thread".to_string())?;
             if let Some(existing) = self.find_side_thread_by_message(&root_parent.id, msg_id)? {
-                return Ok((existing, false));
+                let _ = self.ensure_decisions_for_message(
+                    &root_parent.id,
+                    &msg.id,
+                    &msg.content,
+                    Some(&existing.id),
+                );
+                let refreshed = self.get_thread(&existing.id)?.unwrap_or(existing);
+                return Ok((refreshed, false));
             }
             Some(msg)
         } else {
@@ -2857,6 +2931,17 @@ impl Database {
             parent_thread_id: Some(root_parent.id.clone()),
             parent_message_id,
         })?;
+
+        if let Some(ref msg) = anchored_message {
+            let _ = self.ensure_decisions_for_message(
+                &root_parent.id,
+                &msg.id,
+                &msg.content,
+                Some(&created.id),
+            );
+            let refreshed = self.get_thread(&created.id)?.unwrap_or(created);
+            return Ok((refreshed, true));
+        }
 
         Ok((created, true))
     }
@@ -3138,6 +3223,8 @@ impl Database {
             created_at: r.get(15)?,
             side_thread_id: None,
             side_thread_reply_count: 0,
+            decision_count: 0,
+            open_decision_count: 0,
         })
     }
 
@@ -3212,7 +3299,7 @@ impl Database {
                     "SELECT t.parent_message_id, t.id,
                             (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS reply_count
                      FROM threads t
-                     WHERE t.parent_thread_id = ?1 AND t.parent_message_id IS NOT NULL
+                     WHERE t.parent_thread_id = ?1 AND t.parent_message_id IS NOT NULL AND t.decision_id IS NULL
                      ORDER BY t.created_at ASC",
                 )
                 .map_err(|e| e.to_string())?;
@@ -3235,6 +3322,42 @@ impl Database {
                 if let Some((side_id, reply_count)) = side_map.get(&msg.id) {
                     msg.side_thread_id = Some(side_id.clone());
                     msg.side_thread_reply_count = *reply_count;
+                }
+            }
+
+            // Hydrate decision_count and open_decision_count on each ThreadMessage
+            let mut dec_stmt = conn
+                .prepare(
+                    "SELECT id, source_message_id, side_thread_id, status
+                     FROM thread_decisions
+                     WHERE thread_id = ?1 OR side_thread_id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let dec_rows: Vec<(String, Option<String>, Option<String>, String)> = dec_stmt
+                .query_map(params![thread_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+
+            if !dec_rows.is_empty() {
+                for msg in &mut out {
+                    let mut total = 0i64;
+                    let mut open = 0i64;
+                    for (_did, src_mid, side_tid, status) in &dec_rows {
+                        let matches_source = src_mid.as_deref() == Some(msg.id.as_str());
+                        let matches_side = msg.side_thread_id.is_some()
+                            && side_tid.as_deref() == msg.side_thread_id.as_deref();
+                        if matches_source || matches_side {
+                            total += 1;
+                            if status == "open" {
+                                open += 1;
+                            }
+                        }
+                    }
+                    msg.decision_count = total;
+                    msg.open_decision_count = open;
                 }
             }
         }
@@ -3461,7 +3584,30 @@ impl Database {
             created_at: now,
             side_thread_id: None,
             side_thread_reply_count: 0,
+            decision_count: 0,
+            open_decision_count: 0,
         })
+    }
+
+    pub fn update_thread_message_metadata(
+        &self,
+        id: &str,
+        metadata: serde_json::Value,
+    ) -> Result<Option<ThreadMessage>, String> {
+        let meta_json = serde_json::to_string(&metadata).map_err(|e| e.to_string())?;
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let changed = conn
+                .execute(
+                    "UPDATE thread_messages SET metadata_json = ?1 WHERE id = ?2",
+                    params![meta_json, id],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Ok(None);
+            }
+        }
+        self.get_thread_message(id)
     }
 
     pub fn toggle_thread_reaction(
@@ -3501,6 +3647,480 @@ impl Database {
 
         let msgs = self.list_thread_messages(&thread_id)?;
         Ok(msgs.into_iter().find(|m| m.id == message_id))
+    }
+
+    // ========================================================================
+    // Thread Decisions CRUD & Sub-Chats
+    // ========================================================================
+
+    fn row_to_decision(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadDecision> {
+        Ok(ThreadDecision {
+            id: r.get(0)?,
+            thread_id: r.get(1)?,
+            side_thread_id: r.get(2)?,
+            source_message_id: r.get(3)?,
+            title: r.get(4)?,
+            summary: r.get(5)?,
+            status: r.get(6)?,
+            resolution: r.get(7)?,
+            sub_thread_id: r.get(8)?,
+            message_count: r.get(9)?,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+            resolved_at: r.get(12)?,
+        })
+    }
+
+    pub fn list_thread_decisions(
+        &self,
+        thread_id: &str,
+        side_thread_id: Option<&str>,
+    ) -> Result<Vec<ThreadDecision>, String> {
+        let explicit_side = side_thread_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+
+        // Determine if filtering by side_thread_id or main thread_id
+        let filter_by_side: Option<String> = if let Some(sid) = explicit_side {
+            Some(sid)
+        } else {
+            let parent_info: Option<(Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT parent_thread_id, decision_id FROM threads WHERE id = ?1",
+                    params![thread_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            match parent_info {
+                Some((Some(_), None)) => Some(thread_id.to_string()),
+                _ => None,
+            }
+        };
+
+        let (sql, param_val) = if let Some(sid) = filter_by_side {
+            (
+                "SELECT d.id, d.thread_id, d.side_thread_id, d.source_message_id, d.title, d.summary,
+                        d.status, d.resolution, d.sub_thread_id,
+                        CASE WHEN d.sub_thread_id IS NOT NULL
+                             THEN (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = d.sub_thread_id AND m.sender_type != 'system')
+                             ELSE 0
+                        END AS message_count,
+                        d.created_at, d.updated_at, d.resolved_at
+                 FROM thread_decisions d
+                 WHERE d.side_thread_id = ?1
+                 ORDER BY CASE WHEN d.status = 'open' THEN 0 ELSE 1 END, COALESCE(d.resolved_at, d.created_at) DESC, d.created_at DESC",
+                sid,
+            )
+        } else {
+            (
+                "SELECT d.id, d.thread_id, d.side_thread_id, d.source_message_id, d.title, d.summary,
+                        d.status, d.resolution, d.sub_thread_id,
+                        CASE WHEN d.sub_thread_id IS NOT NULL
+                             THEN (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = d.sub_thread_id AND m.sender_type != 'system')
+                             ELSE 0
+                        END AS message_count,
+                        d.created_at, d.updated_at, d.resolved_at
+                 FROM thread_decisions d
+                 WHERE d.thread_id = ?1
+                 ORDER BY CASE WHEN d.status = 'open' THEN 0 ELSE 1 END, COALESCE(d.resolved_at, d.created_at) DESC, d.created_at DESC",
+                thread_id.to_string(),
+            )
+        };
+
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![param_val], Self::row_to_decision)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_decision(&self, id: &str) -> Result<Option<ThreadDecision>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT d.id, d.thread_id, d.side_thread_id, d.source_message_id, d.title, d.summary,
+                    d.status, d.resolution, d.sub_thread_id,
+                    CASE WHEN d.sub_thread_id IS NOT NULL
+                         THEN (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = d.sub_thread_id AND m.sender_type != 'system')
+                         ELSE 0
+                    END AS message_count,
+                    d.created_at, d.updated_at, d.resolved_at
+             FROM thread_decisions d
+             WHERE d.id = ?1",
+            params![id],
+            Self::row_to_decision,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn create_decision(
+        &self,
+        thread_id: &str,
+        req: CreateDecisionReq,
+    ) -> Result<ThreadDecision, String> {
+        let title = req.title.trim().to_string();
+        if title.is_empty() {
+            return Err("Decision title cannot be empty".to_string());
+        }
+        let summary = req.summary.trim().to_string();
+
+        let thread = self
+            .get_thread(thread_id)?
+            .ok_or_else(|| "Thread not found".to_string())?;
+
+        // Resolve root main thread_id if called on a side thread
+        let (root_thread_id, side_thread_id) = if let Some(ref parent_id) = thread.parent_thread_id
+        {
+            let side_id = req
+                .side_thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    if thread.decision_id.is_none() {
+                        Some(thread.id.clone())
+                    } else {
+                        None
+                    }
+                });
+            (parent_id.clone(), side_id)
+        } else {
+            let side_id = req
+                .side_thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (thread.id.clone(), side_id)
+        };
+
+        let source_message_id = req
+            .source_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let id = format!("dec-{}", Uuid::new_v4());
+        let now = Utc::now().to_rfc3339();
+
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO thread_decisions (id, thread_id, side_thread_id, source_message_id, title, summary, status, resolution, sub_thread_id, created_at, updated_at, resolved_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', '', NULL, ?7, ?7, NULL)",
+                params![
+                    id,
+                    root_thread_id,
+                    side_thread_id,
+                    source_message_id,
+                    title,
+                    summary,
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
+                params![now, root_thread_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        self.get_decision(&id)?
+            .ok_or_else(|| "Decision not found after creation".to_string())
+    }
+
+    pub fn ensure_decisions_for_message(
+        &self,
+        thread_id: &str,
+        source_message_id: &str,
+        content: &str,
+        side_thread_id: Option<&str>,
+    ) -> Result<Vec<ThreadDecision>, String> {
+        let extracted = orchestrator::extract_decisions_from_markdown(content);
+        if extracted.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let thread = self
+            .get_thread(thread_id)?
+            .ok_or_else(|| "Thread not found".to_string())?;
+
+        // Do not auto-extract nested decisions inside a decision sub-chat
+        if thread.decision_id.is_some() {
+            return Ok(Vec::new());
+        }
+
+        let (root_thread_id, effective_side_id) =
+            if let Some(ref parent_id) = thread.parent_thread_id {
+                let side_id = side_thread_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| Some(thread.id.clone()));
+                (parent_id.clone(), side_id)
+            } else {
+                let side_id = side_thread_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                (thread.id.clone(), side_id)
+            };
+
+        let mut ensured_ids: Vec<String> = Vec::new();
+        let now = Utc::now().to_rfc3339();
+
+        {
+            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+            for item in extracted {
+                let norm_title = item.title.trim().to_lowercase();
+                if norm_title.is_empty() {
+                    continue;
+                }
+                let existing: Option<(String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT id, side_thread_id FROM thread_decisions
+                         WHERE thread_id = ?1 AND source_message_id = ?2 AND LOWER(TRIM(title)) = ?3
+                         LIMIT 1",
+                        params![root_thread_id, source_message_id, norm_title],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+
+                if let Some((existing_id, existing_side)) = existing {
+                    if existing_side.is_none() && effective_side_id.is_some() {
+                        tx.execute(
+                            "UPDATE thread_decisions SET side_thread_id = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![effective_side_id, now, existing_id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    ensured_ids.push(existing_id);
+                } else {
+                    let dec_id = format!("dec-{}", Uuid::new_v4());
+                    tx.execute(
+                        "INSERT INTO thread_decisions (id, thread_id, side_thread_id, source_message_id, title, summary, status, resolution, sub_thread_id, created_at, updated_at, resolved_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', '', NULL, ?7, ?7, NULL)",
+                        params![
+                            dec_id,
+                            root_thread_id,
+                            effective_side_id,
+                            source_message_id,
+                            item.title,
+                            item.summary,
+                            now
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    ensured_ids.push(dec_id);
+                }
+            }
+
+            if !ensured_ids.is_empty() {
+                tx.execute(
+                    "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
+                    params![now, root_thread_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+
+        let mut out = Vec::with_capacity(ensured_ids.len());
+        for id in ensured_ids {
+            if let Some(d) = self.get_decision(&id)? {
+                out.push(d);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn open_decision_sub_chat(
+        &self,
+        decision_id: &str,
+    ) -> Result<Option<(ThreadDecision, Thread, Vec<ThreadMessage>)>, String> {
+        let Some(decision) = self.get_decision(decision_id)? else {
+            return Ok(None);
+        };
+
+        // Idempotent: return existing sub-thread if already created
+        if let Some(ref sub_id) = decision.sub_thread_id {
+            if let Some(existing_sub) = self.get_thread(sub_id)? {
+                let msgs = self.list_thread_messages(&existing_sub.id)?;
+                return Ok(Some((decision, existing_sub, msgs)));
+            }
+        }
+
+        // Inherit participants from side thread if present, else main thread
+        let source_thread = decision
+            .side_thread_id
+            .as_deref()
+            .and_then(|sid| self.get_thread(sid).ok().flatten())
+            .filter(|t| !t.participants.is_empty())
+            .or_else(|| self.get_thread(&decision.thread_id).ok().flatten());
+
+        let participant_ids: Vec<String> = source_thread
+            .map(|t| t.participants.into_iter().map(|p| p.bot_id).collect())
+            .unwrap_or_default();
+
+        let topic = if !decision.summary.trim().is_empty() {
+            decision.summary.trim().to_string()
+        } else {
+            format!("Decision: {}", decision.title)
+        };
+
+        let initial_sys = if !decision.summary.trim().is_empty() {
+            format!(
+                "Decision sub-chat opened for: **{}**\n\n{}",
+                decision.title,
+                decision.summary.trim()
+            )
+        } else {
+            format!("Decision sub-chat opened for: **{}**", decision.title)
+        };
+
+        let sub_thread = self.create_thread(CreateThreadReq {
+            title: decision.title.clone(),
+            slug: None,
+            topic: Some(topic),
+            participant_ids,
+            team_ids: Vec::new(),
+            created_by_bot_id: None,
+            origin_message_id: None,
+            initial_message: Some(initial_sys),
+            parent_thread_id: Some(decision.thread_id.clone()),
+            parent_message_id: decision.source_message_id.clone(),
+        })?;
+
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE threads SET decision_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![decision.id, now, sub_thread.id],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE thread_decisions SET sub_thread_id = ?1, updated_at = ?2 WHERE id = ?3",
+                params![sub_thread.id, now, decision.id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let updated_decision = self
+            .get_decision(&decision.id)?
+            .unwrap_or(decision);
+        let updated_sub = self
+            .get_thread(&sub_thread.id)?
+            .unwrap_or(sub_thread);
+        let msgs = self.list_thread_messages(&updated_sub.id)?;
+        Ok(Some((updated_decision, updated_sub, msgs)))
+    }
+
+    pub fn update_decision(
+        &self,
+        id: &str,
+        req: UpdateDecisionReq,
+    ) -> Result<Option<ThreadDecision>, String> {
+        let Some(existing) = self.get_decision(id)? else {
+            return Ok(None);
+        };
+
+        let title = match req.title {
+            Some(t) => {
+                let trimmed = t.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err("Decision title cannot be empty".to_string());
+                }
+                trimmed
+            }
+            None => existing.title,
+        };
+        let summary = req
+            .summary
+            .map(|s| s.trim().to_string())
+            .unwrap_or(existing.summary);
+        let resolution = req
+            .resolution
+            .map(|s| s.trim().to_string())
+            .unwrap_or(existing.resolution);
+
+        let now = Utc::now().to_rfc3339();
+        let (status, resolved_at) = match req.status {
+            Some(s) => {
+                let norm = s.trim().to_lowercase();
+                if norm != "open" && norm != "resolved" {
+                    return Err("Decision status must be 'open' or 'resolved'".to_string());
+                }
+                let r_at = if norm == "resolved" {
+                    existing.resolved_at.or_else(|| Some(now.clone()))
+                } else {
+                    None
+                };
+                (norm, r_at)
+            }
+            None => (existing.status, existing.resolved_at),
+        };
+
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE thread_decisions
+                 SET title = ?1, summary = ?2, status = ?3, resolution = ?4, updated_at = ?5, resolved_at = ?6
+                 WHERE id = ?7",
+                params![title, summary, status, resolution, now, resolved_at, id],
+            )
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
+                params![now, existing.thread_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        self.get_decision(id)
+    }
+
+    pub fn delete_decision(&self, id: &str) -> Result<bool, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let sub_thread_id: Option<Option<String>> = tx
+            .query_row(
+                "SELECT sub_thread_id FROM thread_decisions WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let Some(sub_opt) = sub_thread_id else {
+            return Ok(false);
+        };
+
+        let n = tx
+            .execute("DELETE FROM thread_decisions WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+
+        if let Some(sub_id) = sub_opt {
+            tx.execute("DELETE FROM threads WHERE id = ?1", params![sub_id])
+                .map_err(|e| e.to_string())?;
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(n > 0)
     }
 
     pub fn search(&self, query: &str) -> Result<SearchResults, String> {
@@ -3971,8 +4591,17 @@ impl Database {
                 "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
                         t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
                         t.parent_thread_id, t.parent_message_id,
-                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id) AS side_thread_count,
-                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count
+                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id AND c.decision_id IS NULL) AS side_thread_count,
+                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count,
+                        t.decision_id,
+                        CASE WHEN t.parent_thread_id IS NULL
+                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id)
+                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id)
+                        END AS decision_count,
+                        CASE WHEN t.parent_thread_id IS NULL
+                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
+                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
+                        END AS open_decision_count
                  FROM threads t
                  WHERE t.updated_at > ?1
                  ORDER BY t.pinned DESC, t.last_message_at DESC",
@@ -5258,5 +5887,198 @@ mod tests {
         assert!(db.delete_team(&created.id).unwrap());
         assert!(!db.delete_team(&created.id).unwrap());
         assert!(db.get_team(&created.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_thread_decisions_lifecycle_and_handoff_metadata() {
+        let db = Database::open_in_memory().unwrap();
+
+        let main = db
+            .create_thread(CreateThreadReq {
+                title: "Auth Migration".into(),
+                slug: None,
+                topic: Some("Move to short-lived JWTs".into()),
+                participant_ids: vec!["bot-tech-lead".into(), "bot-builder".into()],
+                team_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+            })
+            .unwrap();
+
+        // Post a bot message containing open decisions
+        let bot_msg = db
+            .insert_thread_message(
+                &main.id,
+                "bot",
+                Some("bot-tech-lead".into()),
+                "Tech Lead",
+                None,
+                None,
+                None,
+                "Spec ready.\n\n### Open Decisions\n- **Token TTL**: 15m vs 60m\n- **Refresh Store**: Redis vs Postgres",
+                None,
+                vec![],
+                vec![],
+                None,
+                true,
+            )
+            .unwrap();
+
+        // Opening a side thread on bot_msg auto-extracts decisions and links side_thread_id
+        let (side, created) = db
+            .create_or_get_side_thread(
+                &main.id,
+                CreateSideThreadReq {
+                    parent_message_id: Some(bot_msg.id.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(created);
+        assert_eq!(side.decision_count, 2);
+        assert_eq!(side.open_decision_count, 2);
+
+        // Re-running ensure_decisions_for_message is idempotent
+        let ensured_again = db
+            .ensure_decisions_for_message(&main.id, &bot_msg.id, &bot_msg.content, Some(&side.id))
+            .unwrap();
+        assert_eq!(ensured_again.len(), 2);
+
+        let all_decs = db.list_thread_decisions(&main.id, None).unwrap();
+        assert_eq!(all_decs.len(), 2);
+
+        // Thread and ThreadMessage decision counts are hydrated
+        let main_reloaded = db.get_thread(&main.id).unwrap().unwrap();
+        assert_eq!(main_reloaded.decision_count, 2);
+        assert_eq!(main_reloaded.open_decision_count, 2);
+        assert_eq!(main_reloaded.side_thread_count, 1);
+
+        let msgs = db.list_thread_messages(&main.id).unwrap();
+        let hydrated_msg = msgs.iter().find(|m| m.id == bot_msg.id).unwrap();
+        assert_eq!(hydrated_msg.decision_count, 2);
+        assert_eq!(hydrated_msg.open_decision_count, 2);
+
+        // Open decision sub-chat idempotently; must NOT appear in list_threads or list_side_threads
+        let dec0_id = all_decs[0].id.clone();
+        let (dec_after_open, sub1, sub1_msgs) = db
+            .open_decision_sub_chat(&dec0_id)
+            .unwrap()
+            .expect("sub-chat should open");
+        assert_eq!(dec_after_open.sub_thread_id.as_deref(), Some(sub1.id.as_str()));
+        assert_eq!(sub1.decision_id.as_deref(), Some(dec0_id.as_str()));
+        assert_eq!(sub1.participants.len(), 2);
+        assert_eq!(sub1_msgs.len(), 1); // initial system message
+
+        // Calling open_decision_sub_chat again returns the same sub-thread
+        let (_, sub1_again, _) = db.open_decision_sub_chat(&dec0_id).unwrap().unwrap();
+        assert_eq!(sub1_again.id, sub1.id);
+
+        // Decision sub-chat must not pollute main thread list or side thread list/count
+        let top_threads = db.list_threads_filtered(false).unwrap();
+        assert!(!top_threads.iter().any(|t| t.id == sub1.id));
+        let side_threads = db.list_side_threads(&main.id).unwrap();
+        assert_eq!(side_threads.len(), 1);
+        assert!(!side_threads.iter().any(|t| t.id == sub1.id));
+        let main_after_sub = db.get_thread(&main.id).unwrap().unwrap();
+        assert_eq!(main_after_sub.side_thread_count, 1);
+
+        // Post a non-system message in sub-chat and verify decision.message_count increments
+        db.insert_thread_message(
+            &sub1.id,
+            "user",
+            None,
+            "Local User",
+            None,
+            None,
+            None,
+            "Let's go with 15m TTL.",
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        )
+        .unwrap();
+        let dec0_with_count = db.get_decision(&dec0_id).unwrap().unwrap();
+        assert_eq!(dec0_with_count.message_count, 1);
+
+        // Resolve dec0 -> open-first sorting must place the remaining open decision FIRST
+        let resolved = db
+            .update_decision(
+                &dec0_id,
+                UpdateDecisionReq {
+                    status: Some("resolved".into()),
+                    resolution: Some("Use 15m TTL with silent refresh".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.status, "resolved");
+        assert!(resolved.resolved_at.is_some());
+
+        let sorted = db.list_thread_decisions(&main.id, None).unwrap();
+        assert_eq!(sorted.len(), 2);
+        assert_eq!(sorted[0].status, "open");
+        assert_eq!(sorted[1].id, dec0_id);
+        assert_eq!(sorted[1].status, "resolved");
+
+        // Reopening sub-chat after resolution still returns the same sub-thread
+        let (_, sub1_reopened, reopened_msgs) = db.open_decision_sub_chat(&dec0_id).unwrap().unwrap();
+        assert_eq!(sub1_reopened.id, sub1.id);
+        assert_eq!(reopened_msgs.len(), 2);
+
+        // Handoff pickup metadata update
+        let pickup = db
+            .insert_thread_message(
+                &main.id,
+                "bot",
+                Some("bot-builder".into()),
+                "Builder",
+                None,
+                None,
+                None,
+                "Picking this up from @Tech Lead — implement JWT TTL",
+                Some(bot_msg.id.clone()),
+                vec![],
+                vec![],
+                Some(serde_json::json!({
+                    "kind": "handoff_pickup",
+                    "status": "in_progress",
+                })),
+                false,
+            )
+            .unwrap();
+        let updated_pickup = db
+            .update_thread_message_metadata(
+                &pickup.id,
+                serde_json::json!({
+                    "kind": "handoff_pickup",
+                    "status": "completed",
+                    "response_message_id": "tmsg-resp-1",
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            updated_pickup
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("status"))
+                .and_then(|v| v.as_str()),
+            Some("completed")
+        );
+
+        // Deleting a decision also deletes its sub-thread
+        assert!(db.delete_decision(&dec0_id).unwrap());
+        assert!(db.get_decision(&dec0_id).unwrap().is_none());
+        assert!(db.get_thread(&sub1.id).unwrap().is_none());
+
+        // Deleting main thread cascades remaining decisions
+        assert!(db.delete_thread(&main.id).unwrap());
+        assert!(db.list_thread_decisions(&main.id, None).unwrap().is_empty());
     }
 }

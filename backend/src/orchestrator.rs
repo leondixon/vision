@@ -1,6 +1,13 @@
-use crate::models::{Bot, Thread, ThreadMessage};
+use crate::models::{Bot, Thread, ThreadDecision, ThreadMessage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedDecision {
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadPlan {
@@ -276,6 +283,452 @@ pub fn build_side_thread_context(
     }
 
     sections.join("\n\n")
+}
+
+/// Builds a `DECISION SUB-CHAT CONTEXT` system prompt section so bots inside a
+/// decision sub-chat stay focused solely on helping resolve that specific decision.
+pub fn build_decision_sub_chat_context(
+    decision: &ThreadDecision,
+    parent_thread: &Thread,
+    anchored_message: Option<&ThreadMessage>,
+) -> String {
+    let mut sections = Vec::new();
+    let topic = if parent_thread.topic.trim().is_empty() {
+        "General collaboration"
+    } else {
+        parent_thread.topic.trim()
+    };
+
+    let mut header = format!(
+        "DECISION SUB-CHAT CONTEXT:\n\
+         You are in a dedicated decision sub-chat for the main thread \"{}\" (slug: #{}).\n\
+         Main thread goal/topic: {}\n\
+         Decision to resolve: \"{}\"\n\
+         Current status: {}",
+        parent_thread.title, parent_thread.slug, topic, decision.title, decision.status
+    );
+    if !decision.summary.trim().is_empty() {
+        header.push_str(&format!("\nDecision context: {}", decision.summary.trim()));
+    }
+    if !decision.resolution.trim().is_empty() {
+        header.push_str(&format!(
+            "\nCurrent resolution: {}",
+            decision.resolution.trim()
+        ));
+    }
+    header.push_str(
+        "\nFocus solely on helping the user weigh trade-offs and reach a clear, concrete decision on this specific question. Keep responses crisp and actionable.",
+    );
+    sections.push(header);
+
+    if let Some(msg) = anchored_message {
+        let sender = if msg.sender_name.trim().is_empty() {
+            "Participant"
+        } else {
+            msg.sender_name.trim()
+        };
+        sections.push(format!(
+            "Originating message from main thread (by {}):\n\"\"\"\n{}\n\"\"\"",
+            sender,
+            msg.content.trim()
+        ));
+    }
+
+    sections.join("\n\n")
+}
+
+fn strip_markdown_inline(input: &str) -> String {
+    let mut s = input.to_string();
+    // Convert markdown links [label](url) -> label
+    while let Some(open_b) = s.find('[') {
+        if let Some(close_b_rel) = s[open_b + 1..].find("](") {
+            let close_b = open_b + 1 + close_b_rel;
+            if let Some(close_p_rel) = s[close_b + 2..].find(')') {
+                let close_p = close_b + 2 + close_p_rel;
+                let label = s[open_b + 1..close_b].to_string();
+                s.replace_range(open_b..=close_p, &label);
+                continue;
+            }
+        }
+        break;
+    }
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !matches!(c, '*' | '`' | '~' | '#'))
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn strip_bullet_prefix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    // Checkbox bullets: - [ ] or - [x] or * [ ]
+    for prefix in [
+        "- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] ", "- ", "* ", "• ", "+ ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return Some(rest.trim());
+        }
+    }
+    // Numbered list: 1. item or 1) item
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len > 0 && digit_len <= 3 {
+        let after_digits = &trimmed[digit_len..];
+        if let Some(rest) = after_digits
+            .strip_prefix(". ")
+            .or_else(|| after_digits.strip_prefix(") "))
+        {
+            return Some(rest.trim());
+        }
+    }
+    None
+}
+
+fn split_title_and_summary(raw_item: &str) -> (String, String) {
+    let item = raw_item.trim();
+    // 1. Bold-prefixed: **Title**: summary / **Title:** summary / **Title** — summary
+    if let Some(after_open) = item.strip_prefix("**") {
+        if let Some(close_idx) = after_open.find("**") {
+            let bold_part = &after_open[..close_idx];
+            let rest = after_open[close_idx + 2..].trim_start();
+            let title_clean = bold_part
+                .trim()
+                .trim_end_matches(|c: char| matches!(c, ':' | '—' | '–' | '-'))
+                .trim();
+            let summary_clean = rest
+                .trim_start_matches(|c: char| matches!(c, ':' | '—' | '–' | '-' | ' '))
+                .trim();
+            if !title_clean.is_empty() {
+                return (
+                    strip_markdown_inline(title_clean),
+                    strip_markdown_inline(summary_clean),
+                );
+            }
+        }
+    }
+
+    // 2. Dash/em-dash separators: " — ", " – ", " - "
+    for sep in [" — ", " – ", " - "] {
+        if let Some(idx) = item.find(sep) {
+            let left = item[..idx].trim();
+            let right = item[idx + sep.len()..].trim();
+            if !left.is_empty() && left.chars().count() <= 120 {
+                return (strip_markdown_inline(left), strip_markdown_inline(right));
+            }
+        }
+    }
+
+    // 3. Colon separator: "Title: summary" (avoid splitting URLs like https://)
+    if let Some(idx) = item.find(": ") {
+        let left = item[..idx].trim();
+        let right = item[idx + 2..].trim();
+        let lower_left = left.to_lowercase();
+        if !left.is_empty()
+            && left.chars().count() <= 120
+            && !lower_left.ends_with("http")
+            && !lower_left.ends_with("https")
+        {
+            return (strip_markdown_inline(left), strip_markdown_inline(right));
+        }
+    }
+
+    (strip_markdown_inline(item), String::new())
+}
+
+fn is_decision_section_heading(line: &str) -> Option<bool> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Markdown heading (# .. ######)
+    let is_md_heading = trimmed.starts_with('#')
+        && trimmed
+            .trim_start_matches('#')
+            .starts_with(|c: char| c.is_whitespace());
+    // Standalone bold heading line like **Open Decisions** or **Open Decisions:**
+    let is_bold_heading = trimmed.starts_with("**")
+        && trimmed.ends_with("**")
+        && trimmed.len() > 4
+        && !trimmed[2..trimmed.len() - 2].contains("**");
+
+    if !is_md_heading && !is_bold_heading {
+        return None;
+    }
+
+    let heading_text = strip_markdown_inline(trimmed)
+        .trim_end_matches(|c: char| matches!(c, ':' | '.' | '!' | '?'))
+        .trim()
+        .to_lowercase();
+
+    let matches_target = matches!(
+        heading_text.as_str(),
+        "decisions"
+            | "open decisions"
+            | "decisions needed"
+            | "open questions"
+            | "key decisions"
+    ) || heading_text.starts_with("open decisions ")
+        || heading_text.starts_with("decisions needed ")
+        || heading_text.starts_with("open questions ")
+        || heading_text.starts_with("key decisions ");
+
+    Some(matches_target)
+}
+
+fn push_extracted_decision(
+    out: &mut Vec<ExtractedDecision>,
+    seen: &mut HashSet<String>,
+    raw_title: &str,
+    raw_summary: &str,
+) {
+    if out.len() >= 10 {
+        return;
+    }
+    let cleaned_title = strip_markdown_inline(raw_title)
+        .trim_matches(|c: char| matches!(c, ':' | '-' | '—' | '–' | '•' | ' '))
+        .to_string();
+    if cleaned_title.chars().count() < 3 {
+        return;
+    }
+    let title: String = if cleaned_title.chars().count() > 140 {
+        cleaned_title.chars().take(139).collect::<String>() + "…"
+    } else {
+        cleaned_title
+    };
+    let norm = title.to_lowercase();
+    if !seen.insert(norm) {
+        return;
+    }
+    let cleaned_summary = strip_markdown_inline(raw_summary);
+    let summary: String = if cleaned_summary.chars().count() > 400 {
+        cleaned_summary.chars().take(399).collect::<String>() + "…"
+    } else {
+        cleaned_summary
+    };
+    out.push(ExtractedDecision { title, summary });
+}
+
+/// Extracts structured decisions from markdown content:
+/// 1. Fenced ```decisions JSON arrays (`[{"title": "...", "summary": "..."}]`)
+/// 2. Markdown sections headed `Decisions` / `Open Decisions` / `Decisions Needed` / `Open Questions` / `Key Decisions`
+/// 3. Explicit `- Decision: ...` / `- **Decision:** ...` lines
+/// Strips markdown syntax from titles, caps at 10, dedupes case-insensitively.
+pub fn extract_decisions_from_markdown(content: &str) -> Vec<ExtractedDecision> {
+    let mut out: Vec<ExtractedDecision> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    // 1. Fenced ```decisions JSON arrays
+    let needle = b"```decisions";
+    let mut cursor = 0usize;
+    while cursor < content.len() {
+        let Some(rel_idx) = find_ascii_ci(&content[cursor..], needle) else {
+            break;
+        };
+        let fence_start = cursor + rel_idx;
+        let after_tag = &content[fence_start + needle.len()..];
+        let valid_tag_boundary = after_tag
+            .chars()
+            .next()
+            .map(|c| c == '\n' || c == '\r' || c == ' ' || c == '\t')
+            .unwrap_or(false);
+        if !valid_tag_boundary {
+            cursor = fence_start + needle.len();
+            continue;
+        }
+        let Some(nl) = after_tag.find('\n') else {
+            break;
+        };
+        let json_region = &after_tag[nl + 1..];
+        let Some(close_idx) = json_region.find("```") else {
+            break;
+        };
+        let json_str = json_region[..close_idx].trim();
+        if let Ok(items) = serde_json::from_str::<Vec<ExtractedDecision>>(json_str) {
+            for item in items {
+                push_extracted_decision(&mut out, &mut seen, &item.title, &item.summary);
+            }
+        }
+        cursor = fence_start + needle.len() + nl + 1 + close_idx + 3;
+        if out.len() >= 10 {
+            return out;
+        }
+    }
+
+    // 2. Markdown sections & 3. Explicit "- Decision: ..." lines (outside code fences)
+    let mut in_code_fence = false;
+    let mut in_decisions_section = false;
+
+    for line in content.lines() {
+        if out.len() >= 10 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence {
+            continue;
+        }
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            in_decisions_section = false;
+            continue;
+        }
+
+        if let Some(matches_heading) = is_decision_section_heading(trimmed) {
+            in_decisions_section = matches_heading;
+            continue;
+        }
+
+        // Check explicit "- Decision: ..." / "- **Decision:** ..." / "Decision: ..." lines
+        let candidate_body = strip_bullet_prefix(trimmed).unwrap_or(trimmed);
+        let explicit_rest = {
+            let cleaned_prefix = candidate_body.trim_start_matches('*').trim_start();
+            if let Some(len) = match_prefix_ci(cleaned_prefix, "decision") {
+                let after_word = cleaned_prefix[len..].trim_start_matches('*').trim_start();
+                if let Some(rest) = after_word.strip_prefix(':') {
+                    Some(rest.trim_start_matches('*').trim())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(rest) = explicit_rest {
+            if !rest.is_empty() {
+                let (title, summary) = split_title_and_summary(rest);
+                push_extracted_decision(&mut out, &mut seen, &title, &summary);
+                continue;
+            }
+        }
+
+        if in_decisions_section {
+            if let Some(item_body) = strip_bullet_prefix(trimmed) {
+                if !item_body.is_empty() {
+                    let (title, summary) = split_title_and_summary(item_body);
+                    push_extracted_decision(&mut out, &mut seen, &title, &summary);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+/// Extracts a crisp 1-line task summary (up to ~140 chars) from the sentence/line
+/// mentioning `@target_bot_name` (or fallback to the first substantive line).
+pub fn extract_handoff_summary(content: &str, target_bot_name: &str) -> String {
+    let target_name = target_bot_name.trim();
+    let target_slug = slugify(target_name);
+
+    let mut mention_patterns: Vec<String> = Vec::new();
+    if !target_name.is_empty() {
+        mention_patterns.push(format!("@{}", target_name));
+    }
+    if !target_slug.is_empty()
+        && target_slug != "thread"
+        && !target_slug.eq_ignore_ascii_case(target_name)
+    {
+        mention_patterns.push(format!("@{}", target_slug));
+    }
+
+    let find_mention_in = |text: &str| -> Option<(usize, usize)> {
+        for pat in &mention_patterns {
+            let mut i = 0usize;
+            while i < text.len() {
+                let Some(ch) = text[i..].chars().next() else {
+                    break;
+                };
+                if ch == '@' {
+                    if let Some(len) = match_prefix_ci(&text[i..], pat) {
+                        if is_word_boundary(&text[i..], len) {
+                            return Some((i, len));
+                        }
+                    }
+                }
+                i += ch.len_utf8();
+            }
+        }
+        None
+    };
+
+    let mut in_code_fence = false;
+    let mut fallback_line: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || trimmed.is_empty() {
+            continue;
+        }
+
+        if find_mention_in(trimmed).is_some() {
+            // Try to isolate the specific sentence mentioning the bot if the line has multiple
+            let candidate_body = strip_bullet_prefix(trimmed).unwrap_or(trimmed);
+            let mut chosen = candidate_body.to_string();
+            for part in candidate_body.split(". ") {
+                if find_mention_in(part).is_some() {
+                    chosen = part.trim().to_string();
+                    break;
+                }
+            }
+
+            let cleaned = strip_markdown_inline(&chosen);
+            // If it starts directly with `@TargetBot`, strip that prefix + punctuation for a cleaner task line
+            let refined = if let Some((idx, len)) = find_mention_in(&cleaned) {
+                if idx == 0 {
+                    let after = cleaned[len..]
+                        .trim_start_matches(|c: char| {
+                            matches!(c, ':' | '—' | '–' | '-' | ',' | ' ')
+                        })
+                        .trim();
+                    if !after.is_empty() {
+                        after.to_string()
+                    } else {
+                        cleaned.clone()
+                    }
+                } else {
+                    cleaned.clone()
+                }
+            } else {
+                cleaned
+            };
+
+            if !refined.is_empty() {
+                return truncate_chars(&refined, 140);
+            }
+        }
+
+        if fallback_line.is_none()
+            && !trimmed.starts_with('#')
+            && trimmed != "---"
+            && trimmed != "***"
+        {
+            let body = strip_bullet_prefix(trimmed).unwrap_or(trimmed);
+            let cleaned = strip_markdown_inline(body);
+            if !cleaned.is_empty() {
+                fallback_line = Some(cleaned);
+            }
+        }
+    }
+
+    match fallback_line {
+        Some(line) => truncate_chars(&line, 140),
+        None => "Following up on this thread.".to_string(),
+    }
 }
 
 /// Resolves a participant token (bot id, exact name, slug, or alias) into a workspace bot id.
@@ -1105,6 +1558,9 @@ mod tests {
             parent_message_id: None,
             side_thread_count: 1,
             message_count: 2,
+            decision_id: None,
+            decision_count: 0,
+            open_decision_count: 0,
         };
         let msg = ThreadMessage {
             id: "tmsg-1".into(),
@@ -1125,6 +1581,8 @@ mod tests {
             created_at: String::new(),
             side_thread_id: None,
             side_thread_reply_count: 0,
+            decision_count: 0,
+            open_decision_count: 0,
         };
 
         let ctx = build_side_thread_context(&parent, Some(&msg));
@@ -1134,5 +1592,82 @@ mod tests {
         assert!(ctx.contains("Pre-launch QA and sign-off"));
         assert!(ctx.contains("Tech Lead"));
         assert!(ctx.contains("Full spec: migrate auth tokens to short-lived JWTs."));
+    }
+
+    #[test]
+    fn test_extract_decisions_from_markdown() {
+        let md = r#"
+Here is the rollout plan.
+
+```decisions
+[
+  {"title": "**Token TTL**", "summary": "15m vs 60m access token lifetime"},
+  {"title": "Refresh rotation", "summary": "Rotate refresh tokens on every use"}
+]
+```
+
+### Open Decisions
+- **Token TTL**: duplicate with different casing should be deduped
+- **Session storage** — Redis vs Postgres for active refresh sessions
+- [ ] Rollback strategy: feature flag or instant deploy revert
+
+### Other Notes
+- Not a decision item
+
+- **Decision:** Canary percentage — Start with 5% traffic before 100%
+- Decision: Observability alerts: Page on-call if 5xx > 1%
+"#;
+
+        let extracted = extract_decisions_from_markdown(md);
+        assert_eq!(extracted.len(), 6);
+        assert_eq!(extracted[0].title, "Token TTL");
+        assert_eq!(extracted[0].summary, "15m vs 60m access token lifetime");
+        assert_eq!(extracted[1].title, "Refresh rotation");
+        assert_eq!(extracted[2].title, "Session storage");
+        assert_eq!(
+            extracted[2].summary,
+            "Redis vs Postgres for active refresh sessions"
+        );
+        assert_eq!(extracted[3].title, "Rollback strategy");
+        assert_eq!(extracted[3].summary, "feature flag or instant deploy revert");
+        assert_eq!(extracted[4].title, "Canary percentage");
+        assert_eq!(extracted[4].summary, "Start with 5% traffic before 100%");
+        assert_eq!(extracted[5].title, "Observability alerts");
+        assert_eq!(extracted[5].summary, "Page on-call if 5xx > 1%");
+
+        // Cap at 10
+        let mut many = String::from("## Decisions Needed\n");
+        for i in 1..=15 {
+            many.push_str(&format!("{i}. **Decision Item {i}**: Details for item {i}\n"));
+        }
+        let capped = extract_decisions_from_markdown(&many);
+        assert_eq!(capped.len(), 10);
+        assert_eq!(capped[0].title, "Decision Item 1");
+        assert_eq!(capped[9].title, "Decision Item 10");
+    }
+
+    #[test]
+    fn test_extract_handoff_summary() {
+        let msg = "Architecture looks solid.\n\n@Builder: implement the OAuth2 callback route and add integration tests.\n\n@QA Reviewer — audit token expiry edge cases.";
+        let builder_summary = extract_handoff_summary(msg, "Builder");
+        assert_eq!(
+            builder_summary,
+            "implement the OAuth2 callback route and add integration tests."
+        );
+        let qa_summary = extract_handoff_summary(msg, "QA Reviewer");
+        assert_eq!(qa_summary, "audit token expiry edge cases.");
+
+        // Fallback to first substantive line when target bot is not explicitly mentioned
+        let fallback_msg = "### Plan\n\nShip the dark-mode palette fixes before Friday.\nMore details below.";
+        assert_eq!(
+            extract_handoff_summary(fallback_msg, "Researcher"),
+            "Ship the dark-mode palette fixes before Friday."
+        );
+
+        // Truncation at 140 chars
+        let long_msg = format!("@Builder: {}", "a".repeat(200));
+        let truncated = extract_handoff_summary(&long_msg, "Builder");
+        assert!(truncated.chars().count() <= 140);
+        assert!(truncated.ends_with('…'));
     }
 }
