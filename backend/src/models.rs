@@ -514,6 +514,12 @@ pub struct Thread {
     pub side_thread_count: i64,
     #[serde(default)]
     pub message_count: i64,
+    #[serde(default)]
+    pub decision_id: Option<String>,
+    #[serde(default)]
+    pub decision_count: i64,
+    #[serde(default)]
+    pub open_decision_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -538,6 +544,52 @@ pub struct ThreadMessage {
     pub side_thread_id: Option<String>,
     #[serde(default)]
     pub side_thread_reply_count: i64,
+    #[serde(default)]
+    pub decision_count: i64,
+    #[serde(default)]
+    pub open_decision_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadDecision {
+    pub id: String,
+    pub thread_id: String,
+    pub side_thread_id: Option<String>,
+    pub source_message_id: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub status: String, // "open" | "resolved"
+    pub resolution: String,
+    pub sub_thread_id: Option<String>,
+    #[serde(default)]
+    pub message_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateDecisionReq {
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    pub side_thread_id: Option<String>,
+    pub source_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UpdateDecisionReq {
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub status: Option<String>,
+    pub resolution: Option<String>,
+    pub post_to_main: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ExtractDecisionsReq {
+    pub message_id: Option<String>,
+    pub side_thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -671,6 +723,13 @@ pub enum ThreadStreamEvent {
     BotDone {
         message: ThreadMessage,
         thread: Thread,
+    },
+    MessageUpdated {
+        message: ThreadMessage,
+    },
+    DecisionsUpdated {
+        thread_id: String,
+        decisions: Vec<ThreadDecision>,
     },
     Error {
         bot_id: Option<String>,
