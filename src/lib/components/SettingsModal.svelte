@@ -31,7 +31,8 @@
     GLOBAL_PROVIDER_OPTIONS,
     buildQuickModelOptions,
     formatModelBadge,
-    getModelsForProvider
+    getModelsForProvider,
+    groupModelsForProvider
   } from '../models';
   import { store } from '../stores/app.svelte';
   import type { Bot, VaultEntry } from '../types';
@@ -370,10 +371,16 @@
     return Array.from(map.entries());
   });
   const antigravityLiveModels = $derived(store.providerModels?.antigravity?.models ?? []);
+  const antigravityGroupedModels = $derived(
+    groupModelsForProvider('antigravity', antigravityLiveModels)
+  );
   const globalProviderGroup = $derived(
     getModelsForProvider(store.settings.provider, store.providerModels)
   );
   const globalProviderModels = $derived(globalProviderGroup?.models ?? []);
+  const globalProviderGroupedModels = $derived(
+    groupModelsForProvider(store.settings.provider, globalProviderModels)
+  );
 
   function quickModelKey(provider: string | null | undefined, model: string | null | undefined): string {
     return `${provider ?? ''}::${model ?? ''}`;
@@ -1060,7 +1067,15 @@
                   {store.settings.antigravity_model}
                 </option>
               {/if}
-              {#if antigravityLiveModels.length > 0}
+              {#if antigravityGroupedModels}
+                {#each antigravityGroupedModels as grp (grp.label)}
+                  <optgroup label={grp.label}>
+                    {#each grp.models as m (m.id)}
+                      <option value={m.id}>{m.name}</option>
+                    {/each}
+                  </optgroup>
+                {/each}
+              {:else if antigravityLiveModels.length > 0}
                 {#each antigravityLiveModels as m (m.id)}
                   <option value={m.id}>{m.name}</option>
                 {/each}
@@ -1122,9 +1137,19 @@
                 {#if store.settings.model && !globalProviderModels.some((m) => m.id === store.settings.model)}
                   <option value={store.settings.model}>{store.settings.model} (custom)</option>
                 {/if}
-                {#each globalProviderModels as m (m.id)}
-                  <option value={m.id}>{m.name}</option>
-                {/each}
+                {#if globalProviderGroupedModels}
+                  {#each globalProviderGroupedModels as grp (grp.label)}
+                    <optgroup label={grp.label}>
+                      {#each grp.models as m (m.id)}
+                        <option value={m.id}>{m.name}</option>
+                      {/each}
+                    </optgroup>
+                  {/each}
+                {:else}
+                  {#each globalProviderModels as m (m.id)}
+                    <option value={m.id}>{m.name}</option>
+                  {/each}
+                {/if}
               </select>
             {:else}
               <input

@@ -7,6 +7,7 @@
     PERSONA_PRESETS,
     formatModelBadge,
     getModelsForProvider,
+    groupModelsForProvider,
     type PersonaPreset,
     type PersonaPresetId
   } from '../models';
@@ -44,6 +45,9 @@
     getModelsForProvider(provider, store.providerModels, store.settings.provider)
   );
   const availableModels = $derived(providerGroup?.models ?? []);
+  const groupedModels = $derived(
+    groupModelsForProvider(provider, availableModels, store.settings.provider)
+  );
   const modelInList = $derived(
     model.trim().length > 0 && availableModels.some((m) => m.id === model.trim())
   );
@@ -377,9 +381,19 @@
               <option value="">
                 {defaultModelHint ? `Default (${defaultModelHint})` : 'Provider default'}
               </option>
-              {#each availableModels as m (m.id)}
-                <option value={m.id}>{m.name}</option>
-              {/each}
+              {#if groupedModels}
+                {#each groupedModels as grp (grp.label)}
+                  <optgroup label={grp.label}>
+                    {#each grp.models as m (m.id)}
+                      <option value={m.id}>{m.name}</option>
+                    {/each}
+                  </optgroup>
+                {/each}
+              {:else}
+                {#each availableModels as m (m.id)}
+                  <option value={m.id}>{m.name}</option>
+                {/each}
+              {/if}
               <option value="__custom__">Custom model ID...</option>
             </select>
           </label>

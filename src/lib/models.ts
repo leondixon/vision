@@ -17,6 +17,11 @@ export interface QuickModelOption {
   group: string;
 }
 
+export interface ModelSelectGroup {
+  label: string;
+  models: ProviderModelOption[];
+}
+
 export type PersonaPresetId =
   | 'custom'
   | 'tech_lead'
@@ -135,6 +140,29 @@ export const PERSONA_PRESETS: PersonaPreset[] = [
   }
 ];
 
+export function isGeminiModel(model: Pick<ProviderModelOption, 'id' | 'name'>): boolean {
+  return /gemini/i.test(model.id) || /gemini/i.test(model.name);
+}
+
+export function groupModelsForProvider(
+  provider: string | null | undefined,
+  models: ProviderModelOption[],
+  globalProvider?: string | null
+): ModelSelectGroup[] | null {
+  const effectiveProvider = (provider || globalProvider || '').trim().toLowerCase();
+  if (effectiveProvider !== 'antigravity' || models.length === 0) return null;
+  const geminiModels = models.filter(isGeminiModel);
+  const otherModels = models.filter((m) => !isGeminiModel(m));
+  const groups: ModelSelectGroup[] = [];
+  if (geminiModels.length > 0) {
+    groups.push({ label: 'Gemini Models', models: geminiModels });
+  }
+  if (otherModels.length > 0) {
+    groups.push({ label: 'Other Models', models: otherModels });
+  }
+  return groups;
+}
+
 export function getModelsForProvider(
   provider: string | null | undefined,
   liveModels: IntegrationsModelsResponse | null,
@@ -156,12 +184,22 @@ export function buildQuickModelOptions(
   ];
 
   if (liveModels?.antigravity?.models?.length) {
-    for (const m of liveModels.antigravity.models) {
+    const geminiModels = liveModels.antigravity.models.filter(isGeminiModel);
+    const otherModels = liveModels.antigravity.models.filter((m) => !isGeminiModel(m));
+    for (const m of geminiModels) {
       out.push({
         provider: 'antigravity',
         model: m.id,
         label: m.name,
-        group: 'Antigravity (ACP)'
+        group: 'Antigravity · Gemini Models'
+      });
+    }
+    for (const m of otherModels) {
+      out.push({
+        provider: 'antigravity',
+        model: m.id,
+        label: m.name,
+        group: 'Antigravity · Other Models'
       });
     }
   } else {

@@ -28,7 +28,7 @@
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
   import { BOT_SHAPES, BOT_SWATCHES, getEffectiveSwatch } from '../colors';
-  import { PROVIDER_OPTIONS, formatModelBadge, getModelsForProvider } from '../models';
+  import { PROVIDER_OPTIONS, getModelsForProvider, groupModelsForProvider } from '../models';
   import type { Skill, VaultEntry } from '../types';
 
   let shareOpen = $state(false);
@@ -82,13 +82,13 @@
   const swatch = $derived(
     getEffectiveSwatch(bot?.color || '#a16b39', store.settings.accent)
   );
-  const assignedBadge = $derived(
-    bot ? formatModelBadge(bot, store.settings, store.providerModels) : null
-  );
   const providerGroup = $derived(
     getModelsForProvider(bot?.provider, store.providerModels, store.settings.provider)
   );
   const availableModels = $derived(providerGroup?.models ?? []);
+  const groupedModels = $derived(
+    groupModelsForProvider(bot?.provider, availableModels, store.settings.provider)
+  );
   const modelInList = $derived(
     Boolean(bot?.model && availableModels.some((m) => m.id === bot.model))
   );
@@ -489,10 +489,6 @@
           <Users size={13} />
           <span>Shared with team</span>
         {/if}
-        {#if assignedBadge}
-          <span class="dot-sep">·</span>
-          <span class="header-model-badge kind-{assignedBadge.kind}">{assignedBadge.label}</span>
-        {/if}
       </div>
 
       <div class="tabs">
@@ -661,9 +657,19 @@
                       ? `Default (${providerGroup.models.find((m) => m.id === providerGroup.current_model_id)?.name ?? providerGroup.current_model_id})`
                       : 'Provider default'}
                   </option>
-                  {#each availableModels as m (m.id)}
-                    <option value={m.id}>{m.name}</option>
-                  {/each}
+                  {#if groupedModels}
+                    {#each groupedModels as grp (grp.label)}
+                      <optgroup label={grp.label}>
+                        {#each grp.models as m (m.id)}
+                          <option value={m.id}>{m.name}</option>
+                        {/each}
+                      </optgroup>
+                    {/each}
+                  {:else}
+                    {#each availableModels as m (m.id)}
+                      <option value={m.id}>{m.name}</option>
+                    {/each}
+                  {/if}
                   <option value="__custom__">
                     {bot.model && !modelInList ? `Custom (${bot.model})` : 'Custom model ID...'}
                   </option>
@@ -1294,43 +1300,6 @@
     font-size: 13.5px;
     color: var(--text-secondary);
     flex-wrap: wrap;
-  }
-
-  .header-model-badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 9px;
-    border-radius: 999px;
-    font-size: 11.5px;
-    font-weight: 500;
-    background: var(--bg-surface-hover);
-    color: var(--text-secondary);
-  }
-
-  .header-model-badge.kind-anthropic,
-  .header-model-badge.kind-claude {
-    background: rgba(249, 103, 14, 0.14);
-    color: #fb923c;
-  }
-
-  .header-model-badge.kind-openai {
-    background: rgba(20, 195, 112, 0.14);
-    color: #3be08d;
-  }
-
-  .header-model-badge.kind-xai {
-    background: rgba(144, 90, 251, 0.16);
-    color: #b794f4;
-  }
-
-  .header-model-badge.kind-ollama {
-    background: rgba(19, 184, 163, 0.16);
-    color: #2dd4bf;
-  }
-
-  .header-model-badge.kind-agy {
-    background: rgba(24, 132, 252, 0.16);
-    color: #60a5fa;
   }
 
   .control-col {
