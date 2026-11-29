@@ -213,6 +213,22 @@ export interface Team {
   updated_at: string;
 }
 
+export interface ThreadDecision {
+  id: string;
+  thread_id: string;
+  side_thread_id: string | null;
+  source_message_id: string | null;
+  title: string;
+  summary: string;
+  status: 'open' | 'resolved' | string;
+  resolution: string;
+  sub_thread_id: string | null;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+  resolved_at: string | null;
+}
+
 export interface Thread {
   id: string;
   title: string;
@@ -223,6 +239,9 @@ export interface Thread {
   origin_message_id: string | null;
   parent_thread_id?: string | null;
   parent_message_id?: string | null;
+  decision_id?: string | null;
+  decision_count?: number;
+  open_decision_count?: number;
   side_thread_count?: number;
   message_count?: number;
   pinned: boolean;
@@ -253,6 +272,8 @@ export interface ThreadMessage {
   created_at: string;
   side_thread_id?: string | null;
   side_thread_reply_count?: number;
+  decision_count?: number;
+  open_decision_count?: number;
 }
 
 export interface LibraryResponse {

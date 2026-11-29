@@ -21,6 +21,7 @@ import type {
   TeachTaskResponse,
   Team,
   Thread,
+  ThreadDecision,
   ThreadMessage,
   UpdatesResponse,
   VaultEntry
@@ -338,6 +339,59 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ content })
       }
+    ),
+
+  listThreadDecisions: (threadId: string, sideThreadId?: string) =>
+    jsonFetch<ThreadDecision[]>(
+      sideThreadId
+        ? `/api/threads/${threadId}/decisions?side_thread_id=${encodeURIComponent(sideThreadId)}`
+        : `/api/threads/${threadId}/decisions`
+    ),
+  createThreadDecision: (
+    threadId: string,
+    body: {
+      title: string;
+      summary?: string;
+      side_thread_id?: string | null;
+      source_message_id?: string | null;
+    }
+  ) =>
+    jsonFetch<ThreadDecision>(`/api/threads/${threadId}/decisions`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  extractThreadDecisions: (
+    threadId: string,
+    body: { message_id?: string | null; side_thread_id?: string | null }
+  ) =>
+    jsonFetch<ThreadDecision[]>(`/api/threads/${threadId}/decisions/extract`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  updateDecision: (
+    decisionId: string,
+    body: {
+      title?: string;
+      summary?: string;
+      status?: 'open' | 'resolved';
+      resolution?: string;
+      post_to_main?: boolean;
+    }
+  ) =>
+    jsonFetch<{
+      decision: ThreadDecision;
+      main_message: ThreadMessage | null;
+      parent_thread: Thread | null;
+    }>(`/api/decisions/${decisionId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body)
+    }),
+  deleteDecision: (decisionId: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/decisions/${decisionId}`, { method: 'DELETE' }),
+  openDecisionSubChat: (decisionId: string) =>
+    jsonFetch<{ decision: ThreadDecision; thread: Thread; messages: ThreadMessage[] }>(
+      `/api/decisions/${decisionId}/sub-chat`,
+      { method: 'POST' }
     ),
 
   search: (q: string) => jsonFetch<SearchResults>(`/api/search?q=${encodeURIComponent(q)}`),

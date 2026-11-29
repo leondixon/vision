@@ -4,6 +4,9 @@
     ChevronDown,
     ChevronUp,
     CheckCircle2,
+    CircleDot,
+    ArrowLeft,
+    RotateCcw,
     X,
     Plus,
     Smile,
@@ -22,6 +25,8 @@
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import ThreadComposer from './ThreadComposer.svelte';
+  import DecisionsPanel from './DecisionsPanel.svelte';
+  import HandoffCard from './HandoffCard.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
   import {
@@ -41,6 +46,8 @@
 
   let decisionOpen = $state(false);
   let decisionDraft = $state('');
+  let resolutionDraft = $state('');
+  let resolvingBusy = $state(false);
 
   let editingTitle = $state(false);
   let titleDraft = $state('');
@@ -52,17 +59,40 @@
   let msgMenu = $state<{ msg: ThreadMessage; x: number; y: number } | null>(null);
   let dragOver = $state(false);
   let isNearBottom = $state(true);
-  let lastSideId: string | null = null;
+  let lastPaneId: string | null = null;
 
   const quickEmojis = ['👍', '🔥', '✅', '👀', '🎉'];
 
   const sideThread = $derived(store.activeSideThread);
+  const decisionThread = $derived(store.activeDecisionThread);
+  const activeDecision = $derived(store.activeDecision);
+  const isDecisionMode = $derived(decisionThread !== null && activeDecision !== null);
+  const activePaneThread = $derived(isDecisionMode ? decisionThread : sideThread);
+  const activeMessages = $derived(isDecisionMode ? store.decisionMessages : store.sideThreadMessages);
+  const activeThinkingBot = $derived(
+    isDecisionMode ? store.activeDecisionThinkingBot : store.activeSideThreadThinkingBot
+  );
+  const activeStreamingText = $derived(
+    isDecisionMode ? store.activeDecisionStreamingText : store.activeSideThreadStreamingText
+  );
   const parentThread = $derived(store.activeThread);
   const knownBotNames = $derived(store.bots.map((b) => b.name));
   const isStreaming = $derived(
-    sideThread !== null &&
-      (store.isThreadStreaming(sideThread.id) || store.activeSideThreadThinkingBot !== null)
+    activePaneThread !== null &&
+      (store.isThreadStreaming(activePaneThread.id) || activeThinkingBot !== null)
   );
+
+  const sideDecisions = $derived.by(() => {
+    if (!sideThread) return [];
+    const bySide = store.threadDecisions.filter((d) => d.side_thread_id === sideThread.id);
+    if (bySide.length > 0) return bySide;
+    if (sideThread.parent_message_id) {
+      return store.threadDecisions.filter(
+        (d) => d.source_message_id === sideThread.parent_message_id
+      );
+    }
+    return [];
+  });
 
   const anchoredMessage = $derived.by(() => {
     const parentMsgId = sideThread?.parent_message_id;
@@ -71,16 +101,17 @@
   });
 
   $effect(() => {
-    const id = sideThread?.id ?? null;
+    const id = activePaneThread?.id ?? null;
     titleDraft = sideThread?.title ?? '';
     editingTitle = false;
-    if (id !== lastSideId) {
-      lastSideId = id;
+    if (id !== lastPaneId) {
+      lastPaneId = id;
       editingMsgId = null;
       switcherOpen = false;
       creatingNew = false;
       decisionOpen = false;
       decisionDraft = '';
+      resolutionDraft = activeDecision?.resolution ?? '';
       anchorCollapsed = false;
       isNearBottom = true;
       if (scrollEl) {
@@ -107,9 +138,9 @@
   }
 
   $effect(() => {
-    void store.sideThreadMessages.length;
-    void store.activeSideThreadStreamingText;
-    void store.activeSideThreadThinkingBot;
+    void activeMessages.length;
+    void activeStreamingText;
+    void activeThinkingBot;
     if (scrollEl && isNearBottom) {
       requestAnimationFrame(() => {
         if (scrollEl && isNearBottom) {
@@ -148,8 +179,8 @@
 
   function isCompactWithPrev(idx: number): boolean {
     if (idx === 0) return false;
-    const prev = store.sideThreadMessages[idx - 1];
-    const curr = store.sideThreadMessages[idx];
+    const prev = activeMessages[idx - 1];
+    const curr = activeMessages[idx];
     if (!prev || !curr) return false;
     if (curr.sender_type === 'system' || prev.sender_type === 'system') return false;
     if (curr.reply_to_id) return false;
@@ -162,8 +193,8 @@
 
   function shouldShowDaySep(idx: number): boolean {
     if (idx === 0) return true;
-    const prev = store.sideThreadMessages[idx - 1];
-    const curr = store.sideThreadMessages[idx];
+    const prev = activeMessages[idx - 1];
+    const curr = activeMessages[idx];
     const d1 = new Date(prev.created_at);
     const d2 = new Date(curr.created_at);
     return (
@@ -175,7 +206,7 @@
 
   function findReplySource(replyId: string | null): ThreadMessage | null {
     if (!replyId) return null;
-    return store.sideThreadMessages.find((m) => m.id === replyId) ?? null;
+    return activeMessages.find((m) => m.id === replyId) ?? null;
   }
 
   function openMsgMenu(x: number, y: number, msg: ThreadMessage) {
@@ -198,7 +229,39 @@
     const trimmed = editingMsgDraft.trim();
     editingMsgId = null;
     if (trimmed && trimmed !== msg.content) {
-      await store.editSideThreadMessage(msg.id, trimmed);
+      if (isDecisionMode) {
+        await store.editDecisionMessage(msg.id, trimmed);
+      } else {
+        await store.editSideThreadMessage(msg.id, trimmed);
+      }
+    }
+  }
+
+  async function submitResolveDecision() {
+    if (!activeDecision || resolvingBusy) return;
+    resolvingBusy = true;
+    try {
+      await store.resolveDecision(activeDecision.id, resolutionDraft.trim() || 'Resolved');
+    } finally {
+      resolvingBusy = false;
+    }
+  }
+
+  async function handleReopenDecision() {
+    if (!activeDecision || resolvingBusy) return;
+    resolvingBusy = true;
+    try {
+      await store.reopenDecision(activeDecision.id);
+    } finally {
+      resolvingBusy = false;
+    }
+  }
+
+  function jumpToPaneMessage(msgId: string) {
+    if (!scrollEl || !msgId) return;
+    const el = scrollEl.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(msgId)}"]`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   }
 
@@ -262,7 +325,10 @@
     e.preventDefault();
     dragOver = false;
     if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
-      await store.uploadDroppedFiles(e.dataTransfer.files, 'side-thread');
+      await store.uploadDroppedFiles(
+        e.dataTransfer.files,
+        isDecisionMode ? 'decision' : 'side-thread'
+      );
     }
   }
 </script>
@@ -274,11 +340,11 @@
   }}
 />
 
-{#if sideThread}
+{#if activePaneThread}
   <aside
     class="side-pane"
     role="region"
-    aria-label="Side Thread"
+    aria-label={isDecisionMode ? 'Decision Sub-Chat' : 'Side Thread'}
     ondragover={handleDragOver}
     ondragleave={handleDragLeave}
     ondrop={handleDrop}
@@ -292,6 +358,97 @@
       </div>
     {/if}
 
+    {#if isDecisionMode && activeDecision && decisionThread}
+      {@const isDecResolved = activeDecision.status === 'resolved'}
+      <!-- Decision Sub-Chat Header -->
+      <header class="side-header decision-header">
+        <div class="decision-breadcrumb-row">
+          <button
+            type="button"
+            class="back-breadcrumb-btn"
+            onclick={() => store.closeDecisionSubChat()}
+          >
+            <ArrowLeft size={13} />
+            <span>{sideThread ? 'Back to Side Thread' : 'Close'}</span>
+          </button>
+
+          <button
+            type="button"
+            class="side-close-btn"
+            onclick={() => store.closeDecisionSubChat()}
+            title="Close decision sub-chat"
+            aria-label="Close decision sub-chat"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div class="decision-title-row">
+          <span class="decision-status-icon" aria-hidden="true">
+            {#if isDecResolved}
+              <CheckCircle2 size={16} color="#22c55e" />
+            {:else}
+              <CircleDot size={16} color="#f59e0b" />
+            {/if}
+          </span>
+          <h3 class="decision-heading">{activeDecision.title}</h3>
+          <span class="decision-state-pill" class:is-resolved={isDecResolved}>
+            {isDecResolved ? 'Resolved' : 'Open'}
+          </span>
+        </div>
+
+        {#if activeDecision.summary}
+          <p class="decision-summary-line">{activeDecision.summary}</p>
+        {/if}
+
+        {#if isDecResolved}
+          <div class="resolution-banner">
+            <div class="resolution-banner-body">
+              <div class="resolution-banner-head">
+                <CheckCircle2 size={13} color="#22c55e" />
+                <span>Resolution</span>
+              </div>
+              <p class="resolution-banner-text">
+                {activeDecision.resolution || 'Marked as resolved.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              class="reopen-decision-btn"
+              disabled={resolvingBusy}
+              onclick={handleReopenDecision}
+            >
+              <RotateCcw size={12} />
+              <span>Reopen decision</span>
+            </button>
+          </div>
+        {:else}
+          <form
+            class="resolve-bar"
+            onsubmit={(e) => {
+              e.preventDefault();
+              submitResolveDecision();
+            }}
+          >
+            <input
+              type="text"
+              class="resolve-input selectable"
+              placeholder="Record final decision / resolution…"
+              bind:value={resolutionDraft}
+              disabled={resolvingBusy}
+            />
+            <button
+              type="submit"
+              class="mark-resolved-btn"
+              disabled={resolvingBusy}
+            >
+              <CheckCircle2 size={13} />
+              <span>{resolvingBusy ? 'Saving…' : 'Mark Resolved'}</span>
+            </button>
+          </form>
+        {/if}
+      </header>
+    {:else if sideThread}
     <!-- Header -->
     <header class="side-header">
       <div class="side-header-top">
@@ -502,6 +659,31 @@
       </div>
     {/if}
 
+    <!-- Pinned Decisions Breakdown for this Side Thread -->
+    <div class="side-decisions-wrap">
+      <DecisionsPanel
+        decisions={sideDecisions}
+        mode="side"
+        activeDecisionId={store.activeDecisionId}
+        onSelectDecision={(d) => store.openDecisionSubChat(d.id)}
+        onCreateDecision={async (title, summary) => {
+          await store.createDecision(
+            title,
+            summary,
+            sideThread.id,
+            sideThread.parent_message_id ?? null
+          );
+        }}
+        onToggleResolve={(d) => {
+          if (d.status === 'resolved') {
+            store.reopenDecision(d.id);
+          } else {
+            store.resolveDecision(d.id, d.resolution || 'Resolved');
+          }
+        }}
+      />
+    </div>
+
     <!-- Anchored Message Full-Content Card -->
     {#if anchoredMessage}
       {@const anchorBadge =
@@ -550,22 +732,27 @@
         {/if}
       </div>
     {/if}
+    {/if}
 
-    <!-- Side Thread Message Stream -->
+    <!-- Side Thread / Decision Sub-Chat Message Stream -->
     <div class="side-scroll" bind:this={scrollEl} onscroll={handleScroll}>
       <div class="side-stream">
-        {#if store.sideThreadMessages.length === 0 && !isStreaming}
+        {#if activeMessages.length === 0 && !isStreaming}
           <div class="empty-side">
             <div class="empty-ico"><MessageSquare size={20} /></div>
             <p>
-              {anchoredMessage
-                ? 'Discuss, refine, or ask bots about this message without cluttering the main thread.'
-                : 'Start a focused discussion here, then post your decision back to the main thread.'}
+              {#if isDecisionMode}
+                Discuss options and align on this decision with your bots, then mark it resolved above.
+              {:else if anchoredMessage}
+                Discuss, refine, or ask bots about this message without cluttering the main thread.
+              {:else}
+                Start a focused discussion here, then post your decision back to the main thread.
+              {/if}
             </p>
           </div>
         {/if}
 
-        {#each store.sideThreadMessages as msg, idx (msg.id)}
+        {#each activeMessages as msg, idx (msg.id)}
           {#if shouldShowDaySep(idx)}
             <div class="day-divider">
               <span>{formatMessageTimestamp(msg.created_at)}</span>
@@ -573,9 +760,19 @@
           {/if}
 
           {#if msg.sender_type === 'system'}
-            <div class="system-row">
-              <span class="system-pill">{msg.content}</span>
-            </div>
+            {#if msg.metadata?.kind === 'handoff_pickup'}
+              <div class="system-card-row" data-msg-id={msg.id}>
+                <HandoffCard
+                  metadata={msg.metadata}
+                  fallbackText={msg.content}
+                  onJumpToSource={jumpToPaneMessage}
+                />
+              </div>
+            {:else}
+              <div class="system-row" data-msg-id={msg.id}>
+                <span class="system-pill">{msg.content}</span>
+              </div>
+            {/if}
           {:else}
             {@const compact = isCompactWithPrev(idx)}
             {@const replySource = findReplySource(msg.reply_to_id)}
@@ -587,6 +784,7 @@
             <div
               class="slack-row"
               class:compact
+              data-msg-id={msg.id}
               oncontextmenu={(e) => {
                 e.preventDefault();
                 openMsgMenu(e.clientX, e.clientY, msg);
@@ -651,6 +849,14 @@
                       <button class="btn-primary" onclick={() => saveEditMsg(msg)}>Save</button>
                     </div>
                   </div>
+                {:else if msg.metadata?.kind === 'handoff_pickup'}
+                  <div class="card-msg-wrap">
+                    <HandoffCard
+                      metadata={msg.metadata}
+                      fallbackText={msg.content}
+                      onJumpToSource={jumpToPaneMessage}
+                    />
+                  </div>
                 {:else if msg.content}
                   <!-- svelte-ignore a11y_click_events_have_key_events -->
                   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -690,7 +896,11 @@
                     {#each msg.reactions as r}
                       <button
                         class="reaction-pill"
-                        onclick={() => store.toggleSideThreadReaction(msg.id, r.emoji)}
+                        onclick={() =>
+                          isDecisionMode
+                            ? store.toggleDecisionReaction(msg.id, r.emoji)
+                            : store.toggleSideThreadReaction(msg.id, r.emoji)
+                        }
                       >
                         <span>{r.emoji}</span>
                         {#if r.count > 1}
@@ -718,7 +928,10 @@
                 <button
                   class="tb-btn"
                   title="Reply"
-                  onclick={() => (store.sideThreadReplyTo = msg)}
+                  onclick={() => {
+                    if (isDecisionMode) store.decisionReplyTo = msg;
+                    else store.sideThreadReplyTo = msg;
+                  }}
                 >
                   <Reply size={13} />
                 </button>
@@ -727,7 +940,11 @@
                     class="tb-btn"
                     title="Regenerate"
                     disabled={isStreaming}
-                    onclick={() => store.regenerateSideThreadMessage(msg.id)}
+                    onclick={() =>
+                      isDecisionMode
+                        ? store.regenerateDecisionMessage(msg.id)
+                        : store.regenerateSideThreadMessage(msg.id)
+                    }
                   >
                     <RefreshCw size={13} />
                   </button>
@@ -759,8 +976,8 @@
         {/each}
 
         <!-- Live per-bot typing / streaming indicator -->
-        {#if store.activeSideThreadThinkingBot}
-          {@const tb = store.activeSideThreadThinkingBot}
+        {#if activeThinkingBot}
+          {@const tb = activeThinkingBot}
           {@const tbBadge = getBotModelBadge(tb.bot_id, tb.bot_provider)}
           <div class="slack-row streaming-row">
             <div class="gutter">
@@ -775,18 +992,18 @@
                 <span class="typing-label">thinking…</span>
                 <button
                   class="stop-stream-pill"
-                  onclick={() => store.stopStreaming(sideThread.id)}
+                  onclick={() => store.stopStreaming(activePaneThread.id)}
                   title="Stop generating"
                 >
                   <Square size={9} fill="currentColor" />
                   <span>Stop</span>
                 </button>
               </div>
-              {#if store.activeSideThreadStreamingText}
+              {#if activeStreamingText}
                 <!-- svelte-ignore a11y_click_events_have_key_events -->
                 <!-- svelte-ignore a11y_no_static_element_interactions -->
                 <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
-                  {@html renderThreadMarkdown(store.activeSideThreadStreamingText, knownBotNames)}
+                  {@html renderThreadMarkdown(activeStreamingText, knownBotNames)}
                 </div>
               {:else}
                 <div class="typing-dots">
@@ -800,7 +1017,7 @@
             <span class="typing-label">Responding…</span>
             <button
               class="stop-stream-pill"
-              onclick={() => store.stopStreaming(sideThread.id)}
+              onclick={() => store.stopStreaming(activePaneThread.id)}
               title="Stop generating"
             >
               <Square size={9} fill="currentColor" />
@@ -811,7 +1028,7 @@
       </div>
     </div>
 
-    {#if !isNearBottom && store.sideThreadMessages.length > 0}
+    {#if !isNearBottom && activeMessages.length > 0}
       <button
         class="scroll-bottom-btn"
         onclick={() => scrollToBottom(true)}
@@ -823,7 +1040,7 @@
       </button>
     {/if}
 
-    <ThreadComposer thread={sideThread} mode="side" />
+    <ThreadComposer thread={activePaneThread} mode={isDecisionMode ? 'decision' : 'side'} />
   </aside>
 {/if}
 
@@ -845,7 +1062,8 @@
           onclick={() => {
             const target = m;
             msgMenu = null;
-            store.toggleSideThreadReaction(target.id, em);
+            if (isDecisionMode) store.toggleDecisionReaction(target.id, em);
+            else store.toggleSideThreadReaction(target.id, em);
           }}
         >
           {em}
@@ -858,7 +1076,8 @@
       onclick={() => {
         const target = m;
         msgMenu = null;
-        store.sideThreadReplyTo = target;
+        if (isDecisionMode) store.decisionReplyTo = target;
+        else store.sideThreadReplyTo = target;
       }}
     >
       <Reply size={14} />
@@ -871,7 +1090,8 @@
         onclick={() => {
           const target = m;
           msgMenu = null;
-          store.regenerateSideThreadMessage(target.id);
+          if (isDecisionMode) store.regenerateDecisionMessage(target.id);
+          else store.regenerateSideThreadMessage(target.id);
         }}
       >
         <RefreshCw size={14} />
@@ -899,7 +1119,8 @@
       onclick={() => {
         const target = m;
         msgMenu = null;
-        store.deleteSideThreadMessage(target.id);
+        if (isDecisionMode) store.deleteDecisionMessage(target.id);
+        else store.deleteSideThreadMessage(target.id);
       }}
     >
       <Trash2 size={14} />
@@ -1899,5 +2120,210 @@
 
   .ctx-item.danger:hover {
     background: rgba(239, 68, 68, 0.12);
+  }
+
+  /* Side Decisions Panel Wrapper */
+  .side-decisions-wrap {
+    padding: 8px 12px 6px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-chat);
+    flex-shrink: 0;
+  }
+
+  .card-msg-wrap {
+    margin-top: 4px;
+  }
+
+  .system-card-row {
+    padding: 5px 0;
+  }
+
+  /* Decision Sub-Chat Header & Resolution Controls */
+  .decision-header {
+    gap: 8px;
+  }
+
+  .decision-breadcrumb-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .back-breadcrumb-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    margin-left: -4px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent-color);
+    background: transparent;
+    transition: background-color 0.12s ease;
+  }
+
+  .back-breadcrumb-btn:hover {
+    background: var(--accent-soft);
+  }
+
+  .decision-title-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+  }
+
+  .decision-status-icon {
+    display: inline-flex;
+    align-items: center;
+    margin-top: 2px;
+    flex-shrink: 0;
+  }
+
+  .decision-heading {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-strong);
+    line-height: 1.35;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .decision-state-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    flex-shrink: 0;
+  }
+
+  .decision-state-pill.is-resolved {
+    color: #22c55e;
+    background: rgba(34, 197, 94, 0.14);
+    border-color: rgba(34, 197, 94, 0.32);
+  }
+
+  .decision-summary-line {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.42;
+    color: var(--text-secondary);
+  }
+
+  .resolution-banner {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 11px;
+    border-radius: 10px;
+    background: rgba(34, 197, 94, 0.09);
+    border: 1px solid rgba(34, 197, 94, 0.3);
+  }
+
+  .resolution-banner-body {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .resolution-banner-head {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #22c55e;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .resolution-banner-text {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.42;
+    color: var(--text-primary);
+  }
+
+  .reopen-decision-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-composer);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .reopen-decision-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .resolve-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .resolve-input {
+    flex: 1;
+    min-width: 0;
+    padding: 6px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-composer);
+    color: var(--text-primary);
+    font-size: 12px;
+    outline: none;
+  }
+
+  .resolve-input:focus {
+    border-color: #22c55e;
+  }
+
+  .resolve-input::placeholder {
+    color: var(--text-muted);
+  }
+
+  .mark-resolved-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(34, 197, 94, 0.4);
+    background: rgba(34, 197, 94, 0.16);
+    color: #22c55e;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .mark-resolved-btn:hover:not(:disabled) {
+    background: rgba(34, 197, 94, 0.25);
+    border-color: #22c55e;
+  }
+
+  .mark-resolved-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 </style>

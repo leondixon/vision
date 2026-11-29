@@ -8,7 +8,7 @@
 
   interface Props {
     thread?: Thread | null;
-    mode?: 'main' | 'side';
+    mode?: 'main' | 'side' | 'decision';
   }
 
   let { thread: threadProp = undefined, mode = 'main' }: Props = $props();
@@ -37,21 +37,41 @@
   let loadedDraftKey: string | null = null;
 
   const isSide = $derived(mode === 'side');
+  const isDecision = $derived(mode === 'decision');
+  const isCompactPane = $derived(isSide || isDecision);
   const thread = $derived(
-    isSide ? (threadProp ?? store.activeSideThread) : (threadProp ?? store.activeThread)
+    isDecision
+      ? (threadProp ?? store.activeDecisionThread)
+      : isSide
+        ? (threadProp ?? store.activeSideThread)
+        : (threadProp ?? store.activeThread)
   );
-  const replyTo = $derived(isSide ? store.sideThreadReplyTo : store.threadReplyTo);
+  const replyTo = $derived(
+    isDecision
+      ? store.decisionReplyTo
+      : isSide
+        ? store.sideThreadReplyTo
+        : store.threadReplyTo
+  );
   const pendingAttachments = $derived(
-    isSide ? store.sideThreadPendingAttachments : store.threadPendingAttachments
+    isDecision
+      ? store.decisionPendingAttachments
+      : isSide
+        ? store.sideThreadPendingAttachments
+        : store.threadPendingAttachments
   );
   const thinkingBot = $derived(
-    isSide ? store.activeSideThreadThinkingBot : store.activeThreadThinkingBot
+    isDecision
+      ? store.activeDecisionThinkingBot
+      : isSide
+        ? store.activeSideThreadThinkingBot
+        : store.activeThreadThinkingBot
   );
   const isBusy = $derived(
     thread !== null && (store.isThreadStreaming(thread.id) || thinkingBot !== null)
   );
   const hasContent = $derived(text.trim().length > 0 || pendingAttachments.length > 0);
-  const draftPrefix = $derived(isSide ? 'side-thread' : 'thread');
+  const draftPrefix = $derived(isDecision ? 'decision' : isSide ? 'side-thread' : 'thread');
 
   // Restore per-thread draft when active thread changes
   $effect(() => {
@@ -334,9 +354,11 @@
     if (count > 0 && count !== lastDictationTrigger) {
       lastDictationTrigger = count;
       if (store.activeView === 'thread') {
-        const shouldHandle = isSide
-          ? store.activeSideThreadId !== null
-          : store.activeSideThreadId === null;
+        const shouldHandle = isDecision
+          ? store.activeDecisionThread !== null
+          : isSide
+            ? store.activeSideThreadId !== null && store.activeDecisionThread === null
+            : store.activeSideThreadId === null && store.activeDecisionThread === null;
         if (shouldHandle) {
           untrack(() => toggleDictation());
         }
@@ -360,7 +382,9 @@
     mentionQuery = null;
     mentionStart = -1;
     if (textareaEl) textareaEl.style.height = 'auto';
-    if (isSide) {
+    if (isDecision) {
+      await store.sendDecisionMessage(payload, targetBotIds);
+    } else if (isSide) {
       await store.sendSideThreadMessage(payload, targetBotIds);
     } else {
       await store.sendThreadMessage(payload, targetBotIds);
@@ -378,7 +402,10 @@
     const files = e.clipboardData?.files;
     if (files && files.length > 0) {
       e.preventDefault();
-      store.uploadDroppedFiles(files, isSide ? 'side-thread' : 'thread');
+      store.uploadDroppedFiles(
+        files,
+        isDecision ? 'decision' : isSide ? 'side-thread' : 'thread'
+      );
     }
   }
 
@@ -422,7 +449,7 @@
   }
 </script>
 
-<div class="thread-composer-outer" class:side-mode={isSide}>
+<div class="thread-composer-outer" class:side-mode={isCompactPane}>
   {#if mentionQuery !== null && filteredCandidates.length > 0}
     <div class="mention-popover" role="listbox">
       <div class="mp-header">Mention a bot</div>
@@ -459,7 +486,8 @@
       <button
         class="reply-close"
         onclick={() => {
-          if (isSide) store.sideThreadReplyTo = null;
+          if (isDecision) store.decisionReplyTo = null;
+          else if (isSide) store.sideThreadReplyTo = null;
           else store.threadReplyTo = null;
         }}
         aria-label="Cancel reply"
@@ -482,9 +510,11 @@
           <button
             class="att-remove"
             onclick={() =>
-              isSide
-                ? store.removeSideThreadPendingAttachment(att)
-                : store.removePendingAttachment(att, 'thread')
+              isDecision
+                ? store.removeDecisionPendingAttachment(att)
+                : isSide
+                  ? store.removeSideThreadPendingAttachment(att)
+                  : store.removePendingAttachment(att, 'thread')
             }
             aria-label="Remove attachment"
           >
@@ -518,7 +548,11 @@
       class="composer-circle"
       title="Attach files"
       onclick={() =>
-        isSide ? store.addSideThreadFilesFromDialog() : store.addThreadFilesFromDialog()
+        isDecision
+          ? store.addDecisionFilesFromDialog()
+          : isSide
+            ? store.addSideThreadFilesFromDialog()
+            : store.addThreadFilesFromDialog()
       }
     >
       <Paperclip size={16} strokeWidth={1.9} />
@@ -529,11 +563,13 @@
       bind:value={text}
       class="composer-input selectable"
       rows="1"
-      placeholder={isSide
-        ? 'Reply in side thread — type @ to tag a bot'
-        : thread
-          ? `Message #${thread.slug} — type @ to tag a bot`
-          : 'Message thread'}
+      placeholder={isDecision
+        ? 'Discuss this decision — type @ to tag a bot'
+        : isSide
+          ? 'Reply in side thread — type @ to tag a bot'
+          : thread
+            ? `Message #${thread.slug} — type @ to tag a bot`
+            : 'Message thread'}
       spellcheck={store.settings.spellcheck}
       oninput={() => {
         autoResize();

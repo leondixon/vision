@@ -25,14 +25,17 @@
     Square,
     GitBranch,
     ChevronDown,
-    ChevronUp,
     MessageSquare
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import ThreadComposer from './ThreadComposer.svelte';
   import SideThreadPane from './SideThreadPane.svelte';
+  import MessageSummaryCard from './MessageSummaryCard.svelte';
+  import HandoffCard from './HandoffCard.svelte';
+  import DecisionsPanel from './DecisionsPanel.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
+  import { isLargeMessage } from '../messageSummary';
   import {
     formatClockTime,
     formatMessageTimestamp,
@@ -50,6 +53,8 @@
   let newSideTopic = $state('');
   let creatingSideBusy = $state(false);
   let expandedMsgIds = $state<Record<string, boolean>>({});
+  let decisionsPanelOpen = $state(false);
+  let decisionsPanelDismissed = $state(false);
   let msgMenu = $state<{ msg: ThreadMessage; x: number; y: number } | null>(null);
   let topicDraft = $state('');
   let editingTopic = $state(false);
@@ -82,6 +87,16 @@
     store.teams.filter((t) => t.members.some((m) => !participantIdSet.has(m.bot_id)))
   );
 
+  const openDecisionsCount = $derived(
+    store.threadDecisions.filter((d) => d.status !== 'resolved').length
+  );
+  const resolvedDecisionsCount = $derived(
+    store.threadDecisions.filter((d) => d.status === 'resolved').length
+  );
+  const showDecisionsPanel = $derived(
+    (store.threadDecisions.length > 0 && !decisionsPanelDismissed) || decisionsPanelOpen
+  );
+
   // Sync drafts & scroll state when active thread changes
   $effect(() => {
     const id = thread?.id ?? null;
@@ -97,6 +112,8 @@
       sideThreadsOpen = false;
       creatingSideThread = false;
       expandedMsgIds = {};
+      decisionsPanelOpen = false;
+      decisionsPanelDismissed = false;
       if (scrollEl && !store.highlightMessageId) {
         requestAnimationFrame(() => {
           if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -213,21 +230,36 @@
     };
   }
 
-  function isLongMessage(content: string): boolean {
-    if (!content) return false;
-    return content.length > 480 || content.split('\n').length > 10;
-  }
-
   function toggleExpandMsg(msgId: string) {
     expandedMsgIds = { ...expandedMsgIds, [msgId]: !expandedMsgIds[msgId] };
   }
 
-  function handleLongCardClick(e: MouseEvent, msg: ThreadMessage) {
-    const target = e.target as HTMLElement | null;
-    if (target?.closest('a, button, .code-copy-btn, img')) return;
-    const sel = window.getSelection()?.toString().trim();
-    if (sel) return;
-    store.openSideThreadForMessage(msg);
+  function toggleDecisionsPanel() {
+    if (showDecisionsPanel) {
+      decisionsPanelOpen = false;
+      if (store.threadDecisions.length > 0) {
+        decisionsPanelDismissed = true;
+      }
+    } else {
+      decisionsPanelDismissed = false;
+      decisionsPanelOpen = true;
+    }
+  }
+
+  function jumpToLocalMessage(msgId: string) {
+    if (!scrollEl || !msgId) return;
+    store.highlightMessageId = msgId;
+    requestAnimationFrame(() => {
+      const el = scrollEl?.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(msgId)}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+    setTimeout(() => {
+      if (store.highlightMessageId === msgId) {
+        store.highlightMessageId = null;
+      }
+    }, 2400);
   }
 
   async function submitNewSideThread() {
@@ -653,6 +685,29 @@
           </div>
 
           <button
+            class="hdr-btn decisions-hdr-pill"
+            class:active={showDecisionsPanel}
+            class:has-open={openDecisionsCount > 0}
+            class:all-done={openDecisionsCount === 0 && resolvedDecisionsCount > 0}
+            onclick={toggleDecisionsPanel}
+            title="Toggle decisions breakdown"
+          >
+            {#if openDecisionsCount > 0}
+              <CircleDot size={13} color="#f59e0b" />
+            {:else if resolvedDecisionsCount > 0}
+              <CheckCircle2 size={13} color="#22c55e" />
+            {:else}
+              <CircleDot size={13} />
+            {/if}
+            <span>Decisions</span>
+            {#if store.threadDecisions.length > 0}
+              <span class="dec-pill-count">
+                {openDecisionsCount > 0 ? openDecisionsCount : resolvedDecisionsCount}
+              </span>
+            {/if}
+          </button>
+
+          <button
             class="hdr-btn"
             disabled={store.summarizingThread}
             onclick={() => store.summarizeActiveThread()}
@@ -673,6 +728,28 @@
           </button>
         </div>
       </header>
+
+      {#if showDecisionsPanel}
+        <div class="decisions-pin-wrap">
+          <DecisionsPanel
+            decisions={store.threadDecisions}
+            mode="main"
+            activeDecisionId={store.activeDecisionId}
+            onSelectDecision={(d) => store.openDecisionSubChat(d.id)}
+            onCreateDecision={async (title, summary) => {
+              await store.createDecision(title, summary);
+              decisionsPanelDismissed = false;
+            }}
+            onToggleResolve={(d) => {
+              if (d.status === 'resolved') {
+                store.reopenDecision(d.id);
+              } else {
+                store.resolveDecision(d.id, d.resolution || 'Resolved');
+              }
+            }}
+          />
+        </div>
+      {/if}
 
       <!-- Slack-style Left-Aligned Message Stream -->
       <div class="thread-scroll" bind:this={scrollEl} onscroll={handleScroll}>
@@ -695,9 +772,57 @@
             {/if}
 
             {#if msg.sender_type === 'system'}
-              <div class="system-row" data-msg-id={msg.id}>
-                <span class="system-pill">{msg.content}</span>
-              </div>
+              {#if msg.metadata?.kind === 'handoff_pickup'}
+                <div
+                  class="system-card-row"
+                  class:msg-highlight={store.highlightMessageId === msg.id}
+                  data-msg-id={msg.id}
+                >
+                  <HandoffCard
+                    metadata={msg.metadata}
+                    fallbackText={msg.content}
+                    onJumpToSource={jumpToLocalMessage}
+                    onOpenSideThread={() => store.openSideThreadForMessage(msg)}
+                  />
+                </div>
+              {:else if msg.metadata?.kind === 'decision_resolved'}
+                <div
+                  class="system-card-row"
+                  class:msg-highlight={store.highlightMessageId === msg.id}
+                  data-msg-id={msg.id}
+                >
+                  <div class="decision-resolved-card">
+                    <div class="drc-head">
+                      <span class="drc-icon" aria-hidden="true">
+                        <CheckCircle2 size={15} color="#22c55e" />
+                      </span>
+                      <span class="drc-label">Decision Resolved</span>
+                      <span class="drc-title">
+                        {msg.metadata.decision_title || msg.metadata.title || 'Decision'}
+                      </span>
+                    </div>
+                    {#if msg.metadata.resolution || msg.content}
+                      <p class="drc-body">{msg.metadata.resolution || msg.content}</p>
+                    {/if}
+                    {#if msg.metadata.decision_id}
+                      <div class="drc-footer">
+                        <button
+                          type="button"
+                          class="drc-btn"
+                          onclick={() => store.openDecisionSubChat(msg.metadata!.decision_id)}
+                        >
+                          <MessageSquare size={12} />
+                          <span>View sub-chat</span>
+                        </button>
+                      </div>
+                    {/if}
+                  </div>
+                </div>
+              {:else}
+                <div class="system-row" data-msg-id={msg.id}>
+                  <span class="system-pill">{msg.content}</span>
+                </div>
+              {/if}
             {:else}
               {@const compact = isCompactWithPrev(idx)}
               {@const replySource = findReplySource(msg.reply_to_id)}
@@ -786,57 +911,66 @@
                         <button class="btn-primary" onclick={() => saveEditMsg(msg)}>Save</button>
                       </div>
                     </div>
-                  {:else if msg.content && isLongMessage(msg.content)}
-                    {@const expanded = !!expandedMsgIds[msg.id]}
-                    {@const replyCount = msg.side_thread_reply_count ?? 0}
-                    <!-- svelte-ignore a11y_click_events_have_key_events -->
-                    <!-- svelte-ignore a11y_no_static_element_interactions -->
-                    <div
-                      class="long-msg-card"
-                      class:expanded
-                      class:side-open={store.activeSideThread?.parent_message_id === msg.id}
-                      onclick={(e) => handleLongCardClick(e, msg)}
-                    >
-                      <div
-                        class="long-msg-preview msg-text md-content selectable"
-                        class:clamped={!expanded}
-                        onclick={handleMarkdownClick}
-                      >
-                        {@html renderThreadMarkdown(msg.content, knownBotNames)}
-                      </div>
-                      <div class="long-msg-footer">
-                        <button
-                          class="lm-open-btn"
-                          onclick={(e) => {
-                            e.stopPropagation();
-                            store.openSideThreadForMessage(msg);
-                          }}
-                        >
-                          <GitBranch size={13} />
-                          <span>
-                            {#if replyCount > 0}
-                              {replyCount} {replyCount === 1 ? 'reply' : 'replies'} · Open side thread
-                            {:else}
-                              Open side thread
-                            {/if}
+                  {:else if msg.metadata?.kind === 'handoff_pickup'}
+                    <div class="card-msg-wrap">
+                      <HandoffCard
+                        metadata={msg.metadata}
+                        fallbackText={msg.content}
+                        onJumpToSource={jumpToLocalMessage}
+                        onOpenSideThread={() => store.openSideThreadForMessage(msg)}
+                      />
+                    </div>
+                  {:else if msg.metadata?.kind === 'decision_resolved'}
+                    <div class="card-msg-wrap">
+                      <div class="decision-resolved-card">
+                        <div class="drc-head">
+                          <span class="drc-icon" aria-hidden="true">
+                            <CheckCircle2 size={15} color="#22c55e" />
                           </span>
-                        </button>
-                        <button
-                          class="lm-expand-btn"
-                          onclick={(e) => {
-                            e.stopPropagation();
-                            toggleExpandMsg(msg.id);
-                          }}
-                        >
-                          {#if expanded}
-                            <ChevronUp size={13} />
-                            <span>Collapse</span>
-                          {:else}
-                            <ChevronDown size={13} />
-                            <span>Expand</span>
-                          {/if}
-                        </button>
+                          <span class="drc-label">Decision Resolved</span>
+                          <span class="drc-title">
+                            {msg.metadata.decision_title || msg.metadata.title || 'Decision'}
+                          </span>
+                        </div>
+                        {#if msg.metadata.resolution || msg.content}
+                          <p class="drc-body">{msg.metadata.resolution || msg.content}</p>
+                        {/if}
+                        {#if msg.metadata.decision_id}
+                          <div class="drc-footer">
+                            <button
+                              type="button"
+                              class="drc-btn"
+                              onclick={() => store.openDecisionSubChat(msg.metadata!.decision_id)}
+                            >
+                              <MessageSquare size={12} />
+                              <span>View sub-chat</span>
+                            </button>
+                          </div>
+                        {/if}
                       </div>
+                    </div>
+                  {:else if msg.content && isLargeMessage(msg.content)}
+                    {@const expanded = !!expandedMsgIds[msg.id]}
+                    {@const openDec = msg.open_decision_count ?? 0}
+                    {@const totalDec = msg.decision_count ?? 0}
+                    <div class="card-msg-wrap">
+                      <MessageSummaryCard
+                        content={msg.content}
+                        {expanded}
+                        replyCount={msg.side_thread_reply_count ?? 0}
+                        openDecisionCount={openDec}
+                        resolvedDecisionCount={Math.max(0, totalDec - openDec)}
+                        hasSideThread={Boolean(msg.side_thread_id)}
+                        onOpenSideThread={() => store.openSideThreadForMessage(msg)}
+                        onToggleExpand={() => toggleExpandMsg(msg.id)}
+                      />
+                      {#if expanded}
+                        <!-- svelte-ignore a11y_click_events_have_key_events -->
+                        <!-- svelte-ignore a11y_no_static_element_interactions -->
+                        <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
+                          {@html renderThreadMarkdown(msg.content, knownBotNames)}
+                        </div>
+                      {/if}
                     </div>
                   {:else if msg.content}
                     <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -1044,8 +1178,8 @@
       <ThreadComposer />
     </div>
 
-    <!-- Side Thread Split Pane -->
-    {#if store.activeSideThread}
+    <!-- Side Thread / Decision Sub-Chat Split Pane -->
+    {#if store.activeSideThread || store.activeDecisionThread}
       <SideThreadPane />
     {/if}
 
@@ -2784,86 +2918,124 @@
     border-color: rgba(16, 185, 129, 0.45);
   }
 
-  /* Long Message Overview Card */
-  .long-msg-card {
-    margin-top: 4px;
-    border-radius: 12px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    overflow: hidden;
-    cursor: pointer;
-    transition: border-color 0.14s ease, background 0.14s ease;
-  }
-
-  .long-msg-card:hover {
+  /* Decisions Header Pill & Pinned Panel */
+  .decisions-hdr-pill.active {
+    background: var(--accent-soft);
     border-color: var(--accent-border);
+    color: var(--accent-color);
   }
 
-  .long-msg-card.side-open {
-    border-color: var(--accent-color);
+  .decisions-hdr-pill.has-open {
+    border-color: rgba(245, 158, 11, 0.35);
   }
 
-  .long-msg-preview {
-    padding: 12px 14px 8px;
-    position: relative;
+  .decisions-hdr-pill.all-done {
+    border-color: rgba(34, 197, 94, 0.35);
   }
 
-  .long-msg-preview.clamped {
-    max-height: 210px;
-    overflow: hidden;
+  .dec-pill-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-strong);
+    font-size: 11px;
+    font-weight: 600;
   }
 
-  .long-msg-preview.clamped::after {
-    content: '';
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    height: 54px;
-    background: linear-gradient(to bottom, transparent, var(--bg-surface));
-    pointer-events: none;
+  .decisions-pin-wrap {
+    padding: 10px 20px 6px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-chat);
+    flex-shrink: 0;
   }
 
-  .long-msg-footer {
+  .card-msg-wrap {
+    margin-top: 4px;
+  }
+
+  .system-card-row {
+    padding: 6px 0;
+    border-radius: 12px;
+  }
+
+  /* Decision Resolved Green-Tick Card */
+  .decision-resolved-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 11px 13px;
+    border-radius: 12px;
+    background: rgba(34, 197, 94, 0.08);
+    border: 1px solid rgba(34, 197, 94, 0.3);
+    color: var(--text-primary);
+  }
+
+  .drc-head {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 7px 12px;
-    border-top: 1px solid var(--border-subtle);
-    background: var(--bg-chat);
+    gap: 7px;
+    flex-wrap: wrap;
   }
 
-  .lm-open-btn {
+  .drc-icon {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .drc-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: #22c55e;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .drc-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .drc-body {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.46;
+    color: var(--text-primary);
+  }
+
+  .drc-footer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px solid rgba(34, 197, 94, 0.2);
+  }
+
+  .drc-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 9px;
+    border-radius: 7px;
+    border: 1px solid rgba(34, 197, 94, 0.35);
+    background: rgba(34, 197, 94, 0.12);
+    color: #22c55e;
     font-size: 12px;
     font-weight: 600;
-    color: var(--accent-color);
-    padding: 3px 6px;
-    margin-left: -6px;
-    border-radius: 6px;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
   }
 
-  .lm-open-btn:hover {
-    background: var(--accent-soft);
-  }
-
-  .lm-expand-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-secondary);
-    padding: 3px 7px;
-    border-radius: 6px;
-  }
-
-  .lm-expand-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-strong);
+  .drc-btn:hover {
+    background: rgba(34, 197, 94, 0.2);
+    border-color: #22c55e;
   }
 
   /* Short Message Side Thread Pill */
