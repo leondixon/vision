@@ -25,6 +25,7 @@
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
   import { BOT_SHAPES, BOT_SWATCHES, getEffectiveSwatch } from '../colors';
+  import { PROVIDER_OPTIONS, formatModelBadge, getPresetsForProvider } from '../models';
   import type { Skill, VaultEntry } from '../types';
 
   let shareOpen = $state(false);
@@ -37,6 +38,7 @@
   let descDraft = $state('');
   let promptDraft = $state('');
   let modelDraft = $state('');
+  let customModelMode = $state(false);
   let workingDirDraft = $state('');
   let savingModel = $state(false);
   let savingWorkingDir = $state(false);
@@ -77,6 +79,19 @@
   const swatch = $derived(
     getEffectiveSwatch(bot?.color || '#a16b39', store.settings.accent)
   );
+  const assignedBadge = $derived(bot ? formatModelBadge(bot, store.settings) : null);
+  const availableModels = $derived(
+    getPresetsForProvider(bot?.provider, store.settings.provider)
+  );
+  const modelInPresets = $derived(
+    Boolean(bot?.model && availableModels.some((m) => m.id === bot.model))
+  );
+  const showCustomModelInput = $derived(
+    customModelMode || (Boolean(bot?.model) && !modelInPresets)
+  );
+  const modelSelectValue = $derived(
+    showCustomModelInput ? '__custom__' : modelInPresets ? (bot?.model ?? '') : ''
+  );
   const botRuntimeCheck = $derived.by(() => {
     if (!bot || !store.integrationStatus) return null;
     if (bot.provider === 'claude_code') return store.integrationStatus.claude_code;
@@ -110,13 +125,16 @@
     typeof window !== 'undefined' && !!window.clankers?.pickDirectory
   );
 
+  let lastBotId = '';
   $effect(() => {
-    const currentId = bot?.id;
+    const currentId = bot?.id ?? '';
     modelDraft = bot?.model ?? '';
     workingDirDraft = bot?.working_dir ?? '';
-    if (currentId) {
+    if (currentId !== lastBotId) {
+      lastBotId = currentId;
       editingName = false;
       confirmingClear = false;
+      customModelMode = false;
     }
   });
 
@@ -140,6 +158,37 @@
       store.showToast('Bot renamed');
     } finally {
       savingName = false;
+    }
+  }
+
+  async function handleProviderChange(nextProvider: string) {
+    if (!bot) return;
+    const normalized = nextProvider || null;
+    const nextPresets = getPresetsForProvider(normalized, store.settings.provider);
+    const patch: Record<string, unknown> = { provider: normalized };
+    if (bot.model && !nextPresets.some((m) => m.id === bot.model)) {
+      patch.model = null;
+      modelDraft = '';
+      customModelMode = false;
+    }
+    await store.updateBot(bot.id, patch);
+  }
+
+  async function handleModelSelectChange(val: string) {
+    if (!bot || savingModel) return;
+    if (val === '__custom__') {
+      customModelMode = true;
+      return;
+    }
+    customModelMode = false;
+    modelDraft = val;
+    const next = val.trim() || null;
+    if (next === (bot.model ?? null)) return;
+    savingModel = true;
+    try {
+      await store.updateBot(bot.id, { model: next });
+    } finally {
+      savingModel = false;
     }
   }
 
@@ -415,6 +464,10 @@
           <Users size={13} />
           <span>Shared with team</span>
         {/if}
+        {#if assignedBadge}
+          <span class="dot-sep">·</span>
+          <span class="header-model-badge kind-{assignedBadge.kind}">{assignedBadge.label}</span>
+        {/if}
       </div>
 
       <div class="tabs">
@@ -491,7 +544,7 @@
 
       <!-- GENERAL TAB -->
       {:else if store.botSettingsTab === 'general'}
-        <div class="sec-label">Integration &amp; Runtime</div>
+        <div class="sec-label">Persona &amp; Assigned Model</div>
         <div class="section-card">
           <div class="card-row">
             <div class="row-left">
@@ -515,7 +568,7 @@
             <div class="row-left">
               <div>
                 <div class="row-title runtime-title-row">
-                  <span>Provider / Engine</span>
+                  <span>Provider</span>
                   {#if bot.provider === 'claude_code' || bot.provider === 'antigravity'}
                     {#if botRuntimeCheck}
                       {#if botRuntimeCheck.available}
@@ -538,7 +591,7 @@
                   {#if botRuntimeCheck?.detail}
                     {botRuntimeCheck.detail}
                   {:else}
-                    Override the global inference provider for this Bot
+                    Override the global inference provider for this persona
                   {/if}
                 </div>
               </div>
@@ -546,34 +599,48 @@
             <select
               class="dark-sel"
               value={bot.provider ?? ''}
-              onchange={(e) =>
-                store.updateBot(bot.id, { provider: e.currentTarget.value || null })}
+              onchange={(e) => handleProviderChange(e.currentTarget.value)}
             >
-              <option value="">Inherit global default</option>
-              <option value="claude_code">Claude Code (Local CLI)</option>
-              <option value="antigravity">Antigravity (Local Agent)</option>
-              <option value="anthropic">Anthropic (Claude API)</option>
-              <option value="xai">xAI (Grok API)</option>
-              <option value="openai">OpenAI Compatible</option>
-              <option value="ollama">Ollama (Local)</option>
-              <option value="local_smart">Local Smart (No API key)</option>
+              {#each PROVIDER_OPTIONS as opt (opt.id)}
+                <option value={opt.id}>{opt.label}</option>
+              {/each}
             </select>
           </div>
 
-          <div class="card-row">
+          <div class="card-row align-top">
             <div>
-              <div class="row-title">Model override</div>
-              <div class="row-sub">Leave blank to use the provider default</div>
+              <div class="row-title">Assigned model</div>
+              <div class="row-sub">Pick a curated model or enter a custom model ID</div>
             </div>
-            <input
-              class="dark-in selectable"
-              bind:value={modelDraft}
-              onblur={saveModelOverride}
-              onkeydown={(e) => {
-                if (e.key === 'Enter') e.currentTarget.blur();
-              }}
-              placeholder={bot.provider === 'antigravity' ? 'e.g. flash, pro' : 'e.g. claude-sonnet-4-6'}
-            />
+            <div class="model-controls">
+              <select
+                class="dark-sel"
+                value={modelSelectValue}
+                disabled={savingModel}
+                onchange={(e) => handleModelSelectChange(e.currentTarget.value)}
+              >
+                <option value="">
+                  {!bot.provider && store.settings.model
+                    ? `Default (${store.settings.model})`
+                    : 'Provider default'}
+                </option>
+                {#each availableModels as m (m.id)}
+                  <option value={m.id}>{m.label}</option>
+                {/each}
+                <option value="__custom__">Custom...</option>
+              </select>
+              {#if showCustomModelInput}
+                <input
+                  class="dark-in selectable"
+                  bind:value={modelDraft}
+                  onblur={saveModelOverride}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter') e.currentTarget.blur();
+                  }}
+                  placeholder={bot.provider === 'antigravity' ? 'e.g. flash, pro' : 'e.g. claude-sonnet-4-6'}
+                />
+              {/if}
+            </div>
           </div>
 
           {#if bot.provider === 'claude_code' || bot.provider === 'antigravity'}
@@ -1152,6 +1219,52 @@
     margin-top: 6px;
     font-size: 13.5px;
     color: var(--text-secondary);
+    flex-wrap: wrap;
+  }
+
+  .header-model-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 500;
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+  }
+
+  .header-model-badge.kind-anthropic,
+  .header-model-badge.kind-claude {
+    background: rgba(249, 103, 14, 0.14);
+    color: #fb923c;
+  }
+
+  .header-model-badge.kind-openai {
+    background: rgba(20, 195, 112, 0.14);
+    color: #3be08d;
+  }
+
+  .header-model-badge.kind-xai {
+    background: rgba(144, 90, 251, 0.16);
+    color: #b794f4;
+  }
+
+  .header-model-badge.kind-ollama {
+    background: rgba(19, 184, 163, 0.16);
+    color: #2dd4bf;
+  }
+
+  .header-model-badge.kind-agy {
+    background: rgba(24, 132, 252, 0.16);
+    color: #60a5fa;
+  }
+
+  .model-controls {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+    flex-shrink: 0;
   }
 
   .tabs {

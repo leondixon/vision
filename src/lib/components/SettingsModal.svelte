@@ -27,6 +27,7 @@
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { api, getApiBase } from '../api';
+  import { ALL_QUICK_MODELS, formatModelBadge } from '../models';
   import { store } from '../stores/app.svelte';
   import type { Bot, VaultEntry } from '../types';
 
@@ -102,7 +103,8 @@
       return (
         b.name.toLowerCase().includes(q) ||
         (b.description || '').toLowerCase().includes(q) ||
-        (b.provider || '').toLowerCase().includes(q)
+        (b.provider || '').toLowerCase().includes(q) ||
+        (b.model || '').toLowerCase().includes(q)
       );
     });
   });
@@ -350,6 +352,25 @@
     store.botSettingsTab = 'general';
     store.botSettingsOpen = true;
     store.settingsOpen = false;
+  }
+
+  function quickModelKey(provider: string | null | undefined, model: string | null | undefined): string {
+    return `${provider ?? ''}::${model ?? ''}`;
+  }
+
+  function hasQuickModelMatch(bot: Bot): boolean {
+    const key = quickModelKey(bot.provider, bot.model);
+    return ALL_QUICK_MODELS.some((q) => quickModelKey(q.provider, q.model) === key);
+  }
+
+  async function assignQuickModel(bot: Bot, key: string) {
+    const sep = key.indexOf('::');
+    const prov = sep >= 0 ? key.slice(0, sep) : '';
+    const mod = sep >= 0 ? key.slice(sep + 2) : '';
+    const nextProvider = prov || null;
+    const nextModel = mod || null;
+    if (nextProvider === (bot.provider ?? null) && nextModel === (bot.model ?? null)) return;
+    await store.updateBot(bot.id, { provider: nextProvider, model: nextModel });
   }
 
   async function handleDuplicateBot(bot: Bot) {
@@ -700,12 +721,17 @@
             </div>
           {:else}
             {#each filteredBots as b (b.id)}
+              {@const badge = formatModelBadge(b, store.settings)}
+              {@const currentModelKey = quickModelKey(b.provider, b.model)}
               <div class="row bot-mgmt-row">
                 <div class="acct-left bot-mgmt-info">
                   <BotAvatar shape={b.shape} color={b.color} size={34} />
                   <div class="bot-mgmt-text">
                     <div class="r-title bot-name-line">
                       <span>{b.name}</span>
+                      {#if badge}
+                        <span class="mini-tag model-tag kind-{badge.kind}">{badge.label}</span>
+                      {/if}
                       {#if b.pinned}
                         <span class="mini-tag">Pinned</span>
                       {/if}
@@ -717,11 +743,27 @@
                       {/if}
                     </div>
                     <div class="r-sub bot-desc-line">
-                      {b.description || (b.provider ? `Provider: ${b.provider}` : 'Global default provider')}
+                      {b.description || 'Specialist persona'}
                     </div>
                   </div>
                 </div>
                 <div class="bot-mgmt-actions">
+                  <select
+                    class="bot-model-sel"
+                    title="Assign model for {b.name}"
+                    aria-label="Assigned model for {b.name}"
+                    value={currentModelKey}
+                    onchange={(e) => assignQuickModel(b, e.currentTarget.value)}
+                  >
+                    {#if !hasQuickModelMatch(b)}
+                      <option value={currentModelKey}>
+                        {badge ? `${badge.label} (custom)` : 'Custom model'}
+                      </option>
+                    {/if}
+                    {#each ALL_QUICK_MODELS as q (quickModelKey(q.provider, q.model))}
+                      <option value={quickModelKey(q.provider, q.model)}>{q.label}</option>
+                    {/each}
+                  </select>
                   <button
                     class="bot-act-btn"
                     title="Open Bot Settings"
@@ -1762,11 +1804,54 @@
     color: var(--accent-color);
   }
 
+  .mini-tag.model-tag.kind-anthropic,
+  .mini-tag.model-tag.kind-claude {
+    background: rgba(249, 103, 14, 0.14);
+    color: #fb923c;
+  }
+
+  .mini-tag.model-tag.kind-openai {
+    background: rgba(20, 195, 112, 0.14);
+    color: #3be08d;
+  }
+
+  .mini-tag.model-tag.kind-xai {
+    background: rgba(144, 90, 251, 0.16);
+    color: #b794f4;
+  }
+
+  .mini-tag.model-tag.kind-ollama {
+    background: rgba(19, 184, 163, 0.16);
+    color: #2dd4bf;
+  }
+
+  .mini-tag.model-tag.kind-agy {
+    background: rgba(24, 132, 252, 0.16);
+    color: #60a5fa;
+  }
+
   .bot-mgmt-actions {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     flex-shrink: 0;
+  }
+
+  .bot-model-sel {
+    height: 28px;
+    max-width: 168px;
+    padding: 0 8px;
+    border-radius: 8px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-medium);
+    color: var(--text-strong);
+    font-size: 11.5px;
+    outline: none;
+    cursor: pointer;
+  }
+
+  .bot-model-sel:focus {
+    border-color: var(--accent-color);
   }
 
   .bot-act-btn {

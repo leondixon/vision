@@ -2,6 +2,7 @@
   import { X, Search, Sparkles, Clock, Users, ArrowRight, CheckCircle2 } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { api } from '../api';
+  import { formatModelBadge } from '../models';
   import { store } from '../stores/app.svelte';
   import type { Bot, BotShape } from '../types';
 
@@ -10,6 +11,7 @@
     name: string;
     category: 'Engineering' | 'Operations' | 'Research' | 'macOS';
     provider: string | null;
+    suggestedModel: string | null;
     shape: BotShape;
     color: string;
     description: string;
@@ -28,12 +30,85 @@
 
   const TEMPLATES: BotTemplate[] = [
     {
+      id: 'tech-lead',
+      name: 'Tech Lead',
+      category: 'Engineering',
+      provider: null,
+      suggestedModel: 'claude-opus-4-6',
+      shape: 'hexagon',
+      color: '#f9670e',
+      description: 'Owns system architecture, technical trade-offs, ADRs, and design reviews.',
+      system_prompt:
+        'You are a pragmatic Tech Lead. Evaluate architectures with clear trade-offs, failure modes, latency/cost constraints, and crisp implementation plans.',
+      starterSkill: {
+        name: 'ADR & Design Review',
+        description: 'Produce Architecture Decision Records and design critiques',
+        instructions:
+          '1. State context and constraints.\n2. List 2–3 viable options with pros/cons.\n3. Recommend one option with migration & rollback plan.'
+      }
+    },
+    {
+      id: 'builder',
+      name: 'Builder',
+      category: 'Engineering',
+      provider: null,
+      suggestedModel: 'claude-sonnet-4-6',
+      shape: 'flower',
+      color: '#1884fc',
+      description: 'Ships features end-to-end with clean code, tests, and fast pragmatic iterations.',
+      system_prompt:
+        'You are a fast, thorough software Builder. Turn specs into clean, well-tested code, keep diffs focused, and call out any assumptions or edge cases.',
+      starterSkill: {
+        name: 'Feature Implementation Plan',
+        description: 'Breaks a feature spec into minimal, testable implementation steps',
+        instructions:
+          '1. Identify affected files and interfaces.\n2. Outline the minimal vertical slice.\n3. List unit and integration tests to verify behavior.'
+      }
+    },
+    {
+      id: 'qa-reviewer',
+      name: 'QA Reviewer',
+      category: 'Engineering',
+      provider: null,
+      suggestedModel: 'gpt-4.1',
+      shape: 'splat',
+      color: '#14c370',
+      description: 'Hunts for regressions, edge cases, race conditions, and missing test coverage.',
+      system_prompt:
+        'You are a detail-oriented QA Reviewer. Hunt for bugs, edge cases, concurrency hazards, security flaws, and missing test coverage. Give concise, actionable findings.',
+      starterSkill: {
+        name: 'Edge-Case & Regression Audit',
+        description: 'Structured test matrix for verifying new features and bug fixes',
+        instructions:
+          '1. List happy-path and boundary inputs.\n2. Check error states, retries, and empty/null cases.\n3. Identify high-risk regression surfaces.'
+      }
+    },
+    {
+      id: 'researcher',
+      name: 'Researcher',
+      category: 'Research',
+      provider: null,
+      suggestedModel: 'grok-3',
+      shape: 'star',
+      color: '#905afb',
+      description: 'Synthesizes technical docs, benchmarks, and competitive product signals.',
+      system_prompt:
+        'You are a sharp technical Researcher. Synthesize information into structured briefs with concrete evidence, comparisons, and clear recommendations.',
+      starterRoutine: {
+        title: 'Weekly Research Brief',
+        schedule_label: 'Mondays around 8:30 AM',
+        prompt:
+          'Prepare a weekly research brief summarizing notable industry launches, technical shifts, and recommended product responses.'
+      }
+    },
+    {
       id: 'pr-reviewer',
       name: 'PR Reviewer',
       category: 'Engineering',
-      provider: 'claude_code',
-      shape: 'hexagon',
-      color: '#f9670e',
+      provider: null,
+      suggestedModel: 'claude-sonnet-4-6',
+      shape: 'triangle',
+      color: '#f69412',
       description: 'Audits diffs for correctness, edge cases, security issues, and test coverage.',
       system_prompt:
         'You are a thorough, pragmatic code reviewer. Focus on correctness, edge cases, security, performance, and clear actionable feedback.',
@@ -45,45 +120,12 @@
       }
     },
     {
-      id: 'system-architect',
-      name: 'System Architect',
-      category: 'Engineering',
-      provider: 'antigravity',
-      shape: 'flower',
-      color: '#1884fc',
-      description: 'Designs scalable systems, writes ADRs, and critiques technical trade-offs.',
-      system_prompt:
-        'You are a principal system architect. Evaluate architectures with clear trade-offs, failure modes, latency/cost constraints, and crisp diagrams.',
-      starterSkill: {
-        name: 'ADR & Design Review',
-        description: 'Produce Architecture Decision Records and design critiques',
-        instructions:
-          '1. State context and constraints.\n2. List 2–3 viable options with pros/cons.\n3. Recommend one option with migration & rollback plan.'
-      }
-    },
-    {
-      id: 'daily-standup-digest',
-      name: 'Daily Standup Digest',
-      category: 'Operations',
-      provider: null,
-      shape: 'circle',
-      color: '#14c370',
-      description: 'Compiles yesterday’s wins, today’s priorities, and active blockers.',
-      system_prompt:
-        'You are an operations coordinator who turns raw updates into concise, scannable daily standup digests highlighting blockers first.',
-      starterRoutine: {
-        title: 'Morning Standup Summary',
-        schedule_label: 'Weekdays around 9:00 AM',
-        prompt:
-          'Compile a concise morning standup summary covering yesterday’s progress, today’s top 3 priorities, and any blockers needing attention.'
-      }
-    },
-    {
       id: 'incident-commander',
       name: 'Incident Commander',
       category: 'Operations',
-      provider: 'claude_code',
-      shape: 'splat',
+      provider: null,
+      suggestedModel: 'claude-opus-4-6',
+      shape: 'bean',
       color: '#fc2c3e',
       description: 'Leads rapid triage, status updates, root-cause hypotheses, and postmortems.',
       system_prompt:
@@ -96,44 +138,11 @@
       }
     },
     {
-      id: 'macos-personal-assistant',
-      name: 'macOS Personal Assistant',
-      category: 'macOS',
-      provider: null,
-      shape: 'cloud',
-      color: '#905afb',
-      description: 'Organizes Apple Notes, Calendar prep, Reminders, and Messages context.',
-      system_prompt:
-        'You are a thoughtful macOS personal assistant. Help prepare for meetings, organize notes and reminders, and keep daily schedules effortless.',
-      starterSkill: {
-        name: 'Apple Notes & Calendar Prep',
-        description: 'Prepares meeting briefs and action items from local macOS context',
-        instructions:
-          '1. Review upcoming meetings and attendees.\n2. Pull relevant notes and open reminders.\n3. Output a crisp agenda and follow-up checklist.'
-      }
-    },
-    {
-      id: 'competitive-intel-scout',
-      name: 'Competitive Intel Scout',
-      category: 'Research',
-      provider: 'antigravity',
-      shape: 'star',
-      color: '#f69412',
-      description: 'Tracks competitor launches, pricing shifts, and product positioning.',
-      system_prompt:
-        'You are a sharp market research analyst. Synthesize competitive signals into concrete strategic implications and product opportunities.',
-      starterRoutine: {
-        title: 'Weekly Competitor Brief',
-        schedule_label: 'Mondays around 8:30 AM',
-        prompt:
-          'Prepare a weekly competitive intelligence brief summarizing notable launches, positioning changes, and recommended product responses.'
-      }
-    },
-    {
       id: 'release-manager',
       name: 'Release Manager',
-      category: 'Engineering',
-      provider: 'claude_code',
+      category: 'Operations',
+      provider: null,
+      suggestedModel: 'gpt-4o',
       shape: 'pentagon',
       color: '#13b8a3',
       description: 'Coordinates cut branches, changelogs, QA gates, and rollout verification.',
@@ -147,20 +156,21 @@
       }
     },
     {
-      id: 'customer-triage',
-      name: 'Customer Triage',
-      category: 'Operations',
+      id: 'macos-assistant',
+      name: 'macOS Assistant',
+      category: 'macOS',
       provider: null,
-      shape: 'heart',
+      suggestedModel: 'claude-haiku-4-5',
+      shape: 'cloud',
       color: '#fb3499',
-      description: 'Classifies incoming support tickets, drafts empathetic replies, and escalates bugs.',
+      description: 'Organizes Apple Notes, Calendar prep, Reminders, and Messages context.',
       system_prompt:
-        'You are an empathetic, fast-moving support triage specialist. Categorize issues accurately, ask only essential clarifying questions, and draft clear replies.',
+        'You are a thoughtful macOS personal assistant. Help prepare for meetings, organize notes and reminders, and keep daily schedules effortless.',
       starterSkill: {
-        name: 'Support Escalation Matrix',
-        description: 'Routes tickets by urgency, reproduces bugs, and drafts responses',
+        name: 'Apple Notes & Calendar Prep',
+        description: 'Prepares meeting briefs and action items from local macOS context',
         instructions:
-          '1. Classify severity (P0–P3) and product area.\n2. Extract repro steps and environment details.\n3. Draft an empathetic customer reply and internal escalation note.'
+          '1. Review upcoming meetings and attendees.\n2. Pull relevant notes and open reminders.\n3. Output a crisp agenda and follow-up checklist.'
       }
     }
   ];
@@ -196,17 +206,17 @@
 
     const haystack = `${bot.name} ${bot.description || ''} ${bot.section || ''} ${bot.provider || ''}`.toLowerCase();
     if (cat === 'Engineering') {
-      return /\b(eng|engineer|engineering|code|pr|review|architect|release|dev|claude_code|antigravity)\b/.test(
+      return /\b(eng|engineer|engineering|code|pr|review|architect|builder|qa|lead|dev)\b/.test(
         haystack
       );
     }
     if (cat === 'Operations') {
-      return /\b(ops|operation|operations|standup|incident|triage|support|chief|coordinator|manager)\b/.test(
+      return /\b(ops|operation|operations|standup|incident|release|triage|support|chief|coordinator|manager)\b/.test(
         haystack
       );
     }
     if (cat === 'Research') {
-      return /\b(research|intel|scout|analyst|market|competitor)\b/.test(haystack);
+      return /\b(research|researcher|intel|scout|analyst|market|competitor)\b/.test(haystack);
     }
     if (cat === 'macOS') {
       return /\b(mac|macos|apple|notes|calendar|reminders|imessage)\b/.test(haystack);
@@ -241,12 +251,6 @@
     });
   });
 
-  function providerBadge(provider: string | null): string {
-    if (provider === 'claude_code') return 'Claude Code';
-    if (provider === 'antigravity') return 'Antigravity';
-    return 'Default model';
-  }
-
   function closeModal() {
     if (installingId) return;
     store.teamBotsOpen = false;
@@ -277,7 +281,8 @@
         color: tpl.color,
         description: tpl.description,
         system_prompt: tpl.system_prompt,
-        provider: tpl.provider
+        provider: tpl.provider,
+        model: tpl.suggestedModel
       });
 
       store.patchBotInList(createdBot);
@@ -335,8 +340,8 @@
 
     <div class="top-row">
       <div>
-        <h2>Team Bots &amp; Templates</h2>
-        <p class="subtitle">Open shared workspace bots or install curated specialist templates.</p>
+        <h2>Team Bots &amp; Persona Templates</h2>
+        <p class="subtitle">Open shared workspace bots or install curated persona templates with suggested models.</p>
       </div>
     </div>
 
@@ -397,7 +402,7 @@
 
       <div class="sec-head">
         <Sparkles size={14} />
-        <span>Bot Templates</span>
+        <span>Persona Templates</span>
         <span class="count-pill">{filteredTemplates.length}</span>
       </div>
 
@@ -408,6 +413,7 @@
           {#each filteredTemplates as tpl (tpl.id)}
             {@const existingBot = installedByTemplateId.get(tpl.id)}
             {@const confirmingDup = confirmDuplicateId === tpl.id}
+            {@const modelBadge = formatModelBadge({ provider: tpl.provider, model: tpl.suggestedModel }, store.settings)}
             <div class="tpl-card" class:installed={Boolean(existingBot)}>
               <div class="tpl-top">
                 <BotAvatar shape={tpl.shape} color={tpl.color} size={40} />
@@ -423,7 +429,11 @@
                   </div>
                   <div class="tpl-badges">
                     <span class="badge cat">{tpl.category}</span>
-                    <span class="badge prov">{providerBadge(tpl.provider)}</span>
+                    {#if modelBadge}
+                      <span class="badge model kind-{modelBadge.kind}" title="Suggested model">
+                        {modelBadge.label}
+                      </span>
+                    {/if}
                   </div>
                 </div>
               </div>
@@ -775,9 +785,35 @@
     color: var(--accent-color);
   }
 
-  .badge.prov {
+  .badge.model {
     background: var(--bg-surface-hover);
     color: var(--text-secondary);
+  }
+
+  .badge.model.kind-anthropic,
+  .badge.model.kind-claude {
+    background: rgba(249, 103, 14, 0.14);
+    color: #fb923c;
+  }
+
+  .badge.model.kind-openai {
+    background: rgba(20, 195, 112, 0.14);
+    color: #3be08d;
+  }
+
+  .badge.model.kind-xai {
+    background: rgba(144, 90, 251, 0.16);
+    color: #b794f4;
+  }
+
+  .badge.model.kind-ollama {
+    background: rgba(19, 184, 163, 0.16);
+    color: #2dd4bf;
+  }
+
+  .badge.model.kind-agy {
+    background: rgba(24, 132, 252, 0.16);
+    color: #60a5fa;
   }
 
   .tpl-desc {

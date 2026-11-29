@@ -2,18 +2,31 @@
   import { X, Lock, Users } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { BOT_SHAPES, BOT_SWATCHES } from '../colors';
+  import {
+    PROVIDER_OPTIONS,
+    PERSONA_PRESETS,
+    formatModelBadge,
+    getPresetsForProvider,
+    type PersonaPreset,
+    type PersonaPresetId
+  } from '../models';
   import { store, type CreateBotExtras } from '../stores/app.svelte';
+
+  const MODAL_PRESETS = PERSONA_PRESETS.filter((p) =>
+    ['custom', 'tech_lead', 'builder', 'qa_reviewer', 'researcher'].includes(p.id)
+  );
 
   let name = $state('');
   let shape = $state('pentagon');
   let color = $state('#fc2c3e');
-  let preset = $state<'custom' | 'claude_code' | 'antigravity'>('custom');
+  let preset = $state<PersonaPresetId>('custom');
   let role = $state<'specialist' | 'chief_of_staff'>('specialist');
   let description = $state('');
   let systemPrompt = $state('');
   let isPrivate = $state(true);
   let provider = $state('');
   let model = $state('');
+  let customModelMode = $state(false);
   let workingDir = $state('');
   let creating = $state(false);
   let errorMsg = $state<string | null>(null);
@@ -27,21 +40,34 @@
 
   const canCreate = $derived(name.trim().length > 0 && !creating);
   const isLocalRuntime = $derived(provider === 'claude_code' || provider === 'antigravity');
-  const namePlaceholder = $derived(
-    preset === 'claude_code'
-      ? 'Claude Engineer'
-      : preset === 'antigravity'
-        ? 'Antigravity Agent'
-        : 'Name your Bot'
+  const availableModels = $derived(getPresetsForProvider(provider, store.settings.provider));
+  const modelInPresets = $derived(
+    model.trim().length > 0 && availableModels.some((m) => m.id === model.trim())
+  );
+  const showCustomModelInput = $derived(
+    customModelMode || (model.trim().length > 0 && !modelInPresets)
+  );
+  const modelSelectValue = $derived(
+    showCustomModelInput ? '__custom__' : modelInPresets ? model.trim() : ''
+  );
+  const assignedBadge = $derived(
+    formatModelBadge({ provider: provider || null, model: model.trim() || null }, store.settings)
+  );
+  const defaultModelHint = $derived(
+    !provider && store.settings.model ? store.settings.model : ''
   );
   const modelPlaceholder = $derived(
     provider === 'claude_code'
-      ? 'e.g. claude-sonnet-4-6 (optional)'
+      ? 'e.g. claude-sonnet-4-6'
       : provider === 'antigravity'
-        ? 'e.g. flash, pro, flash_lite (optional)'
-        : store.settings.model
-          ? `Inherit global (${store.settings.model})`
-          : 'Default model (optional)'
+        ? 'e.g. flash, pro, flash_lite'
+        : provider === 'openai'
+          ? 'e.g. gpt-4.1, o3-mini'
+          : provider === 'xai'
+            ? 'e.g. grok-3'
+            : provider === 'ollama'
+              ? 'e.g. llama3.3, qwen2.5-coder:32b'
+              : 'e.g. claude-sonnet-4-6'
   );
 
   function closeModal() {
@@ -49,31 +75,41 @@
     store.createBotOpen = false;
   }
 
-  function selectPreset(next: 'custom' | 'claude_code' | 'antigravity') {
-    const prev = preset;
-    preset = next;
-    if (next === 'claude_code') {
-      shape = 'hexagon';
-      color = '#f9670e';
-      provider = 'claude_code';
-      if (!name.trim() || (prev === 'antigravity' && name.trim() === 'Antigravity Agent')) {
-        name = 'Claude Engineer';
-      }
-    } else if (next === 'antigravity') {
-      shape = 'flower';
-      color = '#1884fc';
-      provider = 'antigravity';
-      if (!name.trim() || (prev === 'claude_code' && name.trim() === 'Claude Engineer')) {
-        name = 'Antigravity Agent';
-      }
+  function selectPreset(next: PersonaPreset) {
+    preset = next.id;
+    shape = next.shape;
+    color = next.color;
+    role = next.role;
+    if (next.id === 'custom') {
+      name = '';
+      description = '';
+      systemPrompt = '';
+      model = '';
+      customModelMode = false;
     } else {
-      provider = '';
-      if (
-        (prev === 'claude_code' && name.trim() === 'Claude Engineer') ||
-        (prev === 'antigravity' && name.trim() === 'Antigravity Agent')
-      ) {
-        name = '';
-      }
+      name = next.name;
+      description = next.description;
+      systemPrompt = next.system_prompt;
+      model = next.suggestedModel ?? '';
+      customModelMode = false;
+    }
+  }
+
+  function handleProviderChange(nextProvider: string) {
+    provider = nextProvider;
+    const nextPresets = getPresetsForProvider(nextProvider, store.settings.provider);
+    if (model.trim() && !nextPresets.some((m) => m.id === model.trim())) {
+      model = '';
+      customModelMode = false;
+    }
+  }
+
+  function handleModelSelectChange(val: string) {
+    if (val === '__custom__') {
+      customModelMode = true;
+    } else {
+      customModelMode = false;
+      model = val;
     }
   }
 
@@ -143,32 +179,19 @@
 
     <div class="modal-body">
       <div class="preset-row">
-        <button
-          type="button"
-          class="preset-pill"
-          class:active={preset === 'custom'}
-          onclick={() => selectPreset('custom')}
-        >
-          Custom
-        </button>
-        <button
-          type="button"
-          class="preset-pill"
-          class:active={preset === 'claude_code'}
-          onclick={() => selectPreset('claude_code')}
-        >
-          <span class="p-dot" style:background="#f9670e"></span>
-          Claude Code Bot
-        </button>
-        <button
-          type="button"
-          class="preset-pill"
-          class:active={preset === 'antigravity'}
-          onclick={() => selectPreset('antigravity')}
-        >
-          <span class="p-dot" style:background="#1884fc"></span>
-          Antigravity Bot
-        </button>
+        {#each MODAL_PRESETS as p (p.id)}
+          <button
+            type="button"
+            class="preset-pill"
+            class:active={preset === p.id}
+            onclick={() => selectPreset(p)}
+          >
+            {#if p.id !== 'custom'}
+              <span class="p-dot" style:background={p.color}></span>
+            {/if}
+            {p.label}
+          </button>
+        {/each}
       </div>
 
       <div class="preview-wrap">
@@ -179,7 +202,7 @@
       <input
         class="name-input selectable"
         autofocus
-        placeholder={namePlaceholder}
+        placeholder="Name your Persona Bot"
         bind:value={name}
       />
 
@@ -303,38 +326,57 @@
         </label>
       </div>
 
-      <!-- Integration Engine -->
+      <!-- Assigned Model -->
       <div class="engine-section">
-        <label class="engine-field">
-          <span class="engine-lbl">Integration Engine</span>
-          <select
-            class="engine-sel"
-            bind:value={provider}
-            onchange={() => {
-              if (provider === 'claude_code') preset = 'claude_code';
-              else if (provider === 'antigravity') preset = 'antigravity';
-              else preset = 'custom';
-            }}
-          >
-            <option value="">Inherit global default</option>
-            <option value="claude_code">Claude Code (Local CLI)</option>
-            <option value="antigravity">Antigravity (Local Agent)</option>
-            <option value="anthropic">Anthropic (Claude API)</option>
-            <option value="xai">xAI (Grok API)</option>
-            <option value="openai">OpenAI Compatible</option>
-            <option value="ollama">Ollama (Local)</option>
-            <option value="local_smart">Local Smart (No API key)</option>
-          </select>
-        </label>
+        <div class="section-head-row">
+          <span class="section-title">Assigned Model</span>
+          {#if assignedBadge}
+            <span class="model-badge kind-{assignedBadge.kind}">{assignedBadge.label}</span>
+          {/if}
+        </div>
 
-        <label class="engine-field">
-          <span class="engine-lbl">Model</span>
-          <input
-            class="engine-in selectable"
-            bind:value={model}
-            placeholder={modelPlaceholder}
-          />
-        </label>
+        <div class="two-col">
+          <label class="engine-field">
+            <span class="engine-lbl">Provider</span>
+            <select
+              class="engine-sel"
+              value={provider}
+              onchange={(e) => handleProviderChange(e.currentTarget.value)}
+            >
+              {#each PROVIDER_OPTIONS as opt (opt.id)}
+                <option value={opt.id}>{opt.label}</option>
+              {/each}
+            </select>
+          </label>
+
+          <label class="engine-field">
+            <span class="engine-lbl">Model</span>
+            <select
+              class="engine-sel"
+              value={modelSelectValue}
+              onchange={(e) => handleModelSelectChange(e.currentTarget.value)}
+            >
+              <option value="">
+                {defaultModelHint ? `Default (${defaultModelHint})` : 'Provider default'}
+              </option>
+              {#each availableModels as m (m.id)}
+                <option value={m.id}>{m.label}</option>
+              {/each}
+              <option value="__custom__">Custom model ID...</option>
+            </select>
+          </label>
+        </div>
+
+        {#if showCustomModelInput}
+          <label class="engine-field">
+            <span class="engine-lbl">Custom model ID</span>
+            <input
+              class="engine-in selectable"
+              bind:value={model}
+              placeholder={modelPlaceholder}
+            />
+          </label>
+        {/if}
 
         {#if isLocalRuntime}
           <label class="engine-field">
@@ -581,6 +623,58 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+
+  .section-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .section-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    letter-spacing: 0.01em;
+  }
+
+  .model-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+  }
+
+  .model-badge.kind-anthropic,
+  .model-badge.kind-claude {
+    background: rgba(249, 103, 14, 0.14);
+    color: #fb923c;
+  }
+
+  .model-badge.kind-openai {
+    background: rgba(20, 195, 112, 0.14);
+    color: #3be08d;
+  }
+
+  .model-badge.kind-xai {
+    background: rgba(144, 90, 251, 0.16);
+    color: #b794f4;
+  }
+
+  .model-badge.kind-ollama {
+    background: rgba(19, 184, 163, 0.16);
+    color: #2dd4bf;
+  }
+
+  .model-badge.kind-agy {
+    background: rgba(24, 132, 252, 0.16);
+    color: #60a5fa;
   }
 
   .two-col {
