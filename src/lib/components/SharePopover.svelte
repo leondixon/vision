@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Lock, X, Trash2 } from 'lucide-svelte';
+  import { Lock, Users, X, Trash2 } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
   import type { Bot } from '../types';
@@ -14,21 +14,82 @@
   let inviteRole = $state<'member' | 'manager'>('member');
   let showPromo = $state(true);
   let adding = $state(false);
+  let validationError = $state<string | null>(null);
+  let togglingAccess = $state(false);
+  let updatingMemberId = $state<string | null>(null);
+  let removingMemberId = $state<string | null>(null);
+
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+  function parseInvite(rawInput: string): { name: string; email: string } | null {
+    const raw = rawInput.trim();
+    if (!raw) return null;
+    if (raw.includes('@')) {
+      if (!EMAIL_RE.test(raw)) return null;
+      const localPart = raw.split('@')[0]?.trim() || '';
+      if (!localPart) return null;
+      return { name: localPart, email: raw };
+    }
+    return { name: raw, email: '' };
+  }
+
+  const parsedInvite = $derived(parseInvite(inviteInput));
 
   async function handleAddMember() {
-    const raw = inviteInput.trim();
-    if (!raw || adding) return;
+    if (adding) return;
+    const parsed = parseInvite(inviteInput);
+    if (!parsed) {
+      validationError = inviteInput.trim().includes('@')
+        ? 'Enter a valid email address (e.g. alex@company.com)'
+        : 'Enter a valid name or email address';
+      return;
+    }
+
+    validationError = null;
     adding = true;
     try {
-      const isEmail = raw.includes('@');
-      const name = isEmail ? raw.split('@')[0] : raw;
-      const email = isEmail ? raw : '';
-      await store.addBotMember(bot.id, name, email, inviteRole);
+      await store.addBotMember(bot.id, parsed.name, parsed.email, inviteRole);
       inviteInput = '';
     } catch (e: any) {
       store.showToast(e?.message || 'Failed to add member');
     } finally {
       adding = false;
+    }
+  }
+
+  async function handleToggleAccess() {
+    if (togglingAccess) return;
+    togglingAccess = true;
+    try {
+      await store.updateBot(bot.id, { is_private: !bot.is_private });
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to update access');
+    } finally {
+      togglingAccess = false;
+    }
+  }
+
+  async function handleRoleChange(memberId: string, nextRole: string) {
+    if (updatingMemberId === memberId) return;
+    updatingMemberId = memberId;
+    try {
+      await store.updateBotMemberRole(bot.id, memberId, nextRole);
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to update member role');
+    } finally {
+      updatingMemberId = null;
+    }
+  }
+
+  async function handleRemoveMember(memberId: string) {
+    if (removingMemberId === memberId) return;
+    removingMemberId = memberId;
+    try {
+      await store.removeBotMember(bot.id, memberId);
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to remove member');
+    } finally {
+      removingMemberId = null;
     }
   }
 
@@ -43,7 +104,12 @@
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="share-pop" onclick={(e) => e.stopPropagation()}>
-  <div class="pop-title">Share this Bot</div>
+  <div class="pop-head">
+    <div class="pop-title">Share this Bot</div>
+    <button class="pop-close" onclick={onclose} aria-label="Close">
+      <X size={14} />
+    </button>
+  </div>
 
   {#if showPromo}
     <div class="promo-card">
@@ -68,6 +134,9 @@
       class="share-input selectable"
       placeholder="Name or email"
       bind:value={inviteInput}
+      oninput={() => {
+        if (validationError) validationError = null;
+      }}
       onkeydown={(e) => {
         if (e.key === 'Enter') handleAddMember();
       }}
@@ -78,22 +147,30 @@
     </select>
     <button
       class="add-member-btn"
-      disabled={!inviteInput.trim() || adding}
+      disabled={!parsedInvite || adding}
       onclick={handleAddMember}
     >
-      Add
+      {adding ? '...' : 'Add'}
     </button>
   </div>
+
+  {#if validationError}
+    <div class="validation-err" role="alert">{validationError}</div>
+  {/if}
 
   <div class="access-lbl">Who has access</div>
   <button
     class="access-row"
-    onclick={async () => {
-      await store.updateBot(bot.id, { is_private: !bot.is_private });
-      onclose();
-    }}
+    disabled={togglingAccess}
+    onclick={handleToggleAccess}
   >
-    <span class="acc-ico"><Lock size={14} /></span>
+    <span class="acc-ico">
+      {#if bot.is_private}
+        <Lock size={14} />
+      {:else}
+        <Users size={14} />
+      {/if}
+    </span>
     <span>{bot.is_private ? 'Only you ▾' : 'Workspace team ▾'}</span>
   </button>
 
@@ -101,7 +178,7 @@
     <div class="member-row">
       <div class="m-left">
         <span class="u-sm">{store.settings.user_initials}</span>
-        <span>{store.settings.user_name} <span class="muted">(you)</span></span>
+        <span class="m-name">{store.settings.user_name} <span class="muted">(you)</span></span>
       </div>
       <span class="muted">Owner</span>
     </div>
@@ -118,14 +195,22 @@
           </div>
         </div>
         <div class="m-right">
-          <span class="role-badge" class:manager={member.role === 'manager'}>
-            {member.role === 'manager' ? 'Manager' : 'Member'}
-          </span>
+          <select
+            class="member-role-select"
+            value={member.role === 'manager' ? 'manager' : 'member'}
+            disabled={updatingMemberId === member.id || removingMemberId === member.id}
+            aria-label="Role for {member.name}"
+            onchange={(e) => handleRoleChange(member.id, e.currentTarget.value)}
+          >
+            <option value="member">Member</option>
+            <option value="manager">Manager</option>
+          </select>
           <button
             class="remove-btn"
             title="Remove member"
             aria-label="Remove {member.name}"
-            onclick={() => store.removeBotMember(bot.id, member.id)}
+            disabled={removingMemberId === member.id}
+            onclick={() => handleRemoveMember(member.id)}
           >
             <Trash2 size={13} />
           </button>
@@ -140,25 +225,47 @@
     position: absolute;
     top: 44px;
     right: 0;
-    width: 356px;
-    background: #1d1d1f;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    width: 364px;
+    background: var(--bg-chat);
+    border: 1px solid var(--border-medium);
     border-radius: 16px;
     padding: 16px;
-    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
     z-index: 120;
     animation: fade-in 0.12s ease-out;
+  }
+
+  .pop-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
   }
 
   .pop-title {
     font-size: 14.5px;
     font-weight: 600;
-    color: #f3f3f3;
-    margin-bottom: 12px;
+    color: var(--text-strong);
+  }
+
+  .pop-close {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pop-close:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
   }
 
   .promo-card {
-    background: #252527;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     border-radius: 12px;
     padding: 18px 16px;
     text-align: center;
@@ -185,8 +292,8 @@
     width: 32px;
     height: 32px;
     border-radius: 50%;
-    background: #353538;
-    color: #e4e4e7;
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
     font-size: 12px;
     font-weight: 500;
     display: flex;
@@ -201,7 +308,7 @@
   .promo-heading {
     font-size: 14px;
     font-weight: 600;
-    color: #f5f5f5;
+    color: var(--text-strong);
     margin-bottom: 5px;
   }
 
@@ -215,15 +322,15 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    margin-bottom: 14px;
+    margin-bottom: 10px;
   }
 
   .share-input {
     flex: 1;
     min-width: 0;
     height: 36px;
-    background: #171718;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
     border-radius: 10px;
     padding: 0 10px;
     font-size: 13px;
@@ -233,8 +340,8 @@
 
   .role-select {
     height: 36px;
-    background: #171718;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
     border-radius: 10px;
     padding: 0 8px;
     font-size: 12.5px;
@@ -260,11 +367,17 @@
     cursor: not-allowed;
   }
 
+  .validation-err {
+    margin: -4px 0 10px;
+    font-size: 11.5px;
+    color: var(--danger);
+  }
+
   .members-list {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    max-height: 180px;
+    max-height: 190px;
     overflow-y: auto;
   }
 
@@ -297,17 +410,21 @@
     flex-shrink: 0;
   }
 
-  .role-badge {
-    font-size: 11px;
-    padding: 2px 7px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
-    color: var(--text-secondary);
+  .member-role-select {
+    height: 26px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 0 6px;
+    font-size: 11.5px;
+    color: var(--text-primary);
+    outline: none;
+    cursor: pointer;
   }
 
-  .role-badge.manager {
-    background: rgba(24, 132, 252, 0.16);
-    color: #7cc0ff;
+  .member-role-select:disabled {
+    opacity: 0.55;
+    cursor: default;
   }
 
   .remove-btn {
@@ -320,15 +437,20 @@
     justify-content: center;
   }
 
-  .remove-btn:hover {
-    background: rgba(240, 77, 88, 0.14);
-    color: #f04d58;
+  .remove-btn:hover:not(:disabled) {
+    background: rgba(229, 57, 69, 0.14);
+    color: var(--danger);
+  }
+
+  .remove-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
 
   .access-lbl {
     font-size: 12px;
     color: var(--text-secondary);
-    margin-bottom: 8px;
+    margin: 4px 0 6px;
   }
 
   .access-row {
@@ -339,31 +461,37 @@
     padding: 8px 6px;
     border-radius: 10px;
     font-size: 13.5px;
-    color: #f0f0f0;
+    color: var(--text-primary);
     text-align: left;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    border-bottom: 1px solid var(--border-subtle);
     margin-bottom: 8px;
   }
 
-  .access-row:hover {
-    background: rgba(255, 255, 255, 0.05);
+  .access-row:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+  }
+
+  .access-row:disabled {
+    opacity: 0.6;
   }
 
   .acc-ico {
     width: 28px;
     height: 28px;
     border-radius: 8px;
-    background: #27272a;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
     justify-content: center;
-    color: #c8c8ce;
+    color: var(--text-secondary);
   }
 
   .member-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     padding: 6px 4px;
     font-size: 13.5px;
   }
@@ -372,18 +500,22 @@
     display: flex;
     align-items: center;
     gap: 10px;
+    min-width: 0;
   }
 
   .u-sm {
     width: 28px;
     height: 28px;
     border-radius: 50%;
-    background: #27272a;
-    color: #d4d4d8;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
     font-size: 11px;
+    font-weight: 500;
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
   }
 
   .muted {

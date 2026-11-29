@@ -1,8 +1,19 @@
 <script lang="ts">
-  import { X, Plus, ArrowUp, ArrowDown, Trash2, Clock, Sparkles } from 'lucide-svelte';
+  import {
+    X,
+    Plus,
+    ArrowUp,
+    ArrowDown,
+    Trash2,
+    Clock,
+    Sparkles,
+    Play,
+    CheckCircle2
+  } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
   import { getEffectiveSwatch } from '../colors';
+  import type { TeachTaskResponse } from '../types';
 
   let name = $state('');
   let description = $state('');
@@ -11,12 +22,21 @@
   let scheduleLabel = $state('Weekdays around 9:00 AM');
   let intervalMinutes = $state(1440);
   let submitting = $state(false);
+  let savedResult = $state<TeachTaskResponse | null>(null);
+  let runningNow = $state(false);
 
   const bot = $derived(store.activeBot);
   const swatch = $derived(getEffectiveSwatch(bot?.color || '#a16b39', store.settings.accent));
 
   const validSteps = $derived(steps.map((s) => s.trim()).filter(Boolean));
-  const canSubmit = $derived(Boolean(bot && name.trim() && !submitting));
+  const canSubmit = $derived(
+    Boolean(bot && name.trim() && validSteps.length > 0 && !submitting)
+  );
+
+  function closeModal() {
+    if (submitting || runningNow) return;
+    store.teachTaskOpen = false;
+  }
 
   function addStep() {
     steps = [...steps, ''];
@@ -41,10 +61,10 @@
   }
 
   async function handleSubmit() {
-    if (!bot || !name.trim() || submitting) return;
+    if (!bot || !name.trim() || validSteps.length === 0 || submitting) return;
     submitting = true;
     try {
-      await store.teachTask(bot.id, {
+      const res = await store.teachTask(bot.id, {
         name: name.trim(),
         description: description.trim(),
         steps: validSteps,
@@ -52,33 +72,136 @@
         schedule_label: createRoutine ? scheduleLabel.trim() || 'Daily' : null,
         interval_minutes: createRoutine ? intervalMinutes : null
       });
-      store.teachTaskOpen = false;
+      savedResult = res;
     } catch (e: any) {
       store.showToast(e?.message || 'Failed to teach task');
     } finally {
       submitting = false;
     }
   }
+
+  async function handleRunNow() {
+    if (!savedResult || !bot || runningNow) return;
+    runningNow = true;
+    try {
+      if (savedResult.routine) {
+        await store.runRoutineNow(savedResult.routine);
+      } else {
+        const prompt = `Run the "${savedResult.skill.name}" workflow now.`;
+        store.teachTaskOpen = false;
+        void store.sendMessage(prompt);
+        return;
+      }
+      store.teachTaskOpen = false;
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to run task');
+    } finally {
+      runningNow = false;
+    }
+  }
+
+  function handleKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeModal();
+    }
+  }
 </script>
 
-{#if bot}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="backdrop" onclick={() => (store.teachTaskOpen = false)}>
-    <div class="modal" onclick={(e) => e.stopPropagation()}>
+<svelte:window onkeydown={handleKeydown} />
+
+<!-- svelte-ignore a11y_click_events_have_key_events -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="backdrop" onclick={closeModal}>
+  <div class="modal" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => e.stopPropagation()}>
+    {#if !bot}
+      <div class="modal-header">
+        <div class="header-left">
+          <div>
+            <h2>Teach a workflow</h2>
+            <p class="subtitle">Select or create a Bot before defining a manual workflow.</p>
+          </div>
+        </div>
+        <button class="close-x" onclick={closeModal} aria-label="Close">
+          <X size={16} />
+        </button>
+      </div>
+      <div class="empty-body">
+        <p>No active Bot is available yet. Create a Bot first to teach it reusable steps and routines.</p>
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" onclick={closeModal}>Close</button>
+          <button
+            type="button"
+            class="btn-primary"
+            style:background={swatch.btnBg}
+            style:color={swatch.textOnAccent}
+            onclick={() => {
+              store.teachTaskOpen = false;
+              store.createBotOpen = true;
+            }}
+          >
+            Create a Bot
+          </button>
+        </div>
+      </div>
+    {:else if savedResult}
       <div class="modal-header">
         <div class="header-left">
           <BotAvatar shape={bot.shape} color={bot.color} size={34} />
           <div>
-            <h2>Show {bot.name} how it's done</h2>
-            <p class="subtitle">Turn a repeatable workflow into a reusable skill and optional routine.</p>
+            <h2>Workflow saved for {bot.name}</h2>
+            <p class="subtitle">Your manual workflow is ready to use anytime.</p>
           </div>
         </div>
-        <button
-          class="close-x"
-          onclick={() => (store.teachTaskOpen = false)}
-          aria-label="Close"
-        >
+        <button class="close-x" disabled={runningNow} onclick={closeModal} aria-label="Close">
+          <X size={16} />
+        </button>
+      </div>
+
+      <div class="saved-body">
+        <div class="saved-card">
+          <span class="saved-ico"><CheckCircle2 size={18} /></span>
+          <div class="saved-meta">
+            <div class="saved-title">{savedResult.skill.name}</div>
+            <div class="saved-sub">
+              {#if savedResult.routine}
+                Saved as a skill and scheduled routine ({savedResult.routine.schedule_label}).
+              {:else}
+                Saved as a reusable skill for {bot.name}.
+              {/if}
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn-ghost" disabled={runningNow} onclick={closeModal}>
+            Done
+          </button>
+          <button
+            type="button"
+            class="btn-primary"
+            style:background={swatch.btnBg}
+            style:color={swatch.textOnAccent}
+            disabled={runningNow}
+            onclick={handleRunNow}
+          >
+            <Play size={13} />
+            <span>{runningNow ? 'Running...' : 'Run now'}</span>
+          </button>
+        </div>
+      </div>
+    {:else}
+      <div class="modal-header">
+        <div class="header-left">
+          <BotAvatar shape={bot.shape} color={bot.color} size={34} />
+          <div>
+            <h2>Teach {bot.name} a workflow</h2>
+            <p class="subtitle">
+              Write out manual step-by-step instructions to save as a reusable skill and optional routine.
+            </p>
+          </div>
+        </div>
+        <button class="close-x" disabled={submitting} onclick={closeModal} aria-label="Close">
           <X size={16} />
         </button>
       </div>
@@ -107,14 +230,16 @@
             id="teach-desc"
             class="text-area selectable"
             rows="2"
-            placeholder="What outcome should {bot.name} produce when running this task?"
+            placeholder="What outcome should {bot.name} produce when running this workflow?"
             bind:value={description}
           ></textarea>
         </div>
 
         <div class="field">
           <div class="steps-head">
-            <span class="field-lbl">Steps</span>
+            <span class="field-lbl">
+              Manual Steps <span class="req-hint">(at least 1 required)</span>
+            </span>
             <button type="button" class="add-step-btn" onclick={addStep}>
               <Plus size={13} />
               <span>Add step</span>
@@ -164,6 +289,10 @@
               </div>
             {/each}
           </div>
+
+          {#if validSteps.length === 0}
+            <div class="step-validation">Enter at least one non-empty step to save this workflow.</div>
+          {/if}
         </div>
 
         <!-- Routine toggle -->
@@ -213,11 +342,7 @@
         </div>
 
         <div class="modal-footer">
-          <button
-            type="button"
-            class="btn-ghost"
-            onclick={() => (store.teachTaskOpen = false)}
-          >
+          <button type="button" class="btn-ghost" disabled={submitting} onclick={closeModal}>
             Cancel
           </button>
           <button
@@ -232,9 +357,9 @@
           </button>
         </div>
       </form>
-    </div>
+    {/if}
   </div>
-{/if}
+</div>
 
 <style>
   .backdrop {
@@ -258,7 +383,7 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
   }
 
   .modal-header {
@@ -300,9 +425,53 @@
     flex-shrink: 0;
   }
 
-  .close-x:hover {
+  .close-x:hover:not(:disabled) {
     background: var(--bg-surface-hover);
     color: var(--text-strong);
+  }
+
+  .empty-body,
+  .saved-body {
+    padding: 18px 20px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .empty-body p {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--text-secondary);
+    line-height: 1.5;
+  }
+
+  .saved-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 14px;
+    border-radius: 13px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .saved-ico {
+    color: #14a862;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .saved-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .saved-sub {
+    margin-top: 3px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    line-height: 1.4;
   }
 
   .form-body {
@@ -325,6 +494,11 @@
     font-size: 12.5px;
     font-weight: 500;
     color: var(--text-secondary);
+  }
+
+  .req-hint {
+    font-weight: 400;
+    color: var(--text-muted);
   }
 
   .text-in,
@@ -424,12 +598,17 @@
   }
 
   .step-ico.del:hover:not(:disabled) {
-    color: #f04d58;
+    color: var(--danger);
   }
 
   .step-ico:disabled {
     opacity: 0.3;
     cursor: default;
+  }
+
+  .step-validation {
+    font-size: 11.5px;
+    color: var(--text-muted);
   }
 
   .routine-card {
@@ -471,7 +650,7 @@
     width: 38px;
     height: 22px;
     border-radius: 999px;
-    background: #35353a;
+    background: var(--bg-surface-active);
     padding: 2px;
     display: flex;
     align-items: center;
@@ -514,7 +693,7 @@
     color: var(--text-secondary);
   }
 
-  .btn-ghost:hover {
+  .btn-ghost:hover:not(:disabled) {
     background: var(--bg-surface-hover);
     color: var(--text-strong);
   }

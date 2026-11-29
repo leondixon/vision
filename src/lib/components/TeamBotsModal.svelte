@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { X, Search, Sparkles, Clock, Users, ArrowRight } from 'lucide-svelte';
+  import { X, Search, Sparkles, Clock, Users, ArrowRight, CheckCircle2 } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
+  import { api } from '../api';
   import { store } from '../stores/app.svelte';
-  import type { BotShape } from '../types';
+  import type { Bot, BotShape } from '../types';
 
   interface BotTemplate {
     id: string;
@@ -165,19 +166,64 @@
   ];
 
   const categories = ['All', 'Engineering', 'Operations', 'Research', 'macOS'] as const;
+  type Category = (typeof categories)[number];
 
   let query = $state('');
-  let selectedCategory = $state<(typeof categories)[number]>('All');
+  let selectedCategory = $state<Category>('All');
   let installingId = $state<string | null>(null);
+  let confirmDuplicateId = $state<string | null>(null);
+
+  const installedByTemplateId = $derived.by(() => {
+    const map = new Map<string, Bot>();
+    for (const tpl of TEMPLATES) {
+      const targetName = tpl.name.trim().toLowerCase();
+      const match = store.bots.find((b) => b.name.trim().toLowerCase() === targetName);
+      if (match) map.set(tpl.id, match);
+    }
+    return map;
+  });
+
+  function botMatchesCategory(bot: Bot, cat: Category): boolean {
+    if (cat === 'All') return true;
+    const tplMatch = TEMPLATES.find(
+      (t) => t.name.trim().toLowerCase() === bot.name.trim().toLowerCase()
+    );
+    if (tplMatch) return tplMatch.category === cat;
+
+    if (bot.section && bot.section.trim().toLowerCase() === cat.toLowerCase()) {
+      return true;
+    }
+
+    const haystack = `${bot.name} ${bot.description || ''} ${bot.section || ''} ${bot.provider || ''}`.toLowerCase();
+    if (cat === 'Engineering') {
+      return /\b(eng|engineer|engineering|code|pr|review|architect|release|dev|claude_code|antigravity)\b/.test(
+        haystack
+      );
+    }
+    if (cat === 'Operations') {
+      return /\b(ops|operation|operations|standup|incident|triage|support|chief|coordinator|manager)\b/.test(
+        haystack
+      );
+    }
+    if (cat === 'Research') {
+      return /\b(research|intel|scout|analyst|market|competitor)\b/.test(haystack);
+    }
+    if (cat === 'macOS') {
+      return /\b(mac|macos|apple|notes|calendar|reminders|imessage)\b/.test(haystack);
+    }
+    return false;
+  }
 
   const sharedBots = $derived.by(() => {
     const q = query.trim().toLowerCase();
     return store.bots.filter((b) => {
       if (b.is_private) return false;
+      if (!botMatchesCategory(b, selectedCategory)) return false;
       if (!q) return true;
       return (
         b.name.toLowerCase().includes(q) ||
-        (b.description || '').toLowerCase().includes(q)
+        (b.description || '').toLowerCase().includes(q) ||
+        (b.section || '').toLowerCase().includes(q)
       );
     });
   });
@@ -201,26 +247,47 @@
     return 'Default model';
   }
 
+  function closeModal() {
+    if (installingId) return;
+    store.teamBotsOpen = false;
+  }
+
   async function openSharedBot(botId: string) {
+    if (installingId) return;
     store.teamBotsOpen = false;
     await store.selectBot(botId);
   }
 
   async function installTemplate(tpl: BotTemplate) {
     if (installingId) return;
+
+    const existing = installedByTemplateId.get(tpl.id);
+    if (existing && confirmDuplicateId !== tpl.id) {
+      confirmDuplicateId = tpl.id;
+      return;
+    }
+
+    confirmDuplicateId = null;
     installingId = tpl.id;
     try {
-      await store.createBot(tpl.name, tpl.shape, tpl.color, {
+      const botName = existing ? `${tpl.name} Copy` : tpl.name;
+      const createdBot = await api.createBot({
+        name: botName,
+        shape: tpl.shape,
+        color: tpl.color,
         description: tpl.description,
         system_prompt: tpl.system_prompt,
         provider: tpl.provider
       });
 
+      store.patchBotInList(createdBot);
+
       if (tpl.starterSkill) {
         await store.createSkill(
           tpl.starterSkill.name,
           tpl.starterSkill.description,
-          tpl.starterSkill.instructions
+          tpl.starterSkill.instructions,
+          createdBot.id
         );
       }
 
@@ -228,27 +295,39 @@
         await store.createRoutine(
           tpl.starterRoutine.title,
           tpl.starterRoutine.schedule_label,
-          tpl.starterRoutine.prompt
+          tpl.starterRoutine.prompt,
+          createdBot.id
         );
       }
 
+      await store.selectBot(createdBot.id);
       store.teamBotsOpen = false;
-      store.showToast(`Installed "${tpl.name}"`);
+      store.showToast(`Installed "${createdBot.name}"`);
     } catch (e: any) {
       store.showToast(e?.message || `Failed to install ${tpl.name}`);
     } finally {
       installingId = null;
     }
   }
+
+  function handleKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeModal();
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleKeydown} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="backdrop" onclick={() => (store.teamBotsOpen = false)}>
-  <div class="modal" onclick={(e) => e.stopPropagation()}>
+<div class="backdrop" onclick={closeModal}>
+  <div class="modal" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => e.stopPropagation()}>
     <button
       class="close-x"
-      onclick={() => (store.teamBotsOpen = false)}
+      disabled={installingId !== null}
+      onclick={closeModal}
       aria-label="Close"
     >
       <X size={16} />
@@ -276,7 +355,10 @@
           <button
             class="cat-pill"
             class:active={selectedCategory === cat}
-            onclick={() => (selectedCategory = cat)}
+            onclick={() => {
+              selectedCategory = cat;
+              confirmDuplicateId = null;
+            }}
           >
             {cat}
           </button>
@@ -324,11 +406,21 @@
       {:else}
         <div class="templates-grid">
           {#each filteredTemplates as tpl (tpl.id)}
-            <div class="tpl-card">
+            {@const existingBot = installedByTemplateId.get(tpl.id)}
+            {@const confirmingDup = confirmDuplicateId === tpl.id}
+            <div class="tpl-card" class:installed={Boolean(existingBot)}>
               <div class="tpl-top">
                 <BotAvatar shape={tpl.shape} color={tpl.color} size={40} />
                 <div class="tpl-head-meta">
-                  <div class="tpl-name">{tpl.name}</div>
+                  <div class="tpl-name-row">
+                    <span class="tpl-name">{tpl.name}</span>
+                    {#if existingBot}
+                      <span class="installed-pill" title="A bot with this name is already installed">
+                        <CheckCircle2 size={11} />
+                        <span>Installed</span>
+                      </span>
+                    {/if}
+                  </div>
                   <div class="tpl-badges">
                     <span class="badge cat">{tpl.category}</span>
                     <span class="badge prov">{providerBadge(tpl.provider)}</span>
@@ -337,6 +429,12 @@
               </div>
 
               <p class="tpl-desc">{tpl.description}</p>
+
+              {#if confirmingDup}
+                <div class="dup-warn">
+                  “{tpl.name}” is already in your workspace. Click again to install a copy.
+                </div>
+              {/if}
 
               <div class="tpl-footer">
                 {#if tpl.starterSkill}
@@ -351,13 +449,34 @@
                   </span>
                 {/if}
 
-                <button
-                  class="install-btn"
-                  disabled={installingId !== null}
-                  onclick={() => installTemplate(tpl)}
-                >
-                  {installingId === tpl.id ? 'Installing...' : 'Install Bot'}
-                </button>
+                <div class="tpl-actions">
+                  {#if existingBot}
+                    <button
+                      class="open-btn"
+                      disabled={installingId !== null}
+                      onclick={() => openSharedBot(existingBot.id)}
+                    >
+                      Open
+                    </button>
+                  {/if}
+                  <button
+                    class="install-btn"
+                    class:secondary={Boolean(existingBot) && !confirmingDup}
+                    class:warn={confirmingDup}
+                    disabled={installingId !== null}
+                    onclick={() => installTemplate(tpl)}
+                  >
+                    {#if installingId === tpl.id}
+                      Installing...
+                    {:else if confirmingDup}
+                      Install Copy
+                    {:else if existingBot}
+                      Install Copy
+                    {:else}
+                      Install Bot
+                    {/if}
+                  </button>
+                </div>
               </div>
             </div>
           {/each}
@@ -391,7 +510,7 @@
     position: relative;
     display: flex;
     flex-direction: column;
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
   }
 
   .close-x {
@@ -407,9 +526,14 @@
     justify-content: center;
   }
 
-  .close-x:hover {
+  .close-x:hover:not(:disabled) {
     color: var(--text-strong);
     background: var(--bg-surface-hover);
+  }
+
+  .close-x:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
 
   .top-row {
@@ -452,8 +576,8 @@
 
   .search-box input {
     flex: 1;
-    background: transparent;
-    border: none;
+    background: transparent !important;
+    border: none !important;
     outline: none;
     font-size: 13.5px;
     color: var(--text-strong);
@@ -570,7 +694,7 @@
     flex-shrink: 0;
   }
 
-  .open-btn:hover {
+  .open-btn:hover:not(:disabled) {
     background: var(--bg-surface-active);
   }
 
@@ -591,6 +715,10 @@
     gap: 10px;
   }
 
+  .tpl-card.installed {
+    border-color: rgba(20, 195, 112, 0.3);
+  }
+
   .tpl-top {
     display: flex;
     align-items: center;
@@ -602,10 +730,29 @@
     flex: 1;
   }
 
+  .tpl-name-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
   .tpl-name {
     font-size: 14px;
     font-weight: 600;
     color: var(--text-strong);
+  }
+
+  .installed-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(20, 195, 112, 0.14);
+    color: #14a862;
+    font-size: 11px;
+    font-weight: 500;
   }
 
   .tpl-badges {
@@ -624,8 +771,8 @@
   }
 
   .badge.cat {
-    background: rgba(77, 155, 255, 0.14);
-    color: #5ca4ff;
+    background: var(--accent-soft);
+    color: var(--accent-color);
   }
 
   .badge.prov {
@@ -639,6 +786,16 @@
     line-height: 1.45;
     color: var(--text-secondary);
     flex: 1;
+  }
+
+  .dup-warn {
+    font-size: 11.5px;
+    line-height: 1.4;
+    padding: 6px 9px;
+    border-radius: 8px;
+    background: rgba(246, 148, 18, 0.14);
+    border: 1px solid rgba(246, 148, 18, 0.35);
+    color: var(--text-primary);
   }
 
   .tpl-footer {
@@ -665,6 +822,13 @@
     text-overflow: ellipsis;
   }
 
+  .tpl-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
   .install-btn {
     height: 30px;
     padding: 0 13px;
@@ -675,6 +839,17 @@
     font-weight: 600;
     flex-shrink: 0;
     transition: opacity 0.12s ease;
+  }
+
+  .install-btn.secondary {
+    background: transparent;
+    border: 1px solid var(--border-medium);
+    color: var(--text-primary);
+  }
+
+  .install-btn.warn {
+    background: #d97706;
+    color: #ffffff;
   }
 
   .install-btn:hover:not(:disabled) {
