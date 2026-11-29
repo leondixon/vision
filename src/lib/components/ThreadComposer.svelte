@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
-  import { Paperclip, Mic, ArrowUp, X, FileText, AtSign } from 'lucide-svelte';
+  import { Paperclip, Mic, ArrowUp, Square, X, FileText, AtSign } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
@@ -26,12 +26,34 @@
   let recognition: any = null;
   let dictationBaseText = '';
   let lastDictationTrigger = 0;
+  let loadedDraftKey: string | null = null;
 
   const thread = $derived(store.activeThread);
-  const isBusy = $derived(store.activeThreadThinkingBot !== null);
+  const isBusy = $derived(
+    thread !== null &&
+      (store.isThreadStreaming(thread.id) || store.activeThreadThinkingBot !== null)
+  );
   const hasContent = $derived(
     text.trim().length > 0 || store.threadPendingAttachments.length > 0
   );
+
+  // Restore per-thread draft when active thread changes
+  $effect(() => {
+    const key = thread ? `thread:${thread.id}` : null;
+    if (key !== loadedDraftKey) {
+      loadedDraftKey = key;
+      text = key ? untrack(() => store.getDraft(key)) : '';
+      mentionQuery = null;
+      mentionStart = -1;
+      requestAnimationFrame(autoResize);
+    }
+  });
+
+  function persistDraft(nextText: string) {
+    if (thread) {
+      store.setDraft(`thread:${thread.id}`, nextText);
+    }
+  }
 
   const participantIds = $derived(
     new Set((thread?.participants ?? []).map((p) => p.bot_id))
@@ -99,19 +121,57 @@
     textareaEl.style.height = Math.min(textareaEl.scrollHeight, 150) + 'px';
   }
 
+  function escapeRegExp(str: string): string {
+    return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
   function detectMention() {
     if (!textareaEl) return;
     const pos = textareaEl.selectionStart ?? text.length;
     const before = text.slice(0, pos);
-    const match = before.match(/(^|[\s([{"'])@([^\s@]*)$/);
+    const match = before.match(/(^|[\s([{"'])@([^@\n]{0,40})$/);
     if (match) {
-      mentionQuery = match[2] ?? '';
-      mentionStart = pos - (match[2]?.length ?? 0) - 1;
-      mentionIndex = 0;
-    } else {
-      mentionQuery = null;
-      mentionStart = -1;
+      const rawQuery = match[2] ?? '';
+      const qLower = rawQuery.toLowerCase();
+      const hasMatch =
+        rawQuery === '' || allCandidates.some((c) => c.label.toLowerCase().includes(qLower));
+      if (hasMatch) {
+        mentionQuery = rawQuery;
+        mentionStart = pos - rawQuery.length - 1;
+        mentionIndex = 0;
+        return;
+      }
     }
+    mentionQuery = null;
+    mentionStart = -1;
+  }
+
+  function resolveTargetBotIds(content: string): string[] {
+    const ids: string[] = [];
+    const addId = (id: string) => {
+      if (!ids.includes(id)) ids.push(id);
+    };
+
+    if (/(^|[\s([{"'])@(all|everyone|channel)(?=$|[\s.,!?:;)\]}"'])/i.test(content)) {
+      for (const p of thread?.participants ?? []) {
+        addId(p.bot_id);
+      }
+    }
+
+    const sortedBots = [...store.bots].sort((a, b) => b.name.length - a.name.length);
+    for (const bot of sortedBots) {
+      const name = bot.name.trim();
+      if (!name) continue;
+      const re = new RegExp(
+        `(^|[\\s([{"'])@${escapeRegExp(name)}(?=$|[\\s.,!?:;)\\]}"'])`,
+        'i'
+      );
+      if (re.test(content)) {
+        addId(bot.id);
+      }
+    }
+
+    return ids;
   }
 
   function insertMention(candidate: MentionCandidate) {
@@ -120,6 +180,7 @@
     const start = mentionStart >= 0 ? mentionStart : pos;
     const next = text.slice(0, start) + candidate.insert + text.slice(pos);
     text = next;
+    persistDraft(text);
     mentionQuery = null;
     mentionStart = -1;
     requestAnimationFrame(() => {
@@ -138,6 +199,7 @@
     } else {
       text = `${text}${token}`;
     }
+    persistDraft(text);
     requestAnimationFrame(() => {
       if (!textareaEl) return;
       textareaEl.focus();
@@ -211,6 +273,7 @@
         }
       }
       text = dictationBaseText + transcript;
+      persistDraft(text);
       requestAnimationFrame(() => {
         autoResize();
         detectMention();
@@ -267,12 +330,22 @@
   async function submit() {
     if (!hasContent || isBusy) return;
     stopDictation();
+    const targetThreadId = thread?.id ?? null;
     const payload = text;
+    const targetBotIds = resolveTargetBotIds(payload);
     text = '';
+    if (targetThreadId) store.setDraft(`thread:${targetThreadId}`, '');
     mentionQuery = null;
     mentionStart = -1;
     if (textareaEl) textareaEl.style.height = 'auto';
-    await store.sendThreadMessage(payload);
+    await store.sendThreadMessage(payload, targetBotIds);
+    if (targetThreadId && thread?.id === targetThreadId && !text) {
+      const restored = store.getDraft(`thread:${targetThreadId}`);
+      if (restored) {
+        text = restored;
+        requestAnimationFrame(autoResize);
+      }
+    }
   }
 
   function handlePaste(e: ClipboardEvent) {
@@ -379,10 +452,8 @@
           <span class="att-name">{att.original_name}</span>
           <button
             class="att-remove"
-            onclick={() =>
-              (store.threadPendingAttachments = store.threadPendingAttachments.filter(
-                (a) => a.id !== att.id
-              ))}
+            onclick={() => store.removePendingAttachment(att, 'thread')}
+            aria-label="Remove attachment"
           >
             <X size={12} />
           </button>
@@ -428,6 +499,7 @@
       oninput={() => {
         autoResize();
         detectMention();
+        persistDraft(text);
       }}
       onclick={detectMention}
       onkeydown={handleKeydown}
@@ -445,15 +517,26 @@
         <Mic size={16} strokeWidth={1.9} />
       </button>
 
-      <button
-        class="send-circle"
-        class:ready={hasContent && !isBusy}
-        disabled={!hasContent || isBusy}
-        title={isBusy ? 'Waiting for bot reply...' : 'Send message'}
-        onclick={submit}
-      >
-        <ArrowUp size={17} strokeWidth={2.3} />
-      </button>
+      {#if isBusy && thread}
+        <button
+          class="send-circle stop-btn"
+          title="Stop generating"
+          aria-label="Stop generating"
+          onclick={() => store.stopStreaming(thread.id)}
+        >
+          <Square size={12} fill="currentColor" />
+        </button>
+      {:else}
+        <button
+          class="send-circle"
+          class:ready={hasContent}
+          disabled={!hasContent}
+          title="Send message"
+          onclick={submit}
+        >
+          <ArrowUp size={17} strokeWidth={2.3} />
+        </button>
+      {/if}
     </div>
   </div>
 </div>
@@ -782,5 +865,14 @@
 
   .send-circle:disabled {
     cursor: default;
+  }
+
+  .send-circle.stop-btn {
+    background: #e53945;
+    color: #ffffff;
+  }
+
+  .send-circle.stop-btn:hover {
+    filter: brightness(1.08);
   }
 </style>

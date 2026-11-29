@@ -14,12 +14,22 @@
   let liveTranscript = $state('');
   let lastUserUtterance = $state('');
   let typedInput = $state('');
+  let eqLevels = $state<[number, number, number, number]>([10, 10, 10, 10]);
+  let hasLiveAudio = $state(false);
 
   let destroyed = false;
   let recognition: any = null;
   let restartTimer: ReturnType<typeof setTimeout> | null = null;
   let lastSpokenMessageId: string | null = null;
   let initializedSpokenId = false;
+  let availableVoices: SpeechSynthesisVoice[] = [];
+  let voicesChangedHandler: (() => void) | null = null;
+
+  // Web Audio AnalyserNode state
+  let audioCtx: AudioContext | null = null;
+  let analyser: AnalyserNode | null = null;
+  let mediaStream: MediaStream | null = null;
+  let eqRafId: number | null = null;
 
   const bot = $derived(store.activeBot);
   const swatch = $derived(getEffectiveSwatch(bot?.color || '#fc2c3e', store.settings.accent));
@@ -77,6 +87,182 @@
     const parsed = parseFloat(String(speed).replace(/x$/i, '').trim());
     if (!Number.isFinite(parsed) || parsed <= 0) return 1.0;
     return Math.min(2.0, Math.max(0.5, parsed));
+  }
+
+  function refreshVoices() {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    try {
+      const list = window.speechSynthesis.getVoices();
+      if (list && list.length > 0) {
+        availableVoices = list;
+      }
+    } catch {
+      // ignore voice enumeration errors
+    }
+  }
+
+  function selectBestVoice(
+    preferredName?: string | null,
+    targetLang?: string
+  ): SpeechSynthesisVoice | null {
+    refreshVoices();
+    const voices = availableVoices;
+    if (voices.length === 0) return null;
+
+    const pref = (preferredName || '').trim().toLowerCase();
+    if (pref && pref !== 'default' && pref !== 'system default') {
+      // 1. Exact name match
+      const exact = voices.find((v) => v.name.toLowerCase() === pref);
+      if (exact) return exact;
+
+      // 2. Name starts with or includes preferred voice name
+      const partial = voices.find(
+        (v) => v.name.toLowerCase().includes(pref) || pref.includes(v.name.toLowerCase())
+      );
+      if (partial) return partial;
+
+      // 3. Heuristic match for named personas (female/male voice hints)
+      const femaleHints = ['ara', 'eve', 'cora', 'nova', 'samantha', 'victoria', 'karen', 'moira', 'tessa'];
+      const maleHints = ['rex', 'sal', 'leo', 'daniel', 'alex', 'fred', 'oliver', 'aaron'];
+      const langBase = (targetLang || 'en').split('-')[0].toLowerCase();
+      const langVoices = voices.filter((v) => v.lang.toLowerCase().startsWith(langBase));
+      const pool = langVoices.length > 0 ? langVoices : voices;
+
+      if (femaleHints.some((h) => pref.includes(h))) {
+        const match = pool.find((v) =>
+          /samantha|karen|victoria|ava|allison|susan|moira|zira|aria|jenny|female/i.test(v.name)
+        );
+        if (match) return match;
+      } else if (maleHints.some((h) => pref.includes(h))) {
+        const match = pool.find((v) =>
+          /daniel|alex|tom|aaron|oliver|david|guy|mark|male/i.test(v.name)
+        );
+        if (match) return match;
+      }
+    }
+
+    // 4. Language match fallback
+    if (targetLang) {
+      const lowerLang = targetLang.toLowerCase();
+      const exactLang = voices.find((v) => v.lang.toLowerCase() === lowerLang);
+      if (exactLang) return exactLang;
+      const prefix = lowerLang.split('-')[0];
+      const prefixLang = voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
+      if (prefixLang) return prefixLang;
+    }
+
+    return voices.find((v) => v.default) ?? voices[0] ?? null;
+  }
+
+  function stopAudioAnalyser() {
+    if (eqRafId !== null) {
+      cancelAnimationFrame(eqRafId);
+      eqRafId = null;
+    }
+    if (mediaStream) {
+      for (const track of mediaStream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore track stop errors
+        }
+      }
+      mediaStream = null;
+    }
+    if (audioCtx) {
+      audioCtx.close().catch(() => {});
+      audioCtx = null;
+    }
+    analyser = null;
+    hasLiveAudio = false;
+    eqLevels = [10, 10, 10, 10];
+  }
+
+  async function startAudioAnalyser() {
+    if (destroyed || micMuted) return;
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) return;
+    if (audioCtx && analyser) return;
+
+    try {
+      let audioConstraint: boolean | MediaTrackConstraints = true;
+      const configuredMic = (store.settings.microphone || '').trim();
+      if (
+        configuredMic &&
+        configuredMic.toLowerCase() !== 'system default' &&
+        configuredMic.toLowerCase() !== 'default'
+      ) {
+        let resolvedDeviceId = configuredMic;
+        if (navigator.mediaDevices.enumerateDevices) {
+          try {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const audioInputs = devices.filter((d) => d.kind === 'audioinput');
+            const byId = audioInputs.find((d) => d.deviceId === configuredMic);
+            const byLabel = audioInputs.find(
+              (d) => d.label && d.label.toLowerCase() === configuredMic.toLowerCase()
+            );
+            if (byId) resolvedDeviceId = byId.deviceId;
+            else if (byLabel) resolvedDeviceId = byLabel.deviceId;
+          } catch {
+            // fall back to configuredMic as deviceId
+          }
+        }
+        audioConstraint = { deviceId: { ideal: resolvedDeviceId } };
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
+      if (destroyed || micMuted) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      const AudioCtxCtor =
+        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtxCtor) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      const ctx = new AudioCtxCtor();
+      const source = ctx.createMediaStreamSource(stream);
+      const node = ctx.createAnalyser();
+      node.fftSize = 64;
+      node.smoothingTimeConstant = 0.72;
+      source.connect(node);
+
+      mediaStream = stream;
+      audioCtx = ctx;
+      analyser = node;
+      hasLiveAudio = true;
+
+      const freqData = new Uint8Array(node.frequencyBinCount);
+      const tick = () => {
+        if (destroyed || !analyser) return;
+        if (listening && !micMuted) {
+          analyser.getByteFrequencyData(freqData);
+          const binCount = freqData.length;
+          const bands: [number, number, number, number] = [10, 10, 10, 10];
+          const step = Math.max(1, Math.floor(binCount / 4));
+          for (let b = 0; b < 4; b++) {
+            let sum = 0;
+            const start = b * step;
+            const end = Math.min(binCount, start + step);
+            for (let i = start; i < end; i++) {
+              sum += freqData[i];
+            }
+            const avg = end > start ? sum / (end - start) : 0;
+            bands[b] = Math.round(10 + (avg / 255) * 44);
+          }
+          eqLevels = bands;
+        } else {
+          eqLevels = [10, 10, 10, 10];
+        }
+        eqRafId = requestAnimationFrame(tick);
+      };
+      eqRafId = requestAnimationFrame(tick);
+    } catch {
+      // Graceful fallback to CSS animation if mic access is denied or unavailable
+      hasLiveAudio = false;
+    }
   }
 
   function stripMarkdown(input: string): string {
@@ -235,7 +421,12 @@
       bot?.language && bot.language.toLowerCase() !== 'follow system'
         ? bot.language
         : store.settings.language;
-    utterance.lang = resolveSpeechLang(preferredLang);
+    const resolvedLang = resolveSpeechLang(preferredLang);
+    utterance.lang = resolvedLang;
+    const matchedVoice = selectBestVoice(bot?.voice, resolvedLang);
+    if (matchedVoice) {
+      utterance.voice = matchedVoice;
+    }
 
     utterance.onstart = () => {
       if (!destroyed) speaking = true;
@@ -260,11 +451,25 @@
   async function sendUtterance(raw: string) {
     const trimmed = raw.trim();
     if (!trimmed || !bot || isThinking) return;
+    const prevLatestId = latestAssistantMessage?.id ?? null;
     stopListening();
     stopSpeaking();
     lastUserUtterance = trimmed;
     liveTranscript = '';
-    await store.sendMessage(trimmed);
+    try {
+      await store.sendMessage(trimmed);
+    } catch {
+      // store.sendMessage shows toast; auto-recover listening below
+    } finally {
+      if (
+        !destroyed &&
+        !speaking &&
+        !isThinking &&
+        (latestAssistantMessage?.id ?? null) === prevLatestId
+      ) {
+        scheduleResumeListening(450);
+      }
+    }
   }
 
   function handleTypedSubmit(e: SubmitEvent) {
@@ -283,9 +488,11 @@
     micMuted = !micMuted;
     if (micMuted) {
       stopListening();
+      stopAudioAnalyser();
       liveTranscript = '';
     } else {
       startListening();
+      startAudioAnalyser();
     }
   }
 
@@ -305,6 +512,7 @@
   function endCall() {
     stopListening();
     stopSpeaking();
+    stopAudioAnalyser();
     store.voiceOverlayOpen = false;
   }
 
@@ -318,10 +526,16 @@
     const SpeechRec =
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     speechSupported = Boolean(SpeechRec);
+    refreshVoices();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      voicesChangedHandler = () => refreshVoices();
+      window.speechSynthesis.addEventListener?.('voiceschanged', voicesChangedHandler);
+    }
     lastSpokenMessageId = latestAssistantMessage?.id ?? null;
     initializedSpokenId = true;
     if (speechSupported && !micMuted) {
       startListening();
+      startAudioAnalyser();
     }
   });
 
@@ -344,14 +558,19 @@
 
   onDestroy(() => {
     destroyed = true;
+    if (voicesChangedHandler && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.removeEventListener?.('voiceschanged', voicesChangedHandler);
+    }
     stopListening();
     stopSpeaking();
+    stopAudioAnalyser();
   });
 </script>
 
 <svelte:window onkeydown={handleWindowKeydown} />
 
 {#if bot}
+  {@const liveEqActive = hasLiveAudio && listening && !micMuted}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="voice-backdrop" onclick={endCall}>
@@ -359,14 +578,15 @@
       <div class="orb-stage">
         <div
           class="eq-bars"
-          class:active={listening || speaking || isThinking}
+          class:active={!liveEqActive && (listening || speaking || isThinking)}
+          class:live-audio={liveEqActive}
           style:--eq-color={swatch.hex}
           aria-hidden="true"
         >
-          <span class="eq-bar b1"></span>
-          <span class="eq-bar b2"></span>
-          <span class="eq-bar b3"></span>
-          <span class="eq-bar b4"></span>
+          <span class="eq-bar b1" style:height={liveEqActive ? `${eqLevels[0]}px` : undefined}></span>
+          <span class="eq-bar b2" style:height={liveEqActive ? `${eqLevels[1]}px` : undefined}></span>
+          <span class="eq-bar b3" style:height={liveEqActive ? `${eqLevels[2]}px` : undefined}></span>
+          <span class="eq-bar b4" style:height={liveEqActive ? `${eqLevels[3]}px` : undefined}></span>
         </div>
 
         <div
@@ -388,14 +608,15 @@
 
         <div
           class="eq-bars"
-          class:active={listening || speaking || isThinking}
+          class:active={!liveEqActive && (listening || speaking || isThinking)}
+          class:live-audio={liveEqActive}
           style:--eq-color={swatch.hex}
           aria-hidden="true"
         >
-          <span class="eq-bar b4"></span>
-          <span class="eq-bar b3"></span>
-          <span class="eq-bar b2"></span>
-          <span class="eq-bar b1"></span>
+          <span class="eq-bar b4" style:height={liveEqActive ? `${eqLevels[3]}px` : undefined}></span>
+          <span class="eq-bar b3" style:height={liveEqActive ? `${eqLevels[2]}px` : undefined}></span>
+          <span class="eq-bar b2" style:height={liveEqActive ? `${eqLevels[1]}px` : undefined}></span>
+          <span class="eq-bar b1" style:height={liveEqActive ? `${eqLevels[0]}px` : undefined}></span>
         </div>
       </div>
 
@@ -541,6 +762,11 @@
   .eq-bars.active .eq-bar {
     opacity: 0.88;
     animation: eq-bounce 0.9s ease-in-out infinite;
+  }
+
+  .eq-bars.live-audio .eq-bar {
+    opacity: 0.92;
+    transition: height 0.06s linear, opacity 0.15s ease;
   }
 
   .eq-bars.active .b1 {

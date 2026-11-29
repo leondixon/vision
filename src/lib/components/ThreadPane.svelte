@@ -3,6 +3,7 @@
     Hash,
     CheckCircle2,
     CircleDot,
+    Archive,
     Users,
     Sparkles,
     PanelRight,
@@ -15,8 +16,13 @@
     FileText,
     Crown,
     ArrowUpRight,
+    ArrowDown,
     UserMinus,
-    Upload
+    Upload,
+    RefreshCw,
+    Pencil,
+    Trash2,
+    Square
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import ThreadComposer from './ThreadComposer.svelte';
@@ -31,15 +37,26 @@
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let participantsOpen = $state(false);
+  let statusMenuOpen = $state(false);
   let msgMenu = $state<{ msg: ThreadMessage; x: number; y: number } | null>(null);
   let topicDraft = $state('');
   let editingTopic = $state(false);
+  let titleDraft = $state('');
+  let editingTitle = $state(false);
+  let editingMsgId = $state<string | null>(null);
+  let editingMsgDraft = $state('');
   let dragOver = $state(false);
+  let isNearBottom = $state(true);
+  let lastThreadId: string | null = null;
 
   const quickEmojis = ['👍', '🔥', '✅', '👀', '🎉'];
 
   const thread = $derived(store.activeThread);
   const knownBotNames = $derived(store.bots.map((b) => b.name));
+  const isStreaming = $derived(
+    thread !== null &&
+      (store.isThreadStreaming(thread.id) || store.activeThreadThinkingBot !== null)
+  );
 
   const participantIdSet = $derived(
     new Set((thread?.participants ?? []).map((p) => p.bot_id))
@@ -49,23 +66,76 @@
     store.bots.filter((b) => !participantIdSet.has(b.id))
   );
 
-  // Sync topicDraft when active thread changes
+  // Sync drafts & scroll state when active thread changes
   $effect(() => {
+    const id = thread?.id ?? null;
     topicDraft = thread?.topic ?? '';
+    titleDraft = thread?.title ?? '';
     editingTopic = false;
+    editingTitle = false;
+    if (id !== lastThreadId) {
+      lastThreadId = id;
+      editingMsgId = null;
+      isNearBottom = true;
+      statusMenuOpen = false;
+      if (scrollEl && !store.highlightMessageId) {
+        requestAnimationFrame(() => {
+          if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+        });
+      }
+    }
   });
 
-  // Auto-scroll to bottom on new messages or streaming updates
+  function handleScroll() {
+    if (!scrollEl) return;
+    const distance = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+    isNearBottom = distance < 80;
+  }
+
+  function scrollToBottom(smooth = true) {
+    if (!scrollEl) return;
+    isNearBottom = true;
+    scrollEl.scrollTo({
+      top: scrollEl.scrollHeight,
+      behavior: smooth ? 'smooth' : 'auto'
+    });
+  }
+
+  // Auto-scroll to bottom only when user is near bottom
   $effect(() => {
     void store.threadMessages.length;
     void store.activeThreadStreamingText;
     void store.activeThreadThinkingBot;
-    if (scrollEl) {
+    if (scrollEl && isNearBottom && !store.highlightMessageId) {
       requestAnimationFrame(() => {
-        if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+        if (scrollEl && isNearBottom) {
+          scrollEl.scrollTop = scrollEl.scrollHeight;
+        }
       });
     }
   });
+
+  // Scroll to highlighted message when jumped from SearchModal
+  $effect(() => {
+    const targetId = store.highlightMessageId;
+    void store.threadMessages.length;
+    if (!targetId || !scrollEl) return;
+    requestAnimationFrame(() => {
+      const el = scrollEl?.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(targetId)}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+  });
+
+  function handleMarkdownClick(e: MouseEvent) {
+    const target = e.target as HTMLElement | null;
+    const btn = target?.closest<HTMLButtonElement>('.code-copy-btn');
+    if (!btn) return;
+    e.stopPropagation();
+    const code = btn.dataset.code ?? '';
+    store.copyText(code, 'Code copied');
+  }
 
   function providerBadge(provider: string | null | undefined, botId?: string | null): string | null {
     if (botId && store.chiefOfStaffBot?.id === botId) return 'Chief of Staff';
@@ -109,11 +179,38 @@
 
   function openMsgMenu(x: number, y: number, msg: ThreadMessage) {
     participantsOpen = false;
+    statusMenuOpen = false;
     msgMenu = {
       msg,
-      x: Math.min(x, window.innerWidth - 230),
-      y: Math.min(y, window.innerHeight - 210)
+      x: Math.max(8, Math.min(x, window.innerWidth - 230)),
+      y: Math.max(8, Math.min(y, window.innerHeight - 290))
     };
+  }
+
+  function startEditMsg(msg: ThreadMessage) {
+    msgMenu = null;
+    editingMsgId = msg.id;
+    editingMsgDraft = msg.content;
+  }
+
+  async function saveEditMsg(msg: ThreadMessage) {
+    const trimmed = editingMsgDraft.trim();
+    editingMsgId = null;
+    if (trimmed && trimmed !== msg.content) {
+      await store.editThreadMessage(msg.id, trimmed);
+    }
+  }
+
+  async function saveTitle() {
+    if (!thread) return;
+    editingTitle = false;
+    const next = titleDraft.trim();
+    if (next && next !== thread.title) {
+      await store.updateThread(thread.id, { title: next });
+      store.showToast('Thread title updated');
+    } else {
+      titleDraft = thread.title;
+    }
   }
 
   async function saveTopic() {
@@ -126,11 +223,20 @@
     }
   }
 
-  async function toggleStatus() {
-    if (!thread) return;
-    const nextStatus = thread.status === 'resolved' ? 'active' : 'resolved';
-    await store.updateThread(thread.id, { status: nextStatus });
-    store.showToast(nextStatus === 'resolved' ? 'Thread marked resolved' : 'Thread reopened');
+  async function setThreadStatus(status: 'active' | 'resolved' | 'archived') {
+    if (!thread || thread.status === status) {
+      statusMenuOpen = false;
+      return;
+    }
+    statusMenuOpen = false;
+    await store.updateThread(thread.id, { status });
+    const label =
+      status === 'resolved'
+        ? 'Thread marked resolved'
+        : status === 'archived'
+          ? 'Thread archived'
+          : 'Thread reopened';
+    store.showToast(label);
   }
 
   function handleDragOver(e: DragEvent) {
@@ -157,6 +263,7 @@
 <svelte:window
   onclick={() => {
     participantsOpen = false;
+    statusMenuOpen = false;
     msgMenu = null;
   }}
 />
@@ -196,20 +303,66 @@
         </div>
 
         <div class="header-actions">
-          <button
-            class="status-pill"
-            class:resolved={thread.status === 'resolved'}
-            onclick={toggleStatus}
-            title="Toggle thread status"
-          >
-            {#if thread.status === 'resolved'}
-              <CheckCircle2 size={13} />
-              <span>Resolved</span>
-            {:else}
-              <CircleDot size={13} />
-              <span>Active</span>
+          <div class="status-anchor">
+            <button
+              class="status-pill"
+              class:resolved={thread.status === 'resolved'}
+              class:archived={thread.status === 'archived'}
+              onclick={(e) => {
+                e.stopPropagation();
+                participantsOpen = false;
+                msgMenu = null;
+                statusMenuOpen = !statusMenuOpen;
+              }}
+              title="Change thread status"
+            >
+              {#if thread.status === 'resolved'}
+                <CheckCircle2 size={13} />
+                <span>Resolved</span>
+              {:else if thread.status === 'archived'}
+                <Archive size={13} />
+                <span>Archived</span>
+              {:else}
+                <CircleDot size={13} />
+                <span>Active</span>
+              {/if}
+            </button>
+
+            {#if statusMenuOpen}
+              <div
+                class="status-dropdown"
+                role="menu"
+                tabindex="-1"
+                onclick={(e) => e.stopPropagation()}
+                onkeydown={(e) => e.key === 'Escape' && (statusMenuOpen = false)}
+              >
+                <button
+                  class="status-opt"
+                  class:selected={thread.status === 'active'}
+                  onclick={() => setThreadStatus('active')}
+                >
+                  <CircleDot size={13} />
+                  <span>Active</span>
+                </button>
+                <button
+                  class="status-opt"
+                  class:selected={thread.status === 'resolved'}
+                  onclick={() => setThreadStatus('resolved')}
+                >
+                  <CheckCircle2 size={13} />
+                  <span>Resolved</span>
+                </button>
+                <button
+                  class="status-opt"
+                  class:selected={thread.status === 'archived'}
+                  onclick={() => setThreadStatus('archived')}
+                >
+                  <Archive size={13} />
+                  <span>Archived</span>
+                </button>
+              </div>
             {/if}
-          </button>
+          </div>
 
           <div class="part-anchor">
             <button
@@ -315,7 +468,7 @@
       </header>
 
       <!-- Slack-style Left-Aligned Message Stream -->
-      <div class="thread-scroll" bind:this={scrollEl}>
+      <div class="thread-scroll" bind:this={scrollEl} onscroll={handleScroll}>
         <div class="thread-stream">
           {#if store.threadMessages.length === 0}
             <div class="empty-thread">
@@ -335,7 +488,7 @@
             {/if}
 
             {#if msg.sender_type === 'system'}
-              <div class="system-row">
+              <div class="system-row" data-msg-id={msg.id}>
                 <span class="system-pill">{msg.content}</span>
               </div>
             {:else}
@@ -346,6 +499,8 @@
               <div
                 class="slack-row"
                 class:compact
+                class:msg-highlight={store.highlightMessageId === msg.id}
+                data-msg-id={msg.id}
                 oncontextmenu={(e) => {
                   e.preventDefault();
                   openMsgMenu(e.clientX, e.clientY, msg);
@@ -394,8 +549,31 @@
                     </div>
                   {/if}
 
-                  {#if msg.content}
-                    <div class="msg-text md-content selectable">
+                  {#if editingMsgId === msg.id}
+                    <div class="inline-edit-box">
+                      <!-- svelte-ignore a11y_autofocus -->
+                      <textarea
+                        class="inline-edit-textarea selectable"
+                        rows="3"
+                        autofocus
+                        bind:value={editingMsgDraft}
+                        onkeydown={(e) => {
+                          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                            e.preventDefault();
+                            saveEditMsg(msg);
+                          }
+                          if (e.key === 'Escape') editingMsgId = null;
+                        }}
+                      ></textarea>
+                      <div class="inline-edit-actions">
+                        <button class="btn-ghost" onclick={() => (editingMsgId = null)}>Cancel</button>
+                        <button class="btn-primary" onclick={() => saveEditMsg(msg)}>Save</button>
+                      </div>
+                    </div>
+                  {:else if msg.content}
+                    <!-- svelte-ignore a11y_click_events_have_key_events -->
+                    <!-- svelte-ignore a11y_no_static_element_interactions -->
+                    <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
                       {@html renderThreadMarkdown(msg.content, knownBotNames)}
                     </div>
                   {/if}
@@ -463,6 +641,23 @@
                   >
                     <Reply size={14} />
                   </button>
+                  {#if msg.sender_type === 'bot'}
+                    <button
+                      class="tb-btn"
+                      title="Regenerate"
+                      disabled={isStreaming}
+                      onclick={() => store.regenerateThreadMessage(msg.id)}
+                    >
+                      <RefreshCw size={14} />
+                    </button>
+                  {/if}
+                  <button
+                    class="tb-btn"
+                    title="Edit"
+                    onclick={() => startEditMsg(msg)}
+                  >
+                    <Pencil size={14} />
+                  </button>
                   <button
                     class="tb-btn"
                     title="Copy"
@@ -508,9 +703,19 @@
                     </span>
                   {/if}
                   <span class="typing-label">thinking…</span>
+                  <button
+                    class="stop-stream-pill"
+                    onclick={() => store.stopStreaming(thread.id)}
+                    title="Stop generating"
+                  >
+                    <Square size={10} fill="currentColor" />
+                    <span>Stop</span>
+                  </button>
                 </div>
                 {#if store.activeThreadStreamingText}
-                  <div class="msg-text md-content selectable">
+                  <!-- svelte-ignore a11y_click_events_have_key_events -->
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
                     {@html renderThreadMarkdown(store.activeThreadStreamingText, knownBotNames)}
                   </div>
                 {:else}
@@ -520,9 +725,33 @@
                 {/if}
               </div>
             </div>
+          {:else if isStreaming}
+            <div class="streaming-fallback-bar">
+              <span class="typing-label">Responding…</span>
+              <button
+                class="stop-stream-pill"
+                onclick={() => store.stopStreaming(thread.id)}
+                title="Stop generating"
+              >
+                <Square size={10} fill="currentColor" />
+                <span>Stop</span>
+              </button>
+            </div>
           {/if}
         </div>
       </div>
+
+      {#if !isNearBottom && store.threadMessages.length > 0}
+        <button
+          class="scroll-bottom-btn"
+          onclick={() => scrollToBottom(true)}
+          title="Scroll to bottom"
+          aria-label="Scroll to bottom"
+        >
+          <ArrowDown size={15} />
+          <span>Scroll to bottom</span>
+        </button>
+      {/if}
 
       <!-- Bottom Thread Composer -->
       <ThreadComposer />
@@ -544,9 +773,37 @@
 
         <div class="drawer-body">
           <div class="info-section">
-            <div class="info-label">Channel</div>
+            <div class="info-label-row">
+              <span class="info-label">Channel & Title</span>
+              {#if !editingTitle}
+                <button class="edit-link" onclick={() => { titleDraft = thread.title; editingTitle = true; }}>Edit</button>
+              {/if}
+            </div>
             <div class="info-slug">#{thread.slug}</div>
-            <div class="info-title">{thread.title}</div>
+            {#if editingTitle}
+              <!-- svelte-ignore a11y_autofocus -->
+              <input
+                class="title-input selectable"
+                autofocus
+                bind:value={titleDraft}
+                placeholder="Thread title..."
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') saveTitle();
+                  if (e.key === 'Escape') {
+                    titleDraft = thread.title;
+                    editingTitle = false;
+                  }
+                }}
+              />
+              <div class="topic-actions">
+                <button class="btn-ghost" onclick={() => { titleDraft = thread.title; editingTitle = false; }}>
+                  Cancel
+                </button>
+                <button class="btn-primary" onclick={saveTitle}>Save</button>
+              </div>
+            {:else}
+              <div class="info-title">{thread.title}</div>
+            {/if}
           </div>
 
           <div class="info-section">
@@ -578,19 +835,32 @@
 
           <div class="info-section">
             <div class="info-label">Status</div>
-            <button
-              class="drawer-status-btn"
-              class:resolved={thread.status === 'resolved'}
-              onclick={toggleStatus}
-            >
-              {#if thread.status === 'resolved'}
-                <CheckCircle2 size={15} />
-                <span>Resolved — click to reopen</span>
-              {:else}
-                <CircleDot size={15} />
-                <span>Active — click to resolve</span>
-              {/if}
-            </button>
+            <div class="status-segmented" role="group" aria-label="Thread status">
+              <button
+                class="seg-btn"
+                class:active={thread.status === 'active'}
+                onclick={() => setThreadStatus('active')}
+              >
+                <CircleDot size={13} />
+                <span>Active</span>
+              </button>
+              <button
+                class="seg-btn"
+                class:active={thread.status === 'resolved'}
+                onclick={() => setThreadStatus('resolved')}
+              >
+                <CheckCircle2 size={13} />
+                <span>Resolved</span>
+              </button>
+              <button
+                class="seg-btn"
+                class:active={thread.status === 'archived'}
+                onclick={() => setThreadStatus('archived')}
+              >
+                <Archive size={13} />
+                <span>Archived</span>
+              </button>
+            </div>
           </div>
 
           <div class="info-section">
@@ -707,6 +977,26 @@
       <Reply size={14} />
       <span>Reply</span>
     </button>
+    {#if m.sender_type === 'bot'}
+      <button
+        class="ctx-item"
+        disabled={isStreaming}
+        onclick={() => {
+          msgMenu = null;
+          store.regenerateThreadMessage(m.id);
+        }}
+      >
+        <RefreshCw size={14} />
+        <span>Regenerate</span>
+      </button>
+    {/if}
+    <button
+      class="ctx-item"
+      onclick={() => startEditMsg(m)}
+    >
+      <Pencil size={14} />
+      <span>Edit</span>
+    </button>
     <button
       class="ctx-item"
       onclick={() => {
@@ -726,6 +1016,17 @@
     >
       <Copy size={14} />
       <span>Copy request ID</span>
+    </button>
+    <div class="ctx-div"></div>
+    <button
+      class="ctx-item danger"
+      onclick={() => {
+        msgMenu = null;
+        store.deleteThreadMessage(m.id);
+      }}
+    >
+      <Trash2 size={14} />
+      <span>Delete</span>
     </button>
   </div>
 {/if}
@@ -1561,23 +1862,189 @@
     color: #0b0b0c;
   }
 
-  .drawer-status-btn {
+  .title-input {
+    width: 100%;
+    height: 34px;
+    background: #1a1a1d;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 9px;
+    padding: 0 10px;
+    font-size: 13px;
+    color: #ffffff;
+    outline: none;
+  }
+
+  .status-segmented {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 5px;
+  }
+
+  .seg-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 32px;
+    padding: 0 6px;
+    border-radius: 8px;
+    font-size: 11.5px;
+    font-weight: 500;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+
+  .seg-btn:hover {
+    background: rgba(255, 255, 255, 0.09);
+    color: var(--text-strong);
+  }
+
+  .seg-btn.active {
+    background: rgba(24, 132, 252, 0.18);
+    border-color: rgba(24, 132, 252, 0.42);
+    color: #7cc0ff;
+  }
+
+  .status-anchor {
+    position: relative;
+  }
+
+  .status-pill.archived {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: var(--text-muted);
+  }
+
+  .status-dropdown {
+    position: absolute;
+    top: 36px;
+    right: 0;
+    width: 152px;
+    background: #1d1d20;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 12px;
+    padding: 5px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    z-index: 60;
+    animation: fade-in 0.1s ease-out;
+  }
+
+  .status-opt {
+    width: 100%;
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 11px;
-    border-radius: 10px;
-    font-size: 13px;
-    background: rgba(52, 199, 89, 0.1);
-    border: 1px solid rgba(52, 199, 89, 0.24);
-    color: #5ce07f;
+    padding: 7px 9px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    color: var(--text-primary);
     text-align: left;
   }
 
-  .drawer-status-btn.resolved {
-    background: rgba(255, 255, 255, 0.05);
-    border-color: rgba(255, 255, 255, 0.1);
-    color: var(--text-secondary);
+  .status-opt:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .status-opt.selected {
+    background: rgba(24, 132, 252, 0.18);
+    color: #7cc0ff;
+    font-weight: 500;
+  }
+
+  .slack-row.msg-highlight {
+    background: rgba(24, 132, 252, 0.14);
+    box-shadow: 0 0 0 2px rgba(24, 132, 252, 0.4);
+  }
+
+  .inline-edit-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 4px;
+  }
+
+  .inline-edit-textarea {
+    width: 100%;
+    background: #1a1a1d;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 10px;
+    padding: 8px 10px;
+    font-size: 13.5px;
+    line-height: 1.45;
+    color: #ffffff;
+    resize: vertical;
+    outline: none;
+  }
+
+  .inline-edit-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .stop-stream-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 9px;
+    border-radius: 999px;
+    background: rgba(240, 77, 88, 0.16);
+    border: 1px solid rgba(240, 77, 88, 0.34);
+    color: #ff6b75;
+    font-size: 11.5px;
+    font-weight: 500;
+    margin-left: 6px;
+    transition: background 0.12s ease;
+  }
+
+  .stop-stream-pill:hover {
+    background: rgba(240, 77, 88, 0.26);
+    color: #ff8a92;
+  }
+
+  .streaming-fallback-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+  }
+
+  .scroll-bottom-btn {
+    position: absolute;
+    bottom: 92px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 13px;
+    border-radius: 999px;
+    background: rgba(31, 31, 35, 0.94);
+    backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #f4f4f5;
+    font-size: 12.5px;
+    font-weight: 500;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    z-index: 20;
+    transition: background 0.12s ease, transform 0.12s ease;
+  }
+
+  .scroll-bottom-btn:hover {
+    background: rgba(45, 45, 50, 0.98);
+    transform: translateX(-50%) translateY(-1px);
+  }
+
+  .ctx-item.danger {
+    color: #f04d58;
+  }
+
+  .ctx-item.danger:hover {
+    background: rgba(240, 77, 88, 0.12);
   }
 
   .drawer-roster {

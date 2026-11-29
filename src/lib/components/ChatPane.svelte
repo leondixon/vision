@@ -1,5 +1,20 @@
 <script lang="ts">
-  import { Lock, ArrowUp, X, Hash, Plus, Upload } from 'lucide-svelte';
+  import {
+    Lock,
+    ArrowUp,
+    ArrowDown,
+    X,
+    Hash,
+    Plus,
+    Upload,
+    Square,
+    MoreHorizontal,
+    Settings,
+    Trash2,
+    Eraser,
+    Users,
+    Sparkles
+  } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import MessageBubble from './MessageBubble.svelte';
   import Composer from './Composer.svelte';
@@ -10,7 +25,11 @@
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let shareOpen = $state(false);
+  let headerMenuOpen = $state(false);
+  let confirmClear = $state(false);
   let dragOver = $state(false);
+  let isNearBottom = $state(true);
+  let lastBotId: string | null = null;
 
   const bot = $derived(store.activeBot);
   const isChief = $derived(bot?.role === 'chief_of_staff');
@@ -26,17 +45,88 @@
     return null;
   });
 
-  // Auto-scroll to bottom when messages or streaming text change
+  function handleScroll() {
+    if (!scrollEl) return;
+    const distance = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+    isNearBottom = distance < 80;
+  }
+
+  function scrollToBottom(smooth = true) {
+    if (!scrollEl) return;
+    isNearBottom = true;
+    scrollEl.scrollTo({
+      top: scrollEl.scrollHeight,
+      behavior: smooth ? 'smooth' : 'auto'
+    });
+  }
+
+  // Reset scroll position when switching bots
+  $effect(() => {
+    const id = bot?.id ?? null;
+    if (id !== lastBotId) {
+      lastBotId = id;
+      isNearBottom = true;
+      headerMenuOpen = false;
+      confirmClear = false;
+      if (scrollEl && !store.highlightMessageId) {
+        requestAnimationFrame(() => {
+          if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+        });
+      }
+    }
+  });
+
+  // Auto-scroll to bottom only when user is near bottom
   $effect(() => {
     void store.messages.length;
     void store.streamingText;
     void isThinking;
-    if (scrollEl) {
+    if (scrollEl && isNearBottom && !store.highlightMessageId) {
       requestAnimationFrame(() => {
-        if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+        if (scrollEl && isNearBottom) {
+          scrollEl.scrollTop = scrollEl.scrollHeight;
+        }
       });
     }
   });
+
+  // Scroll to highlighted message when jumped from SearchModal
+  $effect(() => {
+    const targetId = store.highlightMessageId;
+    void store.messages.length;
+    if (!targetId || !scrollEl) return;
+    requestAnimationFrame(() => {
+      const el = scrollEl?.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(targetId)}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+  });
+
+  function jumpToFirstUnread() {
+    const count = store.unreadBannerCount;
+    store.unreadBannerCount = 0;
+    if (!scrollEl || store.messages.length === 0) return;
+    const idx = Math.max(0, store.messages.length - count);
+    const firstUnread = store.messages[idx];
+    if (firstUnread) {
+      const el = scrollEl.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(firstUnread.id)}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
+      }
+    }
+    scrollEl.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function handleMarkdownClick(e: MouseEvent) {
+    const target = e.target as HTMLElement | null;
+    const btn = target?.closest<HTMLButtonElement>('.code-copy-btn');
+    if (!btn) return;
+    e.stopPropagation();
+    const code = btn.dataset.code ?? '';
+    store.copyText(code, 'Code copied');
+  }
 
   function shouldShowTimestamp(idx: number): boolean {
     if (idx === 0) return true;
@@ -72,7 +162,13 @@
   }
 </script>
 
-<svelte:window onclick={() => (shareOpen = false)} />
+<svelte:window
+  onclick={() => {
+    shareOpen = false;
+    headerMenuOpen = false;
+    confirmClear = false;
+  }}
+/>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <section
@@ -122,10 +218,7 @@
           >
             <button
               class="unread-jump"
-              onclick={() => {
-                store.unreadBannerCount = 0;
-                scrollEl?.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
+              onclick={jumpToFirstUnread}
             >
               <ArrowUp size={13} />
               <span>{store.unreadBannerCount} new {store.unreadBannerCount === 1 ? 'message' : 'messages'}</span>
@@ -159,6 +252,7 @@
             class:compact={store.inspectorOpen}
             onclick={(e) => {
               e.stopPropagation();
+              headerMenuOpen = false;
               shareOpen = !shareOpen;
             }}
           >
@@ -172,11 +266,76 @@
             <SharePopover {bot} onclose={() => (shareOpen = false)} />
           {/if}
         </div>
+
+        <div class="header-menu-anchor">
+          <button
+            class="header-more-btn"
+            title="Chat & bot options"
+            aria-label="Chat and bot options"
+            onclick={(e) => {
+              e.stopPropagation();
+              shareOpen = false;
+              confirmClear = false;
+              headerMenuOpen = !headerMenuOpen;
+            }}
+          >
+            <MoreHorizontal size={16} />
+          </button>
+
+          {#if headerMenuOpen}
+            <div
+              class="header-dropdown"
+              role="menu"
+              tabindex="-1"
+              onclick={(e) => e.stopPropagation()}
+              onkeydown={(e) => e.key === 'Escape' && (headerMenuOpen = false)}
+            >
+              <button
+                class="hmenu-item"
+                onclick={() => {
+                  headerMenuOpen = false;
+                  store.botSettingsTab = 'general';
+                  store.botSettingsOpen = true;
+                }}
+              >
+                <Settings size={14} />
+                <span>Bot Settings</span>
+              </button>
+              <button
+                class="hmenu-item"
+                disabled={store.messages.length === 0}
+                onclick={async () => {
+                  if (!confirmClear) {
+                    confirmClear = true;
+                    return;
+                  }
+                  headerMenuOpen = false;
+                  confirmClear = false;
+                  await store.clearMessages(bot.id);
+                }}
+              >
+                <Eraser size={14} />
+                <span>{confirmClear ? 'Click again to clear' : 'Clear chat history'}</span>
+              </button>
+              <div class="hmenu-divider"></div>
+              <button
+                class="hmenu-item danger"
+                onclick={() => {
+                  headerMenuOpen = false;
+                  store.deleteTarget = bot;
+                }}
+              >
+                <Trash2 size={14} />
+                <span>Delete Bot</span>
+              </button>
+            </div>
+          {/if}
+        </div>
       </div>
     </header>
 
     <!-- Scrollable messages -->
-    <div class="messages-scroll" bind:this={scrollEl}>
+    <div class="messages-scroll" bind:this={scrollEl} onscroll={handleScroll}>
       <div class="messages-inner">
         {#if store.messages.length === 0 && isOnboarding}
           <div class="time-sep">{formatMessageTimestamp(new Date().toISOString())}</div>
@@ -186,18 +345,26 @@
           {#if shouldShowTimestamp(idx)}
             <div class="time-sep">{formatMessageTimestamp(msg.created_at)}</div>
           {/if}
-          <MessageBubble
-            message={msg}
-            botColor={bot.color}
-            replySource={findReplySource(msg.reply_to_id)}
-            isChiefOfStaff={isChief}
-          />
+          <div
+            class="msg-anchor"
+            class:msg-highlight={store.highlightMessageId === msg.id}
+            data-msg-id={msg.id}
+          >
+            <MessageBubble
+              message={msg}
+              botColor={bot.color}
+              replySource={findReplySource(msg.reply_to_id)}
+              isChiefOfStaff={isChief}
+            />
+          </div>
         {/each}
 
         {#if isThinking}
           <div class="thinking-row">
             {#if store.streamingText}
-              <div class="bubble bot-bubble streaming selectable">
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div class="bubble bot-bubble streaming selectable" onclick={handleMarkdownClick}>
                 <div class="md-content">{@html renderMarkdown(store.streamingText)}</div>
               </div>
             {:else if isOnboarding}
@@ -209,16 +376,52 @@
                 <BotAvatar shape={bot.shape} color={bot.color} size={28} animate="think" />
               </div>
             {/if}
+            <button
+              class="stop-stream-pill"
+              onclick={() => store.stopStreaming(bot.id)}
+              title="Stop generating"
+            >
+              <Square size={11} fill="currentColor" />
+              <span>Stop</span>
+            </button>
           </div>
         {/if}
       </div>
     </div>
 
+    {#if !isNearBottom && store.messages.length > 0}
+      <button
+        class="scroll-bottom-btn"
+        onclick={() => scrollToBottom(true)}
+        title="Scroll to bottom"
+        aria-label="Scroll to bottom"
+      >
+        <ArrowDown size={15} />
+        <span>Scroll to bottom</span>
+      </button>
+    {/if}
+
     <!-- Bottom composer -->
     <Composer />
   {:else}
     <div class="empty-workspace">
-      <p>No Bots yet. Click <strong>+</strong> in the sidebar to create your first Bot.</p>
+      <div class="empty-card">
+        <div class="empty-ico">
+          <Sparkles size={24} />
+        </div>
+        <h3>No active Bot</h3>
+        <p>Create a custom AI Bot or start from a ready-made template to begin chatting.</p>
+        <div class="empty-actions">
+          <button class="empty-btn primary" onclick={() => (store.createBotOpen = true)}>
+            <Plus size={15} />
+            <span>Create a Bot</span>
+          </button>
+          <button class="empty-btn" onclick={() => (store.teamBotsOpen = true)}>
+            <Users size={15} />
+            <span>Browse Templates</span>
+          </button>
+        </div>
+      </div>
     </div>
   {/if}
 </section>
@@ -408,8 +611,143 @@
 
   .thinking-row {
     display: flex;
+    align-items: flex-end;
+    gap: 10px;
     justify-content: flex-start;
     margin: 6px 0 12px;
+  }
+
+  .stop-stream-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: rgba(240, 77, 88, 0.16);
+    border: 1px solid rgba(240, 77, 88, 0.34);
+    color: #ff6b75;
+    font-size: 12px;
+    font-weight: 500;
+    flex-shrink: 0;
+    transition: background 0.12s ease;
+  }
+
+  .stop-stream-pill:hover {
+    background: rgba(240, 77, 88, 0.26);
+    color: #ff8a92;
+  }
+
+  .msg-anchor {
+    border-radius: 14px;
+    transition: background 0.3s ease, box-shadow 0.3s ease;
+  }
+
+  .msg-anchor.msg-highlight {
+    background: rgba(24, 132, 252, 0.14);
+    box-shadow: 0 0 0 2px rgba(24, 132, 252, 0.4);
+    padding: 4px 6px;
+    margin: -4px -6px 6px;
+  }
+
+  .scroll-bottom-btn {
+    position: absolute;
+    bottom: 84px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 13px;
+    border-radius: 999px;
+    background: rgba(31, 31, 35, 0.94);
+    backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #f4f4f5;
+    font-size: 12.5px;
+    font-weight: 500;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    z-index: 20;
+    transition: background 0.12s ease, transform 0.12s ease;
+  }
+
+  .scroll-bottom-btn:hover {
+    background: rgba(45, 45, 50, 0.98);
+    transform: translateX(-50%) translateY(-1px);
+  }
+
+  .header-menu-anchor {
+    position: relative;
+  }
+
+  .header-more-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: rgba(31, 31, 33, 0.88);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: #d4d4d8;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .header-more-btn:hover {
+    background: rgba(42, 42, 45, 0.94);
+    color: #ffffff;
+  }
+
+  .header-dropdown {
+    position: absolute;
+    top: 42px;
+    right: 0;
+    width: 206px;
+    background: #1d1d1f;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 14px;
+    padding: 6px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+    z-index: 40;
+    animation: fade-in 0.12s ease-out;
+  }
+
+  .hmenu-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    font-size: 13px;
+    color: var(--text-primary);
+    text-align: left;
+    transition: background 0.1s ease;
+  }
+
+  .hmenu-item:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .hmenu-item:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .hmenu-item.danger {
+    color: #f04d58;
+  }
+
+  .hmenu-item.danger:hover {
+    background: rgba(240, 77, 88, 0.12);
+  }
+
+  .hmenu-divider {
+    height: 1px;
+    background: rgba(255, 255, 255, 0.08);
+    margin: 5px 4px;
   }
 
   .mascot-thinking,
@@ -432,7 +770,79 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    padding: 24px;
     color: var(--text-secondary);
+  }
+
+  .empty-card {
+    max-width: 360px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .empty-ico {
+    width: 48px;
+    height: 48px;
+    border-radius: 16px;
+    background: rgba(24, 132, 252, 0.14);
+    border: 1px solid rgba(24, 132, 252, 0.28);
+    color: #7cc0ff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .empty-card h3 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .empty-card p {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
+
+  .empty-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 6px;
+  }
+
+  .empty-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 36px;
+    padding: 0 14px;
+    border-radius: 10px;
+    font-size: 13.5px;
+    font-weight: 500;
+    background: var(--bg-surface);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    color: var(--text-primary);
+    transition: background 0.12s ease;
+  }
+
+  .empty-btn:hover {
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .empty-btn.primary {
+    background: #1884fc;
+    border-color: transparent;
+    color: #ffffff;
+  }
+
+  .empty-btn.primary:hover {
+    background: #146ed4;
   }
 
   .drop-overlay {

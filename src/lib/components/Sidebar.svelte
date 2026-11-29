@@ -9,16 +9,17 @@
     AppWindow,
     Pencil,
     Copy,
+    CopyPlus,
     EyeOff,
     Trash2,
     Gauge,
     Users,
-    Smartphone,
-    LifeBuoy,
     Settings,
-    UserPlus,
-    LogOut,
-    ChevronRight,
+    SlidersHorizontal,
+    Keyboard,
+    MoreHorizontal,
+    Archive,
+    ArchiveRestore,
     Hash,
     Crown,
     CheckCircle2,
@@ -42,18 +43,62 @@
   let sectionPopover = $state<{ bot: Bot; x: number; y: number } | null>(null);
   let sectionDraft = $state('');
 
+  let showArchivedThreads = $state(false);
+
   const chief = $derived(store.chiefOfStaffBot);
   const pinnedSpecialists = $derived(store.specialistBots.filter((b) => b.pinned));
   const regularSpecialists = $derived(store.specialistBots.filter((b) => !b.pinned));
 
-  function openBotContext(e: MouseEvent, bot: Bot) {
-    e.preventDefault();
+  const unsectionedSpecialists = $derived(
+    regularSpecialists.filter((b) => !(b.section && b.section.trim()))
+  );
+
+  const sectionedSpecialists = $derived.by(() => {
+    const groups = new Map<string, Bot[]>();
+    for (const bot of regularSpecialists) {
+      const sec = bot.section?.trim();
+      if (!sec) continue;
+      const existing = groups.get(sec);
+      if (existing) {
+        existing.push(bot);
+      } else {
+        groups.set(sec, [bot]);
+      }
+    }
+    return Array.from(groups.entries()).map(([name, bots]) => ({ name, bots }));
+  });
+
+  const activeThreads = $derived(store.threads.filter((t) => t.status !== 'archived'));
+  const archivedThreads = $derived(store.threads.filter((t) => t.status === 'archived'));
+  const visibleThreads = $derived(showArchivedThreads ? archivedThreads : activeThreads);
+
+  function clampMenuPos(rawX: number, rawY: number, menuW = 230, menuH = 340) {
+    const maxW = typeof window !== 'undefined' ? window.innerWidth : 1200;
+    const maxH = typeof window !== 'undefined' ? window.innerHeight : 800;
+    return {
+      x: Math.max(8, Math.min(rawX, maxW - menuW)),
+      y: Math.max(8, Math.min(rawY, maxH - menuH))
+    };
+  }
+
+  function openBotContextAt(rawX: number, rawY: number, bot: Bot) {
     plusMenuOpen = false;
     userMenuOpen = false;
     threadContextMenu = null;
-    const x = Math.min(e.clientX, window.innerWidth - 230);
-    const y = Math.min(e.clientY, window.innerHeight - 310);
+    sectionPopover = null;
+    const { x, y } = clampMenuPos(rawX, rawY, 230, 390);
     botContextMenu = { bot, x, y };
+  }
+
+  function openBotContext(e: MouseEvent, bot: Bot) {
+    e.preventDefault();
+    openBotContextAt(e.clientX, e.clientY, bot);
+  }
+
+  function openBotContextFromButton(e: MouseEvent, bot: Bot) {
+    e.stopPropagation();
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    openBotContextAt(rect.right - 214, rect.bottom + 4, bot);
   }
 
   function openThreadContext(e: MouseEvent, thread: Thread) {
@@ -61,8 +106,8 @@
     plusMenuOpen = false;
     userMenuOpen = false;
     botContextMenu = null;
-    const x = Math.min(e.clientX, window.innerWidth - 230);
-    const y = Math.min(e.clientY, window.innerHeight - 280);
+    sectionPopover = null;
+    const { x, y } = clampMenuPos(e.clientX, e.clientY, 230, 320);
     threadContextMenu = { thread, x, y };
   }
 
@@ -103,9 +148,10 @@
   }
 
   function openSectionPopover(bot: Bot) {
-    const x = botContextMenu ? botContextMenu.x : 24;
-    const y = botContextMenu ? botContextMenu.y : 120;
+    const rawX = botContextMenu ? botContextMenu.x : 24;
+    const rawY = botContextMenu ? botContextMenu.y : 120;
     botContextMenu = null;
+    const { x, y } = clampMenuPos(rawX, rawY, 260, 170);
     sectionDraft = bot.section || '';
     sectionPopover = { bot, x, y };
   }
@@ -113,6 +159,21 @@
   async function saveSection(bot: Bot, value: string) {
     sectionPopover = null;
     await store.updateBot(bot.id, { section: value.trim() || null });
+  }
+
+  function openManageBots() {
+    closeMenus();
+    store.settingsTab = 'bots';
+    store.settingsOpen = true;
+  }
+
+  async function openBotSettings(bot: Bot) {
+    botContextMenu = null;
+    if (store.activeView !== 'bot' || store.activeBot?.id !== bot.id) {
+      await store.selectBot(bot.id);
+    }
+    store.botSettingsTab = 'general';
+    store.botSettingsOpen = true;
   }
 
   function providerShortBadge(provider: string | null): { label: string; kind: string } | null {
@@ -194,6 +255,13 @@
               <Users size={15} />
               <span>Browse Team Bots</span>
             </button>
+            <button
+              class="menu-item"
+              onclick={openManageBots}
+            >
+              <SlidersHorizontal size={15} />
+              <span>Manage Bots</span>
+            </button>
             <div class="menu-divider"></div>
             <button
               class="menu-item"
@@ -235,16 +303,40 @@
         </div>
 
         <div class="bot-meta">
-          <div class="name-line">
-            <span class="bot-name">{chief.name}</span>
-            <span class="chief-badge" title="Chief of Staff">
-              <Crown size={11} />
-            </span>
-          </div>
+          {#if renamingBotId === chief.id}
+            <!-- svelte-ignore a11y_autofocus -->
+            <input
+              class="rename-input"
+              autofocus
+              bind:value={renameBotValue}
+              onclick={(e) => e.stopPropagation()}
+              onblur={() => commitRenameBot(chief)}
+              onkeydown={(e) => {
+                if (e.key === 'Enter') commitRenameBot(chief);
+                if (e.key === 'Escape') renamingBotId = null;
+              }}
+            />
+          {:else}
+            <div class="name-line">
+              <span class="bot-name">{chief.name}</span>
+              <span class="chief-badge" title="Chief of Staff">
+                <Crown size={11} />
+              </span>
+            </div>
+          {/if}
           {#if chief.last_message_preview}
             <div class="bot-preview">{chief.last_message_preview}</div>
           {/if}
         </div>
+
+        <button
+          class="row-more-btn"
+          title="Bot actions"
+          aria-label="Actions for {chief.name}"
+          onclick={(e) => openBotContextFromButton(e, chief)}
+        >
+          <MoreHorizontal size={15} />
+        </button>
 
         {#if chief.unread_count > 0 && !(store.activeView === 'bot' && store.activeBot?.id === chief.id)}
           <span class="unread-dot"></span>
@@ -254,15 +346,30 @@
 
     <!-- Threads Section -->
     <div class="section-header-row">
-      <span class="section-label">Threads</span>
-      <button
-        class="section-plus"
-        title="New Thread"
-        onclick={() => (store.createThreadOpen = true)}
-        aria-label="Create new thread"
-      >
-        <Plus size={13} strokeWidth={2.2} />
-      </button>
+      <span class="section-label">
+        {showArchivedThreads ? 'Archived Threads' : 'Threads'}
+      </span>
+      <div class="section-hdr-actions">
+        {#if archivedThreads.length > 0 || showArchivedThreads}
+          <button
+            class="archive-filter-btn"
+            class:active={showArchivedThreads}
+            title={showArchivedThreads ? 'Show active threads' : `Show archived threads (${archivedThreads.length})`}
+            onclick={() => (showArchivedThreads = !showArchivedThreads)}
+          >
+            <Archive size={11} />
+            <span>{showArchivedThreads ? 'Active' : archivedThreads.length}</span>
+          </button>
+        {/if}
+        <button
+          class="section-plus"
+          title="New Thread"
+          onclick={() => (store.createThreadOpen = true)}
+          aria-label="Create new thread"
+        >
+          <Plus size={13} strokeWidth={2.2} />
+        </button>
+      </div>
     </div>
 
     {#if store.threads.length === 0}
@@ -270,12 +377,16 @@
         <Hash size={13} />
         <span>Start your first thread</span>
       </button>
+    {:else if visibleThreads.length === 0}
+      <div class="empty-filter-note">
+        {showArchivedThreads ? 'No archived threads.' : 'All threads are archived.'}
+      </div>
     {:else}
-      {#each store.threads as thread (thread.id)}
+      {#each visibleThreads as thread (thread.id)}
         <div
           class="thread-row"
           class:selected={store.activeView === 'thread' && store.activeThread?.id === thread.id}
-          class:resolved={thread.status === 'resolved'}
+          class:resolved={thread.status === 'resolved' || thread.status === 'archived'}
           role="button"
           tabindex="0"
           onclick={() => store.selectThread(thread.id)}
@@ -304,6 +415,10 @@
             {#if thread.status === 'resolved'}
               <span class="resolved-pill" title="Resolved">
                 <CheckCircle2 size={11} />
+              </span>
+            {:else if thread.status === 'archived'}
+              <span class="archived-pill" title="Archived">
+                <Archive size={11} />
               </span>
             {/if}
 
@@ -334,28 +449,58 @@
     <!-- Specialist Bots Section -->
     <div class="section-header-row bots-hdr">
       <span class="section-label">Bots</span>
-      <button
-        class="section-plus"
-        title="Create a Bot"
-        onclick={() => (store.createBotOpen = true)}
-        aria-label="Create new bot"
-      >
-        <Plus size={13} strokeWidth={2.2} />
-      </button>
+      <div class="section-hdr-actions">
+        <button
+          class="section-plus"
+          title="Manage Bots"
+          onclick={openManageBots}
+          aria-label="Manage bots"
+        >
+          <SlidersHorizontal size={12} strokeWidth={2.1} />
+        </button>
+        <button
+          class="section-plus"
+          title="Create a Bot"
+          onclick={() => (store.createBotOpen = true)}
+          aria-label="Create new bot"
+        >
+          <Plus size={13} strokeWidth={2.2} />
+        </button>
+      </div>
     </div>
 
-    {#if pinnedSpecialists.length > 0}
-      {#each pinnedSpecialists as bot (bot.id)}
+    {#if store.bots.length === 0}
+      <div class="empty-bots-box">
+        <div class="empty-bots-text">No bots yet</div>
+        <div class="empty-bots-actions">
+          <button class="empty-bots-btn primary" onclick={() => (store.createBotOpen = true)}>
+            <Plus size={13} />
+            <span>Create a Bot</span>
+          </button>
+          <button class="empty-bots-btn" onclick={() => (store.teamBotsOpen = true)}>
+            <Users size={13} />
+            <span>Templates</span>
+          </button>
+        </div>
+      </div>
+    {:else}
+      {#if pinnedSpecialists.length > 0}
+        {#each pinnedSpecialists as bot (bot.id)}
+          {@render botRow(bot)}
+        {/each}
+      {/if}
+
+      {#each unsectionedSpecialists as bot (bot.id)}
         {@render botRow(bot)}
       {/each}
-    {/if}
 
-    {#each regularSpecialists as bot (bot.id)}
-      {#if bot.section}
-        <div class="section-label sub-sec">{bot.section}</div>
-      {/if}
-      {@render botRow(bot)}
-    {/each}
+      {#each sectionedSpecialists as group (group.name)}
+        <div class="section-label sub-sec">{group.name}</div>
+        {#each group.bots as bot (bot.id)}
+          {@render botRow(bot)}
+        {/each}
+      {/each}
+    {/if}
   </div>
 
   <!-- Bottom User & Apps Bar -->
@@ -394,38 +539,22 @@
             <span class="item-left"><Gauge size={15} /> Weekly usage</span>
             <span class="item-meta">{store.settings.weekly_usage_pct}% used</span>
           </button>
-          <button
-            class="menu-item"
-            onclick={() => {
-              userMenuOpen = false;
-              store.copyText('https://clankers.local/invite', 'Invite link copied');
-            }}
-          >
-            <Users size={15} />
-            <span>Invite teammates</span>
-          </button>
 
           <div class="menu-divider"></div>
 
-          <button
-            class="menu-item"
-            onclick={() => {
-              userMenuOpen = false;
-              store.showToast('Desktop local edition — mobile companion coming soon');
-            }}
-          >
-            <Smartphone size={15} />
-            <span>Get Clankers for mobile</span>
+          <button class="menu-item" onclick={openManageBots}>
+            <SlidersHorizontal size={15} />
+            <span>Manage Bots</span>
           </button>
           <button
-            class="menu-item between"
+            class="menu-item"
             onclick={() => {
               userMenuOpen = false;
               store.shortcutsOpen = true;
             }}
           >
-            <span class="item-left"><LifeBuoy size={15} /> Support</span>
-            <ChevronRight size={14} class="muted-ico" />
+            <Keyboard size={15} />
+            <span>Keyboard Shortcuts</span>
           </button>
           <button
             class="menu-item"
@@ -441,11 +570,7 @@
           {#if store.hiddenBots.length > 0}
             <button
               class="menu-item"
-              onclick={() => {
-                userMenuOpen = false;
-                store.settingsTab = 'general';
-                store.settingsOpen = true;
-              }}
+              onclick={openManageBots}
             >
               <EyeOff size={15} />
               <span>Hidden Bots ({store.hiddenBots.length})</span>
@@ -458,22 +583,11 @@
             class="menu-item"
             onclick={() => {
               userMenuOpen = false;
-              store.settingsTab = 'general';
-              store.settingsOpen = true;
+              store.connectAppsOpen = true;
             }}
           >
-            <UserPlus size={15} />
-            <span>Add account</span>
-          </button>
-          <button
-            class="menu-item"
-            onclick={() => {
-              userMenuOpen = false;
-              store.showToast('Signed in locally as ' + store.settings.user_name);
-            }}
-          >
-            <LogOut size={15} />
-            <span>Log out</span>
+            <LayoutGrid size={15} />
+            <span>Connect Apps & Integrations</span>
           </button>
         </div>
       {/if}
@@ -493,7 +607,7 @@
   </div>
 </aside>
 
-<!-- Right-click Bot Context Menu -->
+<!-- Right-click / Actions Bot Context Menu -->
 {#if botContextMenu}
   {@const bot = botContextMenu.bot}
   <div
@@ -505,6 +619,10 @@
     onclick={(e) => e.stopPropagation()}
     onkeydown={(e) => e.key === 'Escape' && closeMenus()}
   >
+    <button class="menu-item" onclick={() => startRenameBot(bot)}>
+      <Pencil size={15} />
+      <span>Rename</span>
+    </button>
     <button
       class="menu-item"
       onclick={() => {
@@ -517,8 +635,25 @@
     </button>
     <button class="menu-item" onclick={() => openSectionPopover(bot)}>
       <FolderPlus size={15} />
-      <span>Move to new section</span>
+      <span>Move to section</span>
     </button>
+    <button class="menu-item" onclick={() => openBotSettings(bot)}>
+      <Settings size={15} />
+      <span>Bot settings</span>
+    </button>
+    <button
+      class="menu-item"
+      onclick={() => {
+        botContextMenu = null;
+        store.duplicateBot(bot);
+      }}
+    >
+      <CopyPlus size={15} />
+      <span>Duplicate</span>
+    </button>
+
+    <div class="menu-divider"></div>
+
     <button
       class="menu-item"
       onclick={() => {
@@ -542,13 +677,6 @@
     >
       <AppWindow size={15} />
       <span>New window</span>
-    </button>
-
-    <div class="menu-divider"></div>
-
-    <button class="menu-item" onclick={() => startRenameBot(bot)}>
-      <Pencil size={15} />
-      <span>Rename Bot</span>
     </button>
     <button
       class="menu-item"
@@ -668,6 +796,36 @@
         <span>Mark resolved</span>
       {/if}
     </button>
+    <button
+      class="menu-item"
+      onclick={() => {
+        threadContextMenu = null;
+        const nextStatus = thread.status === 'archived' ? 'active' : 'archived';
+        store.updateThread(thread.id, { status: nextStatus });
+      }}
+    >
+      {#if thread.status === 'archived'}
+        <ArchiveRestore size={15} />
+        <span>Unarchive thread</span>
+      {:else}
+        <Archive size={15} />
+        <span>Archive thread</span>
+      {/if}
+    </button>
+    <button
+      class="menu-item"
+      onclick={() => {
+        threadContextMenu = null;
+        if (window.clankers?.openNewWindow) {
+          window.clankers.openNewWindow();
+        } else {
+          window.open(`?threadId=${encodeURIComponent(thread.id)}`, '_blank');
+        }
+      }}
+    >
+      <AppWindow size={15} />
+      <span>Open in new window</span>
+    </button>
 
     <div class="menu-divider"></div>
 
@@ -750,6 +908,15 @@
         <div class="bot-preview">{bot.last_message_preview}</div>
       {/if}
     </div>
+
+    <button
+      class="row-more-btn"
+      title="Bot actions"
+      aria-label="Actions for {bot.name}"
+      onclick={(e) => openBotContextFromButton(e, bot)}
+    >
+      <MoreHorizontal size={15} />
+    </button>
 
     {#if bot.unread_count > 0 && !(store.activeView === 'bot' && store.activeBot?.id === bot.id)}
       <span class="unread-dot"></span>
@@ -842,6 +1009,117 @@
     padding: 8px 10px 3px;
     text-transform: none;
     font-weight: 500;
+  }
+
+  .section-hdr-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .archive-filter-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: 6px;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--text-muted);
+    background: rgba(255, 255, 255, 0.05);
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .archive-filter-btn:hover,
+  .archive-filter-btn.active {
+    background: rgba(255, 255, 255, 0.11);
+    color: var(--text-strong);
+  }
+
+  .archived-pill {
+    color: var(--text-muted);
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .empty-filter-note {
+    padding: 8px 10px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .empty-bots-box {
+    margin: 4px 2px 8px;
+    padding: 12px;
+    border-radius: 12px;
+    border: 1px dashed rgba(255, 255, 255, 0.12);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .empty-bots-text {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .empty-bots-actions {
+    display: flex;
+    gap: 6px;
+  }
+
+  .empty-bots-btn {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 8px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-primary);
+    transition: background 0.12s ease;
+  }
+
+  .empty-bots-btn:hover {
+    background: rgba(255, 255, 255, 0.11);
+  }
+
+  .empty-bots-btn.primary {
+    background: rgba(24, 132, 252, 0.2);
+    color: #7cc0ff;
+  }
+
+  .empty-bots-btn.primary:hover {
+    background: rgba(24, 132, 252, 0.3);
+  }
+
+  .row-more-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    opacity: 0;
+    transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+  }
+
+  .bot-row:hover .row-more-btn,
+  .bot-row:focus-within .row-more-btn,
+  .row-more-btn:focus-visible {
+    opacity: 1;
+  }
+
+  .row-more-btn:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: var(--text-strong);
   }
 
   .section-plus {

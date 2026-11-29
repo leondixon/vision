@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
-  import { Plus, Paperclip, Disc, Mic, ArrowUp, X, FileText } from 'lucide-svelte';
+  import { Plus, Paperclip, Disc, Mic, ArrowUp, Square, X, FileText } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
   import { getEffectiveSwatch } from '../colors';
   import { resolveAttachmentUrl } from '../api';
@@ -13,15 +13,33 @@
   let recognition: any = null;
   let dictationBaseText = '';
   let lastDictationTrigger = 0;
+  let loadedDraftKey: string | null = null;
 
   const bot = $derived(store.activeBot);
   const swatch = $derived(getEffectiveSwatch(bot?.color || '#fc2c3e', store.settings.accent));
+  const isStreaming = $derived(bot !== null && store.isBotStreaming(bot.id));
   const hasContent = $derived(text.trim().length > 0 || store.pendingAttachments.length > 0);
   const placeholder = $derived(
     store.hasOpenCard
       ? 'Type your answer, or talk about something else'
       : `Message ${bot?.name || 'Bot'}`
   );
+
+  // Restore per-bot draft when active bot changes
+  $effect(() => {
+    const key = bot ? `bot:${bot.id}` : null;
+    if (key !== loadedDraftKey) {
+      loadedDraftKey = key;
+      text = key ? untrack(() => store.getDraft(key)) : '';
+      requestAnimationFrame(autoResize);
+    }
+  });
+
+  function persistDraft(nextText: string) {
+    if (bot) {
+      store.setDraft(`bot:${bot.id}`, nextText);
+    }
+  }
 
   function resolveSpeechLang(lang?: string | null): string {
     const raw = (lang || '').trim();
@@ -98,6 +116,7 @@
         }
       }
       text = dictationBaseText + transcript;
+      persistDraft(text);
       requestAnimationFrame(autoResize);
     };
 
@@ -149,12 +168,21 @@
   });
 
   async function submit() {
-    if (!hasContent || store.thinkingBotId === bot?.id) return;
+    if (!hasContent || isStreaming) return;
     stopDictation();
+    const targetBotId = bot?.id ?? null;
     const payload = text;
     text = '';
+    if (targetBotId) store.setDraft(`bot:${targetBotId}`, '');
     if (textareaEl) textareaEl.style.height = 'auto';
     await store.sendMessage(payload);
+    if (targetBotId && bot?.id === targetBotId && !text) {
+      const restored = store.getDraft(`bot:${targetBotId}`);
+      if (restored) {
+        text = restored;
+        requestAnimationFrame(autoResize);
+      }
+    }
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -207,8 +235,8 @@
           <span class="att-name">{att.original_name}</span>
           <button
             class="att-remove"
-            onclick={() =>
-              (store.pendingAttachments = store.pendingAttachments.filter((a) => a.id !== att.id))}
+            onclick={() => store.removePendingAttachment(att, 'bot')}
+            aria-label="Remove attachment"
           >
             <X size={12} />
           </button>
@@ -263,7 +291,10 @@
       rows="1"
       {placeholder}
       spellcheck={store.settings.spellcheck}
-      oninput={autoResize}
+      oninput={() => {
+        autoResize();
+        persistDraft(text);
+      }}
       onkeydown={handleKeydown}
       onpaste={handlePaste}
     ></textarea>
@@ -279,7 +310,16 @@
         <Mic size={16} strokeWidth={1.9} />
       </button>
 
-      {#if hasContent}
+      {#if isStreaming && bot}
+        <button
+          class="action-circle stop-btn"
+          title="Stop generating"
+          aria-label="Stop generating"
+          onclick={() => store.stopStreaming(bot.id)}
+        >
+          <Square size={13} fill="currentColor" />
+        </button>
+      {:else if hasContent}
         <button
           class="action-circle"
           style:background={swatch.btnBg}
@@ -538,5 +578,10 @@
 
   .action-circle:active {
     transform: scale(0.94);
+  }
+
+  .action-circle.stop-btn {
+    background: #e53945;
+    color: #ffffff;
   }
 </style>
