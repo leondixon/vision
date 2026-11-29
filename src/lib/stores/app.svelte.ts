@@ -4,6 +4,7 @@ import type {
   Attachment,
   Bot,
   BotMember,
+  ComputerFileResponse,
   ComputerStateResponse,
   Connector,
   IntegrationsStatusResponse,
@@ -35,11 +36,63 @@ export interface ThreadThinkingBot {
   bot_provider: string | null;
 }
 
+interface PersistedUiState {
+  activeView?: 'bot' | 'thread';
+  activeBotId?: string | null;
+  activeThreadId?: string | null;
+  inspectorOpen?: boolean;
+  inspectorTab?: 'activity' | 'library';
+  threadInfoOpen?: boolean;
+}
+
+const UI_STATE_STORAGE_KEY = 'clankers:ui-state:v1';
+const DRAFTS_STORAGE_KEY = 'clankers:drafts:v1';
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  const chunkSize = 0x8000;
+  const chunks: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    chunks.push(String.fromCharCode(...slice));
+  }
+  return btoa(chunks.join(''));
+}
+
+function loadJsonStorage<T>(key: string, fallback: T): T {
+  try {
+    if (typeof localStorage === 'undefined') return fallback;
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveJsonStorage(key: string, value: unknown): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore storage quota or privacy-mode errors
+  }
+}
+
 export class AppStore {
   ready = $state(false);
-  activeView = $state<'bot' | 'thread'>('bot');
+  initError = $state<string | null>(null);
+
+  // Persisted UI state backing fields
+  private _activeView = $state<'bot' | 'thread'>('bot');
+  private _activeBotId = $state<string | null>(null);
+  private _activeThreadId = $state<string | null>(null);
+  private _inspectorOpen = $state(false);
+  private _inspectorTab = $state<'activity' | 'library'>('activity');
+  private _threadInfoOpen = $state(false);
+
   bots = $state<Bot[]>([]);
-  activeBotId = $state<string | null>(null);
   messages = $state<Message[]>([]);
   routines = $state<Routine[]>([]);
   skills = $state<Skill[]>([]);
@@ -51,22 +104,18 @@ export class AppStore {
 
   // Threads & Integrations state
   threads = $state<Thread[]>([]);
-  activeThreadId = $state<string | null>(null);
   threadMessages = $state<ThreadMessage[]>([]);
-  threadInfoOpen = $state(false);
   createThreadOpen = $state(false);
   deleteThreadTarget = $state<Thread | null>(null);
   integrationStatus = $state<IntegrationsStatusResponse | null>(null);
-  activeThreadThinkingBot = $state<ThreadThinkingBot | null>(null);
-  activeThreadStreamingText = $state('');
   threadReplyTo = $state<ThreadMessage | null>(null);
   threadPendingAttachments = $state<Attachment[]>([]);
   summarizingThread = $state(false);
 
   settings = $state<AppSettings>({
-    user_name: 'Leon Dixon',
-    user_email: 'leon@clankers.local',
-    user_initials: 'LD',
+    user_name: 'Local User',
+    user_email: 'user@clankers.local',
+    user_initials: 'LU',
     theme: 'Follow system',
     accent: 'Bot color',
     language: 'Follow system',
@@ -90,20 +139,29 @@ export class AppStore {
     antigravity_address: '',
     antigravity_token: '',
     antigravity_model: 'flash',
-    weekly_usage_pct: 1,
-    messages_sent: 4
+    weekly_usage_pct: 0,
+    messages_sent: 0,
+    provider_keys: {},
+    provider_base_urls: {}
   });
 
-  // Streaming & animation state
-  thinkingBotId = $state<string | null>(null);
-  onboardingBotId = $state<string | null>(null);
-  streamingText = $state('');
+  // Per-bot and per-thread streaming state (never blocks or gets stuck on chat switch)
+  streamingBotIds = $state<Record<string, boolean>>({});
+  onboardingBotIds = $state<Record<string, boolean>>({});
+  botStreamingTexts = $state<Record<string, string>>({});
+  streamingThreadIds = $state<Record<string, boolean>>({});
+  threadThinkingBots = $state<Record<string, ThreadThinkingBot | null>>({});
+  threadStreamingTexts = $state<Record<string, string>>({});
+  private abortControllers = new Map<string, AbortController>();
+
   happyBotId = $state<string | null>(null);
   private happyTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // Highlighted message for jump-to-message from search
+  highlightMessageId = $state<string | null>(null);
+  private highlightTimer: ReturnType<typeof setTimeout> | null = null;
+
   // Layout & Drawer / Modal state
-  inspectorOpen = $state(false);
-  inspectorTab = $state<'activity' | 'library'>('activity');
   botSettingsOpen = $state(false);
   botSettingsTab = $state<'about' | 'general' | 'knowledge'>('general');
 
@@ -134,13 +192,222 @@ export class AppStore {
   pendingAttachments = $state<Attachment[]>([]);
   unreadBannerCount = $state(0);
 
+  // Drafts map (persisted in localStorage)
+  drafts = $state<Record<string, string>>({});
+
   // Toast
   toastText = $state<string | null>(null);
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
 
+  constructor() {
+    this.drafts = loadJsonStorage<Record<string, string>>(DRAFTS_STORAGE_KEY, {});
+    const savedUi = loadJsonStorage<PersistedUiState>(UI_STATE_STORAGE_KEY, {});
+    if (savedUi.inspectorOpen !== undefined) this._inspectorOpen = !!savedUi.inspectorOpen;
+    if (savedUi.inspectorTab === 'activity' || savedUi.inspectorTab === 'library') {
+      this._inspectorTab = savedUi.inspectorTab;
+    }
+    if (savedUi.threadInfoOpen !== undefined) this._threadInfoOpen = !!savedUi.threadInfoOpen;
+  }
+
+  private persistUiState() {
+    saveJsonStorage(UI_STATE_STORAGE_KEY, {
+      activeView: this._activeView,
+      activeBotId: this._activeBotId,
+      activeThreadId: this._activeThreadId,
+      inspectorOpen: this._inspectorOpen,
+      inspectorTab: this._inspectorTab,
+      threadInfoOpen: this._threadInfoOpen
+    } satisfies PersistedUiState);
+  }
+
+  // Persisted UI state getters/setters
+  get activeView(): 'bot' | 'thread' {
+    return this._activeView;
+  }
+  set activeView(val: 'bot' | 'thread') {
+    this._activeView = val;
+    this.persistUiState();
+  }
+
+  get activeBotId(): string | null {
+    return this._activeBotId;
+  }
+  set activeBotId(val: string | null) {
+    this._activeBotId = val;
+    this.persistUiState();
+  }
+
+  get activeThreadId(): string | null {
+    return this._activeThreadId;
+  }
+  set activeThreadId(val: string | null) {
+    this._activeThreadId = val;
+    this.persistUiState();
+  }
+
+  get inspectorOpen(): boolean {
+    return this._inspectorOpen;
+  }
+  set inspectorOpen(val: boolean) {
+    this._inspectorOpen = val;
+    this.persistUiState();
+  }
+
+  get inspectorTab(): 'activity' | 'library' {
+    return this._inspectorTab;
+  }
+  set inspectorTab(val: 'activity' | 'library') {
+    this._inspectorTab = val;
+    this.persistUiState();
+  }
+
+  get threadInfoOpen(): boolean {
+    return this._threadInfoOpen;
+  }
+  set threadInfoOpen(val: boolean) {
+    this._threadInfoOpen = val;
+    this.persistUiState();
+  }
+
+  // Backward-compatible computed streaming getters
+  get thinkingBotId(): string | null {
+    if (this._activeBotId && this.streamingBotIds[this._activeBotId]) {
+      return this._activeBotId;
+    }
+    return null;
+  }
+
+  get onboardingBotId(): string | null {
+    if (this._activeBotId && this.onboardingBotIds[this._activeBotId]) {
+      return this._activeBotId;
+    }
+    return Object.keys(this.onboardingBotIds).find((id) => this.onboardingBotIds[id]) ?? null;
+  }
+
+  get streamingText(): string {
+    if (!this._activeBotId) return '';
+    return this.botStreamingTexts[this._activeBotId] ?? '';
+  }
+
+  get activeThreadThinkingBot(): ThreadThinkingBot | null {
+    if (!this._activeThreadId) return null;
+    return this.threadThinkingBots[this._activeThreadId] ?? null;
+  }
+
+  get activeThreadStreamingText(): string {
+    if (!this._activeThreadId) return '';
+    return this.threadStreamingTexts[this._activeThreadId] ?? '';
+  }
+
+  isBotStreaming(botId: string): boolean {
+    return !!this.streamingBotIds[botId];
+  }
+
+  isThreadStreaming(threadId: string): boolean {
+    return !!this.streamingThreadIds[threadId];
+  }
+
+  getDraft(key: string): string {
+    return this.drafts[key] ?? '';
+  }
+
+  setDraft(key: string, text: string) {
+    if (!text) {
+      if (key in this.drafts) {
+        const next = { ...this.drafts };
+        delete next[key];
+        this.drafts = next;
+        saveJsonStorage(DRAFTS_STORAGE_KEY, this.drafts);
+      }
+      return;
+    }
+    if (this.drafts[key] === text) return;
+    this.drafts = { ...this.drafts, [key]: text };
+    saveJsonStorage(DRAFTS_STORAGE_KEY, this.drafts);
+  }
+
+  stopStreaming(targetId?: string) {
+    const keysToAbort: string[] = [];
+    if (targetId) {
+      if (this.abortControllers.has(targetId)) keysToAbort.push(targetId);
+      if (this.abortControllers.has(`bot:${targetId}`)) keysToAbort.push(`bot:${targetId}`);
+      if (this.abortControllers.has(`thread:${targetId}`)) keysToAbort.push(`thread:${targetId}`);
+    } else if (this._activeView === 'thread' && this._activeThreadId) {
+      keysToAbort.push(`thread:${this._activeThreadId}`);
+    } else if (this._activeBotId) {
+      keysToAbort.push(`bot:${this._activeBotId}`);
+    }
+
+    let stopped = false;
+    for (const key of keysToAbort) {
+      const ctrl = this.abortControllers.get(key);
+      if (ctrl) {
+        ctrl.abort();
+        this.abortControllers.delete(key);
+        stopped = true;
+      }
+      if (key.startsWith('bot:')) {
+        this.clearBotStreamState(key.slice(4));
+      } else if (key.startsWith('thread:')) {
+        this.clearThreadStreamState(key.slice(7));
+      }
+    }
+    if (stopped) {
+      this.showToast('Stopped generating');
+    }
+  }
+
+  private setBotStreaming(botId: string, streaming: boolean, onboarding = false) {
+    if (streaming) {
+      this.streamingBotIds = { ...this.streamingBotIds, [botId]: true };
+      if (onboarding) {
+        this.onboardingBotIds = { ...this.onboardingBotIds, [botId]: true };
+      }
+      this.botStreamingTexts = { ...this.botStreamingTexts, [botId]: '' };
+    } else {
+      this.clearBotStreamState(botId);
+    }
+  }
+
+  private clearBotStreamState(botId: string) {
+    if (botId in this.streamingBotIds) {
+      const next = { ...this.streamingBotIds };
+      delete next[botId];
+      this.streamingBotIds = next;
+    }
+    if (botId in this.onboardingBotIds) {
+      const next = { ...this.onboardingBotIds };
+      delete next[botId];
+      this.onboardingBotIds = next;
+    }
+    if (botId in this.botStreamingTexts) {
+      const next = { ...this.botStreamingTexts };
+      delete next[botId];
+      this.botStreamingTexts = next;
+    }
+  }
+
+  private clearThreadStreamState(threadId: string) {
+    if (threadId in this.streamingThreadIds) {
+      const next = { ...this.streamingThreadIds };
+      delete next[threadId];
+      this.streamingThreadIds = next;
+    }
+    if (threadId in this.threadThinkingBots) {
+      const next = { ...this.threadThinkingBots };
+      delete next[threadId];
+      this.threadThinkingBots = next;
+    }
+    if (threadId in this.threadStreamingTexts) {
+      const next = { ...this.threadStreamingTexts };
+      delete next[threadId];
+      this.threadStreamingTexts = next;
+    }
+  }
+
   activeBot = $derived.by(() => {
-    if (!this.activeBotId) return this.bots[0] ?? null;
-    return this.bots.find((b) => b.id === this.activeBotId) ?? this.bots[0] ?? null;
+    if (!this._activeBotId) return this.bots[0] ?? null;
+    return this.bots.find((b) => b.id === this._activeBotId) ?? this.bots[0] ?? null;
   });
 
   chiefOfStaffBot = $derived.by(
@@ -152,8 +419,8 @@ export class AppStore {
   );
 
   activeThread = $derived.by(() => {
-    if (!this.activeThreadId) return null;
-    return this.threads.find((t) => t.id === this.activeThreadId) ?? null;
+    if (!this._activeThreadId) return null;
+    return this.threads.find((t) => t.id === this._activeThreadId) ?? null;
   });
 
   hasOpenCard = $derived.by(() =>
@@ -177,42 +444,66 @@ export class AppStore {
   }
 
   async init() {
-    await initApiBase();
-    const [bots, threads, settings, connectors, vault, integrationStatus] = await Promise.all([
-      api.listBots(),
-      api.listThreads().catch(() => [] as Thread[]),
-      api.getSettings(),
-      api.listConnectors(),
-      api.listVault(),
-      api.getIntegrationsStatus().catch(() => null)
-    ]);
-    this.bots = bots;
-    this.threads = threads;
-    this.settings = { ...this.settings, ...settings };
-    this.globalConnectors = connectors;
-    this.allVault = vault;
-    this.integrationStatus = integrationStatus;
+    this.initError = null;
+    try {
+      await initApiBase();
+      const [bots, threads, settings, connectors, vault, integrationStatus] = await Promise.all([
+        api.listBots(),
+        api.listThreads().catch(() => [] as Thread[]),
+        api.getSettings(),
+        api.listConnectors(),
+        api.listVault(),
+        api.getIntegrationsStatus().catch(() => null)
+      ]);
+      this.bots = bots;
+      this.threads = threads;
+      this.settings = { ...this.settings, ...settings };
+      this.globalConnectors = connectors;
+      this.allVault = vault;
+      this.integrationStatus = integrationStatus;
 
-    this.loadHiddenBots().catch(() => {});
-    this.loadMacStatus().catch(() => {});
+      this.loadHiddenBots().catch(() => {});
+      this.loadMacStatus().catch(() => {});
 
-    const params = new URLSearchParams(window.location.search);
-    const paramBot = params.get('botId');
-    const paramThread = params.get('threadId');
-    if (paramThread && threads.some((t) => t.id === paramThread)) {
-      await this.selectThread(paramThread);
-    } else {
-      const initial =
-        (paramBot && bots.find((b) => b.id === paramBot)?.id) ||
-        this.chiefOfStaffBot?.id ||
-        bots[0]?.id ||
-        null;
+      const savedUi = loadJsonStorage<PersistedUiState>(UI_STATE_STORAGE_KEY, {});
+      const params = new URLSearchParams(window.location.search);
+      const paramBot = params.get('botId');
+      const paramThread = params.get('threadId');
 
-      if (initial) {
-        await this.selectBot(initial);
+      if (paramThread && threads.some((t) => t.id === paramThread)) {
+        await this.selectThread(paramThread);
+      } else if (paramBot && bots.some((b) => b.id === paramBot)) {
+        await this.selectBot(paramBot);
+      } else if (
+        savedUi.activeView === 'thread' &&
+        savedUi.activeThreadId &&
+        threads.some((t) => t.id === savedUi.activeThreadId)
+      ) {
+        await this.selectThread(savedUi.activeThreadId);
+        if (savedUi.threadInfoOpen) this.threadInfoOpen = true;
+      } else {
+        const savedBot =
+          savedUi.activeBotId && bots.find((b) => b.id === savedUi.activeBotId)?.id;
+        const initial = savedBot || this.chiefOfStaffBot?.id || bots[0]?.id || null;
+        if (initial) {
+          await this.selectBot(initial);
+          if (savedUi.inspectorOpen) this.inspectorOpen = true;
+          if (savedUi.inspectorTab === 'activity' || savedUi.inspectorTab === 'library') {
+            this.inspectorTab = savedUi.inspectorTab;
+          }
+        }
       }
+      this.ready = true;
+    } catch (e: any) {
+      this.initError = e?.message || 'Unable to connect to Clankers backend';
+      this.ready = false;
     }
-    this.ready = true;
+  }
+
+  async retryInit() {
+    this.initError = null;
+    this.ready = false;
+    await this.init();
   }
 
   async refreshIntegrationStatus() {
@@ -228,13 +519,13 @@ export class AppStore {
   }
 
   async selectBot(id: string) {
-    this.activeView = 'bot';
-    this.activeBotId = id;
+    this._activeView = 'bot';
+    this._activeBotId = id;
     this.botSettingsOpen = false;
-    this.threadInfoOpen = false;
+    this._threadInfoOpen = false;
     this.replyTo = null;
     this.pendingAttachments = [];
-    this.streamingText = '';
+    this.persistUiState();
 
     const bot = this.bots.find((b) => b.id === id);
     this.unreadBannerCount = bot?.unread_count ?? 0;
@@ -251,7 +542,7 @@ export class AppStore {
         api.getComputerState(id).catch(() => null)
       ]);
 
-    if (this.activeBotId !== id) return;
+    if (this._activeBotId !== id) return;
     this.messages = messages;
     this.routines = routines;
     this.skills = skills;
@@ -268,6 +559,21 @@ export class AppStore {
       const updated = await api.updateBot(id, { unread_count: 0 });
       this.patchBotInList(updated);
     }
+  }
+
+  async jumpToMessage(type: 'bot' | 'thread', id: string, messageId: string) {
+    if (type === 'bot') {
+      await this.selectBot(id);
+    } else {
+      await this.selectThread(id);
+    }
+    this.highlightMessageId = messageId;
+    if (this.highlightTimer) clearTimeout(this.highlightTimer);
+    this.highlightTimer = setTimeout(() => {
+      if (this.highlightMessageId === messageId) {
+        this.highlightMessageId = null;
+      }
+    }, 2800);
   }
 
   patchBotInList(updated: Bot) {
@@ -288,11 +594,12 @@ export class AppStore {
     const bot = await api.createBot({ name, shape, color, ...(extra || {}) });
     this.bots = [bot, ...this.bots];
     this.createBotOpen = false;
-    this.activeView = 'bot';
-    this.activeBotId = bot.id;
+    this._activeView = 'bot';
+    this._activeBotId = bot.id;
     this.botSettingsOpen = false;
-    this.inspectorOpen = false;
-    this.threadInfoOpen = false;
+    this._inspectorOpen = false;
+    this._threadInfoOpen = false;
+    this.persistUiState();
     this.messages = [];
     this.routines = [];
     this.skills = [];
@@ -302,43 +609,64 @@ export class AppStore {
     this.unreadBannerCount = 0;
 
     // Trigger authentic onboarding stream (pulsing dot -> greeting -> interactive card)
-    this.onboardingBotId = bot.id;
-    this.thinkingBotId = bot.id;
-    this.streamingText = '';
+    const streamKey = `bot:${bot.id}`;
+    this.abortControllers.get(streamKey)?.abort();
+    const controller = new AbortController();
+    this.abortControllers.set(streamKey, controller);
+    this.setBotStreaming(bot.id, true, true);
 
     try {
-      await api.streamSse(`/api/bots/${bot.id}/onboarding/stream`, {}, (ev) => {
-        if (this.activeBotId !== bot.id) return;
-        if (ev.type === 'delta') {
-          this.streamingText += ev.text;
-        } else if (ev.type === 'done') {
-          this.streamingText = '';
-          this.messages = [...this.messages, ev.message];
-          this.patchBotInList(ev.bot);
-        } else if (ev.type === 'card') {
-          this.messages = [...this.messages, ev.message];
-          this.patchBotInList(ev.bot);
-          this.onboardingBotId = null;
-          this.thinkingBotId = null;
-        }
-      });
+      await api.streamSse(
+        `/api/bots/${bot.id}/onboarding/stream`,
+        {},
+        (ev) => {
+          if (ev.type === 'delta') {
+            this.botStreamingTexts = {
+              ...this.botStreamingTexts,
+              [bot.id]: (this.botStreamingTexts[bot.id] ?? '') + (ev.text || '')
+            };
+          } else if (ev.type === 'done') {
+            this.botStreamingTexts = { ...this.botStreamingTexts, [bot.id]: '' };
+            if (this._activeBotId === bot.id && ev.message) {
+              this.messages = [...this.messages, ev.message];
+            }
+            if (ev.bot) this.patchBotInList(ev.bot);
+          } else if (ev.type === 'card') {
+            if (this._activeBotId === bot.id && ev.message) {
+              this.messages = [...this.messages, ev.message];
+            }
+            if (ev.bot) this.patchBotInList(ev.bot);
+            this.clearBotStreamState(bot.id);
+          }
+        },
+        controller.signal
+      );
     } catch {
-      this.onboardingBotId = null;
-      this.thinkingBotId = null;
+      // ignore onboarding abort or network failure
+    } finally {
+      if (this.abortControllers.get(streamKey) === controller) {
+        this.abortControllers.delete(streamKey);
+      }
+      this.clearBotStreamState(bot.id);
     }
   }
 
   async sendMessage(content: string) {
     const bot = this.activeBot;
     if (!bot) return;
+    if (this.streamingBotIds[bot.id]) return;
     const trimmed = content.trim();
     if (!trimmed && this.pendingAttachments.length === 0) return;
 
-    const replyId = this.replyTo?.id ?? null;
+    const prevReplyTo = this.replyTo;
+    const replyId = prevReplyTo?.id ?? null;
     const attachments = [...this.pendingAttachments];
+    const prevMessages = this.messages;
+
     this.replyTo = null;
     this.pendingAttachments = [];
     this.unreadBannerCount = 0;
+    this.setDraft(`bot:${bot.id}`, '');
 
     // Optimistically dim any open interactive card
     this.messages = this.messages.map((m) =>
@@ -354,51 +682,112 @@ export class AppStore {
         : m
     );
 
-    this.thinkingBotId = bot.id;
-    this.streamingText = '';
+    const streamKey = `bot:${bot.id}`;
+    this.abortControllers.get(streamKey)?.abort();
+    const controller = new AbortController();
+    this.abortControllers.set(streamKey, controller);
+    this.setBotStreaming(bot.id, true);
+
+    let userMessageSaved = false;
+
+    const restoreOptimistic = () => {
+      if (userMessageSaved) return;
+      if (this._activeBotId === bot.id) {
+        this.messages = prevMessages;
+        this.replyTo = prevReplyTo;
+        this.pendingAttachments = attachments;
+      }
+      if (trimmed) {
+        this.setDraft(`bot:${bot.id}`, trimmed);
+      }
+    };
 
     try {
       await api.streamSse(
         `/api/bots/${bot.id}/messages/stream`,
         { content: trimmed, reply_to_id: replyId, attachments },
         (ev) => {
-          if (this.activeBotId !== bot.id) return;
-          if (ev.type === 'user_message') {
-            this.messages = [...this.messages, ev.message];
+          const isViewing = this._activeBotId === bot.id;
+          if (ev.type === 'user_message' && ev.message) {
+            userMessageSaved = true;
+            if (isViewing) {
+              this.messages = [...this.messages, ev.message];
+            }
           } else if (ev.type === 'delta') {
-            this.streamingText += ev.text;
+            this.botStreamingTexts = {
+              ...this.botStreamingTexts,
+              [bot.id]: (this.botStreamingTexts[bot.id] ?? '') + (ev.text || '')
+            };
           } else if (ev.type === 'thread_created' && ev.thread) {
             this.patchThreadInList(ev.thread);
             this.showToast(`Created thread #${ev.thread.slug}`);
           } else if (ev.type === 'done') {
-            this.streamingText = '';
-            this.thinkingBotId = null;
-            this.messages = [...this.messages, ev.message];
-            this.patchBotInList(ev.bot);
+            this.clearBotStreamState(bot.id);
+            if (isViewing && ev.message) {
+              this.messages = [...this.messages, ev.message];
+            }
+            if (ev.bot) {
+              this.patchBotInList(ev.bot);
+            }
             this.triggerHappyEyes(bot.id);
-            api.getSettings().then((s) => (this.settings = { ...this.settings, ...s }));
-            if (attachments.length > 0) {
-              api.getLibrary(bot.id).then((lib) => (this.library = lib));
+            api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
+            if (attachments.length > 0 && isViewing) {
+              api.getLibrary(bot.id).then((lib) => {
+                if (this._activeBotId === bot.id) this.library = lib;
+              }).catch(() => {});
             }
           } else if (ev.type === 'error') {
-            this.thinkingBotId = null;
-            this.streamingText = '';
+            this.clearBotStreamState(bot.id);
+            restoreOptimistic();
             this.showToast(`Error: ${ev.error}`);
           }
-        }
+        },
+        controller.signal
       );
     } catch (e: any) {
-      this.thinkingBotId = null;
-      this.streamingText = '';
-      this.showToast(e?.message || 'Failed to send message');
+      this.clearBotStreamState(bot.id);
+      if (e?.name !== 'AbortError') {
+        restoreOptimistic();
+        this.showToast(e?.message || 'Failed to send message');
+      }
+    } finally {
+      if (this.abortControllers.get(streamKey) === controller) {
+        this.abortControllers.delete(streamKey);
+      }
+      this.clearBotStreamState(bot.id);
     }
+  }
+
+  async editMessage(msgId: string, content: string) {
+    const trimmed = content.trim();
+    if (!trimmed) return;
+    const updated = await api.editMessage(msgId, trimmed);
+    this.messages = this.messages.map((m) => (m.id === msgId ? updated : m));
+    this.showToast('Message updated');
+    return updated;
+  }
+
+  async deleteMessage(msgId: string) {
+    await api.deleteMessage(msgId);
+    this.messages = this.messages.filter((m) => m.id !== msgId);
+    this.showToast('Message deleted');
+  }
+
+  async clearMessages(botId?: string) {
+    const targetId = botId ?? this.activeBot?.id;
+    if (!targetId) return;
+    await api.clearMessages(targetId);
+    if (this._activeBotId === targetId) {
+      this.messages = [];
+    }
+    await this.refreshBots().catch(() => {});
+    this.showToast('Conversation cleared');
   }
 
   async answerCard(msg: Message, optionIndex: number) {
     const opt = msg.card?.options[optionIndex];
     if (!opt) return;
     if (opt.is_other) {
-      // Focus composer
       const el = document.querySelector<HTMLTextAreaElement>('.composer-input');
       el?.focus();
       return;
@@ -420,7 +809,7 @@ export class AppStore {
       if (!this.hiddenBots.some((b) => b.id === updated.id)) {
         this.hiddenBots = [updated, ...this.hiddenBots];
       }
-      if (this.activeBotId === id) {
+      if (this._activeBotId === id) {
         const next = this.bots[0];
         if (next) await this.selectBot(next.id);
         else this.activeBotId = null;
@@ -435,7 +824,7 @@ export class AppStore {
     await api.deleteBot(id);
     this.bots = this.bots.filter((b) => b.id !== id);
     this.deleteTarget = null;
-    if (this.activeBotId === id) {
+    if (this._activeBotId === id) {
       const next = this.bots[0];
       if (next) await this.selectBot(next.id);
       else {
@@ -445,40 +834,82 @@ export class AppStore {
     }
   }
 
+  async removePendingAttachment(
+    attachmentOrFilename: Attachment | string,
+    target: 'bot' | 'thread' = 'bot'
+  ) {
+    const filename =
+      typeof attachmentOrFilename === 'string'
+        ? attachmentOrFilename
+        : attachmentOrFilename.filename;
+    const id =
+      typeof attachmentOrFilename === 'string' ? null : attachmentOrFilename.id;
+
+    if (target === 'bot') {
+      this.pendingAttachments = this.pendingAttachments.filter(
+        (a) => (id ? a.id !== id : a.filename !== filename)
+      );
+    } else {
+      this.threadPendingAttachments = this.threadPendingAttachments.filter(
+        (a) => (id ? a.id !== id : a.filename !== filename)
+      );
+    }
+
+    if (filename) {
+      try {
+        await api.deleteAttachment(filename);
+      } catch {
+        // ignore if already removed or unavailable
+      }
+    }
+  }
+
   async addFilesFromDialog() {
     const bot = this.activeBot;
     if (!bot) return;
-    if (window.clankers?.pickFiles) {
-      const picked = await window.clankers.pickFiles();
-      for (const f of picked) {
-        const att = await api.uploadAttachment(bot.id, {
-          name: f.name,
-          mime: f.mime,
-          base64: f.base64
-        });
-        this.pendingAttachments = [...this.pendingAttachments, att];
-      }
-    } else {
-      // Browser fallback file input
-      const input = document.createElement('input');
-      input.type = 'file';
-      input.multiple = true;
-      input.onchange = async () => {
-        if (!input.files) return;
-        for (const file of Array.from(input.files)) {
-          const buf = await file.arrayBuffer();
-          const bytes = new Uint8Array(buf);
-          let binary = '';
-          bytes.forEach((b) => (binary += String.fromCharCode(b)));
+    try {
+      if (window.clankers?.pickFiles) {
+        const picked = await window.clankers.pickFiles();
+        for (const f of picked) {
+          if (f.size > MAX_UPLOAD_BYTES) {
+            this.showToast(`${f.name} exceeds 25 MB limit`);
+            continue;
+          }
           const att = await api.uploadAttachment(bot.id, {
-            name: file.name,
-            mime: file.type || 'application/octet-stream',
-            base64: btoa(binary)
+            name: f.name,
+            mime: f.mime,
+            base64: f.base64
           });
           this.pendingAttachments = [...this.pendingAttachments, att];
         }
-      };
-      input.click();
+      } else {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.multiple = true;
+        input.onchange = async () => {
+          if (!input.files) return;
+          for (const file of Array.from(input.files)) {
+            if (file.size > MAX_UPLOAD_BYTES) {
+              this.showToast(`${file.name} exceeds 25 MB limit`);
+              continue;
+            }
+            try {
+              const buf = await file.arrayBuffer();
+              const att = await api.uploadAttachment(bot.id, {
+                name: file.name,
+                mime: file.type || 'application/octet-stream',
+                base64: arrayBufferToBase64(buf)
+              });
+              this.pendingAttachments = [...this.pendingAttachments, att];
+            } catch (e: any) {
+              this.showToast(e?.message || `Failed to upload ${file.name}`);
+            }
+          }
+        };
+        input.click();
+      }
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to attach files');
     }
   }
 
@@ -487,17 +918,25 @@ export class AppStore {
     this.routines = this.routines.map((x) => (x.id === r.id ? updated : x));
   }
 
-  async createRoutine(title: string, schedule_label: string, prompt: string) {
-    if (!this.activeBot) return;
-    const r = await api.createRoutine(this.activeBot.id, { title, schedule_label, prompt });
-    this.routines = [r, ...this.routines];
+  async createRoutine(
+    title: string,
+    schedule_label: string,
+    prompt: string,
+    botId?: string
+  ) {
+    const targetBotId = botId ?? this.activeBot?.id;
+    if (!targetBotId) return;
+    const r = await api.createRoutine(targetBotId, { title, schedule_label, prompt });
+    if (this._activeBotId === targetBotId) {
+      this.routines = [r, ...this.routines];
+    }
+    return r;
   }
 
   async runRoutineNow(r: Routine) {
     const res = await api.runRoutine(r.id);
-    if (this.activeBotId === res.bot.id) {
+    if (this._activeBotId === res.bot.id) {
       this.messages = [...this.messages, res.message];
-      // Reset unread since we're viewing it
       const cleared = await api.updateBot(res.bot.id, { unread_count: 0 });
       this.patchBotInList(cleared);
     } else {
@@ -511,10 +950,19 @@ export class AppStore {
     this.routines = this.routines.filter((r) => r.id !== id);
   }
 
-  async createSkill(name: string, description: string, instructions: string) {
-    if (!this.activeBot) return;
-    const s = await api.createSkill(this.activeBot.id, { name, description, instructions });
-    this.skills = [s, ...this.skills];
+  async createSkill(
+    name: string,
+    description: string,
+    instructions: string,
+    botId?: string
+  ) {
+    const targetBotId = botId ?? this.activeBot?.id;
+    if (!targetBotId) return;
+    const s = await api.createSkill(targetBotId, { name, description, instructions });
+    if (this._activeBotId === targetBotId) {
+      this.skills = [s, ...this.skills];
+    }
+    return s;
   }
 
   async toggleSkill(s: Skill) {
@@ -530,6 +978,17 @@ export class AppStore {
   async toggleGlobalConnector(id: string) {
     const updated = await api.toggleConnector(id);
     this.globalConnectors = this.globalConnectors.map((c) => (c.id === id ? updated : c));
+  }
+
+  async saveConnectorCredentials(
+    id: string,
+    body: { token?: string; config_json?: string }
+  ) {
+    const updated = await api.saveConnectorCredentials(id, body);
+    this.globalConnectors = this.globalConnectors.map((c) => (c.id === id ? updated : c));
+    this.botConnectors = this.botConnectors.map((c) => (c.id === id ? updated : c));
+    this.showToast(`Saved credentials for ${updated.name}`);
+    return updated;
   }
 
   async addBotConnector(app: Connector) {
@@ -552,9 +1011,20 @@ export class AppStore {
   async addVaultEntry(entry: { bot_id?: string | null; label: string; url?: string; username: string; password: string }) {
     const created = await api.createVault(entry);
     this.allVault = [created, ...this.allVault];
-    if (entry.bot_id && entry.bot_id === this.activeBotId) {
+    if (entry.bot_id && entry.bot_id === this._activeBotId) {
       this.botVault = [created, ...this.botVault];
     }
+  }
+
+  async updateVaultEntry(
+    id: string,
+    body: { label?: string; url?: string; username?: string; password?: string }
+  ) {
+    const updated = await api.updateVaultEntry(id, body);
+    this.allVault = this.allVault.map((v) => (v.id === id ? updated : v));
+    this.botVault = this.botVault.map((v) => (v.id === id ? updated : v));
+    this.showToast('Vault entry updated');
+    return updated;
   }
 
   async deleteVaultEntry(id: string) {
@@ -579,21 +1049,20 @@ export class AppStore {
   }
 
   async selectThread(id: string) {
-    this.activeView = 'thread';
-    this.activeThreadId = id;
+    this._activeView = 'thread';
+    this._activeThreadId = id;
     this.botSettingsOpen = false;
-    this.inspectorOpen = false;
+    this._inspectorOpen = false;
     this.threadReplyTo = null;
     this.threadPendingAttachments = [];
-    this.activeThreadThinkingBot = null;
-    this.activeThreadStreamingText = '';
+    this.persistUiState();
 
     const [thread, messages] = await Promise.all([
       api.getThread(id).catch(() => this.threads.find((t) => t.id === id) ?? null),
       api.listThreadMessages(id)
     ]);
 
-    if (this.activeThreadId !== id) return;
+    if (this._activeThreadId !== id) return;
     if (thread) {
       this.patchThreadInList(thread);
     }
@@ -633,7 +1102,7 @@ export class AppStore {
     await api.deleteThread(id);
     this.threads = this.threads.filter((t) => t.id !== id);
     this.deleteThreadTarget = null;
-    if (this.activeThreadId === id) {
+    if (this._activeThreadId === id) {
       this.activeThreadId = null;
       this.threadMessages = [];
       this.threadInfoOpen = false;
@@ -651,7 +1120,7 @@ export class AppStore {
   async addThreadParticipant(threadId: string, botId: string, isLead = false) {
     const res = await api.addThreadParticipant(threadId, botId, isLead);
     this.patchThreadInList(res.thread);
-    if (this.activeThreadId === threadId && res.system_message) {
+    if (this._activeThreadId === threadId && res.system_message) {
       this.threadMessages = [...this.threadMessages, res.system_message];
     }
   }
@@ -659,7 +1128,7 @@ export class AppStore {
   async removeThreadParticipant(threadId: string, botId: string) {
     const res = await api.removeThreadParticipant(threadId, botId);
     this.patchThreadInList(res.thread);
-    if (this.activeThreadId === threadId && res.system_message) {
+    if (this._activeThreadId === threadId && res.system_message) {
       this.threadMessages = [...this.threadMessages, res.system_message];
     }
   }
@@ -667,14 +1136,37 @@ export class AppStore {
   async sendThreadMessage(content: string, targetBotIds: string[] = []) {
     const thread = this.activeThread;
     if (!thread) return;
+    if (this.streamingThreadIds[thread.id]) return;
     const trimmed = content.trim();
     if (!trimmed && this.threadPendingAttachments.length === 0) return;
 
-    const replyId = this.threadReplyTo?.id ?? null;
+    const prevReplyTo = this.threadReplyTo;
+    const replyId = prevReplyTo?.id ?? null;
     const attachments = [...this.threadPendingAttachments];
     this.threadReplyTo = null;
     this.threadPendingAttachments = [];
-    this.activeThreadStreamingText = '';
+    this.setDraft(`thread:${thread.id}`, '');
+
+    const streamKey = `thread:${thread.id}`;
+    this.abortControllers.get(streamKey)?.abort();
+    const controller = new AbortController();
+    this.abortControllers.set(streamKey, controller);
+
+    this.streamingThreadIds = { ...this.streamingThreadIds, [thread.id]: true };
+    this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
+
+    let userMessageSaved = false;
+
+    const restoreOptimistic = () => {
+      if (userMessageSaved) return;
+      if (this._activeThreadId === thread.id) {
+        this.threadReplyTo = prevReplyTo;
+        this.threadPendingAttachments = attachments;
+      }
+      if (trimmed) {
+        this.setDraft(`thread:${thread.id}`, trimmed);
+      }
+    };
 
     try {
       await api.streamSse(
@@ -686,28 +1178,39 @@ export class AppStore {
           target_bot_ids: targetBotIds
         },
         (ev) => {
-          if (this.activeThreadId !== thread.id) return;
+          const isViewing = this._activeThreadId === thread.id;
           if (ev.type === 'user_message' && ev.message) {
-            this.threadMessages = [...this.threadMessages, ev.message];
+            userMessageSaved = true;
+            if (isViewing) {
+              this.threadMessages = [...this.threadMessages, ev.message];
+            }
           } else if (ev.type === 'system_message' && ev.message) {
-            this.threadMessages = [...this.threadMessages, ev.message];
+            if (isViewing) {
+              this.threadMessages = [...this.threadMessages, ev.message];
+            }
           } else if (ev.type === 'participant_added' && ev.thread) {
             this.patchThreadInList(ev.thread);
           } else if (ev.type === 'bot_thinking') {
-            this.activeThreadThinkingBot = {
-              bot_id: ev.bot_id,
-              bot_name: ev.bot_name,
-              bot_shape: ev.bot_shape,
-              bot_color: ev.bot_color,
-              bot_provider: ev.bot_provider ?? null
+            this.threadThinkingBots = {
+              ...this.threadThinkingBots,
+              [thread.id]: {
+                bot_id: ev.bot_id,
+                bot_name: ev.bot_name,
+                bot_shape: ev.bot_shape,
+                bot_color: ev.bot_color,
+                bot_provider: ev.bot_provider ?? null
+              }
             };
-            this.activeThreadStreamingText = '';
+            this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
           } else if (ev.type === 'bot_delta') {
-            this.activeThreadStreamingText += ev.text || '';
+            this.threadStreamingTexts = {
+              ...this.threadStreamingTexts,
+              [thread.id]: (this.threadStreamingTexts[thread.id] ?? '') + (ev.text || '')
+            };
           } else if (ev.type === 'bot_done') {
-            this.activeThreadThinkingBot = null;
-            this.activeThreadStreamingText = '';
-            if (ev.message) {
+            this.threadThinkingBots = { ...this.threadThinkingBots, [thread.id]: null };
+            this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
+            if (isViewing && ev.message) {
               this.threadMessages = [...this.threadMessages, ev.message];
             }
             if (ev.thread) {
@@ -717,23 +1220,144 @@ export class AppStore {
               this.triggerHappyEyes(ev.message.sender_bot_id);
             }
           } else if (ev.type === 'stream_complete') {
-            this.activeThreadThinkingBot = null;
-            this.activeThreadStreamingText = '';
+            this.clearThreadStreamState(thread.id);
             if (ev.thread) {
               this.patchThreadInList(ev.thread);
             }
-            api.getSettings().then((s) => (this.settings = { ...this.settings, ...s }));
+            api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
           } else if (ev.type === 'error') {
-            this.activeThreadThinkingBot = null;
-            this.activeThreadStreamingText = '';
+            this.clearThreadStreamState(thread.id);
+            restoreOptimistic();
             this.showToast(`Error: ${ev.error}`);
           }
-        }
+        },
+        controller.signal
       );
     } catch (e: any) {
-      this.activeThreadThinkingBot = null;
-      this.activeThreadStreamingText = '';
-      this.showToast(e?.message || 'Failed to send thread message');
+      this.clearThreadStreamState(thread.id);
+      if (e?.name !== 'AbortError') {
+        restoreOptimistic();
+        this.showToast(e?.message || 'Failed to send thread message');
+      }
+    } finally {
+      if (this.abortControllers.get(streamKey) === controller) {
+        this.abortControllers.delete(streamKey);
+      }
+      this.clearThreadStreamState(thread.id);
+    }
+  }
+
+  async editThreadMessage(msgId: string, content: string) {
+    const trimmed = content.trim();
+    if (!trimmed) return;
+    const updated = await api.editThreadMessage(msgId, trimmed);
+    this.threadMessages = this.threadMessages.map((m) => (m.id === msgId ? updated : m));
+    this.showToast('Message updated');
+    return updated;
+  }
+
+  async deleteThreadMessage(msgId: string) {
+    await api.deleteThreadMessage(msgId);
+    this.threadMessages = this.threadMessages.filter((m) => m.id !== msgId);
+    this.showToast('Message deleted');
+  }
+
+  async regenerateThreadMessage(messageId: string) {
+    const thread = this.activeThread;
+    if (!thread || this.streamingThreadIds[thread.id]) return;
+
+    const origIdx = this.threadMessages.findIndex((m) => m.id === messageId);
+    const origMsg = origIdx >= 0 ? this.threadMessages[origIdx] : null;
+    if (origIdx >= 0) {
+      this.threadMessages = this.threadMessages.filter((m) => m.id !== messageId);
+    }
+
+    const streamKey = `thread:${thread.id}`;
+    this.abortControllers.get(streamKey)?.abort();
+    const controller = new AbortController();
+    this.abortControllers.set(streamKey, controller);
+
+    this.streamingThreadIds = { ...this.streamingThreadIds, [thread.id]: true };
+    this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
+
+    let replaced = false;
+
+    const restoreOriginal = () => {
+      if (replaced || !origMsg || this._activeThreadId !== thread.id) return;
+      if (this.threadMessages.some((m) => m.id === origMsg.id)) return;
+      const copy = [...this.threadMessages];
+      copy.splice(Math.min(origIdx, copy.length), 0, origMsg);
+      this.threadMessages = copy;
+    };
+
+    try {
+      await api.regenerateThreadMessageStream(
+        thread.id,
+        messageId,
+        (ev) => {
+          const isViewing = this._activeThreadId === thread.id;
+          if (ev.type === 'bot_thinking') {
+            this.threadThinkingBots = {
+              ...this.threadThinkingBots,
+              [thread.id]: {
+                bot_id: ev.bot_id,
+                bot_name: ev.bot_name,
+                bot_shape: ev.bot_shape,
+                bot_color: ev.bot_color,
+                bot_provider: ev.bot_provider ?? null
+              }
+            };
+            this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
+          } else if (ev.type === 'bot_delta' || ev.type === 'delta') {
+            this.threadStreamingTexts = {
+              ...this.threadStreamingTexts,
+              [thread.id]: (this.threadStreamingTexts[thread.id] ?? '') + (ev.text || '')
+            };
+          } else if (ev.type === 'bot_done' || ev.type === 'done') {
+            replaced = true;
+            this.clearThreadStreamState(thread.id);
+            if (isViewing && ev.message) {
+              const copy = [...this.threadMessages];
+              if (origIdx >= 0) {
+                copy.splice(Math.min(origIdx, copy.length), 0, ev.message);
+              } else {
+                copy.push(ev.message);
+              }
+              this.threadMessages = copy;
+            }
+            if (ev.thread) {
+              this.patchThreadInList(ev.thread);
+            }
+            if (ev.message?.sender_bot_id) {
+              this.triggerHappyEyes(ev.message.sender_bot_id);
+            }
+          } else if (ev.type === 'stream_complete') {
+            this.clearThreadStreamState(thread.id);
+            if (ev.thread) {
+              this.patchThreadInList(ev.thread);
+            }
+          } else if (ev.type === 'error') {
+            this.clearThreadStreamState(thread.id);
+            restoreOriginal();
+            this.showToast(`Error: ${ev.error}`);
+          }
+        },
+        controller.signal
+      );
+      if (!replaced) {
+        restoreOriginal();
+      }
+    } catch (e: any) {
+      this.clearThreadStreamState(thread.id);
+      restoreOriginal();
+      if (e?.name !== 'AbortError') {
+        this.showToast(e?.message || 'Failed to regenerate thread message');
+      }
+    } finally {
+      if (this.abortControllers.get(streamKey) === controller) {
+        this.abortControllers.delete(streamKey);
+      }
+      this.clearThreadStreamState(thread.id);
     }
   }
 
@@ -745,36 +1369,49 @@ export class AppStore {
   async addThreadFilesFromDialog() {
     const thread = this.activeThread;
     if (!thread) return;
-    if (window.clankers?.pickFiles) {
-      const picked = await window.clankers.pickFiles();
-      for (const f of picked) {
-        const att = await api.uploadThreadAttachment(thread.id, {
-          name: f.name,
-          mime: f.mime,
-          base64: f.base64
-        });
-        this.threadPendingAttachments = [...this.threadPendingAttachments, att];
-      }
-    } else {
-      const input = document.createElement('input');
-      input.type = 'file';
-      input.multiple = true;
-      input.onchange = async () => {
-        if (!input.files) return;
-        for (const file of Array.from(input.files)) {
-          const buf = await file.arrayBuffer();
-          const bytes = new Uint8Array(buf);
-          let binary = '';
-          bytes.forEach((b) => (binary += String.fromCharCode(b)));
+    try {
+      if (window.clankers?.pickFiles) {
+        const picked = await window.clankers.pickFiles();
+        for (const f of picked) {
+          if (f.size > MAX_UPLOAD_BYTES) {
+            this.showToast(`${f.name} exceeds 25 MB limit`);
+            continue;
+          }
           const att = await api.uploadThreadAttachment(thread.id, {
-            name: file.name,
-            mime: file.type || 'application/octet-stream',
-            base64: btoa(binary)
+            name: f.name,
+            mime: f.mime,
+            base64: f.base64
           });
           this.threadPendingAttachments = [...this.threadPendingAttachments, att];
         }
-      };
-      input.click();
+      } else {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.multiple = true;
+        input.onchange = async () => {
+          if (!input.files) return;
+          for (const file of Array.from(input.files)) {
+            if (file.size > MAX_UPLOAD_BYTES) {
+              this.showToast(`${file.name} exceeds 25 MB limit`);
+              continue;
+            }
+            try {
+              const buf = await file.arrayBuffer();
+              const att = await api.uploadThreadAttachment(thread.id, {
+                name: file.name,
+                mime: file.type || 'application/octet-stream',
+                base64: arrayBufferToBase64(buf)
+              });
+              this.threadPendingAttachments = [...this.threadPendingAttachments, att];
+            } catch (e: any) {
+              this.showToast(e?.message || `Failed to upload ${file.name}`);
+            }
+          }
+        };
+        input.click();
+      }
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to attach files');
     }
   }
 
@@ -784,7 +1421,7 @@ export class AppStore {
     this.summarizingThread = true;
     try {
       const res = await api.summarizeThread(thread.id);
-      if (this.activeThreadId === thread.id && res.message) {
+      if (this._activeThreadId === thread.id && res.message) {
         this.threadMessages = [...this.threadMessages, res.message];
       }
       if (res.thread) {
@@ -834,7 +1471,7 @@ export class AppStore {
   async loadComputerState(botId: string) {
     try {
       const state = await api.getComputerState(botId);
-      if (this.activeBotId === botId) {
+      if (this._activeBotId === botId) {
         this.computerState = state;
       }
       this.pendingApprovalsCount = state.pending_count;
@@ -842,6 +1479,23 @@ export class AppStore {
     } catch {
       return null;
     }
+  }
+
+  async setComputerStatus(botId: string, status: 'awake' | 'sleeping' | string) {
+    const state = await api.setComputerStatus(botId, status);
+    if (this._activeBotId === botId) {
+      this.computerState = state;
+    }
+    const existing = this.bots.find((b) => b.id === botId);
+    if (existing) {
+      this.patchBotInList({ ...existing, computer_status: state.status });
+    }
+    this.showToast(state.status === 'awake' ? 'Computer awake' : 'Computer asleep');
+    return state;
+  }
+
+  async readComputerFile(botId: string, path: string): Promise<ComputerFileResponse> {
+    return api.readComputerFile(botId, path);
   }
 
   async execComputerCommand(botId: string, command: string, workingDir?: string) {
@@ -885,7 +1539,7 @@ export class AppStore {
   async loadBotMembers(botId: string) {
     try {
       const members = await api.listBotMembers(botId);
-      if (this.activeBotId === botId) {
+      if (this._activeBotId === botId) {
         this.botMembers = members;
       }
       return members;
@@ -896,16 +1550,25 @@ export class AppStore {
 
   async addBotMember(botId: string, name: string, email = '', role = 'member') {
     const created = await api.addBotMember(botId, { name, email, role });
-    if (this.activeBotId === botId) {
+    if (this._activeBotId === botId) {
       this.botMembers = [created, ...this.botMembers];
     }
     this.showToast(`Added ${created.name} as ${created.role}`);
     return created;
   }
 
+  async updateBotMemberRole(botId: string, memberId: string, role: string) {
+    const updated = await api.updateBotMemberRole(botId, memberId, role);
+    if (this._activeBotId === botId) {
+      this.botMembers = this.botMembers.map((m) => (m.id === memberId ? updated : m));
+    }
+    this.showToast(`Updated ${updated.name} to ${updated.role}`);
+    return updated;
+  }
+
   async removeBotMember(botId: string, memberId: string) {
     await api.deleteBotMember(botId, memberId);
-    if (this.activeBotId === botId) {
+    if (this._activeBotId === botId) {
       this.botMembers = this.botMembers.filter((m) => m.id !== memberId);
     }
     this.showToast('Member removed');
@@ -934,7 +1597,7 @@ export class AppStore {
 
   async teachTask(botId: string, req: TeachTaskReq) {
     const res = await api.teachTask(botId, req);
-    if (this.activeBotId === botId) {
+    if (this._activeBotId === botId) {
       if (res.skill) {
         this.skills = [res.skill, ...this.skills];
       }
@@ -954,37 +1617,82 @@ export class AppStore {
 
   async regenerateMessage(messageId: string) {
     const bot = this.activeBot;
-    if (!bot || this.thinkingBotId) return;
+    if (!bot || this.streamingBotIds[bot.id]) return;
 
-    this.messages = this.messages.filter((m) => m.id !== messageId);
-    this.thinkingBotId = bot.id;
-    this.streamingText = '';
+    const origIdx = this.messages.findIndex((m) => m.id === messageId);
+    const origMsg = origIdx >= 0 ? this.messages[origIdx] : null;
+    if (origIdx >= 0) {
+      this.messages = this.messages.filter((m) => m.id !== messageId);
+    }
+
+    const streamKey = `bot:${bot.id}`;
+    this.abortControllers.get(streamKey)?.abort();
+    const controller = new AbortController();
+    this.abortControllers.set(streamKey, controller);
+    this.setBotStreaming(bot.id, true);
+
+    let replaced = false;
+
+    const restoreOriginal = () => {
+      if (replaced || !origMsg || this._activeBotId !== bot.id) return;
+      if (this.messages.some((m) => m.id === origMsg.id)) return;
+      const copy = [...this.messages];
+      copy.splice(Math.min(origIdx, copy.length), 0, origMsg);
+      this.messages = copy;
+    };
 
     try {
       await api.streamSse(
         `/api/bots/${bot.id}/messages/regenerate/stream`,
         { message_id: messageId },
         (ev) => {
-          if (this.activeBotId !== bot.id) return;
+          const isViewing = this._activeBotId === bot.id;
           if (ev.type === 'delta') {
-            this.streamingText += ev.text;
+            this.botStreamingTexts = {
+              ...this.botStreamingTexts,
+              [bot.id]: (this.botStreamingTexts[bot.id] ?? '') + (ev.text || '')
+            };
+          } else if (ev.type === 'thread_created' && ev.thread) {
+            this.patchThreadInList(ev.thread);
+            this.showToast(`Created thread #${ev.thread.slug}`);
           } else if (ev.type === 'done') {
-            this.streamingText = '';
-            this.thinkingBotId = null;
-            this.messages = [...this.messages, ev.message];
-            this.patchBotInList(ev.bot);
+            replaced = true;
+            this.clearBotStreamState(bot.id);
+            if (isViewing && ev.message) {
+              const copy = [...this.messages];
+              if (origIdx >= 0) {
+                copy.splice(Math.min(origIdx, copy.length), 0, ev.message);
+              } else {
+                copy.push(ev.message);
+              }
+              this.messages = copy;
+            }
+            if (ev.bot) {
+              this.patchBotInList(ev.bot);
+            }
             this.triggerHappyEyes(bot.id);
           } else if (ev.type === 'error') {
-            this.thinkingBotId = null;
-            this.streamingText = '';
+            this.clearBotStreamState(bot.id);
+            restoreOriginal();
             this.showToast(`Error: ${ev.error}`);
           }
-        }
+        },
+        controller.signal
       );
+      if (!replaced) {
+        restoreOriginal();
+      }
     } catch (e: any) {
-      this.thinkingBotId = null;
-      this.streamingText = '';
-      this.showToast(e?.message || 'Failed to regenerate message');
+      this.clearBotStreamState(bot.id);
+      restoreOriginal();
+      if (e?.name !== 'AbortError') {
+        this.showToast(e?.message || 'Failed to regenerate message');
+      }
+    } finally {
+      if (this.abortControllers.get(streamKey) === controller) {
+        this.abortControllers.delete(streamKey);
+      }
+      this.clearBotStreamState(bot.id);
     }
   }
 
@@ -1004,53 +1712,61 @@ export class AppStore {
     const list = Array.from(files);
     if (list.length === 0) return;
 
+    let succeeded = 0;
+
     if (target === 'bot') {
       const bot = this.activeBot;
       if (!bot) return;
       for (const file of list) {
+        if (file.size > MAX_UPLOAD_BYTES) {
+          this.showToast(`${file.name} exceeds 25 MB limit`);
+          continue;
+        }
         try {
           const buf = await file.arrayBuffer();
-          const bytes = new Uint8Array(buf);
-          let binary = '';
-          bytes.forEach((b) => (binary += String.fromCharCode(b)));
           const att = await api.uploadAttachment(bot.id, {
             name: file.name,
             mime: file.type || 'application/octet-stream',
-            base64: btoa(binary)
+            base64: arrayBufferToBase64(buf)
           });
           this.pendingAttachments = [...this.pendingAttachments, att];
+          succeeded += 1;
         } catch (e: any) {
           this.showToast(e?.message || `Failed to upload ${file.name}`);
         }
       }
-      this.showToast(`Attached ${list.length} ${list.length === 1 ? 'file' : 'files'}`);
     } else {
       const thread = this.activeThread;
       if (!thread) return;
       for (const file of list) {
+        if (file.size > MAX_UPLOAD_BYTES) {
+          this.showToast(`${file.name} exceeds 25 MB limit`);
+          continue;
+        }
         try {
           const buf = await file.arrayBuffer();
-          const bytes = new Uint8Array(buf);
-          let binary = '';
-          bytes.forEach((b) => (binary += String.fromCharCode(b)));
           const att = await api.uploadThreadAttachment(thread.id, {
             name: file.name,
             mime: file.type || 'application/octet-stream',
-            base64: btoa(binary)
+            base64: arrayBufferToBase64(buf)
           });
           this.threadPendingAttachments = [...this.threadPendingAttachments, att];
+          succeeded += 1;
         } catch (e: any) {
           this.showToast(e?.message || `Failed to upload ${file.name}`);
         }
       }
-      this.showToast(`Attached ${list.length} ${list.length === 1 ? 'file' : 'files'}`);
+    }
+
+    if (succeeded > 0) {
+      this.showToast(`Attached ${succeeded} ${succeeded === 1 ? 'file' : 'files'}`);
     }
   }
 
   // ---- Notifications, Polling & Dictation ----
 
-  async sendDesktopNotification(title: string, body: string) {
-    if (!document.hidden) return;
+  async sendDesktopNotification(title: string, body: string, force = false) {
+    if (!force && !document.hidden) return;
     if (window.clankers?.notify) {
       await window.clankers.notify(title, body);
       return;
@@ -1077,30 +1793,60 @@ export class AppStore {
       for (const updatedBot of res.updated_bots ?? []) {
         if (updatedBot.hidden) continue;
         const prev = this.bots.find((b) => b.id === updatedBot.id);
-        const isViewing = this.activeView === 'bot' && this.activeBotId === updatedBot.id;
+        const isViewing = this._activeView === 'bot' && this._activeBotId === updatedBot.id;
+        const messageAdvanced =
+          prev !== undefined &&
+          updatedBot.last_message_at !== prev.last_message_at &&
+          updatedBot.last_message_at > prev.last_message_at;
+
         this.patchBotInList(updatedBot);
+
+        if (isViewing && messageAdvanced && !this.streamingBotIds[updatedBot.id]) {
+          api.listMessages(updatedBot.id).then((msgs) => {
+            if (this._activeView === 'bot' && this._activeBotId === updatedBot.id) {
+              this.messages = msgs;
+            }
+          }).catch(() => {});
+        }
+
         if (
           updatedBot.unread_count > (prev?.unread_count ?? 0) &&
           (document.hidden || !isViewing)
         ) {
           this.sendDesktopNotification(
             updatedBot.name,
-            updatedBot.last_message_preview || 'New message'
+            updatedBot.last_message_preview || 'New message',
+            !isViewing
           );
         }
       }
 
       for (const updatedThread of res.updated_threads ?? []) {
         const prev = this.threads.find((t) => t.id === updatedThread.id);
-        const isViewing = this.activeView === 'thread' && this.activeThreadId === updatedThread.id;
+        const isViewing = this._activeView === 'thread' && this._activeThreadId === updatedThread.id;
+        const messageAdvanced =
+          prev !== undefined &&
+          updatedThread.last_message_at !== prev.last_message_at &&
+          updatedThread.last_message_at > prev.last_message_at;
+
         this.patchThreadInList(updatedThread);
+
+        if (isViewing && messageAdvanced && !this.streamingThreadIds[updatedThread.id]) {
+          api.listThreadMessages(updatedThread.id).then((msgs) => {
+            if (this._activeView === 'thread' && this._activeThreadId === updatedThread.id) {
+              this.threadMessages = msgs;
+            }
+          }).catch(() => {});
+        }
+
         if (
           updatedThread.unread_count > (prev?.unread_count ?? 0) &&
           (document.hidden || !isViewing)
         ) {
           this.sendDesktopNotification(
             `#${updatedThread.slug}`,
-            updatedThread.last_message_preview || 'New thread activity'
+            updatedThread.last_message_preview || 'New thread activity',
+            !isViewing
           );
         }
       }

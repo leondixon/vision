@@ -75,7 +75,11 @@
         store.settingsOpen = true;
       } else if (k === 'i') {
         e.preventDefault();
-        store.inspectorOpen = !store.inspectorOpen;
+        if (store.activeView === 'thread') {
+          store.threadInfoOpen = !store.threadInfoOpen;
+        } else {
+          store.inspectorOpen = !store.inspectorOpen;
+        }
       }
     } else if (e.key === 'Escape') {
       if (store.lightboxAttachment) store.lightboxAttachment = null;
@@ -163,6 +167,18 @@
   <TeamBotsModal />
 {/if}
 
+{#if store.initError}
+  <div class="init-error-banner" role="alert">
+    <div class="init-error-text">
+      <strong>Connection error:</strong>
+      <span>{store.initError}</span>
+    </div>
+    <button type="button" class="init-retry-btn" onclick={() => store.retryInit()}>
+      Retry
+    </button>
+  </div>
+{/if}
+
 {#if store.toastText}
   <div class="toast">{store.toastText}</div>
 {/if}
@@ -174,6 +190,48 @@
     display: flex;
     overflow: hidden;
     background: var(--bg-sidebar);
+  }
+
+  .init-error-banner {
+    position: fixed;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    max-width: min(560px, calc(100vw - 32px));
+    background: #2b1719;
+    border: 1px solid rgba(229, 57, 69, 0.45);
+    color: #ffe4e6;
+    padding: 10px 14px;
+    border-radius: 12px;
+    font-size: 13px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    z-index: 600;
+    animation: fade-in 0.12s ease-out;
+  }
+
+  .init-error-text {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    line-height: 1.4;
+  }
+
+  .init-retry-btn {
+    flex-shrink: 0;
+    padding: 5px 12px;
+    border-radius: 8px;
+    background: var(--danger);
+    color: #ffffff;
+    font-size: 12.5px;
+    font-weight: 600;
+    transition: opacity 0.12s ease;
+  }
+
+  .init-retry-btn:hover {
+    opacity: 0.9;
   }
 
   .toast {
