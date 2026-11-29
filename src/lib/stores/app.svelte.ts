@@ -17,6 +17,7 @@ import type {
   TeachTaskReq,
   Team,
   Thread,
+  ThreadDecision,
   ThreadMessage,
   VaultEntry
 } from '../types';
@@ -116,6 +117,12 @@ export class AppStore {
   sideThreadMessages = $state<ThreadMessage[]>([]);
   sideThreadReplyTo = $state<ThreadMessage | null>(null);
   sideThreadPendingAttachments = $state<Attachment[]>([]);
+  threadDecisions = $state<ThreadDecision[]>([]);
+  activeDecisionId = $state<string | null>(null);
+  activeDecisionThread = $state<Thread | null>(null);
+  decisionMessages = $state<ThreadMessage[]>([]);
+  decisionReplyTo = $state<ThreadMessage | null>(null);
+  decisionPendingAttachments = $state<Attachment[]>([]);
   postingDecision = $state(false);
   createThreadOpen = $state(false);
   deleteThreadTarget = $state<Thread | null>(null);
@@ -284,6 +291,11 @@ export class AppStore {
       this.activeSideThreadId = null;
       this.sideThreadReplyTo = null;
       this.sideThreadPendingAttachments = [];
+      this.activeDecisionId = null;
+      this.activeDecisionThread = null;
+      this.decisionMessages = [];
+      this.decisionReplyTo = null;
+      this.decisionPendingAttachments = [];
     }
     this.persistUiState();
   }
@@ -326,6 +338,16 @@ export class AppStore {
   get activeSideThreadStreamingText(): string {
     if (!this.activeSideThreadId) return '';
     return this.threadStreamingTexts[this.activeSideThreadId] ?? '';
+  }
+
+  get activeDecisionThinkingBot(): ThreadThinkingBot | null {
+    if (!this.activeDecisionThread) return null;
+    return this.threadThinkingBots[this.activeDecisionThread.id] ?? null;
+  }
+
+  get activeDecisionStreamingText(): string {
+    if (!this.activeDecisionThread) return '';
+    return this.threadStreamingTexts[this.activeDecisionThread.id] ?? '';
   }
 
   isBotStreaming(botId: string): boolean {
@@ -455,6 +477,11 @@ export class AppStore {
   activeSideThread = $derived.by(() => {
     if (!this.activeSideThreadId) return null;
     return this.sideThreads.find((t) => t.id === this.activeSideThreadId) ?? null;
+  });
+
+  activeDecision = $derived.by(() => {
+    if (!this.activeDecisionId) return null;
+    return this.threadDecisions.find((d) => d.id === this.activeDecisionId) ?? null;
   });
 
   hasOpenCard = $derived.by(() =>
@@ -588,6 +615,12 @@ export class AppStore {
     this.sideThreadMessages = [];
     this.sideThreadReplyTo = null;
     this.sideThreadPendingAttachments = [];
+    this.threadDecisions = [];
+    this.activeDecisionId = null;
+    this.activeDecisionThread = null;
+    this.decisionMessages = [];
+    this.decisionReplyTo = null;
+    this.decisionPendingAttachments = [];
     this.replyTo = null;
     this.pendingAttachments = [];
     this.persistUiState();
@@ -993,7 +1026,7 @@ export class AppStore {
 
   async removePendingAttachment(
     attachmentOrFilename: Attachment | string,
-    target: 'bot' | 'thread' | 'side-thread' = 'bot'
+    target: 'bot' | 'thread' | 'side-thread' | 'decision' = 'bot'
   ) {
     const filename =
       typeof attachmentOrFilename === 'string'
@@ -1008,6 +1041,10 @@ export class AppStore {
       );
     } else if (target === 'side-thread') {
       this.sideThreadPendingAttachments = this.sideThreadPendingAttachments.filter(
+        (a) => (id ? a.id !== id : a.filename !== filename)
+      );
+    } else if (target === 'decision') {
+      this.decisionPendingAttachments = this.decisionPendingAttachments.filter(
         (a) => (id ? a.id !== id : a.filename !== filename)
       );
     } else {
@@ -1197,6 +1234,13 @@ export class AppStore {
   // ---- Threads ----
 
   patchThreadInList(updated: Thread) {
+    if (updated.parent_thread_id && updated.decision_id) {
+      if (this.activeDecisionThread?.id === updated.id) {
+        this.activeDecisionThread = updated;
+      }
+      return;
+    }
+
     if (updated.parent_thread_id) {
       if (updated.parent_thread_id === this._activeThreadId) {
         const idx = this.sideThreads.findIndex((t) => t.id === updated.id);
@@ -1236,12 +1280,19 @@ export class AppStore {
     this.sideThreadMessages = [];
     this.sideThreadReplyTo = null;
     this.sideThreadPendingAttachments = [];
+    this.threadDecisions = [];
+    this.activeDecisionId = null;
+    this.activeDecisionThread = null;
+    this.decisionMessages = [];
+    this.decisionReplyTo = null;
+    this.decisionPendingAttachments = [];
     this.persistUiState();
 
-    const [thread, messages, sideThreads] = await Promise.all([
+    const [thread, messages, sideThreads, decisions] = await Promise.all([
       api.getThread(id).catch(() => this.threads.find((t) => t.id === id) ?? null),
       api.listThreadMessages(id),
-      api.listSideThreads(id).catch(() => [] as Thread[])
+      api.listSideThreads(id).catch(() => [] as Thread[]),
+      api.listThreadDecisions(id).catch(() => [] as ThreadDecision[])
     ]);
 
     if (this._activeThreadId !== id) return;
@@ -1250,6 +1301,7 @@ export class AppStore {
     }
     this.threadMessages = messages;
     this.sideThreads = sideThreads;
+    this.threadDecisions = this.sortDecisions(decisions);
 
     const current = thread ?? this.threads.find((t) => t.id === id);
     if (current && current.unread_count > 0) {
@@ -1481,6 +1533,12 @@ export class AppStore {
           } else if (ev.type === 'system_message' && ev.message) {
             if (isViewing) {
               this.threadMessages = [...this.threadMessages, ev.message];
+            }
+          } else if (ev.type === 'message_updated' && ev.message) {
+            this.applyMessageUpdated(ev.message);
+          } else if (ev.type === 'decisions_updated' && Array.isArray(ev.decisions)) {
+            if (ev.thread_id === this._activeThreadId) {
+              this.threadDecisions = this.sortDecisions(ev.decisions);
             }
           } else if (ev.type === 'participant_added' && ev.thread) {
             this.patchThreadInList(ev.thread);
@@ -1755,6 +1813,11 @@ export class AppStore {
     this.activeSideThreadId = sideThreadId;
     this.sideThreadReplyTo = null;
     this.sideThreadPendingAttachments = [];
+    this.activeDecisionId = null;
+    this.activeDecisionThread = null;
+    this.decisionMessages = [];
+    this.decisionReplyTo = null;
+    this.decisionPendingAttachments = [];
     this.persistUiState();
 
     const [sideThread, messages] = await Promise.all([
@@ -1767,6 +1830,7 @@ export class AppStore {
       this.patchThreadInList(sideThread);
     }
     this.sideThreadMessages = messages;
+    this.refreshThreadDecisions().catch(() => {});
   }
 
   async openSideThreadForMessage(msg: ThreadMessage) {
@@ -1893,6 +1957,12 @@ export class AppStore {
           } else if (ev.type === 'system_message' && ev.message) {
             if (isViewing) {
               this.sideThreadMessages = [...this.sideThreadMessages, ev.message];
+            }
+          } else if (ev.type === 'message_updated' && ev.message) {
+            this.applyMessageUpdated(ev.message);
+          } else if (ev.type === 'decisions_updated' && Array.isArray(ev.decisions)) {
+            if (ev.thread_id === this._activeThreadId) {
+              this.threadDecisions = this.sortDecisions(ev.decisions);
             }
           } else if (ev.type === 'participant_added' && ev.thread) {
             this.patchThreadInList(ev.thread);
@@ -2161,6 +2231,458 @@ export class AppStore {
     } finally {
       this.postingDecision = false;
     }
+  }
+
+  // ---- Decisions & Per-Decision Sub-Chats ----
+
+  private sortDecisions(list: ThreadDecision[]): ThreadDecision[] {
+    const open = list.filter((d) => d.status !== 'resolved');
+    const resolved = list.filter((d) => d.status === 'resolved');
+    return [...open, ...resolved];
+  }
+
+  private applyMessageUpdated(updatedMsg: ThreadMessage) {
+    if (this.threadMessages.some((m) => m.id === updatedMsg.id)) {
+      this.threadMessages = this.threadMessages.map((m) =>
+        m.id === updatedMsg.id ? updatedMsg : m
+      );
+    }
+    if (this.sideThreadMessages.some((m) => m.id === updatedMsg.id)) {
+      this.sideThreadMessages = this.sideThreadMessages.map((m) =>
+        m.id === updatedMsg.id ? updatedMsg : m
+      );
+    }
+    if (this.decisionMessages.some((m) => m.id === updatedMsg.id)) {
+      this.decisionMessages = this.decisionMessages.map((m) =>
+        m.id === updatedMsg.id ? updatedMsg : m
+      );
+    }
+  }
+
+  private upsertDecision(decision: ThreadDecision) {
+    const exists = this.threadDecisions.some((d) => d.id === decision.id);
+    const next = exists
+      ? this.threadDecisions.map((d) => (d.id === decision.id ? decision : d))
+      : [decision, ...this.threadDecisions];
+    this.threadDecisions = this.sortDecisions(next);
+  }
+
+  async refreshThreadDecisions(threadId?: string) {
+    const targetId = threadId ?? this._activeThreadId;
+    if (!targetId) return [];
+    const decisions = await api.listThreadDecisions(targetId).catch(() => [] as ThreadDecision[]);
+    if (targetId === this._activeThreadId) {
+      this.threadDecisions = this.sortDecisions(decisions);
+    }
+    return decisions;
+  }
+
+  async createDecision(
+    title: string,
+    summary = '',
+    sideThreadId?: string | null,
+    sourceMessageId?: string | null
+  ) {
+    const targetId = this._activeThreadId;
+    if (!targetId) return null;
+    const cleanTitle = title.trim();
+    if (!cleanTitle) return null;
+    try {
+      const created = await api.createThreadDecision(targetId, {
+        title: cleanTitle,
+        summary: summary.trim() || undefined,
+        side_thread_id: sideThreadId ?? null,
+        source_message_id: sourceMessageId ?? null
+      });
+      this.upsertDecision(created);
+      this.showToast(`Added decision "${created.title}"`);
+      return created;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to create decision');
+      throw e;
+    }
+  }
+
+  async openDecisionSubChat(decisionId: string) {
+    try {
+      const res = await api.openDecisionSubChat(decisionId);
+      this._threadInfoOpen = false;
+      this.persistUiState();
+      this.activeDecisionId = res.decision.id;
+      this.activeDecisionThread = res.thread;
+      this.decisionMessages = res.messages;
+      this.decisionReplyTo = null;
+      this.decisionPendingAttachments = [];
+      this.upsertDecision(res.decision);
+      return res;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to open decision sub-chat');
+      throw e;
+    }
+  }
+
+  closeDecisionSubChat() {
+    this.activeDecisionId = null;
+    this.activeDecisionThread = null;
+    this.decisionMessages = [];
+    this.decisionReplyTo = null;
+    this.decisionPendingAttachments = [];
+  }
+
+  async resolveDecision(decisionId: string, resolution: string) {
+    try {
+      const res = await api.updateDecision(decisionId, {
+        status: 'resolved',
+        resolution: resolution.trim(),
+        post_to_main: true
+      });
+      this.upsertDecision(res.decision);
+      if (res.parent_thread) {
+        this.patchThreadInList(res.parent_thread);
+      }
+      if (
+        res.main_message &&
+        this._activeThreadId === (res.parent_thread?.id ?? res.decision.thread_id)
+      ) {
+        if (!this.threadMessages.some((m) => m.id === res.main_message!.id)) {
+          this.threadMessages = [...this.threadMessages, res.main_message];
+        }
+      }
+      this.showToast(`Resolved "${res.decision.title}"`);
+      return res;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to resolve decision');
+      throw e;
+    }
+  }
+
+  async reopenDecision(decisionId: string) {
+    try {
+      const res = await api.updateDecision(decisionId, { status: 'open' });
+      this.upsertDecision(res.decision);
+      if (res.parent_thread) {
+        this.patchThreadInList(res.parent_thread);
+      }
+      this.showToast(`Reopened "${res.decision.title}"`);
+      return res;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to reopen decision');
+      throw e;
+    }
+  }
+
+  async sendDecisionMessage(content: string, targetBotIds: string[] = []) {
+    const decisionThread = this.activeDecisionThread;
+    const decisionId = this.activeDecisionId;
+    if (!decisionThread || !decisionId) return;
+    if (this.streamingThreadIds[decisionThread.id]) return;
+    const trimmed = content.trim();
+    if (!trimmed && this.decisionPendingAttachments.length === 0) return;
+
+    const prevReplyTo = this.decisionReplyTo;
+    const replyId = prevReplyTo?.id ?? null;
+    const attachments = [...this.decisionPendingAttachments];
+    this.decisionReplyTo = null;
+    this.decisionPendingAttachments = [];
+    this.setDraft(`decision:${decisionThread.id}`, '');
+
+    const streamKey = `thread:${decisionThread.id}`;
+    this.abortControllers.get(streamKey)?.abort();
+    const controller = new AbortController();
+    this.abortControllers.set(streamKey, controller);
+
+    this.streamingThreadIds = { ...this.streamingThreadIds, [decisionThread.id]: true };
+    this.threadStreamingTexts = { ...this.threadStreamingTexts, [decisionThread.id]: '' };
+
+    let userMessageSaved = false;
+
+    const bumpDecisionCount = (delta: number) => {
+      this.threadDecisions = this.threadDecisions.map((d) =>
+        d.id === decisionId
+          ? { ...d, message_count: Math.max(0, (d.message_count ?? 0) + delta) }
+          : d
+      );
+    };
+
+    const restoreOptimistic = () => {
+      if (userMessageSaved) return;
+      if (this.activeDecisionThread?.id === decisionThread.id) {
+        this.decisionReplyTo = prevReplyTo;
+        this.decisionPendingAttachments = attachments;
+      }
+      if (trimmed) {
+        this.setDraft(`decision:${decisionThread.id}`, trimmed);
+      }
+    };
+
+    try {
+      await api.streamSse(
+        `/api/threads/${decisionThread.id}/messages/stream`,
+        {
+          content: trimmed,
+          reply_to_id: replyId,
+          attachments,
+          target_bot_ids: targetBotIds
+        },
+        (ev) => {
+          const isViewing = this.activeDecisionThread?.id === decisionThread.id;
+          if (ev.type === 'user_message' && ev.message) {
+            userMessageSaved = true;
+            if (isViewing) {
+              this.decisionMessages = [...this.decisionMessages, ev.message];
+            }
+            bumpDecisionCount(1);
+          } else if (ev.type === 'system_message' && ev.message) {
+            if (isViewing) {
+              this.decisionMessages = [...this.decisionMessages, ev.message];
+            }
+          } else if (ev.type === 'message_updated' && ev.message) {
+            this.applyMessageUpdated(ev.message);
+          } else if (ev.type === 'decisions_updated' && Array.isArray(ev.decisions)) {
+            if (ev.thread_id === this._activeThreadId) {
+              this.threadDecisions = this.sortDecisions(ev.decisions);
+            }
+          } else if (ev.type === 'participant_added' && ev.thread) {
+            this.patchThreadInList(ev.thread);
+          } else if (ev.type === 'bot_thinking') {
+            this.threadThinkingBots = {
+              ...this.threadThinkingBots,
+              [decisionThread.id]: {
+                bot_id: ev.bot_id,
+                bot_name: ev.bot_name,
+                bot_shape: ev.bot_shape,
+                bot_color: ev.bot_color,
+                bot_provider: ev.bot_provider ?? null
+              }
+            };
+            this.threadStreamingTexts = { ...this.threadStreamingTexts, [decisionThread.id]: '' };
+          } else if (ev.type === 'bot_delta') {
+            this.threadStreamingTexts = {
+              ...this.threadStreamingTexts,
+              [decisionThread.id]:
+                (this.threadStreamingTexts[decisionThread.id] ?? '') + (ev.text || '')
+            };
+          } else if (ev.type === 'bot_done') {
+            this.threadThinkingBots = { ...this.threadThinkingBots, [decisionThread.id]: null };
+            this.threadStreamingTexts = { ...this.threadStreamingTexts, [decisionThread.id]: '' };
+            if (isViewing && ev.message) {
+              this.decisionMessages = [...this.decisionMessages, ev.message];
+            }
+            if (ev.thread) {
+              this.patchThreadInList(ev.thread);
+            }
+            bumpDecisionCount(1);
+            if (ev.message?.sender_bot_id) {
+              this.triggerHappyEyes(ev.message.sender_bot_id);
+            }
+          } else if (ev.type === 'stream_complete') {
+            this.clearThreadStreamState(decisionThread.id);
+            if (ev.thread) {
+              this.patchThreadInList(ev.thread);
+            }
+            api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
+          } else if (ev.type === 'error') {
+            this.clearThreadStreamState(decisionThread.id);
+            restoreOptimistic();
+            this.showToast(`Error: ${ev.error}`);
+          }
+        },
+        controller.signal
+      );
+    } catch (e: any) {
+      this.clearThreadStreamState(decisionThread.id);
+      if (e?.name !== 'AbortError') {
+        restoreOptimistic();
+        this.showToast(e?.message || 'Failed to send decision message');
+      }
+    } finally {
+      if (this.abortControllers.get(streamKey) === controller) {
+        this.abortControllers.delete(streamKey);
+      }
+      this.clearThreadStreamState(decisionThread.id);
+    }
+  }
+
+  async editDecisionMessage(msgId: string, content: string) {
+    const trimmed = content.trim();
+    if (!trimmed) return;
+    const updated = await api.editThreadMessage(msgId, trimmed);
+    this.decisionMessages = this.decisionMessages.map((m) => (m.id === msgId ? updated : m));
+    this.showToast('Message updated');
+    return updated;
+  }
+
+  async deleteDecisionMessage(msgId: string) {
+    const decisionId = this.activeDecisionId;
+    const target = this.decisionMessages.find((m) => m.id === msgId);
+    await api.deleteThreadMessage(msgId);
+    this.decisionMessages = this.decisionMessages.filter((m) => m.id !== msgId);
+    if (decisionId && target && target.sender_type !== 'system') {
+      this.threadDecisions = this.threadDecisions.map((d) =>
+        d.id === decisionId
+          ? { ...d, message_count: Math.max(0, (d.message_count ?? 1) - 1) }
+          : d
+      );
+    }
+    this.showToast('Message deleted');
+  }
+
+  async toggleDecisionReaction(msgId: string, emoji: string) {
+    const updated = await api.toggleThreadReaction(msgId, emoji);
+    this.decisionMessages = this.decisionMessages.map((m) => (m.id === msgId ? updated : m));
+  }
+
+  async regenerateDecisionMessage(messageId: string) {
+    const decisionThread = this.activeDecisionThread;
+    if (!decisionThread || this.streamingThreadIds[decisionThread.id]) return;
+
+    const origIdx = this.decisionMessages.findIndex((m) => m.id === messageId);
+    const origMsg = origIdx >= 0 ? this.decisionMessages[origIdx] : null;
+    if (origIdx >= 0) {
+      this.decisionMessages = this.decisionMessages.filter((m) => m.id !== messageId);
+    }
+
+    const streamKey = `thread:${decisionThread.id}`;
+    this.abortControllers.get(streamKey)?.abort();
+    const controller = new AbortController();
+    this.abortControllers.set(streamKey, controller);
+
+    this.streamingThreadIds = { ...this.streamingThreadIds, [decisionThread.id]: true };
+    this.threadStreamingTexts = { ...this.threadStreamingTexts, [decisionThread.id]: '' };
+
+    let replaced = false;
+
+    const restoreOriginal = () => {
+      if (replaced || !origMsg || this.activeDecisionThread?.id !== decisionThread.id) return;
+      if (this.decisionMessages.some((m) => m.id === origMsg.id)) return;
+      const copy = [...this.decisionMessages];
+      copy.splice(Math.min(origIdx, copy.length), 0, origMsg);
+      this.decisionMessages = copy;
+    };
+
+    try {
+      await api.regenerateThreadMessageStream(
+        decisionThread.id,
+        messageId,
+        (ev) => {
+          const isViewing = this.activeDecisionThread?.id === decisionThread.id;
+          if (ev.type === 'bot_thinking') {
+            this.threadThinkingBots = {
+              ...this.threadThinkingBots,
+              [decisionThread.id]: {
+                bot_id: ev.bot_id,
+                bot_name: ev.bot_name,
+                bot_shape: ev.bot_shape,
+                bot_color: ev.bot_color,
+                bot_provider: ev.bot_provider ?? null
+              }
+            };
+            this.threadStreamingTexts = { ...this.threadStreamingTexts, [decisionThread.id]: '' };
+          } else if (ev.type === 'bot_delta' || ev.type === 'delta') {
+            this.threadStreamingTexts = {
+              ...this.threadStreamingTexts,
+              [decisionThread.id]:
+                (this.threadStreamingTexts[decisionThread.id] ?? '') + (ev.text || '')
+            };
+          } else if (ev.type === 'bot_done' || ev.type === 'done') {
+            replaced = true;
+            this.clearThreadStreamState(decisionThread.id);
+            if (isViewing && ev.message) {
+              const copy = [...this.decisionMessages];
+              if (origIdx >= 0) {
+                copy.splice(Math.min(origIdx, copy.length), 0, ev.message);
+              } else {
+                copy.push(ev.message);
+              }
+              this.decisionMessages = copy;
+            }
+            if (ev.thread) {
+              this.patchThreadInList(ev.thread);
+            }
+            if (ev.message?.sender_bot_id) {
+              this.triggerHappyEyes(ev.message.sender_bot_id);
+            }
+          } else if (ev.type === 'stream_complete') {
+            this.clearThreadStreamState(decisionThread.id);
+            if (ev.thread) {
+              this.patchThreadInList(ev.thread);
+            }
+          } else if (ev.type === 'error') {
+            this.clearThreadStreamState(decisionThread.id);
+            restoreOriginal();
+            this.showToast(`Error: ${ev.error}`);
+          }
+        },
+        controller.signal
+      );
+      if (!replaced) {
+        restoreOriginal();
+      }
+    } catch (e: any) {
+      this.clearThreadStreamState(decisionThread.id);
+      restoreOriginal();
+      if (e?.name !== 'AbortError') {
+        this.showToast(e?.message || 'Failed to regenerate message');
+      }
+    } finally {
+      if (this.abortControllers.get(streamKey) === controller) {
+        this.abortControllers.delete(streamKey);
+      }
+      this.clearThreadStreamState(decisionThread.id);
+    }
+  }
+
+  async addDecisionFilesFromDialog() {
+    const decisionThread = this.activeDecisionThread;
+    if (!decisionThread) return;
+    try {
+      if (window.clankers?.pickFiles) {
+        const picked = await window.clankers.pickFiles();
+        for (const f of picked) {
+          if (f.size > MAX_UPLOAD_BYTES) {
+            this.showToast(`${f.name} exceeds 25 MB limit`);
+            continue;
+          }
+          const att = await api.uploadThreadAttachment(decisionThread.id, {
+            name: f.name,
+            mime: f.mime,
+            base64: f.base64
+          });
+          this.decisionPendingAttachments = [...this.decisionPendingAttachments, att];
+        }
+      } else {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.multiple = true;
+        input.onchange = async () => {
+          if (!input.files) return;
+          for (const file of Array.from(input.files)) {
+            if (file.size > MAX_UPLOAD_BYTES) {
+              this.showToast(`${file.name} exceeds 25 MB limit`);
+              continue;
+            }
+            try {
+              const buf = await file.arrayBuffer();
+              const att = await api.uploadThreadAttachment(decisionThread.id, {
+                name: file.name,
+                mime: file.type || 'application/octet-stream',
+                base64: arrayBufferToBase64(buf)
+              });
+              this.decisionPendingAttachments = [...this.decisionPendingAttachments, att];
+            } catch (e: any) {
+              this.showToast(e?.message || `Failed to upload ${file.name}`);
+            }
+          }
+        };
+        input.click();
+      }
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to attach files');
+    }
+  }
+
+  async removeDecisionPendingAttachment(attachmentOrFilename: Attachment | string) {
+    await this.removePendingAttachment(attachmentOrFilename, 'decision');
   }
 
   async spinUpThreadFromMessage(msg: Message) {
@@ -2436,7 +2958,10 @@ export class AppStore {
 
   // ---- Drag & Drop Attachments ----
 
-  async uploadDroppedFiles(files: FileList | File[], target: 'bot' | 'thread' | 'side-thread') {
+  async uploadDroppedFiles(
+    files: FileList | File[],
+    target: 'bot' | 'thread' | 'side-thread' | 'decision'
+  ) {
     const list = Array.from(files);
     if (list.length === 0) return;
 
@@ -2479,6 +3004,27 @@ export class AppStore {
             base64: arrayBufferToBase64(buf)
           });
           this.sideThreadPendingAttachments = [...this.sideThreadPendingAttachments, att];
+          succeeded += 1;
+        } catch (e: any) {
+          this.showToast(e?.message || `Failed to upload ${file.name}`);
+        }
+      }
+    } else if (target === 'decision') {
+      const decisionThread = this.activeDecisionThread;
+      if (!decisionThread) return;
+      for (const file of list) {
+        if (file.size > MAX_UPLOAD_BYTES) {
+          this.showToast(`${file.name} exceeds 25 MB limit`);
+          continue;
+        }
+        try {
+          const buf = await file.arrayBuffer();
+          const att = await api.uploadThreadAttachment(decisionThread.id, {
+            name: file.name,
+            mime: file.type || 'application/octet-stream',
+            base64: arrayBufferToBase64(buf)
+          });
+          this.decisionPendingAttachments = [...this.decisionPendingAttachments, att];
           succeeded += 1;
         } catch (e: any) {
           this.showToast(e?.message || `Failed to upload ${file.name}`);
@@ -2571,6 +3117,30 @@ export class AppStore {
       }
 
       for (const updatedThread of res.updated_threads ?? []) {
+        if (updatedThread.parent_thread_id && updatedThread.decision_id) {
+          const isViewingDecision =
+            this._activeView === 'thread' && this.activeDecisionThread?.id === updatedThread.id;
+          const prevDecision = this.activeDecisionThread;
+          const decisionAdvanced =
+            prevDecision !== null &&
+            updatedThread.last_message_at !== prevDecision.last_message_at &&
+            updatedThread.last_message_at > prevDecision.last_message_at;
+
+          this.patchThreadInList(updatedThread);
+
+          if (isViewingDecision && decisionAdvanced && !this.streamingThreadIds[updatedThread.id]) {
+            api.listThreadMessages(updatedThread.id).then((msgs) => {
+              if (
+                this._activeView === 'thread' &&
+                this.activeDecisionThread?.id === updatedThread.id
+              ) {
+                this.decisionMessages = msgs;
+              }
+            }).catch(() => {});
+          }
+          continue;
+        }
+
         if (updatedThread.parent_thread_id) {
           const prevSide = this.sideThreads.find((t) => t.id === updatedThread.id);
           const isViewingSide =
