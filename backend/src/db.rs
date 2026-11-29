@@ -208,6 +208,7 @@ impl Database {
         db.init_schema()?;
         db.seed_if_empty()?;
         db.ensure_v2_seed()?;
+        db.ensure_v3_persona_migration()?;
         Ok(db)
     }
 
@@ -225,6 +226,7 @@ impl Database {
         db.init_schema()?;
         db.seed_if_empty()?;
         db.ensure_v2_seed()?;
+        db.ensure_v3_persona_migration()?;
         Ok(db)
     }
 
@@ -410,7 +412,7 @@ impl Database {
                 .map_err(|e| e.to_string())?;
             let seeded_flag: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM settings WHERE key IN ('seeded_v1', 'migration_v2_chief_threads')",
+                    "SELECT COUNT(*) FROM settings WHERE key IN ('seeded_v1', 'migration_v2_chief_threads', 'migration_v3_personas')",
                     [],
                     |r| r.get(0),
                 )
@@ -421,7 +423,7 @@ impl Database {
             return Ok(());
         }
 
-        // Write a crisp sample preview SVG image for QA Monitor
+        // Write a crisp sample preview SVG image for QA Reviewer
         let sample_svg_name = "qa-register-preview.svg";
         let sample_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">
   <rect width="640" height="360" rx="16" fill="#d7f7e6"/>
@@ -451,13 +453,10 @@ impl Database {
         let _ = fs::write(self.attachments_dir.join(sample_svg_name), sample_svg);
 
         let now = Utc::now();
-        let t_slack = (now - Duration::minutes(12)).to_rfc3339();
         let t_qa_1 = (now - Duration::days(8)).to_rfc3339();
         let t_qa_2 = (now - Duration::days(1) - Duration::hours(13)).to_rfc3339();
         let t_qa_3 = (now - Duration::hours(13)).to_rfc3339();
-        let t_scout = (now - Duration::days(1)).to_rfc3339();
-        let t_linear = (now - Duration::days(2)).to_rfc3339();
-        let t_inbox = (now - Duration::days(3)).to_rfc3339();
+        let t_research = (now - Duration::days(1)).to_rfc3339();
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
 
@@ -470,75 +469,44 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
 
-        // Seed 5 bots
+        // Seed QA Reviewer and Researcher personas (Chief of Staff, Tech Lead, and Builder are seeded in ensure_v2_seed)
         let bots = vec![
             (
-                "bot-slack-pulse",
-                "Slack Pulse",
-                "hexagon",
+                "bot-qa-reviewer",
+                "QA Reviewer",
+                "square",
                 "#fc2c3e",
-                "Monitors Slack channels for urgent mentions and daily summaries.",
-                "You are Slack Pulse, a concise Slack triage assistant.",
-                1i64,
-                "Nothing urgent came in this morning...",
-                &t_slack,
-            ),
-            (
-                "bot-qa-tester",
-                "QA Monitor",
-                "clover",
-                "#a16b39",
-                "",
-                "You are QA Monitor, an automated staging web QA tester.",
+                "Audits diffs, hunts edge cases, writes tests, and verifies staging builds and regressions.",
+                "You are QA Reviewer, a meticulous quality engineer who audits diffs, hunts edge cases, writes targeted tests, and verifies staging deployments for regressions.",
                 0i64,
                 "One change on staging today: in a real browser...",
                 &t_qa_3,
+                "claude-sonnet-4-6",
             ),
             (
-                "bot-research-scout",
-                "Research Scout",
-                "circle",
-                "#ffffff",
-                "Tracks product benchmarks, competitor updates, and deep research.",
-                "You are Research Scout, a crisp research analyst.",
+                "bot-researcher",
+                "Researcher",
+                "diamond",
+                "#13b8a3",
+                "Runs deep technical research, benchmarks, competitive analysis, and crisp synthesis.",
+                "You are Researcher, a deep technical analyst specializing in benchmarks, competitive analysis, primary-source investigation, and concise synthesis.",
                 0i64,
                 "Nothing from yesterday's benchmark run flagged...",
-                &t_scout,
-            ),
-            (
-                "bot-linear-delivery",
-                "Linear Delivery",
-                "droplet",
-                "#1884fc",
-                "Keeps track of Linear sprint velocity, blockers, and PR merges.",
-                "You are Linear Delivery, an engineering workflow assistant.",
-                0i64,
-                "I've paused all my Linear automations until Monday.",
-                &t_linear,
-            ),
-            (
-                "bot-inbox",
-                "Inbox",
-                "hexagon",
-                "#1884fc",
-                "General-purpose personal inbox for quick notes, travel plans, and tasks.",
-                "You are Inbox, a helpful personal assistant.",
-                0i64,
-                "If you tell me your travel plans, I can organize them.",
-                &t_inbox,
+                &t_research,
+                "grok-3",
             ),
         ];
 
-        for (id, name, shape, color, desc, prompt, unread, preview, ts) in bots {
+        for (id, name, shape, color, desc, prompt, unread, preview, ts, model) in bots {
             conn.execute(
-                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, ?7, ?8, ?9, ?9, ?9)",
-                params![id, name, shape, color, desc, prompt, unread, preview, ts],
+                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, ?7, ?8, ?9, ?9, ?9, 'specialist', NULL, ?10, NULL)",
+                params![id, name, shape, color, desc, prompt, unread, preview, ts, model],
             )
             .map_err(|e| e.to_string())?;
         }
 
-        // Seed messages for QA Monitor (selected by default on first launch)
+        // Seed messages for QA Reviewer
         let sample_attachment = Attachment {
             id: "att-qa-1".to_string(),
             filename: sample_svg_name.to_string(),
@@ -554,7 +522,7 @@ impl Database {
 
         conn.execute(
             "INSERT INTO messages (id, bot_id, role, content, attachments_json, reactions_json, request_id, created_at)
-             VALUES (?1, 'bot-qa-tester', 'assistant', ?2, '[]', '[]', ?3, ?4)",
+             VALUES (?1, 'bot-qa-reviewer', 'assistant', ?2, '[]', '[]', ?3, ?4)",
             params![
                 "msg-qa-1",
                 "No new bugs on staging today. Everything on the 18 Nov list is still open, and the `/register` page still loads as just \"Loading...\" until the app's scripts run, as traced earlier.",
@@ -565,7 +533,7 @@ impl Database {
 
         conn.execute(
             "INSERT INTO messages (id, bot_id, role, content, attachments_json, reactions_json, request_id, created_at)
-             VALUES (?1, 'bot-qa-tester', 'assistant', ?2, ?3, '[]', ?4, ?5)",
+             VALUES (?1, 'bot-qa-reviewer', 'assistant', ?2, ?3, '[]', ?4, ?5)",
             params![
                 "msg-qa-2",
                 "One change on staging today: in a real browser, `/register` now loads the full sign-up form instead of hanging on \"Loading...\". I saw no errors. The server still sends just \"Loading...\" in the HTML, though, so anyone on a slow connection or with JavaScript off will still see it. Everything else from the 18 Nov list is still open, and I found no new bugs.",
@@ -575,27 +543,22 @@ impl Database {
             ],
         ).map_err(|e| e.to_string())?;
 
-        // Seed a routine for QA Monitor
+        // Seed a routine for QA Reviewer
         conn.execute(
             "INSERT INTO routines (id, bot_id, title, schedule_label, prompt, enabled, interval_minutes, created_at)
-             VALUES ('rtn-qa-1', 'bot-qa-tester', 'Daily staging QA', 'Weekdays around 9:00 AM', 'Run a quick check on staging and report any regressions.', 1, 1440, ?1)",
+             VALUES ('rtn-qa-1', 'bot-qa-reviewer', 'Daily staging QA', 'Weekdays around 9:00 AM', 'Run a quick check on staging and report any regressions.', 1, 1440, ?1)",
             params![t_qa_2],
         ).map_err(|e| e.to_string())?;
 
-        // Seed starter messages for the other bots
-        let other_msgs = vec![
-            ("msg-slack-1", "bot-slack-pulse", "Nothing urgent came in this morning. Two threads in `#engineering` are waiting on a quick thumbs-up whenever you have a minute.", &t_slack),
-            ("msg-scout-1", "bot-research-scout", "Nothing from yesterday's benchmark run flagged a regression. Let me know if you want a side-by-side latency breakdown.", &t_scout),
-            ("msg-linear-1", "bot-linear-delivery", "I've paused all my Linear automations until Monday. Say the word if you want me to resume sprint triage earlier.", &t_linear),
-            ("msg-inbox-1", "bot-inbox", "If you tell me your travel plans or drop a quick note here, I'll organize it and keep track of follow-ups.", &t_inbox),
-        ];
-        for (mid, bid, content, ts) in other_msgs {
-            conn.execute(
-                "INSERT INTO messages (id, bot_id, role, content, attachments_json, reactions_json, request_id, created_at)
-                 VALUES (?1, ?2, 'assistant', ?3, '[]', '[]', ?4, ?5)",
-                params![mid, bid, content, format!("req_{}", mid), ts],
-            ).map_err(|e| e.to_string())?;
-        }
+        // Seed starter message for Researcher
+        conn.execute(
+            "INSERT INTO messages (id, bot_id, role, content, attachments_json, reactions_json, request_id, created_at)
+             VALUES ('msg-researcher-1', 'bot-researcher', 'assistant', ?1, '[]', '[]', 'req_msg-researcher-1', ?2)",
+            params![
+                "Nothing from yesterday's benchmark run flagged a regression. Tag `@Researcher` in any thread if you want a side-by-side latency breakdown or competitive analysis.",
+                t_research
+            ],
+        ).map_err(|e| e.to_string())?;
 
         // Seed connectors catalog
         let connectors = vec![
@@ -650,22 +613,23 @@ impl Database {
 
         let now = Utc::now();
         let t_cos = (now - Duration::minutes(5)).to_rfc3339();
-        let t_claude = (now - Duration::minutes(18)).to_rfc3339();
-        let t_agy = (now - Duration::minutes(25)).to_rfc3339();
+        let t_lead = (now - Duration::minutes(12)).to_rfc3339();
+        let t_builder = (now - Duration::minutes(18)).to_rfc3339();
 
-        // Seed Chief of Staff, Claude Code, and Antigravity
+        // Seed Chief of Staff, Tech Lead, and Builder personas
         conn.execute(
             "INSERT OR IGNORE INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, 0, 0, ?7, ?8, ?8, ?8, 'chief_of_staff', NULL, NULL, NULL)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, 0, 0, ?7, ?8, ?8, ?8, 'chief_of_staff', NULL, ?9, NULL)",
             params![
                 "bot-chief-of-staff",
                 "Chief of Staff",
                 "star",
                 "#f69412",
-                "Orientates your work, breaks down initiatives, and spins up focused Slack-like threads with your bots.",
-                "You are the user's Chief of Staff. Orientate incoming work, break down initiatives, and spin up focused multi-bot threads.",
-                "Drop any initiative or messy task here and I'll spin up a focused thread with the right bots.",
-                t_cos
+                "Orientates your work, breaks down initiatives, and spins up focused Slack-like threads with your personas.",
+                "You are the user's Chief of Staff. Orientate incoming work, break down initiatives, and spin up focused multi-bot threads with the right specialists.",
+                "Drop any initiative or messy task here and I'll spin up a focused thread with the right personas.",
+                t_cos,
+                "claude-opus-4-6"
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -674,7 +638,7 @@ impl Database {
             "INSERT OR IGNORE INTO messages (id, bot_id, role, content, attachments_json, reactions_json, request_id, created_at)
              VALUES ('msg-cos-welcome', 'bot-chief-of-staff', 'assistant', ?1, '[]', '[]', 'req_cos_001', ?2)",
             params![
-                "Welcome! I'm your **Chief of Staff**. Tell me what you're working on — a launch, a bug, a refactor, or a research track — and I'll break it down and spin up a focused Slack-like thread with **@Claude Code**, **@Antigravity**, and the rest of your bots.",
+                "Welcome! I'm your **Chief of Staff**. Tell me what you're working on — a launch, a bug, a refactor, or a research track — and I'll break it down and spin up a focused thread with **@Tech Lead**, **@Builder**, **@QA Reviewer**, and **@Researcher**.",
                 t_cos
             ],
         )
@@ -682,52 +646,54 @@ impl Database {
 
         conn.execute(
             "INSERT OR IGNORE INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, ?7, ?8, ?8, ?8, 'specialist', 'claude_code', NULL, NULL)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, ?7, ?8, ?8, ?8, 'specialist', NULL, ?9, NULL)",
             params![
-                "bot-claude-code",
-                "Claude Code",
-                "hexagon",
-                "#f9670e",
-                "Local Claude Code engineering agent for coding, reviews, and repository tasks.",
-                "You are Claude Code, a pragmatic software engineering agent specializing in implementation, debugging, and code reviews.",
-                "Ready for coding, PR reviews, and local repository tasks.",
-                t_claude
+                "bot-tech-lead",
+                "Tech Lead",
+                "flower",
+                "#1884fc",
+                "Architecture, system design, trade-off analysis, and technical reviews.",
+                "You are Tech Lead, a principal systems architect specializing in architecture, system design, engineering trade-offs, and high-signal technical reviews.",
+                "Ready for architecture reviews, system design, and engineering trade-offs.",
+                t_lead,
+                "claude-opus-4-6"
             ],
         )
         .map_err(|e| e.to_string())?;
 
         conn.execute(
             "INSERT OR IGNORE INTO messages (id, bot_id, role, content, attachments_json, reactions_json, request_id, created_at)
-             VALUES ('msg-claude-welcome', 'bot-claude-code', 'assistant', ?1, '[]', '[]', 'req_claude_001', ?2)",
+             VALUES ('msg-tech-lead-welcome', 'bot-tech-lead', 'assistant', ?1, '[]', '[]', 'req_tech_lead_001', ?2)",
             params![
-                "Ready for coding, PR reviews, and local repository tasks. Tag `@Claude Code` in any thread or message me directly with a repo path or diff.",
-                t_claude
+                "Ready for architecture, system design, trade-offs, and technical reviews. Tag `@Tech Lead` in any thread to align on design before building.",
+                t_lead
             ],
         )
         .map_err(|e| e.to_string())?;
 
         conn.execute(
             "INSERT OR IGNORE INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, ?7, ?8, ?8, ?8, 'specialist', 'antigravity', NULL, NULL)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, ?7, ?8, ?8, ?8, 'specialist', NULL, ?9, NULL)",
             params![
-                "bot-antigravity",
-                "Antigravity",
-                "flower",
-                "#1884fc",
-                "Antigravity agent for autonomous research, planning, and workspace orchestration.",
-                "You are Antigravity, an autonomous planning, research, and workspace orchestration agent.",
-                "Ready for autonomous research, architecture planning, and multi-step orchestration.",
-                t_agy
+                "bot-builder",
+                "Builder",
+                "hexagon",
+                "#f9670e",
+                "Pragmatic full-stack implementation, debugging, refactoring, and shipping code.",
+                "You are Builder, a pragmatic full-stack software engineer focused on clean implementation, debugging, refactoring, and shipping reliable code.",
+                "Ready for full-stack implementation, debugging, refactoring, and shipping code.",
+                t_builder,
+                "claude-sonnet-4-6"
             ],
         )
         .map_err(|e| e.to_string())?;
 
         conn.execute(
             "INSERT OR IGNORE INTO messages (id, bot_id, role, content, attachments_json, reactions_json, request_id, created_at)
-             VALUES ('msg-agy-welcome', 'bot-antigravity', 'assistant', ?1, '[]', '[]', 'req_agy_001', ?2)",
+             VALUES ('msg-builder-welcome', 'bot-builder', 'assistant', ?1, '[]', '[]', 'req_builder_001', ?2)",
             params![
-                "Ready for autonomous research, architecture planning, and multi-step workspace orchestration. Tag `@Antigravity` or `@agy` in any thread to loop me in.",
-                t_agy
+                "Ready for pragmatic full-stack implementation, debugging, refactoring, and shipping code. Tag `@Builder` in any thread or message me directly with a repo path or diff.",
+                t_builder
             ],
         )
         .map_err(|e| e.to_string())?;
@@ -770,18 +736,18 @@ impl Database {
         .map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT OR IGNORE INTO thread_participants (thread_id, bot_id, is_lead, joined_at)
-             VALUES ('thr-launch-readiness', 'bot-claude-code', 0, ?1)",
+             VALUES ('thr-launch-readiness', 'bot-builder', 0, ?1)",
             params![t_lr_1],
         )
         .map_err(|e| e.to_string())?;
         let has_qa: bool = conn
-            .query_row("SELECT COUNT(*) FROM bots WHERE id = 'bot-qa-tester'", [], |r| r.get::<_, i64>(0))
+            .query_row("SELECT COUNT(*) FROM bots WHERE id = 'bot-qa-reviewer'", [], |r| r.get::<_, i64>(0))
             .unwrap_or(0)
             > 0;
         if has_qa {
             conn.execute(
                 "INSERT OR IGNORE INTO thread_participants (thread_id, bot_id, is_lead, joined_at)
-                 VALUES ('thr-launch-readiness', 'bot-qa-tester', 0, ?1)",
+                 VALUES ('thr-launch-readiness', 'bot-qa-reviewer', 0, ?1)",
                 params![t_lr_1],
             )
             .map_err(|e| e.to_string())?;
@@ -795,27 +761,27 @@ impl Database {
                 "star",
                 "#f69412",
                 None::<&str>,
-                "Spinning up **#launch-readiness** to coordinate final pre-release checks. @Claude Code please verify build & API health; @QA Monitor please confirm staging `/register` sign-off.",
-                r#"["bot-claude-code","bot-qa-tester"]"#,
+                "Spinning up **#launch-readiness** to coordinate final pre-release checks. @Builder please verify build & API health; @QA Reviewer please confirm staging `/register` sign-off.",
+                r#"["bot-builder","bot-qa-reviewer"]"#,
                 &t_lr_1,
             ),
             (
                 "tmsg-lr-2",
-                "bot-claude-code",
-                "Claude Code",
+                "bot-builder",
+                "Builder",
                 "hexagon",
                 "#f9670e",
-                Some("claude_code"),
+                None::<&str>,
                 "Backend & frontend builds are green. All migration checks pass idempotently on both fresh and existing SQLite databases.",
                 "[]",
                 &t_lr_2,
             ),
             (
                 "tmsg-lr-3",
-                if has_qa { "bot-qa-tester" } else { "bot-chief-of-staff" },
-                if has_qa { "QA Monitor" } else { "Chief of Staff" },
-                if has_qa { "clover" } else { "star" },
-                if has_qa { "#a16b39" } else { "#f69412" },
+                if has_qa { "bot-qa-reviewer" } else { "bot-chief-of-staff" },
+                if has_qa { "QA Reviewer" } else { "Chief of Staff" },
+                if has_qa { "square" } else { "star" },
+                if has_qa { "#fc2c3e" } else { "#f69412" },
                 None::<&str>,
                 "Staging `/register` hydrates cleanly with 0 console errors; SSR fallback ticket is tracked for the follow-up sprint. Ready to ship!",
                 "[]",
@@ -831,73 +797,85 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
 
-        let t_aa_1 = (now - Duration::hours(1) - Duration::minutes(20)).to_rfc3339();
-        let t_aa_2 = (now - Duration::hours(1) - Duration::minutes(5)).to_rfc3339();
-        let t_aa_3 = (now - Duration::minutes(42)).to_rfc3339();
+        let t_ar_1 = (now - Duration::hours(1) - Duration::minutes(20)).to_rfc3339();
+        let t_ar_2 = (now - Duration::hours(1) - Duration::minutes(5)).to_rfc3339();
+        let t_ar_3 = (now - Duration::minutes(42)).to_rfc3339();
 
         conn.execute(
             "INSERT OR IGNORE INTO threads (id, title, slug, topic, status, created_by_bot_id, origin_message_id, pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at)
-             VALUES ('thr-agent-architecture', 'Agent Architecture', 'agent-architecture', 'Coordinating Claude Code and Antigravity workflows across the repo', 'active', 'bot-chief-of-staff', NULL, 0, 1, ?1, ?2, ?3, ?2)",
+             VALUES ('thr-architecture-review', 'Architecture Review', 'architecture-review', 'System design, trade-offs, and implementation handoff across the team', 'active', 'bot-chief-of-staff', NULL, 0, 1, ?1, ?2, ?3, ?2)",
             params![
-                "Aligned on splitting repo edits to @Claude Code and multi-step research/planning to @Antigravity.",
-                t_aa_3,
-                t_aa_1
+                "Aligned on splitting system design & reviews to @Tech Lead, implementation to @Builder, and benchmarks to @Researcher.",
+                t_ar_3,
+                t_ar_1
             ],
         )
         .map_err(|e| e.to_string())?;
 
         for (bid, is_lead) in [
             ("bot-chief-of-staff", 1i64),
-            ("bot-claude-code", 0i64),
-            ("bot-antigravity", 0i64),
+            ("bot-tech-lead", 0i64),
+            ("bot-builder", 0i64),
         ] {
             conn.execute(
                 "INSERT OR IGNORE INTO thread_participants (thread_id, bot_id, is_lead, joined_at)
-                 VALUES ('thr-agent-architecture', ?1, ?2, ?3)",
-                params![bid, is_lead, t_aa_1],
+                 VALUES ('thr-architecture-review', ?1, ?2, ?3)",
+                params![bid, is_lead, t_ar_1],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let has_researcher: bool = conn
+            .query_row("SELECT COUNT(*) FROM bots WHERE id = 'bot-researcher'", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            > 0;
+        if has_researcher {
+            conn.execute(
+                "INSERT OR IGNORE INTO thread_participants (thread_id, bot_id, is_lead, joined_at)
+                 VALUES ('thr-architecture-review', 'bot-researcher', 0, ?1)",
+                params![t_ar_1],
             )
             .map_err(|e| e.to_string())?;
         }
 
-        let aa_msgs = vec![
+        let ar_msgs = vec![
             (
-                "tmsg-aa-1",
+                "tmsg-ar-1",
                 "bot-chief-of-staff",
                 "Chief of Staff",
                 "star",
                 "#f69412",
                 None::<&str>,
-                "Opened **#agent-architecture** so we have a clean contract between @Claude Code and @Antigravity for multi-bot tasks.",
-                r#"["bot-claude-code","bot-antigravity"]"#,
-                &t_aa_1,
+                "Opened **#architecture-review** so @Tech Lead, @Builder, and @Researcher have a clean contract for multi-step technical work.",
+                r#"["bot-tech-lead","bot-builder","bot-researcher"]"#,
+                &t_ar_1,
             ),
             (
-                "tmsg-aa-2",
-                "bot-claude-code",
-                "Claude Code",
+                "tmsg-ar-2",
+                "bot-builder",
+                "Builder",
                 "hexagon",
                 "#f9670e",
-                Some("claude_code"),
-                "I'll handle local repository inspection, targeted diffs, and test verification via the Claude Code CLI.",
+                None::<&str>,
+                "I'll handle local repository inspection, targeted implementation diffs, and test verification once the design is locked.",
                 "[]",
-                &t_aa_2,
+                &t_ar_2,
             ),
             (
-                "tmsg-aa-3",
-                "bot-antigravity",
-                "Antigravity",
+                "tmsg-ar-3",
+                "bot-tech-lead",
+                "Tech Lead",
                 "flower",
                 "#1884fc",
-                Some("antigravity"),
-                "Aligned on splitting repo edits to @Claude Code and multi-step research/planning to @Antigravity. Ready whenever you kick off a workstream.",
-                r#"["bot-claude-code","bot-antigravity"]"#,
-                &t_aa_3,
+                None::<&str>,
+                "Aligned on splitting system design & reviews to @Tech Lead, implementation to @Builder, and benchmarks to @Researcher. Ready whenever you kick off a workstream.",
+                r#"["bot-tech-lead","bot-builder","bot-researcher"]"#,
+                &t_ar_3,
             ),
         ];
-        for (mid, bid, bname, bshape, bcolor, bprov, content, mentions_json, ts) in aa_msgs {
+        for (mid, bid, bname, bshape, bcolor, bprov, content, mentions_json, ts) in ar_msgs {
             conn.execute(
                 "INSERT OR IGNORE INTO thread_messages (id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider, content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at)
-                 VALUES (?1, 'thr-agent-architecture', 'bot', ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, '[]', '[]', NULL, ?9, ?10)",
+                 VALUES (?1, 'thr-architecture-review', 'bot', ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, '[]', '[]', NULL, ?9, ?10)",
                 params![mid, bid, bname, bshape, bcolor, bprov, content, mentions_json, format!("req_{mid}"), ts],
             )
             .map_err(|e| e.to_string())?;
@@ -905,6 +883,165 @@ impl Database {
 
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('migration_v2_chief_threads', '\"done\"')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(())
+    }
+
+    pub fn ensure_v3_persona_migration(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let already: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'migration_v3_personas'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if already.is_some() {
+            return Ok(());
+        }
+
+        // Upgrade untouched legacy seeded bots in-place WITHOUT ever resurrecting deleted bots
+        conn.execute(
+            "UPDATE bots
+             SET name = 'Builder',
+                 description = 'Pragmatic full-stack implementation, debugging, refactoring, and shipping code.',
+                 system_prompt = 'You are Builder, a pragmatic full-stack software engineer focused on clean implementation, debugging, refactoring, and shipping reliable code.',
+                 last_message_preview = 'Ready for full-stack implementation, debugging, refactoring, and shipping code.',
+                 provider = NULL,
+                 model = 'claude-sonnet-4-6'
+             WHERE id = 'bot-claude-code' AND name = 'Claude Code'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE bots
+             SET name = 'Tech Lead',
+                 description = 'Architecture, system design, trade-off analysis, and technical reviews.',
+                 system_prompt = 'You are Tech Lead, a principal systems architect specializing in architecture, system design, engineering trade-offs, and high-signal technical reviews.',
+                 last_message_preview = 'Ready for architecture reviews, system design, and engineering trade-offs.',
+                 provider = NULL,
+                 model = 'claude-opus-4-6'
+             WHERE id = 'bot-antigravity' AND name = 'Antigravity'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE bots
+             SET name = 'QA Reviewer',
+                 description = 'Audits diffs, hunts edge cases, writes tests, and verifies staging builds and regressions.',
+                 system_prompt = 'You are QA Reviewer, a meticulous quality engineer who audits diffs, hunts edge cases, writes targeted tests, and verifies staging deployments for regressions.',
+                 model = COALESCE(model, 'claude-sonnet-4-6')
+             WHERE id = 'bot-qa-tester' AND name = 'QA Monitor'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE bots
+             SET name = 'Researcher',
+                 description = 'Runs deep technical research, benchmarks, competitive analysis, and crisp synthesis.',
+                 system_prompt = 'You are Researcher, a deep technical analyst specializing in benchmarks, competitive analysis, primary-source investigation, and concise synthesis.',
+                 model = COALESCE(model, 'grok-3')
+             WHERE id = 'bot-research-scout' AND name = 'Research Scout'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE bots
+             SET model = COALESCE(model, 'claude-opus-4-6')
+             WHERE id = 'bot-chief-of-staff' AND name = 'Chief of Staff'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Update untouched Chief of Staff welcome message and legacy bot welcome messages
+        conn.execute(
+            "UPDATE messages
+             SET content = 'Welcome! I''m your **Chief of Staff**. Tell me what you''re working on — a launch, a bug, a refactor, or a research track — and I''ll break it down and spin up a focused thread with **@Tech Lead**, **@Builder**, **@QA Reviewer**, and **@Researcher**.'
+             WHERE id = 'msg-cos-welcome' AND content LIKE '%@Claude Code%'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE messages
+             SET content = 'Ready for pragmatic full-stack implementation, debugging, refactoring, and shipping code. Tag `@Builder` in any thread or message me directly with a repo path or diff.'
+             WHERE id = 'msg-claude-welcome' AND bot_id = 'bot-claude-code' AND content LIKE '%@Claude Code%'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE messages
+             SET content = 'Ready for architecture, system design, trade-offs, and technical reviews. Tag `@Tech Lead` in any thread to align on design before building.'
+             WHERE id = 'msg-agy-welcome' AND bot_id = 'bot-antigravity' AND content LIKE '%@Antigravity%'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Upgrade legacy #agent-architecture thread -> #architecture-review
+        conn.execute(
+            "UPDATE threads
+             SET title = 'Architecture Review',
+                 slug = 'architecture-review',
+                 topic = 'System design, trade-offs, and implementation handoff across the team',
+                 last_message_preview = REPLACE(REPLACE(last_message_preview, '@Claude Code', '@Builder'), '@Antigravity', '@Tech Lead')
+             WHERE id = 'thr-agent-architecture' AND slug = 'agent-architecture'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // Update legacy seeded thread messages referencing @Claude Code / @Antigravity / @QA Monitor
+        conn.execute(
+            "UPDATE thread_messages
+             SET content = REPLACE(
+                     REPLACE(
+                         REPLACE(
+                             REPLACE(content, '@Claude Code', '@Builder'),
+                             '@Antigravity', '@Tech Lead'
+                         ),
+                         '@QA Monitor', '@QA Reviewer'
+                     ),
+                     '#agent-architecture', '#architecture-review'
+                 )
+             WHERE id IN ('tmsg-lr-1', 'tmsg-lr-2', 'tmsg-lr-3', 'tmsg-aa-1', 'tmsg-aa-2', 'tmsg-aa-3')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE thread_messages
+             SET sender_name = 'Builder', sender_provider = NULL
+             WHERE id IN ('tmsg-lr-2', 'tmsg-aa-2') AND sender_bot_id = 'bot-claude-code' AND sender_name = 'Claude Code'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE thread_messages
+             SET sender_name = 'Tech Lead', sender_provider = NULL
+             WHERE id = 'tmsg-aa-3' AND sender_bot_id = 'bot-antigravity' AND sender_name = 'Antigravity'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE thread_messages
+             SET sender_name = 'QA Reviewer'
+             WHERE id = 'tmsg-lr-3' AND sender_bot_id = 'bot-qa-tester' AND sender_name = 'QA Monitor'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('migration_v3_personas', '\"done\"')",
             [],
         )
         .map_err(|e| e.to_string())?;
@@ -3434,11 +3571,39 @@ mod tests {
     fn test_seed_and_crud() {
         let db = Database::open_in_memory().unwrap();
         let bots = db.list_bots().unwrap();
-        // 5 v1 bots + 3 v2 bots (Chief of Staff, Claude Code, Antigravity)
-        assert_eq!(bots.len(), 8);
-        assert!(bots.iter().any(|b| b.id == "bot-chief-of-staff" && b.role == "chief_of_staff"));
-        assert!(bots.iter().any(|b| b.id == "bot-claude-code" && b.provider.as_deref() == Some("claude_code")));
-        assert!(bots.iter().any(|b| b.id == "bot-antigravity" && b.provider.as_deref() == Some("antigravity")));
+        // 5 persona bots: Chief of Staff, Tech Lead, Builder, QA Reviewer, Researcher
+        assert_eq!(bots.len(), 5);
+        assert!(bots.iter().any(|b| {
+            b.id == "bot-chief-of-staff"
+                && b.name == "Chief of Staff"
+                && b.role == "chief_of_staff"
+                && b.provider.is_none()
+                && b.model.as_deref() == Some("claude-opus-4-6")
+        }));
+        assert!(bots.iter().any(|b| {
+            b.id == "bot-tech-lead"
+                && b.name == "Tech Lead"
+                && b.provider.is_none()
+                && b.model.as_deref() == Some("claude-opus-4-6")
+        }));
+        assert!(bots.iter().any(|b| {
+            b.id == "bot-builder"
+                && b.name == "Builder"
+                && b.provider.is_none()
+                && b.model.as_deref() == Some("claude-sonnet-4-6")
+        }));
+        assert!(bots.iter().any(|b| {
+            b.id == "bot-qa-reviewer"
+                && b.name == "QA Reviewer"
+                && b.provider.is_none()
+                && b.model.as_deref() == Some("claude-sonnet-4-6")
+        }));
+        assert!(bots.iter().any(|b| {
+            b.id == "bot-researcher"
+                && b.name == "Researcher"
+                && b.provider.is_none()
+                && b.model.as_deref() == Some("grok-3")
+        }));
 
         let created = db
             .create_bot(CreateBotReq {
@@ -3538,7 +3703,7 @@ mod tests {
                 title: "API Reliability".into(),
                 slug: None,
                 topic: Some("Investigate 502 spikes".into()),
-                participant_ids: vec!["bot-claude-code".into()],
+                participant_ids: vec!["bot-builder".into()],
                 created_by_bot_id: Some("bot-chief-of-staff".into()),
                 origin_message_id: None,
                 initial_message: Some("Thread created for API reliability.".into()),
@@ -3548,10 +3713,10 @@ mod tests {
         assert_eq!(created.participants.len(), 2);
 
         let (added_p, updated_t) = db
-            .add_thread_participant(&created.id, "bot-antigravity", false)
+            .add_thread_participant(&created.id, "bot-tech-lead", false)
             .unwrap()
             .unwrap();
-        assert_eq!(added_p.bot_id, "bot-antigravity");
+        assert_eq!(added_p.bot_id, "bot-tech-lead");
         assert_eq!(updated_t.participants.len(), 3);
 
         let msg = db
@@ -3565,7 +3730,7 @@ mod tests {
                 None,
                 "Check the upstream timeout config please",
                 None,
-                vec!["bot-claude-code".into()],
+                vec!["bot-builder".into()],
                 vec![],
                 None,
                 false,
@@ -3585,7 +3750,7 @@ mod tests {
         assert!(tsearch.threads.iter().any(|t| t.id == created.id));
 
         let after_rm = db
-            .remove_thread_participant(&created.id, "bot-antigravity")
+            .remove_thread_participant(&created.id, "bot-tech-lead")
             .unwrap()
             .unwrap();
         assert_eq!(after_rm.participants.len(), 2);
@@ -3906,7 +4071,7 @@ mod tests {
         {
             let db = Database::open(&tmp_dir).unwrap();
             let all_bots = db.list_bots_with_hidden(true).unwrap();
-            assert_eq!(all_bots.len(), 8);
+            assert_eq!(all_bots.len(), 5);
 
             // Pick a seeded bot that participates in threads and created them
             let target_id = "bot-chief-of-staff";
@@ -3968,5 +4133,110 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_v3_persona_migration_upgrades_legacy_and_never_resurrects_deleted() {
+        let tmp = std::env::temp_dir().join(format!("clankers-v3-mig-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        let db = Database {
+            conn: Arc::new(Mutex::new(conn)),
+            attachments_dir: tmp.clone(),
+            secret_key: [9u8; 32],
+        };
+        db.init_schema().unwrap();
+
+        // Populate a legacy v2 DB where the user deleted `bot-research-scout`
+        // and left Claude Code, Antigravity, QA Monitor, and Chief of Staff untouched.
+        {
+            let conn = db.conn.lock().unwrap();
+            let ts = "2026-01-15T12:00:00Z";
+            conn.execute_batch(
+                "INSERT INTO settings (key, value_json) VALUES ('seeded_v1', '\"done\"');
+                 INSERT INTO settings (key, value_json) VALUES ('migration_v2_chief_threads', '\"done\"');",
+            )
+            .unwrap();
+
+            conn.execute(
+                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model)
+                 VALUES ('bot-chief-of-staff', 'Chief of Staff', 'star', '#f69412', 'Old desc', 'Old prompt', 1, 1, 0, 0, 'Preview', ?1, ?1, ?1, 'chief_of_staff', NULL, NULL)",
+                params![ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model)
+                 VALUES ('bot-claude-code', 'Claude Code', 'hexagon', '#f9670e', 'Old claude', 'Old claude prompt', 1, 0, 0, 0, 'Old preview', ?1, ?1, ?1, 'specialist', 'claude_code', NULL)",
+                params![ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model)
+                 VALUES ('bot-antigravity', 'Antigravity', 'flower', '#1884fc', 'Old agy', 'Old agy prompt', 1, 0, 0, 0, 'Old preview', ?1, ?1, ?1, 'specialist', 'antigravity', NULL)",
+                params![ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model)
+                 VALUES ('bot-qa-tester', 'QA Monitor', 'clover', '#a16b39', '', 'Old QA prompt', 1, 0, 0, 0, 'Old QA preview', ?1, ?1, ?1, 'specialist', NULL, NULL)",
+                params![ts],
+            ).unwrap();
+            // Note: bot-research-scout intentionally omitted (simulates user deleting it)
+
+            conn.execute(
+                "INSERT INTO messages (id, bot_id, role, content, attachments_json, reactions_json, request_id, created_at)
+                 VALUES ('msg-cos-welcome', 'bot-chief-of-staff', 'assistant', 'Welcome! Spin up a thread with **@Claude Code**, **@Antigravity**, and the rest.', '[]', '[]', 'req_cos_001', ?1)",
+                params![ts],
+            ).unwrap();
+
+            conn.execute(
+                "INSERT INTO threads (id, title, slug, topic, status, created_by_bot_id, origin_message_id, pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at)
+                 VALUES ('thr-agent-architecture', 'Agent Architecture', 'agent-architecture', 'Coordinating Claude Code and Antigravity', 'active', 'bot-chief-of-staff', NULL, 0, 0, 'Aligned on @Claude Code and @Antigravity.', ?1, ?1, ?1)",
+                params![ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO thread_messages (id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider, content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at)
+                 VALUES ('tmsg-aa-1', 'thr-agent-architecture', 'bot', 'bot-chief-of-staff', 'Chief of Staff', 'star', '#f69412', NULL, 'Opened **#agent-architecture** for @Claude Code and @Antigravity.', NULL, '[]', '[]', '[]', NULL, 'req_aa_1', ?1)",
+                params![ts],
+            ).unwrap();
+        }
+
+        // Run migration twice to verify idempotency
+        db.ensure_v3_persona_migration().unwrap();
+        db.ensure_v3_persona_migration().unwrap();
+
+        let bots = db.list_bots_with_hidden(true).unwrap();
+        // Exactly 4 bots remain — deleted bot-research-scout is NOT resurrected and no duplicate bots created
+        assert_eq!(bots.len(), 4);
+        assert!(!bots.iter().any(|b| b.id == "bot-research-scout" || b.id == "bot-researcher"));
+
+        let builder = db.get_bot("bot-claude-code").unwrap().unwrap();
+        assert_eq!(builder.name, "Builder");
+        assert!(builder.provider.is_none());
+        assert_eq!(builder.model.as_deref(), Some("claude-sonnet-4-6"));
+
+        let tech_lead = db.get_bot("bot-antigravity").unwrap().unwrap();
+        assert_eq!(tech_lead.name, "Tech Lead");
+        assert!(tech_lead.provider.is_none());
+        assert_eq!(tech_lead.model.as_deref(), Some("claude-opus-4-6"));
+
+        let qa = db.get_bot("bot-qa-tester").unwrap().unwrap();
+        assert_eq!(qa.name, "QA Reviewer");
+        assert_eq!(qa.model.as_deref(), Some("claude-sonnet-4-6"));
+
+        let cos_msgs = db.list_messages("bot-chief-of-staff").unwrap();
+        assert!(cos_msgs[0].content.contains("@Tech Lead"));
+        assert!(cos_msgs[0].content.contains("@Builder"));
+        assert!(!cos_msgs[0].content.contains("@Claude Code"));
+
+        let thr = db.get_thread("thr-agent-architecture").unwrap().unwrap();
+        assert_eq!(thr.title, "Architecture Review");
+        assert_eq!(thr.slug, "architecture-review");
+        assert!(thr.last_message_preview.contains("@Builder"));
+        assert!(thr.last_message_preview.contains("@Tech Lead"));
+
+        let tmsgs = db.list_thread_messages("thr-agent-architecture").unwrap();
+        assert!(tmsgs[0].content.contains("#architecture-review"));
+        assert!(tmsgs[0].content.contains("@Builder"));
+        assert!(tmsgs[0].content.contains("@Tech Lead"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
