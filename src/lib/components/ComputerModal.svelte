@@ -11,16 +11,25 @@
     Check,
     Ban,
     Power,
-    SlidersHorizontal
+    SlidersHorizontal,
+    Copy,
+    FileCode
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
   import { getEffectiveSwatch } from '../colors';
+  import type { ComputerFileEntry, ComputerFileResponse } from '../types';
 
   let commandInput = $state('');
   let runningCmd = $state(false);
   let refreshing = $state(false);
+  let togglingPower = $state(false);
   let busyLogId = $state<string | null>(null);
+
+  let selectedFilePath = $state<string | null>(null);
+  let filePreview = $state<ComputerFileResponse | null>(null);
+  let loadingFile = $state(false);
+  let fileError = $state<string | null>(null);
 
   const bot = $derived(store.activeBot);
   const swatch = $derived(getEffectiveSwatch(bot?.color || '#a16b39', store.settings.accent));
@@ -36,13 +45,24 @@
     (compState?.logs ?? []).filter((l) => l.status !== 'pending_approval')
   );
 
-  const isAwake = $derived(bot?.computer_status === 'awake');
-  const executionMode = $derived(compState?.execution_mode || store.settings.execution_mode || 'Ask every time');
+  const effectiveStatus = $derived(compState?.status || bot?.computer_status || 'sleeping');
+  const isAwake = $derived(effectiveStatus === 'awake');
+  const isSleeping = $derived(!isAwake);
+  const executionMode = $derived(
+    compState?.execution_mode || store.settings.execution_mode || 'Ask every time'
+  );
 
   onMount(() => {
     if (bot) {
       refreshState();
     }
+    const timer = setInterval(() => {
+      const currentBot = store.activeBot;
+      if (currentBot && !refreshing && !runningCmd && !togglingPower) {
+        store.loadComputerState(currentBot.id);
+      }
+    }, 3000);
+    return () => clearInterval(timer);
   });
 
   async function refreshState() {
@@ -56,10 +76,16 @@
   }
 
   async function togglePower() {
-    if (!bot) return;
-    const next = bot.computer_status === 'awake' ? 'asleep' : 'awake';
-    await store.updateBot(bot.id, { computer_status: next });
-    await store.loadComputerState(bot.id);
+    if (!bot || togglingPower) return;
+    togglingPower = true;
+    try {
+      const next = isAwake ? 'sleeping' : 'awake';
+      await store.setComputerStatus(bot.id, next);
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to update computer status');
+    } finally {
+      togglingPower = false;
+    }
   }
 
   function openComputerSettings() {
@@ -68,8 +94,37 @@
     store.settingsOpen = true;
   }
 
+  async function previewFile(entry: ComputerFileEntry) {
+    if (!bot || entry.is_dir) return;
+    selectedFilePath = entry.path;
+    loadingFile = true;
+    fileError = null;
+    try {
+      const res = await store.readComputerFile(bot.id, entry.path);
+      if (selectedFilePath === entry.path) {
+        filePreview = res;
+      }
+    } catch (e: any) {
+      if (selectedFilePath === entry.path) {
+        filePreview = null;
+        fileError = e?.message || 'Unable to read file';
+      }
+    } finally {
+      if (selectedFilePath === entry.path) {
+        loadingFile = false;
+      }
+    }
+  }
+
+  function closeFilePreview() {
+    selectedFilePath = null;
+    filePreview = null;
+    fileError = null;
+    loadingFile = false;
+  }
+
   async function runCommand() {
-    if (!bot) return;
+    if (!bot || isSleeping) return;
     const cmd = commandInput.trim();
     if (!cmd || runningCmd) return;
     runningCmd = true;
@@ -116,7 +171,11 @@
 
   function formatTime(iso: string): string {
     try {
-      return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      return new Date(iso).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit'
+      });
     } catch {
       return '';
     }
@@ -147,11 +206,12 @@
           <button
             class="status-pill"
             class:awake={isAwake}
+            disabled={togglingPower}
             onclick={togglePower}
             title={isAwake ? 'Put computer to sleep' : 'Wake computer'}
           >
             <Power size={13} />
-            <span>{isAwake ? 'Awake' : 'Asleep'}</span>
+            <span>{isAwake ? 'Awake · Sleep' : 'Sleeping · Wake'}</span>
           </button>
 
           <button
@@ -203,28 +263,37 @@
               <div class="empty-note">Workspace directory is empty.</div>
             {:else}
               {#each compState.files as entry (entry.path)}
-                <div class="file-row" title={entry.path}>
-                  <span class="file-ico" class:is-dir={entry.is_dir}>
-                    {#if entry.is_dir}
+                {#if entry.is_dir}
+                  <div class="file-row dir-row" title={entry.path}>
+                    <span class="file-ico is-dir">
                       <Folder size={14} />
-                    {:else}
+                    </span>
+                    <span class="file-name selectable">{entry.name}</span>
+                  </div>
+                {:else}
+                  <button
+                    class="file-row clickable"
+                    class:selected={selectedFilePath === entry.path}
+                    title={`Preview ${entry.path}`}
+                    onclick={() => previewFile(entry)}
+                  >
+                    <span class="file-ico">
                       <File size={14} />
-                    {/if}
-                  </span>
-                  <span class="file-name selectable">{entry.name}</span>
-                  {#if !entry.is_dir}
+                    </span>
+                    <span class="file-name">{entry.name}</span>
                     <span class="file-size">{formatSize(entry.size)}</span>
-                  {/if}
-                </div>
+                  </button>
+                {/if}
               {/each}
             {/if}
           </div>
         </section>
 
-        <!-- Right Column: Command Console & Approvals -->
+        <!-- Right Column: Command Console, File Preview & Approvals -->
         <section class="console-col">
           <form
             class="cmd-bar"
+            class:sleeping={isSleeping}
             onsubmit={(e) => {
               e.preventDefault();
               runCommand();
@@ -233,21 +302,69 @@
             <span class="prompt-ico"><Terminal size={14} /></span>
             <input
               class="cmd-input selectable"
-              placeholder="Run a command in workspace (e.g. git status, ls -la)..."
+              placeholder={isSleeping
+                ? 'Computer is sleeping — click Wake above to run commands'
+                : 'Run a command in workspace (e.g. git status, ls -la)...'}
               bind:value={commandInput}
-              disabled={runningCmd}
+              disabled={runningCmd || isSleeping}
             />
             <button
               type="submit"
               class="run-btn"
               style:background={swatch.btnBg}
               style:color={swatch.textOnAccent}
-              disabled={runningCmd || !commandInput.trim()}
+              disabled={runningCmd || isSleeping || !commandInput.trim()}
+              title={isSleeping ? 'Wake computer to run commands' : 'Run command'}
             >
               <Play size={12} />
               <span>{runningCmd ? 'Running...' : 'Run'}</span>
             </button>
           </form>
+
+          {#if selectedFilePath}
+            <div class="file-preview-pane">
+              <div class="preview-bar">
+                <div class="preview-path-wrap">
+                  <FileCode size={13} />
+                  <span class="preview-path selectable" title={selectedFilePath}>
+                    {selectedFilePath}
+                  </span>
+                  {#if filePreview?.truncated}
+                    <span class="trunc-badge">Truncated</span>
+                  {/if}
+                </div>
+                <div class="preview-btns">
+                  {#if filePreview?.content}
+                    <button
+                      class="preview-act-btn"
+                      title="Copy file content"
+                      onclick={() => store.copyText(filePreview?.content || '', 'File content copied')}
+                    >
+                      <Copy size={12} />
+                      <span>Copy</span>
+                    </button>
+                  {/if}
+                  <button
+                    class="preview-act-btn"
+                    title="Close preview"
+                    aria-label="Close preview"
+                    onclick={closeFilePreview}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </div>
+              <div class="preview-body">
+                {#if loadingFile}
+                  <div class="preview-msg">Loading file...</div>
+                {:else if fileError}
+                  <div class="preview-msg err">{fileError}</div>
+                {:else if filePreview}
+                  <pre class="preview-code selectable">{filePreview.content || '(empty file)'}</pre>
+                {/if}
+              </div>
+            </div>
+          {/if}
 
           <div class="console-scroll">
             {#if pendingLogs.length > 0}
@@ -409,9 +526,14 @@
     transition: background 0.12s ease, color 0.12s ease;
   }
 
-  .status-pill:hover {
+  .status-pill:hover:not(:disabled) {
     background: var(--bg-surface-hover);
     color: var(--text-strong);
+  }
+
+  .status-pill:disabled {
+    opacity: 0.6;
+    cursor: default;
   }
 
   .status-pill.awake {
@@ -515,6 +637,7 @@
   }
 
   .file-row {
+    width: 100%;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -522,10 +645,20 @@
     border-radius: 8px;
     font-size: 12.5px;
     color: var(--text-primary);
+    text-align: left;
+  }
+
+  .file-row.clickable {
+    cursor: pointer;
   }
 
   .file-row:hover {
     background: var(--bg-surface);
+  }
+
+  .file-row.selected {
+    background: var(--bg-selected);
+    color: var(--text-strong);
   }
 
   .file-ico {
@@ -563,7 +696,7 @@
     flex-direction: column;
     min-height: 0;
     padding: 14px 18px 18px;
-    gap: 14px;
+    gap: 12px;
   }
 
   .cmd-bar {
@@ -577,6 +710,10 @@
     flex-shrink: 0;
   }
 
+  .cmd-bar.sleeping {
+    opacity: 0.7;
+  }
+
   .prompt-ico {
     color: var(--text-secondary);
     display: flex;
@@ -585,8 +722,8 @@
 
   .cmd-input {
     flex: 1;
-    background: transparent;
-    border: none;
+    background: transparent !important;
+    border: none !important;
     outline: none;
     font-family: var(--font-mono);
     font-size: 12.5px;
@@ -614,6 +751,102 @@
   .run-btn:disabled {
     opacity: 0.45;
     cursor: default;
+  }
+
+  /* File preview pane */
+  .file-preview-pane {
+    border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
+    display: flex;
+    flex-direction: column;
+    max-height: 230px;
+    flex-shrink: 0;
+    overflow: hidden;
+  }
+
+  .preview-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+  }
+
+  .preview-path-wrap {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    color: var(--text-secondary);
+  }
+
+  .preview-path {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-strong);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .trunc-badge {
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.16);
+    color: #fbbf24;
+    font-size: 10px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .preview-btns {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .preview-act-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 7px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .preview-act-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .preview-body {
+    flex: 1;
+    overflow: auto;
+    padding: 10px 12px;
+  }
+
+  .preview-code {
+    margin: 0;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .preview-msg {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .preview-msg.err {
+    color: #f87171;
   }
 
   .console-scroll {

@@ -8,7 +8,6 @@
     KeyRound,
     BarChart3,
     Download,
-    Users,
     Sparkles,
     Copy,
     Trash2,
@@ -17,13 +16,21 @@
     Eye,
     EyeOff,
     Pencil,
-    RotateCcw
+    RotateCcw,
+    Bot as BotIcon,
+    Search,
+    Plus,
+    Pin,
+    PinOff,
+    SlidersHorizontal,
+    Check
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
-  import { api } from '../api';
+  import { api, getApiBase } from '../api';
   import { store } from '../stores/app.svelte';
+  import type { Bot, VaultEntry } from '../types';
 
-  let providerStatus = $state<string | null>(null);
+  let providerTestResult = $state<{ ok: boolean; message: string } | null>(null);
   let testingProvider = $state(false);
   let refreshingIntegrations = $state(false);
   let testingClaude = $state(false);
@@ -37,21 +44,146 @@
   let profileInitials = $state('');
   let savingProfile = $state(false);
 
-  let revealedVaultIds = $state<Record<string, boolean>>({});
+  // Microphone devices
+  let micOptions = $state<string[]>(['System default']);
 
+  // Device info & app version
+  let deviceInfo = $state<{
+    hostname: string;
+    platform: string;
+    arch: string;
+    osVersion: string;
+  } | null>(null);
+  let appVersion = $state<string | null>(null);
+  let refreshingPermissions = $state(false);
+
+  // Bots management tab
+  let botSearch = $state('');
+  let botVisibility = $state<'all' | 'visible' | 'hidden'>('all');
+  let duplicatingBotId = $state<string | null>(null);
+
+  // Vault state
+  let revealedVaultIds = $state<Record<string, boolean>>({});
   let newVaultLabel = $state('');
+  let newVaultUrl = $state('');
   let newVaultUser = $state('');
   let newVaultPass = $state('');
 
+  let editingVaultId = $state<string | null>(null);
+  let editVaultLabel = $state('');
+  let editVaultUrl = $state('');
+  let editVaultUser = $state('');
+  let editVaultPass = $state('');
+  let savingVaultEdit = $state(false);
+
+  const canAddVault = $derived(
+    newVaultLabel.trim().length > 0 && newVaultUser.trim().length > 0
+  );
+
+  const canSaveVaultEdit = $derived(
+    editVaultLabel.trim().length > 0 && editVaultUser.trim().length > 0
+  );
+
+  const allBots = $derived.by(() => {
+    const map = new Map<string, Bot>();
+    for (const b of store.bots) map.set(b.id, b);
+    for (const hb of store.hiddenBots) {
+      if (!map.has(hb.id)) map.set(hb.id, hb);
+    }
+    return Array.from(map.values());
+  });
+
+  const filteredBots = $derived.by(() => {
+    const q = botSearch.trim().toLowerCase();
+    return allBots.filter((b) => {
+      if (botVisibility === 'visible' && b.hidden) return false;
+      if (botVisibility === 'hidden' && !b.hidden) return false;
+      if (!q) return true;
+      return (
+        b.name.toLowerCase().includes(q) ||
+        (b.description || '').toLowerCase().includes(q) ||
+        (b.provider || '').toLowerCase().includes(q)
+      );
+    });
+  });
+
+  const microphoneSelectOptions = $derived.by(() => {
+    const list = [...micOptions];
+    const current = store.settings.microphone;
+    if (current && !list.includes(current)) {
+      list.push(current);
+    }
+    return list;
+  });
+
+  const activeProvider = $derived(store.settings.provider);
+  const currentProviderKey = $derived(
+    store.settings.provider_keys?.[activeProvider] ?? store.settings.api_key ?? ''
+  );
+  const currentProviderBaseUrl = $derived(
+    store.settings.provider_base_urls?.[activeProvider] ?? store.settings.base_url ?? ''
+  );
+
+  const isElectron = $derived(typeof window !== 'undefined' && !!window.clankers);
+  const backendUrl = $derived(getApiBase());
+
   onMount(() => {
     store.loadHiddenBots();
+    store.loadMacStatus();
+    loadMicrophones();
+    loadDeviceAndVersion();
   });
 
   $effect(() => {
-    if (store.settingsTab === 'general') {
+    if (store.settingsTab === 'general' || store.settingsTab === 'bots') {
       store.loadHiddenBots();
+    } else if (store.settingsTab === 'permissions') {
+      store.loadMacStatus();
     }
   });
+
+  async function loadMicrophones() {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) return;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const inputs = devices.filter((d) => d.kind === 'audioinput');
+      const labels: string[] = ['System default'];
+      let unnamedIdx = 1;
+      for (const dev of inputs) {
+        const raw = (dev.label || '').trim();
+        if (!raw) {
+          if (inputs.length > 1) {
+            const fallback = `Microphone ${unnamedIdx++}`;
+            if (!labels.includes(fallback)) labels.push(fallback);
+          }
+          continue;
+        }
+        if (raw.toLowerCase() === 'default' || raw.toLowerCase() === 'system default') continue;
+        if (!labels.includes(raw)) labels.push(raw);
+      }
+      micOptions = labels;
+    } catch {
+      micOptions = ['System default'];
+    }
+  }
+
+  async function loadDeviceAndVersion() {
+    if (typeof window === 'undefined' || !window.clankers) return;
+    try {
+      if (window.clankers.getDeviceInfo) {
+        deviceInfo = await window.clankers.getDeviceInfo();
+      }
+    } catch {
+      deviceInfo = null;
+    }
+    try {
+      if (window.clankers.getAppVersion) {
+        appVersion = await window.clankers.getAppVersion();
+      }
+    } catch {
+      appVersion = null;
+    }
+  }
 
   function startEditProfile() {
     profileName = store.settings.user_name;
@@ -93,6 +225,7 @@
 
   const navItems: Array<{ id: typeof store.settingsTab; label: string }> = [
     { id: 'general', label: 'General' },
+    { id: 'bots', label: 'Bots' },
     { id: 'models', label: 'AI Models & Integrations' },
     { id: 'computer', label: 'Computer' },
     { id: 'permissions', label: 'Permissions' },
@@ -110,6 +243,15 @@
       await store.refreshIntegrationStatus();
     } finally {
       refreshingIntegrations = false;
+    }
+  }
+
+  async function refreshPermissions() {
+    refreshingPermissions = true;
+    try {
+      await Promise.all([store.loadMacStatus(), store.refreshIntegrationStatus()]);
+    } finally {
+      refreshingPermissions = false;
     }
   }
 
@@ -146,30 +288,119 @@
     return v.startsWith('v') ? v : `v${v}`;
   }
 
+  function formatPlatform(p: string | undefined): string {
+    if (!p) return 'Local Device';
+    if (p === 'darwin') return 'macOS';
+    if (p === 'win32') return 'Windows';
+    if (p === 'linux') return 'Linux';
+    return p;
+  }
+
+  function handleProviderChange(p: string) {
+    const defaultModels: Record<string, string> = {
+      local_smart: 'local-smart',
+      claude_code: 'claude-sonnet-4-6',
+      antigravity: 'flash',
+      anthropic: 'claude-sonnet-4-6',
+      xai: 'grok-3-mini',
+      openai: 'gpt-4o-mini',
+      ollama: 'llama3.2'
+    };
+    const savedKey = store.settings.provider_keys?.[p] ?? '';
+    const savedBaseUrl = store.settings.provider_base_urls?.[p] ?? '';
+    providerTestResult = null;
+    store.updateSettings({
+      provider: p,
+      model: defaultModels[p] || store.settings.model,
+      api_key: savedKey,
+      base_url: savedBaseUrl
+    });
+  }
+
+  function handleProviderKeyChange(val: string) {
+    const p = store.settings.provider;
+    const nextKeys = { ...(store.settings.provider_keys || {}), [p]: val };
+    store.updateSettings({ api_key: val, provider_keys: nextKeys });
+  }
+
+  function handleProviderBaseUrlChange(val: string) {
+    const p = store.settings.provider;
+    const nextUrls = { ...(store.settings.provider_base_urls || {}), [p]: val };
+    store.updateSettings({ base_url: val, provider_base_urls: nextUrls });
+  }
+
   async function runProviderTest() {
     testingProvider = true;
-    providerStatus = null;
+    providerTestResult = null;
     try {
       const res = await api.testProvider();
-      providerStatus = res.message;
+      providerTestResult = { ok: !!res.ok, message: res.message || (res.ok ? 'Connected' : 'Test failed') };
     } catch (e: any) {
-      providerStatus = e?.message || 'Connection test failed';
+      providerTestResult = { ok: false, message: e?.message || 'Connection test failed' };
     } finally {
       testingProvider = false;
     }
   }
 
+  async function openBotSettings(bot: Bot) {
+    if (bot.hidden) {
+      await store.unhideBot(bot.id);
+    }
+    await store.selectBot(bot.id);
+    store.botSettingsTab = 'general';
+    store.botSettingsOpen = true;
+    store.settingsOpen = false;
+  }
+
+  async function handleDuplicateBot(bot: Bot) {
+    if (duplicatingBotId) return;
+    duplicatingBotId = bot.id;
+    try {
+      await store.duplicateBot(bot);
+    } catch (e: any) {
+      store.showToast(e?.message || `Failed to duplicate "${bot.name}"`);
+    } finally {
+      duplicatingBotId = null;
+    }
+  }
+
   async function addGlobalVault() {
-    if (!newVaultLabel.trim() || !newVaultUser.trim()) return;
+    if (!canAddVault) return;
     await store.addVaultEntry({
       bot_id: null,
       label: newVaultLabel.trim(),
+      url: newVaultUrl.trim(),
       username: newVaultUser.trim(),
       password: newVaultPass
     });
     newVaultLabel = '';
+    newVaultUrl = '';
     newVaultUser = '';
     newVaultPass = '';
+  }
+
+  function startEditVault(v: VaultEntry) {
+    editingVaultId = v.id;
+    editVaultLabel = v.label;
+    editVaultUrl = v.url || '';
+    editVaultUser = v.username;
+    editVaultPass = v.password;
+  }
+
+  async function saveEditVault() {
+    if (!editingVaultId || !canSaveVaultEdit || savingVaultEdit) return;
+    savingVaultEdit = true;
+    try {
+      await store.updateVaultEntry(editingVaultId, {
+        label: editVaultLabel.trim(),
+        url: editVaultUrl.trim(),
+        username: editVaultUser.trim(),
+        password: editVaultPass
+      });
+      editingVaultId = null;
+    } finally {
+      savingVaultEdit = false;
+    }
   }
 </script>
 
@@ -177,7 +408,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="backdrop" onclick={() => (store.settingsOpen = false)}>
   <div class="modal" onclick={(e) => e.stopPropagation()}>
-    <!-- Left nav sidebar matching 05_settings.png -->
+    <!-- Left nav sidebar -->
     <nav class="nav-col">
       <div class="nav-items">
         {#each navItems as item}
@@ -187,6 +418,7 @@
             onclick={() => (store.settingsTab = item.id)}
           >
             {#if item.id === 'general'}<Settings size={15} />
+            {:else if item.id === 'bots'}<BotIcon size={15} />
             {:else if item.id === 'models'}<Sparkles size={15} />
             {:else if item.id === 'computer'}<Monitor size={15} />
             {:else if item.id === 'permissions'}<Shield size={15} />
@@ -197,14 +429,6 @@
           </button>
         {/each}
       </div>
-
-      <button
-        class="invite-btn"
-        onclick={() => store.copyText('https://clankers.local/invite', 'Invite link copied')}
-      >
-        <Users size={15} />
-        <span>Invite teammates</span>
-      </button>
     </nav>
 
     <!-- Right content -->
@@ -242,9 +466,6 @@
               >
                 <Pencil size={12} />
                 <span>{editingProfile ? 'Cancel' : 'Edit Profile'}</span>
-              </button>
-              <button class="pill-btn" onclick={() => store.showToast('Signed in locally')}>
-                Sign out
               </button>
             </div>
           </div>
@@ -363,8 +584,9 @@
               value={store.settings.microphone}
               onchange={(e) => store.updateSettings({ microphone: e.currentTarget.value })}
             >
-              <option>System default</option>
-              <option>MacBook Pro Microphone</option>
+              {#each microphoneSelectOptions as mic}
+                <option value={mic}>{mic}</option>
+              {/each}
             </select>
           </div>
           <div class="row">
@@ -399,13 +621,166 @@
                     <div class="r-sub">{hb.description || 'Hidden from sidebar'}</div>
                   </div>
                 </div>
-                <button
-                  class="pill-btn restore-btn"
-                  onclick={() => store.unhideBot(hb.id)}
-                >
-                  <RotateCcw size={12} />
-                  <span>Restore</span>
-                </button>
+                <div class="row-actions">
+                  <button
+                    class="pill-btn restore-btn"
+                    onclick={() => store.unhideBot(hb.id)}
+                  >
+                    <RotateCcw size={12} />
+                    <span>Restore</span>
+                  </button>
+                  <button
+                    class="pill-btn danger-pill"
+                    onclick={() => (store.deleteTarget = hb)}
+                  >
+                    <Trash2 size={12} />
+                    <span>Delete</span>
+                  </button>
+                </div>
+              </div>
+            {/each}
+          {/if}
+        </div>
+
+      {:else if store.settingsTab === 'bots'}
+        <div class="bots-header-row">
+          <h2>Bots</h2>
+          <button
+            class="pill-btn primary create-bot-btn"
+            onclick={() => {
+              store.settingsOpen = false;
+              store.createBotOpen = true;
+            }}
+          >
+            <Plus size={14} />
+            <span>Create Bot</span>
+          </button>
+        </div>
+
+        <div class="bots-toolbar">
+          <div class="bots-search">
+            <Search size={14} />
+            <input
+              class="selectable"
+              placeholder="Search bots..."
+              bind:value={botSearch}
+            />
+          </div>
+          <div class="vis-filter">
+            <button
+              class="vis-pill"
+              class:active={botVisibility === 'all'}
+              onclick={() => (botVisibility = 'all')}
+            >
+              All ({allBots.length})
+            </button>
+            <button
+              class="vis-pill"
+              class:active={botVisibility === 'visible'}
+              onclick={() => (botVisibility = 'visible')}
+            >
+              Visible ({store.bots.length})
+            </button>
+            <button
+              class="vis-pill"
+              class:active={botVisibility === 'hidden'}
+              onclick={() => (botVisibility = 'hidden')}
+            >
+              Hidden ({store.hiddenBots.length})
+            </button>
+          </div>
+        </div>
+
+        <div class="card">
+          {#if filteredBots.length === 0}
+            <div class="row">
+              <span class="r-sub">
+                {botSearch.trim() ? 'No bots match your search.' : 'No bots in this view.'}
+              </span>
+            </div>
+          {:else}
+            {#each filteredBots as b (b.id)}
+              <div class="row bot-mgmt-row">
+                <div class="acct-left bot-mgmt-info">
+                  <BotAvatar shape={b.shape} color={b.color} size={34} />
+                  <div class="bot-mgmt-text">
+                    <div class="r-title bot-name-line">
+                      <span>{b.name}</span>
+                      {#if b.pinned}
+                        <span class="mini-tag">Pinned</span>
+                      {/if}
+                      {#if b.hidden}
+                        <span class="mini-tag warn">Hidden</span>
+                      {/if}
+                      {#if b.role === 'chief_of_staff'}
+                        <span class="mini-tag accent">Chief of Staff</span>
+                      {/if}
+                    </div>
+                    <div class="r-sub bot-desc-line">
+                      {b.description || (b.provider ? `Provider: ${b.provider}` : 'Global default provider')}
+                    </div>
+                  </div>
+                </div>
+                <div class="bot-mgmt-actions">
+                  <button
+                    class="bot-act-btn"
+                    title="Open Bot Settings"
+                    onclick={() => openBotSettings(b)}
+                  >
+                    <SlidersHorizontal size={13} />
+                    <span>Settings</span>
+                  </button>
+                  {#if !b.hidden}
+                    <button
+                      class="bot-ico-btn"
+                      title={b.pinned ? 'Unpin bot' : 'Pin bot'}
+                      aria-label={b.pinned ? 'Unpin bot' : 'Pin bot'}
+                      onclick={() => store.updateBot(b.id, { pinned: !b.pinned })}
+                    >
+                      {#if b.pinned}
+                        <PinOff size={13} />
+                      {:else}
+                        <Pin size={13} />
+                      {/if}
+                    </button>
+                  {/if}
+                  <button
+                    class="bot-ico-btn"
+                    title="Duplicate bot"
+                    aria-label="Duplicate bot"
+                    disabled={duplicatingBotId === b.id}
+                    onclick={() => handleDuplicateBot(b)}
+                  >
+                    <Copy size={13} />
+                  </button>
+                  {#if b.hidden}
+                    <button
+                      class="bot-ico-btn"
+                      title="Restore to sidebar"
+                      aria-label="Restore to sidebar"
+                      onclick={() => store.unhideBot(b.id)}
+                    >
+                      <RotateCcw size={13} />
+                    </button>
+                  {:else}
+                    <button
+                      class="bot-ico-btn"
+                      title="Hide from sidebar"
+                      aria-label="Hide from sidebar"
+                      onclick={() => store.updateBot(b.id, { hidden: true })}
+                    >
+                      <EyeOff size={13} />
+                    </button>
+                  {/if}
+                  <button
+                    class="del-btn"
+                    title="Delete bot"
+                    aria-label="Delete bot"
+                    onclick={() => (store.deleteTarget = b)}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
               </div>
             {/each}
           {/if}
@@ -618,19 +993,7 @@
             <select
               class="dark-sel"
               value={store.settings.provider}
-              onchange={(e) => {
-                const p = e.currentTarget.value;
-                const defaultModels: Record<string, string> = {
-                  local_smart: 'local-smart',
-                  claude_code: 'claude-sonnet-4-6',
-                  antigravity: 'flash',
-                  anthropic: 'claude-sonnet-4-6',
-                  xai: 'grok-3-mini',
-                  openai: 'gpt-4o-mini',
-                  ollama: 'llama3.2'
-                };
-                store.updateSettings({ provider: p, model: defaultModels[p] || store.settings.model });
-              }}
+              onchange={(e) => handleProviderChange(e.currentTarget.value)}
             >
               <option value="local_smart">Local Smart (No API key)</option>
               <option value="claude_code">Claude Code (Local CLI)</option>
@@ -652,33 +1015,46 @@
             />
           </div>
 
-          {#if !['local_smart', 'ollama', 'claude_code', 'antigravity'].includes(store.settings.provider)}
+          {#if ['anthropic', 'xai', 'openai'].includes(activeProvider)}
             <div class="row">
-              <span class="r-title">API Key</span>
+              <div>
+                <div class="r-title">API Key</div>
+                <div class="r-sub">Saved per provider ({activeProvider})</div>
+              </div>
               <input
                 class="dark-in selectable"
                 type="password"
-                value={store.settings.api_key}
-                onchange={(e) => store.updateSettings({ api_key: e.currentTarget.value })}
+                value={currentProviderKey}
+                onchange={(e) => handleProviderKeyChange(e.currentTarget.value)}
                 placeholder="Paste key or set env var..."
               />
             </div>
           {/if}
 
-          {#if store.settings.provider === 'openai' || store.settings.provider === 'ollama' || store.settings.provider === 'xai'}
+          {#if ['anthropic', 'openai', 'ollama', 'xai'].includes(activeProvider)}
             <div class="row">
-              <span class="r-title">Base URL (optional)</span>
+              <div>
+                <div class="r-title">Base URL (optional)</div>
+                <div class="r-sub">Custom endpoint for {activeProvider}</div>
+              </div>
               <input
                 class="dark-in selectable"
-                value={store.settings.base_url}
-                onchange={(e) => store.updateSettings({ base_url: e.currentTarget.value })}
+                value={currentProviderBaseUrl}
+                onchange={(e) => handleProviderBaseUrlChange(e.currentTarget.value)}
                 placeholder="Default endpoint"
               />
             </div>
           {/if}
 
           <div class="row">
-            <span class="r-sub">{providerStatus || 'Test your active provider connection'}</span>
+            <span
+              class="r-sub test-msg"
+              class:test-ok={providerTestResult?.ok === true}
+              class:test-err={providerTestResult?.ok === false}
+              title={providerTestResult?.message || ''}
+            >
+              {providerTestResult?.message || 'Test your active provider connection'}
+            </span>
             <button class="pill-btn" disabled={testingProvider} onclick={runProviderTest}>
               {testingProvider ? 'Testing...' : 'Test connection'}
             </button>
@@ -692,7 +1068,7 @@
           <div class="row">
             <div>
               <div class="r-title">Execution on this computer</div>
-              <div class="r-sub">Let Grok Bot open files and run tasks on your computer. Auto-review still checks everything first.</div>
+              <div class="r-sub">Let bots open files and run sandboxed tasks on your computer.</div>
             </div>
             <select
               class="dark-sel"
@@ -704,28 +1080,25 @@
               <option>Off</option>
             </select>
           </div>
-          <div class="row">
-            <div>
-              <div class="r-title">Route traffic through this computer</div>
-              <div class="r-sub">Send a message from this computer to route through it instead.</div>
-            </div>
-            <button
-              class="sw"
-              class:on={store.settings.route_traffic}
-              onclick={() => store.updateSettings({ route_traffic: !store.settings.route_traffic })}
-              aria-label="Route traffic"
-            >
-              <span class="kn"></span>
-            </button>
-          </div>
         </div>
 
         <div class="sec-lbl">Manage devices</div>
         <div class="card">
           <div class="row">
             <div>
-              <div class="r-title">Mac</div>
-              <div class="r-sub"><span class="green-dot">●</span> Computer · Online now</div>
+              <div class="r-title">
+                {deviceInfo?.hostname || (isElectron ? formatPlatform(window.clankers?.platform) : 'Browser Session')}
+              </div>
+              <div class="r-sub">
+                <span class="green-dot">●</span>
+                {#if deviceInfo}
+                  {formatPlatform(deviceInfo.platform)} ({deviceInfo.arch}) · {deviceInfo.osVersion} · Online now
+                {:else if isElectron}
+                  Desktop runtime · Online now
+                {:else}
+                  Web client connected to {backendUrl}
+                {/if}
+              </div>
             </div>
             <span class="r-sub">This device</span>
           </div>
@@ -736,7 +1109,7 @@
           <div class="row">
             <div>
               <div class="r-title">Read texts</div>
-              <div class="r-sub">Lets Grok Bot read conversations and attachments in Messages on this Mac</div>
+              <div class="r-sub">Allow bots to read conversations in Messages on this Mac</div>
             </div>
             <button
               class="sw"
@@ -747,40 +1120,96 @@
               <span class="kn"></span>
             </button>
           </div>
-          <div class="row">
-            <div>
-              <div class="r-title">Send texts</div>
-              <div class="r-sub">Lets Grok Bot send replies through Messages</div>
-            </div>
-            <button
-              class="sw"
-              class:on={store.settings.send_texts}
-              onclick={() => store.updateSettings({ send_texts: !store.settings.send_texts })}
-              aria-label="Send texts"
-            >
-              <span class="kn"></span>
-            </button>
-          </div>
         </div>
 
       {:else if store.settingsTab === 'permissions'}
-        <h2>Permissions</h2>
-        <div class="sec-lbl">macOS Access</div>
+        <div class="sec-head-row top-head">
+          <h2>Permissions</h2>
+          <button
+            class="refresh-btn"
+            disabled={refreshingPermissions}
+            onclick={refreshPermissions}
+          >
+            <RefreshCw size={12} class={refreshingPermissions ? 'spin' : ''} />
+            <span>{refreshingPermissions ? 'Refreshing...' : 'Refresh'}</span>
+          </button>
+        </div>
+
+        <div class="sec-lbl">Runtime &amp; Backend</div>
         <div class="card">
           <div class="row">
             <div>
-              <div class="r-title">Local SQLite Storage</div>
-              <div class="r-sub">Bots, chats, routines, skills, and attachments stored locally</div>
+              <div class="r-title">Desktop Environment</div>
+              <div class="r-sub">
+                {#if deviceInfo}
+                  Electron desktop on {formatPlatform(deviceInfo.platform)} ({deviceInfo.arch})
+                {:else if isElectron}
+                  Electron desktop bridge active
+                {:else}
+                  Running in browser mode (native desktop APIs unavailable)
+                {/if}
+              </div>
             </div>
-            <span class="badge-ok">Granted</span>
+            <span class={isElectron ? 'badge-ok' : 'badge-muted'}>
+              {isElectron ? 'Desktop' : 'Web'}
+            </span>
           </div>
           <div class="row">
             <div>
-              <div class="r-title">Rust Backend Sidecar</div>
-              <div class="r-sub">Bound strictly to 127.0.0.1 loopback interface</div>
+              <div class="r-title">Local Backend Server</div>
+              <div class="r-sub selectable">{backendUrl}</div>
             </div>
-            <span class="badge-ok">Active</span>
+            <span class={store.ready ? 'badge-ok' : 'badge-warn'}>
+              {store.ready ? 'Connected' : 'Offline'}
+            </span>
           </div>
+          {#if claudeCheck}
+            <div class="row">
+              <div>
+                <div class="r-title">Claude Code Runtime</div>
+                <div class="r-sub">{claudeCheck.detail || 'Local CLI integration'}</div>
+              </div>
+              <span class={claudeCheck.available ? 'badge-ok' : 'badge-warn'}>
+                {claudeCheck.available ? 'Available' : 'Unavailable'}
+              </span>
+            </div>
+          {/if}
+          {#if antigravityCheck}
+            <div class="row">
+              <div>
+                <div class="r-title">Antigravity Runtime</div>
+                <div class="r-sub">{antigravityCheck.detail || 'Local agent integration'}</div>
+              </div>
+              <span class={antigravityCheck.available ? 'badge-ok' : 'badge-warn'}>
+                {antigravityCheck.available ? 'Available' : 'Unavailable'}
+              </span>
+            </div>
+          {/if}
+        </div>
+
+        <div class="sec-lbl">macOS App Access</div>
+        <div class="card">
+          {#if store.macAppStatus.length === 0}
+            <div class="row">
+              <span class="r-sub">No macOS app permission checks reported by backend.</span>
+            </div>
+          {:else}
+            {#each store.macAppStatus as app (app.app_id)}
+              <div class="row">
+                <div>
+                  <div class="r-title">{app.name}</div>
+                  <div class="r-sub">{app.detail || (app.supported ? 'Local macOS integration' : 'Unsupported on this platform')}</div>
+                </div>
+                {#if !app.supported}
+                  <span class="badge-muted">Unsupported</span>
+                {:else if app.connected}
+                  <span class="badge-ok">Connected</span>
+                {:else}
+                  <span class="badge-warn">Not granted</span>
+                {/if}
+              </div>
+            {/each}
+          {/if}
         </div>
 
       {:else if store.settingsTab === 'vault'}
@@ -791,60 +1220,95 @@
             <div class="row"><span class="r-sub">No vault logins saved yet.</span></div>
           {:else}
             {#each store.allVault as v (v.id)}
-              <div class="row">
-                <div class="vault-meta">
-                  <div class="r-title">{v.label}</div>
-                  <div class="r-sub vault-sub-line">
-                    <span>{v.username}</span>
-                    <span class="vault-dot">·</span>
-                    <span class="vault-pass selectable">
-                      {revealedVaultIds[v.id] ? v.password || '(empty)' : '••••••••'}
-                    </span>
+              {#if editingVaultId === v.id}
+                <div class="vault-edit-form">
+                  <div class="vault-edit-grid">
+                    <input class="dark-in selectable" placeholder="Label *" bind:value={editVaultLabel} />
+                    <input class="dark-in selectable" placeholder="URL (optional)" bind:value={editVaultUrl} />
+                    <input class="dark-in selectable" placeholder="Username *" bind:value={editVaultUser} />
+                    <input class="dark-in selectable" type="password" placeholder="Password" bind:value={editVaultPass} />
+                  </div>
+                  <div class="prof-actions">
+                    <button class="pill-btn" onclick={() => (editingVaultId = null)}>Cancel</button>
+                    <button
+                      class="pill-btn primary"
+                      disabled={!canSaveVaultEdit || savingVaultEdit}
+                      onclick={saveEditVault}
+                    >
+                      <Check size={12} />
+                      <span>{savingVaultEdit ? 'Saving...' : 'Save'}</span>
+                    </button>
                   </div>
                 </div>
-                <div class="vault-actions">
-                  <button
-                    class="vault-ico-btn"
-                    title={revealedVaultIds[v.id] ? 'Hide password' : 'Reveal password'}
-                    aria-label={revealedVaultIds[v.id] ? 'Hide password' : 'Reveal password'}
-                    onclick={() => toggleRevealVault(v.id)}
-                  >
-                    {#if revealedVaultIds[v.id]}
-                      <EyeOff size={14} />
-                    {:else}
-                      <Eye size={14} />
-                    {/if}
-                  </button>
-                  <button
-                    class="vault-ico-btn"
-                    title="Copy password"
-                    aria-label="Copy password"
-                    onclick={() => store.copyText(v.password, 'Password copied')}
-                  >
-                    <Copy size={14} />
-                  </button>
-                  <button
-                    class="del-btn"
-                    title="Delete entry"
-                    aria-label="Delete entry"
-                    onclick={() => store.deleteVaultEntry(v.id)}
-                  >
-                    <Trash2 size={14} />
-                  </button>
+              {:else}
+                <div class="row">
+                  <div class="vault-meta">
+                    <div class="r-title">{v.label}</div>
+                    <div class="r-sub vault-sub-line">
+                      <span>{v.username}</span>
+                      {#if v.url}
+                        <span class="vault-dot">·</span>
+                        <span class="vault-url selectable">{v.url}</span>
+                      {/if}
+                      <span class="vault-dot">·</span>
+                      <span class="vault-pass selectable">
+                        {revealedVaultIds[v.id] ? v.password || '(empty)' : '••••••••'}
+                      </span>
+                    </div>
+                  </div>
+                  <div class="vault-actions">
+                    <button
+                      class="vault-ico-btn"
+                      title={revealedVaultIds[v.id] ? 'Hide password' : 'Reveal password'}
+                      aria-label={revealedVaultIds[v.id] ? 'Hide password' : 'Reveal password'}
+                      onclick={() => toggleRevealVault(v.id)}
+                    >
+                      {#if revealedVaultIds[v.id]}
+                        <EyeOff size={14} />
+                      {:else}
+                        <Eye size={14} />
+                      {/if}
+                    </button>
+                    <button
+                      class="vault-ico-btn"
+                      title="Copy password"
+                      aria-label="Copy password"
+                      onclick={() => store.copyText(v.password, 'Password copied')}
+                    >
+                      <Copy size={14} />
+                    </button>
+                    <button
+                      class="vault-ico-btn"
+                      title="Edit entry"
+                      aria-label="Edit entry"
+                      onclick={() => startEditVault(v)}
+                    >
+                      <Pencil size={14} />
+                    </button>
+                    <button
+                      class="del-btn"
+                      title="Delete entry"
+                      aria-label="Delete entry"
+                      onclick={() => store.deleteVaultEntry(v.id)}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
                 </div>
-              </div>
+              {/if}
             {/each}
           {/if}
           <div class="vault-add">
-            <input class="dark-in" placeholder="Label" bind:value={newVaultLabel} />
-            <input class="dark-in" placeholder="Username" bind:value={newVaultUser} />
-            <input class="dark-in" type="password" placeholder="Password" bind:value={newVaultPass} />
-            <button class="pill-btn" onclick={addGlobalVault}>Add</button>
+            <input class="dark-in selectable" placeholder="Label *" bind:value={newVaultLabel} />
+            <input class="dark-in selectable" placeholder="URL (optional)" bind:value={newVaultUrl} />
+            <input class="dark-in selectable" placeholder="Username *" bind:value={newVaultUser} />
+            <input class="dark-in selectable" type="password" placeholder="Password" bind:value={newVaultPass} />
+            <button class="pill-btn primary" disabled={!canAddVault} onclick={addGlobalVault}>Add</button>
           </div>
         </div>
 
       {:else if store.settingsTab === 'usage'}
-        <h2>Usage & billing</h2>
+        <h2>Usage &amp; billing</h2>
         <div class="sec-lbl">Weekly usage</div>
         <div class="card">
           <div class="row col">
@@ -864,10 +1328,18 @@
         <div class="card">
           <div class="row">
             <div>
-              <div class="r-title">Grok Bot Clone (Clankers) v1.0.0</div>
-              <div class="r-sub">Electron + Svelte 5 + Rust (Axum & SQLite)</div>
+              <div class="r-title">
+                Clankers {appVersion ? formatVersion(appVersion) : '(Local build)'}
+              </div>
+              <div class="r-sub">
+                {#if deviceInfo}
+                  {formatPlatform(deviceInfo.platform)} ({deviceInfo.arch}) · {deviceInfo.osVersion}
+                {:else}
+                  Electron + Svelte 5 + Rust (Axum &amp; SQLite)
+                {/if}
+              </div>
             </div>
-            <span class="badge-ok">Up to date</span>
+            <span class="badge-ok">Installed</span>
           </div>
         </div>
       {/if}
@@ -892,8 +1364,8 @@
     max-width: calc(100vw - 48px);
     height: 660px;
     max-height: calc(100vh - 48px);
-    background: #171718;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: var(--bg-chat);
+    border: 1px solid var(--border-medium);
     border-radius: 18px;
     display: flex;
     overflow: hidden;
@@ -902,8 +1374,8 @@
 
   .nav-col {
     width: 222px;
-    background: #141415;
-    border-right: 1px solid rgba(255, 255, 255, 0.07);
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border-subtle);
     padding: 16px 12px 14px;
     display: flex;
     flex-direction: column;
@@ -924,36 +1396,19 @@
     padding: 9px 12px;
     border-radius: 10px;
     font-size: 13.5px;
-    color: #c8c8ce;
+    color: var(--text-secondary);
     text-align: left;
   }
 
   .nav-btn:hover {
-    background: rgba(255, 255, 255, 0.05);
-    color: #ffffff;
+    background: var(--bg-surface);
+    color: var(--text-strong);
   }
 
   .nav-btn.active {
-    background: #252528;
-    color: #ffffff;
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
     font-weight: 500;
-  }
-
-  .invite-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    height: 36px;
-    border-radius: 999px;
-    background: #1f1f22;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    font-size: 13px;
-    color: #e4e4e7;
-  }
-
-  .invite-btn:hover {
-    background: #29292d;
   }
 
   .content-col {
@@ -977,15 +1432,25 @@
   }
 
   .close-x:hover {
-    color: #ffffff;
-    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-strong);
+    background: var(--bg-surface-hover);
   }
 
   h2 {
     margin: 0 0 18px;
     font-size: 18px;
     font-weight: 600;
-    color: #f5f5f5;
+    color: var(--text-strong);
+  }
+
+  .top-head {
+    margin-top: 0 !important;
+    margin-bottom: 18px !important;
+    padding-right: 36px;
+  }
+
+  .top-head h2 {
+    margin: 0;
   }
 
   .sec-lbl {
@@ -995,8 +1460,8 @@
   }
 
   .card {
-    background: #1d1d1f;
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     border-radius: 14px;
     overflow: hidden;
   }
@@ -1007,7 +1472,7 @@
     justify-content: space-between;
     gap: 16px;
     padding: 14px 16px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    border-bottom: 1px solid var(--border-subtle);
   }
 
   .row:last-child {
@@ -1023,18 +1488,21 @@
     display: flex;
     align-items: center;
     gap: 12px;
+    min-width: 0;
   }
 
   .acct-av {
     width: 40px;
     height: 40px;
     border-radius: 50%;
-    background: #28282b;
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
     display: flex;
     align-items: center;
     justify-content: center;
     font-size: 14px;
     font-weight: 500;
+    flex-shrink: 0;
   }
 
   .email-row {
@@ -1048,15 +1516,18 @@
     display: flex;
   }
 
-  .acct-btns {
+  .acct-btns,
+  .row-actions {
     display: flex;
+    align-items: center;
     gap: 8px;
+    flex-shrink: 0;
   }
 
   .r-title {
     font-size: 13.5px;
     font-weight: 500;
-    color: #f2f2f2;
+    color: var(--text-strong);
   }
 
   .r-sub {
@@ -1068,25 +1539,37 @@
   .pill-btn {
     padding: 7px 14px;
     border-radius: 999px;
-    background: #27272b;
-    color: #f0f0f0;
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
     font-size: 13px;
     font-weight: 500;
     white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
 
-  .pill-btn:hover {
-    background: #333338;
+  .pill-btn:hover:not(:disabled) {
+    background: var(--bg-surface-active);
+  }
+
+  .danger-pill {
+    color: #f87171;
+    background: rgba(229, 57, 69, 0.14);
+  }
+
+  .danger-pill:hover:not(:disabled) {
+    background: rgba(229, 57, 69, 0.24);
   }
 
   .dark-sel,
   .dark-in {
-    background: #252528;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: var(--bg-composer);
+    border: 1px solid var(--border-medium);
     border-radius: 9px;
     padding: 6px 11px;
     font-size: 13px;
-    color: #f0f0f0;
+    color: var(--text-strong);
     outline: none;
   }
 
@@ -1149,11 +1632,175 @@
   .badge-muted {
     padding: 4px 10px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--bg-surface-hover);
     color: var(--text-secondary);
     font-size: 12px;
     font-weight: 500;
     white-space: nowrap;
+  }
+
+  /* Bots tab */
+  .bots-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-right: 36px;
+    margin-bottom: 14px;
+  }
+
+  .bots-header-row h2 {
+    margin: 0;
+  }
+
+  .create-bot-btn {
+    padding: 6px 13px;
+    font-size: 12.5px;
+  }
+
+  .bots-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+
+  .bots-search {
+    flex: 1;
+    min-width: 180px;
+    height: 34px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
+    border-radius: 999px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-secondary);
+  }
+
+  .bots-search input {
+    flex: 1;
+    background: transparent !important;
+    border: none !important;
+    outline: none;
+    font-size: 13px;
+    color: var(--text-strong);
+  }
+
+  .vis-filter {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .vis-pill {
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .vis-pill:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .vis-pill.active {
+    background: var(--text-strong);
+    color: var(--bg-chat);
+    border-color: transparent;
+  }
+
+  .bot-mgmt-row {
+    gap: 12px;
+  }
+
+  .bot-mgmt-info {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .bot-mgmt-text {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .bot-name-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .bot-desc-line {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mini-tag {
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 500;
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+  }
+
+  .mini-tag.warn {
+    background: rgba(245, 158, 11, 0.16);
+    color: #fbbf24;
+  }
+
+  .mini-tag.accent {
+    background: var(--accent-soft);
+    color: var(--accent-color);
+  }
+
+  .bot-mgmt-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .bot-act-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .bot-act-btn:hover {
+    background: var(--bg-surface-active);
+  }
+
+  .bot-ico-btn {
+    color: var(--text-secondary);
+    padding: 6px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .bot-ico-btn:hover:not(:disabled) {
+    color: var(--text-strong);
+    background: var(--bg-surface-hover);
+  }
+
+  .bot-ico-btn:disabled {
+    opacity: 0.45;
   }
 
   .sec-head-row {
@@ -1173,8 +1820,8 @@
     gap: 5px;
     padding: 4px 10px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
     font-size: 12px;
     font-weight: 500;
@@ -1182,8 +1829,8 @@
   }
 
   .refresh-btn:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.1);
-    color: #f0f0f0;
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
   }
 
   .refresh-btn:disabled {
@@ -1244,7 +1891,7 @@
   }
 
   .pill-btn:disabled {
-    opacity: 0.6;
+    opacity: 0.45;
     cursor: default;
   }
 
@@ -1262,25 +1909,50 @@
   }
 
   .vault-add {
-    display: flex;
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr 1fr auto;
     gap: 8px;
     padding: 12px 16px;
-    flex-wrap: wrap;
-    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    border-top: 1px solid var(--border-subtle);
+    align-items: center;
   }
 
   .vault-add .dark-in {
     min-width: 0;
-    flex: 1;
+    width: 100%;
+  }
+
+  .vault-edit-form {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .vault-edit-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .vault-edit-grid .dark-in {
+    min-width: 0;
+    width: 100%;
   }
 
   .del-btn {
     color: var(--text-secondary);
     padding: 6px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
   }
 
   .del-btn:hover {
     color: #f04d58;
+    background: rgba(240, 77, 88, 0.1);
   }
 
   .edit-prof-btn,
@@ -1301,7 +1973,7 @@
 
   .profile-edit-form {
     padding: 12px 16px 14px;
-    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    border-top: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -1344,6 +2016,10 @@
     flex-wrap: wrap;
   }
 
+  .vault-url {
+    color: var(--accent-color);
+  }
+
   .vault-dot {
     opacity: 0.5;
   }
@@ -1370,8 +2046,8 @@
   }
 
   .vault-ico-btn:hover {
-    color: #ffffff;
-    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-strong);
+    background: var(--bg-surface-hover);
   }
 
   .usage-top {
@@ -1383,7 +2059,7 @@
   .bar-bg {
     height: 8px;
     border-radius: 999px;
-    background: #2a2a2e;
+    background: var(--bg-surface-hover);
     overflow: hidden;
   }
 
