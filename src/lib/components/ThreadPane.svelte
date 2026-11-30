@@ -26,8 +26,6 @@
     GitBranch,
     ChevronDown,
     MessageSquare,
-    Zap,
-    ShieldAlert,
     Folder,
     Globe
   } from 'lucide-svelte';
@@ -77,16 +75,6 @@
   const quickEmojis = ['👍', '🔥', '✅', '👀', '🎉'];
 
   const thread = $derived(store.activeThread);
-  const isAcpSwarm = $derived(store.isAntigravity);
-  const pendingPermissions = $derived(
-    thread && isAcpSwarm ? (store.pendingAcpPermissions[thread.id] ?? []) : []
-  );
-  const shortAcpSessionId = $derived.by(() => {
-    const sid = thread?.acp_session_id;
-    if (!sid) return null;
-    return sid.length > 10 ? sid.slice(0, 8) : sid;
-  });
-  let respondingPermIds = $state<Record<string, boolean>>({});
   const knownBotNames = $derived(store.bots.map((b) => b.name));
   const workingBots = $derived(thread ? store.getThreadWorkingBots(thread.id) : []);
   const workingBotIdSet = $derived(
@@ -201,7 +189,6 @@
     void store.activeThreadStreamingText;
     void store.activeThreadThinkingBot;
     void workingBots.length;
-    void pendingPermissions.length;
     if (scrollEl && isNearBottom && !store.highlightMessageId) {
       requestAnimationFrame(() => {
         if (scrollEl && isNearBottom) {
@@ -210,25 +197,6 @@
       });
     }
   });
-
-  async function handleAcpPermission(
-    threadId: string,
-    requestId: string,
-    outcome: 'selected' | 'cancelled',
-    optionId?: string | null
-  ) {
-    if (respondingPermIds[requestId]) return;
-    respondingPermIds = { ...respondingPermIds, [requestId]: true };
-    try {
-      await store.respondAcpPermission(threadId, requestId, outcome, optionId ?? null);
-    } catch {
-      // toast handled in store
-    } finally {
-      const next = { ...respondingPermIds };
-      delete next[requestId];
-      respondingPermIds = next;
-    }
-  }
 
   // Scroll to highlighted message when jumped from SearchModal
   $effect(() => {
@@ -509,33 +477,6 @@
                 <span>{proj.name}</span>
               </button>
             {/each}
-          {/if}
-
-          {#if isAcpSwarm}
-            <span
-              class="acp-swarm-pill"
-              title={thread.acp_session_id
-                ? `Antigravity ACP Swarm · Session ${thread.acp_session_id}`
-                : 'Antigravity ACP Swarm (session starts on first message)'}
-            >
-              <Zap size={12} />
-              <span>ACP Swarm</span>
-              {#if shortAcpSessionId}
-                <span class="acp-session-badge">{shortAcpSessionId}</span>
-              {/if}
-            </span>
-
-            {#if isStreaming}
-              <button
-                type="button"
-                class="stop-swarm-btn"
-                onclick={() => store.cancelAcpTurn(thread.id)}
-                title="Stop Antigravity Swarm turn"
-              >
-                <Square size={11} fill="currentColor" />
-                <span>Stop Swarm</span>
-              </button>
-            {/if}
           {/if}
 
           <div class="status-anchor">
@@ -1290,7 +1231,7 @@
                   >
                     <GitBranch size={14} />
                   </button>
-                  {#if msg.sender_type === 'bot' && !isAcpSwarm}
+                  {#if msg.sender_type === 'bot'}
                     <button
                       class="tb-btn"
                       title="Regenerate"
@@ -1329,47 +1270,6 @@
               </div>
             {/if}
           {/each}
-
-          {#if isAcpSwarm && pendingPermissions.length > 0}
-            <div class="acp-perms-stack">
-              {#each pendingPermissions as perm (perm.request_id)}
-                {@const busy = !!respondingPermIds[perm.request_id]}
-                <div class="acp-perm-card" role="alertdialog" aria-label="Permission request">
-                  <div class="acp-perm-head">
-                    <span class="acp-perm-ico"><ShieldAlert size={15} /></span>
-                    <span class="acp-perm-label">Permission Request</span>
-                    {#if perm.tool_kind}
-                      <span class="acp-perm-kind">{perm.tool_kind}</span>
-                    {/if}
-                  </div>
-                  <div class="acp-perm-title">{perm.tool_title}</div>
-                  <div class="acp-perm-actions">
-                    {#each perm.options as opt (opt.option_id)}
-                      <button
-                        type="button"
-                        class="acp-perm-btn"
-                        class:allow={opt.kind?.toLowerCase().includes('allow')}
-                        disabled={busy}
-                        onclick={() =>
-                          handleAcpPermission(thread.id, perm.request_id, 'selected', opt.option_id)}
-                      >
-                        {opt.name}
-                      </button>
-                    {/each}
-                    <button
-                      type="button"
-                      class="acp-perm-btn deny"
-                      disabled={busy}
-                      onclick={() =>
-                        handleAcpPermission(thread.id, perm.request_id, 'cancelled', null)}
-                    >
-                      Deny
-                    </button>
-                  </div>
-                </div>
-              {/each}
-            </div>
-          {/if}
         </div>
       </div>
 
@@ -1422,7 +1322,7 @@
 
           <button
             class="stop-stream-pill"
-            onclick={() => (isAcpSwarm ? store.cancelAcpTurn(thread.id) : store.stopStreaming(thread.id))}
+            onclick={() => store.stopStreaming(thread.id)}
             title="Stop generating"
           >
             <Square size={10} fill="currentColor" />
@@ -2417,11 +2317,6 @@
     color: #5eead4;
   }
 
-  .engine-badge[data-kind='agy'] {
-    background: rgba(24, 132, 252, 0.16);
-    color: #7cc0ff;
-  }
-
   .engine-badge[data-kind='pi'] {
     background: rgba(16, 185, 129, 0.18);
     color: #6ee7b7;
@@ -3400,169 +3295,6 @@
   .side-thread-pill.active {
     border-color: var(--accent-color);
     filter: brightness(1.06);
-  }
-
-  /* Antigravity ACP Swarm header pill, stop button & permission cards */
-  .acp-swarm-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 30px;
-    padding: 0 10px;
-    border-radius: 999px;
-    font-size: 12px;
-    font-weight: 600;
-    white-space: nowrap;
-    flex-shrink: 0;
-    background: rgba(168, 85, 247, 0.14);
-    border: 1px solid rgba(168, 85, 247, 0.34);
-    color: #c084fc;
-  }
-
-  .acp-session-badge {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 10.5px;
-    font-weight: 500;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: rgba(168, 85, 247, 0.18);
-    color: #e9d5ff;
-  }
-
-  .stop-swarm-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 30px;
-    padding: 0 11px;
-    border-radius: 999px;
-    font-size: 12px;
-    font-weight: 600;
-    white-space: nowrap;
-    flex-shrink: 0;
-    background: rgba(239, 68, 68, 0.14);
-    border: 1px solid rgba(239, 68, 68, 0.38);
-    color: #f87171;
-    transition: background 0.12s ease, border-color 0.12s ease;
-  }
-
-  .stop-swarm-btn:hover {
-    background: rgba(239, 68, 68, 0.24);
-    border-color: rgba(239, 68, 68, 0.6);
-    color: #fca5a5;
-  }
-
-  .acp-perms-stack {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    margin: 12px 0 6px;
-  }
-
-  .acp-perm-card {
-    display: flex;
-    flex-direction: column;
-    gap: 9px;
-    padding: 12px 14px;
-    border-radius: 12px;
-    background: rgba(245, 158, 11, 0.08);
-    border: 1px solid rgba(245, 158, 11, 0.34);
-    color: var(--text-primary);
-  }
-
-  .acp-perm-head {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    flex-wrap: wrap;
-  }
-
-  .acp-perm-ico {
-    display: inline-flex;
-    align-items: center;
-    color: #f59e0b;
-    flex-shrink: 0;
-  }
-
-  .acp-perm-label {
-    font-size: 11px;
-    font-weight: 600;
-    color: #f59e0b;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
-
-  .acp-perm-kind {
-    font-size: 11px;
-    font-weight: 500;
-    padding: 1px 7px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.07);
-    color: var(--text-secondary);
-  }
-
-  .acp-perm-title {
-    font-size: 13.5px;
-    font-weight: 600;
-    color: var(--text-strong);
-    line-height: 1.4;
-    word-break: break-word;
-  }
-
-  .acp-perm-actions {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 7px;
-    padding-top: 4px;
-  }
-
-  .acp-perm-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    height: 30px;
-    padding: 0 12px;
-    border-radius: 8px;
-    font-size: 12.5px;
-    font-weight: 500;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
-    color: var(--text-primary);
-    transition: background 0.12s ease, border-color 0.12s ease;
-  }
-
-  .acp-perm-btn:hover:not(:disabled) {
-    background: var(--bg-surface-hover);
-    color: var(--text-strong);
-  }
-
-  .acp-perm-btn.allow {
-    background: rgba(34, 197, 94, 0.14);
-    border-color: rgba(34, 197, 94, 0.4);
-    color: #4ade80;
-    font-weight: 600;
-  }
-
-  .acp-perm-btn.allow:hover:not(:disabled) {
-    background: rgba(34, 197, 94, 0.24);
-    border-color: #22c55e;
-  }
-
-  .acp-perm-btn.deny {
-    background: rgba(239, 68, 68, 0.12);
-    border-color: rgba(239, 68, 68, 0.34);
-    color: #f87171;
-  }
-
-  .acp-perm-btn.deny:hover:not(:disabled) {
-    background: rgba(239, 68, 68, 0.22);
-    border-color: rgba(239, 68, 68, 0.58);
-  }
-
-  .acp-perm-btn:disabled {
-    opacity: 0.5;
-    cursor: default;
   }
 
   .working-banner {

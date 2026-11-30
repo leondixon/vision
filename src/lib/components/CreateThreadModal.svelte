@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Hash, X, Check, Plus, Folder, FolderOpen } from 'lucide-svelte';
+  import { Hash, X, Check, Plus, Folder } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
   import type { Team } from '../types';
@@ -7,7 +7,6 @@
   let title = $state('');
   let topic = $state('');
   let initialMessage = $state('');
-  let acpWorkingDir = $state('');
   let creating = $state(false);
 
   // Pre-select preset team, or Product Team if present, or Chief of Staff + core specialists
@@ -36,11 +35,7 @@
 
     const ids: string[] = [];
     for (const b of store.bots) {
-      if (
-        b.role === 'chief_of_staff' ||
-        b.provider === 'claude_code' ||
-        b.provider === 'antigravity'
-      ) {
+      if (b.role === 'chief_of_staff' || b.provider === 'claude_code') {
         ids.push(b.id);
       }
     }
@@ -86,12 +81,6 @@
 
   let selectedIds = $state<string[]>(defaultParticipants());
   let selectedProjectIds = $state<string[]>(defaultProjects());
-
-  const primarySelectedProject = $derived(
-    selectedProjectIds.length > 0
-      ? (store.projects.find((p) => p.id === selectedProjectIds[0]) ?? null)
-      : null
-  );
 
   function isTeamSelected(team: Team): boolean {
     if (team.members.length === 0) return false;
@@ -158,16 +147,6 @@
     }
   }
 
-  async function pickWorkspaceDir() {
-    if (!window.clankers?.pickDirectory) return;
-    try {
-      const picked = await window.clankers.pickDirectory();
-      if (picked) acpWorkingDir = picked;
-    } catch {
-      // ignore picker errors
-    }
-  }
-
   async function submit() {
     const trimmedTitle = effectiveTitle;
     if (!trimmedTitle || selectedIds.length === 0 || creating) return;
@@ -181,8 +160,7 @@
         team_ids: activeTeamIds,
         project_ids: selectedProjectIds,
         created_by_bot_id: store.chiefOfStaffBot?.id ?? null,
-        initial_message: initialMessage.trim() || undefined,
-        acp_working_dir: acpWorkingDir.trim() || undefined
+        initial_message: initialMessage.trim() || undefined
       });
     } catch (e: any) {
       store.showToast(e?.message || 'Failed to create thread');
@@ -268,32 +246,6 @@
             }}
           ></textarea>
         </label>
-
-        {#if store.isAntigravity}
-          <label class="field">
-            <span class="lbl">Workspace Directory <span class="opt">(optional)</span></span>
-            <div class="dir-input-row">
-              <input
-                class="input selectable"
-                placeholder={primarySelectedProject
-                  ? `Defaults to ${primarySelectedProject.path}`
-                  : 'e.g. /path/to/repo (defaults to server workspace)'}
-                bind:value={acpWorkingDir}
-              />
-              {#if typeof window !== 'undefined' && window.clankers?.pickDirectory}
-                <button
-                  type="button"
-                  class="dir-browse-btn"
-                  onclick={pickWorkspaceDir}
-                  title="Choose workspace directory"
-                >
-                  <FolderOpen size={14} />
-                  <span>Browse</span>
-                </button>
-              {/if}
-            </div>
-          </label>
-        {/if}
 
         <div class="field">
           <div class="sub-hdr">
@@ -758,32 +710,5 @@
   .btn-create:disabled {
     opacity: 0.45;
     cursor: default;
-  }
-
-  .dir-input-row {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-  }
-
-  .dir-browse-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 36px;
-    padding: 0 11px;
-    border-radius: 10px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
-    color: var(--text-primary);
-    font-size: 12px;
-    font-weight: 500;
-    flex-shrink: 0;
-    transition: background 0.12s ease;
-  }
-
-  .dir-browse-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-strong);
   }
 </style>

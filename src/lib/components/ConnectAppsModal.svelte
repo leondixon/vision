@@ -84,7 +84,6 @@
       '1password': { bg: '#0094f5', fg: '#ffffff', glyph: '1P' },
       figma: { bg: '#1e1e1e', fg: '#a259ff', glyph: 'F' },
       claude: { bg: '#d97757', fg: '#ffffff', glyph: 'C' },
-      antigravity: { bg: '#4285f4', fg: '#ffffff', glyph: '✦' },
       pi: { bg: '#10b981', fg: '#ffffff', glyph: 'π' }
     };
     return map[key] || { bg: '#2a2a2e', fg: '#ffffff', glyph: key.slice(0, 1).toUpperCase() };
@@ -94,16 +93,12 @@
     return app.app_id === 'claude-code' || app.icon_key === 'claude';
   }
 
-  function isAntigravityApp(app: Connector): boolean {
-    return app.app_id === 'antigravity' || app.icon_key === 'antigravity';
-  }
-
   function isPiApp(app: Connector): boolean {
     return app.app_id === 'pi' || app.icon_key === 'pi';
   }
 
   function isAgentRuntimeApp(app: Connector): boolean {
-    return isClaudeApp(app) || isAntigravityApp(app) || isPiApp(app);
+    return isClaudeApp(app) || isPiApp(app);
   }
 
   function supportsApiToken(app: Connector): boolean {
@@ -121,17 +116,6 @@
         return { text: `Detected${ver}${tr}`, ok: true };
       }
       return { text: cc.detail || 'Not detected', ok: false };
-    }
-    if (isAntigravityApp(app)) {
-      const ag = status.antigravity;
-      if (ag.available) {
-        const ver = ag.version ? ` v${ag.version.replace(/^v/, '')}` : '';
-        const tr = ag.active_transport
-          ? ` · ${ag.active_transport === 'acp' ? 'ACP' : ag.active_transport}`
-          : '';
-        return { text: `Detected${ver}${tr}`, ok: true };
-      }
-      return { text: ag.detail || 'Not detected', ok: false };
     }
     if (isPiApp(app)) {
       const pi = status.pi;

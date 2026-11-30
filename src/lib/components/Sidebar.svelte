@@ -27,8 +27,7 @@
     RotateCcw,
     GitBranch,
     Folder,
-    Terminal,
-    Sparkles
+    Terminal
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { getDefaultEngineModelLabel } from '../models';
@@ -86,9 +85,6 @@
   );
   const piDefaultLabel = $derived(
     getDefaultEngineModelLabel('pi', store.settings, store.providerModels)
-  );
-  const antigravityDefaultLabel = $derived(
-    getDefaultEngineModelLabel('antigravity', store.settings, store.providerModels)
   );
 
   function clampMenuPos(rawX: number, rawY: number, menuW = 230, menuH = 340) {
@@ -709,18 +705,6 @@
       >
         <span class="pi-glyph" aria-hidden="true">π</span>
         <span>Pi</span>
-      </button>
-      <button
-        type="button"
-        role="radio"
-        aria-checked={store.isAntigravity}
-        class="engine-seg antigravity"
-        class:active={store.isAntigravity}
-        title="Antigravity · Default: {antigravityDefaultLabel} (applies to all threads)"
-        onclick={() => store.setAgentEngine('antigravity')}
-      >
-        <Sparkles size={11} strokeWidth={2.1} />
-        <span>Antigravity</span>
       </button>
     </div>
   </div>
@@ -1817,12 +1801,6 @@
     box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.4);
   }
 
-  .engine-seg.antigravity.active {
-    background: rgba(99, 102, 241, 0.22);
-    color: #c7d2fe;
-    box-shadow: inset 0 0 0 1px rgba(129, 140, 248, 0.4);
-  }
-
   :global([data-theme='light']) .engine-switch {
     background: rgba(15, 23, 42, 0.05);
     border-color: rgba(15, 23, 42, 0.08);
@@ -1842,12 +1820,6 @@
     background: #ffffff;
     color: #047857;
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), inset 0 0 0 1px rgba(16, 185, 129, 0.38);
-  }
-
-  :global([data-theme='light']) .engine-seg.antigravity.active {
-    background: #ffffff;
-    color: #4338ca;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), inset 0 0 0 1px rgba(99, 102, 241, 0.35);
   }
 
   .sidebar-footer {

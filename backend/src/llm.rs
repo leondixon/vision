@@ -179,23 +179,15 @@ pub fn resolve_effective_provider_model(bot: &Bot, settings: &AppSettings) -> (S
         .provider
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter(|s| !((*s == "antigravity" || *s == "pi") && settings.agent_engine == "claude"))
-        .filter(|s| !((*s == "claude_code" || *s == "pi") && settings.agent_engine == "antigravity"))
-        .filter(|s| !((*s == "claude_code" || *s == "antigravity") && settings.agent_engine == "pi"));
+        .filter(|s| !s.is_empty() && *s != "antigravity")
+        .filter(|s| !(*s == "pi" && settings.agent_engine == "claude"))
+        .filter(|s| !(*s == "claude_code" && settings.agent_engine == "pi"));
 
     let raw_provider = bot_provider.unwrap_or(settings_provider);
     let provider = if matches!(raw_provider, "antigravity" | "pi")
         && settings.agent_engine == "claude"
     {
         "claude_code".to_string()
-    } else if settings.agent_engine == "antigravity"
-        && matches!(
-            raw_provider,
-            "" | "local_smart" | "claude_code" | "antigravity" | "pi"
-        )
-    {
-        "antigravity".to_string()
     } else if settings.agent_engine == "pi"
         && matches!(
             raw_provider,
@@ -203,6 +195,8 @@ pub fn resolve_effective_provider_model(bot: &Bot, settings: &AppSettings) -> (S
         )
     {
         "pi".to_string()
+    } else if raw_provider == "antigravity" {
+        "claude_code".to_string()
     } else {
         raw_provider.to_string()
     };
@@ -235,27 +229,6 @@ pub fn resolve_effective_provider_model(bot: &Bot, settings: &AppSettings) -> (S
                 }
             })
             .unwrap_or("sonnet")
-            .to_string()
-    } else if provider == "antigravity" {
-        bot.antigravity_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let am = settings.antigravity_model.trim();
-                if !am.is_empty() {
-                    Some(am)
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                bot.model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("")
             .to_string()
     } else if provider == "pi" {
         bot.pi_model
@@ -1254,19 +1227,6 @@ pub fn stream_reply_with_context(
                 )
                 .await
             }
-            "antigravity" => {
-                let prompt = format_dm_prompt(&history);
-                let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
-                integrations::stream_antigravity_acp(
-                    &sys,
-                    &prompt,
-                    model_opt,
-                    bot.working_dir.as_deref(),
-                    &settings,
-                    &tx,
-                )
-                .await
-            }
             "pi" => {
                 let prompt = format_dm_prompt(&history);
                 let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
@@ -1442,19 +1402,6 @@ pub fn stream_thread_reply(
                     &sys,
                     &prompt,
                     Some(model.as_str()),
-                    effective_working_dir.as_deref(),
-                    &settings,
-                    &tx,
-                )
-                .await
-            }
-            "antigravity" => {
-                let prompt = format_thread_prompt(&thread, &history, &bot.name);
-                let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
-                integrations::stream_antigravity_acp(
-                    &sys,
-                    &prompt,
-                    model_opt,
                     effective_working_dir.as_deref(),
                     &settings,
                     &tx,
@@ -2052,12 +1999,12 @@ async fn stream_local_smart(
             "Sounds good — you can connect apps from the bottom-left **Connect apps** menu and set up a recurring routine in my **Activity** tab so I keep you updated automatically.".to_string()
         } else if lower.contains("research") {
             format!(
-                "I'm ready to dig into research questions with you, {}. Ask anything, or configure an **xAI Grok**, **OpenAI**, **Anthropic**, **Claude Code**, **Antigravity**, or **Ollama** model in **Settings → AI Models**.",
+                "I'm ready to dig into research questions with you, {}. Ask anything, or configure an **xAI Grok**, **OpenAI**, **Anthropic**, **Claude Code**, **Pi**, or **Ollama** model in **Settings → AI Models**.",
                 first_name
             )
         } else if lower.contains("code") || lower.contains("rust") || lower.contains("svelte") {
             format!(
-                "Here's a quick note from **{}**: I'm running on the local Rust backend (`axum` + `rusqlite`). You can connect a live xAI Grok, OpenAI, Anthropic, Claude Code, Antigravity, or Ollama model anytime in **Settings → AI Models**.",
+                "Here's a quick note from **{}**: I'm running on the local Rust backend (`axum` + `rusqlite`). You can connect a live xAI Grok, OpenAI, Anthropic, Claude Code, Pi, or Ollama model anytime in **Settings → AI Models**.",
                 bot.name
             )
         } else if lower.contains("routine") || lower.contains("schedule") {
@@ -2073,7 +2020,7 @@ async fn stream_local_smart(
                 String::new()
             };
             format!(
-                "Got it, {}! As **{}**{}, I noted: \"{}\". Add an API key or connect Claude Code / Antigravity in **Settings** whenever you want full live inference.",
+                "Got it, {}! As **{}**{}, I noted: \"{}\". Add an API key or connect Claude Code / Pi in **Settings** whenever you want full live inference.",
                 first_name,
                 bot.name,
                 skill_note,
@@ -2163,14 +2110,6 @@ pub async fn test_provider_connection(settings: &AppSettings) -> Result<String, 
         "local_smart" => Ok("Local Smart Mode is active (no API key required).".to_string()),
         "claude_code" => {
             let check = integrations::check_claude_code(settings).await;
-            if check.available {
-                Ok(check.detail)
-            } else {
-                Err(check.detail)
-            }
-        }
-        "antigravity" => {
-            let check = integrations::check_antigravity(settings).await;
             if check.available {
                 Ok(check.detail)
             } else {
@@ -2340,7 +2279,6 @@ mod tests {
                 model: None,
                 working_dir: None,
                 claude_model: None,
-                antigravity_model: None,
                 pi_model: None,
             })
             .unwrap();
@@ -2433,7 +2371,6 @@ mod tests {
             model: None,
             working_dir: None,
             claude_model: None,
-            antigravity_model: Some("gemini-4-neon-high".into()),
             pi_model: None,
         };
 
@@ -2456,21 +2393,6 @@ mod tests {
         assert_eq!(
             resolve_effective_provider_model(&bot, &settings),
             ("claude_code".to_string(), "opus".to_string())
-        );
-
-        // Switching global engine to antigravity routes to antigravity ACP & uses antigravity_model
-        settings.agent_engine = "antigravity".into();
-        settings.antigravity_model = "flash".into();
-        bot.provider = Some("claude_code".into());
-        bot.antigravity_model = None;
-        assert_eq!(
-            resolve_effective_provider_model(&bot, &settings),
-            ("antigravity".to_string(), "flash".to_string())
-        );
-        bot.antigravity_model = Some("gemini-4-neon-high".into());
-        assert_eq!(
-            resolve_effective_provider_model(&bot, &settings),
-            ("antigravity".to_string(), "gemini-4-neon-high".to_string())
         );
 
         // Switching global engine to pi routes to pi RPC & uses pi_model (ignoring stale claude_code/antigravity provider)

@@ -42,11 +42,7 @@
 
   const canCreate = $derived(name.trim().length > 0 && !creating);
   const isLocalRuntime = $derived(
-    store.isAntigravity ||
-      store.isPi ||
-      provider === 'claude_code' ||
-      provider === 'antigravity' ||
-      provider === 'pi'
+    store.isPi || provider === 'claude_code' || provider === 'pi'
   );
   const providerGroup = $derived(
     getEngineModels(
@@ -58,7 +54,7 @@
   const availableModels = $derived.by(() => {
     const list = providerGroup?.models ?? [];
     if (list.length > 0) return list;
-    if (store.isAntigravity || store.isPi) return [];
+    if (store.isPi) return [];
     return [
       { id: 'opus', name: 'Claude Opus (Latest)', provider: 'claude_code', is_default: false },
       { id: 'sonnet', name: 'Claude Sonnet (Latest)', provider: 'claude_code', is_default: true },
@@ -67,11 +63,7 @@
   });
   const groupedModels = $derived(
     groupModelsForProvider(
-      store.isAntigravity
-        ? 'antigravity'
-        : store.isPi
-          ? 'pi'
-          : provider || store.settings.provider,
+      store.isPi ? 'pi' : provider || store.settings.provider,
       availableModels,
       store.settings.provider
     )
@@ -91,7 +83,6 @@
         provider: provider || null,
         model: store.agentEngine === 'claude' ? model.trim() || null : null,
         claude_model: store.agentEngine === 'claude' ? model.trim() || null : null,
-        antigravity_model: store.isAntigravity ? model.trim() || null : null,
         pi_model: store.isPi ? model.trim() || null : null
       },
       store.settings,
@@ -102,11 +93,9 @@
     getDefaultEngineModelLabel(store.agentEngine, store.settings, store.providerModels)
   );
   const modelPlaceholder = $derived(
-    store.isAntigravity
-      ? 'Enter Antigravity ACP model ID'
-      : store.isPi
-        ? 'Enter Pi model ID (e.g. openai-codex/gpt-5.4)'
-        : 'Enter Claude model ID (e.g. opus, sonnet)'
+    store.isPi
+      ? 'Enter Pi model ID (e.g. openai-codex/gpt-5.4)'
+      : 'Enter Claude model ID (e.g. opus, sonnet)'
   );
 
   function closeModal() {
@@ -170,7 +159,6 @@
         provider: provider || null,
         model: store.agentEngine === 'claude' ? trimmedModel : null,
         claude_model: store.agentEngine === 'claude' ? trimmedModel : null,
-        antigravity_model: store.isAntigravity ? trimmedModel : null,
         pi_model: store.isPi ? trimmedModel : null,
         working_dir: workingDir.trim() || null,
         is_private: isPrivate
@@ -740,11 +728,6 @@
   .model-badge.kind-ollama {
     background: rgba(19, 184, 163, 0.16);
     color: #2dd4bf;
-  }
-
-  .model-badge.kind-agy {
-    background: rgba(24, 132, 252, 0.16);
-    color: #60a5fa;
   }
 
   .model-badge.kind-pi {

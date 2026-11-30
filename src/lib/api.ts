@@ -160,7 +160,6 @@ export const api = {
     model?: string | null;
     working_dir?: string | null;
     claude_model?: string | null;
-    antigravity_model?: string | null;
     pi_model?: string | null;
     is_private?: boolean;
     section?: string | null;
@@ -254,7 +253,7 @@ export const api = {
     jsonFetch<IntegrationsModelsResponse>(
       refresh ? '/api/integrations/models?refresh=true' : '/api/integrations/models'
     ),
-  testIntegration: (integration: 'claude_code' | 'pi' | 'antigravity' | 'anthropic') =>
+  testIntegration: (integration: 'claude_code' | 'pi' | 'anthropic') =>
     jsonFetch<{ ok: boolean; message: string; check: IntegrationCheck }>('/api/integrations/test', {
       method: 'POST',
       body: JSON.stringify({ integration })
@@ -272,21 +271,9 @@ export const api = {
     created_by_bot_id?: string | null;
     origin_message_id?: string | null;
     initial_message?: string;
-    execution_mode?: 'orchestrated' | 'acp_swarm';
+    execution_mode?: 'orchestrated';
     acp_working_dir?: string | null;
   }) => jsonFetch<Thread>('/api/threads', { method: 'POST', body: JSON.stringify(body) }),
-  respondAcpPermission: (
-    threadId: string,
-    body: { request_id: string; outcome: 'selected' | 'cancelled'; option_id?: string | null }
-  ) =>
-    jsonFetch<{ ok: boolean }>(`/api/threads/${threadId}/acp/permission`, {
-      method: 'POST',
-      body: JSON.stringify(body)
-    }),
-  cancelAcpTurn: (threadId: string) =>
-    jsonFetch<{ cancelled: boolean }>(`/api/threads/${threadId}/acp/cancel`, {
-      method: 'POST'
-    }),
   listProjects: () => jsonFetch<Project[]>('/api/projects'),
   createProject: (body: {
     name: string;
