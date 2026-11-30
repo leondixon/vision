@@ -52,12 +52,29 @@
 
   function defaultProjects(): string[] {
     const validProjectIds = new Set(store.projects.map((p) => p.id));
+    const presetProjectId =
+      store.createThreadPresetProjectId && validProjectIds.has(store.createThreadPresetProjectId)
+        ? store.createThreadPresetProjectId
+        : null;
+
     if (store.createThreadPresetTeamId) {
       const preset = store.teams.find((t) => t.id === store.createThreadPresetTeamId);
-      if (preset && preset.projects && preset.projects.length > 0) {
-        return preset.projects.map((p) => p.id).filter((id) => validProjectIds.has(id));
+      const teamProjectIds =
+        preset && preset.projects && preset.projects.length > 0
+          ? preset.projects.map((p) => p.id).filter((id) => validProjectIds.has(id))
+          : [];
+      if (presetProjectId) {
+        return [presetProjectId, ...teamProjectIds.filter((id) => id !== presetProjectId)];
+      }
+      if (teamProjectIds.length > 0) {
+        return teamProjectIds;
       }
     }
+
+    if (presetProjectId) {
+      return [presetProjectId];
+    }
+
     const productTeam = store.teams.find(
       (t) => t.id === 'team-product' || t.name.toLowerCase() === 'product team'
     );
@@ -104,8 +121,7 @@
 
   function closeModal() {
     if (creating) return;
-    store.createThreadOpen = false;
-    store.createThreadPresetTeamId = null;
+    store.closeCreateThread();
   }
 
   function toggleTeam(team: Team) {
@@ -213,7 +229,7 @@
         <button
           class="btn-create"
           onclick={() => {
-            store.createThreadOpen = false;
+            store.closeCreateThread();
             store.createBotOpen = true;
           }}
         >

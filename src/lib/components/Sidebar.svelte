@@ -84,6 +84,9 @@
   const claudeDefaultLabel = $derived(
     getDefaultEngineModelLabel('claude', store.settings, store.providerModels)
   );
+  const piDefaultLabel = $derived(
+    getDefaultEngineModelLabel('pi', store.settings, store.providerModels)
+  );
   const antigravityDefaultLabel = $derived(
     getDefaultEngineModelLabel('antigravity', store.settings, store.providerModels)
   );
@@ -148,7 +151,7 @@
     threadContextMenu = null;
     teamContextMenu = null;
     sectionPopover = null;
-    const { x, y } = clampMenuPos(e.clientX, e.clientY, 224, 150);
+    const { x, y } = clampMenuPos(e.clientX, e.clientY, 224, 190);
     projectContextMenu = { project, x, y };
   }
 
@@ -383,10 +386,13 @@
       </div>
     {:else}
       {#each visibleThreads as thread (thread.id)}
+        {@const tWorking = store.getThreadWorkingBots(thread.id)}
+        {@const tBusy = store.isThreadStreaming(thread.id) || tWorking.length > 0}
         <div
           class="thread-row"
           class:selected={store.activeView === 'thread' && store.activeThread?.id === thread.id}
           class:resolved={thread.status === 'resolved' || thread.status === 'archived'}
+          class:working={tBusy}
           role="button"
           tabindex="0"
           onclick={() => store.selectThread(thread.id)}
@@ -410,6 +416,15 @@
               />
             {:else}
               <span class="thread-slug-text">{thread.slug}</span>
+            {/if}
+
+            {#if tBusy}
+              <span
+                class="thread-working-dot"
+                title={tWorking.length > 0
+                  ? `Working: ${tWorking.map((b) => b.name).join(', ')}`
+                  : 'Working…'}
+              ></span>
             {/if}
 
             {#if thread.status === 'resolved'}
@@ -442,7 +457,15 @@
               </span>
             {/if}
 
-            {#if thread.participants.length > 0}
+            {#if tWorking.length > 0}
+              <div class="mini-stack">
+                {#each tWorking.slice(0, 3) as wb (wb.id)}
+                  <span class="mini-av is-working" title={`${wb.name} is working`}>
+                    <BotAvatar shape={wb.shape} color={wb.color} size={16} outlined={true} animate="think" />
+                  </span>
+                {/each}
+              </div>
+            {:else if thread.participants.length > 0}
               <div class="mini-stack">
                 {#each thread.participants.slice(0, 3) as p (p.bot_id)}
                   <span class="mini-av">
@@ -457,7 +480,15 @@
             {/if}
           </div>
 
-          {#if thread.last_message_preview || thread.title}
+          {#if tBusy}
+            <div class="thread-preview is-working-preview">
+              {#if tWorking.length > 0}
+                Working: {tWorking.map((b) => b.name).join(', ')}
+              {:else}
+                Working…
+              {/if}
+            </div>
+          {:else if thread.last_message_preview || thread.title}
             <div class="thread-preview">
               {thread.last_message_preview || thread.title}
             </div>
@@ -564,10 +595,11 @@
           class="team-row"
           role="button"
           tabindex="0"
-          title={project.path}
-          onclick={() => store.openEditProject(project)}
+          title={`Start thread with ${project.name} (${project.path})`}
+          onclick={() => store.openCreateThread(null, project.id)}
           oncontextmenu={(e) => openProjectContext(e, project)}
-          onkeydown={(e) => e.key === 'Enter' && store.openEditProject(project)}
+          onkeydown={(e) =>
+            e.key === 'Enter' && e.target === e.currentTarget && store.openCreateThread(null, project.id)}
         >
           <span class="proj-row-ico" style:color={project.color}><Folder size={13} /></span>
           <div class="proj-row-copy">
@@ -657,14 +689,26 @@
       <button
         type="button"
         role="radio"
-        aria-checked={!store.isAntigravity}
+        aria-checked={store.agentEngine === 'claude'}
         class="engine-seg claude"
-        class:active={!store.isAntigravity}
+        class:active={store.agentEngine === 'claude'}
         title="Claude · Default: {claudeDefaultLabel} (applies to all threads)"
         onclick={() => store.setAgentEngine('claude')}
       >
-        <Terminal size={12} strokeWidth={2.1} />
+        <Terminal size={11} strokeWidth={2.1} />
         <span>Claude</span>
+      </button>
+      <button
+        type="button"
+        role="radio"
+        aria-checked={store.isPi}
+        class="engine-seg pi"
+        class:active={store.isPi}
+        title="Pi · Default: {piDefaultLabel} (applies to all threads)"
+        onclick={() => store.setAgentEngine('pi')}
+      >
+        <span class="pi-glyph" aria-hidden="true">π</span>
+        <span>Pi</span>
       </button>
       <button
         type="button"
@@ -675,7 +719,7 @@
         title="Antigravity · Default: {antigravityDefaultLabel} (applies to all threads)"
         onclick={() => store.setAgentEngine('antigravity')}
       >
-        <Sparkles size={12} strokeWidth={2.1} />
+        <Sparkles size={11} strokeWidth={2.1} />
         <span>Antigravity</span>
       </button>
     </div>
@@ -1119,6 +1163,17 @@
       onclick={() => {
         const target = project;
         projectContextMenu = null;
+        store.openCreateThread(null, target.id);
+      }}
+    >
+      <Hash size={15} />
+      <span>Start thread with project</span>
+    </button>
+    <button
+      class="menu-item"
+      onclick={() => {
+        const target = project;
+        projectContextMenu = null;
         store.openEditProject(target);
       }}
     >
@@ -1154,9 +1209,12 @@
 {/if}
 
 {#snippet botRow(bot: Bot)}
+  {@const workCtx = store.getBotWorkingContext(bot.id)}
+  {@const isWorking = workCtx !== null}
   <div
     class="bot-row"
     class:selected={store.activeView === 'bot' && store.activeBot?.id === bot.id}
+    class:working={isWorking}
     role="button"
     tabindex="0"
     onclick={() => store.selectBot(bot.id)}
@@ -1169,8 +1227,12 @@
         color={bot.color}
         size={36}
         pulsing={store.onboardingBotId === bot.id}
+        animate={isWorking && store.onboardingBotId !== bot.id ? 'think' : 'none'}
         expression={store.happyBotId === bot.id ? 'happy' : 'neutral'}
       />
+      {#if isWorking}
+        <span class="bot-working-badge" title={workCtx.activity || workCtx.label}></span>
+      {/if}
     </div>
 
     <div class="bot-meta">
@@ -1195,9 +1257,16 @@
               <Crown size={11} />
             </span>
           {/if}
+          {#if isWorking}
+            <span class="bot-working-pill" title={workCtx.activity || workCtx.label}>Working</span>
+          {/if}
         </div>
       {/if}
-      {#if bot.last_message_preview}
+      {#if isWorking}
+        <div class="bot-preview is-working-preview" title={workCtx.activity || workCtx.label}>
+          {workCtx.label}
+        </div>
+      {:else if bot.last_message_preview}
         <div class="bot-preview">{bot.last_message_preview}</div>
       {/if}
     </div>
@@ -1701,7 +1770,7 @@
 
   .engine-switch {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: 1fr 0.72fr 1.28fr;
     gap: 3px;
     padding: 3px;
     border-radius: 10px;
@@ -1713,15 +1782,22 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 5px;
+    gap: 4px;
     height: 28px;
-    padding: 0 8px;
+    padding: 0 5px;
     border-radius: 7px;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 500;
     color: var(--text-secondary);
     transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
     cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .pi-glyph {
+    font-size: 12.5px;
+    font-weight: 700;
+    line-height: 1;
   }
 
   .engine-seg:hover:not(.active) {
@@ -1733,6 +1809,12 @@
     background: rgba(217, 119, 87, 0.18);
     color: #f6b299;
     box-shadow: inset 0 0 0 1px rgba(217, 119, 87, 0.35);
+  }
+
+  .engine-seg.pi.active {
+    background: rgba(16, 185, 129, 0.2);
+    color: #6ee7b7;
+    box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.4);
   }
 
   .engine-seg.antigravity.active {
@@ -1754,6 +1836,12 @@
     background: #ffffff;
     color: #c2410c;
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), inset 0 0 0 1px rgba(217, 119, 87, 0.35);
+  }
+
+  :global([data-theme='light']) .engine-seg.pi.active {
+    background: #ffffff;
+    color: #047857;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), inset 0 0 0 1px rgba(16, 185, 129, 0.38);
   }
 
   :global([data-theme='light']) .engine-seg.antigravity.active {
@@ -2000,5 +2088,65 @@
     font-size: 10.5px;
     font-weight: 600;
     flex-shrink: 0;
+  }
+
+  .thread-working-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #f59e0b;
+    flex-shrink: 0;
+    animation: sidebar-work-pulse 1.3s ease-in-out infinite;
+  }
+
+  .mini-av.is-working {
+    border-radius: 50%;
+    box-shadow: 0 0 0 1.5px rgba(245, 158, 11, 0.78);
+  }
+
+  .is-working-preview {
+    color: #f59e0b !important;
+    font-weight: 500;
+  }
+
+  .avatar-col {
+    position: relative;
+  }
+
+  .bot-working-badge {
+    position: absolute;
+    right: -1px;
+    bottom: -1px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #f59e0b;
+    border: 2px solid var(--bg-sidebar);
+    animation: sidebar-work-pulse 1.3s ease-in-out infinite;
+  }
+
+  .bot-working-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.32);
+    flex-shrink: 0;
+  }
+
+  @keyframes sidebar-work-pulse {
+    0%,
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.42;
+      transform: scale(0.78);
+    }
   }
 </style>

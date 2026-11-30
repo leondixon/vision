@@ -180,16 +180,29 @@ pub fn resolve_effective_provider_model(bot: &Bot, settings: &AppSettings) -> (S
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .filter(|s| !(*s == "antigravity" && settings.agent_engine == "claude"))
-        .filter(|s| !(*s == "claude_code" && settings.agent_engine == "antigravity"));
+        .filter(|s| !((*s == "antigravity" || *s == "pi") && settings.agent_engine == "claude"))
+        .filter(|s| !((*s == "claude_code" || *s == "pi") && settings.agent_engine == "antigravity"))
+        .filter(|s| !((*s == "claude_code" || *s == "antigravity") && settings.agent_engine == "pi"));
 
     let raw_provider = bot_provider.unwrap_or(settings_provider);
-    let provider = if raw_provider == "antigravity" && settings.agent_engine == "claude" {
+    let provider = if matches!(raw_provider, "antigravity" | "pi")
+        && settings.agent_engine == "claude"
+    {
         "claude_code".to_string()
     } else if settings.agent_engine == "antigravity"
-        && matches!(raw_provider, "" | "local_smart" | "claude_code" | "antigravity")
+        && matches!(
+            raw_provider,
+            "" | "local_smart" | "claude_code" | "antigravity" | "pi"
+        )
     {
         "antigravity".to_string()
+    } else if settings.agent_engine == "pi"
+        && matches!(
+            raw_provider,
+            "" | "local_smart" | "claude_code" | "antigravity" | "pi"
+        )
+    {
+        "pi".to_string()
     } else {
         raw_provider.to_string()
     };
@@ -241,6 +254,21 @@ pub fn resolve_effective_provider_model(bot: &Bot, settings: &AppSettings) -> (S
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("")
+            .to_string()
+    } else if provider == "pi" {
+        bot.pi_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let pm = settings.pi_model.trim();
+                if !pm.is_empty() {
+                    Some(pm)
+                } else {
+                    None
+                }
             })
             .unwrap_or("")
             .to_string()
@@ -1239,6 +1267,19 @@ pub fn stream_reply_with_context(
                 )
                 .await
             }
+            "pi" => {
+                let prompt = format_dm_prompt(&history);
+                let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
+                integrations::stream_pi(
+                    &sys,
+                    &prompt,
+                    model_opt,
+                    bot.working_dir.as_deref(),
+                    &settings,
+                    &tx,
+                )
+                .await
+            }
             "xai" => {
                 if api_key.is_empty() {
                     Err("No API key configured for xAI. Add one in Settings → AI Models.".to_string())
@@ -1411,6 +1452,19 @@ pub fn stream_thread_reply(
                 let prompt = format_thread_prompt(&thread, &history, &bot.name);
                 let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
                 integrations::stream_antigravity_acp(
+                    &sys,
+                    &prompt,
+                    model_opt,
+                    effective_working_dir.as_deref(),
+                    &settings,
+                    &tx,
+                )
+                .await
+            }
+            "pi" => {
+                let prompt = format_thread_prompt(&thread, &history, &bot.name);
+                let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
+                integrations::stream_pi(
                     &sys,
                     &prompt,
                     model_opt,
@@ -2123,6 +2177,14 @@ pub async fn test_provider_connection(settings: &AppSettings) -> Result<String, 
                 Err(check.detail)
             }
         }
+        "pi" => {
+            let check = integrations::check_pi(settings).await;
+            if check.available {
+                Ok(check.detail)
+            } else {
+                Err(check.detail)
+            }
+        }
         "ollama" => {
             let url = if base_url.is_empty() {
                 "http://localhost:11434/api/tags".to_string()
@@ -2279,6 +2341,7 @@ mod tests {
                 working_dir: None,
                 claude_model: None,
                 antigravity_model: None,
+                pi_model: None,
             })
             .unwrap();
         let (art_tx, mut art_rx) = mpsc::channel(8);
@@ -2371,6 +2434,7 @@ mod tests {
             working_dir: None,
             claude_model: None,
             antigravity_model: Some("gemini-4-neon-high".into()),
+            pi_model: None,
         };
 
         // Inherits global claude_model when bot has no Claude override
@@ -2407,6 +2471,21 @@ mod tests {
         assert_eq!(
             resolve_effective_provider_model(&bot, &settings),
             ("antigravity".to_string(), "gemini-4-neon-high".to_string())
+        );
+
+        // Switching global engine to pi routes to pi RPC & uses pi_model (ignoring stale claude_code/antigravity provider)
+        settings.agent_engine = "pi".into();
+        settings.pi_model = "openai-codex/gpt-5.4".into();
+        bot.provider = Some("claude_code".into());
+        bot.pi_model = None;
+        assert_eq!(
+            resolve_effective_provider_model(&bot, &settings),
+            ("pi".to_string(), "openai-codex/gpt-5.4".to_string())
+        );
+        bot.pi_model = Some("google/gemini-4-neon".into());
+        assert_eq!(
+            resolve_effective_provider_model(&bot, &settings),
+            ("pi".to_string(), "google/gemini-4-neon".to_string())
         );
     }
 }

@@ -2583,6 +2583,7 @@ for raw in sys.stdin:
             working_dir: None,
             claude_model: Some("opus".into()),
             antigravity_model: None,
+            pi_model: None,
         };
 
         assert_eq!(resolve_antigravity_model_for_bot(&bot, &settings), "flash");

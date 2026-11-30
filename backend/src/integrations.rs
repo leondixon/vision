@@ -85,6 +85,32 @@ pub fn resolve_antigravity_cli(settings: &AppSettings) -> Option<PathBuf> {
     None
 }
 
+pub fn resolve_pi_binary(settings: &AppSettings) -> Option<PathBuf> {
+    let custom = settings.pi_cli_path.trim();
+    if !custom.is_empty() {
+        if let Some(p) = find_in_path(custom) {
+            return Some(p);
+        }
+    }
+    if let Some(p) = find_in_path("pi") {
+        return Some(p);
+    }
+    let mut fallbacks = vec![
+        PathBuf::from("/opt/homebrew/bin/pi"),
+        PathBuf::from("/usr/local/bin/pi"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        fallbacks.push(home.join(".local/bin/pi"));
+        fallbacks.push(home.join(".bun/bin/pi"));
+    }
+    for cand in fallbacks {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 async fn run_version_check(bin: &Path) -> Result<String, String> {
     let mut cmd = Command::new(bin);
     cmd.arg("--version")
@@ -1745,6 +1771,616 @@ pub async fn list_claude_code_models(
     }
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn format_pi_model_id(provider: &str, id: &str) -> String {
+    let p = provider.trim();
+    let m = id.trim();
+    if p.is_empty() || m.contains('/') {
+        m.to_string()
+    } else {
+        format!("{p}/{m}")
+    }
+}
+
+fn extract_pi_message_text(msg: &Value) -> String {
+    let mut out = String::new();
+    if let Some(content) = msg.get("content") {
+        if let Some(s) = content.as_str() {
+            out.push_str(s);
+        } else if let Some(arr) = content.as_array() {
+            for block in arr {
+                if block.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    if let Some(t) = block.get("text").and_then(|t| t.as_str()) {
+                        out.push_str(t);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_pi_message_error(msg: &Value) -> Option<String> {
+    let stop_reason = msg.get("stopReason").and_then(|s| s.as_str()).unwrap_or("");
+    if let Some(err_msg) = msg
+        .get("errorMessage")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(err_msg.to_string());
+    }
+    if stop_reason == "error" || stop_reason == "aborted" {
+        return Some(format!("Pi assistant stopped with reason: {stop_reason}"));
+    }
+    None
+}
+
+pub async fn list_pi_models(settings: &AppSettings) -> ProviderModelsGroup {
+    let Some(bin) = resolve_pi_binary(settings) else {
+        return ProviderModelsGroup {
+            provider: "pi".to_string(),
+            available: false,
+            source: "unavailable".to_string(),
+            current_model_id: None,
+            models: vec![],
+            error: Some(
+                "Pi CLI (`pi`) not found. Install `@earendil-works/pi-coding-agent` or set its path in Settings → AI Models & Integrations."
+                    .to_string(),
+            ),
+        };
+    };
+
+    let mut cmd = Command::new(&bin);
+    cmd.args([
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return ProviderModelsGroup {
+                provider: "pi".to_string(),
+                available: false,
+                source: "unavailable".to_string(),
+                current_model_id: None,
+                models: vec![],
+                error: Some(format!("Failed to launch `pi`: {e}")),
+            };
+        }
+    };
+
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill().await;
+        return ProviderModelsGroup {
+            provider: "pi".to_string(),
+            available: false,
+            source: "unavailable".to_string(),
+            current_model_id: None,
+            models: vec![],
+            error: Some("Failed to open `pi` stdin".to_string()),
+        };
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        return ProviderModelsGroup {
+            provider: "pi".to_string(),
+            available: false,
+            source: "unavailable".to_string(),
+            current_model_id: None,
+            models: vec![],
+            error: Some("Failed to open `pi` stdout".to_string()),
+        };
+    };
+
+    let payload = "{\"id\":\"1\",\"type\":\"get_state\"}\n{\"id\":\"2\",\"type\":\"get_available_models\"}\n";
+    if let Err(e) = stdin.write_all(payload.as_bytes()).await {
+        let _ = child.kill().await;
+        return ProviderModelsGroup {
+            provider: "pi".to_string(),
+            available: false,
+            source: "pi_rpc".to_string(),
+            current_model_id: None,
+            models: vec![],
+            error: Some(format!("Failed writing to `pi` stdin: {e}")),
+        };
+    }
+    let _ = stdin.flush().await;
+    drop(stdin);
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut state_resp: Option<Value> = None;
+    let mut models_resp: Option<Value> = None;
+
+    let read_res = tokio::time::timeout(Duration::from_secs(8), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if v.get("type").and_then(|t| t.as_str()) != Some("response") {
+                continue;
+            }
+            match v.get("id").and_then(|id| id.as_str()) {
+                Some("1") => state_resp = Some(v),
+                Some("2") => models_resp = Some(v),
+                _ => {}
+            }
+            if state_resp.is_some() && models_resp.is_some() {
+                break;
+            }
+        }
+    })
+    .await;
+
+    let _ = child.kill().await;
+
+    if read_res.is_err() && models_resp.is_none() {
+        return ProviderModelsGroup {
+            provider: "pi".to_string(),
+            available: false,
+            source: "pi_rpc".to_string(),
+            current_model_id: None,
+            models: vec![],
+            error: Some("Timed out waiting for `pi --mode rpc` model list (8s)".to_string()),
+        };
+    }
+
+    let current_model_id = state_resp
+        .as_ref()
+        .filter(|r| r.get("success").and_then(|b| b.as_bool()) == Some(true))
+        .and_then(|r| r.get("data"))
+        .and_then(|d| d.get("model"))
+        .and_then(|m| {
+            let id = m.get("id").and_then(|s| s.as_str())?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let prov = m.get("provider").and_then(|s| s.as_str()).unwrap_or("");
+            Some(format_pi_model_id(prov, id))
+        });
+
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = models_resp
+        .as_ref()
+        .filter(|r| r.get("success").and_then(|b| b.as_bool()) == Some(true))
+        .and_then(|r| r.get("data"))
+        .and_then(|d| d.get("models"))
+        .and_then(|m| m.as_array())
+    {
+        for item in arr {
+            let Some(raw_id) = item.get("id").and_then(|s| s.as_str()).map(str::trim) else {
+                continue;
+            };
+            if raw_id.is_empty() {
+                continue;
+            }
+            let prov = item.get("provider").and_then(|s| s.as_str()).unwrap_or("");
+            let full_id = format_pi_model_id(prov, raw_id);
+            if !seen.insert(full_id.clone()) {
+                continue;
+            }
+            let name = item
+                .get("name")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_id)
+                .to_string();
+            let is_default = current_model_id.as_deref() == Some(full_id.as_str());
+            models.push(ProviderModelOption {
+                id: full_id,
+                name,
+                provider: "pi".to_string(),
+                is_default,
+            });
+        }
+    }
+
+    if models.is_empty() {
+        return ProviderModelsGroup {
+            provider: "pi".to_string(),
+            available: false,
+            source: "pi_rpc".to_string(),
+            current_model_id,
+            models,
+            error: Some(
+                "Pi CLI detected, but no models/providers are authenticated. Run `pi` and use `/login` (or set provider API keys)."
+                    .to_string(),
+            ),
+        };
+    }
+
+    ProviderModelsGroup {
+        provider: "pi".to_string(),
+        available: true,
+        source: "pi_rpc".to_string(),
+        current_model_id,
+        models,
+        error: None,
+    }
+}
+
+pub async fn check_pi(settings: &AppSettings) -> IntegrationCheck {
+    let Some(bin) = resolve_pi_binary(settings) else {
+        return IntegrationCheck {
+            id: "pi".to_string(),
+            name: "Pi".to_string(),
+            available: false,
+            active_transport: "none".to_string(),
+            version: None,
+            detail: "Pi CLI not found. Install `@earendil-works/pi-coding-agent` (`pi`) or set its path in Settings → AI Models & Integrations."
+                .to_string(),
+            binary_path: None,
+        };
+    };
+
+    let (ver_res, models_group) = tokio::join!(run_version_check(&bin), list_pi_models(settings));
+    match ver_res {
+        Ok(version) => {
+            if models_group.available && !models_group.models.is_empty() {
+                let mut providers: Vec<String> = Vec::new();
+                for m in &models_group.models {
+                    if let Some((p, _)) = m.id.split_once('/') {
+                        if !p.is_empty() && !providers.iter().any(|x| x == p) {
+                            providers.push(p.to_string());
+                        }
+                    }
+                }
+                let prov_suffix = if providers.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", providers.join(", "))
+                };
+                IntegrationCheck {
+                    id: "pi".to_string(),
+                    name: "Pi".to_string(),
+                    available: true,
+                    active_transport: "rpc".to_string(),
+                    version: Some(version.clone()),
+                    detail: format!(
+                        "Pi CLI ready (v{} · {} models{})",
+                        version.trim_start_matches('v'),
+                        models_group.models.len(),
+                        prov_suffix
+                    ),
+                    binary_path: Some(bin.to_string_lossy().to_string()),
+                }
+            } else {
+                IntegrationCheck {
+                    id: "pi".to_string(),
+                    name: "Pi".to_string(),
+                    available: false,
+                    active_transport: "rpc".to_string(),
+                    version: Some(version),
+                    detail: models_group.error.unwrap_or_else(|| {
+                        "Pi CLI detected, but no providers are logged in. Run `pi` and use `/login`."
+                            .to_string()
+                    }),
+                    binary_path: Some(bin.to_string_lossy().to_string()),
+                }
+            }
+        }
+        Err(err) => IntegrationCheck {
+            id: "pi".to_string(),
+            name: "Pi".to_string(),
+            available: false,
+            active_transport: "none".to_string(),
+            version: None,
+            detail: format!("Found binary at {} but version check failed: {}", bin.display(), err),
+            binary_path: Some(bin.to_string_lossy().to_string()),
+        },
+    }
+}
+
+pub async fn stream_pi(
+    system_prompt: &str,
+    prompt: &str,
+    model: Option<&str>,
+    working_dir: Option<&str>,
+    settings: &AppSettings,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> Result<(), String> {
+    let bin = resolve_pi_binary(settings).ok_or_else(|| {
+        "Pi CLI (`pi`) not found. Install `@earendil-works/pi-coding-agent` or configure its path in Settings → AI Models & Integrations."
+            .to_string()
+    })?;
+
+    validate_explicit_working_dir(working_dir)?;
+
+    let sys_guard = if !system_prompt.trim().is_empty() {
+        let tmp_path = std::env::temp_dir()
+            .join(format!("clankers-pi-sys-{}.md", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp_path, system_prompt)
+            .map_err(|e| format!("Failed to write Pi system prompt temp file: {e}"))?;
+        TempFileGuard(Some(tmp_path))
+    } else {
+        TempFileGuard(None)
+    };
+
+    let mut cmd = Command::new(&bin);
+    cmd.args([
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+    ]);
+
+    if let Some(ref sys_path) = sys_guard.0 {
+        cmd.arg("--append-system-prompt").arg(sys_path);
+    }
+
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--model").arg(m);
+    }
+
+    let thinking = settings.pi_thinking_level.trim().to_ascii_lowercase();
+    if matches!(
+        thinking.as_str(),
+        "off" | "minimal" | "low" | "medium" | "high" | "xhigh"
+    ) {
+        cmd.arg("--thinking").arg(thinking);
+    }
+
+    if settings.execution_mode == "Off" {
+        cmd.arg("--no-tools");
+    }
+
+    let cwd = resolve_working_dir(working_dir, &settings.claude_working_dir)
+        .or_else(|| env::current_dir().ok())
+        .or_else(dirs::home_dir);
+    if let Some(dir) = cwd {
+        if dir.is_dir() {
+            cmd.current_dir(dir);
+        }
+    }
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn Pi CLI ({}): {e}", bin.display()))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed to capture `pi` stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture `pi` stdout".to_string())?;
+    let stderr = child.stderr.take();
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(se) = stderr {
+            let mut reader = BufReader::new(se).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(&line);
+            }
+        }
+        buf
+    });
+
+    let prompt_cmd = json!({
+        "id": "prompt-1",
+        "type": "prompt",
+        "message": prompt
+    });
+    let mut prompt_line =
+        serde_json::to_string(&prompt_cmd).map_err(|e| format!("Serialize Pi prompt: {e}"))?;
+    prompt_line.push('\n');
+    stdin
+        .write_all(prompt_line.as_bytes())
+        .await
+        .map_err(|e| format!("Failed writing prompt to `pi`: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("Failed flushing `pi` stdin: {e}"))?;
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut emitted_any = false;
+    let mut fallback_text = String::new();
+    let mut last_error: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+
+    loop {
+        let line_opt = tokio::select! {
+            res = lines.next_line() => {
+                match res {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        last_error = Some(format!("Pi stdout read error: {e}"));
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                last_error = Some("Timed out waiting for Pi response (300s)".to_string());
+                break;
+            }
+        };
+
+        let Some(line) = line_opt else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let ev_type = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        match ev_type {
+            "response" => {
+                if v.get("id").and_then(|id| id.as_str()) == Some("prompt-1")
+                    && v.get("success").and_then(|b| b.as_bool()) == Some(false)
+                {
+                    let msg = v
+                        .get("error")
+                        .and_then(|e| e.as_str())
+                        .unwrap_or("Pi prompt rejected");
+                    last_error = Some(msg.to_string());
+                    break;
+                }
+            }
+            "message_update" => {
+                if let Some(ame) = v.get("assistantMessageEvent") {
+                    match ame.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                        "text_delta" => {
+                            if let Some(delta) = ame.get("delta").and_then(|d| d.as_str()) {
+                                if !delta.is_empty() {
+                                    emitted_any = true;
+                                    if tx.send(Ok(delta.to_string())).await.is_err() {
+                                        let _ = child.kill().await;
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                        }
+                        "error" => {
+                            let err_msg = ame
+                                .get("error")
+                                .and_then(|e| e.get("errorMessage"))
+                                .and_then(|s| s.as_str())
+                                .or_else(|| ame.get("errorMessage").and_then(|s| s.as_str()))
+                                .or_else(|| ame.get("reason").and_then(|s| s.as_str()))
+                                .unwrap_or("Pi model error");
+                            last_error = Some(err_msg.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "auto_retry_end" => {
+                if v.get("success").and_then(|b| b.as_bool()) == Some(false) {
+                    if let Some(err_msg) = v
+                        .get("finalError")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        last_error = Some(err_msg.to_string());
+                    }
+                }
+            }
+            "extension_ui_request" => {
+                let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                if matches!(method, "select" | "confirm" | "input" | "editor") {
+                    if let Some(req_id) = v.get("id").and_then(|id| id.as_str()) {
+                        let resp = json!({
+                            "type": "extension_ui_response",
+                            "id": req_id,
+                            "cancelled": true
+                        });
+                        if let Ok(mut s) = serde_json::to_string(&resp) {
+                            s.push('\n');
+                            let _ = stdin.write_all(s.as_bytes()).await;
+                            let _ = stdin.flush().await;
+                        }
+                    }
+                }
+            }
+            "message_end" => {
+                if let Some(msg) = v.get("message") {
+                    if msg.get("role").and_then(|r| r.as_str()) == Some("assistant") {
+                        if let Some(err) = extract_pi_message_error(msg) {
+                            last_error = Some(err);
+                        }
+                        let txt = extract_pi_message_text(msg);
+                        if !txt.trim().is_empty() {
+                            fallback_text = txt;
+                        }
+                    }
+                }
+            }
+            "agent_end" => {
+                if let Some(msgs) = v.get("messages").and_then(|m| m.as_array()) {
+                    if let Some(last_asst) = msgs
+                        .iter()
+                        .rev()
+                        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+                    {
+                        if let Some(err) = extract_pi_message_error(last_asst) {
+                            last_error = Some(err);
+                        }
+                        if !emitted_any {
+                            let txt = extract_pi_message_text(last_asst);
+                            if !txt.trim().is_empty() {
+                                fallback_text = txt;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    let _ = child.kill().await;
+    let stderr_text = stderr_task.await.unwrap_or_default();
+    drop(sys_guard);
+
+    if !emitted_any && !fallback_text.trim().is_empty() {
+        let _ = tx.send(Ok(fallback_text)).await;
+        return Ok(());
+    }
+
+    if let Some(err) = last_error {
+        if !emitted_any {
+            return Err(if stderr_text.trim().is_empty() {
+                err
+            } else {
+                format!("{err} ({})", stderr_text.trim())
+            });
+        }
+    }
+
+    if !emitted_any && !stderr_text.trim().is_empty() {
+        return Err(format!("Pi CLI error: {}", stderr_text.trim()));
+    }
+
+    Ok(())
+}
+
 pub async fn fetch_all_integration_models(
     settings: &AppSettings,
     force_refresh: bool,
@@ -1758,9 +2394,10 @@ pub async fn fetch_all_integration_models(
         }
     }
 
-    let (antigravity, anthropic) = tokio::join!(
+    let (antigravity, anthropic, pi) = tokio::join!(
         list_antigravity_acp_models(settings),
         list_anthropic_api_models(settings),
+        list_pi_models(settings),
     );
     let claude_code = list_claude_code_models(settings, &anthropic.models).await;
 
@@ -1768,6 +2405,7 @@ pub async fn fetch_all_integration_models(
         antigravity,
         anthropic,
         claude_code,
+        pi,
         fetched_at: Utc::now().to_rfc3339(),
     };
 
@@ -1777,15 +2415,17 @@ pub async fn fetch_all_integration_models(
 }
 
 pub async fn check_all_integrations(settings: &AppSettings) -> IntegrationsStatusResponse {
-    let (claude_code, anthropic, antigravity) = tokio::join!(
+    let (claude_code, anthropic, antigravity, pi) = tokio::join!(
         check_claude_code(settings),
         check_anthropic(settings),
         check_antigravity(settings),
+        check_pi(settings),
     );
     IntegrationsStatusResponse {
         claude_code,
         anthropic,
         antigravity,
+        pi,
     }
 }
 
@@ -1797,6 +2437,7 @@ pub async fn test_integration(
         "claude_code" => Ok(check_claude_code(settings).await),
         "antigravity" => Ok(check_antigravity(settings).await),
         "anthropic" => Ok(check_anthropic(settings).await),
+        "pi" => Ok(check_pi(settings).await),
         other => Err(format!("Unknown integration: {other}")),
     }
 }
@@ -1811,11 +2452,13 @@ mod tests {
         settings.claude_cli_path = "/nonexistent/path/to/claude".to_string();
         settings.antigravity_mode = "acp".to_string();
         settings.antigravity_cli_path = "/nonexistent/path/to/agy".to_string();
+        settings.pi_cli_path = "/nonexistent/path/to/pi".to_string();
 
         let status = check_all_integrations(&settings).await;
         assert_eq!(status.claude_code.id, "claude_code");
         assert_eq!(status.anthropic.id, "anthropic");
         assert_eq!(status.antigravity.id, "antigravity");
+        assert_eq!(status.pi.id, "pi");
         if status.antigravity.available {
             assert_eq!(status.antigravity.active_transport, "acp");
         } else {
@@ -2154,5 +2797,156 @@ for raw in sys.stdin:
         assert!(models[0].is_default);
         assert_eq!(models[1].id, "claude-sonnet-5-5-20260901");
         assert!(!models[1].is_default);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_pi_rpc_check_models_and_stream() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("clankers-pi-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("fake-pi");
+        let log_path = dir.join("args.json");
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import sys, json, os
+
+args = sys.argv[1:]
+if "--version" in args:
+    print("0.78.0-mock")
+    sys.exit(0)
+
+sys_content = ""
+if "--append-system-prompt" in args:
+    idx = args.index("--append-system-prompt")
+    p = args[idx + 1]
+    if os.path.isfile(p):
+        with open(p, "r") as f:
+            sys_content = f.read()
+
+with open({log_path:?}, "w") as lf:
+    json.dump({{"args": args, "sys": sys_content}}, lf)
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    t = msg.get("type")
+    mid = msg.get("id")
+    if t == "get_state":
+        send({{
+            "id": mid,
+            "type": "response",
+            "command": "get_state",
+            "success": True,
+            "data": {{
+                "model": {{"id": "gpt-5.4", "name": "GPT-5.4", "provider": "openai-codex"}}
+            }}
+        }})
+    elif t == "get_available_models":
+        send({{
+            "id": mid,
+            "type": "response",
+            "command": "get_available_models",
+            "success": True,
+            "data": {{
+                "models": [
+                    {{"id": "gpt-5.4", "name": "GPT-5.4", "provider": "openai-codex"}},
+                    {{"id": "gemini-4-neon", "name": "Gemini 4 Neon", "provider": "google"}}
+                ]
+            }}
+        }})
+    elif t == "prompt":
+        text = msg.get("message", "")
+        if "FAIL_PROMPT" in text:
+            send({{"id": mid, "type": "response", "command": "prompt", "success": False, "error": "Auth expired"}})
+            break
+        send({{"id": mid, "type": "response", "command": "prompt", "success": True}})
+        # Test extension_ui_request cancellation handling
+        send({{"type": "extension_ui_request", "id": "ui-1", "method": "confirm", "title": "Confirm?"}})
+        ui_resp = json.loads(sys.stdin.readline())
+        assert ui_resp.get("cancelled") is True
+        send({{"type": "agent_start"}})
+        send({{"type": "message_update", "message": {{}}, "assistantMessageEvent": {{"type": "text_delta", "delta": "Hello from "}}}})
+        send({{"type": "message_update", "message": {{}}, "assistantMessageEvent": {{"type": "text_delta", "delta": "Pi RPC!"}}}})
+        send({{"type": "agent_end", "messages": [{{"role": "assistant", "content": [{{"type": "text", "text": "Hello from Pi RPC!"}}]}}]}})
+        break
+"#,
+            log_path = log_path.to_string_lossy().to_string()
+        );
+
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.pi_cli_path = script_path.to_string_lossy().to_string();
+        settings.pi_thinking_level = "high".to_string();
+        settings.execution_mode = "Off".to_string();
+
+        // 1. check_pi & list_pi_models
+        let check = check_pi(&settings).await;
+        assert!(check.available, "expected pi check available: {:?}", check);
+        assert_eq!(check.active_transport, "rpc");
+        assert_eq!(check.version.as_deref(), Some("0.78.0-mock"));
+
+        let group = list_pi_models(&settings).await;
+        assert!(group.available);
+        assert_eq!(group.current_model_id.as_deref(), Some("openai-codex/gpt-5.4"));
+        assert_eq!(group.models.len(), 2);
+        assert_eq!(group.models[0].id, "openai-codex/gpt-5.4");
+        assert!(group.models[0].is_default);
+        assert_eq!(group.models[1].id, "google/gemini-4-neon");
+
+        // 2. stream_pi success + flags + temp sys prompt
+        let (tx, mut rx) = mpsc::channel(16);
+        stream_pi(
+            "You are Batu Khan.",
+            "Say hi",
+            Some("google/gemini-4-neon"),
+            None,
+            &settings,
+            &tx,
+        )
+        .await
+        .expect("stream_pi should succeed");
+        drop(tx);
+
+        let mut collected = String::new();
+        while let Some(item) = rx.recv().await {
+            collected.push_str(&item.unwrap());
+        }
+        assert_eq!(collected, "Hello from Pi RPC!");
+
+        let logged: Value = serde_json::from_str(&std::fs::read_to_string(&log_path).unwrap()).unwrap();
+        let logged_args: Vec<String> = logged["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        assert!(logged_args.contains(&"--model".to_string()));
+        assert!(logged_args.contains(&"google/gemini-4-neon".to_string()));
+        assert!(logged_args.contains(&"--thinking".to_string()));
+        assert!(logged_args.contains(&"high".to_string()));
+        assert!(logged_args.contains(&"--no-tools".to_string()));
+        assert_eq!(logged["sys"].as_str(), Some("You are Batu Khan."));
+
+        // 3. stream_pi rejected prompt error
+        let (tx2, _rx2) = mpsc::channel(8);
+        let err = stream_pi("", "FAIL_PROMPT", None, None, &settings, &tx2)
+            .await
+            .expect_err("expected prompt rejection error");
+        assert!(err.contains("Auth expired"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

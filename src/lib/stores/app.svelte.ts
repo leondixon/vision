@@ -25,7 +25,8 @@ import type {
   ThreadDecision,
   ThreadMessage,
   VaultEntry,
-  ViewerTab
+  ViewerTab,
+  WorkingBot
 } from '../types';
 
 export interface CreateBotExtras {
@@ -37,6 +38,7 @@ export interface CreateBotExtras {
   working_dir?: string | null;
   claude_model?: string | null;
   antigravity_model?: string | null;
+  pi_model?: string | null;
 }
 
 export interface ThreadThinkingBot {
@@ -132,6 +134,7 @@ export class AppStore {
   projectModalOpen = $state(false);
   editingProject = $state<Project | null>(null);
   createThreadPresetTeamId = $state<string | null>(null);
+  createThreadPresetProjectId = $state<string | null>(null);
   threadMessages = $state<ThreadMessage[]>([]);
   sideThreads = $state<Thread[]>([]);
   activeSideThreadId = $state<string | null>(null);
@@ -183,6 +186,9 @@ export class AppStore {
     antigravity_address: '',
     antigravity_token: '',
     antigravity_model: 'flash',
+    pi_cli_path: 'pi',
+    pi_model: '',
+    pi_thinking_level: '',
     weekly_usage_pct: 0,
     messages_sent: 0,
     provider_keys: {},
@@ -195,6 +201,7 @@ export class AppStore {
   botStreamingTexts = $state<Record<string, string>>({});
   streamingThreadIds = $state<Record<string, boolean>>({});
   threadThinkingBots = $state<Record<string, ThreadThinkingBot | null>>({});
+  threadWorkingBots = $state<Record<string, WorkingBot[]>>({});
   threadStreamingTexts = $state<Record<string, string>>({});
   pendingAcpPermissions = $state<Record<string, PendingAcpPermission[]>>({});
   private abortControllers = new Map<string, AbortController>();
@@ -427,6 +434,77 @@ export class AppStore {
     return this.threadStreamingTexts[this.activeDecisionThread.id] ?? '';
   }
 
+  get activeThreadWorkingBots(): WorkingBot[] {
+    if (!this._activeThreadId) return [];
+    return this.getThreadWorkingBots(this._activeThreadId);
+  }
+
+  getThreadWorkingBots(threadId: string): WorkingBot[] {
+    const list = this.threadWorkingBots[threadId];
+    if (list && list.length > 0) return list;
+    const tb = this.threadThinkingBots[threadId];
+    if (tb) {
+      return [
+        {
+          id: tb.bot_id,
+          bot_id: tb.bot_id,
+          name: tb.bot_name,
+          shape: tb.bot_shape,
+          color: tb.bot_color,
+          provider: tb.bot_provider,
+          status: 'working',
+          activity: null
+        }
+      ];
+    }
+    return [];
+  }
+
+  isBotWorking(botId: string): boolean {
+    if (this.streamingBotIds[botId]) return true;
+    for (const bots of Object.values(this.threadWorkingBots)) {
+      if (bots?.some((b) => b.bot_id === botId)) return true;
+    }
+    for (const tb of Object.values(this.threadThinkingBots)) {
+      if (tb?.bot_id === botId) return true;
+    }
+    return false;
+  }
+
+  getBotWorkingContext(
+    botId: string
+  ): { label: string; threadId?: string; activity?: string | null } | null {
+    if (this.streamingBotIds[botId]) {
+      return { label: 'Working…', activity: null };
+    }
+    for (const [threadId, bots] of Object.entries(this.threadWorkingBots)) {
+      const match = bots?.find((b) => b.bot_id === botId);
+      if (match) {
+        const t =
+          this.threads.find((th) => th.id === threadId) ??
+          this.sideThreads.find((th) => th.id === threadId);
+        return {
+          label: t ? `Working in #${t.slug}` : 'Working…',
+          threadId,
+          activity: match.activity ?? null
+        };
+      }
+    }
+    for (const [threadId, tb] of Object.entries(this.threadThinkingBots)) {
+      if (tb?.bot_id === botId) {
+        const t =
+          this.threads.find((th) => th.id === threadId) ??
+          this.sideThreads.find((th) => th.id === threadId);
+        return {
+          label: t ? `Working in #${t.slug}` : 'Working…',
+          threadId,
+          activity: null
+        };
+      }
+    }
+    return null;
+  }
+
   isBotStreaming(botId: string): boolean {
     return !!this.streamingBotIds[botId];
   }
@@ -525,6 +603,11 @@ export class AppStore {
       const next = { ...this.threadThinkingBots };
       delete next[threadId];
       this.threadThinkingBots = next;
+    }
+    if (threadId in this.threadWorkingBots) {
+      const next = { ...this.threadWorkingBots };
+      delete next[threadId];
+      this.threadWorkingBots = next;
     }
     if (threadId in this.threadStreamingTexts) {
       const next = { ...this.threadStreamingTexts };
@@ -1066,6 +1149,9 @@ export class AppStore {
       provider: bot.provider,
       model: bot.model,
       working_dir: bot.working_dir,
+      claude_model: bot.claude_model ?? null,
+      antigravity_model: bot.antigravity_model ?? null,
+      pi_model: bot.pi_model ?? null,
       is_private: bot.is_private,
       section: bot.section
     });
@@ -1397,9 +1483,16 @@ export class AppStore {
     }
   }
 
-  openCreateThread(presetTeamId: string | null = null) {
+  openCreateThread(presetTeamId: string | null = null, presetProjectId: string | null = null) {
     this.createThreadPresetTeamId = presetTeamId;
+    this.createThreadPresetProjectId = presetProjectId;
     this.createThreadOpen = true;
+  }
+
+  closeCreateThread() {
+    this.createThreadOpen = false;
+    this.createThreadPresetTeamId = null;
+    this.createThreadPresetProjectId = null;
   }
 
   openCreateTeam() {
@@ -1476,6 +1569,9 @@ export class AppStore {
     if (this.editingProject?.id === id) {
       this.editingProject = null;
       this.projectModalOpen = false;
+    }
+    if (this.createThreadPresetProjectId === id) {
+      this.createThreadPresetProjectId = null;
     }
     this.showToast(`Removed project "${target?.name ?? 'project'}"`);
   }
@@ -1609,8 +1705,7 @@ export class AppStore {
       initial_message?.trim() || body.topic?.trim() || body.title.trim();
     const created = await api.createThread(createPayload);
     this.patchThreadInList(created);
-    this.createThreadOpen = false;
-    this.createThreadPresetTeamId = null;
+    this.closeCreateThread();
     await this.selectThread(created.id);
     this.showToast(`Created #${created.slug}`);
     if (kickoffPrompt) {
@@ -1790,6 +1885,9 @@ export class AppStore {
             this.patchThreadInList(ev.thread);
           } else if (ev.type === 'artifact_created' && ev.artifact) {
             this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
+          } else if (ev.type === 'working_bots_updated' && Array.isArray(ev.bots)) {
+            const targetId = ev.thread_id || thread.id;
+            this.threadWorkingBots = { ...this.threadWorkingBots, [targetId]: ev.bots };
           } else if (ev.type === 'bot_thinking') {
             this.threadThinkingBots = {
               ...this.threadThinkingBots,
@@ -1801,6 +1899,23 @@ export class AppStore {
                 bot_provider: ev.bot_provider ?? null
               }
             };
+            if (!this.isAntigravity || (this.threadWorkingBots[thread.id]?.length ?? 0) === 0) {
+              this.threadWorkingBots = {
+                ...this.threadWorkingBots,
+                [thread.id]: [
+                  {
+                    id: ev.bot_id,
+                    bot_id: ev.bot_id,
+                    name: ev.bot_name,
+                    shape: ev.bot_shape,
+                    color: ev.bot_color,
+                    provider: ev.bot_provider ?? null,
+                    status: 'working',
+                    activity: null
+                  }
+                ]
+              };
+            }
             this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
           } else if (ev.type === 'bot_delta') {
             this.threadStreamingTexts = {
@@ -1808,7 +1923,9 @@ export class AppStore {
               [thread.id]: (this.threadStreamingTexts[thread.id] ?? '') + (ev.text || '')
             };
           } else if (ev.type === 'bot_done') {
-            this.threadThinkingBots = { ...this.threadThinkingBots, [thread.id]: null };
+            if (!this.isAntigravity) {
+              this.threadThinkingBots = { ...this.threadThinkingBots, [thread.id]: null };
+            }
             this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
             if (isViewing && ev.message) {
               this.threadMessages = [...this.threadMessages, ev.message];
@@ -1929,7 +2046,10 @@ export class AppStore {
         messageId,
         (ev) => {
           const isViewing = this._activeThreadId === thread.id;
-          if (ev.type === 'bot_thinking') {
+          if (ev.type === 'working_bots_updated' && Array.isArray(ev.bots)) {
+            const targetId = ev.thread_id || thread.id;
+            this.threadWorkingBots = { ...this.threadWorkingBots, [targetId]: ev.bots };
+          } else if (ev.type === 'bot_thinking') {
             this.threadThinkingBots = {
               ...this.threadThinkingBots,
               [thread.id]: {
@@ -1939,6 +2059,21 @@ export class AppStore {
                 bot_color: ev.bot_color,
                 bot_provider: ev.bot_provider ?? null
               }
+            };
+            this.threadWorkingBots = {
+              ...this.threadWorkingBots,
+              [thread.id]: [
+                {
+                  id: ev.bot_id,
+                  bot_id: ev.bot_id,
+                  name: ev.bot_name,
+                  shape: ev.bot_shape,
+                  color: ev.bot_color,
+                  provider: ev.bot_provider ?? null,
+                  status: 'working',
+                  activity: null
+                }
+              ]
             };
             this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
           } else if (ev.type === 'bot_delta' || ev.type === 'delta') {
@@ -2257,6 +2392,9 @@ export class AppStore {
             this.patchThreadInList(ev.thread);
           } else if (ev.type === 'artifact_created' && ev.artifact) {
             this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
+          } else if (ev.type === 'working_bots_updated' && Array.isArray(ev.bots)) {
+            const targetId = ev.thread_id || side.id;
+            this.threadWorkingBots = { ...this.threadWorkingBots, [targetId]: ev.bots };
           } else if (ev.type === 'bot_thinking') {
             this.threadThinkingBots = {
               ...this.threadThinkingBots,
@@ -2267,6 +2405,21 @@ export class AppStore {
                 bot_color: ev.bot_color,
                 bot_provider: ev.bot_provider ?? null
               }
+            };
+            this.threadWorkingBots = {
+              ...this.threadWorkingBots,
+              [side.id]: [
+                {
+                  id: ev.bot_id,
+                  bot_id: ev.bot_id,
+                  name: ev.bot_name,
+                  shape: ev.bot_shape,
+                  color: ev.bot_color,
+                  provider: ev.bot_provider ?? null,
+                  status: 'working',
+                  activity: null
+                }
+              ]
             };
             this.threadStreamingTexts = { ...this.threadStreamingTexts, [side.id]: '' };
           } else if (ev.type === 'bot_delta') {
@@ -2380,7 +2533,10 @@ export class AppStore {
         messageId,
         (ev) => {
           const isViewing = this.activeSideThreadId === side.id;
-          if (ev.type === 'bot_thinking') {
+          if (ev.type === 'working_bots_updated' && Array.isArray(ev.bots)) {
+            const targetId = ev.thread_id || side.id;
+            this.threadWorkingBots = { ...this.threadWorkingBots, [targetId]: ev.bots };
+          } else if (ev.type === 'bot_thinking') {
             this.threadThinkingBots = {
               ...this.threadThinkingBots,
               [side.id]: {
@@ -2390,6 +2546,21 @@ export class AppStore {
                 bot_color: ev.bot_color,
                 bot_provider: ev.bot_provider ?? null
               }
+            };
+            this.threadWorkingBots = {
+              ...this.threadWorkingBots,
+              [side.id]: [
+                {
+                  id: ev.bot_id,
+                  bot_id: ev.bot_id,
+                  name: ev.bot_name,
+                  shape: ev.bot_shape,
+                  color: ev.bot_color,
+                  provider: ev.bot_provider ?? null,
+                  status: 'working',
+                  activity: null
+                }
+              ]
             };
             this.threadStreamingTexts = { ...this.threadStreamingTexts, [side.id]: '' };
           } else if (ev.type === 'bot_delta' || ev.type === 'delta') {
@@ -2753,6 +2924,9 @@ export class AppStore {
             this.patchThreadInList(ev.thread);
           } else if (ev.type === 'artifact_created' && ev.artifact) {
             this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
+          } else if (ev.type === 'working_bots_updated' && Array.isArray(ev.bots)) {
+            const targetId = ev.thread_id || decisionThread.id;
+            this.threadWorkingBots = { ...this.threadWorkingBots, [targetId]: ev.bots };
           } else if (ev.type === 'bot_thinking') {
             this.threadThinkingBots = {
               ...this.threadThinkingBots,
@@ -2763,6 +2937,21 @@ export class AppStore {
                 bot_color: ev.bot_color,
                 bot_provider: ev.bot_provider ?? null
               }
+            };
+            this.threadWorkingBots = {
+              ...this.threadWorkingBots,
+              [decisionThread.id]: [
+                {
+                  id: ev.bot_id,
+                  bot_id: ev.bot_id,
+                  name: ev.bot_name,
+                  shape: ev.bot_shape,
+                  color: ev.bot_color,
+                  provider: ev.bot_provider ?? null,
+                  status: 'working',
+                  activity: null
+                }
+              ]
             };
             this.threadStreamingTexts = { ...this.threadStreamingTexts, [decisionThread.id]: '' };
           } else if (ev.type === 'bot_delta') {
@@ -2875,7 +3064,10 @@ export class AppStore {
         messageId,
         (ev) => {
           const isViewing = this.activeDecisionThread?.id === decisionThread.id;
-          if (ev.type === 'bot_thinking') {
+          if (ev.type === 'working_bots_updated' && Array.isArray(ev.bots)) {
+            const targetId = ev.thread_id || decisionThread.id;
+            this.threadWorkingBots = { ...this.threadWorkingBots, [targetId]: ev.bots };
+          } else if (ev.type === 'bot_thinking') {
             this.threadThinkingBots = {
               ...this.threadThinkingBots,
               [decisionThread.id]: {
@@ -2885,6 +3077,21 @@ export class AppStore {
                 bot_color: ev.bot_color,
                 bot_provider: ev.bot_provider ?? null
               }
+            };
+            this.threadWorkingBots = {
+              ...this.threadWorkingBots,
+              [decisionThread.id]: [
+                {
+                  id: ev.bot_id,
+                  bot_id: ev.bot_id,
+                  name: ev.bot_name,
+                  shape: ev.bot_shape,
+                  color: ev.bot_color,
+                  provider: ev.bot_provider ?? null,
+                  status: 'working',
+                  activity: null
+                }
+              ]
             };
             this.threadStreamingTexts = { ...this.threadStreamingTexts, [decisionThread.id]: '' };
           } else if (ev.type === 'bot_delta' || ev.type === 'delta') {
@@ -3024,11 +3231,17 @@ export class AppStore {
   }
 
   get agentEngine(): AgentEngine {
-    return this.settings.agent_engine === 'antigravity' ? 'antigravity' : 'claude';
+    if (this.settings.agent_engine === 'antigravity') return 'antigravity';
+    if (this.settings.agent_engine === 'pi') return 'pi';
+    return 'claude';
   }
 
   get isAntigravity(): boolean {
     return this.agentEngine === 'antigravity';
+  }
+
+  get isPi(): boolean {
+    return this.agentEngine === 'pi';
   }
 
   async setAgentEngine(engine: AgentEngine) {
@@ -3041,7 +3254,9 @@ export class AppStore {
     this.showToast(
       engine === 'antigravity'
         ? 'Switched globally to Antigravity'
-        : 'Switched globally to Claude'
+        : engine === 'pi'
+          ? 'Switched globally to Pi'
+          : 'Switched globally to Claude'
     );
   }
 

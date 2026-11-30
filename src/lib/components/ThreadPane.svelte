@@ -88,9 +88,15 @@
   });
   let respondingPermIds = $state<Record<string, boolean>>({});
   const knownBotNames = $derived(store.bots.map((b) => b.name));
+  const workingBots = $derived(thread ? store.getThreadWorkingBots(thread.id) : []);
+  const workingBotIdSet = $derived(
+    new Set(workingBots.map((b) => b.bot_id).filter((id): id is string => Boolean(id)))
+  );
   const isStreaming = $derived(
     thread !== null &&
-      (store.isThreadStreaming(thread.id) || store.activeThreadThinkingBot !== null)
+      (store.isThreadStreaming(thread.id) ||
+        store.activeThreadThinkingBot !== null ||
+        workingBots.length > 0)
   );
 
   const participantIdSet = $derived(
@@ -194,6 +200,7 @@
     void visibleMessages.length;
     void store.activeThreadStreamingText;
     void store.activeThreadThinkingBot;
+    void workingBots.length;
     void pendingPermissions.length;
     if (scrollEl && isNearBottom && !store.highlightMessageId) {
       requestAnimationFrame(() => {
@@ -595,17 +602,27 @@
           <div class="part-anchor">
             <button
               class="participants-btn"
+              class:has-working={workingBots.length > 0}
               onclick={(e) => {
                 e.stopPropagation();
                 msgMenu = null;
                 participantsOpen = !participantsOpen;
               }}
-              title="Manage thread participants"
+              title={workingBots.length > 0
+                ? `Working: ${workingBots.map((b) => b.name).join(', ')}`
+                : 'Manage thread participants'}
             >
               <div class="avatar-stack">
                 {#each thread.participants.slice(0, 4) as p (p.bot_id)}
-                  <span class="stack-item">
-                    <BotAvatar shape={p.shape} color={p.color} size={20} outlined={true} />
+                  {@const pWorking = workingBotIdSet.has(p.bot_id)}
+                  <span class="stack-item" class:is-working={pWorking}>
+                    <BotAvatar
+                      shape={p.shape}
+                      color={p.color}
+                      size={20}
+                      outlined={true}
+                      animate={pWorking ? 'think' : 'none'}
+                    />
                   </span>
                 {/each}
               </div>
@@ -628,13 +645,25 @@
                 <div class="pop-list">
                   {#each thread.participants as p (p.bot_id)}
                     {@const pBadge = getBotModelBadge(p.bot_id, p.provider)}
-                    <div class="pop-row">
-                      <BotAvatar shape={p.shape} color={p.color} size={24} />
+                    {@const pWorking = workingBotIdSet.has(p.bot_id)}
+                    <div class="pop-row" class:is-working={pWorking}>
+                      <BotAvatar
+                        shape={p.shape}
+                        color={p.color}
+                        size={24}
+                        animate={pWorking ? 'think' : 'none'}
+                      />
                       <div class="pop-info">
                         <span class="pop-name">
                           {p.name}
                           {#if p.is_lead}
                             <span class="lead-tag">Lead</span>
+                          {/if}
+                          {#if pWorking}
+                            <span class="working-pill">
+                              <span class="working-dot" aria-hidden="true"></span>
+                              <span>Working</span>
+                            </span>
                           {/if}
                         </span>
                         {#if pBadge}
@@ -1301,38 +1330,6 @@
             {/if}
           {/each}
 
-          <!-- Live compact working status strip (no raw bot chatter streamed into main chat) -->
-          {#if store.activeThreadThinkingBot}
-            {@const tb = store.activeThreadThinkingBot}
-            <div class="working-status-row">
-              <div class="working-status-left">
-                <BotAvatar shape={tb.bot_shape} color={tb.bot_color} size={22} animate="think" />
-                <span class="working-actor">{tb.bot_name}</span>
-                <span class="working-label">is working…</span>
-              </div>
-              <button
-                class="stop-stream-pill"
-                onclick={() => (isAcpSwarm ? store.cancelAcpTurn(thread.id) : store.stopStreaming(thread.id))}
-                title="Stop generating"
-              >
-                <Square size={10} fill="currentColor" />
-                <span>Stop</span>
-              </button>
-            </div>
-          {:else if isStreaming}
-            <div class="streaming-fallback-bar">
-              <span class="typing-label">Working…</span>
-              <button
-                class="stop-stream-pill"
-                onclick={() => (isAcpSwarm ? store.cancelAcpTurn(thread.id) : store.stopStreaming(thread.id))}
-                title="Stop generating"
-              >
-                <Square size={10} fill="currentColor" />
-                <span>Stop</span>
-              </button>
-            </div>
-          {/if}
-
           {#if isAcpSwarm && pendingPermissions.length > 0}
             <div class="acp-perms-stack">
               {#each pendingPermissions as perm (perm.request_id)}
@@ -1386,6 +1383,52 @@
           <ArrowDown size={15} />
           <span>Scroll to bottom</span>
         </button>
+      {/if}
+
+      <!-- Pinned Live Working Bots Bar (stays visible even when scrolled up) -->
+      {#if isStreaming || workingBots.length > 0}
+        <div class="working-banner" role="status" aria-live="polite">
+          <div class="working-banner-left">
+            <span class="working-banner-status">
+              <span class="working-dot" aria-hidden="true"></span>
+              <span>
+                {#if workingBots.length > 1}
+                  {workingBots.length} working
+                {:else}
+                  Working
+                {/if}
+              </span>
+            </span>
+
+            {#if workingBots.length > 0}
+              <div class="working-chips">
+                {#each workingBots as wb (wb.id)}
+                  <span
+                    class="working-bot-chip"
+                    title={wb.activity ? `${wb.name}: ${wb.activity}` : `${wb.name} is working`}
+                  >
+                    <BotAvatar shape={wb.shape} color={wb.color} size={18} animate="think" />
+                    <span class="wbc-name">{wb.name}</span>
+                    {#if wb.activity && workingBots.length <= 2}
+                      <span class="wbc-activity">{wb.activity}</span>
+                    {/if}
+                  </span>
+                {/each}
+              </div>
+            {:else}
+              <span class="working-starting-label">Starting…</span>
+            {/if}
+          </div>
+
+          <button
+            class="stop-stream-pill"
+            onclick={() => (isAcpSwarm ? store.cancelAcpTurn(thread.id) : store.stopStreaming(thread.id))}
+            title="Stop generating"
+          >
+            <Square size={10} fill="currentColor" />
+            <span>Stop</span>
+          </button>
+        </div>
       {/if}
 
       <!-- Bottom Thread Composer -->
@@ -1604,10 +1647,24 @@
             <div class="drawer-roster">
               {#each thread.participants as p (p.bot_id)}
                 {@const rBadge = getBotModelBadge(p.bot_id, p.provider)}
-                <div class="roster-row">
-                  <BotAvatar shape={p.shape} color={p.color} size={26} />
+                {@const rWorking = workingBotIdSet.has(p.bot_id)}
+                <div class="roster-row" class:is-working={rWorking}>
+                  <BotAvatar
+                    shape={p.shape}
+                    color={p.color}
+                    size={26}
+                    animate={rWorking ? 'think' : 'none'}
+                  />
                   <div class="roster-meta">
-                    <span class="roster-name">{p.name}</span>
+                    <span class="roster-name">
+                      {p.name}
+                      {#if rWorking}
+                        <span class="working-pill">
+                          <span class="working-dot" aria-hidden="true"></span>
+                          <span>Working</span>
+                        </span>
+                      {/if}
+                    </span>
                     {#if rBadge}
                       <span class="roster-sub">{rBadge.label}</span>
                     {/if}
@@ -2365,8 +2422,12 @@
     color: #7cc0ff;
   }
 
-  .msg-time,
-  .typing-label {
+  .engine-badge[data-kind='pi'] {
+    background: rgba(16, 185, 129, 0.18);
+    color: #6ee7b7;
+  }
+
+  .msg-time {
     font-size: 11.5px;
     color: var(--text-muted);
   }
@@ -2781,13 +2842,6 @@
   .stop-stream-pill:hover {
     background: rgba(240, 77, 88, 0.26);
     color: #ff8a92;
-  }
-
-  .streaming-fallback-bar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 12px;
   }
 
   .scroll-bottom-btn {
@@ -3511,34 +3565,124 @@
     cursor: default;
   }
 
-  .working-status-row {
+  .working-banner {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 9px 13px;
-    margin: 6px 0;
-    border-radius: 11px;
+    padding: 8px 18px;
     background: var(--bg-surface);
-    border: 1px solid rgba(245, 158, 11, 0.28);
+    border-top: 1px solid rgba(245, 158, 11, 0.28);
+    flex-shrink: 0;
   }
 
-  .working-status-left {
+  .working-banner-left {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+    flex-wrap: wrap;
+  }
+
+  .working-banner-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #f59e0b;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .working-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
     min-width: 0;
   }
 
-  .working-actor {
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--text-strong);
+  .working-bot-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px 3px 5px;
+    border-radius: 999px;
+    background: var(--bg-composer);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    max-width: 340px;
+    min-width: 0;
   }
 
-  .working-label {
-    font-size: 12.5px;
+  .wbc-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-strong);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .wbc-activity {
+    font-size: 11.5px;
     color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+
+  .working-starting-label {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .working-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #f59e0b;
+    flex-shrink: 0;
+    animation: working-pulse 1.3s ease-in-out infinite;
+  }
+
+  .working-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    vertical-align: middle;
+  }
+
+  .participants-btn.has-working {
+    border-color: rgba(245, 158, 11, 0.42);
+  }
+
+  .stack-item.is-working {
+    position: relative;
+    border-radius: 50%;
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.72);
+    z-index: 2;
+  }
+
+  @keyframes working-pulse {
+    0%,
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.4;
+      transform: scale(0.78);
+    }
   }
 
   .project-hdr-pill {

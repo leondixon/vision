@@ -161,6 +161,7 @@ export const api = {
     working_dir?: string | null;
     claude_model?: string | null;
     antigravity_model?: string | null;
+    pi_model?: string | null;
     is_private?: boolean;
     section?: string | null;
   }) => jsonFetch<Bot>('/api/bots', { method: 'POST', body: JSON.stringify(body) }),
@@ -253,7 +254,7 @@ export const api = {
     jsonFetch<IntegrationsModelsResponse>(
       refresh ? '/api/integrations/models?refresh=true' : '/api/integrations/models'
     ),
-  testIntegration: (integration: 'claude_code' | 'antigravity' | 'anthropic') =>
+  testIntegration: (integration: 'claude_code' | 'pi' | 'antigravity' | 'anthropic') =>
     jsonFetch<{ ok: boolean; message: string; check: IntegrationCheck }>('/api/integrations/test', {
       method: 'POST',
       body: JSON.stringify({ integration })

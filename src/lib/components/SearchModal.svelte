@@ -141,7 +141,7 @@
       icon: 'hash',
       run: () => {
         store.searchOpen = false;
-        store.createThreadOpen = true;
+        store.openCreateThread();
       }
     },
     {

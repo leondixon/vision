@@ -1973,6 +1973,7 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
             working_dir: None,
             claude_model: None,
             antigravity_model: None,
+            pi_model: None,
         };
         let prompt_msg = Message {
             id: "summarize-req".into(),

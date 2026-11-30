@@ -13,7 +13,7 @@ export type BotShape =
   | 'star'
   | 'hexagon';
 
-export type AgentEngine = 'claude' | 'antigravity';
+export type AgentEngine = 'claude' | 'pi' | 'antigravity';
 
 export interface Bot {
   id: string;
@@ -28,6 +28,7 @@ export interface Bot {
   working_dir: string | null;
   claude_model?: string | null;
   antigravity_model?: string | null;
+  pi_model?: string | null;
   is_private: boolean;
   pinned: boolean;
   section: string | null;
@@ -263,6 +264,9 @@ export interface AppSettings {
   antigravity_address: string;
   antigravity_token: string;
   antigravity_model: string;
+  pi_cli_path: string;
+  pi_model: string;
+  pi_thinking_level: string;
   weekly_usage_pct: number;
   messages_sent: number;
   provider_keys?: Record<string, string>;
@@ -283,6 +287,7 @@ export interface IntegrationsStatusResponse {
   claude_code: IntegrationCheck;
   anthropic: IntegrationCheck;
   antigravity: IntegrationCheck;
+  pi: IntegrationCheck;
 }
 
 export interface ThreadParticipant {
@@ -294,6 +299,17 @@ export interface ThreadParticipant {
   provider: string | null;
   is_lead: boolean;
   joined_at: string;
+}
+
+export interface WorkingBot {
+  id: string;
+  bot_id: string | null;
+  name: string;
+  shape: string;
+  color: string;
+  provider: string | null;
+  status: 'working' | 'waiting' | string;
+  activity?: string | null;
 }
 
 export interface TeamMember {
@@ -485,6 +501,7 @@ export interface IntegrationsModelsResponse {
   antigravity: ProviderModelsGroup;
   anthropic: ProviderModelsGroup;
   claude_code: ProviderModelsGroup;
+  pi: ProviderModelsGroup;
   fetched_at: string;
 }
 

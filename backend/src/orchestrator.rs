@@ -1805,6 +1805,7 @@ mod tests {
             working_dir: None,
             claude_model: None,
             antigravity_model: None,
+            pi_model: None,
         };
         vec![
             make(
@@ -1975,6 +1976,7 @@ mod tests {
             working_dir: None,
             claude_model: None,
             antigravity_model: None,
+            pi_model: None,
         });
 
         let (ids, all) = extract_mentions("İstanbul @data-wizard and @Data Wizard please check 🚀", &bots);

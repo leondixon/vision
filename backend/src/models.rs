@@ -46,6 +46,8 @@ pub struct Bot {
     pub claude_model: Option<String>,
     #[serde(default)]
     pub antigravity_model: Option<String>,
+    #[serde(default)]
+    pub pi_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,6 +71,8 @@ pub struct CreateBotReq {
     pub claude_model: Option<String>,
     #[serde(default)]
     pub antigravity_model: Option<String>,
+    #[serde(default)]
+    pub pi_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -99,6 +103,8 @@ pub struct UpdateBotReq {
     pub claude_model: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub antigravity_model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub pi_model: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,6 +343,7 @@ pub struct PatchVaultReq {
 pub fn normalize_agent_engine(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "antigravity" | "agy" | "acp" | "acp_swarm" => "antigravity".to_string(),
+        "pi" | "pi_agent" | "pi-agent" | "pi_coding_agent" => "pi".to_string(),
         _ => "claude".to_string(),
     }
 }
@@ -367,6 +374,10 @@ fn default_antigravity_cli_path() -> String {
 
 fn default_antigravity_model() -> String {
     "flash".to_string()
+}
+
+fn default_pi_cli_path() -> String {
+    "pi".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,6 +422,12 @@ pub struct AppSettings {
     pub antigravity_token: String,
     #[serde(default = "default_antigravity_model")]
     pub antigravity_model: String, // "flash" | "pro" | "flash_lite"
+    #[serde(default = "default_pi_cli_path")]
+    pub pi_cli_path: String,
+    #[serde(default)]
+    pub pi_model: String,
+    #[serde(default)]
+    pub pi_thinking_level: String,
     #[serde(default)]
     pub provider_keys: HashMap<String, String>,
     #[serde(default)]
@@ -450,6 +467,9 @@ impl Default for AppSettings {
             antigravity_address: String::new(),
             antigravity_token: String::new(),
             antigravity_model: default_antigravity_model(),
+            pi_cli_path: default_pi_cli_path(),
+            pi_model: String::new(),
+            pi_thinking_level: String::new(),
             provider_keys: HashMap::new(),
             provider_base_urls: HashMap::new(),
         }
@@ -486,6 +506,9 @@ pub struct PatchSettingsReq {
     pub antigravity_address: Option<String>,
     pub antigravity_token: Option<String>,
     pub antigravity_model: Option<String>,
+    pub pi_cli_path: Option<String>,
+    pub pi_model: Option<String>,
+    pub pi_thinking_level: Option<String>,
     pub provider_keys: Option<HashMap<String, String>>,
     pub provider_base_urls: Option<HashMap<String, String>>,
 }
@@ -507,11 +530,12 @@ pub struct IntegrationsStatusResponse {
     pub claude_code: IntegrationCheck,
     pub anthropic: IntegrationCheck,
     pub antigravity: IntegrationCheck,
+    pub pi: IntegrationCheck,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TestIntegrationReq {
-    pub integration: String, // "claude_code" | "antigravity" | "anthropic"
+    pub integration: String, // "claude_code" | "antigravity" | "anthropic" | "pi"
 }
 
 // Thread DTOs
@@ -1033,6 +1057,7 @@ pub struct IntegrationsModelsResponse {
     pub antigravity: ProviderModelsGroup,
     pub anthropic: ProviderModelsGroup,
     pub claude_code: ProviderModelsGroup,
+    pub pi: ProviderModelsGroup,
     pub fetched_at: String,
 }
 

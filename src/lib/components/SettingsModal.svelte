@@ -46,6 +46,8 @@
   let claudeTestResult = $state<{ ok: boolean; message: string } | null>(null);
   let testingAntigravity = $state(false);
   let antigravityTestResult = $state<{ ok: boolean; message: string } | null>(null);
+  let testingPi = $state(false);
+  let piTestResult = $state<{ ok: boolean; message: string } | null>(null);
 
   let editingProfile = $state(false);
   let profileName = $state('');
@@ -246,6 +248,7 @@
 
   const claudeCheck = $derived(store.integrationStatus?.claude_code ?? null);
   const antigravityCheck = $derived(store.integrationStatus?.antigravity ?? null);
+  const piCheck = $derived(store.integrationStatus?.pi ?? null);
 
   async function refreshIntegrations() {
     refreshingIntegrations = true;
@@ -293,6 +296,21 @@
     }
   }
 
+  async function runPiTest() {
+    testingPi = true;
+    piTestResult = null;
+    try {
+      const res = await api.testIntegration('pi');
+      piTestResult = { ok: res.ok, message: res.message };
+      await store.refreshIntegrationStatus();
+      await store.loadProviderModels(true);
+    } catch (e: any) {
+      piTestResult = { ok: false, message: e?.message || 'Pi test failed' };
+    } finally {
+      testingPi = false;
+    }
+  }
+
   function formatVersion(v: string | null | undefined): string {
     if (!v) return '';
     return v.startsWith('v') ? v : `v${v}`;
@@ -311,6 +329,7 @@
       local_smart: 'local-smart',
       claude_code: 'claude-sonnet-4-6',
       antigravity: 'flash',
+      pi: store.providerModels?.pi?.current_model_id || '',
       anthropic: 'claude-sonnet-4-6',
       xai: 'grok-3-mini',
       openai: 'gpt-4o-mini',
@@ -378,6 +397,8 @@
   const antigravityGroupedModels = $derived(
     groupModelsForProvider('antigravity', antigravityLiveModels)
   );
+  const piLiveModels = $derived(store.providerModels?.pi?.models ?? []);
+  const piGroupedModels = $derived(groupModelsForProvider('pi', piLiveModels));
   const claudeLiveModels = $derived.by(() => {
     const list = store.providerModels?.claude_code?.models ?? [];
     if (list.length > 0) return list;
@@ -389,6 +410,9 @@
   });
   const claudeDefaultModelLabel = $derived(
     getDefaultEngineModelLabel('claude', store.settings, store.providerModels)
+  );
+  const piDefaultModelLabel = $derived(
+    getDefaultEngineModelLabel('pi', store.settings, store.providerModels)
   );
   const antigravityDefaultModelLabel = $derived(
     getDefaultEngineModelLabel('antigravity', store.settings, store.providerModels)
@@ -409,6 +433,9 @@
     if (store.isAntigravity) {
       return (bot.antigravity_model || '').trim() || null;
     }
+    if (store.isPi) {
+      return (bot.pi_model || '').trim() || null;
+    }
     const explicit = (bot.claude_model || '').trim();
     if (explicit) return explicit;
     const legacy = (bot.model || '').trim();
@@ -421,9 +448,11 @@
     if (!m) return quickModelKey(null, null);
     const prov = store.isAntigravity
       ? 'antigravity'
-      : store.settings.provider === 'anthropic'
-        ? 'anthropic'
-        : 'claude_code';
+      : store.isPi
+        ? 'pi'
+        : store.settings.provider === 'anthropic'
+          ? 'anthropic'
+          : 'claude_code';
     return quickModelKey(prov, m);
   }
 
@@ -439,6 +468,9 @@
     if (store.isAntigravity) {
       if (nextModel === (bot.antigravity_model ?? null)) return;
       await store.updateBot(bot.id, { antigravity_model: nextModel });
+    } else if (store.isPi) {
+      if (nextModel === (bot.pi_model ?? null)) return;
+      await store.updateBot(bot.id, { pi_model: nextModel });
     } else {
       if (nextModel === currentBotEngineModel(bot)) return;
       await store.updateBot(bot.id, { claude_model: nextModel, model: nextModel });
@@ -774,12 +806,22 @@
             <button
               type="button"
               role="radio"
-              aria-checked={!store.isAntigravity}
+              aria-checked={store.agentEngine === 'claude'}
               class="vis-pill"
-              class:active={!store.isAntigravity}
+              class:active={store.agentEngine === 'claude'}
               onclick={() => store.setAgentEngine('claude')}
             >
               Claude
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={store.isPi}
+              class="vis-pill"
+              class:active={store.isPi}
+              onclick={() => store.setAgentEngine('pi')}
+            >
+              Pi
             </button>
             <button
               type="button"
@@ -958,20 +1000,40 @@
             <button
               type="button"
               role="radio"
-              aria-checked={!store.isAntigravity}
+              aria-checked={store.agentEngine === 'claude'}
               class="global-engine-opt claude"
-              class:active={!store.isAntigravity}
+              class:active={store.agentEngine === 'claude'}
               onclick={() => store.setAgentEngine('claude')}
             >
               <div class="ge-head">
                 <span class="ge-icon claude"><Terminal size={14} /></span>
                 <span class="ge-name">Claude</span>
-                {#if !store.isAntigravity}
+                {#if store.agentEngine === 'claude'}
                   <span class="ge-check"><Check size={12} strokeWidth={2.6} /></span>
                 {/if}
               </div>
               <div class="ge-sub">
                 Claude Code / Anthropic API · Default: {claudeDefaultModelLabel}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={store.isPi}
+              class="global-engine-opt pi"
+              class:active={store.isPi}
+              onclick={() => store.setAgentEngine('pi')}
+            >
+              <div class="ge-head">
+                <span class="ge-icon pi">π</span>
+                <span class="ge-name">Pi</span>
+                {#if store.isPi}
+                  <span class="ge-check"><Check size={12} strokeWidth={2.6} /></span>
+                {/if}
+              </div>
+              <div class="ge-sub">
+                Pi CLI (RPC) · Default: {piDefaultModelLabel}
               </div>
             </button>
 
@@ -1020,7 +1082,7 @@
               <div>
                 <div class="r-title runtime-title-flex">
                   <span>Claude Code CLI</span>
-                  {#if !store.isAntigravity}
+                  {#if store.agentEngine === 'claude'}
                     <span class="badge-active claude">Active</span>
                   {/if}
                 </div>
@@ -1110,6 +1172,118 @@
             </span>
             <button class="pill-btn" disabled={testingClaude} onclick={runClaudeTest}>
               {testingClaude ? 'Testing...' : 'Test Claude'}
+            </button>
+          </div>
+        </div>
+
+        <!-- Pi CLI (RPC) Card -->
+        <div class="card runtime-card">
+          <div class="row runtime-header">
+            <div class="runtime-id">
+              <span class="rt-icon rt-pi">π</span>
+              <div>
+                <div class="r-title runtime-title-flex">
+                  <span>Pi CLI (RPC)</span>
+                  {#if store.isPi}
+                    <span class="badge-active pi">Active</span>
+                  {/if}
+                </div>
+                <div class="r-sub">
+                  {piCheck?.detail || 'Multi-provider local coding agent via `pi --mode rpc` (uses ~/.pi/agent auth)'}
+                </div>
+              </div>
+            </div>
+            {#if piCheck}
+              {#if piCheck.available}
+                <span class="badge-ok">
+                  Detected{piCheck.version ? ` ${formatVersion(piCheck.version)}` : ''}
+                </span>
+              {:else}
+                <span class="badge-warn">Not detected</span>
+              {/if}
+            {:else}
+              <span class="badge-muted">Checking...</span>
+            {/if}
+          </div>
+
+          <div class="row">
+            <span class="r-title">CLI binary path</span>
+            <input
+              class="dark-in selectable"
+              value={store.settings.pi_cli_path}
+              onchange={(e) => store.updateSettings({ pi_cli_path: e.currentTarget.value })}
+              placeholder="pi"
+            />
+          </div>
+
+          <div class="row">
+            <div>
+              <div class="r-title">Default Pi model</div>
+              <div class="r-sub">
+                {#if store.loadingProviderModels}
+                  Fetching live models from Pi RPC...
+                {:else if piLiveModels.length > 0}
+                  Default model for bots when Pi is active ({piLiveModels.length} authenticated models)
+                {:else}
+                  Run `pi` and `/login` to connect subscriptions or API keys, then click Refresh
+                {/if}
+              </div>
+            </div>
+            <select
+              class="dark-sel"
+              value={store.settings.pi_model}
+              onchange={(e) => store.updateSettings({ pi_model: e.currentTarget.value })}
+            >
+              <option value="">Pi Default</option>
+              {#if store.settings.pi_model && !piLiveModels.some((m) => m.id === store.settings.pi_model)}
+                <option value={store.settings.pi_model}>
+                  {store.settings.pi_model}
+                </option>
+              {/if}
+              {#if piGroupedModels}
+                {#each piGroupedModels as grp (grp.label)}
+                  <optgroup label={grp.label}>
+                    {#each grp.models as m (m.id)}
+                      <option value={m.id}>{m.name}</option>
+                    {/each}
+                  </optgroup>
+                {/each}
+              {:else}
+                {#each piLiveModels as m (m.id)}
+                  <option value={m.id}>{m.name}</option>
+                {/each}
+              {/if}
+            </select>
+          </div>
+
+          <div class="row">
+            <span class="r-title">Thinking level</span>
+            <select
+              class="dark-sel"
+              value={store.settings.pi_thinking_level}
+              onchange={(e) => store.updateSettings({ pi_thinking_level: e.currentTarget.value })}
+            >
+              <option value="">Pi Default</option>
+              <option value="off">Off</option>
+              <option value="minimal">Minimal</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="xhigh">Extra High</option>
+            </select>
+          </div>
+
+          <div class="row">
+            <span
+              class="r-sub test-msg"
+              class:test-ok={piTestResult?.ok === true}
+              class:test-err={piTestResult?.ok === false}
+            >
+              {piTestResult?.message ||
+                (piCheck?.binary_path ? `Binary: ${piCheck.binary_path}` : 'Verify Pi CLI & authenticated models')}
+            </span>
+            <button class="pill-btn" disabled={testingPi} onclick={runPiTest}>
+              {testingPi ? 'Testing...' : 'Test Pi'}
             </button>
           </div>
         </div>
@@ -1927,6 +2101,12 @@
     border: 1px solid rgba(217, 119, 87, 0.35);
   }
 
+  .badge-active.pi {
+    background: rgba(16, 185, 129, 0.2);
+    color: #6ee7b7;
+    border: 1px solid rgba(16, 185, 129, 0.4);
+  }
+
   .badge-active.antigravity {
     background: rgba(99, 102, 241, 0.2);
     color: #c7d2fe;
@@ -1949,7 +2129,7 @@
 
   .global-engine-grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(3, 1fr);
     gap: 10px;
   }
 
@@ -1974,6 +2154,12 @@
     border-color: rgba(217, 119, 87, 0.65);
     background: rgba(217, 119, 87, 0.1);
     box-shadow: 0 0 0 1px rgba(217, 119, 87, 0.25);
+  }
+
+  .global-engine-opt.pi.active {
+    border-color: rgba(16, 185, 129, 0.68);
+    background: rgba(16, 185, 129, 0.11);
+    box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.26);
   }
 
   .global-engine-opt.antigravity.active {
@@ -2002,6 +2188,12 @@
   .ge-icon.claude {
     background: rgba(217, 119, 87, 0.2);
     color: #f6b299;
+  }
+
+  .ge-icon.pi {
+    background: rgba(16, 185, 129, 0.22);
+    color: #6ee7b7;
+    font-weight: 700;
   }
 
   .ge-icon.antigravity {
@@ -2182,6 +2374,11 @@
     color: #60a5fa;
   }
 
+  .mini-tag.model-tag.kind-pi {
+    background: rgba(16, 185, 129, 0.18);
+    color: #34d399;
+  }
+
   .bot-mgmt-actions {
     display: flex;
     align-items: center;
@@ -2309,6 +2506,11 @@
 
   .rt-ag {
     background: #4285f4;
+    color: #ffffff;
+  }
+
+  .rt-pi {
+    background: #10b981;
     color: #ffffff;
   }
 

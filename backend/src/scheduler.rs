@@ -378,6 +378,7 @@ for raw in sys.stdin:
                 working_dir: None,
                 claude_model: None,
                 antigravity_model: None,
+                pi_model: None,
             })
             .unwrap();
         let routine = db

@@ -48,6 +48,7 @@ export type ModelBadgeKind =
   | 'anthropic'
   | 'claude'
   | 'agy'
+  | 'pi'
   | 'default';
 
 export interface ModelBadge {
@@ -58,11 +59,13 @@ export interface ModelBadge {
 export const PROVIDER_OPTIONS: ProviderOption[] = [
   { id: '', label: 'Inherit global default' },
   { id: 'claude_code', label: 'Anthropic (Claude Code)' },
+  { id: 'pi', label: 'Pi (CLI / RPC)' },
   { id: 'anthropic', label: 'Anthropic (API)' }
 ];
 
 export const GLOBAL_PROVIDER_OPTIONS: ProviderOption[] = [
   { id: 'claude_code', label: 'Anthropic (Claude Code)' },
+  { id: 'pi', label: 'Pi (CLI / RPC)' },
   { id: 'anthropic', label: 'Anthropic (API)' }
 ];
 
@@ -144,23 +147,63 @@ export function isGeminiModel(model: Pick<ProviderModelOption, 'id' | 'name'>): 
   return /gemini/i.test(model.id) || /gemini/i.test(model.name);
 }
 
+function formatPiProviderGroupLabel(raw: string): string {
+  const key = raw.trim().toLowerCase();
+  if (!key) return 'Other Models';
+  if (key === 'google' || key === 'google-gemini-cli' || key === 'google-antigravity') return 'Google / Gemini';
+  if (key === 'openai-codex') return 'OpenAI Codex';
+  if (key === 'openai') return 'OpenAI';
+  if (key === 'anthropic') return 'Anthropic';
+  if (key === 'xai') return 'xAI';
+  if (key === 'openrouter') return 'OpenRouter';
+  return key
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
 export function groupModelsForProvider(
   provider: string | null | undefined,
   models: ProviderModelOption[],
   globalProvider?: string | null
 ): ModelSelectGroup[] | null {
   const effectiveProvider = (provider || globalProvider || '').trim().toLowerCase();
-  if (effectiveProvider !== 'antigravity' || models.length === 0) return null;
-  const geminiModels = models.filter(isGeminiModel);
-  const otherModels = models.filter((m) => !isGeminiModel(m));
-  const groups: ModelSelectGroup[] = [];
-  if (geminiModels.length > 0) {
-    groups.push({ label: 'Gemini Models', models: geminiModels });
+  if (models.length === 0) return null;
+
+  if (effectiveProvider === 'antigravity') {
+    const geminiModels = models.filter(isGeminiModel);
+    const otherModels = models.filter((m) => !isGeminiModel(m));
+    const groups: ModelSelectGroup[] = [];
+    if (geminiModels.length > 0) {
+      groups.push({ label: 'Gemini Models', models: geminiModels });
+    }
+    if (otherModels.length > 0) {
+      groups.push({ label: 'Other Models', models: otherModels });
+    }
+    return groups;
   }
-  if (otherModels.length > 0) {
-    groups.push({ label: 'Other Models', models: otherModels });
+
+  if (effectiveProvider === 'pi') {
+    const map = new Map<string, ProviderModelOption[]>();
+    for (const m of models) {
+      const slashIdx = m.id.indexOf('/');
+      const rawProv = slashIdx > 0 ? m.id.slice(0, slashIdx) : '';
+      const label = formatPiProviderGroupLabel(rawProv);
+      const list = map.get(label);
+      if (list) list.push(m);
+      else map.set(label, [m]);
+    }
+    const entries = Array.from(map.entries()).sort(([a], [b]) => {
+      const aGem = /google|gemini/i.test(a) ? 0 : 1;
+      const bGem = /google|gemini/i.test(b) ? 0 : 1;
+      if (aGem !== bGem) return aGem - bGem;
+      return a.localeCompare(b);
+    });
+    return entries.map(([label, list]) => ({ label, models: list }));
   }
-  return groups;
+
+  return null;
 }
 
 export function getModelsForProvider(
@@ -171,6 +214,7 @@ export function getModelsForProvider(
   if (!liveModels) return null;
   const key = (provider || globalProvider || '').trim().toLowerCase();
   if (key === 'antigravity') return liveModels.antigravity;
+  if (key === 'pi') return liveModels.pi;
   if (key === 'anthropic') return liveModels.anthropic;
   if (key === 'claude_code') return liveModels.claude_code;
   return null;
@@ -250,6 +294,8 @@ function providerToKind(provider: string): ModelBadgeKind {
       return 'claude';
     case 'antigravity':
       return 'agy';
+    case 'pi':
+      return 'pi';
     default:
       return 'default';
   }
@@ -269,14 +315,17 @@ function findLiveModelOption(
   const groups: ProviderModelsGroup[] =
     provider === 'antigravity'
       ? [liveModels.antigravity]
-      : provider === 'claude_code'
-        ? [liveModels.claude_code, liveModels.anthropic]
-        : provider === 'anthropic'
-          ? [liveModels.anthropic, liveModels.claude_code]
-          : [liveModels.antigravity, liveModels.claude_code, liveModels.anthropic];
+      : provider === 'pi'
+        ? [liveModels.pi]
+        : provider === 'claude_code'
+          ? [liveModels.claude_code, liveModels.anthropic]
+          : provider === 'anthropic'
+            ? [liveModels.anthropic, liveModels.claude_code]
+            : [liveModels.pi, liveModels.antigravity, liveModels.claude_code, liveModels.anthropic];
 
   const lower = modelId.toLowerCase();
   for (const g of groups) {
+    if (!g?.models) continue;
     const match = g.models.find((m) => m.id.toLowerCase() === lower);
     if (match) return match;
   }
@@ -306,6 +355,7 @@ export function getEngineModels(
 ): ProviderModelsGroup | null {
   if (!liveModels) return null;
   if (engine === 'antigravity') return liveModels.antigravity;
+  if (engine === 'pi') return liveModels.pi;
   const prov = (claudeProvider || '').trim().toLowerCase();
   if (prov === 'anthropic') return liveModels.anthropic;
   return liveModels.claude_code;
@@ -313,13 +363,18 @@ export function getEngineModels(
 
 export function getDefaultEngineModelId(
   engine: AgentEngine,
-  settings?: Pick<AppSettings, 'provider' | 'model' | 'claude_model' | 'antigravity_model'> | null,
+  settings?: Pick<AppSettings, 'provider' | 'model' | 'claude_model' | 'antigravity_model' | 'pi_model'> | null,
   liveModels?: IntegrationsModelsResponse | null
 ): string {
   if (engine === 'antigravity') {
     const configured = (settings?.antigravity_model || '').trim();
     if (configured) return configured;
     return liveModels?.antigravity?.current_model_id || 'flash';
+  }
+  if (engine === 'pi') {
+    const configured = (settings?.pi_model || '').trim();
+    if (configured) return configured;
+    return liveModels?.pi?.current_model_id || '';
   }
   const configuredClaude = (settings?.claude_model || '').trim();
   if (configuredClaude) return configuredClaude;
@@ -330,11 +385,18 @@ export function getDefaultEngineModelId(
 
 export function getDefaultEngineModelLabel(
   engine: AgentEngine,
-  settings?: Pick<AppSettings, 'provider' | 'model' | 'claude_model' | 'antigravity_model'> | null,
+  settings?: Pick<AppSettings, 'provider' | 'model' | 'claude_model' | 'antigravity_model' | 'pi_model'> | null,
   liveModels?: IntegrationsModelsResponse | null
 ): string {
   const id = getDefaultEngineModelId(engine, settings, liveModels);
-  const provider = engine === 'antigravity' ? 'antigravity' : settings?.provider === 'anthropic' ? 'anthropic' : 'claude_code';
+  const provider =
+    engine === 'antigravity'
+      ? 'antigravity'
+      : engine === 'pi'
+        ? 'pi'
+        : settings?.provider === 'anthropic'
+          ? 'anthropic'
+          : 'claude_code';
   const live = findLiveModelOption(id, provider, liveModels);
   if (live) return live.name;
   const lower = id.toLowerCase();
@@ -342,6 +404,7 @@ export function getDefaultEngineModelLabel(
   if (lower === 'sonnet') return 'Claude Sonnet (Latest)';
   if (lower === 'haiku') return 'Claude Haiku (Latest)';
   if (engine === 'antigravity' && lower === 'flash') return 'Flash (ACP Default)';
+  if (engine === 'pi') return id ? shortenModelLabel(id) : 'Pi Default';
   return id || (engine === 'antigravity' ? 'ACP Default' : 'Claude Sonnet (Latest)');
 }
 
@@ -350,15 +413,21 @@ export function getEffectiveEngineModel(
     model?: string | null;
     claude_model?: string | null;
     antigravity_model?: string | null;
+    pi_model?: string | null;
   },
   engine: AgentEngine,
-  settings?: Pick<AppSettings, 'provider' | 'model' | 'claude_model' | 'antigravity_model'> | null,
+  settings?: Pick<AppSettings, 'provider' | 'model' | 'claude_model' | 'antigravity_model' | 'pi_model'> | null,
   liveModels?: IntegrationsModelsResponse | null
 ): { modelId: string; isOverride: boolean } {
   if (engine === 'antigravity') {
     const ov = (bot.antigravity_model || '').trim();
     if (ov) return { modelId: ov, isOverride: true };
     return { modelId: getDefaultEngineModelId('antigravity', settings, liveModels), isOverride: false };
+  }
+  if (engine === 'pi') {
+    const ov = (bot.pi_model || '').trim();
+    if (ov) return { modelId: ov, isOverride: true };
+    return { modelId: getDefaultEngineModelId('pi', settings, liveModels), isOverride: false };
   }
   const claudeOv = (bot.claude_model || '').trim();
   if (claudeOv) return { modelId: claudeOv, isOverride: true };
@@ -372,7 +441,7 @@ export function getEffectiveEngineModel(
 export function buildEngineQuickModelOptions(
   engine: AgentEngine,
   liveModels: IntegrationsModelsResponse | null,
-  settings?: Pick<AppSettings, 'provider' | 'model' | 'claude_model' | 'antigravity_model'> | null
+  settings?: Pick<AppSettings, 'provider' | 'model' | 'claude_model' | 'antigravity_model' | 'pi_model'> | null
 ): QuickModelOption[] {
   const defaultLabel = getDefaultEngineModelLabel(engine, settings, liveModels);
   const out: QuickModelOption[] = [
@@ -383,6 +452,35 @@ export function buildEngineQuickModelOptions(
       group: 'Default'
     }
   ];
+
+  if (engine === 'pi') {
+    const piModels = liveModels?.pi?.models ?? [];
+    if (piModels.length > 0) {
+      const grouped = groupModelsForProvider('pi', piModels);
+      if (grouped) {
+        for (const grp of grouped) {
+          for (const m of grp.models) {
+            out.push({
+              provider: 'pi',
+              model: m.id,
+              label: m.name,
+              group: `Pi · ${grp.label}`
+            });
+          }
+        }
+      } else {
+        for (const m of piModels) {
+          out.push({
+            provider: 'pi',
+            model: m.id,
+            label: m.name,
+            group: 'Pi (RPC)'
+          });
+        }
+      }
+    }
+    return out;
+  }
 
   if (engine === 'antigravity') {
     if (liveModels?.antigravity?.models?.length) {
@@ -444,6 +542,7 @@ export function formatModelBadge(
     model?: string | null;
     claude_model?: string | null;
     antigravity_model?: string | null;
+    pi_model?: string | null;
   },
   settings?: {
     agent_engine?: AgentEngine | string;
@@ -451,10 +550,29 @@ export function formatModelBadge(
     model?: string;
     claude_model?: string;
     antigravity_model?: string;
+    pi_model?: string;
   },
   liveModels?: IntegrationsModelsResponse | null
 ): ModelBadge | null {
   const isAntigravity = settings?.agent_engine === 'antigravity';
+  const isPi = settings?.agent_engine === 'pi';
+
+  if (isPi) {
+    const rawModel = (
+      bot.pi_model ||
+      settings?.pi_model ||
+      liveModels?.pi?.current_model_id ||
+      ''
+    ).trim();
+    if (rawModel) {
+      const live = findLiveModelOption(rawModel, 'pi', liveModels);
+      return {
+        label: live ? shortenModelLabel(live.name) : shortenModelLabel(rawModel),
+        kind: 'pi'
+      };
+    }
+    return { label: 'Pi', kind: 'pi' };
+  }
 
   if (isAntigravity) {
     const rawModel = (
@@ -475,8 +593,13 @@ export function formatModelBadge(
 
   const explicitProvider = (bot.provider || '').trim().toLowerCase();
   const effectiveProvider =
-    (explicitProvider && explicitProvider !== 'antigravity' ? explicitProvider : '') ||
-    (settings?.provider && settings.provider !== 'antigravity' && settings.provider !== 'local_smart'
+    (explicitProvider && explicitProvider !== 'antigravity' && explicitProvider !== 'pi'
+      ? explicitProvider
+      : '') ||
+    (settings?.provider &&
+    settings.provider !== 'antigravity' &&
+    settings.provider !== 'pi' &&
+    settings.provider !== 'local_smart'
       ? settings.provider.trim().toLowerCase()
       : 'claude_code');
 

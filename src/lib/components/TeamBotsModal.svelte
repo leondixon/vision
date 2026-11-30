@@ -816,6 +816,11 @@
     color: #60a5fa;
   }
 
+  .badge.model.kind-pi {
+    background: rgba(16, 185, 129, 0.16);
+    color: #34d399;
+  }
+
   .tpl-desc {
     margin: 0;
     font-size: 12.5px;

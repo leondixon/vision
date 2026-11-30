@@ -50,6 +50,8 @@
   let customClaudeModelMode = $state(false);
   let antigravityModelDraft = $state('');
   let customAntigravityModelMode = $state(false);
+  let piModelDraft = $state('');
+  let customPiModelMode = $state(false);
   let workingDirDraft = $state('');
   let savingModel = $state(false);
   let savingWorkingDir = $state(false);
@@ -153,6 +155,23 @@
     getDefaultEngineModelLabel('antigravity', store.settings, store.providerModels)
   );
 
+  const piProviderGroup = $derived(getEngineModels('pi', store.providerModels));
+  const piAvailableModels = $derived(piProviderGroup?.models ?? []);
+  const piGroupedModels = $derived(groupModelsForProvider('pi', piAvailableModels));
+  const effectiveBotPiModel = $derived((bot?.pi_model || '').trim());
+  const piModelInList = $derived(
+    Boolean(effectiveBotPiModel && piAvailableModels.some((m) => m.id === effectiveBotPiModel))
+  );
+  const showCustomPiModelInput = $derived(
+    customPiModelMode || (Boolean(effectiveBotPiModel) && !piModelInList)
+  );
+  const piModelSelectValue = $derived(
+    showCustomPiModelInput ? '__custom__' : piModelInList ? effectiveBotPiModel : ''
+  );
+  const piDefaultLabel = $derived(
+    getDefaultEngineModelLabel('pi', store.settings, store.providerModels)
+  );
+
   const isLegacyProvider = $derived(
     Boolean(bot?.provider && !PROVIDER_OPTIONS.some((p) => p.id === bot.provider))
   );
@@ -160,6 +179,7 @@
     if (!bot || !store.integrationStatus) return null;
     if (bot.provider === 'claude_code') return store.integrationStatus.claude_code;
     if (bot.provider === 'antigravity') return store.integrationStatus.antigravity;
+    if (bot.provider === 'pi') return store.integrationStatus.pi;
     return null;
   });
 
@@ -194,6 +214,7 @@
     const currentId = bot?.id ?? '';
     claudeModelDraft = effectiveBotClaudeModel;
     antigravityModelDraft = effectiveBotAntigravityModel;
+    piModelDraft = effectiveBotPiModel;
     workingDirDraft = bot?.working_dir ?? '';
     if (currentId !== lastBotId) {
       lastBotId = currentId;
@@ -201,6 +222,7 @@
       confirmingClear = false;
       customClaudeModelMode = false;
       customAntigravityModelMode = false;
+      customPiModelMode = false;
     }
   });
 
@@ -288,6 +310,36 @@
     savingModel = true;
     try {
       await store.updateBot(bot.id, { antigravity_model: next });
+    } finally {
+      savingModel = false;
+    }
+  }
+
+  async function handlePiModelSelectChange(val: string) {
+    if (!bot || savingModel) return;
+    if (val === '__custom__') {
+      customPiModelMode = true;
+      return;
+    }
+    customPiModelMode = false;
+    piModelDraft = val;
+    const next = val.trim() || null;
+    if (next === (bot.pi_model ?? null)) return;
+    savingModel = true;
+    try {
+      await store.updateBot(bot.id, { pi_model: next });
+    } finally {
+      savingModel = false;
+    }
+  }
+
+  async function savePiModelOverride() {
+    if (!bot || savingModel) return;
+    const next = piModelDraft.trim() || null;
+    if (next === (bot.pi_model ?? null)) return;
+    savingModel = true;
+    try {
+      await store.updateBot(bot.id, { pi_model: next });
     } finally {
       savingModel = false;
     }
@@ -657,7 +709,7 @@
               <div class="row-text">
                 <div class="row-title runtime-title-row">
                   <span>Provider</span>
-                  {#if bot.provider === 'claude_code' || bot.provider === 'antigravity'}
+                  {#if bot.provider === 'claude_code' || bot.provider === 'antigravity' || bot.provider === 'pi'}
                     {#if botRuntimeCheck}
                       {#if botRuntimeCheck.available}
                         <span class="rt-pill ok">
@@ -710,7 +762,7 @@
               <div class="row-text">
                 <div class="row-title runtime-title-row">
                   <span>Claude model</span>
-                  {#if !store.isAntigravity}
+                  {#if store.agentEngine === 'claude'}
                     <span class="rt-pill ok">Active</span>
                   {/if}
                 </div>
@@ -826,7 +878,73 @@
             </div>
           </div>
 
-          {#if bot.provider === 'claude_code' || bot.provider === 'antigravity'}
+          <div class="card-row" class:align-top={showCustomPiModelInput}>
+            <div class="row-left" class:align-top={showCustomPiModelInput}>
+              <span class="ico-box"><Sparkles size={15} /></span>
+              <div class="row-text">
+                <div class="row-title runtime-title-row">
+                  <span>Pi model</span>
+                  {#if store.isPi}
+                    <span class="rt-pill ok">Active</span>
+                  {/if}
+                </div>
+                <div class="row-sub">Used when global engine is Pi</div>
+              </div>
+            </div>
+            <div class="control-col">
+              <div class="dir-input-group">
+                <select
+                  class="dark-sel"
+                  value={piModelSelectValue}
+                  disabled={savingModel}
+                  onchange={(e) => handlePiModelSelectChange(e.currentTarget.value)}
+                >
+                  <option value="">Default ({piDefaultLabel})</option>
+                  {#if piGroupedModels}
+                    {#each piGroupedModels as grp (grp.label)}
+                      <optgroup label={grp.label}>
+                        {#each grp.models as m (m.id)}
+                          <option value={m.id}>{m.name}</option>
+                        {/each}
+                      </optgroup>
+                    {/each}
+                  {:else}
+                    {#each piAvailableModels as m (m.id)}
+                      <option value={m.id}>{m.name}</option>
+                    {/each}
+                  {/if}
+                  <option value="__custom__">
+                    {effectiveBotPiModel && !piModelInList
+                      ? `Custom (${effectiveBotPiModel})`
+                      : 'Custom model ID...'}
+                  </option>
+                </select>
+                <button
+                  class="dir-pick-btn"
+                  type="button"
+                  title="Refresh live model list"
+                  aria-label="Refresh live model list"
+                  disabled={store.loadingProviderModels}
+                  onclick={() => store.loadProviderModels(true)}
+                >
+                  <RefreshCw size={14} class={store.loadingProviderModels ? 'spin' : ''} />
+                </button>
+              </div>
+              {#if showCustomPiModelInput}
+                <input
+                  class="dark-in selectable"
+                  bind:value={piModelDraft}
+                  onblur={savePiModelOverride}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter') e.currentTarget.blur();
+                  }}
+                  placeholder="Enter Pi model ID (e.g. openai-codex/gpt-5.4)"
+                />
+              {/if}
+            </div>
+          </div>
+
+          {#if bot.provider === 'claude_code' || bot.provider === 'antigravity' || bot.provider === 'pi' || store.isPi}
             <div class="card-row">
               <div class="row-left">
                 <span class="ico-box"><FolderOpen size={15} /></span>

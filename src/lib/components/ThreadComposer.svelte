@@ -147,6 +147,7 @@
   function providerLabel(provider: string | null): string | undefined {
     if (provider === 'claude_code') return 'Claude Code';
     if (provider === 'antigravity') return 'Antigravity';
+    if (provider === 'pi') return 'Pi';
     if (provider === 'anthropic') return 'Anthropic';
     return undefined;
   }

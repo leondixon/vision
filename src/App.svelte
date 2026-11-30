@@ -165,8 +165,7 @@
         store.teamModalOpen = false;
         store.editingTeam = null;
       } else if (store.createThreadOpen) {
-        store.createThreadOpen = false;
-        store.createThreadPresetTeamId = null;
+        store.closeCreateThread();
       }
       else if (store.createBotOpen) store.createBotOpen = false;
       else if (store.searchOpen) store.searchOpen = false;

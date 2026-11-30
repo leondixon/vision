@@ -247,7 +247,7 @@
         {#if isChief}
           <button
             class="new-thread-pill"
-            onclick={() => (store.createThreadOpen = true)}
+            onclick={() => store.openCreateThread()}
             title="Start a new multi-bot thread"
           >
             <Hash size={13} strokeWidth={2.2} />
@@ -383,6 +383,7 @@
             {:else}
               <div class="mascot-thinking">
                 <BotAvatar shape={bot.shape} color={bot.color} size={28} animate="think" />
+                <span class="thinking-actor">{bot.name} is working…</span>
               </div>
             {/if}
             <button
@@ -905,5 +906,12 @@
     color: #ffffff;
     font-size: 15px;
     font-weight: 600;
+  }
+
+  .thinking-actor {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    margin-left: 6px;
   }
 </style>
