@@ -48,6 +48,8 @@
   let promptDraft = $state('');
   let claudeModelDraft = $state('');
   let customClaudeModelMode = $state(false);
+  let antigravityModelDraft = $state('');
+  let customAntigravityModelMode = $state(false);
   let piModelDraft = $state('');
   let customPiModelMode = $state(false);
   let workingDirDraft = $state('');
@@ -127,6 +129,32 @@
     getDefaultEngineModelLabel('claude', store.settings, store.providerModels)
   );
 
+  const antigravityProviderGroup = $derived(getEngineModels('antigravity', store.providerModels));
+  const antigravityAvailableModels = $derived(antigravityProviderGroup?.models ?? []);
+  const antigravityGroupedModels = $derived(
+    groupModelsForProvider('antigravity', antigravityAvailableModels)
+  );
+  const effectiveBotAntigravityModel = $derived((bot?.antigravity_model || '').trim());
+  const antigravityModelInList = $derived(
+    Boolean(
+      effectiveBotAntigravityModel &&
+        antigravityAvailableModels.some((m) => m.id === effectiveBotAntigravityModel)
+    )
+  );
+  const showCustomAntigravityModelInput = $derived(
+    customAntigravityModelMode || (Boolean(effectiveBotAntigravityModel) && !antigravityModelInList)
+  );
+  const antigravityModelSelectValue = $derived(
+    showCustomAntigravityModelInput
+      ? '__custom__'
+      : antigravityModelInList
+        ? effectiveBotAntigravityModel
+        : ''
+  );
+  const antigravityDefaultLabel = $derived(
+    getDefaultEngineModelLabel('antigravity', store.settings, store.providerModels)
+  );
+
   const piProviderGroup = $derived(getEngineModels('pi', store.providerModels));
   const piAvailableModels = $derived(piProviderGroup?.models ?? []);
   const piGroupedModels = $derived(groupModelsForProvider('pi', piAvailableModels));
@@ -150,6 +178,7 @@
   const botRuntimeCheck = $derived.by(() => {
     if (!bot || !store.integrationStatus) return null;
     if (bot.provider === 'claude_code') return store.integrationStatus.claude_code;
+    if (bot.provider === 'antigravity') return store.integrationStatus.antigravity;
     if (bot.provider === 'pi') return store.integrationStatus.pi;
     return null;
   });
@@ -184,6 +213,7 @@
   $effect(() => {
     const currentId = bot?.id ?? '';
     claudeModelDraft = effectiveBotClaudeModel;
+    antigravityModelDraft = effectiveBotAntigravityModel;
     piModelDraft = effectiveBotPiModel;
     workingDirDraft = bot?.working_dir ?? '';
     if (currentId !== lastBotId) {
@@ -191,6 +221,7 @@
       editingName = false;
       confirmingClear = false;
       customClaudeModelMode = false;
+      customAntigravityModelMode = false;
       customPiModelMode = false;
     }
   });
@@ -249,6 +280,36 @@
     savingModel = true;
     try {
       await store.updateBot(bot.id, { claude_model: next, model: next });
+    } finally {
+      savingModel = false;
+    }
+  }
+
+  async function handleAntigravityModelSelectChange(val: string) {
+    if (!bot || savingModel) return;
+    if (val === '__custom__') {
+      customAntigravityModelMode = true;
+      return;
+    }
+    customAntigravityModelMode = false;
+    antigravityModelDraft = val;
+    const next = val.trim() || null;
+    if (next === (bot.antigravity_model ?? null)) return;
+    savingModel = true;
+    try {
+      await store.updateBot(bot.id, { antigravity_model: next });
+    } finally {
+      savingModel = false;
+    }
+  }
+
+  async function saveAntigravityModelOverride() {
+    if (!bot || savingModel) return;
+    const next = antigravityModelDraft.trim() || null;
+    if (next === (bot.antigravity_model ?? null)) return;
+    savingModel = true;
+    try {
+      await store.updateBot(bot.id, { antigravity_model: next });
     } finally {
       savingModel = false;
     }
@@ -648,7 +709,7 @@
               <div class="row-text">
                 <div class="row-title runtime-title-row">
                   <span>Provider</span>
-                  {#if bot.provider === 'claude_code' || bot.provider === 'pi'}
+                  {#if bot.provider === 'claude_code' || bot.provider === 'antigravity' || bot.provider === 'pi'}
                     {#if botRuntimeCheck}
                       {#if botRuntimeCheck.available}
                         <span class="rt-pill ok">
@@ -747,6 +808,72 @@
             </div>
           </div>
 
+          <div class="card-row" class:align-top={showCustomAntigravityModelInput}>
+            <div class="row-left" class:align-top={showCustomAntigravityModelInput}>
+              <span class="ico-box"><Sparkles size={15} /></span>
+              <div class="row-text">
+                <div class="row-title runtime-title-row">
+                  <span>Antigravity model</span>
+                  {#if store.isAntigravity}
+                    <span class="rt-pill ok">Active</span>
+                  {/if}
+                </div>
+                <div class="row-sub">Used when global engine is Antigravity</div>
+              </div>
+            </div>
+            <div class="control-col">
+              <div class="dir-input-group">
+                <select
+                  class="dark-sel"
+                  value={antigravityModelSelectValue}
+                  disabled={savingModel}
+                  onchange={(e) => handleAntigravityModelSelectChange(e.currentTarget.value)}
+                >
+                  <option value="">Default ({antigravityDefaultLabel})</option>
+                  {#if antigravityGroupedModels}
+                    {#each antigravityGroupedModels as grp (grp.label)}
+                      <optgroup label={grp.label}>
+                        {#each grp.models as m (m.id)}
+                          <option value={m.id}>{m.name}</option>
+                        {/each}
+                      </optgroup>
+                    {/each}
+                  {:else}
+                    {#each antigravityAvailableModels as m (m.id)}
+                      <option value={m.id}>{m.name}</option>
+                    {/each}
+                  {/if}
+                  <option value="__custom__">
+                    {effectiveBotAntigravityModel && !antigravityModelInList
+                      ? `Custom (${effectiveBotAntigravityModel})`
+                      : 'Custom model ID...'}
+                  </option>
+                </select>
+                <button
+                  class="dir-pick-btn"
+                  type="button"
+                  title="Refresh live model list"
+                  aria-label="Refresh live model list"
+                  disabled={store.loadingProviderModels}
+                  onclick={() => store.loadProviderModels(true)}
+                >
+                  <RefreshCw size={14} class={store.loadingProviderModels ? 'spin' : ''} />
+                </button>
+              </div>
+              {#if showCustomAntigravityModelInput}
+                <input
+                  class="dark-in selectable"
+                  bind:value={antigravityModelDraft}
+                  onblur={saveAntigravityModelOverride}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter') e.currentTarget.blur();
+                  }}
+                  placeholder="Enter Antigravity ACP model ID"
+                />
+              {/if}
+            </div>
+          </div>
+
           <div class="card-row" class:align-top={showCustomPiModelInput}>
             <div class="row-left" class:align-top={showCustomPiModelInput}>
               <span class="ico-box"><Sparkles size={15} /></span>
@@ -813,7 +940,7 @@
             </div>
           </div>
 
-          {#if bot.provider === 'claude_code' || bot.provider === 'pi' || store.isPi}
+          {#if bot.provider === 'claude_code' || bot.provider === 'antigravity' || bot.provider === 'pi' || store.isPi || store.isAntigravity}
             <div class="card-row">
               <div class="row-left">
                 <span class="ico-box"><FolderOpen size={15} /></span>

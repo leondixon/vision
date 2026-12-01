@@ -250,6 +250,15 @@ pub fn resolve_allowed_workspace_roots(
                     }
                 }
             }
+            if roots.is_empty() && !settings.antigravity_working_dir.trim().is_empty() {
+                push_unique_root(
+                    &mut roots,
+                    &mut seen,
+                    "Antigravity Workspace".to_string(),
+                    &settings.antigravity_working_dir,
+                    "bot_working_dir",
+                );
+            }
             if roots.is_empty() && !settings.claude_working_dir.trim().is_empty() {
                 push_unique_root(
                     &mut roots,
@@ -279,6 +288,15 @@ pub fn resolve_allowed_workspace_roots(
                 for proj in projects {
                     push_unique_root(&mut roots, &mut seen, proj.name, &proj.path, "project");
                 }
+            }
+            if !settings.antigravity_working_dir.trim().is_empty() {
+                push_unique_root(
+                    &mut roots,
+                    &mut seen,
+                    "Antigravity Workspace".to_string(),
+                    &settings.antigravity_working_dir,
+                    "bot_working_dir",
+                );
             }
             if !settings.claude_working_dir.trim().is_empty() {
                 push_unique_root(

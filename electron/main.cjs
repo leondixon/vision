@@ -58,7 +58,9 @@ function buildBackendEnv() {
   const extraPaths = [
     '/opt/homebrew/bin',
     '/usr/local/bin',
-    path.join(home, '.local', 'bin')
+    path.join(home, '.local', 'bin'),
+    path.join(home, '.antigravity', 'bin'),
+    path.join(home, '.gemini', 'antigravity', 'bin')
   ];
   const currentPath = process.env.PATH || '';
   const mergedPath = [...extraPaths, currentPath].filter(Boolean).join(path.delimiter);

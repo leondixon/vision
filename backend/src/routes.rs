@@ -38,6 +38,7 @@ const MAX_COMPUTER_FILE_BYTES: usize = 128 * 1024;
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
+    pub acp_swarm: crate::acp_swarm::AcpSwarmManager,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -124,6 +125,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/threads/{id}/messages/regenerate/stream",
             post(regenerate_thread_message_stream),
         )
+        .route("/api/threads/{id}/acp/permission", post(respond_acp_permission))
+        .route("/api/threads/{id}/acp/cancel", post(cancel_acp_turn))
         .route("/api/threads/{id}/attachments", post(upload_thread_attachment))
         .route("/api/threads/{id}/summarize", post(summarize_thread))
         .route(
@@ -1969,6 +1972,7 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
             model: None,
             working_dir: None,
             claude_model: None,
+            antigravity_model: None,
             pi_model: None,
         };
         let prompt_msg = Message {
@@ -2094,6 +2098,7 @@ async fn stream_thread_message(
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     let db = state.db.clone();
+    let acp_swarm_mgr = state.acp_swarm.clone();
 
     tokio::spawn(async move {
         let send_ev = |ev: ThreadStreamEvent| -> Result<Event, Infallible> {
@@ -2106,6 +2111,24 @@ async fn stream_thread_message(
             .await;
 
         let mut thread = db.get_thread(&id).ok().flatten().unwrap_or(initial_thread);
+
+        if settings.agent_engine == "antigravity"
+            && thread.execution_mode == "acp_swarm"
+            && thread.parent_thread_id.is_none()
+            && thread.decision_id.is_none()
+        {
+            crate::acp_swarm::handle_thread_turn(
+                db.clone(),
+                acp_swarm_mgr.clone(),
+                thread,
+                all_bots,
+                settings,
+                req.content.clone(),
+                tx.clone(),
+            )
+            .await;
+            return;
+        }
 
         // Auto-invite any @mentioned (or explicit target) non-participant workspace bots
         let mut invite_ids = mentioned_bot_ids.clone();
@@ -2965,6 +2988,35 @@ async fn stream_thread_message(
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
 
+async fn respond_acp_permission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<AcpPermissionDecisionReq>,
+) -> Response {
+    let ok = state.acp_swarm.resolve_permission(
+        &id,
+        &req.request_id,
+        &req.outcome,
+        req.option_id.as_deref(),
+    );
+    if ok {
+        Json(json!({ "ok": true })).into_response()
+    } else {
+        err_resp(
+            StatusCode::NOT_FOUND,
+            "Pending ACP permission request not found".into(),
+        )
+    }
+}
+
+async fn cancel_acp_turn(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let cancelled = state.acp_swarm.cancel_thread(&id);
+    Json(json!({ "cancelled": cancelled })).into_response()
+}
+
 async fn regenerate_thread_message_stream(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2976,6 +3028,23 @@ async fn regenerate_thread_message_stream(
         .get_thread(&id)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
+
+    let settings = state
+        .db
+        .get_settings()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    if settings.agent_engine == "antigravity"
+        && thread.execution_mode == "acp_swarm"
+        && thread.parent_thread_id.is_none()
+        && thread.decision_id.is_none()
+    {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "Antigravity Swarm threads use manual follow-ups or retry rather than automatic regeneration"
+                .into(),
+        ));
+    }
 
     let existing_msgs = state
         .db
@@ -4219,7 +4288,10 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_decision_posts_main_thread_card_and_sub_chat_context() {
         let db = Database::open_in_memory().unwrap();
-        let state = AppState { db: db.clone() };
+        let state = AppState {
+            db: db.clone(),
+            acp_swarm: crate::acp_swarm::AcpSwarmManager::new(),
+        };
         let thread = db
             .create_thread(CreateThreadReq {
                 title: "API v2".into(),
@@ -4295,7 +4367,10 @@ mod tests {
     #[tokio::test]
     async fn test_artifacts_routes_and_preview_server() {
         let db = Database::open_in_memory().unwrap();
-        let state = AppState { db: db.clone() };
+        let state = AppState {
+            db: db.clone(),
+            acp_swarm: crate::acp_swarm::AcpSwarmManager::new(),
+        };
         let base = std::env::temp_dir().join(format!("clankers-route-art-{}", Uuid::new_v4()));
         let site = base.join("demo");
         fs::create_dir_all(&site).unwrap();

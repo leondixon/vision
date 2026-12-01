@@ -44,6 +44,8 @@
   let refreshingIntegrations = $state(false);
   let testingClaude = $state(false);
   let claudeTestResult = $state<{ ok: boolean; message: string } | null>(null);
+  let testingAntigravity = $state(false);
+  let antigravityTestResult = $state<{ ok: boolean; message: string } | null>(null);
   let testingPi = $state(false);
   let piTestResult = $state<{ ok: boolean; message: string } | null>(null);
 
@@ -245,6 +247,7 @@
   ];
 
   const claudeCheck = $derived(store.integrationStatus?.claude_code ?? null);
+  const antigravityCheck = $derived(store.integrationStatus?.antigravity ?? null);
   const piCheck = $derived(store.integrationStatus?.pi ?? null);
 
   async function refreshIntegrations() {
@@ -276,6 +279,20 @@
       claudeTestResult = { ok: false, message: e?.message || 'Claude Code test failed' };
     } finally {
       testingClaude = false;
+    }
+  }
+
+  async function runAntigravityTest() {
+    testingAntigravity = true;
+    antigravityTestResult = null;
+    try {
+      const res = await api.testIntegration('antigravity');
+      antigravityTestResult = { ok: res.ok, message: res.message };
+      await store.refreshIntegrationStatus();
+    } catch (e: any) {
+      antigravityTestResult = { ok: false, message: e?.message || 'Antigravity test failed' };
+    } finally {
+      testingAntigravity = false;
     }
   }
 
@@ -311,6 +328,7 @@
     const defaultModels: Record<string, string> = {
       local_smart: 'local-smart',
       claude_code: 'claude-sonnet-4-6',
+      antigravity: 'flash',
       pi: store.providerModels?.pi?.current_model_id || '',
       anthropic: 'claude-sonnet-4-6',
       xai: 'grok-3-mini',
@@ -375,6 +393,10 @@
     }
     return Array.from(map.entries());
   });
+  const antigravityLiveModels = $derived(store.providerModels?.antigravity?.models ?? []);
+  const antigravityGroupedModels = $derived(
+    groupModelsForProvider('antigravity', antigravityLiveModels)
+  );
   const piLiveModels = $derived(store.providerModels?.pi?.models ?? []);
   const piGroupedModels = $derived(groupModelsForProvider('pi', piLiveModels));
   const claudeLiveModels = $derived.by(() => {
@@ -392,6 +414,9 @@
   const piDefaultModelLabel = $derived(
     getDefaultEngineModelLabel('pi', store.settings, store.providerModels)
   );
+  const antigravityDefaultModelLabel = $derived(
+    getDefaultEngineModelLabel('antigravity', store.settings, store.providerModels)
+  );
   const globalProviderGroup = $derived(
     getModelsForProvider(store.settings.provider, store.providerModels)
   );
@@ -405,6 +430,9 @@
   }
 
   function currentBotEngineModel(bot: Bot): string | null {
+    if (store.isAntigravity) {
+      return (bot.antigravity_model || '').trim() || null;
+    }
     if (store.isPi) {
       return (bot.pi_model || '').trim() || null;
     }
@@ -418,11 +446,13 @@
   function currentBotQuickKey(bot: Bot): string {
     const m = currentBotEngineModel(bot);
     if (!m) return quickModelKey(null, null);
-    const prov = store.isPi
-      ? 'pi'
-      : store.settings.provider === 'anthropic'
-        ? 'anthropic'
-        : 'claude_code';
+    const prov = store.isAntigravity
+      ? 'antigravity'
+      : store.isPi
+        ? 'pi'
+        : store.settings.provider === 'anthropic'
+          ? 'anthropic'
+          : 'claude_code';
     return quickModelKey(prov, m);
   }
 
@@ -435,7 +465,10 @@
     const sep = key.indexOf('::');
     const mod = sep >= 0 ? key.slice(sep + 2) : '';
     const nextModel = mod || null;
-    if (store.isPi) {
+    if (store.isAntigravity) {
+      if (nextModel === (bot.antigravity_model ?? null)) return;
+      await store.updateBot(bot.id, { antigravity_model: nextModel });
+    } else if (store.isPi) {
       if (nextModel === (bot.pi_model ?? null)) return;
       await store.updateBot(bot.id, { pi_model: nextModel });
     } else {
@@ -742,7 +775,7 @@
               class="refresh-btn"
               disabled={store.loadingProviderModels}
               onclick={() => store.loadProviderModels(true)}
-              title="Refresh live models from Claude, Pi & Anthropic"
+              title="Refresh live models from Antigravity ACP & Anthropic"
             >
               <RefreshCw size={12} class={store.loadingProviderModels ? 'spin' : ''} />
               <span>{store.loadingProviderModels ? 'Loading models...' : 'Refresh models'}</span>
@@ -789,6 +822,16 @@
               onclick={() => store.setAgentEngine('pi')}
             >
               Pi
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={store.isAntigravity}
+              class="vis-pill"
+              class:active={store.isAntigravity}
+              onclick={() => store.setAgentEngine('antigravity')}
+            >
+              Antigravity
             </button>
           </div>
           <div class="vis-filter">
@@ -991,6 +1034,26 @@
               </div>
               <div class="ge-sub">
                 Pi CLI (RPC) · Default: {piDefaultModelLabel}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              role="radio"
+              aria-checked={store.isAntigravity}
+              class="global-engine-opt antigravity"
+              class:active={store.isAntigravity}
+              onclick={() => store.setAgentEngine('antigravity')}
+            >
+              <div class="ge-head">
+                <span class="ge-icon antigravity">✦</span>
+                <span class="ge-name">Antigravity</span>
+                {#if store.isAntigravity}
+                  <span class="ge-check"><Check size={12} strokeWidth={2.6} /></span>
+                {/if}
+              </div>
+              <div class="ge-sub">
+                Antigravity ACP (agy acp) · Default: {antigravityDefaultModelLabel}
               </div>
             </button>
           </div>
@@ -1225,6 +1288,151 @@
           </div>
         </div>
 
+        <!-- Antigravity Card -->
+        <div class="card runtime-card">
+          <div class="row runtime-header">
+            <div class="runtime-id">
+              <span class="rt-icon rt-ag">✦</span>
+              <div>
+                <div class="r-title runtime-title-flex">
+                  <span>Antigravity</span>
+                  {#if store.isAntigravity}
+                    <span class="badge-active antigravity">Active</span>
+                  {/if}
+                </div>
+                <div class="r-sub">
+                  {antigravityCheck?.detail || 'Subscription-backed local agent via agy acp (run agy acp --login)'}
+                </div>
+              </div>
+            </div>
+            {#if antigravityCheck}
+              {#if antigravityCheck.available}
+                <span class="badge-ok">
+                  {antigravityCheck.active_transport
+                    ? `Detected · ${antigravityCheck.active_transport === 'acp' ? 'ACP' : antigravityCheck.active_transport}`
+                    : 'Detected'}
+                </span>
+              {:else}
+                <span class="badge-warn">Not detected</span>
+              {/if}
+            {:else}
+              <span class="badge-muted">Checking...</span>
+            {/if}
+          </div>
+
+          <div class="row">
+            <span class="r-title">Transport mode</span>
+            <span class="r-sub">ACP — Subscription (<code>agy acp</code>)</span>
+          </div>
+
+          <div class="row">
+            <span class="r-title">CLI binary path</span>
+            <input
+              class="dark-in selectable"
+              value={store.settings.antigravity_cli_path}
+              onchange={(e) => store.updateSettings({ antigravity_cli_path: e.currentTarget.value })}
+              placeholder="agy"
+            />
+          </div>
+
+          <div class="row">
+            <span class="r-title">Default working directory</span>
+            <input
+              class="dark-in selectable"
+              value={store.settings.antigravity_working_dir}
+              onchange={(e) => store.updateSettings({ antigravity_working_dir: e.currentTarget.value })}
+              placeholder="/path/to/repo (optional)"
+            />
+          </div>
+
+          <div class="row">
+            <span class="r-title">Permission mode</span>
+            <select
+              class="dark-sel"
+              value={store.settings.antigravity_permission_mode}
+              onchange={(e) => store.updateSettings({ antigravity_permission_mode: e.currentTarget.value })}
+            >
+              <option value="default">Default</option>
+              <option value="accept-edits">Accept Edits</option>
+              <option value="auto">Auto</option>
+              <option value="plan">Plan</option>
+              <option value="bypass">Bypass All Permissions</option>
+            </select>
+          </div>
+
+          <div class="row">
+            <div>
+              <div class="r-title">Thread execution mode</div>
+              <div class="r-sub">Default mode for new top-level threads when Antigravity is active</div>
+            </div>
+            <select
+              class="dark-sel"
+              value={store.settings.antigravity_thread_mode}
+              onchange={(e) => store.updateSettings({ antigravity_thread_mode: e.currentTarget.value })}
+            >
+              <option value="orchestrated">Multi-bot Orchestrated (matches Claude)</option>
+              <option value="acp_swarm">Native ACP Swarm</option>
+            </select>
+          </div>
+
+          <div class="row">
+            <div>
+              <div class="r-title">Default Antigravity model</div>
+              <div class="r-sub">
+                {#if store.loadingProviderModels}
+                  Fetching live models from Antigravity ACP...
+                {:else if antigravityLiveModels.length > 0}
+                  Default model for bots &amp; swarm sessions ({antigravityLiveModels.length} live ACP models)
+                {:else}
+                  Default model for bots &amp; swarm sessions · run `agy acp --login` and click Refresh
+                {/if}
+              </div>
+            </div>
+            <select
+              class="dark-sel"
+              value={store.settings.antigravity_model}
+              onchange={(e) => store.updateSettings({ antigravity_model: e.currentTarget.value })}
+            >
+              {#if store.settings.antigravity_model && !antigravityLiveModels.some((m) => m.id === store.settings.antigravity_model)}
+                <option value={store.settings.antigravity_model}>
+                  {store.settings.antigravity_model}
+                </option>
+              {/if}
+              {#if antigravityGroupedModels}
+                {#each antigravityGroupedModels as grp (grp.label)}
+                  <optgroup label={grp.label}>
+                    {#each grp.models as m (m.id)}
+                      <option value={m.id}>{m.name}</option>
+                    {/each}
+                  </optgroup>
+                {/each}
+              {:else if antigravityLiveModels.length > 0}
+                {#each antigravityLiveModels as m (m.id)}
+                  <option value={m.id}>{m.name}</option>
+                {/each}
+              {:else}
+                <option value="">ACP Default</option>
+              {/if}
+            </select>
+          </div>
+
+          <div class="row">
+            <span
+              class="r-sub test-msg"
+              class:test-ok={antigravityTestResult?.ok === true}
+              class:test-err={antigravityTestResult?.ok === false}
+            >
+              {antigravityTestResult?.message ||
+                (antigravityCheck?.active_transport
+                  ? `Active transport: ${antigravityCheck.active_transport}`
+                  : 'Verify Antigravity runtime connectivity')}
+            </span>
+            <button class="pill-btn" disabled={testingAntigravity} onclick={runAntigravityTest}>
+              {testingAntigravity ? 'Testing...' : 'Test Antigravity'}
+            </button>
+          </div>
+        </div>
+
         <div class="sec-lbl">Default Inference Provider</div>
         <div class="card form-card">
           <div class="row">
@@ -1440,6 +1648,17 @@
               </div>
               <span class={claudeCheck.available ? 'badge-ok' : 'badge-warn'}>
                 {claudeCheck.available ? 'Available' : 'Unavailable'}
+              </span>
+            </div>
+          {/if}
+          {#if antigravityCheck}
+            <div class="row">
+              <div>
+                <div class="r-title">Antigravity Runtime</div>
+                <div class="r-sub">{antigravityCheck.detail || 'Local agent integration'}</div>
+              </div>
+              <span class={antigravityCheck.available ? 'badge-ok' : 'badge-warn'}>
+                {antigravityCheck.available ? 'Available' : 'Unavailable'}
               </span>
             </div>
           {/if}
@@ -1923,6 +2142,12 @@
     border: 1px solid rgba(16, 185, 129, 0.4);
   }
 
+  .badge-active.antigravity {
+    background: rgba(99, 102, 241, 0.2);
+    color: #c7d2fe;
+    border: 1px solid rgba(129, 140, 248, 0.4);
+  }
+
   .engine-choice-card {
     padding: 14px 16px;
     display: flex;
@@ -1939,7 +2164,7 @@
 
   .global-engine-grid {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(3, 1fr);
     gap: 10px;
   }
 
@@ -1972,6 +2197,12 @@
     box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.26);
   }
 
+  .global-engine-opt.antigravity.active {
+    border-color: rgba(129, 140, 248, 0.7);
+    background: rgba(99, 102, 241, 0.12);
+    box-shadow: 0 0 0 1px rgba(129, 140, 248, 0.28);
+  }
+
   .ge-head {
     display: flex;
     align-items: center;
@@ -1998,6 +2229,11 @@
     background: rgba(16, 185, 129, 0.22);
     color: #6ee7b7;
     font-weight: 700;
+  }
+
+  .ge-icon.antigravity {
+    background: rgba(99, 102, 241, 0.22);
+    color: #c7d2fe;
   }
 
   .ge-name {
@@ -2168,6 +2404,11 @@
     color: #2dd4bf;
   }
 
+  .mini-tag.model-tag.kind-agy {
+    background: rgba(24, 132, 252, 0.16);
+    color: #60a5fa;
+  }
+
   .mini-tag.model-tag.kind-pi {
     background: rgba(16, 185, 129, 0.18);
     color: #34d399;
@@ -2295,6 +2536,11 @@
 
   .rt-claude {
     background: #d97757;
+    color: #ffffff;
+  }
+
+  .rt-ag {
+    background: #4285f4;
     color: #ffffff;
   }
 

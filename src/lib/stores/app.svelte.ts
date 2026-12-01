@@ -15,6 +15,7 @@ import type {
   LibraryResponse,
   MacAppStatus,
   Message,
+  PendingAcpPermission,
   Project,
   Routine,
   Skill,
@@ -36,6 +37,7 @@ export interface CreateBotExtras {
   model?: string | null;
   working_dir?: string | null;
   claude_model?: string | null;
+  antigravity_model?: string | null;
   pi_model?: string | null;
 }
 
@@ -179,6 +181,14 @@ export class AppStore {
     claude_cli_path: 'claude',
     claude_working_dir: '',
     claude_permission_mode: 'default',
+    antigravity_mode: 'acp',
+    antigravity_cli_path: 'agy',
+    antigravity_address: '',
+    antigravity_token: '',
+    antigravity_model: 'flash',
+    antigravity_working_dir: '',
+    antigravity_permission_mode: 'default',
+    antigravity_thread_mode: 'orchestrated',
     pi_cli_path: 'pi',
     pi_model: '',
     pi_thinking_level: '',
@@ -196,6 +206,7 @@ export class AppStore {
   threadThinkingBots = $state<Record<string, ThreadThinkingBot | null>>({});
   threadWorkingBots = $state<Record<string, WorkingBot[]>>({});
   threadStreamingTexts = $state<Record<string, string>>({});
+  pendingAcpPermissions = $state<Record<string, PendingAcpPermission[]>>({});
   private abortControllers = new Map<string, AbortController>();
 
   happyBotId = $state<string | null>(null);
@@ -1142,6 +1153,7 @@ export class AppStore {
       model: bot.model,
       working_dir: bot.working_dir,
       claude_model: bot.claude_model ?? null,
+      antigravity_model: bot.antigravity_model ?? null,
       pi_model: bot.pi_model ?? null,
       is_private: bot.is_private,
       section: bot.section
@@ -1659,6 +1671,25 @@ export class AppStore {
     }
   }
 
+  private clearPendingAcpPermissions(threadId: string) {
+    if (threadId in this.pendingAcpPermissions) {
+      const next = { ...this.pendingAcpPermissions };
+      delete next[threadId];
+      this.pendingAcpPermissions = next;
+    }
+  }
+
+  private removePendingAcpPermission(threadId: string, requestId: string) {
+    const existing = this.pendingAcpPermissions[threadId];
+    if (!existing) return;
+    const remaining = existing.filter((p) => p.request_id !== requestId);
+    if (remaining.length > 0) {
+      this.pendingAcpPermissions = { ...this.pendingAcpPermissions, [threadId]: remaining };
+    } else {
+      this.clearPendingAcpPermissions(threadId);
+    }
+  }
+
   async createThread(body: {
     title: string;
     slug?: string;
@@ -1669,7 +1700,7 @@ export class AppStore {
     created_by_bot_id?: string | null;
     origin_message_id?: string | null;
     initial_message?: string;
-    execution_mode?: 'orchestrated';
+    execution_mode?: 'orchestrated' | 'acp_swarm';
     acp_working_dir?: string | null;
   }) {
     const { initial_message, ...createPayload } = body;
@@ -1684,6 +1715,40 @@ export class AppStore {
       void this.sendThreadMessage(kickoffPrompt);
     }
     return created;
+  }
+
+  async respondAcpPermission(
+    threadId: string,
+    requestId: string,
+    outcome: 'selected' | 'cancelled',
+    optionId?: string | null
+  ) {
+    try {
+      await api.respondAcpPermission(threadId, {
+        request_id: requestId,
+        outcome,
+        option_id: optionId ?? null
+      });
+      this.removePendingAcpPermission(threadId, requestId);
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to respond to permission request');
+      throw e;
+    }
+  }
+
+  async cancelAcpTurn(threadId: string) {
+    try {
+      const res = await api.cancelAcpTurn(threadId);
+      if (res.cancelled) {
+        this.showToast('Stopping swarm…');
+      } else {
+        this.stopStreaming(threadId);
+      }
+      return res;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to stop swarm');
+      throw e;
+    }
   }
 
   async updateThread(id: string, patch: Record<string, unknown>) {
@@ -1837,21 +1902,28 @@ export class AppStore {
                 bot_provider: ev.bot_provider ?? null
               }
             };
-            this.threadWorkingBots = {
-              ...this.threadWorkingBots,
-              [thread.id]: [
-                {
-                  id: ev.bot_id,
-                  bot_id: ev.bot_id,
-                  name: ev.bot_name,
-                  shape: ev.bot_shape,
-                  color: ev.bot_color,
-                  provider: ev.bot_provider ?? null,
-                  status: 'working',
-                  activity: null
-                }
-              ]
-            };
+            const isSwarm =
+              this.isAntigravity &&
+              thread.execution_mode === 'acp_swarm' &&
+              !thread.parent_thread_id &&
+              !thread.decision_id;
+            if (!isSwarm || (this.threadWorkingBots[thread.id]?.length ?? 0) === 0) {
+              this.threadWorkingBots = {
+                ...this.threadWorkingBots,
+                [thread.id]: [
+                  {
+                    id: ev.bot_id,
+                    bot_id: ev.bot_id,
+                    name: ev.bot_name,
+                    shape: ev.bot_shape,
+                    color: ev.bot_color,
+                    provider: ev.bot_provider ?? null,
+                    status: 'working',
+                    activity: null
+                  }
+                ]
+              };
+            }
             this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
           } else if (ev.type === 'bot_delta') {
             this.threadStreamingTexts = {
@@ -1859,7 +1931,14 @@ export class AppStore {
               [thread.id]: (this.threadStreamingTexts[thread.id] ?? '') + (ev.text || '')
             };
           } else if (ev.type === 'bot_done') {
-            this.threadThinkingBots = { ...this.threadThinkingBots, [thread.id]: null };
+            const isSwarm =
+              this.isAntigravity &&
+              thread.execution_mode === 'acp_swarm' &&
+              !thread.parent_thread_id &&
+              !thread.decision_id;
+            if (!isSwarm) {
+              this.threadThinkingBots = { ...this.threadThinkingBots, [thread.id]: null };
+            }
             this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
             if (isViewing && ev.message) {
               this.threadMessages = [...this.threadMessages, ev.message];
@@ -1870,14 +1949,45 @@ export class AppStore {
             if (ev.message?.sender_bot_id) {
               this.triggerHappyEyes(ev.message.sender_bot_id);
             }
+          } else if (ev.type === 'acp_session_ready') {
+            const targetThreadId = ev.thread_id || thread.id;
+            const sessionId = ev.session_id ?? ev.acp_session_id ?? null;
+            if (sessionId) {
+              this.threads = this.threads.map((t) =>
+                t.id === targetThreadId ? { ...t, acp_session_id: sessionId } : t
+              );
+            }
+          } else if (ev.type === 'permission_request') {
+            const targetThreadId = ev.thread_id || thread.id;
+            const existing = this.pendingAcpPermissions[targetThreadId] ?? [];
+            if (ev.request_id && !existing.some((p) => p.request_id === ev.request_id)) {
+              const perm: PendingAcpPermission = {
+                request_id: ev.request_id,
+                thread_id: targetThreadId,
+                tool_title: ev.tool_title || 'Tool approval required',
+                tool_kind: ev.tool_kind ?? null,
+                options: Array.isArray(ev.options) ? ev.options : []
+              };
+              this.pendingAcpPermissions = {
+                ...this.pendingAcpPermissions,
+                [targetThreadId]: [...existing, perm]
+              };
+            }
+          } else if (ev.type === 'permission_resolved') {
+            const targetThreadId = ev.thread_id || thread.id;
+            if (ev.request_id) {
+              this.removePendingAcpPermission(targetThreadId, ev.request_id);
+            }
           } else if (ev.type === 'stream_complete') {
             this.clearThreadStreamState(thread.id);
+            this.clearPendingAcpPermissions(thread.id);
             if (ev.thread) {
               this.patchThreadInList(ev.thread);
             }
             api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
           } else if (ev.type === 'error') {
             this.clearThreadStreamState(thread.id);
+            this.clearPendingAcpPermissions(thread.id);
             restoreOptimistic();
             this.showToast(`Error: ${ev.error}`);
           }
@@ -1886,6 +1996,7 @@ export class AppStore {
       );
     } catch (e: any) {
       this.clearThreadStreamState(thread.id);
+      this.clearPendingAcpPermissions(thread.id);
       if (e?.name !== 'AbortError') {
         restoreOptimistic();
         this.showToast(e?.message || 'Failed to send thread message');
@@ -1895,6 +2006,7 @@ export class AppStore {
         this.abortControllers.delete(streamKey);
       }
       this.clearThreadStreamState(thread.id);
+      this.clearPendingAcpPermissions(thread.id);
     }
   }
 
@@ -3110,7 +3222,10 @@ export class AppStore {
     const participantIds: string[] = [];
     if (this.chiefOfStaffBot) participantIds.push(this.chiefOfStaffBot.id);
     for (const b of this.bots) {
-      if (b.provider === 'claude_code' && !participantIds.includes(b.id)) {
+      if (
+        (b.provider === 'claude_code' || b.provider === 'antigravity') &&
+        !participantIds.includes(b.id)
+      ) {
         participantIds.push(b.id);
       }
     }
@@ -3129,8 +3244,13 @@ export class AppStore {
   }
 
   get agentEngine(): AgentEngine {
+    if (this.settings.agent_engine === 'antigravity') return 'antigravity';
     if (this.settings.agent_engine === 'pi') return 'pi';
     return 'claude';
+  }
+
+  get isAntigravity(): boolean {
+    return this.agentEngine === 'antigravity';
   }
 
   get isPi(): boolean {
@@ -3144,7 +3264,13 @@ export class AppStore {
       this.showToast('Backend is out of date — restart the app to enable global engine switching');
       return;
     }
-    this.showToast(engine === 'pi' ? 'Switched globally to Pi' : 'Switched globally to Claude');
+    this.showToast(
+      engine === 'antigravity'
+        ? 'Switched globally to Antigravity'
+        : engine === 'pi'
+          ? 'Switched globally to Pi'
+          : 'Switched globally to Claude'
+    );
   }
 
   async updateSettings(patch: Partial<AppSettings>) {

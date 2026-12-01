@@ -13,7 +13,7 @@ export type BotShape =
   | 'star'
   | 'hexagon';
 
-export type AgentEngine = 'claude' | 'pi';
+export type AgentEngine = 'claude' | 'pi' | 'antigravity';
 
 export interface Bot {
   id: string;
@@ -27,6 +27,7 @@ export interface Bot {
   model: string | null;
   working_dir: string | null;
   claude_model?: string | null;
+  antigravity_model?: string | null;
   pi_model?: string | null;
   is_private: boolean;
   pinned: boolean;
@@ -258,6 +259,14 @@ export interface AppSettings {
   claude_cli_path: string;
   claude_working_dir: string;
   claude_permission_mode: string;
+  antigravity_mode: string;
+  antigravity_cli_path: string;
+  antigravity_address: string;
+  antigravity_token: string;
+  antigravity_model: string;
+  antigravity_working_dir: string;
+  antigravity_permission_mode: string;
+  antigravity_thread_mode: 'orchestrated' | 'acp_swarm' | string;
   pi_cli_path: string;
   pi_model: string;
   pi_thinking_level: string;
@@ -280,6 +289,7 @@ export interface IntegrationCheck {
 export interface IntegrationsStatusResponse {
   claude_code: IntegrationCheck;
   anthropic: IntegrationCheck;
+  antigravity: IntegrationCheck;
   pi: IntegrationCheck;
 }
 
@@ -350,13 +360,28 @@ export interface ThreadDecision {
   resolved_at: string | null;
 }
 
+export interface AcpPermissionOption {
+  option_id: string;
+  name: string;
+  kind: string;
+}
+
+export interface PendingAcpPermission {
+  request_id: string;
+  thread_id: string;
+  tool_title: string;
+  tool_kind?: string | null;
+  options: AcpPermissionOption[];
+}
+
 export interface Thread {
   id: string;
   title: string;
   slug: string;
   topic: string;
   status: 'active' | 'resolved' | 'archived' | string;
-  execution_mode?: 'orchestrated' | string;
+  execution_mode?: 'orchestrated' | 'acp_swarm' | string;
+  acp_session_id?: string | null;
   acp_working_dir?: string | null;
   projects?: Project[];
   created_by_bot_id: string | null;
@@ -476,6 +501,7 @@ export interface ProviderModelsGroup {
 }
 
 export interface IntegrationsModelsResponse {
+  antigravity: ProviderModelsGroup;
   anthropic: ProviderModelsGroup;
   claude_code: ProviderModelsGroup;
   pi: ProviderModelsGroup;

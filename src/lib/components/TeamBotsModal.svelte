@@ -811,6 +811,11 @@
     color: #2dd4bf;
   }
 
+  .badge.model.kind-agy {
+    background: rgba(24, 132, 252, 0.16);
+    color: #60a5fa;
+  }
+
   .badge.model.kind-pi {
     background: rgba(16, 185, 129, 0.16);
     color: #34d399;

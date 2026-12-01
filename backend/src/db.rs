@@ -480,6 +480,7 @@ impl Database {
         ensure_column(&conn, "bots", "model", "TEXT")?;
         ensure_column(&conn, "bots", "working_dir", "TEXT")?;
         ensure_column(&conn, "bots", "claude_model", "TEXT")?;
+        ensure_column(&conn, "bots", "antigravity_model", "TEXT")?;
         ensure_column(&conn, "bots", "pi_model", "TEXT")?;
         ensure_column(&conn, "messages", "thread_ref_json", "TEXT")?;
         ensure_column(&conn, "connectors", "credentials", "TEXT")?;
@@ -492,7 +493,14 @@ impl Database {
             "execution_mode",
             "TEXT NOT NULL DEFAULT 'orchestrated'",
         )?;
+        ensure_column(&conn, "threads", "acp_session_id", "TEXT")?;
         ensure_column(&conn, "threads", "acp_working_dir", "TEXT")?;
+        ensure_column(
+            &conn,
+            "threads",
+            "acp_board_last_seq",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         conn.execute_batch(
             "
             CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id, last_message_at DESC);
@@ -802,6 +810,12 @@ impl Database {
         conn.execute(
             "INSERT OR IGNORE INTO connectors (id, bot_id, app_id, name, subtitle, category, icon_key, connected)
              VALUES ('conn-claude-code', NULL, 'claude-code', 'Claude Code', 'Local engineering CLI agent', 'AI Agents', 'claude', 1)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR IGNORE INTO connectors (id, bot_id, app_id, name, subtitle, category, icon_key, connected)
+             VALUES ('conn-antigravity', NULL, 'antigravity', 'Antigravity', 'Autonomous research & workspace agent', 'AI Agents', 'antigravity', 1)",
             [],
         )
         .map_err(|e| e.to_string())?;
@@ -1339,7 +1353,8 @@ impl Database {
             model: r.get(21)?,
             working_dir: r.get(22)?,
             claude_model: r.get(23)?,
-            pi_model: r.get(24)?,
+            antigravity_model: r.get(24)?,
+            pi_model: r.get(25)?,
         })
     }
 
@@ -1347,22 +1362,13 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT OR IGNORE INTO connectors (id, bot_id, app_id, name, subtitle, category, icon_key, connected)
+             VALUES ('conn-antigravity', NULL, 'antigravity', 'Antigravity', 'Autonomous research & workspace agent', 'AI Agents', 'antigravity', 1)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR IGNORE INTO connectors (id, bot_id, app_id, name, subtitle, category, icon_key, connected)
              VALUES ('conn-pi', NULL, 'pi', 'Pi', 'Multi-provider coding agent CLI (RPC)', 'AI Agents', 'pi', 1)",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "DELETE FROM connectors WHERE id = 'conn-antigravity' OR app_id = 'antigravity'",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE bots SET provider = NULL WHERE provider = 'antigravity'",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE threads SET execution_mode = 'orchestrated' WHERE execution_mode = 'acp_swarm'",
             [],
         )
         .map_err(|e| e.to_string())?;
@@ -1379,14 +1385,14 @@ impl Database {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, claude_model, pi_model
+                    role, provider, model, working_dir, claude_model, antigravity_model, pi_model
              FROM bots
              ORDER BY pinned DESC, last_message_at DESC"
         } else {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, claude_model, pi_model
+                    role, provider, model, working_dir, claude_model, antigravity_model, pi_model
              FROM bots
              WHERE hidden = 0
              ORDER BY pinned DESC, last_message_at DESC"
@@ -1410,7 +1416,7 @@ impl Database {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, claude_model, pi_model
+                    role, provider, model, working_dir, claude_model, antigravity_model, pi_model
              FROM bots WHERE id = ?1",
             params![id],
             Self::row_to_bot,
@@ -1433,9 +1439,9 @@ impl Database {
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.execute(
-                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir, claude_model, pi_model)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                params![id, name, req.shape, req.color, req.description, req.system_prompt, now, role, req.provider, req.model, req.working_dir, req.claude_model, req.pi_model],
+                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir, claude_model, antigravity_model, pi_model)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                params![id, name, req.shape, req.color, req.description, req.system_prompt, now, role, req.provider, req.model, req.working_dir, req.claude_model, req.antigravity_model, req.pi_model],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1467,6 +1473,7 @@ impl Database {
         let model = req.model.unwrap_or(existing.model);
         let working_dir = req.working_dir.unwrap_or(existing.working_dir);
         let claude_model = req.claude_model.unwrap_or(existing.claude_model);
+        let antigravity_model = req.antigravity_model.unwrap_or(existing.antigravity_model);
         let pi_model = req.pi_model.unwrap_or(existing.pi_model);
 
         {
@@ -1475,8 +1482,8 @@ impl Database {
                 "UPDATE bots SET name=?1, shape=?2, color=?3, description=?4, system_prompt=?5,
                  is_private=?6, pinned=?7, section=?8, hidden=?9, unread_count=?10,
                  voice=?11, voice_speed=?12, language=?13, computer_status=?14, updated_at=?15,
-                 role=?16, provider=?17, model=?18, working_dir=?19, claude_model=?20, pi_model=?21
-                 WHERE id=?22",
+                 role=?16, provider=?17, model=?18, working_dir=?19, claude_model=?20, antigravity_model=?21, pi_model=?22
+                 WHERE id=?23",
                 params![
                     name,
                     shape,
@@ -1498,6 +1505,7 @@ impl Database {
                     model,
                     working_dir,
                     claude_model,
+                    antigravity_model,
                     pi_model,
                     id
                 ],
@@ -2534,13 +2542,11 @@ impl Database {
         };
 
         settings.agent_engine = normalize_agent_engine(&settings.agent_engine);
-        if settings.provider == "antigravity" {
-            settings.provider = if settings.agent_engine == "pi" {
-                "pi".to_string()
-            } else {
-                "claude_code".to_string()
-            };
-        }
+        settings.antigravity_mode = "acp".to_string();
+        settings.antigravity_permission_mode =
+            normalize_antigravity_permission_mode(&settings.antigravity_permission_mode);
+        settings.antigravity_thread_mode =
+            normalize_antigravity_thread_mode(&settings.antigravity_thread_mode);
         if settings.claude_model.trim().is_empty()
             && crate::integrations::is_valid_claude_model(&settings.model)
         {
@@ -2700,6 +2706,15 @@ impl Database {
                 {
                     s.model = s.claude_model.clone();
                 }
+            } else if normalized == "antigravity" {
+                if !explicit_provider
+                    && (s.provider.trim().is_empty()
+                        || s.provider == "local_smart"
+                        || s.provider == "claude_code"
+                        || s.provider == "pi")
+                {
+                    s.provider = "antigravity".to_string();
+                }
             } else if normalized == "pi" {
                 if !explicit_provider
                     && (s.provider.trim().is_empty()
@@ -2725,6 +2740,30 @@ impl Database {
         }
         if let Some(v) = req.claude_permission_mode {
             s.claude_permission_mode = v;
+        }
+        if req.antigravity_mode.is_some() {
+            s.antigravity_mode = "acp".to_string();
+        }
+        if let Some(v) = req.antigravity_cli_path {
+            s.antigravity_cli_path = v;
+        }
+        if let Some(v) = req.antigravity_address {
+            s.antigravity_address = v;
+        }
+        if let Some(v) = req.antigravity_token {
+            s.antigravity_token = v;
+        }
+        if let Some(v) = req.antigravity_model {
+            s.antigravity_model = v;
+        }
+        if let Some(v) = req.antigravity_working_dir {
+            s.antigravity_working_dir = v;
+        }
+        if let Some(v) = req.antigravity_permission_mode {
+            s.antigravity_permission_mode = normalize_antigravity_permission_mode(&v);
+        }
+        if let Some(v) = req.antigravity_thread_mode {
+            s.antigravity_thread_mode = normalize_antigravity_thread_mode(&v);
         }
         if let Some(v) = req.pi_cli_path {
             s.pi_cli_path = v;
@@ -2797,8 +2836,11 @@ impl Database {
         Ok(out)
     }
 
-    fn normalize_execution_mode(_raw: Option<&str>) -> String {
-        "orchestrated".to_string()
+    fn normalize_execution_mode(raw: Option<&str>) -> String {
+        match raw.map(str::trim) {
+            Some("acp_swarm") => "acp_swarm".to_string(),
+            _ => "orchestrated".to_string(),
+        }
     }
 
     fn row_to_thread(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
@@ -2826,7 +2868,8 @@ impl Database {
             decision_count: r.get(18)?,
             open_decision_count: r.get(19)?,
             execution_mode: Self::normalize_execution_mode(raw_mode.as_deref()),
-            acp_working_dir: r.get(21)?,
+            acp_session_id: r.get(21)?,
+            acp_working_dir: r.get(22)?,
             projects: Vec::new(),
         })
     }
@@ -2852,7 +2895,7 @@ impl Database {
                          THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                          ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                     END AS open_decision_count,
-                    t.execution_mode, t.acp_working_dir
+                    t.execution_mode, t.acp_session_id, t.acp_working_dir
              FROM threads t
              ORDER BY t.pinned DESC, t.last_message_at DESC"
         } else {
@@ -2870,7 +2913,7 @@ impl Database {
                          THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                          ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                     END AS open_decision_count,
-                    t.execution_mode, t.acp_working_dir
+                    t.execution_mode, t.acp_session_id, t.acp_working_dir
              FROM threads t
              WHERE t.parent_thread_id IS NULL
              ORDER BY t.pinned DESC, t.last_message_at DESC"
@@ -2910,7 +2953,7 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                         END AS open_decision_count,
-                        t.execution_mode, t.acp_working_dir
+                        t.execution_mode, t.acp_session_id, t.acp_working_dir
                  FROM threads t WHERE t.id = ?1",
                 params![id],
                 Self::row_to_thread,
@@ -2946,7 +2989,7 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                         END AS open_decision_count,
-                        t.execution_mode, t.acp_working_dir
+                        t.execution_mode, t.acp_session_id, t.acp_working_dir
                  FROM threads t
                  WHERE t.parent_thread_id = ?1 AND t.decision_id IS NULL
                  ORDER BY t.last_message_at DESC",
@@ -2990,7 +3033,7 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                         END AS open_decision_count,
-                        t.execution_mode, t.acp_working_dir
+                        t.execution_mode, t.acp_session_id, t.acp_working_dir
                  FROM threads t
                  WHERE t.parent_thread_id = ?1 AND t.parent_message_id = ?2 AND t.decision_id IS NULL
                  ORDER BY t.created_at ASC
@@ -3153,7 +3196,22 @@ impl Database {
             .filter(|s| !s.trim().is_empty())
             .map(orchestrator::slugify)
             .unwrap_or_else(|| orchestrator::slugify(&title));
-        let execution_mode = Self::normalize_execution_mode(req.execution_mode.as_deref());
+        let execution_mode = match req.execution_mode.as_deref() {
+            Some(raw) if req.parent_thread_id.is_none() => Self::normalize_execution_mode(Some(raw)),
+            Some(_) => "orchestrated".to_string(),
+            None => {
+                if req.parent_thread_id.is_some() {
+                    "orchestrated".to_string()
+                } else {
+                    let s = self.get_settings().unwrap_or_default();
+                    if s.agent_engine == "antigravity" && s.antigravity_thread_mode == "acp_swarm" {
+                        "acp_swarm".to_string()
+                    } else {
+                        "orchestrated".to_string()
+                    }
+                }
+            }
+        };
         let acp_working_dir = req
             .acp_working_dir
             .as_deref()
@@ -3167,8 +3225,8 @@ impl Database {
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             tx.execute(
-                "INSERT INTO threads (id, title, slug, topic, status, created_by_bot_id, origin_message_id, pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at, parent_thread_id, parent_message_id, execution_mode, acp_working_dir)
-                 VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT INTO threads (id, title, slug, topic, status, created_by_bot_id, origin_message_id, pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at, parent_thread_id, parent_message_id, execution_mode, acp_session_id, acp_working_dir)
+                 VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, NULL, ?11)",
                 params![
                     id,
                     title,
@@ -3362,6 +3420,69 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
         self.get_thread(id)
+    }
+
+    pub fn set_thread_acp_session(&self, thread_id: &str, session_id: &str) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE threads SET acp_session_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![session_id, now, thread_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_thread_swarm_board_seqs(
+        &self,
+        thread_id: &str,
+    ) -> Result<std::collections::HashSet<u64>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT metadata_json FROM thread_messages WHERE thread_id = ?1 AND metadata_json IS NOT NULL",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![thread_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut seqs = std::collections::HashSet::new();
+        for row in rows {
+            let raw = row.map_err(|e| e.to_string())?;
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(seq) = val.get("swarm_board_seq").and_then(|v| v.as_u64()) {
+                    seqs.insert(seq);
+                }
+            }
+        }
+        Ok(seqs)
+    }
+
+    pub fn get_thread_acp_board_last_seq(&self, thread_id: &str) -> Result<u64, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let val: Option<i64> = conn
+            .query_row(
+                "SELECT COALESCE(acp_board_last_seq, 0) FROM threads WHERE id = ?1",
+                params![thread_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(val.unwrap_or(0).max(0) as u64)
+    }
+
+    pub fn set_thread_acp_board_last_seq(
+        &self,
+        thread_id: &str,
+        last_seq: u64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE threads SET acp_board_last_seq = MAX(COALESCE(acp_board_last_seq, 0), ?1) WHERE id = ?2",
+            params![last_seq as i64, thread_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn delete_thread(&self, id: &str) -> Result<bool, String> {
@@ -4970,7 +5091,7 @@ impl Database {
                 "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                         section, hidden, unread_count, voice, voice_speed, language, computer_status,
                         last_message_preview, last_message_at, created_at, updated_at,
-                        role, provider, model, working_dir, claude_model, pi_model
+                        role, provider, model, working_dir, claude_model, antigravity_model, pi_model
                  FROM bots
                  WHERE updated_at > ?1
                  ORDER BY pinned DESC, last_message_at DESC",
@@ -4998,7 +5119,7 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                         END AS open_decision_count,
-                        t.execution_mode, t.acp_working_dir
+                        t.execution_mode, t.acp_session_id, t.acp_working_dir
                  FROM threads t
                  WHERE t.updated_at > ?1
                  ORDER BY t.pinned DESC, t.last_message_at DESC",
@@ -6035,6 +6156,7 @@ mod tests {
                 model: Some("claude-sonnet-4-6".into()),
                 working_dir: Some("/tmp".into()),
                 claude_model: None,
+                antigravity_model: None,
                 pi_model: None,
             })
             .unwrap();
@@ -6108,6 +6230,8 @@ mod tests {
         // Old v1 settings JSON must deserialize cleanly with new defaults
         let settings = db.get_settings().unwrap();
         assert_eq!(settings.claude_cli_path, "claude");
+        assert_eq!(settings.antigravity_mode, "acp");
+        assert_eq!(settings.antigravity_cli_path, "agy");
     }
 
     #[test]
@@ -6399,6 +6523,7 @@ mod tests {
                 model: None,
                 working_dir: None,
                 claude_model: None,
+                antigravity_model: None,
                 pi_model: None,
             })
             .unwrap();
@@ -7230,14 +7355,14 @@ mod tests {
     }
 
     #[test]
-    fn test_thread_execution_mode_and_decision_dedup() {
+    fn test_acp_swarm_thread_fields_and_board_seqs() {
         let db = Database::open_in_memory().unwrap();
 
         let acp_thread = db
             .create_thread(CreateThreadReq {
-                title: "Sprint Thread".into(),
+                title: "Swarm Sprint".into(),
                 slug: None,
-                topic: Some("Run sprint".into()),
+                topic: Some("Run native swarm".into()),
                 participant_ids: vec!["bot-builder".into()],
                 team_ids: vec![],
                 project_ids: vec![],
@@ -7250,9 +7375,13 @@ mod tests {
                 acp_working_dir: Some("/tmp/my-repo".into()),
             })
             .unwrap();
-        // Legacy acp_swarm execution_mode normalizes to "orchestrated"
-        assert_eq!(acp_thread.execution_mode, "orchestrated");
+        assert_eq!(acp_thread.execution_mode, "acp_swarm");
+        assert_eq!(acp_thread.acp_session_id, None);
         assert_eq!(acp_thread.acp_working_dir.as_deref(), Some("/tmp/my-repo"));
+
+        db.set_thread_acp_session(&acp_thread.id, "sess-abc-123").unwrap();
+        let reloaded = db.get_thread(&acp_thread.id).unwrap().unwrap();
+        assert_eq!(reloaded.acp_session_id.as_deref(), Some("sess-abc-123"));
 
         // Unknown execution_mode normalizes to "orchestrated"
         let normalized = db
@@ -7274,6 +7403,72 @@ mod tests {
             .unwrap();
         assert_eq!(normalized.execution_mode, "orchestrated");
         assert_eq!(normalized.acp_working_dir, None);
+
+        // Board seq deduplication helper
+        db.insert_thread_message(
+            &acp_thread.id,
+            "bot",
+            Some("bot-builder".into()),
+            "Builder",
+            None,
+            None,
+            None,
+            "Swarm update 1",
+            None,
+            vec![],
+            vec![],
+            Some(serde_json::json!({ "swarm_board_seq": 4 })),
+            false,
+        )
+        .unwrap();
+        db.insert_thread_message(
+            &acp_thread.id,
+            "bot",
+            Some("bot-builder".into()),
+            "Builder",
+            None,
+            None,
+            None,
+            "Swarm update 2",
+            None,
+            vec![],
+            vec![],
+            Some(serde_json::json!({ "swarm_board_seq": 9, "extra": true })),
+            false,
+        )
+        .unwrap();
+        db.insert_thread_message(
+            &acp_thread.id,
+            "system",
+            None,
+            "System",
+            None,
+            None,
+            None,
+            "Non-board metadata",
+            None,
+            vec![],
+            vec![],
+            Some(serde_json::json!({ "kind": "info" })),
+            false,
+        )
+        .unwrap();
+
+        let seqs = db.list_thread_swarm_board_seqs(&acp_thread.id).unwrap();
+        assert_eq!(seqs.len(), 2);
+        assert!(seqs.contains(&4));
+        assert!(seqs.contains(&9));
+
+        // Monotonic acp_board_last_seq tracking
+        assert_eq!(db.get_thread_acp_board_last_seq(&acp_thread.id).unwrap(), 0);
+        db.set_thread_acp_board_last_seq(&acp_thread.id, 12).unwrap();
+        assert_eq!(db.get_thread_acp_board_last_seq(&acp_thread.id).unwrap(), 12);
+        db.set_thread_acp_board_last_seq(&acp_thread.id, 7).unwrap();
+        assert_eq!(
+            db.get_thread_acp_board_last_seq(&acp_thread.id).unwrap(),
+            12,
+            "acp_board_last_seq should be monotonic"
+        );
 
         // Thread-level decision deduplication
         let extracted = vec![
@@ -7416,6 +7611,7 @@ mod tests {
                 model: None,
                 working_dir: None,
                 claude_model: None,
+                antigravity_model: None,
                 pi_model: None,
             })
             .unwrap();
@@ -7495,18 +7691,94 @@ mod tests {
         let s0 = db.get_settings().unwrap();
         assert_eq!(s0.agent_engine, "claude");
         assert_eq!(s0.claude_model, "sonnet");
+        assert_eq!(s0.antigravity_model, "flash");
 
-        // Legacy AGY engine alias normalizes to claude
+        // Switching to antigravity normalizes aliases and defaults new threads to orchestrated (Claude parity)
         let s1 = db
             .patch_settings(PatchSettingsReq {
                 agent_engine: Some("AGY".into()),
+                antigravity_model: Some("gemini-4-neon-high".into()),
+                antigravity_working_dir: Some("/tmp/agy-ws".into()),
+                antigravity_permission_mode: Some("acceptEdits".into()),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(s1.agent_engine, "claude");
-        assert_eq!(s1.provider, "claude_code");
+        assert_eq!(s1.agent_engine, "antigravity");
+        assert_eq!(s1.provider, "antigravity");
+        assert_eq!(s1.antigravity_mode, "acp");
+        assert_eq!(s1.antigravity_model, "gemini-4-neon-high");
+        assert_eq!(s1.antigravity_working_dir, "/tmp/agy-ws");
+        assert_eq!(s1.antigravity_permission_mode, "accept-edits");
+        assert_eq!(s1.antigravity_thread_mode, "orchestrated");
 
-        // Switching to claude promotes local_smart -> claude_code and syncs claude_model
+        let t_agy_orch = db
+            .create_thread(CreateThreadReq {
+                title: "Global Agy Orchestrated Thread".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        assert_eq!(t_agy_orch.execution_mode, "orchestrated");
+
+        // Opting into antigravity_thread_mode = acp_swarm defaults top-level threads to acp_swarm,
+        // while side threads always remain orchestrated
+        let s1_swarm = db
+            .patch_settings(PatchSettingsReq {
+                antigravity_thread_mode: Some("acp_swarm".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(s1_swarm.antigravity_thread_mode, "acp_swarm");
+
+        let t_agy = db
+            .create_thread(CreateThreadReq {
+                title: "Global Agy Swarm Thread".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        assert_eq!(t_agy.execution_mode, "acp_swarm");
+
+        let t_agy_side = db
+            .create_thread(CreateThreadReq {
+                title: "Side Thread".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: Some(t_agy.id.clone()),
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        assert_eq!(t_agy_side.execution_mode, "orchestrated");
+
+        // Switching back to claude promotes local_smart -> claude_code and syncs claude_model
         let s2 = db
             .patch_settings(PatchSettingsReq {
                 agent_engine: Some("claude".into()),
@@ -7573,7 +7845,7 @@ mod tests {
             .unwrap();
         assert_eq!(t_pi.execution_mode, "orchestrated");
 
-        // Bots persist independent claude_model and pi_model overrides
+        // Bots persist independent claude_model, antigravity_model, and pi_model overrides
         let bot = db
             .create_bot(CreateBotReq {
                 name: "Dual Model Bot".into(),
@@ -7586,10 +7858,12 @@ mod tests {
                 model: None,
                 working_dir: None,
                 claude_model: Some("opus".into()),
+                antigravity_model: Some("gemini-4-neon-high".into()),
                 pi_model: Some("openai-codex/gpt-5.5".into()),
             })
             .unwrap();
         assert_eq!(bot.claude_model.as_deref(), Some("opus"));
+        assert_eq!(bot.antigravity_model.as_deref(), Some("gemini-4-neon-high"));
         assert_eq!(bot.pi_model.as_deref(), Some("openai-codex/gpt-5.5"));
 
         let updated = db
@@ -7597,6 +7871,7 @@ mod tests {
                 &bot.id,
                 UpdateBotReq {
                     claude_model: Some(None),
+                    antigravity_model: Some(Some("pro".into())),
                     pi_model: Some(None),
                     ..Default::default()
                 },
@@ -7604,6 +7879,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(updated.claude_model, None);
+        assert_eq!(updated.antigravity_model.as_deref(), Some("pro"));
         assert_eq!(updated.pi_model, None);
     }
 }
