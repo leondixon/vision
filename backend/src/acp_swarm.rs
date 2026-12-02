@@ -333,6 +333,18 @@ fn resolve_thread_cwd(
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+fn is_tech_lead_bot(bot: &Bot) -> bool {
+    bot.id == "bot-tech-lead"
+        || bot.id == "bot-antigravity"
+        || crate::orchestrator::slugify(&bot.name) == "tech-lead"
+}
+
+fn is_builder_bot(bot: &Bot) -> bool {
+    bot.id == "bot-builder"
+        || bot.id == "bot-claude-code"
+        || crate::orchestrator::slugify(&bot.name) == "builder"
+}
+
 pub(crate) fn resolve_antigravity_model_for_bot(bot: &Bot, settings: &AppSettings) -> String {
     if let Some(m) = bot
         .antigravity_model
@@ -341,6 +353,12 @@ pub(crate) fn resolve_antigravity_model_for_bot(bot: &Bot, settings: &AppSetting
         .filter(|s| !s.is_empty())
     {
         return m.to_string();
+    }
+    if is_tech_lead_bot(bot) {
+        return "pro".to_string();
+    }
+    if is_builder_bot(bot) {
+        return "flash".to_string();
     }
     let global = settings.antigravity_model.trim();
     if !global.is_empty() {
@@ -414,6 +432,7 @@ fn match_acp_available_model(session_resp: &Value, desired: &str) -> Option<Stri
     Some(matched)
 }
 
+#[cfg(test)]
 fn build_turn1_prompt(
     user_content: &str,
     synced_skills: &[(String, String, PathBuf)],
@@ -425,6 +444,7 @@ fn build_turn1_prompt(
         synced_skills,
         workspace_dir,
         projects,
+        &[],
         &HashMap::new(),
         None,
     )
@@ -435,6 +455,7 @@ fn build_turn1_prompt_with_context(
     synced_skills: &[(String, String, PathBuf)],
     workspace_dir: &Path,
     projects: &[Project],
+    participant_bots: &[Bot],
     bot_models: &HashMap<String, String>,
     prior_context: Option<&str>,
 ) -> String {
@@ -481,6 +502,40 @@ fn build_turn1_prompt_with_context(
                 prompt.push_str(&format!("\n- @{} ({})", slug, rel_path));
             }
         }
+    }
+    let tech_lead_entry = synced_skills.iter().find(|(bot_id, slug, _)| {
+        participant_bots
+            .iter()
+            .find(|b| b.id == *bot_id)
+            .map(is_tech_lead_bot)
+            .unwrap_or_else(|| slug == "tech-lead")
+    });
+    let builder_entry = synced_skills.iter().find(|(bot_id, slug, _)| {
+        participant_bots
+            .iter()
+            .find(|b| b.id == *bot_id)
+            .map(is_builder_bot)
+            .unwrap_or_else(|| slug == "builder")
+    });
+    if let (Some((tl_id, tl_slug, _)), Some((b_id, b_slug, _))) = (tech_lead_entry, builder_entry)
+    {
+        let tl_model = bot_models
+            .get(tl_id)
+            .map(String::as_str)
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or("pro");
+        let b_model = bot_models
+            .get(b_id)
+            .map(String::as_str)
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or("flash");
+        prompt.push_str(&format!(
+            "\n\nPlan-Execute Orchestration Protocol (Antigravity-style):\n\
+             - Run `@{tl_slug}` as the **Planner & Reviewer** on the stronger model (`{tl_model}`, read-only investigation, `workspace: \"inherit\"`). Have `@{tl_slug}` inspect the codebase, make architecture/API/order-of-work decisions, and post an ordered implementation & verification plan (exact files, changes, verification commands, pitfalls, and explicit `Re-plan if:` triggers) to the board.\n\
+             - Run `@{b_slug}` as the **Executor** on the faster model (`{b_model}`, `workspace: \"share\"` when editing code). Have `@{b_slug}` carry out `@{tl_slug}`'s plan strictly step-by-step without improvising, run the verification commands, and hand back to `@{tl_slug}` when all steps are done, at review checkpoints, or whenever a `Re-plan if:` condition triggers (e.g., a step fails twice or an assumption breaks).\n\
+             - Have `@{tl_slug}` review `@{b_slug}`'s diff and verification results before concluding, issuing a revised/remaining plan if needed or signing off once verified.\n\
+             - When spawning workers with `swarm add`, pass each worker's preferred model from the roster above (`{tl_model}` for `@{tl_slug}`, `{b_model}` for `@{b_slug}`)."
+        ));
     }
     prompt.push_str(
         "\n\nThe user only sees concise status updates and decisions that need their input (raw bot-to-bot chatter is hidden). Keep your final response to a crisp status update, and list any choices or questions needing user input under a `### Open Decisions` heading using `- **Title**: summary` bullets.",
@@ -1488,6 +1543,7 @@ pub async fn handle_thread_turn(
             &synced_skills,
             &cwd,
             &thread.projects,
+            &participant_bots,
             &bot_models,
             prior_context.as_deref(),
         )
@@ -2624,12 +2680,33 @@ for raw in sys.stdin:
             antigravity_model: None,
         };
 
-        assert_eq!(resolve_antigravity_model_for_bot(&bot, &settings), "flash");
+        // Tech Lead defaults to "pro" when antigravity_model is unset; Builder defaults to "flash";
+        // general specialists inherit settings.antigravity_model; explicit overrides always win.
+        assert_eq!(resolve_antigravity_model_for_bot(&bot, &settings), "pro");
         bot.antigravity_model = Some("gemini-4-neon-high".into());
         assert_eq!(
             resolve_antigravity_model_for_bot(&bot, &settings),
             "gemini-4-neon-high"
         );
+
+        let mut builder_bot = bot.clone();
+        builder_bot.id = "bot-builder".into();
+        builder_bot.name = "Builder".into();
+        builder_bot.antigravity_model = None;
+        settings.antigravity_model = "pro".into();
+        assert_eq!(resolve_antigravity_model_for_bot(&builder_bot, &settings), "flash");
+        builder_bot.antigravity_model = Some("gemini-4-neon-high".into());
+        assert_eq!(
+            resolve_antigravity_model_for_bot(&builder_bot, &settings),
+            "gemini-4-neon-high"
+        );
+
+        let mut specialist = bot.clone();
+        specialist.id = "bot-qa".into();
+        specialist.name = "QA Reviewer".into();
+        specialist.antigravity_model = None;
+        settings.antigravity_model = "flash".into();
+        assert_eq!(resolve_antigravity_model_for_bot(&specialist, &settings), "flash");
 
         let session_resp = json!({
             "jsonrpc": "2.0",
@@ -2824,5 +2901,51 @@ for raw in sys.stdin:
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].id, COORDINATOR_BOT_ID);
         assert_eq!(fallback[0].name, COORDINATOR_BOT_NAME);
+    }
+
+    #[test]
+    fn test_turn1_prompt_includes_plan_execute_protocol_for_tech_lead_and_builder() {
+        let db = Database::open_in_memory().expect("open db");
+        let bots = db.list_bots().expect("list bots");
+        let settings = AppSettings::default();
+        let cwd = env::temp_dir();
+
+        let tl = bots.iter().find(|b| b.id == "bot-tech-lead").expect("tech lead").clone();
+        let builder = bots.iter().find(|b| b.id == "bot-builder").expect("builder").clone();
+
+        let synced_both = vec![
+            (tl.id.clone(), "tech-lead".to_string(), cwd.join(".agents/skills/clankers-tech-lead/SKILL.md")),
+            (builder.id.clone(), "builder".to_string(), cwd.join(".agents/skills/clankers-builder/SKILL.md")),
+        ];
+        let mut bot_models = HashMap::new();
+        bot_models.insert(tl.id.clone(), resolve_antigravity_model_for_bot(&tl, &settings));
+        bot_models.insert(builder.id.clone(), resolve_antigravity_model_for_bot(&builder, &settings));
+
+        let with_pair = build_turn1_prompt_with_context(
+            "Ship feature X",
+            &synced_both,
+            &cwd,
+            &[],
+            &[tl.clone(), builder.clone()],
+            &bot_models,
+            None,
+        );
+        assert!(with_pair.contains("Plan-Execute Orchestration Protocol"));
+        assert!(with_pair.contains("@tech-lead"));
+        assert!(with_pair.contains("`pro`"));
+        assert!(with_pair.contains("@builder"));
+        assert!(with_pair.contains("`flash`"));
+
+        let synced_only_tl = vec![synced_both[0].clone()];
+        let without_pair = build_turn1_prompt_with_context(
+            "Review architecture",
+            &synced_only_tl,
+            &cwd,
+            &[],
+            &[tl],
+            &bot_models,
+            None,
+        );
+        assert!(!without_pair.contains("Plan-Execute Orchestration Protocol"));
     }
 }

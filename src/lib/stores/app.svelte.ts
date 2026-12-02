@@ -1693,6 +1693,41 @@ export class AppStore {
     return created;
   }
 
+  async startQuickTeamTask() {
+    if (this.bots.length === 0) {
+      this.showToast('Create at least one bot first');
+      this.createBotOpen = true;
+      return null;
+    }
+
+    const participant_ids = this.bots.map((b) => b.id);
+    const hasTechLead = this.bots.some(
+      (b) =>
+        b.id === 'bot-tech-lead' ||
+        b.id === 'bot-antigravity' ||
+        b.name.trim().toLowerCase() === 'tech lead'
+    );
+    const hasBuilder = this.bots.some(
+      (b) =>
+        b.id === 'bot-builder' ||
+        b.id === 'bot-claude-code' ||
+        b.name.trim().toLowerCase() === 'builder'
+    );
+
+    const initial_message =
+      hasTechLead && hasBuilder
+        ? 'Quick team task: each agent briefly introduce your role in 1 sentence and suggest one small, concrete check or improvement for this workspace. @Tech Lead please outline a tiny 2-step plan and hand off execution to @Builder.'
+        : 'Quick team task: each agent briefly introduce your role in 1 sentence and suggest one small, concrete check or improvement we can do right now.';
+
+    return this.createThread({
+      title: 'Quick Team Task',
+      topic: 'Simple starter task with all workspace agents',
+      participant_ids,
+      created_by_bot_id: this.chiefOfStaffBot?.id ?? this.bots[0]?.id ?? null,
+      initial_message
+    });
+  }
+
   async respondAcpPermission(
     threadId: string,
     requestId: string,

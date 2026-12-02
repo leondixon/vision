@@ -27,7 +27,8 @@
     RotateCcw,
     GitBranch,
     Folder,
-    Sparkles
+    Sparkles,
+    Zap
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
@@ -50,6 +51,20 @@
   let sectionDraft = $state('');
 
   let showArchivedThreads = $state(false);
+  let startingQuickTask = $state(false);
+
+  async function runQuickTask() {
+    if (startingQuickTask) return;
+    closeMenus();
+    startingQuickTask = true;
+    try {
+      await store.startQuickTeamTask();
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to start quick task');
+    } finally {
+      startingQuickTask = false;
+    }
+  }
 
   const chief = $derived(store.chiefOfStaffBot);
   const pinnedSpecialists = $derived(store.specialistBots.filter((b) => b.pinned));
@@ -223,6 +238,21 @@
   <!-- Top drag header with native macOS traffic light inset -->
   <div class="sidebar-header">
     <div class="header-actions">
+      <button
+        type="button"
+        class="quick-task-btn"
+        disabled={startingQuickTask}
+        title="Start a simple task with all workspace agents"
+        aria-label="Start a simple task with all workspace agents"
+        onclick={(e) => {
+          e.stopPropagation();
+          runQuickTask();
+        }}
+      >
+        <Zap size={13} strokeWidth={2.2} />
+        <span>{startingQuickTask ? 'Starting…' : 'Quick Task'}</span>
+      </button>
+
       <button
         class="icon-circle"
         title="Search (⌘K)"
@@ -1258,8 +1288,47 @@
   .header-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     -webkit-app-region: no-drag;
+  }
+
+  .quick-task-btn {
+    height: 34px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: rgba(99, 102, 241, 0.14);
+    border: 1px solid rgba(129, 140, 248, 0.28);
+    color: #c7d2fe;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .quick-task-btn:hover:not(:disabled) {
+    background: rgba(99, 102, 241, 0.24);
+    border-color: rgba(129, 140, 248, 0.45);
+    color: #ffffff;
+  }
+
+  .quick-task-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  :global([data-theme='light']) .quick-task-btn {
+    background: rgba(79, 70, 229, 0.1);
+    border-color: rgba(79, 70, 229, 0.24);
+    color: #4338ca;
+  }
+
+  :global([data-theme='light']) .quick-task-btn:hover:not(:disabled) {
+    background: rgba(79, 70, 229, 0.18);
+    border-color: rgba(79, 70, 229, 0.38);
+    color: #312e81;
   }
 
   .icon-circle {

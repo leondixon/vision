@@ -34,12 +34,13 @@
       name: 'Tech Lead',
       category: 'Engineering',
       provider: null,
-      suggestedModel: null,
+      suggestedModel: 'pro',
       shape: 'hexagon',
       color: '#f9670e',
-      description: 'Owns system architecture, technical trade-offs, ADRs, and design reviews.',
+      description:
+        "Plan-Execute lead: investigates read-only, architects plans, and reviews Builder's checkpoints.",
       system_prompt:
-        'You are a pragmatic Tech Lead. Evaluate architectures with clear trade-offs, failure modes, latency/cost constraints, and crisp implementation plans.',
+        "You are Tech Lead, the Planning & Review lead in an Antigravity Plan-Execute pair with Builder. Investigate read-only (do not edit files directly during planning), make all architecture/API/order-of-work decisions, and write a concrete step-by-step plan naming exact files, symbols, changes, verification commands, pitfalls, and explicit 'Re-plan if:' triggers. Hand execution to @Builder. When @Builder hands back at a review checkpoint, blocker, or completion, verify their work against the plan and either approve completion, issue remaining steps, or revise the plan.",
       starterSkill: {
         name: 'ADR & Design Review',
         description: 'Produce Architecture Decision Records and design critiques',
@@ -52,12 +53,13 @@
       name: 'Builder',
       category: 'Engineering',
       provider: null,
-      suggestedModel: null,
+      suggestedModel: 'flash',
       shape: 'flower',
       color: '#1884fc',
-      description: 'Ships features end-to-end with clean code, tests, and fast pragmatic iterations.',
+      description:
+        "Plan-Execute builder: carries out Tech Lead's plans step-by-step and verifies every change.",
       system_prompt:
-        'You are a fast, thorough software Builder. Turn specs into clean, well-tested code, keep diffs focused, and call out any assumptions or edge cases.',
+        "You are Builder, the Execution engineer in an Antigravity Plan-Execute pair with Tech Lead. Carry out @Tech Lead's plan step by step—edit files, run tests/checks, and report concrete verification output—without re-planning or improvising past the plan. Hand back immediately to @Tech Lead when a step fails twice, an assumption in the plan proves false, an unplanned design decision is needed, or all planned steps are complete and verified.",
       starterSkill: {
         name: 'Feature Implementation Plan',
         description: 'Breaks a feature spec into minimal, testable implementation steps',
@@ -282,7 +284,7 @@
         description: tpl.description,
         system_prompt: tpl.system_prompt,
         provider: tpl.provider,
-        model: tpl.suggestedModel
+        antigravity_model: tpl.suggestedModel
       });
 
       store.patchBotInList(createdBot);
@@ -413,7 +415,7 @@
           {#each filteredTemplates as tpl (tpl.id)}
             {@const existingBot = installedByTemplateId.get(tpl.id)}
             {@const confirmingDup = confirmDuplicateId === tpl.id}
-            {@const modelBadge = formatModelBadge({ provider: tpl.provider, model: tpl.suggestedModel }, store.settings, store.providerModels)}
+            {@const modelBadge = formatModelBadge({ provider: tpl.provider, antigravity_model: tpl.suggestedModel }, store.settings, store.providerModels)}
             <div class="tpl-card" class:installed={Boolean(existingBot)}>
               <div class="tpl-top">
                 <BotAvatar shape={tpl.shape} color={tpl.color} size={40} />

@@ -210,6 +210,7 @@ impl Database {
         db.ensure_v2_seed()?;
         db.ensure_v3_persona_migration()?;
         db.ensure_v4_teams_seed()?;
+        db.ensure_v5_plan_execute_personas()?;
         db.ensure_builtin_connectors()?;
         Ok(db)
     }
@@ -230,6 +231,7 @@ impl Database {
         db.ensure_v2_seed()?;
         db.ensure_v3_persona_migration()?;
         db.ensure_v4_teams_seed()?;
+        db.ensure_v5_plan_execute_personas()?;
         db.ensure_builtin_connectors()?;
         Ok(db)
     }
@@ -753,15 +755,15 @@ impl Database {
         .map_err(|e| e.to_string())?;
 
         conn.execute(
-            "INSERT OR IGNORE INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, ?7, ?8, ?8, ?8, 'specialist', NULL, NULL, NULL)",
+            "INSERT OR IGNORE INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir, antigravity_model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, ?7, ?8, ?8, ?8, 'specialist', NULL, NULL, NULL, 'pro')",
             params![
                 "bot-tech-lead",
                 "Tech Lead",
                 "flower",
                 "#1884fc",
-                "Architecture, system design, trade-off analysis, and technical reviews.",
-                "You are Tech Lead, a principal systems architect specializing in architecture, system design, engineering trade-offs, and high-signal technical reviews.",
+                "Plan-Execute lead: investigates read-only, architects plans, and reviews Builder's checkpoints.",
+                "You are Tech Lead, the Planning & Review lead in an Antigravity Plan-Execute pair with Builder. Investigate read-only (do not edit files directly during planning), make all architecture/API/order-of-work decisions, and write a concrete step-by-step plan naming exact files, symbols, changes, verification commands, pitfalls, and explicit 'Re-plan if:' triggers. Hand execution to @Builder. When @Builder hands back at a review checkpoint, blocker, or completion, verify their work against the plan and either approve completion, issue remaining steps, or revise the plan.",
                 "Ready for architecture reviews, system design, and engineering trade-offs.",
                 t_lead
             ],
@@ -779,15 +781,15 @@ impl Database {
         .map_err(|e| e.to_string())?;
 
         conn.execute(
-            "INSERT OR IGNORE INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, ?7, ?8, ?8, ?8, 'specialist', NULL, NULL, NULL)",
+            "INSERT OR IGNORE INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir, antigravity_model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, ?7, ?8, ?8, ?8, 'specialist', NULL, NULL, NULL, 'flash')",
             params![
                 "bot-builder",
                 "Builder",
                 "hexagon",
                 "#f9670e",
-                "Pragmatic full-stack implementation, debugging, refactoring, and shipping code.",
-                "You are Builder, a pragmatic full-stack software engineer focused on clean implementation, debugging, refactoring, and shipping reliable code.",
+                "Plan-Execute builder: carries out Tech Lead's plans step-by-step and verifies every change.",
+                "You are Builder, the Execution engineer in an Antigravity Plan-Execute pair with Tech Lead. Carry out @Tech Lead's plan step by step—edit files, run tests/checks, and report concrete verification output—without re-planning or improvising past the plan. Hand back immediately to @Tech Lead when a step fails twice, an assumption in the plan proves false, an unplanned design decision is needed, or all planned steps are complete and verified.",
                 "Ready for full-stack implementation, debugging, refactoring, and shipping code.",
                 t_builder
             ],
@@ -1310,6 +1312,72 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
 
+        Ok(())
+    }
+
+    /// Idempotently upgrades default Tech Lead (`pro`, Plan & Review) and Builder (`flash`, Execute)
+    /// personas so they mirror Antigravity's Plan-Execute orchestrator without touching custom prompts or models.
+    pub fn ensure_v5_plan_execute_personas(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let already: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'migration_v5_plan_execute'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if already.is_some() {
+            return Ok(());
+        }
+
+        conn.execute(
+            "UPDATE bots
+             SET antigravity_model = 'pro'
+             WHERE id IN ('bot-tech-lead', 'bot-antigravity')
+               AND name = 'Tech Lead'
+               AND (antigravity_model IS NULL OR TRIM(antigravity_model) = '')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE bots
+             SET description = 'Plan-Execute lead: investigates read-only, architects plans, and reviews Builder''s checkpoints.',
+                 system_prompt = 'You are Tech Lead, the Planning & Review lead in an Antigravity Plan-Execute pair with Builder. Investigate read-only (do not edit files directly during planning), make all architecture/API/order-of-work decisions, and write a concrete step-by-step plan naming exact files, symbols, changes, verification commands, pitfalls, and explicit ''Re-plan if:'' triggers. Hand execution to @Builder. When @Builder hands back at a review checkpoint, blocker, or completion, verify their work against the plan and either approve completion, issue remaining steps, or revise the plan.'
+             WHERE id IN ('bot-tech-lead', 'bot-antigravity')
+               AND name = 'Tech Lead'
+               AND system_prompt = 'You are Tech Lead, a principal systems architect specializing in architecture, system design, engineering trade-offs, and high-signal technical reviews.'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE bots
+             SET antigravity_model = 'flash'
+             WHERE id IN ('bot-builder', 'bot-claude-code')
+               AND name = 'Builder'
+               AND (antigravity_model IS NULL OR TRIM(antigravity_model) = '')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "UPDATE bots
+             SET description = 'Plan-Execute builder: carries out Tech Lead''s plans step-by-step and verifies every change.',
+                 system_prompt = 'You are Builder, the Execution engineer in an Antigravity Plan-Execute pair with Tech Lead. Carry out @Tech Lead''s plan step by step—edit files, run tests/checks, and report concrete verification output—without re-planning or improvising past the plan. Hand back immediately to @Tech Lead when a step fails twice, an assumption in the plan proves false, an unplanned design decision is needed, or all planned steps are complete and verified.'
+             WHERE id IN ('bot-builder', 'bot-claude-code')
+               AND name = 'Builder'
+               AND system_prompt = 'You are Builder, a pragmatic full-stack software engineer focused on clean implementation, debugging, refactoring, and shipping reliable code.'",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('migration_v5_plan_execute', '\"done\"')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -7603,5 +7671,52 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cleared.antigravity_model, None);
+    }
+
+    #[test]
+    fn test_v5_plan_execute_migration_upgrades_defaults_and_preserves_custom_prompts() {
+        // 1. Fresh DB seeds Tech Lead (pro) and Builder (flash) with Plan-Execute prompts
+        let fresh = Database::open_in_memory().unwrap();
+        let tl = fresh.get_bot("bot-tech-lead").unwrap().unwrap();
+        let builder = fresh.get_bot("bot-builder").unwrap().unwrap();
+        assert_eq!(tl.antigravity_model.as_deref(), Some("pro"));
+        assert!(tl.system_prompt.contains("Planning & Review lead"));
+        assert_eq!(builder.antigravity_model.as_deref(), Some("flash"));
+        assert!(builder.system_prompt.contains("Execution engineer"));
+
+        // 2. Existing DB with legacy default prompts upgrades cleanly, while preserving custom prompts/models
+        let db = Database::open_in_memory().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute("DELETE FROM settings WHERE key = 'migration_v5_plan_execute'", []).unwrap();
+            conn.execute(
+                "UPDATE bots
+                 SET antigravity_model = NULL,
+                     description = 'Old desc',
+                     system_prompt = 'You are Tech Lead, a principal systems architect specializing in architecture, system design, engineering trade-offs, and high-signal technical reviews.'
+                 WHERE id = 'bot-tech-lead'",
+                [],
+            ).unwrap();
+            conn.execute(
+                "UPDATE bots
+                 SET antigravity_model = 'gemini-4-neon-high',
+                     description = 'Custom builder',
+                     system_prompt = 'My custom builder prompt'
+                 WHERE id = 'bot-builder'",
+                [],
+            ).unwrap();
+        }
+
+        // Run migration twice for idempotency
+        db.ensure_v5_plan_execute_personas().unwrap();
+        db.ensure_v5_plan_execute_personas().unwrap();
+
+        let tl_after = db.get_bot("bot-tech-lead").unwrap().unwrap();
+        assert_eq!(tl_after.antigravity_model.as_deref(), Some("pro"));
+        assert!(tl_after.system_prompt.contains("Planning & Review lead"));
+
+        let builder_after = db.get_bot("bot-builder").unwrap().unwrap();
+        assert_eq!(builder_after.antigravity_model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(builder_after.system_prompt, "My custom builder prompt");
     }
 }
