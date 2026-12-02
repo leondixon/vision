@@ -335,28 +335,13 @@ export interface ThreadDecision {
   resolved_at: string | null;
 }
 
-export interface AcpPermissionOption {
-  option_id: string;
-  name: string;
-  kind: string;
-}
-
-export interface PendingAcpPermission {
-  request_id: string;
-  thread_id: string;
-  tool_title: string;
-  tool_kind?: string | null;
-  options: AcpPermissionOption[];
-}
-
 export interface Thread {
   id: string;
   title: string;
   slug: string;
   topic: string;
   status: 'active' | 'resolved' | 'archived' | string;
-  execution_mode?: 'orchestrated' | 'acp_swarm' | string;
-  acp_session_id?: string | null;
+  execution_mode?: 'orchestrated' | string;
   acp_working_dir?: string | null;
   projects?: Project[];
   created_by_bot_id: string | null;

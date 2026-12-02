@@ -15,16 +15,6 @@ pub struct StatusUpdateSignal {
     pub summary: String, // crisp 1-line summary (<= 220 chars), markdown-stripped
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SwarmBoardSignal {
-    Drop,
-    StatusUpdate(StatusUpdateSignal),
-    Decisions {
-        decisions: Vec<ExtractedDecision>,
-        status_summary: Option<String>,
-    },
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ThreadPlan {
     pub title: String,
@@ -925,159 +915,6 @@ pub fn extract_status_summary(content: &str, _bot_name: &str) -> StatusUpdateSig
     }
 }
 
-fn has_explicit_status_prefix(text: &str) -> bool {
-    let trimmed = text.trim();
-    for prefix in [
-        "status update:",
-        "progress:",
-        "completed:",
-        "blocked:",
-        "status:",
-        "update:",
-        "failed:",
-        "ready:",
-        "done:",
-    ] {
-        if match_prefix_ci(trimmed, prefix).is_some() {
-            return true;
-        }
-    }
-    false
-}
-
-/// Classifies an ACP Swarm `board.jsonl` worker entry into:
-/// - `Drop` (coordinator, monitor, acks, bot-to-bot questions/chatter)
-/// - `Decisions` (contains decisions needing user input)
-/// - `StatusUpdate` (meaningful progress/completion/blocker milestone)
-pub fn classify_swarm_board_entry(agent: &str, content: &str) -> SwarmBoardSignal {
-    let trimmed_agent = agent.trim();
-    let trimmed_content = content.trim();
-    if trimmed_agent.is_empty() || trimmed_content.is_empty() {
-        return SwarmBoardSignal::Drop;
-    }
-
-    let agent_lower = trimmed_agent.to_lowercase();
-    if agent_lower == "coordinator" || agent_lower.starts_with("monitor") {
-        return SwarmBoardSignal::Drop;
-    }
-
-    // 1. Always surface decisions needing user input
-    let decisions = extract_decisions_from_markdown(trimmed_content);
-    if !decisions.is_empty() {
-        let sig = extract_status_summary(trimmed_content, trimmed_agent);
-        let status_summary = if !sig.summary.is_empty()
-            && !sig.summary.eq_ignore_ascii_case(&decisions[0].title)
-        {
-            Some(sig.summary)
-        } else {
-            None
-        };
-        return SwarmBoardSignal::Decisions {
-            decisions,
-            status_summary,
-        };
-    }
-
-    let cleaned_full = strip_markdown_inline(trimmed_content);
-    let lower = cleaned_full.to_lowercase();
-
-    // 2. Drop short acks / pings / chatter
-    const ACK_PATTERNS: &[&str] = &[
-        "ack",
-        "on it",
-        "got it",
-        "copy",
-        "sgtm",
-        "lgtm",
-        "sounds good",
-        "will do",
-        "checking in",
-        "all good",
-        "no updates",
-        "standing by",
-        "ping",
-        "pong",
-        "thanks",
-        "thank you",
-        "waiting for",
-    ];
-    if cleaned_full.chars().count() <= 60 {
-        let norm = lower
-            .trim_end_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
-            .trim();
-        if ACK_PATTERNS
-            .iter()
-            .any(|p| norm == *p || norm.starts_with(&format!("{p} ")) || norm.contains(&format!(" {p}")))
-        {
-            return SwarmBoardSignal::Drop;
-        }
-    }
-
-    let explicit_status = has_explicit_status_prefix(trimmed_content);
-    let starts_with_mention = trimmed_content.starts_with('@');
-    let ends_with_question = trimmed_content
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .map(|l| l.trim().ends_with('?'))
-        .unwrap_or(false);
-
-    // 3. Drop bot-to-bot questions or @bot coordination without explicit status
-    if starts_with_mention && (ends_with_question || !explicit_status) {
-        // Only keep if it has an explicit status prefix or strong blocker/completion milestone AND is not a question
-        const STRONG_MILESTONE_KWS: &[&str] = &[
-            "implemented",
-            "completed",
-            "finished",
-            "verified",
-            "tests pass",
-            "passing",
-            "fixed",
-            "merged",
-            "blocked",
-            "failed",
-            "shipped",
-            "deployed",
-            "built",
-            "ready for review",
-        ];
-        if ends_with_question || !contains_any_keyword(&lower, STRONG_MILESTONE_KWS) {
-            return SwarmBoardSignal::Drop;
-        }
-    }
-
-    // 4. Emit compact status update for explicit status prefixes or clear milestones
-    const MILESTONE_KWS: &[&str] = &[
-        "implemented",
-        "completed",
-        "finished",
-        "verified",
-        "tests pass",
-        "passing",
-        "fixed",
-        "merged",
-        "blocked",
-        "failed",
-        "shipped",
-        "deployed",
-        "built",
-        "ready for review",
-        "created",
-        "updated",
-        "refactored",
-        "added",
-    ];
-
-    if explicit_status || (!ends_with_question && contains_any_keyword(&lower, MILESTONE_KWS)) {
-        let sig = extract_status_summary(trimmed_content, trimmed_agent);
-        if !sig.summary.is_empty() {
-            return SwarmBoardSignal::StatusUpdate(sig);
-        }
-    }
-
-    SwarmBoardSignal::Drop
-}
-
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         s.to_string()
@@ -1816,7 +1653,6 @@ mod tests {
             decision_count: 0,
             open_decision_count: 0,
             execution_mode: "orchestrated".to_string(),
-            acp_session_id: None,
             acp_working_dir: None,
             projects: vec![],
         };
@@ -1953,7 +1789,7 @@ Here is the rollout plan.
     }
 
     #[test]
-    fn test_extract_status_summary_and_classify_swarm_board() {
+    fn test_extract_status_summary() {
         // Completed status update
         let sig = extract_status_summary(
             "### Update\nImplemented the API endpoint and verified all tests pass.\n```rust\nfn main() {}\n```\n### Open Decisions\n- **Rate limit**: 100/m vs 500/m",
@@ -1973,48 +1809,5 @@ Here is the rollout plan.
         // In-progress status
         let prog = extract_status_summary("Working on the database migration now.", "Builder");
         assert_eq!(prog.status, "in_progress");
-
-        // Swarm board classification: drops coordinator, monitor, acks, and bot-to-bot questions
-        assert_eq!(
-            classify_swarm_board_entry("coordinator", "Assigning @builder to build it"),
-            SwarmBoardSignal::Drop
-        );
-        assert_eq!(
-            classify_swarm_board_entry("monitor", "All workers active, checking in"),
-            SwarmBoardSignal::Drop
-        );
-        assert_eq!(
-            classify_swarm_board_entry("monitor-1", "Stall check passed"),
-            SwarmBoardSignal::Drop
-        );
-        assert_eq!(
-            classify_swarm_board_entry("builder", "ack, on it!"),
-            SwarmBoardSignal::Drop
-        );
-        assert_eq!(
-            classify_swarm_board_entry("qa-reviewer", "@builder can you check line 42?"),
-            SwarmBoardSignal::Drop
-        );
-
-        // Keeps completion status updates
-        match classify_swarm_board_entry("builder", "Implemented the API endpoint.") {
-            SwarmBoardSignal::StatusUpdate(s) => {
-                assert_eq!(s.status, "completed");
-                assert_eq!(s.summary, "Implemented the API endpoint.");
-            }
-            other => panic!("Expected StatusUpdate, got {other:?}"),
-        }
-
-        // Surfaces worker decisions
-        match classify_swarm_board_entry(
-            "tech-lead",
-            "### Open Decisions\n- **Token TTL**: Choose 15m vs 1h expiry",
-        ) {
-            SwarmBoardSignal::Decisions { decisions, .. } => {
-                assert_eq!(decisions.len(), 1);
-                assert_eq!(decisions[0].title, "Token TTL");
-            }
-            other => panic!("Expected Decisions, got {other:?}"),
-        }
     }
 }

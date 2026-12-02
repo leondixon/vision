@@ -272,18 +272,6 @@ export const api = {
     initial_message?: string;
     acp_working_dir?: string | null;
   }) => jsonFetch<Thread>('/api/threads', { method: 'POST', body: JSON.stringify(body) }),
-  respondAcpPermission: (
-    threadId: string,
-    body: { request_id: string; outcome: 'selected' | 'cancelled'; option_id?: string | null }
-  ) =>
-    jsonFetch<{ ok: boolean }>(`/api/threads/${threadId}/acp/permission`, {
-      method: 'POST',
-      body: JSON.stringify(body)
-    }),
-  cancelAcpTurn: (threadId: string) =>
-    jsonFetch<{ cancelled: boolean }>(`/api/threads/${threadId}/acp/cancel`, {
-      method: 'POST'
-    }),
   listProjects: () => jsonFetch<Project[]>('/api/projects'),
   createProject: (body: {
     name: string;

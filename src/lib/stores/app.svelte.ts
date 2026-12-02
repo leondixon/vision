@@ -14,7 +14,6 @@ import type {
   LibraryResponse,
   MacAppStatus,
   Message,
-  PendingAcpPermission,
   Project,
   Routine,
   Skill,
@@ -185,7 +184,6 @@ export class AppStore {
   threadThinkingBots = $state<Record<string, ThreadThinkingBot | null>>({});
   threadWorkingBots = $state<Record<string, WorkingBot[]>>({});
   threadStreamingTexts = $state<Record<string, string>>({});
-  pendingAcpPermissions = $state<Record<string, PendingAcpPermission[]>>({});
   private abortControllers = new Map<string, AbortController>();
 
   happyBotId = $state<string | null>(null);
@@ -1648,25 +1646,6 @@ export class AppStore {
     }
   }
 
-  private clearPendingAcpPermissions(threadId: string) {
-    if (threadId in this.pendingAcpPermissions) {
-      const next = { ...this.pendingAcpPermissions };
-      delete next[threadId];
-      this.pendingAcpPermissions = next;
-    }
-  }
-
-  private removePendingAcpPermission(threadId: string, requestId: string) {
-    const existing = this.pendingAcpPermissions[threadId];
-    if (!existing) return;
-    const remaining = existing.filter((p) => p.request_id !== requestId);
-    if (remaining.length > 0) {
-      this.pendingAcpPermissions = { ...this.pendingAcpPermissions, [threadId]: remaining };
-    } else {
-      this.clearPendingAcpPermissions(threadId);
-    }
-  }
-
   async createThread(body: {
     title: string;
     slug?: string;
@@ -1716,8 +1695,8 @@ export class AppStore {
 
     const initial_message =
       hasTechLead && hasBuilder
-        ? 'Quick team task: each agent briefly introduce your role in 1 sentence and suggest one small, concrete check or improvement for this workspace. @Tech Lead please outline a tiny 2-step plan and hand off execution to @Builder.'
-        : 'Quick team task: each agent briefly introduce your role in 1 sentence and suggest one small, concrete check or improvement we can do right now.';
+        ? 'Quick team task: coordinate the team to suggest one small, concrete check or improvement for this workspace, have Tech Lead outline a tiny 2-step plan, and hand off execution to Builder.'
+        : 'Quick team task: coordinate the team to suggest one small, concrete check or improvement we can do right now.';
 
     return this.createThread({
       title: 'Quick Team Task',
@@ -1726,40 +1705,6 @@ export class AppStore {
       created_by_bot_id: this.chiefOfStaffBot?.id ?? this.bots[0]?.id ?? null,
       initial_message
     });
-  }
-
-  async respondAcpPermission(
-    threadId: string,
-    requestId: string,
-    outcome: 'selected' | 'cancelled',
-    optionId?: string | null
-  ) {
-    try {
-      await api.respondAcpPermission(threadId, {
-        request_id: requestId,
-        outcome,
-        option_id: optionId ?? null
-      });
-      this.removePendingAcpPermission(threadId, requestId);
-    } catch (e: any) {
-      this.showToast(e?.message || 'Failed to respond to permission request');
-      throw e;
-    }
-  }
-
-  async cancelAcpTurn(threadId: string) {
-    try {
-      const res = await api.cancelAcpTurn(threadId);
-      if (res.cancelled) {
-        this.showToast('Stopping swarm…');
-      } else {
-        this.stopStreaming(threadId);
-      }
-      return res;
-    } catch (e: any) {
-      this.showToast(e?.message || 'Failed to stop swarm');
-      throw e;
-    }
   }
 
   async updateThread(id: string, patch: Record<string, unknown>) {
@@ -1913,24 +1858,21 @@ export class AppStore {
                 bot_provider: ev.bot_provider ?? null
               }
             };
-            const isSwarm = !thread.parent_thread_id && !thread.decision_id;
-            if (!isSwarm || (this.threadWorkingBots[thread.id]?.length ?? 0) === 0) {
-              this.threadWorkingBots = {
-                ...this.threadWorkingBots,
-                [thread.id]: [
-                  {
-                    id: ev.bot_id,
-                    bot_id: ev.bot_id,
-                    name: ev.bot_name,
-                    shape: ev.bot_shape,
-                    color: ev.bot_color,
-                    provider: ev.bot_provider ?? null,
-                    status: 'working',
-                    activity: null
-                  }
-                ]
-              };
-            }
+            this.threadWorkingBots = {
+              ...this.threadWorkingBots,
+              [thread.id]: [
+                {
+                  id: ev.bot_id,
+                  bot_id: ev.bot_id,
+                  name: ev.bot_name,
+                  shape: ev.bot_shape,
+                  color: ev.bot_color,
+                  provider: ev.bot_provider ?? null,
+                  status: 'working',
+                  activity: null
+                }
+              ]
+            };
             this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
           } else if (ev.type === 'bot_delta') {
             this.threadStreamingTexts = {
@@ -1938,10 +1880,7 @@ export class AppStore {
               [thread.id]: (this.threadStreamingTexts[thread.id] ?? '') + (ev.text || '')
             };
           } else if (ev.type === 'bot_done') {
-            const isSwarm = !thread.parent_thread_id && !thread.decision_id;
-            if (!isSwarm) {
-              this.threadThinkingBots = { ...this.threadThinkingBots, [thread.id]: null };
-            }
+            this.threadThinkingBots = { ...this.threadThinkingBots, [thread.id]: null };
             this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
             if (isViewing && ev.message) {
               this.threadMessages = [...this.threadMessages, ev.message];
@@ -1952,45 +1891,14 @@ export class AppStore {
             if (ev.message?.sender_bot_id) {
               this.triggerHappyEyes(ev.message.sender_bot_id);
             }
-          } else if (ev.type === 'acp_session_ready') {
-            const targetThreadId = ev.thread_id || thread.id;
-            const sessionId = ev.session_id ?? ev.acp_session_id ?? null;
-            if (sessionId) {
-              this.threads = this.threads.map((t) =>
-                t.id === targetThreadId ? { ...t, acp_session_id: sessionId } : t
-              );
-            }
-          } else if (ev.type === 'permission_request') {
-            const targetThreadId = ev.thread_id || thread.id;
-            const existing = this.pendingAcpPermissions[targetThreadId] ?? [];
-            if (ev.request_id && !existing.some((p) => p.request_id === ev.request_id)) {
-              const perm: PendingAcpPermission = {
-                request_id: ev.request_id,
-                thread_id: targetThreadId,
-                tool_title: ev.tool_title || 'Tool approval required',
-                tool_kind: ev.tool_kind ?? null,
-                options: Array.isArray(ev.options) ? ev.options : []
-              };
-              this.pendingAcpPermissions = {
-                ...this.pendingAcpPermissions,
-                [targetThreadId]: [...existing, perm]
-              };
-            }
-          } else if (ev.type === 'permission_resolved') {
-            const targetThreadId = ev.thread_id || thread.id;
-            if (ev.request_id) {
-              this.removePendingAcpPermission(targetThreadId, ev.request_id);
-            }
           } else if (ev.type === 'stream_complete') {
             this.clearThreadStreamState(thread.id);
-            this.clearPendingAcpPermissions(thread.id);
             if (ev.thread) {
               this.patchThreadInList(ev.thread);
             }
             api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
           } else if (ev.type === 'error') {
             this.clearThreadStreamState(thread.id);
-            this.clearPendingAcpPermissions(thread.id);
             restoreOptimistic();
             this.showToast(`Error: ${ev.error}`);
           }
@@ -1999,7 +1907,6 @@ export class AppStore {
       );
     } catch (e: any) {
       this.clearThreadStreamState(thread.id);
-      this.clearPendingAcpPermissions(thread.id);
       if (e?.name !== 'AbortError') {
         restoreOptimistic();
         this.showToast(e?.message || 'Failed to send thread message');
@@ -2009,7 +1916,6 @@ export class AppStore {
         this.abortControllers.delete(streamKey);
       }
       this.clearThreadStreamState(thread.id);
-      this.clearPendingAcpPermissions(thread.id);
     }
   }
 

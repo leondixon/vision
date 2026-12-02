@@ -493,14 +493,7 @@ impl Database {
             "execution_mode",
             "TEXT NOT NULL DEFAULT 'orchestrated'",
         )?;
-        ensure_column(&conn, "threads", "acp_session_id", "TEXT")?;
         ensure_column(&conn, "threads", "acp_working_dir", "TEXT")?;
-        ensure_column(
-            &conn,
-            "threads",
-            "acp_board_last_seq",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
         conn.execute_batch(
             "
             CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id, last_message_at DESC);
@@ -2732,11 +2725,7 @@ impl Database {
     fn row_to_thread(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
         let parent_thread_id: Option<String> = r.get(13)?;
         let decision_id: Option<String> = r.get(17)?;
-        let execution_mode = if parent_thread_id.is_none() && decision_id.is_none() {
-            "acp_swarm".to_string()
-        } else {
-            "orchestrated".to_string()
-        };
+        let execution_mode = "orchestrated".to_string();
         Ok(Thread {
             id: r.get(0)?,
             title: r.get(1)?,
@@ -2760,8 +2749,7 @@ impl Database {
             decision_count: r.get(18)?,
             open_decision_count: r.get(19)?,
             execution_mode,
-            acp_session_id: r.get(21)?,
-            acp_working_dir: r.get(22)?,
+            acp_working_dir: r.get(21)?,
             projects: Vec::new(),
         })
     }
@@ -2787,7 +2775,7 @@ impl Database {
                          THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                          ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                     END AS open_decision_count,
-                    t.execution_mode, t.acp_session_id, t.acp_working_dir
+                    t.execution_mode, t.acp_working_dir
              FROM threads t
              ORDER BY t.pinned DESC, t.last_message_at DESC"
         } else {
@@ -2805,7 +2793,7 @@ impl Database {
                          THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                          ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                     END AS open_decision_count,
-                    t.execution_mode, t.acp_session_id, t.acp_working_dir
+                    t.execution_mode, t.acp_working_dir
              FROM threads t
              WHERE t.parent_thread_id IS NULL
              ORDER BY t.pinned DESC, t.last_message_at DESC"
@@ -2845,7 +2833,7 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                         END AS open_decision_count,
-                        t.execution_mode, t.acp_session_id, t.acp_working_dir
+                        t.execution_mode, t.acp_working_dir
                  FROM threads t WHERE t.id = ?1",
                 params![id],
                 Self::row_to_thread,
@@ -2881,7 +2869,7 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                         END AS open_decision_count,
-                        t.execution_mode, t.acp_session_id, t.acp_working_dir
+                        t.execution_mode, t.acp_working_dir
                  FROM threads t
                  WHERE t.parent_thread_id = ?1 AND t.decision_id IS NULL
                  ORDER BY t.last_message_at DESC",
@@ -2925,7 +2913,7 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                         END AS open_decision_count,
-                        t.execution_mode, t.acp_session_id, t.acp_working_dir
+                        t.execution_mode, t.acp_working_dir
                  FROM threads t
                  WHERE t.parent_thread_id = ?1 AND t.parent_message_id = ?2 AND t.decision_id IS NULL
                  ORDER BY t.created_at ASC
@@ -3088,11 +3076,7 @@ impl Database {
             .filter(|s| !s.trim().is_empty())
             .map(orchestrator::slugify)
             .unwrap_or_else(|| orchestrator::slugify(&title));
-        let execution_mode = if req.parent_thread_id.is_none() {
-            "acp_swarm".to_string()
-        } else {
-            "orchestrated".to_string()
-        };
+        let execution_mode = "orchestrated".to_string();
         let acp_working_dir = req
             .acp_working_dir
             .as_deref()
@@ -3106,8 +3090,8 @@ impl Database {
             let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             tx.execute(
-                "INSERT INTO threads (id, title, slug, topic, status, created_by_bot_id, origin_message_id, pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at, parent_thread_id, parent_message_id, execution_mode, acp_session_id, acp_working_dir)
-                 VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, NULL, ?11)",
+                "INSERT INTO threads (id, title, slug, topic, status, created_by_bot_id, origin_message_id, pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at, parent_thread_id, parent_message_id, execution_mode, acp_working_dir)
+                 VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     id,
                     title,
@@ -3301,69 +3285,6 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
         self.get_thread(id)
-    }
-
-    pub fn set_thread_acp_session(&self, thread_id: &str, session_id: &str) -> Result<(), String> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE threads SET acp_session_id = ?1, updated_at = ?2 WHERE id = ?3",
-            params![session_id, now, thread_id],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    pub fn list_thread_swarm_board_seqs(
-        &self,
-        thread_id: &str,
-    ) -> Result<std::collections::HashSet<u64>, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT metadata_json FROM thread_messages WHERE thread_id = ?1 AND metadata_json IS NOT NULL",
-            )
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![thread_id], |r| r.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
-        let mut seqs = std::collections::HashSet::new();
-        for row in rows {
-            let raw = row.map_err(|e| e.to_string())?;
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(seq) = val.get("swarm_board_seq").and_then(|v| v.as_u64()) {
-                    seqs.insert(seq);
-                }
-            }
-        }
-        Ok(seqs)
-    }
-
-    pub fn get_thread_acp_board_last_seq(&self, thread_id: &str) -> Result<u64, String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let val: Option<i64> = conn
-            .query_row(
-                "SELECT COALESCE(acp_board_last_seq, 0) FROM threads WHERE id = ?1",
-                params![thread_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        Ok(val.unwrap_or(0).max(0) as u64)
-    }
-
-    pub fn set_thread_acp_board_last_seq(
-        &self,
-        thread_id: &str,
-        last_seq: u64,
-    ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE threads SET acp_board_last_seq = MAX(COALESCE(acp_board_last_seq, 0), ?1) WHERE id = ?2",
-            params![last_seq as i64, thread_id],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
     }
 
     pub fn delete_thread(&self, id: &str) -> Result<bool, String> {
@@ -5000,7 +4921,7 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                         END AS open_decision_count,
-                        t.execution_mode, t.acp_session_id, t.acp_working_dir
+                        t.execution_mode, t.acp_working_dir
                  FROM threads t
                  WHERE t.updated_at > ?1
                  ORDER BY t.pinned DESC, t.last_message_at DESC",
@@ -7204,14 +7125,14 @@ mod tests {
     }
 
     #[test]
-    fn test_acp_swarm_thread_fields_and_board_seqs() {
+    fn test_thread_execution_mode_and_working_dir_normalization() {
         let db = Database::open_in_memory().unwrap();
 
         let acp_thread = db
             .create_thread(CreateThreadReq {
-                title: "Swarm Sprint".into(),
+                title: "Team Sprint".into(),
                 slug: None,
-                topic: Some("Run native swarm".into()),
+                topic: Some("Coordinate team".into()),
                 participant_ids: vec!["bot-builder".into()],
                 team_ids: vec![],
                 project_ids: vec![],
@@ -7224,15 +7145,10 @@ mod tests {
                 acp_working_dir: Some("/tmp/my-repo".into()),
             })
             .unwrap();
-        assert_eq!(acp_thread.execution_mode, "acp_swarm");
-        assert_eq!(acp_thread.acp_session_id, None);
+        assert_eq!(acp_thread.execution_mode, "orchestrated");
         assert_eq!(acp_thread.acp_working_dir.as_deref(), Some("/tmp/my-repo"));
 
-        db.set_thread_acp_session(&acp_thread.id, "sess-abc-123").unwrap();
-        let reloaded = db.get_thread(&acp_thread.id).unwrap().unwrap();
-        assert_eq!(reloaded.acp_session_id.as_deref(), Some("sess-abc-123"));
-
-        // Top-level threads always normalize to "acp_swarm"
+        // Legacy or unknown execution_mode inputs always normalize to "orchestrated"
         let normalized = db
             .create_thread(CreateThreadReq {
                 title: "Normal Thread".into(),
@@ -7250,74 +7166,8 @@ mod tests {
                 acp_working_dir: Some("   ".into()),
             })
             .unwrap();
-        assert_eq!(normalized.execution_mode, "acp_swarm");
+        assert_eq!(normalized.execution_mode, "orchestrated");
         assert_eq!(normalized.acp_working_dir, None);
-
-        // Board seq deduplication helper
-        db.insert_thread_message(
-            &acp_thread.id,
-            "bot",
-            Some("bot-builder".into()),
-            "Builder",
-            None,
-            None,
-            None,
-            "Swarm update 1",
-            None,
-            vec![],
-            vec![],
-            Some(serde_json::json!({ "swarm_board_seq": 4 })),
-            false,
-        )
-        .unwrap();
-        db.insert_thread_message(
-            &acp_thread.id,
-            "bot",
-            Some("bot-builder".into()),
-            "Builder",
-            None,
-            None,
-            None,
-            "Swarm update 2",
-            None,
-            vec![],
-            vec![],
-            Some(serde_json::json!({ "swarm_board_seq": 9, "extra": true })),
-            false,
-        )
-        .unwrap();
-        db.insert_thread_message(
-            &acp_thread.id,
-            "system",
-            None,
-            "System",
-            None,
-            None,
-            None,
-            "Non-board metadata",
-            None,
-            vec![],
-            vec![],
-            Some(serde_json::json!({ "kind": "info" })),
-            false,
-        )
-        .unwrap();
-
-        let seqs = db.list_thread_swarm_board_seqs(&acp_thread.id).unwrap();
-        assert_eq!(seqs.len(), 2);
-        assert!(seqs.contains(&4));
-        assert!(seqs.contains(&9));
-
-        // Monotonic acp_board_last_seq tracking
-        assert_eq!(db.get_thread_acp_board_last_seq(&acp_thread.id).unwrap(), 0);
-        db.set_thread_acp_board_last_seq(&acp_thread.id, 12).unwrap();
-        assert_eq!(db.get_thread_acp_board_last_seq(&acp_thread.id).unwrap(), 12);
-        db.set_thread_acp_board_last_seq(&acp_thread.id, 7).unwrap();
-        assert_eq!(
-            db.get_thread_acp_board_last_seq(&acp_thread.id).unwrap(),
-            12,
-            "acp_board_last_seq should be monotonic"
-        );
 
         // Thread-level decision deduplication
         let extracted = vec![
@@ -7555,10 +7405,10 @@ mod tests {
         assert_eq!(s1.antigravity_working_dir, "/tmp/agy-ws");
         assert_eq!(s1.antigravity_permission_mode, "accept-edits");
 
-        // Top-level threads default to acp_swarm, while side threads remain orchestrated
+        // Both top-level threads and side threads default to orchestrated
         let t_agy = db
             .create_thread(CreateThreadReq {
-                title: "Global Agy Swarm Thread".into(),
+                title: "Global Agy Thread".into(),
                 slug: None,
                 topic: None,
                 participant_ids: vec![],
@@ -7573,7 +7423,7 @@ mod tests {
                 acp_working_dir: None,
             })
             .unwrap();
-        assert_eq!(t_agy.execution_mode, "acp_swarm");
+        assert_eq!(t_agy.execution_mode, "orchestrated");
 
         let t_agy_side = db
             .create_thread(CreateThreadReq {

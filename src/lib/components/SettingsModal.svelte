@@ -886,9 +886,9 @@
                 {#if store.loadingProviderModels}
                   Fetching live models from Antigravity ACP...
                 {:else if antigravityLiveModels.length > 0}
-                  Default model for bots &amp; swarm sessions ({antigravityLiveModels.length} live ACP models)
+                  Default model for bots &amp; threads ({antigravityLiveModels.length} live ACP models)
                 {:else}
-                  Default model for bots &amp; swarm sessions · run `agy acp --login` and click Refresh
+                  Default model for bots &amp; threads · run `agy acp --login` and click Refresh
                 {/if}
               </div>
             </div>

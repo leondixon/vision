@@ -22,7 +22,7 @@ use chrono::Utc;
 use futures_util::stream::Stream;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fs;
 use std::io::Read;
@@ -38,7 +38,6 @@ const MAX_COMPUTER_FILE_BYTES: usize = 128 * 1024;
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
-    pub acp_swarm: crate::acp_swarm::AcpSwarmManager,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -125,8 +124,6 @@ pub fn build_router(state: AppState) -> Router {
             "/api/threads/{id}/messages/regenerate/stream",
             post(regenerate_thread_message_stream),
         )
-        .route("/api/threads/{id}/acp/permission", post(respond_acp_permission))
-        .route("/api/threads/{id}/acp/cancel", post(cancel_acp_turn))
         .route("/api/threads/{id}/attachments", post(upload_thread_attachment))
         .route("/api/threads/{id}/summarize", post(summarize_thread))
         .route(
@@ -2096,7 +2093,6 @@ async fn stream_thread_message(
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     let db = state.db.clone();
-    let acp_swarm_mgr = state.acp_swarm.clone();
 
     tokio::spawn(async move {
         let send_ev = |ev: ThreadStreamEvent| -> Result<Event, Infallible> {
@@ -2109,20 +2105,6 @@ async fn stream_thread_message(
             .await;
 
         let mut thread = db.get_thread(&id).ok().flatten().unwrap_or(initial_thread);
-
-        if thread.parent_thread_id.is_none() && thread.decision_id.is_none() {
-            crate::acp_swarm::handle_thread_turn(
-                db.clone(),
-                acp_swarm_mgr.clone(),
-                thread,
-                all_bots,
-                settings,
-                req.content.clone(),
-                tx.clone(),
-            )
-            .await;
-            return;
-        }
 
         // Auto-invite any @mentioned (or explicit target) non-participant workspace bots
         let mut invite_ids = mentioned_bot_ids.clone();
@@ -2185,9 +2167,9 @@ async fn stream_thread_message(
             hop: u8,
         }
 
-        const MAX_HANDOFF_HOPS: u8 = 2;
+        const MAX_HANDOFF_HOPS: u8 = 3;
 
-        let mut replied_bot_ids: Vec<String> = Vec::new();
+        let mut reply_counts: HashMap<String, u8> = HashMap::new();
         let mut queued_bot_ids: HashSet<String> = HashSet::new();
         let mut handoff_queue: VecDeque<HandoffTask> = VecDeque::new();
 
@@ -2207,7 +2189,7 @@ async fn stream_thread_message(
                                 reply_mentions: &[String],
                                 current_hop: u8,
                                 current_thread: &Thread,
-                                replied_ids: &[String],
+                                reply_counts: &HashMap<String, u8>,
                                 queued_ids: &mut HashSet<String>,
                                 queue: &mut VecDeque<HandoffTask>| {
             if current_hop >= MAX_HANDOFF_HOPS {
@@ -2221,14 +2203,21 @@ async fn stream_thread_message(
                 if !is_participant {
                     continue;
                 }
-                if replied_ids.contains(mid) || queued_ids.contains(mid) {
-                    continue;
-                }
                 let Some(to_bot) = all_bots.iter().find(|b| b.id == *mid) else {
                     continue;
                 };
                 // Never re-trigger Chief of Staff in a handoff loop
                 if to_bot.role == "chief_of_staff" {
+                    continue;
+                }
+                let max_replies: u8 = if llm::is_tech_lead_bot(to_bot) && llm::is_builder_bot(from_bot) {
+                    2
+                } else {
+                    1
+                };
+                if reply_counts.get(mid).copied().unwrap_or(0) >= max_replies
+                    || queued_ids.contains(mid)
+                {
                     continue;
                 }
                 let task_summary =
@@ -2393,7 +2382,7 @@ async fn stream_thread_message(
                     open_decision_count: 0,
                     artifacts: vec![],
                 });
-                replied_bot_ids.push(responder.id.clone());
+                *reply_counts.entry(responder.id.clone()).or_insert(0) += 1;
 
                 let extracted = orchestrator::extract_decisions_from_markdown(&final_content);
                 let cleaned = orchestrator::strip_decision_sections(&final_content);
@@ -2539,7 +2528,7 @@ async fn stream_thread_message(
                     &reply_mentions,
                     0,
                     &thread,
-                    &replied_bot_ids,
+                    &reply_counts,
                     &mut queued_bot_ids,
                     &mut handoff_queue,
                 );
@@ -2581,7 +2570,7 @@ async fn stream_thread_message(
                     }
                 }
                 bot_msg.artifacts = attached;
-                replied_bot_ids.push(responder.id.clone());
+                *reply_counts.entry(responder.id.clone()).or_insert(0) += 1;
                 thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
                 let _ = tx
                     .send(send_ev(ThreadStreamEvent::BotDone {
@@ -2613,7 +2602,7 @@ async fn stream_thread_message(
                     }
                 }
 
-                // Queue handoffs for any @mentioned participant bots (up to 2 hops)
+                // Queue handoffs for any @mentioned participant bots (up to 3 hops)
                 enqueue_handoffs(
                     &responder,
                     &bot_msg.id,
@@ -2621,23 +2610,30 @@ async fn stream_thread_message(
                     &reply_mentions,
                     0,
                     &thread,
-                    &replied_bot_ids,
+                    &reply_counts,
                     &mut queued_bot_ids,
                     &mut handoff_queue,
                 );
             }
         }
 
-        // Bounded 2-hop self-orchestration handoff queue: drop raw bot-to-bot chatter completely,
+        // Bounded 3-hop self-orchestration handoff queue: drop raw bot-to-bot chatter completely,
         // updating only the status handoff card and emitting decision_needed cards if decisions arise.
         while let Some(task) = handoff_queue.pop_front() {
-            if replied_bot_ids.contains(&task.to_bot_id) {
-                continue;
-            }
+            queued_bot_ids.remove(&task.to_bot_id);
             let Some(responder) = all_bots.iter().find(|b| b.id == task.to_bot_id).cloned() else {
                 continue;
             };
             if responder.role == "chief_of_staff" {
+                continue;
+            }
+            let max_replies: u8 =
+                if llm::is_tech_lead_bot(&responder) && llm::is_builder_bot(&task.from_bot) {
+                    2
+                } else {
+                    1
+                };
+            if reply_counts.get(&task.to_bot_id).copied().unwrap_or(0) >= max_replies {
                 continue;
             }
 
@@ -2829,7 +2825,7 @@ async fn stream_thread_message(
                 open_decision_count: 0,
                 artifacts: vec![],
             });
-            replied_bot_ids.push(responder.id.clone());
+            *reply_counts.entry(responder.id.clone()).or_insert(0) += 1;
 
             let sig = orchestrator::extract_status_summary(&final_content, &responder.name);
             let final_status = if sig.status == "blocked" {
@@ -2956,7 +2952,7 @@ async fn stream_thread_message(
                 }
             }
 
-            // Allow up to 2 hops
+            // Allow up to 3 hops
             let next_source_id = pickup_msg_id
                 .as_deref()
                 .unwrap_or(task.source_message_id.as_str());
@@ -2967,7 +2963,7 @@ async fn stream_thread_message(
                 &reply_mentions,
                 task.hop,
                 &thread,
-                &replied_bot_ids,
+                &reply_counts,
                 &mut queued_bot_ids,
                 &mut handoff_queue,
             );
@@ -2982,35 +2978,6 @@ async fn stream_thread_message(
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
 
-async fn respond_acp_permission(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<AcpPermissionDecisionReq>,
-) -> Response {
-    let ok = state.acp_swarm.resolve_permission(
-        &id,
-        &req.request_id,
-        &req.outcome,
-        req.option_id.as_deref(),
-    );
-    if ok {
-        Json(json!({ "ok": true })).into_response()
-    } else {
-        err_resp(
-            StatusCode::NOT_FOUND,
-            "Pending ACP permission request not found".into(),
-        )
-    }
-}
-
-async fn cancel_acp_turn(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
-    let cancelled = state.acp_swarm.cancel_thread(&id);
-    Json(json!({ "cancelled": cancelled })).into_response()
-}
-
 async fn regenerate_thread_message_stream(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -3022,14 +2989,6 @@ async fn regenerate_thread_message_stream(
         .get_thread(&id)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
-
-    if thread.parent_thread_id.is_none() && thread.decision_id.is_none() {
-        return Err(err_resp(
-            StatusCode::BAD_REQUEST,
-            "Antigravity Swarm threads use manual follow-ups or retry rather than automatic regeneration"
-                .into(),
-        ));
-    }
 
     let existing_msgs = state
         .db
@@ -4273,10 +4232,7 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_decision_posts_main_thread_card_and_sub_chat_context() {
         let db = Database::open_in_memory().unwrap();
-        let state = AppState {
-            db: db.clone(),
-            acp_swarm: crate::acp_swarm::AcpSwarmManager::new(),
-        };
+        let state = AppState { db: db.clone() };
         let thread = db
             .create_thread(CreateThreadReq {
                 title: "API v2".into(),
@@ -4352,10 +4308,7 @@ mod tests {
     #[tokio::test]
     async fn test_artifacts_routes_and_preview_server() {
         let db = Database::open_in_memory().unwrap();
-        let state = AppState {
-            db: db.clone(),
-            acp_swarm: crate::acp_swarm::AcpSwarmManager::new(),
-        };
+        let state = AppState { db: db.clone() };
         let base = std::env::temp_dir().join(format!("clankers-route-art-{}", Uuid::new_v4()));
         let site = base.join("demo");
         fs::create_dir_all(&site).unwrap();

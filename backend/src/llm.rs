@@ -148,6 +148,18 @@ pub fn build_onboarding_greeting(bot: &Bot, user_name: &str) -> (String, Interac
     (greeting, card)
 }
 
+pub fn is_tech_lead_bot(bot: &Bot) -> bool {
+    bot.id == "bot-tech-lead"
+        || bot.id == "bot-antigravity"
+        || bot.name.trim().eq_ignore_ascii_case("tech lead")
+}
+
+pub fn is_builder_bot(bot: &Bot) -> bool {
+    bot.id == "bot-builder"
+        || bot.id == "bot-claude-code"
+        || bot.name.trim().eq_ignore_ascii_case("builder")
+}
+
 pub fn resolve_effective_provider_model(bot: &Bot, settings: &AppSettings) -> (String, String) {
     let model = bot
         .antigravity_model
@@ -168,7 +180,15 @@ pub fn resolve_effective_provider_model(bot: &Bot, settings: &AppSettings) -> (S
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or("")
+        .unwrap_or_else(|| {
+            if is_tech_lead_bot(bot) {
+                "pro"
+            } else if is_builder_bot(bot) {
+                "flash"
+            } else {
+                ""
+            }
+        })
         .to_string();
 
     ("antigravity".to_string(), model)
@@ -270,6 +290,17 @@ fn resolve_thread_system_prompt(
         "Keep your response concise, actionable, and collaborative. You can tag teammates with `@Bot Name` when handing off a concrete next step."
     };
 
+    let has_tech_lead = thread.participants.iter().any(|p| {
+        p.bot_id == "bot-tech-lead"
+            || p.bot_id == "bot-antigravity"
+            || p.name.trim().eq_ignore_ascii_case("tech lead")
+    });
+    let has_builder = thread.participants.iter().any(|p| {
+        p.bot_id == "bot-builder"
+            || p.bot_id == "bot-claude-code"
+            || p.name.trim().eq_ignore_ascii_case("builder")
+    });
+
     let mut extra = format!(
         "You are participating in a multi-bot thread: #{} ({}).\n\
          Topic: {}\n\
@@ -285,6 +316,21 @@ fn resolve_thread_system_prompt(
         participant_list.join(", "),
         guidance
     );
+    if has_tech_lead && has_builder {
+        if bot.role == "chief_of_staff" {
+            extra.push_str(
+                "\n\nPlan-Execute team workflow: For engineering/implementation work, delegate planning to @Tech Lead first (who plans read-only and hands off execution to @Builder), and route non-engineering tracks to the relevant specialist.",
+            );
+        } else if is_tech_lead_bot(bot) {
+            extra.push_str(
+                "\n\nPlan-Execute Planner & Reviewer role: Investigate read-only, produce a concrete step-by-step plan naming target files/symbols, exact verification commands, and `Re-plan if:` triggers, then hand off execution by tagging @Builder. When @Builder hands back, review their diff/results and either confirm completion or issue a revised plan.",
+            );
+        } else if is_builder_bot(bot) {
+            extra.push_str(
+                "\n\nPlan-Execute Executor role: Wait for @Tech Lead's plan on non-trivial changes, execute each step faithfully without re-planning, verify with builds/tests, and hand back to @Tech Lead if a `Re-plan if:` trigger hits or when ready for final review.",
+            );
+        }
+    }
     if let Some(ws) = workspace_context {
         if !ws.trim().is_empty() {
             extra.push_str("\n\n");
@@ -642,6 +688,21 @@ mod tests {
         bot.model = Some("pro".into());
         assert_eq!(
             resolve_effective_provider_model(&bot, &settings),
+            ("antigravity".to_string(), "pro".to_string())
+        );
+
+        // Role defaults: Tech Lead -> pro, Builder -> flash when all explicit fields are empty
+        bot.model = None;
+        assert_eq!(
+            resolve_effective_provider_model(&bot, &settings),
+            ("antigravity".to_string(), "flash".to_string())
+        );
+
+        let mut tech_lead = bot.clone();
+        tech_lead.id = "bot-tech-lead".into();
+        tech_lead.name = "Tech Lead".into();
+        assert_eq!(
+            resolve_effective_provider_model(&tech_lead, &settings),
             ("antigravity".to_string(), "pro".to_string())
         );
     }
