@@ -13,8 +13,6 @@ export type BotShape =
   | 'star'
   | 'hexagon';
 
-export type AgentEngine = 'claude' | 'pi' | 'antigravity';
-
 export interface Bot {
   id: string;
   name: string;
@@ -26,9 +24,7 @@ export interface Bot {
   provider: string | null;
   model: string | null;
   working_dir: string | null;
-  claude_model?: string | null;
   antigravity_model?: string | null;
-  pi_model?: string | null;
   is_private: boolean;
   pinned: boolean;
   section: string | null;
@@ -250,30 +246,12 @@ export interface AppSettings {
   route_traffic: boolean;
   read_texts: boolean;
   send_texts: boolean;
-  provider: string;
-  model: string;
-  api_key: string;
-  base_url: string;
-  agent_engine: AgentEngine;
-  claude_model: string;
-  claude_cli_path: string;
-  claude_working_dir: string;
-  claude_permission_mode: string;
-  antigravity_mode: string;
   antigravity_cli_path: string;
-  antigravity_address: string;
-  antigravity_token: string;
   antigravity_model: string;
   antigravity_working_dir: string;
   antigravity_permission_mode: string;
-  antigravity_thread_mode: 'orchestrated' | 'acp_swarm' | string;
-  pi_cli_path: string;
-  pi_model: string;
-  pi_thinking_level: string;
   weekly_usage_pct: number;
   messages_sent: number;
-  provider_keys?: Record<string, string>;
-  provider_base_urls?: Record<string, string>;
 }
 
 export interface IntegrationCheck {
@@ -287,10 +265,7 @@ export interface IntegrationCheck {
 }
 
 export interface IntegrationsStatusResponse {
-  claude_code: IntegrationCheck;
-  anthropic: IntegrationCheck;
   antigravity: IntegrationCheck;
-  pi: IntegrationCheck;
 }
 
 export interface ThreadParticipant {
@@ -502,9 +477,6 @@ export interface ProviderModelsGroup {
 
 export interface IntegrationsModelsResponse {
   antigravity: ProviderModelsGroup;
-  anthropic: ProviderModelsGroup;
-  claude_code: ProviderModelsGroup;
-  pi: ProviderModelsGroup;
   fetched_at: string;
 }
 

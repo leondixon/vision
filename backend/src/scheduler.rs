@@ -359,7 +359,6 @@ for raw in sys.stdin:
 
         let db = Database::open_in_memory().unwrap();
         db.patch_settings(PatchSettingsReq {
-            agent_engine: Some("antigravity".into()),
             antigravity_cli_path: Some(script_path.to_string_lossy().to_string()),
             ..Default::default()
         })
@@ -376,9 +375,7 @@ for raw in sys.stdin:
                 provider: Some("antigravity".into()),
                 model: None,
                 working_dir: None,
-                claude_model: None,
                 antigravity_model: None,
-                pi_model: None,
             })
             .unwrap();
         let routine = db

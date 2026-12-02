@@ -1,6 +1,5 @@
 import { api, initApiBase } from '../api';
 import type {
-  AgentEngine,
   AppSettings,
   Artifact,
   ArtifactKind,
@@ -36,9 +35,7 @@ export interface CreateBotExtras {
   provider?: string | null;
   model?: string | null;
   working_dir?: string | null;
-  claude_model?: string | null;
   antigravity_model?: string | null;
-  pi_model?: string | null;
 }
 
 export interface ThreadThinkingBot {
@@ -172,30 +169,12 @@ export class AppStore {
     route_traffic: true,
     read_texts: false,
     send_texts: false,
-    provider: 'local_smart',
-    model: 'grok-3-mini',
-    api_key: '',
-    base_url: '',
-    agent_engine: 'claude',
-    claude_model: 'sonnet',
-    claude_cli_path: 'claude',
-    claude_working_dir: '',
-    claude_permission_mode: 'default',
-    antigravity_mode: 'acp',
     antigravity_cli_path: 'agy',
-    antigravity_address: '',
-    antigravity_token: '',
     antigravity_model: 'flash',
     antigravity_working_dir: '',
     antigravity_permission_mode: 'default',
-    antigravity_thread_mode: 'orchestrated',
-    pi_cli_path: 'pi',
-    pi_model: '',
-    pi_thinking_level: '',
     weekly_usage_pct: 0,
-    messages_sent: 0,
-    provider_keys: {},
-    provider_base_urls: {}
+    messages_sent: 0
   });
 
   // Per-bot and per-thread streaming state (never blocks or gets stuck on chat switch)
@@ -1152,9 +1131,7 @@ export class AppStore {
       provider: bot.provider,
       model: bot.model,
       working_dir: bot.working_dir,
-      claude_model: bot.claude_model ?? null,
       antigravity_model: bot.antigravity_model ?? null,
-      pi_model: bot.pi_model ?? null,
       is_private: bot.is_private,
       section: bot.section
     });
@@ -1700,7 +1677,6 @@ export class AppStore {
     created_by_bot_id?: string | null;
     origin_message_id?: string | null;
     initial_message?: string;
-    execution_mode?: 'orchestrated' | 'acp_swarm';
     acp_working_dir?: string | null;
   }) {
     const { initial_message, ...createPayload } = body;
@@ -1902,11 +1878,7 @@ export class AppStore {
                 bot_provider: ev.bot_provider ?? null
               }
             };
-            const isSwarm =
-              this.isAntigravity &&
-              thread.execution_mode === 'acp_swarm' &&
-              !thread.parent_thread_id &&
-              !thread.decision_id;
+            const isSwarm = !thread.parent_thread_id && !thread.decision_id;
             if (!isSwarm || (this.threadWorkingBots[thread.id]?.length ?? 0) === 0) {
               this.threadWorkingBots = {
                 ...this.threadWorkingBots,
@@ -1931,11 +1903,7 @@ export class AppStore {
               [thread.id]: (this.threadStreamingTexts[thread.id] ?? '') + (ev.text || '')
             };
           } else if (ev.type === 'bot_done') {
-            const isSwarm =
-              this.isAntigravity &&
-              thread.execution_mode === 'acp_swarm' &&
-              !thread.parent_thread_id &&
-              !thread.decision_id;
+            const isSwarm = !thread.parent_thread_id && !thread.decision_id;
             if (!isSwarm) {
               this.threadThinkingBots = { ...this.threadThinkingBots, [thread.id]: null };
             }
@@ -3222,10 +3190,7 @@ export class AppStore {
     const participantIds: string[] = [];
     if (this.chiefOfStaffBot) participantIds.push(this.chiefOfStaffBot.id);
     for (const b of this.bots) {
-      if (
-        (b.provider === 'claude_code' || b.provider === 'antigravity') &&
-        !participantIds.includes(b.id)
-      ) {
+      if (!participantIds.includes(b.id) && participantIds.length < 4) {
         participantIds.push(b.id);
       }
     }
@@ -3241,36 +3206,6 @@ export class AppStore {
       origin_message_id: msg.id,
       initial_message: msg.content
     });
-  }
-
-  get agentEngine(): AgentEngine {
-    if (this.settings.agent_engine === 'antigravity') return 'antigravity';
-    if (this.settings.agent_engine === 'pi') return 'pi';
-    return 'claude';
-  }
-
-  get isAntigravity(): boolean {
-    return this.agentEngine === 'antigravity';
-  }
-
-  get isPi(): boolean {
-    return this.agentEngine === 'pi';
-  }
-
-  async setAgentEngine(engine: AgentEngine) {
-    if (this.agentEngine === engine) return;
-    await this.updateSettings({ agent_engine: engine });
-    if (this.settings.agent_engine !== engine) {
-      this.showToast('Backend is out of date — restart the app to enable global engine switching');
-      return;
-    }
-    this.showToast(
-      engine === 'antigravity'
-        ? 'Switched globally to Antigravity'
-        : engine === 'pi'
-          ? 'Switched globally to Pi'
-          : 'Switched globally to Claude'
-    );
   }
 
   async updateSettings(patch: Partial<AppSettings>) {

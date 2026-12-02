@@ -159,9 +159,7 @@ export const api = {
     provider?: string | null;
     model?: string | null;
     working_dir?: string | null;
-    claude_model?: string | null;
     antigravity_model?: string | null;
-    pi_model?: string | null;
     is_private?: boolean;
     section?: string | null;
   }) => jsonFetch<Bot>('/api/bots', { method: 'POST', body: JSON.stringify(body) }),
@@ -254,7 +252,7 @@ export const api = {
     jsonFetch<IntegrationsModelsResponse>(
       refresh ? '/api/integrations/models?refresh=true' : '/api/integrations/models'
     ),
-  testIntegration: (integration: 'claude_code' | 'pi' | 'antigravity' | 'anthropic') =>
+  testIntegration: (integration: 'antigravity' = 'antigravity') =>
     jsonFetch<{ ok: boolean; message: string; check: IntegrationCheck }>('/api/integrations/test', {
       method: 'POST',
       body: JSON.stringify({ integration })
@@ -272,7 +270,6 @@ export const api = {
     created_by_bot_id?: string | null;
     origin_message_id?: string | null;
     initial_message?: string;
-    execution_mode?: 'orchestrated' | 'acp_swarm';
     acp_working_dir?: string | null;
   }) => jsonFetch<Thread>('/api/threads', { method: 'POST', body: JSON.stringify(body) }),
   respondAcpPermission: (

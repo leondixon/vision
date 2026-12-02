@@ -479,9 +479,7 @@ impl Database {
         ensure_column(&conn, "bots", "provider", "TEXT")?;
         ensure_column(&conn, "bots", "model", "TEXT")?;
         ensure_column(&conn, "bots", "working_dir", "TEXT")?;
-        ensure_column(&conn, "bots", "claude_model", "TEXT")?;
         ensure_column(&conn, "bots", "antigravity_model", "TEXT")?;
-        ensure_column(&conn, "bots", "pi_model", "TEXT")?;
         ensure_column(&conn, "messages", "thread_ref_json", "TEXT")?;
         ensure_column(&conn, "connectors", "credentials", "TEXT")?;
         ensure_column(&conn, "threads", "parent_thread_id", "TEXT")?;
@@ -806,22 +804,10 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
 
-        // Ensure global AI Agent connectors
+        // Ensure global AI Agent connector (Antigravity ACP)
         conn.execute(
             "INSERT OR IGNORE INTO connectors (id, bot_id, app_id, name, subtitle, category, icon_key, connected)
-             VALUES ('conn-claude-code', NULL, 'claude-code', 'Claude Code', 'Local engineering CLI agent', 'AI Agents', 'claude', 1)",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT OR IGNORE INTO connectors (id, bot_id, app_id, name, subtitle, category, icon_key, connected)
-             VALUES ('conn-antigravity', NULL, 'antigravity', 'Antigravity', 'Autonomous research & workspace agent', 'AI Agents', 'antigravity', 1)",
-            [],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT OR IGNORE INTO connectors (id, bot_id, app_id, name, subtitle, category, icon_key, connected)
-             VALUES ('conn-pi', NULL, 'pi', 'Pi', 'Multi-provider coding agent CLI (RPC)', 'AI Agents', 'pi', 1)",
+             VALUES ('conn-antigravity', NULL, 'antigravity', 'Antigravity', 'Autonomous research & workspace agent (ACP)', 'AI Agents', 'antigravity', 1)",
             [],
         )
         .map_err(|e| e.to_string())?;
@@ -1352,9 +1338,7 @@ impl Database {
             provider: r.get(20)?,
             model: r.get(21)?,
             working_dir: r.get(22)?,
-            claude_model: r.get(23)?,
-            antigravity_model: r.get(24)?,
-            pi_model: r.get(25)?,
+            antigravity_model: r.get(23)?,
         })
     }
 
@@ -1362,13 +1346,12 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT OR IGNORE INTO connectors (id, bot_id, app_id, name, subtitle, category, icon_key, connected)
-             VALUES ('conn-antigravity', NULL, 'antigravity', 'Antigravity', 'Autonomous research & workspace agent', 'AI Agents', 'antigravity', 1)",
+             VALUES ('conn-antigravity', NULL, 'antigravity', 'Antigravity', 'Autonomous research & workspace agent (ACP)', 'AI Agents', 'antigravity', 1)",
             [],
         )
         .map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT OR IGNORE INTO connectors (id, bot_id, app_id, name, subtitle, category, icon_key, connected)
-             VALUES ('conn-pi', NULL, 'pi', 'Pi', 'Multi-provider coding agent CLI (RPC)', 'AI Agents', 'pi', 1)",
+            "DELETE FROM connectors WHERE id IN ('conn-pi', 'conn-claude-code') OR app_id IN ('pi', 'claude-code')",
             [],
         )
         .map_err(|e| e.to_string())?;
@@ -1385,14 +1368,14 @@ impl Database {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, claude_model, antigravity_model, pi_model
+                    role, provider, model, working_dir, antigravity_model
              FROM bots
              ORDER BY pinned DESC, last_message_at DESC"
         } else {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, claude_model, antigravity_model, pi_model
+                    role, provider, model, working_dir, antigravity_model
              FROM bots
              WHERE hidden = 0
              ORDER BY pinned DESC, last_message_at DESC"
@@ -1416,7 +1399,7 @@ impl Database {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, claude_model, antigravity_model, pi_model
+                    role, provider, model, working_dir, antigravity_model
              FROM bots WHERE id = ?1",
             params![id],
             Self::row_to_bot,
@@ -1439,9 +1422,9 @@ impl Database {
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.execute(
-                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir, claude_model, antigravity_model, pi_model)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                params![id, name, req.shape, req.color, req.description, req.system_prompt, now, role, req.provider, req.model, req.working_dir, req.claude_model, req.antigravity_model, req.pi_model],
+                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir, antigravity_model)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![id, name, req.shape, req.color, req.description, req.system_prompt, now, role, req.provider, req.model, req.working_dir, req.antigravity_model],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1472,9 +1455,7 @@ impl Database {
         let provider = req.provider.unwrap_or(existing.provider);
         let model = req.model.unwrap_or(existing.model);
         let working_dir = req.working_dir.unwrap_or(existing.working_dir);
-        let claude_model = req.claude_model.unwrap_or(existing.claude_model);
         let antigravity_model = req.antigravity_model.unwrap_or(existing.antigravity_model);
-        let pi_model = req.pi_model.unwrap_or(existing.pi_model);
 
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -1482,8 +1463,8 @@ impl Database {
                 "UPDATE bots SET name=?1, shape=?2, color=?3, description=?4, system_prompt=?5,
                  is_private=?6, pinned=?7, section=?8, hidden=?9, unread_count=?10,
                  voice=?11, voice_speed=?12, language=?13, computer_status=?14, updated_at=?15,
-                 role=?16, provider=?17, model=?18, working_dir=?19, claude_model=?20, antigravity_model=?21, pi_model=?22
-                 WHERE id=?23",
+                 role=?16, provider=?17, model=?18, working_dir=?19, antigravity_model=?20
+                 WHERE id=?21",
                 params![
                     name,
                     shape,
@@ -1504,9 +1485,7 @@ impl Database {
                     provider,
                     model,
                     working_dir,
-                    claude_model,
                     antigravity_model,
-                    pi_model,
                     id
                 ],
             )
@@ -2541,37 +2520,8 @@ impl Database {
             None => AppSettings::default(),
         };
 
-        settings.agent_engine = normalize_agent_engine(&settings.agent_engine);
-        settings.antigravity_mode = "acp".to_string();
         settings.antigravity_permission_mode =
             normalize_antigravity_permission_mode(&settings.antigravity_permission_mode);
-        settings.antigravity_thread_mode =
-            normalize_antigravity_thread_mode(&settings.antigravity_thread_mode);
-        if settings.claude_model.trim().is_empty()
-            && crate::integrations::is_valid_claude_model(&settings.model)
-        {
-            settings.claude_model = settings.model.clone();
-        }
-
-        // Decrypt secrets at rest
-        if !settings.api_key.is_empty() {
-            match decrypt_secret(&self.secret_key, &settings.api_key) {
-                Ok(plain) => settings.api_key = plain,
-                Err(e) => eprintln!("Warning: failed to decrypt settings.api_key: {e}"),
-            }
-        }
-        let mut decrypted_keys = std::collections::HashMap::with_capacity(settings.provider_keys.len());
-        for (k, v) in &settings.provider_keys {
-            match decrypt_secret(&self.secret_key, v) {
-                Ok(plain) => {
-                    decrypted_keys.insert(k.clone(), plain);
-                }
-                Err(e) => {
-                    eprintln!("Warning: failed to decrypt provider_keys[{k}]: {e}");
-                }
-            }
-        }
-        settings.provider_keys = decrypted_keys;
 
         // Compute rolling 7-day messages_sent & weekly_usage_pct from messages + thread_messages
         let cutoff = (Utc::now() - Duration::days(7)).to_rfc3339();
@@ -2601,19 +2551,7 @@ impl Database {
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
-        let mut to_store = settings.clone();
-        if !to_store.api_key.is_empty() {
-            to_store.api_key = encrypt_secret(&self.secret_key, &to_store.api_key)?;
-        }
-        let mut enc_keys = std::collections::HashMap::with_capacity(to_store.provider_keys.len());
-        for (k, v) in &to_store.provider_keys {
-            if !v.is_empty() {
-                enc_keys.insert(k.clone(), encrypt_secret(&self.secret_key, v)?);
-            }
-        }
-        to_store.provider_keys = enc_keys;
-
-        let json = serde_json::to_string(&to_store).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string(settings).map_err(|e| e.to_string())?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('app', ?1)",
@@ -2625,9 +2563,6 @@ impl Database {
 
     pub fn patch_settings(&self, req: PatchSettingsReq) -> Result<AppSettings, String> {
         let mut s = self.get_settings()?;
-        let explicit_provider = req.provider.is_some();
-        let explicit_model = req.model.is_some();
-        let explicit_claude_model = req.claude_model.is_some();
         if let Some(v) = req.user_name {
             s.user_name = v;
         }
@@ -2670,88 +2605,8 @@ impl Database {
         if let Some(v) = req.send_texts {
             s.send_texts = v;
         }
-        if let Some(v) = req.provider {
-            s.provider = v;
-        }
-        if let Some(v) = req.model {
-            if !explicit_claude_model
-                && s.provider == "claude_code"
-                && (v.trim().is_empty() || crate::integrations::is_valid_claude_model(&v))
-            {
-                s.claude_model = v.clone();
-            }
-            s.model = v;
-        }
-        if let Some(v) = req.claude_model {
-            if !explicit_model && s.provider == "claude_code" {
-                s.model = v.clone();
-            }
-            s.claude_model = v;
-        }
-        if let Some(v) = req.agent_engine {
-            let normalized = normalize_agent_engine(&v);
-            s.agent_engine = normalized.clone();
-            if normalized == "claude" {
-                if !explicit_provider
-                    && (s.provider.trim().is_empty()
-                        || s.provider == "local_smart"
-                        || s.provider == "antigravity"
-                        || s.provider == "pi")
-                {
-                    s.provider = "claude_code".to_string();
-                }
-                if s.provider == "claude_code"
-                    && !explicit_model
-                    && !crate::integrations::is_valid_claude_model(&s.model)
-                {
-                    s.model = s.claude_model.clone();
-                }
-            } else if normalized == "antigravity" {
-                if !explicit_provider
-                    && (s.provider.trim().is_empty()
-                        || s.provider == "local_smart"
-                        || s.provider == "claude_code"
-                        || s.provider == "pi")
-                {
-                    s.provider = "antigravity".to_string();
-                }
-            } else if normalized == "pi" {
-                if !explicit_provider
-                    && (s.provider.trim().is_empty()
-                        || s.provider == "local_smart"
-                        || s.provider == "claude_code"
-                        || s.provider == "antigravity")
-                {
-                    s.provider = "pi".to_string();
-                }
-            }
-        }
-        if let Some(v) = req.api_key {
-            s.api_key = v;
-        }
-        if let Some(v) = req.base_url {
-            s.base_url = v;
-        }
-        if let Some(v) = req.claude_cli_path {
-            s.claude_cli_path = v;
-        }
-        if let Some(v) = req.claude_working_dir {
-            s.claude_working_dir = v;
-        }
-        if let Some(v) = req.claude_permission_mode {
-            s.claude_permission_mode = v;
-        }
-        if req.antigravity_mode.is_some() {
-            s.antigravity_mode = "acp".to_string();
-        }
         if let Some(v) = req.antigravity_cli_path {
             s.antigravity_cli_path = v;
-        }
-        if let Some(v) = req.antigravity_address {
-            s.antigravity_address = v;
-        }
-        if let Some(v) = req.antigravity_token {
-            s.antigravity_token = v;
         }
         if let Some(v) = req.antigravity_model {
             s.antigravity_model = v;
@@ -2761,36 +2616,6 @@ impl Database {
         }
         if let Some(v) = req.antigravity_permission_mode {
             s.antigravity_permission_mode = normalize_antigravity_permission_mode(&v);
-        }
-        if let Some(v) = req.antigravity_thread_mode {
-            s.antigravity_thread_mode = normalize_antigravity_thread_mode(&v);
-        }
-        if let Some(v) = req.pi_cli_path {
-            s.pi_cli_path = v;
-        }
-        if let Some(v) = req.pi_model {
-            s.pi_model = v;
-        }
-        if let Some(v) = req.pi_thinking_level {
-            s.pi_thinking_level = v;
-        }
-        if let Some(map) = req.provider_keys {
-            for (k, v) in map {
-                if v.trim().is_empty() {
-                    s.provider_keys.remove(&k);
-                } else {
-                    s.provider_keys.insert(k, v);
-                }
-            }
-        }
-        if let Some(map) = req.provider_base_urls {
-            for (k, v) in map {
-                if v.trim().is_empty() {
-                    s.provider_base_urls.remove(&k);
-                } else {
-                    s.provider_base_urls.insert(k, v);
-                }
-            }
         }
         self.save_settings(&s)?;
         Ok(s)
@@ -2836,15 +2661,14 @@ impl Database {
         Ok(out)
     }
 
-    fn normalize_execution_mode(raw: Option<&str>) -> String {
-        match raw.map(str::trim) {
-            Some("acp_swarm") => "acp_swarm".to_string(),
-            _ => "orchestrated".to_string(),
-        }
-    }
-
     fn row_to_thread(r: &rusqlite::Row<'_>) -> rusqlite::Result<Thread> {
-        let raw_mode: Option<String> = r.get(20)?;
+        let parent_thread_id: Option<String> = r.get(13)?;
+        let decision_id: Option<String> = r.get(17)?;
+        let execution_mode = if parent_thread_id.is_none() && decision_id.is_none() {
+            "acp_swarm".to_string()
+        } else {
+            "orchestrated".to_string()
+        };
         Ok(Thread {
             id: r.get(0)?,
             title: r.get(1)?,
@@ -2860,14 +2684,14 @@ impl Database {
             created_at: r.get(11)?,
             updated_at: r.get(12)?,
             participants: Vec::new(),
-            parent_thread_id: r.get(13)?,
+            parent_thread_id,
             parent_message_id: r.get(14)?,
             side_thread_count: r.get(15)?,
             message_count: r.get(16)?,
-            decision_id: r.get(17)?,
+            decision_id,
             decision_count: r.get(18)?,
             open_decision_count: r.get(19)?,
-            execution_mode: Self::normalize_execution_mode(raw_mode.as_deref()),
+            execution_mode,
             acp_session_id: r.get(21)?,
             acp_working_dir: r.get(22)?,
             projects: Vec::new(),
@@ -3196,21 +3020,10 @@ impl Database {
             .filter(|s| !s.trim().is_empty())
             .map(orchestrator::slugify)
             .unwrap_or_else(|| orchestrator::slugify(&title));
-        let execution_mode = match req.execution_mode.as_deref() {
-            Some(raw) if req.parent_thread_id.is_none() => Self::normalize_execution_mode(Some(raw)),
-            Some(_) => "orchestrated".to_string(),
-            None => {
-                if req.parent_thread_id.is_some() {
-                    "orchestrated".to_string()
-                } else {
-                    let s = self.get_settings().unwrap_or_default();
-                    if s.agent_engine == "antigravity" && s.antigravity_thread_mode == "acp_swarm" {
-                        "acp_swarm".to_string()
-                    } else {
-                        "orchestrated".to_string()
-                    }
-                }
-            }
+        let execution_mode = if req.parent_thread_id.is_none() {
+            "acp_swarm".to_string()
+        } else {
+            "orchestrated".to_string()
         };
         let acp_working_dir = req
             .acp_working_dir
@@ -5091,7 +4904,7 @@ impl Database {
                 "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                         section, hidden, unread_count, voice, voice_speed, language, computer_status,
                         last_message_preview, last_message_at, created_at, updated_at,
-                        role, provider, model, working_dir, claude_model, antigravity_model, pi_model
+                        role, provider, model, working_dir, antigravity_model
                  FROM bots
                  WHERE updated_at > ?1
                  ORDER BY pinned DESC, last_message_at DESC",
@@ -6155,9 +5968,7 @@ mod tests {
                 provider: Some("claude_code".into()),
                 model: Some("claude-sonnet-4-6".into()),
                 working_dir: Some("/tmp".into()),
-                claude_model: None,
                 antigravity_model: None,
-                pi_model: None,
             })
             .unwrap();
         assert_eq!(created.name, "Test Bot");
@@ -6229,9 +6040,9 @@ mod tests {
 
         // Old v1 settings JSON must deserialize cleanly with new defaults
         let settings = db.get_settings().unwrap();
-        assert_eq!(settings.claude_cli_path, "claude");
-        assert_eq!(settings.antigravity_mode, "acp");
         assert_eq!(settings.antigravity_cli_path, "agy");
+        assert_eq!(settings.antigravity_model, "flash");
+        assert_eq!(settings.antigravity_permission_mode, "default");
     }
 
     #[test]
@@ -6434,34 +6245,6 @@ mod tests {
         assert_eq!(decrypt_secret(&key, "").unwrap(), "");
 
         let db = Database::open_in_memory().unwrap();
-        // Settings api_key and provider_keys encrypted in DB, decrypted on read
-        let mut pkeys = std::collections::HashMap::new();
-        pkeys.insert("openai".to_string(), "sk-openai-123".to_string());
-        let patched = db
-            .patch_settings(PatchSettingsReq {
-                api_key: Some("sk-global-456".into()),
-                provider_keys: Some(pkeys),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(patched.api_key, "sk-global-456");
-        assert_eq!(
-            patched.provider_keys.get("openai").map(String::as_str),
-            Some("sk-openai-123")
-        );
-
-        let raw_settings_json: String = {
-            let conn = db.conn.lock().unwrap();
-            conn.query_row(
-                "SELECT value_json FROM settings WHERE key = 'app'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        assert!(!raw_settings_json.contains("sk-global-456"));
-        assert!(!raw_settings_json.contains("sk-openai-123"));
-        assert!(raw_settings_json.contains("enc:v1:"));
 
         // Vault password encrypted in DB, decrypted on read
         let v = db
@@ -6522,9 +6305,7 @@ mod tests {
                 provider: None,
                 model: None,
                 working_dir: None,
-                claude_model: None,
                 antigravity_model: None,
-                pi_model: None,
             })
             .unwrap();
 
@@ -7383,7 +7164,7 @@ mod tests {
         let reloaded = db.get_thread(&acp_thread.id).unwrap().unwrap();
         assert_eq!(reloaded.acp_session_id.as_deref(), Some("sess-abc-123"));
 
-        // Unknown execution_mode normalizes to "orchestrated"
+        // Top-level threads always normalize to "acp_swarm"
         let normalized = db
             .create_thread(CreateThreadReq {
                 title: "Normal Thread".into(),
@@ -7401,7 +7182,7 @@ mod tests {
                 acp_working_dir: Some("   ".into()),
             })
             .unwrap();
-        assert_eq!(normalized.execution_mode, "orchestrated");
+        assert_eq!(normalized.execution_mode, "acp_swarm");
         assert_eq!(normalized.acp_working_dir, None);
 
         // Board seq deduplication helper
@@ -7610,9 +7391,7 @@ mod tests {
                 provider: None,
                 model: None,
                 working_dir: None,
-                claude_model: None,
                 antigravity_model: None,
-                pi_model: None,
             })
             .unwrap();
 
@@ -7684,62 +7463,31 @@ mod tests {
     }
 
     #[test]
-    fn test_global_agent_engine_and_per_engine_bot_models() {
+    fn test_antigravity_settings_bot_models_and_legacy_json_compat() {
         let db = Database::open_in_memory().unwrap();
 
-        // Default settings start on claude with default models
+        // Default settings start on Antigravity ACP with default model
         let s0 = db.get_settings().unwrap();
-        assert_eq!(s0.agent_engine, "claude");
-        assert_eq!(s0.claude_model, "sonnet");
+        assert_eq!(s0.antigravity_cli_path, "agy");
         assert_eq!(s0.antigravity_model, "flash");
+        assert_eq!(s0.antigravity_permission_mode, "default");
 
-        // Switching to antigravity normalizes aliases and defaults new threads to orchestrated (Claude parity)
+        // Updating Antigravity settings normalizes permission mode
         let s1 = db
             .patch_settings(PatchSettingsReq {
-                agent_engine: Some("AGY".into()),
+                antigravity_cli_path: Some("/usr/local/bin/agy".into()),
                 antigravity_model: Some("gemini-4-neon-high".into()),
                 antigravity_working_dir: Some("/tmp/agy-ws".into()),
                 antigravity_permission_mode: Some("acceptEdits".into()),
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(s1.agent_engine, "antigravity");
-        assert_eq!(s1.provider, "antigravity");
-        assert_eq!(s1.antigravity_mode, "acp");
+        assert_eq!(s1.antigravity_cli_path, "/usr/local/bin/agy");
         assert_eq!(s1.antigravity_model, "gemini-4-neon-high");
         assert_eq!(s1.antigravity_working_dir, "/tmp/agy-ws");
         assert_eq!(s1.antigravity_permission_mode, "accept-edits");
-        assert_eq!(s1.antigravity_thread_mode, "orchestrated");
 
-        let t_agy_orch = db
-            .create_thread(CreateThreadReq {
-                title: "Global Agy Orchestrated Thread".into(),
-                slug: None,
-                topic: None,
-                participant_ids: vec![],
-                team_ids: vec![],
-                project_ids: vec![],
-                created_by_bot_id: None,
-                origin_message_id: None,
-                initial_message: None,
-                parent_thread_id: None,
-                parent_message_id: None,
-                execution_mode: None,
-                acp_working_dir: None,
-            })
-            .unwrap();
-        assert_eq!(t_agy_orch.execution_mode, "orchestrated");
-
-        // Opting into antigravity_thread_mode = acp_swarm defaults top-level threads to acp_swarm,
-        // while side threads always remain orchestrated
-        let s1_swarm = db
-            .patch_settings(PatchSettingsReq {
-                antigravity_thread_mode: Some("acp_swarm".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(s1_swarm.antigravity_thread_mode, "acp_swarm");
-
+        // Top-level threads default to acp_swarm, while side threads remain orchestrated
         let t_agy = db
             .create_thread(CreateThreadReq {
                 title: "Global Agy Swarm Thread".into(),
@@ -7778,77 +7526,47 @@ mod tests {
             .unwrap();
         assert_eq!(t_agy_side.execution_mode, "orchestrated");
 
-        // Switching back to claude promotes local_smart -> claude_code and syncs claude_model
-        let s2 = db
-            .patch_settings(PatchSettingsReq {
-                agent_engine: Some("claude".into()),
-                claude_model: Some("opus".into()),
-                ..Default::default()
+        // Legacy settings JSON containing removed Pi/Claude fields still deserializes cleanly
+        {
+            let conn = db.conn.lock().unwrap();
+            let legacy_json = serde_json::json!({
+                "user_name": "Legacy User",
+                "user_email": "legacy@clankers.local",
+                "user_initials": "LU",
+                "theme": "Dark",
+                "accent": "Bot color",
+                "language": "Follow system",
+                "spellcheck": true,
+                "send_with_cmd_enter": false,
+                "microphone": "System default",
+                "hardware_acceleration": true,
+                "execution_mode": "Ask every time",
+                "route_traffic": true,
+                "read_texts": false,
+                "send_texts": false,
+                "weekly_usage_pct": 0,
+                "messages_sent": 0,
+                "agent_engine": "pi",
+                "pi_cli_path": "/opt/homebrew/bin/pi",
+                "pi_model": "openai-codex/gpt-5.4",
+                "claude_cli_path": "/opt/homebrew/bin/claude",
+                "antigravity_model": "pro"
             })
+            .to_string();
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('app', ?1)",
+                params![legacy_json],
+            )
             .unwrap();
-        assert_eq!(s2.agent_engine, "claude");
-        assert_eq!(s2.provider, "claude_code");
-        assert_eq!(s2.claude_model, "opus");
-        assert_eq!(s2.model, "opus");
+        }
+        let reloaded = db.get_settings().unwrap();
+        assert_eq!(reloaded.user_name, "Legacy User");
+        assert_eq!(reloaded.antigravity_model, "pro");
 
-        let t_claude = db
-            .create_thread(CreateThreadReq {
-                title: "Global Claude Thread".into(),
-                slug: None,
-                topic: None,
-                participant_ids: vec![],
-                team_ids: vec![],
-                project_ids: vec![],
-                created_by_bot_id: None,
-                origin_message_id: None,
-                initial_message: None,
-                parent_thread_id: None,
-                parent_message_id: None,
-                execution_mode: None,
-                acp_working_dir: None,
-            })
-            .unwrap();
-        assert_eq!(t_claude.execution_mode, "orchestrated");
-
-        // Switching to pi normalizes aliases, promotes provider to pi, and keeps orchestrated threads
-        let s_pi = db
-            .patch_settings(PatchSettingsReq {
-                agent_engine: Some("pi-agent".into()),
-                pi_cli_path: Some("/opt/homebrew/bin/pi".into()),
-                pi_model: Some("openai-codex/gpt-5.4".into()),
-                pi_thinking_level: Some("high".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(s_pi.agent_engine, "pi");
-        assert_eq!(s_pi.provider, "pi");
-        assert_eq!(s_pi.pi_cli_path, "/opt/homebrew/bin/pi");
-        assert_eq!(s_pi.pi_model, "openai-codex/gpt-5.4");
-        assert_eq!(s_pi.pi_thinking_level, "high");
-
-        let t_pi = db
-            .create_thread(CreateThreadReq {
-                title: "Global Pi Thread".into(),
-                slug: None,
-                topic: None,
-                participant_ids: vec![],
-                team_ids: vec![],
-                project_ids: vec![],
-                created_by_bot_id: None,
-                origin_message_id: None,
-                initial_message: None,
-                parent_thread_id: None,
-                parent_message_id: None,
-                execution_mode: None,
-                acp_working_dir: None,
-            })
-            .unwrap();
-        assert_eq!(t_pi.execution_mode, "orchestrated");
-
-        // Bots persist independent claude_model, antigravity_model, and pi_model overrides
+        // Bots persist and clear antigravity_model overrides
         let bot = db
             .create_bot(CreateBotReq {
-                name: "Dual Model Bot".into(),
+                name: "ACP Bot".into(),
                 shape: "hexagon".into(),
                 color: "#1884fc".into(),
                 description: String::new(),
@@ -7857,29 +7575,33 @@ mod tests {
                 provider: None,
                 model: None,
                 working_dir: None,
-                claude_model: Some("opus".into()),
                 antigravity_model: Some("gemini-4-neon-high".into()),
-                pi_model: Some("openai-codex/gpt-5.5".into()),
             })
             .unwrap();
-        assert_eq!(bot.claude_model.as_deref(), Some("opus"));
         assert_eq!(bot.antigravity_model.as_deref(), Some("gemini-4-neon-high"));
-        assert_eq!(bot.pi_model.as_deref(), Some("openai-codex/gpt-5.5"));
 
         let updated = db
             .update_bot(
                 &bot.id,
                 UpdateBotReq {
-                    claude_model: Some(None),
                     antigravity_model: Some(Some("pro".into())),
-                    pi_model: Some(None),
                     ..Default::default()
                 },
             )
             .unwrap()
             .unwrap();
-        assert_eq!(updated.claude_model, None);
         assert_eq!(updated.antigravity_model.as_deref(), Some("pro"));
-        assert_eq!(updated.pi_model, None);
+
+        let cleared = db
+            .update_bot(
+                &bot.id,
+                UpdateBotReq {
+                    antigravity_model: Some(None),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.antigravity_model, None);
     }
 }

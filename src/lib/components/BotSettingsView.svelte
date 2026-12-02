@@ -20,7 +20,6 @@
     RefreshCw,
     Eraser,
     FileText,
-    Server,
     Sparkles
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
@@ -29,11 +28,9 @@
   import { store } from '../stores/app.svelte';
   import { BOT_SHAPES, BOT_SWATCHES, getEffectiveSwatch } from '../colors';
   import {
-    PROVIDER_OPTIONS,
-    getDefaultEngineModelLabel,
-    getEngineModels,
-    groupModelsForProvider,
-    isClaudeModelId
+    getAntigravityModels,
+    getDefaultAntigravityModelLabel,
+    groupAntigravityModels
   } from '../models';
   import type { Skill, VaultEntry } from '../types';
 
@@ -46,12 +43,8 @@
   let editingAbout = $state(false);
   let descDraft = $state('');
   let promptDraft = $state('');
-  let claudeModelDraft = $state('');
-  let customClaudeModelMode = $state(false);
   let antigravityModelDraft = $state('');
   let customAntigravityModelMode = $state(false);
-  let piModelDraft = $state('');
-  let customPiModelMode = $state(false);
   let workingDirDraft = $state('');
   let savingModel = $state(false);
   let savingWorkingDir = $state(false);
@@ -92,47 +85,10 @@
   const swatch = $derived(
     getEffectiveSwatch(bot?.color || '#a16b39', store.settings.accent)
   );
-  const effectiveClaudeProvider = $derived(
-    bot?.provider === 'anthropic' || (!bot?.provider && store.settings.provider === 'anthropic')
-      ? 'anthropic'
-      : 'claude_code'
-  );
-  const claudeProviderGroup = $derived(
-    getEngineModels('claude', store.providerModels, effectiveClaudeProvider)
-  );
-  const claudeAvailableModels = $derived.by(() => {
-    const list = claudeProviderGroup?.models ?? [];
-    if (list.length > 0) return list;
-    return [
-      { id: 'opus', name: 'Claude Opus (Latest)', provider: 'claude_code', is_default: false },
-      { id: 'sonnet', name: 'Claude Sonnet (Latest)', provider: 'claude_code', is_default: true },
-      { id: 'haiku', name: 'Claude Haiku (Latest)', provider: 'claude_code', is_default: false }
-    ];
-  });
-  const effectiveBotClaudeModel = $derived.by(() => {
-    const explicit = (bot?.claude_model || '').trim();
-    if (explicit) return explicit;
-    const legacy = (bot?.model || '').trim();
-    if (legacy && isClaudeModelId(legacy)) return legacy;
-    return '';
-  });
-  const claudeModelInList = $derived(
-    Boolean(effectiveBotClaudeModel && claudeAvailableModels.some((m) => m.id === effectiveBotClaudeModel))
-  );
-  const showCustomClaudeModelInput = $derived(
-    customClaudeModelMode || (Boolean(effectiveBotClaudeModel) && !claudeModelInList)
-  );
-  const claudeModelSelectValue = $derived(
-    showCustomClaudeModelInput ? '__custom__' : claudeModelInList ? effectiveBotClaudeModel : ''
-  );
-  const claudeDefaultLabel = $derived(
-    getDefaultEngineModelLabel('claude', store.settings, store.providerModels)
-  );
-
-  const antigravityProviderGroup = $derived(getEngineModels('antigravity', store.providerModels));
+  const antigravityProviderGroup = $derived(getAntigravityModels(store.providerModels));
   const antigravityAvailableModels = $derived(antigravityProviderGroup?.models ?? []);
   const antigravityGroupedModels = $derived(
-    groupModelsForProvider('antigravity', antigravityAvailableModels)
+    groupAntigravityModels(antigravityAvailableModels)
   );
   const effectiveBotAntigravityModel = $derived((bot?.antigravity_model || '').trim());
   const antigravityModelInList = $derived(
@@ -152,36 +108,9 @@
         : ''
   );
   const antigravityDefaultLabel = $derived(
-    getDefaultEngineModelLabel('antigravity', store.settings, store.providerModels)
+    getDefaultAntigravityModelLabel(store.settings, store.providerModels)
   );
-
-  const piProviderGroup = $derived(getEngineModels('pi', store.providerModels));
-  const piAvailableModels = $derived(piProviderGroup?.models ?? []);
-  const piGroupedModels = $derived(groupModelsForProvider('pi', piAvailableModels));
-  const effectiveBotPiModel = $derived((bot?.pi_model || '').trim());
-  const piModelInList = $derived(
-    Boolean(effectiveBotPiModel && piAvailableModels.some((m) => m.id === effectiveBotPiModel))
-  );
-  const showCustomPiModelInput = $derived(
-    customPiModelMode || (Boolean(effectiveBotPiModel) && !piModelInList)
-  );
-  const piModelSelectValue = $derived(
-    showCustomPiModelInput ? '__custom__' : piModelInList ? effectiveBotPiModel : ''
-  );
-  const piDefaultLabel = $derived(
-    getDefaultEngineModelLabel('pi', store.settings, store.providerModels)
-  );
-
-  const isLegacyProvider = $derived(
-    Boolean(bot?.provider && !PROVIDER_OPTIONS.some((p) => p.id === bot.provider))
-  );
-  const botRuntimeCheck = $derived.by(() => {
-    if (!bot || !store.integrationStatus) return null;
-    if (bot.provider === 'claude_code') return store.integrationStatus.claude_code;
-    if (bot.provider === 'antigravity') return store.integrationStatus.antigravity;
-    if (bot.provider === 'pi') return store.integrationStatus.pi;
-    return null;
-  });
+  const botRuntimeCheck = $derived(store.integrationStatus?.antigravity ?? null);
 
   const availableConnectors = $derived.by(() => {
     const connectedIds = new Set(store.botConnectors.map((c) => c.app_id));
@@ -212,17 +141,13 @@
   let lastBotId = '';
   $effect(() => {
     const currentId = bot?.id ?? '';
-    claudeModelDraft = effectiveBotClaudeModel;
     antigravityModelDraft = effectiveBotAntigravityModel;
-    piModelDraft = effectiveBotPiModel;
     workingDirDraft = bot?.working_dir ?? '';
     if (currentId !== lastBotId) {
       lastBotId = currentId;
       editingName = false;
       confirmingClear = false;
-      customClaudeModelMode = false;
       customAntigravityModelMode = false;
-      customPiModelMode = false;
     }
   });
 
@@ -246,42 +171,6 @@
       store.showToast('Bot renamed');
     } finally {
       savingName = false;
-    }
-  }
-
-  async function handleProviderChange(nextProvider: string) {
-    if (!bot) return;
-    const normalized = nextProvider || null;
-    await store.updateBot(bot.id, { provider: normalized });
-  }
-
-  async function handleClaudeModelSelectChange(val: string) {
-    if (!bot || savingModel) return;
-    if (val === '__custom__') {
-      customClaudeModelMode = true;
-      return;
-    }
-    customClaudeModelMode = false;
-    claudeModelDraft = val;
-    const next = val.trim() || null;
-    if (next === (effectiveBotClaudeModel || null)) return;
-    savingModel = true;
-    try {
-      await store.updateBot(bot.id, { claude_model: next, model: next });
-    } finally {
-      savingModel = false;
-    }
-  }
-
-  async function saveClaudeModelOverride() {
-    if (!bot || savingModel) return;
-    const next = claudeModelDraft.trim() || null;
-    if (next === (effectiveBotClaudeModel || null)) return;
-    savingModel = true;
-    try {
-      await store.updateBot(bot.id, { claude_model: next, model: next });
-    } finally {
-      savingModel = false;
     }
   }
 
@@ -310,36 +199,6 @@
     savingModel = true;
     try {
       await store.updateBot(bot.id, { antigravity_model: next });
-    } finally {
-      savingModel = false;
-    }
-  }
-
-  async function handlePiModelSelectChange(val: string) {
-    if (!bot || savingModel) return;
-    if (val === '__custom__') {
-      customPiModelMode = true;
-      return;
-    }
-    customPiModelMode = false;
-    piModelDraft = val;
-    const next = val.trim() || null;
-    if (next === (bot.pi_model ?? null)) return;
-    savingModel = true;
-    try {
-      await store.updateBot(bot.id, { pi_model: next });
-    } finally {
-      savingModel = false;
-    }
-  }
-
-  async function savePiModelOverride() {
-    if (!bot || savingModel) return;
-    const next = piModelDraft.trim() || null;
-    if (next === (bot.pi_model ?? null)) return;
-    savingModel = true;
-    try {
-      await store.updateBot(bot.id, { pi_model: next });
     } finally {
       savingModel = false;
     }
@@ -703,122 +562,25 @@
             </div>
           </div>
 
-          <div class="card-row">
-            <div class="row-left">
-              <span class="ico-box"><Server size={15} /></span>
-              <div class="row-text">
-                <div class="row-title runtime-title-row">
-                  <span>Provider</span>
-                  {#if bot.provider === 'claude_code' || bot.provider === 'antigravity' || bot.provider === 'pi'}
-                    {#if botRuntimeCheck}
-                      {#if botRuntimeCheck.available}
-                        <span class="rt-pill ok">
-                          {botRuntimeCheck.version
-                            ? `Detected v${botRuntimeCheck.version.replace(/^v/, '')}`
-                            : botRuntimeCheck.active_transport
-                              ? `Detected · ${botRuntimeCheck.active_transport}`
-                              : 'Detected'}
-                        </span>
-                      {:else}
-                        <span class="rt-pill warn" title={botRuntimeCheck.detail}>Not detected</span>
-                      {/if}
-                    {:else}
-                      <span class="rt-pill muted">Checking...</span>
-                    {/if}
-                  {/if}
-                </div>
-                <div class="row-sub">
-                  {#if botRuntimeCheck?.detail}
-                    {botRuntimeCheck.detail}
-                  {:else}
-                    Override the global inference provider for this persona
-                  {/if}
-                </div>
-              </div>
-            </div>
-            <div class="control-col">
-              <select
-                class="dark-sel"
-                value={bot.provider ?? ''}
-                onchange={(e) => handleProviderChange(e.currentTarget.value)}
-              >
-                {#if isLegacyProvider && bot.provider}
-                  <option value={bot.provider}>{bot.provider} (legacy)</option>
-                {/if}
-                {#each PROVIDER_OPTIONS as opt (opt.id)}
-                  <option value={opt.id}>{opt.label}</option>
-                {/each}
-              </select>
-            </div>
-          </div>
-
-          <div class="card-row" class:align-top={showCustomClaudeModelInput}>
-            <div class="row-left" class:align-top={showCustomClaudeModelInput}>
-              <span class="ico-box"><Sparkles size={15} /></span>
-              <div class="row-text">
-                <div class="row-title runtime-title-row">
-                  <span>Claude model</span>
-                  {#if store.agentEngine === 'claude'}
-                    <span class="rt-pill ok">Active</span>
-                  {/if}
-                </div>
-                <div class="row-sub">Used when global engine is Claude</div>
-              </div>
-            </div>
-            <div class="control-col">
-              <div class="dir-input-group">
-                <select
-                  class="dark-sel"
-                  value={claudeModelSelectValue}
-                  disabled={savingModel}
-                  onchange={(e) => handleClaudeModelSelectChange(e.currentTarget.value)}
-                >
-                  <option value="">Default ({claudeDefaultLabel})</option>
-                  {#each claudeAvailableModels as m (m.id)}
-                    <option value={m.id}>{m.name}</option>
-                  {/each}
-                  <option value="__custom__">
-                    {effectiveBotClaudeModel && !claudeModelInList
-                      ? `Custom (${effectiveBotClaudeModel})`
-                      : 'Custom model ID...'}
-                  </option>
-                </select>
-                <button
-                  class="dir-pick-btn"
-                  type="button"
-                  title="Refresh live model list"
-                  aria-label="Refresh live model list"
-                  disabled={store.loadingProviderModels}
-                  onclick={() => store.loadProviderModels(true)}
-                >
-                  <RefreshCw size={14} class={store.loadingProviderModels ? 'spin' : ''} />
-                </button>
-              </div>
-              {#if showCustomClaudeModelInput}
-                <input
-                  class="dark-in selectable"
-                  bind:value={claudeModelDraft}
-                  onblur={saveClaudeModelOverride}
-                  onkeydown={(e) => {
-                    if (e.key === 'Enter') e.currentTarget.blur();
-                  }}
-                  placeholder="Enter Claude model ID (e.g. opus, sonnet)"
-                />
-              {/if}
-            </div>
-          </div>
-
           <div class="card-row" class:align-top={showCustomAntigravityModelInput}>
             <div class="row-left" class:align-top={showCustomAntigravityModelInput}>
               <span class="ico-box"><Sparkles size={15} /></span>
               <div class="row-text">
                 <div class="row-title runtime-title-row">
-                  <span>Antigravity model</span>
-                  {#if store.isAntigravity}
-                    <span class="rt-pill ok">Active</span>
+                  <span>Model</span>
+                  {#if botRuntimeCheck}
+                    {#if botRuntimeCheck.available}
+                      <span class="rt-pill ok">
+                        {botRuntimeCheck.version
+                          ? `ACP v${botRuntimeCheck.version.replace(/^v/, '')}`
+                          : 'ACP Ready'}
+                      </span>
+                    {:else}
+                      <span class="rt-pill warn" title={botRuntimeCheck.detail}>ACP not detected</span>
+                    {/if}
                   {/if}
                 </div>
-                <div class="row-sub">Used when global engine is Antigravity</div>
+                <div class="row-sub">Antigravity ACP model for this persona</div>
               </div>
             </div>
             <div class="control-col">
@@ -874,107 +636,39 @@
             </div>
           </div>
 
-          <div class="card-row" class:align-top={showCustomPiModelInput}>
-            <div class="row-left" class:align-top={showCustomPiModelInput}>
-              <span class="ico-box"><Sparkles size={15} /></span>
+          <div class="card-row">
+            <div class="row-left">
+              <span class="ico-box"><FolderOpen size={15} /></span>
               <div class="row-text">
-                <div class="row-title runtime-title-row">
-                  <span>Pi model</span>
-                  {#if store.isPi}
-                    <span class="rt-pill ok">Active</span>
-                  {/if}
-                </div>
-                <div class="row-sub">Used when global engine is Pi</div>
+                <div class="row-title">Working directory</div>
+                <div class="row-sub">Default workspace path for local agent tasks</div>
               </div>
             </div>
             <div class="control-col">
               <div class="dir-input-group">
-                <select
-                  class="dark-sel"
-                  value={piModelSelectValue}
-                  disabled={savingModel}
-                  onchange={(e) => handlePiModelSelectChange(e.currentTarget.value)}
-                >
-                  <option value="">Default ({piDefaultLabel})</option>
-                  {#if piGroupedModels}
-                    {#each piGroupedModels as grp (grp.label)}
-                      <optgroup label={grp.label}>
-                        {#each grp.models as m (m.id)}
-                          <option value={m.id}>{m.name}</option>
-                        {/each}
-                      </optgroup>
-                    {/each}
-                  {:else}
-                    {#each piAvailableModels as m (m.id)}
-                      <option value={m.id}>{m.name}</option>
-                    {/each}
-                  {/if}
-                  <option value="__custom__">
-                    {effectiveBotPiModel && !piModelInList
-                      ? `Custom (${effectiveBotPiModel})`
-                      : 'Custom model ID...'}
-                  </option>
-                </select>
-                <button
-                  class="dir-pick-btn"
-                  type="button"
-                  title="Refresh live model list"
-                  aria-label="Refresh live model list"
-                  disabled={store.loadingProviderModels}
-                  onclick={() => store.loadProviderModels(true)}
-                >
-                  <RefreshCw size={14} class={store.loadingProviderModels ? 'spin' : ''} />
-                </button>
-              </div>
-              {#if showCustomPiModelInput}
                 <input
                   class="dark-in selectable"
-                  bind:value={piModelDraft}
-                  onblur={savePiModelOverride}
+                  bind:value={workingDirDraft}
+                  onblur={saveWorkingDir}
                   onkeydown={(e) => {
                     if (e.key === 'Enter') e.currentTarget.blur();
                   }}
-                  placeholder="Enter Pi model ID (e.g. openai-codex/gpt-5.4)"
+                  placeholder="/path/to/repo (optional)"
                 />
-              {/if}
+                {#if canPickDirectory}
+                  <button
+                    class="dir-pick-btn"
+                    type="button"
+                    title="Choose folder"
+                    aria-label="Choose working directory"
+                    onclick={pickWorkingDir}
+                  >
+                    <FolderOpen size={14} />
+                  </button>
+                {/if}
+              </div>
             </div>
           </div>
-
-          {#if bot.provider === 'claude_code' || bot.provider === 'antigravity' || bot.provider === 'pi' || store.isPi || store.isAntigravity}
-            <div class="card-row">
-              <div class="row-left">
-                <span class="ico-box"><FolderOpen size={15} /></span>
-                <div class="row-text">
-                  <div class="row-title">Working directory</div>
-                  <div class="row-sub">Default workspace path for local agent tasks</div>
-                </div>
-              </div>
-              <div class="control-col">
-                <div class="dir-input-group">
-                  <input
-                    class="dark-in selectable"
-                    bind:value={workingDirDraft}
-                    onblur={saveWorkingDir}
-                    onkeydown={(e) => {
-                      if (e.key === 'Enter') e.currentTarget.blur();
-                    }}
-                    placeholder="/path/to/repo (optional)"
-                  />
-                  {#if canPickDirectory}
-                    <button
-                      class="dir-pick-btn"
-                      type="button"
-                      title="Choose folder"
-                      aria-label="Choose working directory"
-                      onclick={pickWorkingDir}
-                    >
-                      <FolderOpen size={14} />
-                    </button>
-                  {/if}
-                </div>
-              </div>
-            </div>
-          {/if}
         </div>
 
         <div class="sec-label">Bot's connectors</div>
@@ -1941,11 +1635,6 @@
   .rt-pill.warn {
     background: rgba(245, 158, 11, 0.16);
     color: #fbbf24;
-  }
-
-  .rt-pill.muted {
-    background: var(--bg-surface-hover);
-    color: var(--text-secondary);
   }
 
   .dir-input-group {

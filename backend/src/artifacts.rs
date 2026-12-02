@@ -259,15 +259,6 @@ pub fn resolve_allowed_workspace_roots(
                     "bot_working_dir",
                 );
             }
-            if roots.is_empty() && !settings.claude_working_dir.trim().is_empty() {
-                push_unique_root(
-                    &mut roots,
-                    &mut seen,
-                    "Default Workspace".to_string(),
-                    &settings.claude_working_dir,
-                    "bot_working_dir",
-                );
-            }
         }
         "bot" => {
             if let Some(bid) = scope_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -295,15 +286,6 @@ pub fn resolve_allowed_workspace_roots(
                     &mut seen,
                     "Antigravity Workspace".to_string(),
                     &settings.antigravity_working_dir,
-                    "bot_working_dir",
-                );
-            }
-            if !settings.claude_working_dir.trim().is_empty() {
-                push_unique_root(
-                    &mut roots,
-                    &mut seen,
-                    "Default Workspace".to_string(),
-                    &settings.claude_working_dir,
                     "bot_working_dir",
                 );
             }

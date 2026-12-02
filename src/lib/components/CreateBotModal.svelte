@@ -3,12 +3,11 @@
   import BotAvatar from './BotAvatar.svelte';
   import { BOT_SHAPES, BOT_SWATCHES } from '../colors';
   import {
-    PROVIDER_OPTIONS,
     PERSONA_PRESETS,
     formatModelBadge,
-    getDefaultEngineModelLabel,
-    getEngineModels,
-    groupModelsForProvider,
+    getAntigravityModels,
+    getDefaultAntigravityModelLabel,
+    groupAntigravityModels,
     type PersonaPreset,
     type PersonaPresetId
   } from '../models';
@@ -26,7 +25,6 @@
   let description = $state('');
   let systemPrompt = $state('');
   let isPrivate = $state(true);
-  let provider = $state('');
   let model = $state('');
   let customModelMode = $state(false);
   let workingDir = $state('');
@@ -41,41 +39,9 @@
   const row2Swatches = BOT_SWATCHES.slice(6, 11);
 
   const canCreate = $derived(name.trim().length > 0 && !creating);
-  const isLocalRuntime = $derived(
-    store.isAntigravity ||
-      store.isPi ||
-      provider === 'claude_code' ||
-      provider === 'antigravity' ||
-      provider === 'pi'
-  );
-  const providerGroup = $derived(
-    getEngineModels(
-      store.agentEngine,
-      store.providerModels,
-      provider || store.settings.provider
-    )
-  );
-  const availableModels = $derived.by(() => {
-    const list = providerGroup?.models ?? [];
-    if (list.length > 0) return list;
-    if (store.isAntigravity || store.isPi) return [];
-    return [
-      { id: 'opus', name: 'Claude Opus (Latest)', provider: 'claude_code', is_default: false },
-      { id: 'sonnet', name: 'Claude Sonnet (Latest)', provider: 'claude_code', is_default: true },
-      { id: 'haiku', name: 'Claude Haiku (Latest)', provider: 'claude_code', is_default: false }
-    ];
-  });
-  const groupedModels = $derived(
-    groupModelsForProvider(
-      store.isAntigravity
-        ? 'antigravity'
-        : store.isPi
-          ? 'pi'
-          : provider || store.settings.provider,
-      availableModels,
-      store.settings.provider
-    )
-  );
+  const providerGroup = $derived(getAntigravityModels(store.providerModels));
+  const availableModels = $derived(providerGroup?.models ?? []);
+  const groupedModels = $derived(groupAntigravityModels(availableModels));
   const modelInList = $derived(
     model.trim().length > 0 && availableModels.some((m) => m.id === model.trim())
   );
@@ -88,26 +54,16 @@
   const assignedBadge = $derived(
     formatModelBadge(
       {
-        provider: provider || null,
-        model: store.agentEngine === 'claude' ? model.trim() || null : null,
-        claude_model: store.agentEngine === 'claude' ? model.trim() || null : null,
-        antigravity_model: store.isAntigravity ? model.trim() || null : null,
-        pi_model: store.isPi ? model.trim() || null : null
+        antigravity_model: model.trim() || null
       },
       store.settings,
       store.providerModels
     )
   );
   const defaultModelHint = $derived(
-    getDefaultEngineModelLabel(store.agentEngine, store.settings, store.providerModels)
+    getDefaultAntigravityModelLabel(store.settings, store.providerModels)
   );
-  const modelPlaceholder = $derived(
-    store.isAntigravity
-      ? 'Enter Antigravity ACP model ID'
-      : store.isPi
-        ? 'Enter Pi model ID (e.g. openai-codex/gpt-5.4)'
-        : 'Enter Claude model ID (e.g. opus, sonnet)'
-  );
+  const modelPlaceholder = 'Enter Antigravity ACP model ID';
 
   function closeModal() {
     if (creating) return;
@@ -134,20 +90,6 @@
     }
   }
 
-  function handleProviderChange(nextProvider: string) {
-    provider = nextProvider;
-    const nextGroup = getEngineModels(
-      store.agentEngine,
-      store.providerModels,
-      nextProvider || store.settings.provider
-    );
-    const nextModels = nextGroup?.models ?? [];
-    if (model.trim() && !nextModels.some((m) => m.id === model.trim())) {
-      model = '';
-      customModelMode = false;
-    }
-  }
-
   function handleModelSelectChange(val: string) {
     if (val === '__custom__') {
       customModelMode = true;
@@ -167,11 +109,9 @@
         role,
         description: description.trim() || undefined,
         system_prompt: systemPrompt.trim() || undefined,
-        provider: provider || null,
-        model: store.agentEngine === 'claude' ? trimmedModel : null,
-        claude_model: store.agentEngine === 'claude' ? trimmedModel : null,
-        antigravity_model: store.isAntigravity ? trimmedModel : null,
-        pi_model: store.isPi ? trimmedModel : null,
+        provider: null,
+        model: null,
+        antigravity_model: trimmedModel,
         working_dir: workingDir.trim() || null,
         is_private: isPrivate
       };
@@ -395,47 +335,32 @@
           </div>
         </div>
 
-        <div class="two-col">
-          <label class="engine-field">
-            <span class="engine-lbl">Provider</span>
-            <select
-              class="engine-sel"
-              value={provider}
-              onchange={(e) => handleProviderChange(e.currentTarget.value)}
-            >
-              {#each PROVIDER_OPTIONS as opt (opt.id)}
-                <option value={opt.id}>{opt.label}</option>
+        <label class="engine-field">
+          <span class="engine-lbl">Model (Antigravity ACP)</span>
+          <select
+            class="engine-sel"
+            value={modelSelectValue}
+            onchange={(e) => handleModelSelectChange(e.currentTarget.value)}
+          >
+            <option value="">
+              {defaultModelHint ? `Default (${defaultModelHint})` : 'ACP default'}
+            </option>
+            {#if groupedModels}
+              {#each groupedModels as grp (grp.label)}
+                <optgroup label={grp.label}>
+                  {#each grp.models as m (m.id)}
+                    <option value={m.id}>{m.name}</option>
+                  {/each}
+                </optgroup>
               {/each}
-            </select>
-          </label>
-
-          <label class="engine-field">
-            <span class="engine-lbl">Model</span>
-            <select
-              class="engine-sel"
-              value={modelSelectValue}
-              onchange={(e) => handleModelSelectChange(e.currentTarget.value)}
-            >
-              <option value="">
-                {defaultModelHint ? `Default (${defaultModelHint})` : 'Provider default'}
-              </option>
-              {#if groupedModels}
-                {#each groupedModels as grp (grp.label)}
-                  <optgroup label={grp.label}>
-                    {#each grp.models as m (m.id)}
-                      <option value={m.id}>{m.name}</option>
-                    {/each}
-                  </optgroup>
-                {/each}
-              {:else}
-                {#each availableModels as m (m.id)}
-                  <option value={m.id}>{m.name}</option>
-                {/each}
-              {/if}
-              <option value="__custom__">Custom model ID...</option>
-            </select>
-          </label>
-        </div>
+            {:else}
+              {#each availableModels as m (m.id)}
+                <option value={m.id}>{m.name}</option>
+              {/each}
+            {/if}
+            <option value="__custom__">Custom model ID...</option>
+          </select>
+        </label>
 
         {#if showCustomModelInput}
           <label class="engine-field">
@@ -448,16 +373,14 @@
           </label>
         {/if}
 
-        {#if isLocalRuntime}
-          <label class="engine-field">
-            <span class="engine-lbl">Working directory</span>
-            <input
-              class="engine-in selectable"
-              bind:value={workingDir}
-              placeholder="/path/to/repo (optional)"
-            />
-          </label>
-        {/if}
+        <label class="engine-field">
+          <span class="engine-lbl">Working directory</span>
+          <input
+            class="engine-in selectable"
+            bind:value={workingDir}
+            placeholder="/path/to/repo (optional)"
+          />
+        </label>
       </div>
 
       {#if errorMsg}
@@ -721,35 +644,9 @@
     color: var(--text-secondary);
   }
 
-  .model-badge.kind-anthropic,
-  .model-badge.kind-claude {
-    background: rgba(249, 103, 14, 0.14);
-    color: #fb923c;
-  }
-
-  .model-badge.kind-openai {
-    background: rgba(20, 195, 112, 0.14);
-    color: #3be08d;
-  }
-
-  .model-badge.kind-xai {
-    background: rgba(144, 90, 251, 0.16);
-    color: #b794f4;
-  }
-
-  .model-badge.kind-ollama {
-    background: rgba(19, 184, 163, 0.16);
-    color: #2dd4bf;
-  }
-
   .model-badge.kind-agy {
     background: rgba(24, 132, 252, 0.16);
     color: #60a5fa;
-  }
-
-  .model-badge.kind-pi {
-    background: rgba(16, 185, 129, 0.16);
-    color: #34d399;
   }
 
   .two-col {

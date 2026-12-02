@@ -1350,183 +1350,6 @@ fn resolve_alias(alias_lower: &str, bots: &[Bot]) -> Option<String> {
     }
 }
 
-/// Synthesizes a reliable Chief of Staff response (with a ```thread-plan``` block for any work request)
-/// when running in `local_smart` mode.
-pub fn synthesize_local_chief_plan(user_msg: &str, bots: &[Bot]) -> String {
-    let trimmed = user_msg.trim();
-    let lower = trimmed.to_lowercase();
-
-    let is_greeting = matches!(
-        lower.trim_end_matches(|c: char| c.is_ascii_punctuation()).trim(),
-        "hi" | "hello" | "hey" | "yo" | "thanks" | "thank you" | "good morning" | "good afternoon"
-    );
-    if is_greeting || trimmed.is_empty() {
-        return "Hey! I'm your **Chief of Staff**. Tell me what initiative, bug, launch, or research track you want to tackle, and I'll orientate the work and spin up a focused thread with the right personas.".to_string();
-    }
-
-    let mut chosen: Vec<&Bot> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    fn push_bot<'a>(chosen: &mut Vec<&'a Bot>, seen: &mut HashSet<String>, bot: Option<&'a Bot>) {
-        if let Some(b) = bot {
-            if seen.insert(b.id.clone()) {
-                chosen.push(b);
-            }
-        }
-    }
-
-    let wants_builder = lower.contains("code")
-        || lower.contains("bug")
-        || lower.contains("fix")
-        || lower.contains("repo")
-        || lower.contains("pr")
-        || lower.contains("refactor")
-        || lower.contains("build")
-        || lower.contains("implement")
-        || lower.contains("api")
-        || lower.contains("rust")
-        || lower.contains("frontend")
-        || lower.contains("backend")
-        || lower.contains("debug")
-        || lower.contains("ship")
-        || lower.contains("launch");
-
-    let wants_tech_lead = lower.contains("plan")
-        || lower.contains("architecture")
-        || lower.contains("design")
-        || lower.contains("tradeoff")
-        || lower.contains("trade-off")
-        || lower.contains("strategy")
-        || lower.contains("system")
-        || lower.contains("rfc")
-        || lower.contains("spec")
-        || lower.contains("orchestrat")
-        || lower.contains("launch");
-
-    let wants_qa = lower.contains("qa")
-        || lower.contains("test")
-        || lower.contains("staging")
-        || lower.contains("regression")
-        || lower.contains("review")
-        || lower.contains("audit")
-        || lower.contains("edge case")
-        || lower.contains("verify")
-        || lower.contains("launch")
-        || lower.contains("release");
-
-    let wants_researcher = lower.contains("research")
-        || lower.contains("benchmark")
-        || lower.contains("competitor")
-        || lower.contains("competitive")
-        || lower.contains("market")
-        || lower.contains("analysis")
-        || lower.contains("compare")
-        || lower.contains("investigate")
-        || lower.contains("synthesis");
-
-    let wants_linear = lower.contains("linear")
-        || lower.contains("sprint")
-        || lower.contains("ticket")
-        || lower.contains("issue")
-        || lower.contains("roadmap");
-
-    let wants_slack = lower.contains("slack")
-        || lower.contains("comms")
-        || lower.contains("announce")
-        || lower.contains("update");
-
-    if wants_tech_lead {
-        push_bot(&mut chosen, &mut seen, match_tech_lead(bots));
-    }
-    if wants_builder {
-        push_bot(&mut chosen, &mut seen, match_builder(bots));
-    }
-    if wants_qa {
-        push_bot(&mut chosen, &mut seen, match_qa_reviewer(bots));
-    }
-    if wants_researcher {
-        push_bot(&mut chosen, &mut seen, match_researcher(bots));
-    }
-    if wants_linear {
-        push_bot(
-            &mut chosen,
-            &mut seen,
-            bots.iter()
-                .find(|b| b.id == "bot-linear-delivery" || b.name.to_lowercase().contains("linear")),
-        );
-    }
-    if wants_slack {
-        push_bot(
-            &mut chosen,
-            &mut seen,
-            bots.iter()
-                .find(|b| b.id == "bot-slack-pulse" || b.name.to_lowercase().contains("slack")),
-        );
-    }
-
-    // Default pair if nothing specific matched
-    if chosen.is_empty() {
-        push_bot(&mut chosen, &mut seen, match_tech_lead(bots));
-        push_bot(&mut chosen, &mut seen, match_builder(bots));
-    }
-    if chosen.is_empty() {
-        for b in bots.iter().filter(|b| b.role != "chief_of_staff").take(2) {
-            if seen.insert(b.id.clone()) {
-                chosen.push(b);
-            }
-        }
-    }
-
-    // Derive a crisp title from the user's request
-    let cleaned_words: Vec<&str> = trimmed
-        .split_whitespace()
-        .filter(|w| !w.starts_with('@'))
-        .take(6)
-        .collect();
-    let raw_title = if cleaned_words.is_empty() {
-        "Focused Initiative".to_string()
-    } else {
-        let joined = cleaned_words.join(" ");
-        let mut chars = joined.chars();
-        match chars.next() {
-            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            None => "Focused Initiative".to_string(),
-        }
-    };
-    let title = raw_title
-        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | ':'))
-        .to_string();
-    let slug = slugify(&title);
-
-    let participant_ids: Vec<String> = chosen.iter().map(|b| b.id.clone()).collect();
-    let mentions: Vec<String> = chosen.iter().map(|b| format!("@{}", b.name)).collect();
-    let team_str = if mentions.is_empty() {
-        "the team".to_string()
-    } else {
-        mentions.join(" and ")
-    };
-
-    let topic: String = trimmed.chars().take(120).collect();
-    let kickoff = format!(
-        "Kicking off **#{}** for: \"{}\".\n\n{} — please share your initial plan, risks, and first concrete actions.",
-        slug, topic, team_str
-    );
-
-    let plan = ThreadPlan {
-        title: title.clone(),
-        slug: Some(slug.clone()),
-        topic,
-        participants: participant_ids,
-        kickoff,
-    };
-    let plan_json = serde_json::to_string_pretty(&plan).unwrap_or_else(|_| "{}".to_string());
-
-    format!(
-        "I've mapped this out and spun up **#{}** ({}) with {} so we can execute cleanly in one thread.\n\n```thread-plan\n{}\n```",
-        slug, title, team_str, plan_json
-    )
-}
-
 /// Case-insensitively matches `pattern` at the start of `text`, returning the exact byte
 /// length consumed in `text` (always a valid UTF-8 char boundary in `text`).
 fn match_prefix_ci(text: &str, pattern: &str) -> Option<usize> {
@@ -1558,12 +1381,6 @@ fn match_prefix_ci(text: &str, pattern: &str) -> Option<usize> {
     Some(consumed)
 }
 
-/// Extracts `@mentions` from message text using longest-match case-insensitive bot names,
-/// dynamic bot name slugs, and built-in persona/legacy aliases (`@tech-lead`, `@lead`, `@architect`,
-/// `@builder`, `@engineer`, `@dev`, `@coder`, `@qa`, `@reviewer`, `@tester`, `@researcher`,
-/// `@research`, `@scout`, `@chief`, `@cos`, `@chief-of-staff`, `@all`, `@everyone`, `@channel`).
-/// Returns `(matched_bot_ids, mention_all)`.
-/// UTF-8 safe: never slices `text` using byte offsets from `to_lowercase()`.
 pub fn extract_mentions(text: &str, bots: &[Bot]) -> (Vec<String>, bool) {
     let mut matched: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1803,9 +1620,7 @@ mod tests {
             provider: None,
             model: model.map(|s| s.to_string()),
             working_dir: None,
-            claude_model: None,
             antigravity_model: None,
-            pi_model: None,
         };
         vec![
             make(
@@ -1913,33 +1728,6 @@ mod tests {
     }
 
     #[test]
-    fn test_synthesize_local_chief_plan() {
-        let bots = sample_bots();
-        let reply = synthesize_local_chief_plan(
-            "Let's fix the login bug and run staging QA before launch",
-            &bots,
-        );
-        let (cleaned, plan) = parse_thread_plan(&reply);
-        assert!(!cleaned.is_empty());
-        let p = plan.expect("Expected a thread plan for work request");
-        assert!(p.participants.contains(&"bot-builder".to_string()));
-        assert!(p.participants.contains(&"bot-qa-reviewer".to_string()));
-
-        let arch_reply = synthesize_local_chief_plan(
-            "Compare architecture tradeoffs and benchmark competitor latency",
-            &bots,
-        );
-        let (_, arch_plan) = parse_thread_plan(&arch_reply);
-        let ap = arch_plan.expect("Expected a thread plan for architecture/research");
-        assert!(ap.participants.contains(&"bot-tech-lead".to_string()));
-        assert!(ap.participants.contains(&"bot-researcher".to_string()));
-
-        let hi_reply = synthesize_local_chief_plan("hello", &bots);
-        let (_, hi_plan) = parse_thread_plan(&hi_reply);
-        assert!(hi_plan.is_none());
-    }
-
-    #[test]
     fn test_utf8_safety_in_parse_thread_plan_and_mentions() {
         // 'İ' (U+0130) expands from 2 bytes to 3 bytes on .to_lowercase()!
         let raw = "İstanbul 🚀 status:\n\n```THREAD-PLAN\n{\"title\":\"İstanbul Launch\",\"slug\":\"istanbul-launch\",\"topic\":\"Ship it\",\"participants\":[\"Builder\"],\"kickoff\":\"@Builder go\"}\n```\n\nDone 🎉";
@@ -1974,9 +1762,7 @@ mod tests {
             provider: None,
             model: None,
             working_dir: None,
-            claude_model: None,
             antigravity_model: None,
-            pi_model: None,
         });
 
         let (ids, all) = extract_mentions("İstanbul @data-wizard and @Data Wizard please check 🚀", &bots);

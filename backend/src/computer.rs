@@ -26,7 +26,7 @@ pub fn resolve_working_dir(
     let candidates = [
         req_dir,
         bot.working_dir.as_deref(),
-        Some(settings.claude_working_dir.as_str()),
+        Some(settings.antigravity_working_dir.as_str()),
     ];
     for c in candidates.into_iter().flatten() {
         let trimmed = c.trim();
@@ -626,7 +626,8 @@ mod tests {
         let mut settings = db.get_settings().unwrap();
 
         bot.working_dir = Some("/definitely/nonexistent/path/clankers-bot".to_string());
-        settings.claude_working_dir = "/definitely/nonexistent/path/clankers-settings".to_string();
+        settings.antigravity_working_dir =
+            "/definitely/nonexistent/path/clankers-settings".to_string();
 
         let resolved = resolve_working_dir(Some("/nonexistent/req/dir"), &bot, &settings);
         assert!(resolved.is_dir(), "expected fallback to an existing directory");

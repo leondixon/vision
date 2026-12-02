@@ -790,35 +790,9 @@
     color: var(--text-secondary);
   }
 
-  .badge.model.kind-anthropic,
-  .badge.model.kind-claude {
-    background: rgba(249, 103, 14, 0.14);
-    color: #fb923c;
-  }
-
-  .badge.model.kind-openai {
-    background: rgba(20, 195, 112, 0.14);
-    color: #3be08d;
-  }
-
-  .badge.model.kind-xai {
-    background: rgba(144, 90, 251, 0.16);
-    color: #b794f4;
-  }
-
-  .badge.model.kind-ollama {
-    background: rgba(19, 184, 163, 0.16);
-    color: #2dd4bf;
-  }
-
   .badge.model.kind-agy {
     background: rgba(24, 132, 252, 0.16);
     color: #60a5fa;
-  }
-
-  .badge.model.kind-pi {
-    background: rgba(16, 185, 129, 0.16);
-    color: #34d399;
   }
 
   .tpl-desc {

@@ -27,11 +27,9 @@
     RotateCcw,
     GitBranch,
     Folder,
-    Terminal,
     Sparkles
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
-  import { getDefaultEngineModelLabel } from '../models';
   import { store } from '../stores/app.svelte';
   import type { Bot, Project, Team, Thread } from '../types';
 
@@ -80,16 +78,6 @@
   const activeThreads = $derived(topLevelThreads.filter((t) => t.status !== 'archived'));
   const archivedThreads = $derived(topLevelThreads.filter((t) => t.status === 'archived'));
   const visibleThreads = $derived(showArchivedThreads ? archivedThreads : activeThreads);
-
-  const claudeDefaultLabel = $derived(
-    getDefaultEngineModelLabel('claude', store.settings, store.providerModels)
-  );
-  const piDefaultLabel = $derived(
-    getDefaultEngineModelLabel('pi', store.settings, store.providerModels)
-  );
-  const antigravityDefaultLabel = $derived(
-    getDefaultEngineModelLabel('antigravity', store.settings, store.providerModels)
-  );
 
   function clampMenuPos(rawX: number, rawY: number, menuW = 230, menuH = 340) {
     const maxW = typeof window !== 'undefined' ? window.innerWidth : 1200;
@@ -681,48 +669,6 @@
         {/each}
       {/each}
     {/if}
-  </div>
-
-  <!-- Global AI Engine Quick Switcher -->
-  <div class="engine-switch-bar">
-    <div class="engine-switch" role="radiogroup" aria-label="Global AI Engine">
-      <button
-        type="button"
-        role="radio"
-        aria-checked={store.agentEngine === 'claude'}
-        class="engine-seg claude"
-        class:active={store.agentEngine === 'claude'}
-        title="Claude · Default: {claudeDefaultLabel} (applies to all threads)"
-        onclick={() => store.setAgentEngine('claude')}
-      >
-        <Terminal size={11} strokeWidth={2.1} />
-        <span>Claude</span>
-      </button>
-      <button
-        type="button"
-        role="radio"
-        aria-checked={store.isPi}
-        class="engine-seg pi"
-        class:active={store.isPi}
-        title="Pi · Default: {piDefaultLabel} (applies to all threads)"
-        onclick={() => store.setAgentEngine('pi')}
-      >
-        <span class="pi-glyph" aria-hidden="true">π</span>
-        <span>Pi</span>
-      </button>
-      <button
-        type="button"
-        role="radio"
-        aria-checked={store.isAntigravity}
-        class="engine-seg antigravity"
-        class:active={store.isAntigravity}
-        title="Antigravity · Default: {antigravityDefaultLabel} (applies to all threads)"
-        onclick={() => store.setAgentEngine('antigravity')}
-      >
-        <Sparkles size={11} strokeWidth={2.1} />
-        <span>Antigravity</span>
-      </button>
-    </div>
   </div>
 
   <!-- Bottom User & Apps Bar -->
@@ -1761,93 +1707,6 @@
     background: var(--unread-dot);
     flex-shrink: 0;
     margin-left: 4px;
-  }
-
-  .engine-switch-bar {
-    padding: 8px 12px 4px;
-    flex-shrink: 0;
-  }
-
-  .engine-switch {
-    display: grid;
-    grid-template-columns: 1fr 0.72fr 1.28fr;
-    gap: 3px;
-    padding: 3px;
-    border-radius: 10px;
-    background: rgba(255, 255, 255, 0.045);
-    border: 1px solid rgba(255, 255, 255, 0.07);
-  }
-
-  .engine-seg {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
-    height: 28px;
-    padding: 0 5px;
-    border-radius: 7px;
-    font-size: 11.5px;
-    font-weight: 500;
-    color: var(--text-secondary);
-    transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .pi-glyph {
-    font-size: 12.5px;
-    font-weight: 700;
-    line-height: 1;
-  }
-
-  .engine-seg:hover:not(.active) {
-    color: var(--text-primary);
-    background: rgba(255, 255, 255, 0.04);
-  }
-
-  .engine-seg.claude.active {
-    background: rgba(217, 119, 87, 0.18);
-    color: #f6b299;
-    box-shadow: inset 0 0 0 1px rgba(217, 119, 87, 0.35);
-  }
-
-  .engine-seg.pi.active {
-    background: rgba(16, 185, 129, 0.2);
-    color: #6ee7b7;
-    box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.4);
-  }
-
-  .engine-seg.antigravity.active {
-    background: rgba(99, 102, 241, 0.22);
-    color: #c7d2fe;
-    box-shadow: inset 0 0 0 1px rgba(129, 140, 248, 0.4);
-  }
-
-  :global([data-theme='light']) .engine-switch {
-    background: rgba(15, 23, 42, 0.05);
-    border-color: rgba(15, 23, 42, 0.08);
-  }
-
-  :global([data-theme='light']) .engine-seg:hover:not(.active) {
-    background: rgba(15, 23, 42, 0.04);
-  }
-
-  :global([data-theme='light']) .engine-seg.claude.active {
-    background: #ffffff;
-    color: #c2410c;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), inset 0 0 0 1px rgba(217, 119, 87, 0.35);
-  }
-
-  :global([data-theme='light']) .engine-seg.pi.active {
-    background: #ffffff;
-    color: #047857;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), inset 0 0 0 1px rgba(16, 185, 129, 0.38);
-  }
-
-  :global([data-theme='light']) .engine-seg.antigravity.active {
-    background: #ffffff;
-    color: #4338ca;
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), inset 0 0 0 1px rgba(99, 102, 241, 0.35);
   }
 
   .sidebar-footer {

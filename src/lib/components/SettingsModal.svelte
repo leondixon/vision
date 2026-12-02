@@ -12,7 +12,6 @@
     Copy,
     Trash2,
     RefreshCw,
-    Terminal,
     Eye,
     EyeOff,
     Pencil,
@@ -28,26 +27,16 @@
   import BotAvatar from './BotAvatar.svelte';
   import { api, getApiBase } from '../api';
   import {
-    GLOBAL_PROVIDER_OPTIONS,
-    buildEngineQuickModelOptions,
+    buildAntigravityQuickModelOptions,
     formatModelBadge,
-    getDefaultEngineModelLabel,
-    getModelsForProvider,
-    groupModelsForProvider,
-    isClaudeModelId
+    groupAntigravityModels
   } from '../models';
   import { store } from '../stores/app.svelte';
   import type { Bot, VaultEntry } from '../types';
 
-  let providerTestResult = $state<{ ok: boolean; message: string } | null>(null);
-  let testingProvider = $state(false);
   let refreshingIntegrations = $state(false);
-  let testingClaude = $state(false);
-  let claudeTestResult = $state<{ ok: boolean; message: string } | null>(null);
   let testingAntigravity = $state(false);
   let antigravityTestResult = $state<{ ok: boolean; message: string } | null>(null);
-  let testingPi = $state(false);
-  let piTestResult = $state<{ ok: boolean; message: string } | null>(null);
 
   let editingProfile = $state(false);
   let profileName = $state('');
@@ -127,14 +116,6 @@
     }
     return list;
   });
-
-  const activeProvider = $derived(store.settings.provider);
-  const currentProviderKey = $derived(
-    store.settings.provider_keys?.[activeProvider] ?? store.settings.api_key ?? ''
-  );
-  const currentProviderBaseUrl = $derived(
-    store.settings.provider_base_urls?.[activeProvider] ?? store.settings.base_url ?? ''
-  );
 
   const isElectron = $derived(typeof window !== 'undefined' && !!window.clankers);
   const backendUrl = $derived(getApiBase());
@@ -246,9 +227,7 @@
     { id: 'updates', label: 'Updates' }
   ];
 
-  const claudeCheck = $derived(store.integrationStatus?.claude_code ?? null);
   const antigravityCheck = $derived(store.integrationStatus?.antigravity ?? null);
-  const piCheck = $derived(store.integrationStatus?.pi ?? null);
 
   async function refreshIntegrations() {
     refreshingIntegrations = true;
@@ -268,20 +247,6 @@
     }
   }
 
-  async function runClaudeTest() {
-    testingClaude = true;
-    claudeTestResult = null;
-    try {
-      const res = await api.testIntegration('claude_code');
-      claudeTestResult = { ok: res.ok, message: res.message };
-      await store.refreshIntegrationStatus();
-    } catch (e: any) {
-      claudeTestResult = { ok: false, message: e?.message || 'Claude Code test failed' };
-    } finally {
-      testingClaude = false;
-    }
-  }
-
   async function runAntigravityTest() {
     testingAntigravity = true;
     antigravityTestResult = null;
@@ -289,25 +254,11 @@
       const res = await api.testIntegration('antigravity');
       antigravityTestResult = { ok: res.ok, message: res.message };
       await store.refreshIntegrationStatus();
+      await store.loadProviderModels(true);
     } catch (e: any) {
       antigravityTestResult = { ok: false, message: e?.message || 'Antigravity test failed' };
     } finally {
       testingAntigravity = false;
-    }
-  }
-
-  async function runPiTest() {
-    testingPi = true;
-    piTestResult = null;
-    try {
-      const res = await api.testIntegration('pi');
-      piTestResult = { ok: res.ok, message: res.message };
-      await store.refreshIntegrationStatus();
-      await store.loadProviderModels(true);
-    } catch (e: any) {
-      piTestResult = { ok: false, message: e?.message || 'Pi test failed' };
-    } finally {
-      testingPi = false;
     }
   }
 
@@ -324,53 +275,6 @@
     return p;
   }
 
-  function handleProviderChange(p: string) {
-    const defaultModels: Record<string, string> = {
-      local_smart: 'local-smart',
-      claude_code: 'claude-sonnet-4-6',
-      antigravity: 'flash',
-      pi: store.providerModels?.pi?.current_model_id || '',
-      anthropic: 'claude-sonnet-4-6',
-      xai: 'grok-3-mini',
-      openai: 'gpt-4o-mini',
-      ollama: 'llama3.2'
-    };
-    const savedKey = store.settings.provider_keys?.[p] ?? '';
-    const savedBaseUrl = store.settings.provider_base_urls?.[p] ?? '';
-    providerTestResult = null;
-    store.updateSettings({
-      provider: p,
-      model: defaultModels[p] || store.settings.model,
-      api_key: savedKey,
-      base_url: savedBaseUrl
-    });
-  }
-
-  function handleProviderKeyChange(val: string) {
-    const p = store.settings.provider;
-    const nextKeys = { ...(store.settings.provider_keys || {}), [p]: val };
-    store.updateSettings({ api_key: val, provider_keys: nextKeys });
-  }
-
-  function handleProviderBaseUrlChange(val: string) {
-    const p = store.settings.provider;
-    const nextUrls = { ...(store.settings.provider_base_urls || {}), [p]: val };
-    store.updateSettings({ base_url: val, provider_base_urls: nextUrls });
-  }
-
-  async function runProviderTest() {
-    testingProvider = true;
-    providerTestResult = null;
-    try {
-      const res = await api.testProvider();
-      providerTestResult = { ok: !!res.ok, message: res.message || (res.ok ? 'Connected' : 'Test failed') };
-    } catch (e: any) {
-      providerTestResult = { ok: false, message: e?.message || 'Connection test failed' };
-    } finally {
-      testingProvider = false;
-    }
-  }
-
   async function openBotSettings(bot: Bot) {
     if (bot.hidden) {
       await store.unhideBot(bot.id);
@@ -382,7 +286,7 @@
   }
 
   const quickModelOptions = $derived(
-    buildEngineQuickModelOptions(store.agentEngine, store.providerModels, store.settings)
+    buildAntigravityQuickModelOptions(store.providerModels, store.settings)
   );
   const quickModelGroups = $derived.by(() => {
     const map = new Map<string, typeof quickModelOptions>();
@@ -395,86 +299,22 @@
   });
   const antigravityLiveModels = $derived(store.providerModels?.antigravity?.models ?? []);
   const antigravityGroupedModels = $derived(
-    groupModelsForProvider('antigravity', antigravityLiveModels)
-  );
-  const piLiveModels = $derived(store.providerModels?.pi?.models ?? []);
-  const piGroupedModels = $derived(groupModelsForProvider('pi', piLiveModels));
-  const claudeLiveModels = $derived.by(() => {
-    const list = store.providerModels?.claude_code?.models ?? [];
-    if (list.length > 0) return list;
-    return [
-      { id: 'opus', name: 'Claude Opus (Latest)', provider: 'claude_code', is_default: false },
-      { id: 'sonnet', name: 'Claude Sonnet (Latest)', provider: 'claude_code', is_default: true },
-      { id: 'haiku', name: 'Claude Haiku (Latest)', provider: 'claude_code', is_default: false }
-    ];
-  });
-  const claudeDefaultModelLabel = $derived(
-    getDefaultEngineModelLabel('claude', store.settings, store.providerModels)
-  );
-  const piDefaultModelLabel = $derived(
-    getDefaultEngineModelLabel('pi', store.settings, store.providerModels)
-  );
-  const antigravityDefaultModelLabel = $derived(
-    getDefaultEngineModelLabel('antigravity', store.settings, store.providerModels)
-  );
-  const globalProviderGroup = $derived(
-    getModelsForProvider(store.settings.provider, store.providerModels)
-  );
-  const globalProviderModels = $derived(globalProviderGroup?.models ?? []);
-  const globalProviderGroupedModels = $derived(
-    groupModelsForProvider(store.settings.provider, globalProviderModels)
+    groupAntigravityModels(antigravityLiveModels)
   );
 
-  function quickModelKey(provider: string | null | undefined, model: string | null | undefined): string {
-    return `${provider ?? ''}::${model ?? ''}`;
-  }
-
-  function currentBotEngineModel(bot: Bot): string | null {
-    if (store.isAntigravity) {
-      return (bot.antigravity_model || '').trim() || null;
-    }
-    if (store.isPi) {
-      return (bot.pi_model || '').trim() || null;
-    }
-    const explicit = (bot.claude_model || '').trim();
-    if (explicit) return explicit;
-    const legacy = (bot.model || '').trim();
-    if (legacy && isClaudeModelId(legacy)) return legacy;
-    return null;
-  }
-
-  function currentBotQuickKey(bot: Bot): string {
-    const m = currentBotEngineModel(bot);
-    if (!m) return quickModelKey(null, null);
-    const prov = store.isAntigravity
-      ? 'antigravity'
-      : store.isPi
-        ? 'pi'
-        : store.settings.provider === 'anthropic'
-          ? 'anthropic'
-          : 'claude_code';
-    return quickModelKey(prov, m);
+  function currentBotModelKey(bot: Bot): string {
+    return (bot.antigravity_model || '').trim();
   }
 
   function hasQuickModelMatch(bot: Bot): boolean {
-    const key = currentBotQuickKey(bot);
-    return quickModelOptions.some((q) => quickModelKey(q.provider, q.model) === key);
+    const key = currentBotModelKey(bot);
+    return quickModelOptions.some((q) => (q.model ?? '') === key);
   }
 
-  async function assignQuickModel(bot: Bot, key: string) {
-    const sep = key.indexOf('::');
-    const mod = sep >= 0 ? key.slice(sep + 2) : '';
-    const nextModel = mod || null;
-    if (store.isAntigravity) {
-      if (nextModel === (bot.antigravity_model ?? null)) return;
-      await store.updateBot(bot.id, { antigravity_model: nextModel });
-    } else if (store.isPi) {
-      if (nextModel === (bot.pi_model ?? null)) return;
-      await store.updateBot(bot.id, { pi_model: nextModel });
-    } else {
-      if (nextModel === currentBotEngineModel(bot)) return;
-      await store.updateBot(bot.id, { claude_model: nextModel, model: nextModel });
-    }
+  async function assignQuickModel(bot: Bot, nextVal: string) {
+    const nextModel = nextVal.trim() || null;
+    if (nextModel === (bot.antigravity_model ?? null)) return;
+    await store.updateBot(bot.id, { antigravity_model: nextModel });
   }
 
   async function handleDuplicateBot(bot: Bot) {
@@ -775,7 +615,7 @@
               class="refresh-btn"
               disabled={store.loadingProviderModels}
               onclick={() => store.loadProviderModels(true)}
-              title="Refresh live models from Antigravity ACP & Anthropic"
+              title="Refresh live models from Antigravity ACP"
             >
               <RefreshCw size={12} class={store.loadingProviderModels ? 'spin' : ''} />
               <span>{store.loadingProviderModels ? 'Loading models...' : 'Refresh models'}</span>
@@ -801,38 +641,6 @@
               placeholder="Search bots..."
               bind:value={botSearch}
             />
-          </div>
-          <div class="vis-filter" role="radiogroup" aria-label="Global Engine">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={store.agentEngine === 'claude'}
-              class="vis-pill"
-              class:active={store.agentEngine === 'claude'}
-              onclick={() => store.setAgentEngine('claude')}
-            >
-              Claude
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={store.isPi}
-              class="vis-pill"
-              class:active={store.isPi}
-              onclick={() => store.setAgentEngine('pi')}
-            >
-              Pi
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={store.isAntigravity}
-              class="vis-pill"
-              class:active={store.isAntigravity}
-              onclick={() => store.setAgentEngine('antigravity')}
-            >
-              Antigravity
-            </button>
           </div>
           <div class="vis-filter">
             <button
@@ -869,7 +677,7 @@
           {:else}
             {#each filteredBots as b (b.id)}
               {@const badge = formatModelBadge(b, store.settings, store.providerModels)}
-              {@const currentModelKey = currentBotQuickKey(b)}
+              {@const currentModelKey = currentBotModelKey(b)}
               <div class="row bot-mgmt-row">
                 <div class="acct-left bot-mgmt-info">
                   <BotAvatar shape={b.shape} color={b.color} size={34} />
@@ -909,13 +717,13 @@
                     {/if}
                     {#each quickModelGroups as [groupLabel, opts] (groupLabel)}
                       {#if groupLabel === 'Default'}
-                        {#each opts as q (quickModelKey(q.provider, q.model))}
-                          <option value={quickModelKey(q.provider, q.model)}>{q.label}</option>
+                        {#each opts as q (q.model ?? '')}
+                          <option value={q.model ?? ''}>{q.label}</option>
                         {/each}
                       {:else}
                         <optgroup label={groupLabel}>
-                          {#each opts as q (quickModelKey(q.provider, q.model))}
-                            <option value={quickModelKey(q.provider, q.model)}>{q.label}</option>
+                          {#each opts as q (q.model ?? '')}
+                            <option value={q.model ?? ''}>{q.label}</option>
                           {/each}
                         </optgroup>
                       {/if}
@@ -988,79 +796,8 @@
       {:else if store.settingsTab === 'models'}
         <h2>AI Models &amp; Integrations</h2>
 
-        <div class="sec-lbl">Global Agent Engine</div>
-        <div class="card engine-choice-card">
-          <div class="engine-choice-copy">
-            <div class="r-title">Active engine for all threads</div>
-            <div class="r-sub">
-              Switching applies immediately to existing and new threads. Each engine keeps its own default models for your bots.
-            </div>
-          </div>
-          <div class="global-engine-grid" role="radiogroup" aria-label="Global Agent Engine">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={store.agentEngine === 'claude'}
-              class="global-engine-opt claude"
-              class:active={store.agentEngine === 'claude'}
-              onclick={() => store.setAgentEngine('claude')}
-            >
-              <div class="ge-head">
-                <span class="ge-icon claude"><Terminal size={14} /></span>
-                <span class="ge-name">Claude</span>
-                {#if store.agentEngine === 'claude'}
-                  <span class="ge-check"><Check size={12} strokeWidth={2.6} /></span>
-                {/if}
-              </div>
-              <div class="ge-sub">
-                Claude Code / Anthropic API · Default: {claudeDefaultModelLabel}
-              </div>
-            </button>
-
-            <button
-              type="button"
-              role="radio"
-              aria-checked={store.isPi}
-              class="global-engine-opt pi"
-              class:active={store.isPi}
-              onclick={() => store.setAgentEngine('pi')}
-            >
-              <div class="ge-head">
-                <span class="ge-icon pi">π</span>
-                <span class="ge-name">Pi</span>
-                {#if store.isPi}
-                  <span class="ge-check"><Check size={12} strokeWidth={2.6} /></span>
-                {/if}
-              </div>
-              <div class="ge-sub">
-                Pi CLI (RPC) · Default: {piDefaultModelLabel}
-              </div>
-            </button>
-
-            <button
-              type="button"
-              role="radio"
-              aria-checked={store.isAntigravity}
-              class="global-engine-opt antigravity"
-              class:active={store.isAntigravity}
-              onclick={() => store.setAgentEngine('antigravity')}
-            >
-              <div class="ge-head">
-                <span class="ge-icon antigravity">✦</span>
-                <span class="ge-name">Antigravity</span>
-                {#if store.isAntigravity}
-                  <span class="ge-check"><Check size={12} strokeWidth={2.6} /></span>
-                {/if}
-              </div>
-              <div class="ge-sub">
-                Antigravity ACP (agy acp) · Default: {antigravityDefaultModelLabel}
-              </div>
-            </button>
-          </div>
-        </div>
-
         <div class="sec-head-row">
-          <div class="sec-lbl">Connected Agent Runtimes</div>
+          <div class="sec-lbl">Antigravity ACP Runtime</div>
           <button
             class="refresh-btn"
             disabled={refreshingIntegrations}
@@ -1072,222 +809,6 @@
           </button>
         </div>
 
-        <!-- Claude Code CLI Card -->
-        <div class="card runtime-card">
-          <div class="row runtime-header">
-            <div class="runtime-id">
-              <span class="rt-icon rt-claude">
-                <Terminal size={15} />
-              </span>
-              <div>
-                <div class="r-title runtime-title-flex">
-                  <span>Claude Code CLI</span>
-                  {#if store.agentEngine === 'claude'}
-                    <span class="badge-active claude">Active</span>
-                  {/if}
-                </div>
-                <div class="r-sub">
-                  {claudeCheck?.detail || 'Local Claude Code agentic CLI runtime'}
-                </div>
-              </div>
-            </div>
-            {#if claudeCheck}
-              {#if claudeCheck.available}
-                <span class="badge-ok">
-                  Detected{claudeCheck.version ? ` ${formatVersion(claudeCheck.version)}` : ''}
-                </span>
-              {:else}
-                <span class="badge-warn">Not detected</span>
-              {/if}
-            {:else}
-              <span class="badge-muted">Checking...</span>
-            {/if}
-          </div>
-
-          <div class="row">
-            <span class="r-title">CLI binary path</span>
-            <input
-              class="dark-in selectable"
-              value={store.settings.claude_cli_path}
-              onchange={(e) => store.updateSettings({ claude_cli_path: e.currentTarget.value })}
-              placeholder="claude"
-            />
-          </div>
-
-          <div class="row">
-            <span class="r-title">Default working directory</span>
-            <input
-              class="dark-in selectable"
-              value={store.settings.claude_working_dir}
-              onchange={(e) => store.updateSettings({ claude_working_dir: e.currentTarget.value })}
-              placeholder="/path/to/repo (optional)"
-            />
-          </div>
-
-          <div class="row">
-            <span class="r-title">Permission mode</span>
-            <select
-              class="dark-sel"
-              value={store.settings.claude_permission_mode}
-              onchange={(e) => store.updateSettings({ claude_permission_mode: e.currentTarget.value })}
-            >
-              <option value="default">Default</option>
-              <option value="plan">Plan</option>
-              <option value="acceptEdits">Accept Edits</option>
-              <option value="dontAsk">Don't Ask</option>
-            </select>
-          </div>
-
-          <div class="row">
-            <div>
-              <div class="r-title">Default Claude model</div>
-              <div class="r-sub">
-                Default model for bots when Claude is active
-              </div>
-            </div>
-            <select
-              class="dark-sel"
-              value={store.settings.claude_model}
-              onchange={(e) => store.updateSettings({ claude_model: e.currentTarget.value })}
-            >
-              {#if store.settings.claude_model && !claudeLiveModels.some((m) => m.id === store.settings.claude_model)}
-                <option value={store.settings.claude_model}>
-                  {store.settings.claude_model}
-                </option>
-              {/if}
-              {#each claudeLiveModels as m (m.id)}
-                <option value={m.id}>{m.name}</option>
-              {/each}
-            </select>
-          </div>
-
-          <div class="row">
-            <span
-              class="r-sub test-msg"
-              class:test-ok={claudeTestResult?.ok === true}
-              class:test-err={claudeTestResult?.ok === false}
-            >
-              {claudeTestResult?.message ||
-                (claudeCheck?.binary_path ? `Binary: ${claudeCheck.binary_path}` : 'Verify Claude Code CLI connectivity')}
-            </span>
-            <button class="pill-btn" disabled={testingClaude} onclick={runClaudeTest}>
-              {testingClaude ? 'Testing...' : 'Test Claude'}
-            </button>
-          </div>
-        </div>
-
-        <!-- Pi CLI (RPC) Card -->
-        <div class="card runtime-card">
-          <div class="row runtime-header">
-            <div class="runtime-id">
-              <span class="rt-icon rt-pi">π</span>
-              <div>
-                <div class="r-title runtime-title-flex">
-                  <span>Pi CLI (RPC)</span>
-                  {#if store.isPi}
-                    <span class="badge-active pi">Active</span>
-                  {/if}
-                </div>
-                <div class="r-sub">
-                  {piCheck?.detail || 'Multi-provider local coding agent via `pi --mode rpc` (uses ~/.pi/agent auth)'}
-                </div>
-              </div>
-            </div>
-            {#if piCheck}
-              {#if piCheck.available}
-                <span class="badge-ok">
-                  Detected{piCheck.version ? ` ${formatVersion(piCheck.version)}` : ''}
-                </span>
-              {:else}
-                <span class="badge-warn">Not detected</span>
-              {/if}
-            {:else}
-              <span class="badge-muted">Checking...</span>
-            {/if}
-          </div>
-
-          <div class="row">
-            <span class="r-title">CLI binary path</span>
-            <input
-              class="dark-in selectable"
-              value={store.settings.pi_cli_path}
-              onchange={(e) => store.updateSettings({ pi_cli_path: e.currentTarget.value })}
-              placeholder="pi"
-            />
-          </div>
-
-          <div class="row">
-            <div>
-              <div class="r-title">Default Pi model</div>
-              <div class="r-sub">
-                {#if store.loadingProviderModels}
-                  Fetching live models from Pi RPC...
-                {:else if piLiveModels.length > 0}
-                  Default model for bots when Pi is active ({piLiveModels.length} authenticated models)
-                {:else}
-                  Run `pi` and `/login` to connect subscriptions or API keys, then click Refresh
-                {/if}
-              </div>
-            </div>
-            <select
-              class="dark-sel"
-              value={store.settings.pi_model}
-              onchange={(e) => store.updateSettings({ pi_model: e.currentTarget.value })}
-            >
-              <option value="">Pi Default</option>
-              {#if store.settings.pi_model && !piLiveModels.some((m) => m.id === store.settings.pi_model)}
-                <option value={store.settings.pi_model}>
-                  {store.settings.pi_model}
-                </option>
-              {/if}
-              {#if piGroupedModels}
-                {#each piGroupedModels as grp (grp.label)}
-                  <optgroup label={grp.label}>
-                    {#each grp.models as m (m.id)}
-                      <option value={m.id}>{m.name}</option>
-                    {/each}
-                  </optgroup>
-                {/each}
-              {:else}
-                {#each piLiveModels as m (m.id)}
-                  <option value={m.id}>{m.name}</option>
-                {/each}
-              {/if}
-            </select>
-          </div>
-
-          <div class="row">
-            <span class="r-title">Thinking level</span>
-            <select
-              class="dark-sel"
-              value={store.settings.pi_thinking_level}
-              onchange={(e) => store.updateSettings({ pi_thinking_level: e.currentTarget.value })}
-            >
-              <option value="">Pi Default</option>
-              <option value="off">Off</option>
-              <option value="minimal">Minimal</option>
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-              <option value="xhigh">Extra High</option>
-            </select>
-          </div>
-
-          <div class="row">
-            <span
-              class="r-sub test-msg"
-              class:test-ok={piTestResult?.ok === true}
-              class:test-err={piTestResult?.ok === false}
-            >
-              {piTestResult?.message ||
-                (piCheck?.binary_path ? `Binary: ${piCheck.binary_path}` : 'Verify Pi CLI & authenticated models')}
-            </span>
-            <button class="pill-btn" disabled={testingPi} onclick={runPiTest}>
-              {testingPi ? 'Testing...' : 'Test Pi'}
-            </button>
-          </div>
-        </div>
-
         <!-- Antigravity Card -->
         <div class="card runtime-card">
           <div class="row runtime-header">
@@ -1296,9 +817,7 @@
               <div>
                 <div class="r-title runtime-title-flex">
                   <span>Antigravity</span>
-                  {#if store.isAntigravity}
-                    <span class="badge-active antigravity">Active</span>
-                  {/if}
+                  <span class="badge-active antigravity">Active</span>
                 </div>
                 <div class="r-sub">
                   {antigravityCheck?.detail || 'Subscription-backed local agent via agy acp (run agy acp --login)'}
@@ -1362,21 +881,6 @@
 
           <div class="row">
             <div>
-              <div class="r-title">Thread execution mode</div>
-              <div class="r-sub">Default mode for new top-level threads when Antigravity is active</div>
-            </div>
-            <select
-              class="dark-sel"
-              value={store.settings.antigravity_thread_mode}
-              onchange={(e) => store.updateSettings({ antigravity_thread_mode: e.currentTarget.value })}
-            >
-              <option value="orchestrated">Multi-bot Orchestrated (matches Claude)</option>
-              <option value="acp_swarm">Native ACP Swarm</option>
-            </select>
-          </div>
-
-          <div class="row">
-            <div>
               <div class="r-title">Default Antigravity model</div>
               <div class="r-sub">
                 {#if store.loadingProviderModels}
@@ -1429,111 +933,6 @@
             </span>
             <button class="pill-btn" disabled={testingAntigravity} onclick={runAntigravityTest}>
               {testingAntigravity ? 'Testing...' : 'Test Antigravity'}
-            </button>
-          </div>
-        </div>
-
-        <div class="sec-lbl">Default Inference Provider</div>
-        <div class="card form-card">
-          <div class="row">
-            <div>
-              <div class="r-title">Provider</div>
-              <div class="r-sub">Used by bots set to inherit the global default</div>
-            </div>
-            <select
-              class="dark-sel"
-              value={store.settings.provider}
-              onchange={(e) => handleProviderChange(e.currentTarget.value)}
-            >
-              {#if !GLOBAL_PROVIDER_OPTIONS.some((p) => p.id === store.settings.provider)}
-                <option value={store.settings.provider}>
-                  {store.settings.provider} (legacy)
-                </option>
-              {/if}
-              {#each GLOBAL_PROVIDER_OPTIONS as opt (opt.id)}
-                <option value={opt.id}>{opt.label}</option>
-              {/each}
-            </select>
-          </div>
-
-          <div class="row">
-            <span class="r-title">Default Model</span>
-            {#if globalProviderModels.length > 0}
-              <select
-                class="dark-sel"
-                value={store.settings.model}
-                onchange={(e) => store.updateSettings({ model: e.currentTarget.value })}
-              >
-                <option value="">Provider default</option>
-                {#if store.settings.model && !globalProviderModels.some((m) => m.id === store.settings.model)}
-                  <option value={store.settings.model}>{store.settings.model} (custom)</option>
-                {/if}
-                {#if globalProviderGroupedModels}
-                  {#each globalProviderGroupedModels as grp (grp.label)}
-                    <optgroup label={grp.label}>
-                      {#each grp.models as m (m.id)}
-                        <option value={m.id}>{m.name}</option>
-                      {/each}
-                    </optgroup>
-                  {/each}
-                {:else}
-                  {#each globalProviderModels as m (m.id)}
-                    <option value={m.id}>{m.name}</option>
-                  {/each}
-                {/if}
-              </select>
-            {:else}
-              <input
-                class="dark-in selectable"
-                value={store.settings.model}
-                onchange={(e) => store.updateSettings({ model: e.currentTarget.value })}
-                placeholder="Provider default (optional)"
-              />
-            {/if}
-          </div>
-
-          {#if activeProvider === 'anthropic'}
-            <div class="row">
-              <div>
-                <div class="r-title">API Key</div>
-                <div class="r-sub">Saved per provider ({activeProvider})</div>
-              </div>
-              <input
-                class="dark-in selectable"
-                type="password"
-                value={currentProviderKey}
-                onchange={(e) => handleProviderKeyChange(e.currentTarget.value)}
-                placeholder="Paste key or set env var..."
-              />
-            </div>
-          {/if}
-
-          {#if ['anthropic', 'openai', 'ollama', 'xai'].includes(activeProvider)}
-            <div class="row">
-              <div>
-                <div class="r-title">Base URL (optional)</div>
-                <div class="r-sub">Custom endpoint for {activeProvider}</div>
-              </div>
-              <input
-                class="dark-in selectable"
-                value={currentProviderBaseUrl}
-                onchange={(e) => handleProviderBaseUrlChange(e.currentTarget.value)}
-                placeholder="Default endpoint"
-              />
-            </div>
-          {/if}
-
-          <div class="row">
-            <span
-              class="r-sub test-msg"
-              class:test-ok={providerTestResult?.ok === true}
-              class:test-err={providerTestResult?.ok === false}
-              title={providerTestResult?.message || ''}
-            >
-              {providerTestResult?.message || 'Test your active provider connection'}
-            </span>
-            <button class="pill-btn" disabled={testingProvider} onclick={runProviderTest}>
-              {testingProvider ? 'Testing...' : 'Test connection'}
             </button>
           </div>
         </div>
@@ -1640,17 +1039,6 @@
               {store.ready ? 'Connected' : 'Offline'}
             </span>
           </div>
-          {#if claudeCheck}
-            <div class="row">
-              <div>
-                <div class="r-title">Claude Code Runtime</div>
-                <div class="r-sub">{claudeCheck.detail || 'Local CLI integration'}</div>
-              </div>
-              <span class={claudeCheck.available ? 'badge-ok' : 'badge-warn'}>
-                {claudeCheck.available ? 'Available' : 'Unavailable'}
-              </span>
-            </div>
-          {/if}
           {#if antigravityCheck}
             <div class="row">
               <div>
@@ -2130,128 +1518,10 @@
     letter-spacing: 0.01em;
   }
 
-  .badge-active.claude {
-    background: rgba(217, 119, 87, 0.18);
-    color: #f6b299;
-    border: 1px solid rgba(217, 119, 87, 0.35);
-  }
-
-  .badge-active.pi {
-    background: rgba(16, 185, 129, 0.2);
-    color: #6ee7b7;
-    border: 1px solid rgba(16, 185, 129, 0.4);
-  }
-
   .badge-active.antigravity {
     background: rgba(99, 102, 241, 0.2);
     color: #c7d2fe;
     border: 1px solid rgba(129, 140, 248, 0.4);
-  }
-
-  .engine-choice-card {
-    padding: 14px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    margin-bottom: 18px;
-  }
-
-  .engine-choice-copy {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-  }
-
-  .global-engine-grid {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 10px;
-  }
-
-  .global-engine-opt {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 12px 13px;
-    border-radius: 11px;
-    border: 1px solid var(--border-medium);
-    background: var(--bg-surface);
-    text-align: left;
-    cursor: pointer;
-    transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
-  }
-
-  .global-engine-opt:hover {
-    background: var(--bg-surface-hover);
-  }
-
-  .global-engine-opt.claude.active {
-    border-color: rgba(217, 119, 87, 0.65);
-    background: rgba(217, 119, 87, 0.1);
-    box-shadow: 0 0 0 1px rgba(217, 119, 87, 0.25);
-  }
-
-  .global-engine-opt.pi.active {
-    border-color: rgba(16, 185, 129, 0.68);
-    background: rgba(16, 185, 129, 0.11);
-    box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.26);
-  }
-
-  .global-engine-opt.antigravity.active {
-    border-color: rgba(129, 140, 248, 0.7);
-    background: rgba(99, 102, 241, 0.12);
-    box-shadow: 0 0 0 1px rgba(129, 140, 248, 0.28);
-  }
-
-  .ge-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .ge-icon {
-    width: 24px;
-    height: 24px;
-    border-radius: 7px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 13px;
-    flex-shrink: 0;
-  }
-
-  .ge-icon.claude {
-    background: rgba(217, 119, 87, 0.2);
-    color: #f6b299;
-  }
-
-  .ge-icon.pi {
-    background: rgba(16, 185, 129, 0.22);
-    color: #6ee7b7;
-    font-weight: 700;
-  }
-
-  .ge-icon.antigravity {
-    background: rgba(99, 102, 241, 0.22);
-    color: #c7d2fe;
-  }
-
-  .ge-name {
-    font-size: 13.5px;
-    font-weight: 600;
-    color: var(--text-strong);
-    flex: 1;
-  }
-
-  .ge-check {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 18px;
-    height: 18px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.12);
-    color: var(--text-strong);
   }
 
   .ge-sub {
@@ -2383,35 +1653,9 @@
     color: var(--accent-color);
   }
 
-  .mini-tag.model-tag.kind-anthropic,
-  .mini-tag.model-tag.kind-claude {
-    background: rgba(249, 103, 14, 0.14);
-    color: #fb923c;
-  }
-
-  .mini-tag.model-tag.kind-openai {
-    background: rgba(20, 195, 112, 0.14);
-    color: #3be08d;
-  }
-
-  .mini-tag.model-tag.kind-xai {
-    background: rgba(144, 90, 251, 0.16);
-    color: #b794f4;
-  }
-
-  .mini-tag.model-tag.kind-ollama {
-    background: rgba(19, 184, 163, 0.16);
-    color: #2dd4bf;
-  }
-
   .mini-tag.model-tag.kind-agy {
     background: rgba(24, 132, 252, 0.16);
     color: #60a5fa;
-  }
-
-  .mini-tag.model-tag.kind-pi {
-    background: rgba(16, 185, 129, 0.18);
-    color: #34d399;
   }
 
   .bot-mgmt-actions {
@@ -2534,18 +1778,8 @@
     flex-shrink: 0;
   }
 
-  .rt-claude {
-    background: #d97757;
-    color: #ffffff;
-  }
-
   .rt-ag {
     background: #4285f4;
-    color: #ffffff;
-  }
-
-  .rt-pi {
-    background: #10b981;
     color: #ffffff;
   }
 

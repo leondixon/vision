@@ -48,8 +48,8 @@
     {
       id: 'models',
       title: 'Settings: Models',
-      sub: 'Configure AI providers, API keys, Claude Code & Antigravity',
-      keywords: 'settings models provider api key anthropic openai xai grok ollama claude antigravity'
+      sub: 'Configure Antigravity ACP runtime & default models',
+      keywords: 'settings models antigravity acp agy gemini'
     },
     {
       id: 'computer',
@@ -205,7 +205,7 @@
     {
       id: 'connect-apps',
       title: 'Connect apps & integrations',
-      sub: 'Claude Code, Antigravity, apps and skills',
+      sub: 'Antigravity ACP, apps and skills',
       icon: 'store',
       run: () => {
         store.searchOpen = false;

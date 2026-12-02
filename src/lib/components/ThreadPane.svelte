@@ -78,10 +78,7 @@
 
   const thread = $derived(store.activeThread);
   const isAcpSwarm = $derived(
-    store.isAntigravity &&
-      thread?.execution_mode === 'acp_swarm' &&
-      !thread?.parent_thread_id &&
-      !thread?.decision_id
+    Boolean(thread && !thread.parent_thread_id && !thread.decision_id)
   );
   const pendingPermissions = $derived(
     thread && isAcpSwarm ? (store.pendingAcpPermissions[thread.id] ?? []) : []
@@ -2401,35 +2398,9 @@
     white-space: nowrap;
   }
 
-  .engine-badge[data-kind='anthropic'],
-  .engine-badge[data-kind='claude'] {
-    background: rgba(249, 103, 14, 0.16);
-    color: #ff9c5b;
-  }
-
-  .engine-badge[data-kind='openai'] {
-    background: rgba(20, 195, 112, 0.16);
-    color: #5ce09e;
-  }
-
-  .engine-badge[data-kind='xai'] {
-    background: rgba(144, 90, 251, 0.18);
-    color: #b996ff;
-  }
-
-  .engine-badge[data-kind='ollama'] {
-    background: rgba(19, 184, 163, 0.16);
-    color: #5eead4;
-  }
-
   .engine-badge[data-kind='agy'] {
     background: rgba(24, 132, 252, 0.16);
     color: #7cc0ff;
-  }
-
-  .engine-badge[data-kind='pi'] {
-    background: rgba(16, 185, 129, 0.18);
-    color: #6ee7b7;
   }
 
   .msg-time {

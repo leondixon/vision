@@ -1,5 +1,4 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::HashMap;
 
 fn default_bot_role() -> String {
     "specialist".to_string()
@@ -43,11 +42,7 @@ pub struct Bot {
     #[serde(default)]
     pub working_dir: Option<String>,
     #[serde(default)]
-    pub claude_model: Option<String>,
-    #[serde(default)]
     pub antigravity_model: Option<String>,
-    #[serde(default)]
-    pub pi_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -68,11 +63,7 @@ pub struct CreateBotReq {
     #[serde(default)]
     pub working_dir: Option<String>,
     #[serde(default)]
-    pub claude_model: Option<String>,
-    #[serde(default)]
     pub antigravity_model: Option<String>,
-    #[serde(default)]
-    pub pi_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -100,11 +91,7 @@ pub struct UpdateBotReq {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub working_dir: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub claude_model: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub antigravity_model: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub pi_model: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -340,34 +327,6 @@ pub struct PatchVaultReq {
     pub url: Option<String>,
 }
 
-pub fn normalize_agent_engine(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "antigravity" | "agy" | "acp" | "acp_swarm" => "antigravity".to_string(),
-        "pi" | "pi_agent" | "pi-agent" | "pi_coding_agent" => "pi".to_string(),
-        _ => "claude".to_string(),
-    }
-}
-
-fn default_agent_engine() -> String {
-    "claude".to_string()
-}
-
-fn default_claude_model() -> String {
-    "sonnet".to_string()
-}
-
-fn default_claude_cli_path() -> String {
-    "claude".to_string()
-}
-
-fn default_claude_permission_mode() -> String {
-    "default".to_string()
-}
-
-fn default_antigravity_mode() -> String {
-    "acp".to_string()
-}
-
 fn default_antigravity_cli_path() -> String {
     "agy".to_string()
 }
@@ -380,10 +339,6 @@ fn default_antigravity_permission_mode() -> String {
     "default".to_string()
 }
 
-fn default_antigravity_thread_mode() -> String {
-    "orchestrated".to_string()
-}
-
 pub fn normalize_antigravity_permission_mode(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "accept-edits" | "acceptedits" | "accept_edits" => "accept-edits".to_string(),
@@ -392,17 +347,6 @@ pub fn normalize_antigravity_permission_mode(raw: &str) -> String {
         "bypass" | "dontask" | "dont_ask" | "dangerously-skip-permissions" => "bypass".to_string(),
         _ => "default".to_string(),
     }
-}
-
-pub fn normalize_antigravity_thread_mode(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "acp_swarm" | "swarm" => "acp_swarm".to_string(),
-        _ => "orchestrated".to_string(),
-    }
-}
-
-fn default_pi_cli_path() -> String {
-    "pi".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -421,48 +365,16 @@ pub struct AppSettings {
     pub route_traffic: bool,
     pub read_texts: bool,
     pub send_texts: bool,
-    pub provider: String, // "local_smart" | "xai" | "openai" | "anthropic" | "ollama" | "claude_code" | "antigravity"
-    pub model: String,
-    pub api_key: String,
-    pub base_url: String,
     pub weekly_usage_pct: i64,
     pub messages_sent: i64,
-    #[serde(default = "default_agent_engine")]
-    pub agent_engine: String, // "claude" | "antigravity"
-    #[serde(default = "default_claude_model")]
-    pub claude_model: String, // default model for bots when using Claude
-    #[serde(default = "default_claude_cli_path")]
-    pub claude_cli_path: String,
-    #[serde(default)]
-    pub claude_working_dir: String,
-    #[serde(default = "default_claude_permission_mode")]
-    pub claude_permission_mode: String, // "default" | "plan" | "acceptEdits" | "dontAsk"
-    #[serde(default = "default_antigravity_mode")]
-    pub antigravity_mode: String, // "acp" | "auto" | "conversation_service" | "cli" | "sdk"
     #[serde(default = "default_antigravity_cli_path")]
     pub antigravity_cli_path: String,
-    #[serde(default)]
-    pub antigravity_address: String,
-    #[serde(default)]
-    pub antigravity_token: String,
     #[serde(default = "default_antigravity_model")]
     pub antigravity_model: String, // "flash" | "pro" | "flash_lite" | live ACP model ID
     #[serde(default)]
     pub antigravity_working_dir: String,
     #[serde(default = "default_antigravity_permission_mode")]
     pub antigravity_permission_mode: String, // "default" | "accept-edits" | "auto" | "plan" | "bypass"
-    #[serde(default = "default_antigravity_thread_mode")]
-    pub antigravity_thread_mode: String, // "orchestrated" | "acp_swarm"
-    #[serde(default = "default_pi_cli_path")]
-    pub pi_cli_path: String,
-    #[serde(default)]
-    pub pi_model: String,
-    #[serde(default)]
-    pub pi_thinking_level: String,
-    #[serde(default)]
-    pub provider_keys: HashMap<String, String>,
-    #[serde(default)]
-    pub provider_base_urls: HashMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -482,30 +394,12 @@ impl Default for AppSettings {
             route_traffic: true,
             read_texts: false,
             send_texts: false,
-            provider: "local_smart".to_string(),
-            model: "grok-3-mini".to_string(),
-            api_key: String::new(),
-            base_url: String::new(),
             weekly_usage_pct: 0,
             messages_sent: 0,
-            agent_engine: default_agent_engine(),
-            claude_model: default_claude_model(),
-            claude_cli_path: default_claude_cli_path(),
-            claude_working_dir: String::new(),
-            claude_permission_mode: default_claude_permission_mode(),
-            antigravity_mode: default_antigravity_mode(),
             antigravity_cli_path: default_antigravity_cli_path(),
-            antigravity_address: String::new(),
-            antigravity_token: String::new(),
             antigravity_model: default_antigravity_model(),
             antigravity_working_dir: String::new(),
             antigravity_permission_mode: default_antigravity_permission_mode(),
-            antigravity_thread_mode: default_antigravity_thread_mode(),
-            pi_cli_path: default_pi_cli_path(),
-            pi_model: String::new(),
-            pi_thinking_level: String::new(),
-            provider_keys: HashMap::new(),
-            provider_base_urls: HashMap::new(),
         }
     }
 }
@@ -526,28 +420,10 @@ pub struct PatchSettingsReq {
     pub route_traffic: Option<bool>,
     pub read_texts: Option<bool>,
     pub send_texts: Option<bool>,
-    pub provider: Option<String>,
-    pub model: Option<String>,
-    pub api_key: Option<String>,
-    pub base_url: Option<String>,
-    pub agent_engine: Option<String>,
-    pub claude_model: Option<String>,
-    pub claude_cli_path: Option<String>,
-    pub claude_working_dir: Option<String>,
-    pub claude_permission_mode: Option<String>,
-    pub antigravity_mode: Option<String>,
     pub antigravity_cli_path: Option<String>,
-    pub antigravity_address: Option<String>,
-    pub antigravity_token: Option<String>,
     pub antigravity_model: Option<String>,
     pub antigravity_working_dir: Option<String>,
     pub antigravity_permission_mode: Option<String>,
-    pub antigravity_thread_mode: Option<String>,
-    pub pi_cli_path: Option<String>,
-    pub pi_model: Option<String>,
-    pub pi_thinking_level: Option<String>,
-    pub provider_keys: Option<HashMap<String, String>>,
-    pub provider_base_urls: Option<HashMap<String, String>>,
 }
 
 // Integration DTOs
@@ -564,15 +440,12 @@ pub struct IntegrationCheck {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntegrationsStatusResponse {
-    pub claude_code: IntegrationCheck,
-    pub anthropic: IntegrationCheck,
     pub antigravity: IntegrationCheck,
-    pub pi: IntegrationCheck,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TestIntegrationReq {
-    pub integration: String, // "claude_code" | "antigravity" | "anthropic" | "pi"
+    pub integration: String, // "antigravity"
 }
 
 // Thread DTOs
@@ -589,7 +462,7 @@ pub struct ThreadParticipant {
 }
 
 fn default_execution_mode() -> String {
-    "orchestrated".to_string()
+    "acp_swarm".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -722,6 +595,7 @@ pub struct CreateThreadReq {
     pub parent_thread_id: Option<String>,
     #[serde(default)]
     pub parent_message_id: Option<String>,
+    #[allow(dead_code)]
     #[serde(default)]
     pub execution_mode: Option<String>,
     #[serde(default)]
@@ -1092,9 +966,6 @@ pub struct ProviderModelsGroup {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntegrationsModelsResponse {
     pub antigravity: ProviderModelsGroup,
-    pub anthropic: ProviderModelsGroup,
-    pub claude_code: ProviderModelsGroup,
-    pub pi: ProviderModelsGroup,
     pub fetched_at: String,
 }
 

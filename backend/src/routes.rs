@@ -1934,7 +1934,7 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
         )
     };
 
-    let summary = if settings.provider != "local_smart" && !msgs.is_empty() {
+    let summary = if !msgs.is_empty() {
         let transcript: String = msgs
             .iter()
             .filter(|m| !m.content.trim().is_empty())
@@ -1971,9 +1971,7 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
             provider: None,
             model: None,
             working_dir: None,
-            claude_model: None,
             antigravity_model: None,
-            pi_model: None,
         };
         let prompt_msg = Message {
             id: "summarize-req".into(),
@@ -2112,11 +2110,7 @@ async fn stream_thread_message(
 
         let mut thread = db.get_thread(&id).ok().flatten().unwrap_or(initial_thread);
 
-        if settings.agent_engine == "antigravity"
-            && thread.execution_mode == "acp_swarm"
-            && thread.parent_thread_id.is_none()
-            && thread.decision_id.is_none()
-        {
+        if thread.parent_thread_id.is_none() && thread.decision_id.is_none() {
             crate::acp_swarm::handle_thread_turn(
                 db.clone(),
                 acp_swarm_mgr.clone(),
@@ -3029,16 +3023,7 @@ async fn regenerate_thread_message_stream(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
 
-    let settings = state
-        .db
-        .get_settings()
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
-    if settings.agent_engine == "antigravity"
-        && thread.execution_mode == "acp_swarm"
-        && thread.parent_thread_id.is_none()
-        && thread.decision_id.is_none()
-    {
+    if thread.parent_thread_id.is_none() && thread.decision_id.is_none() {
         return Err(err_resp(
             StatusCode::BAD_REQUEST,
             "Antigravity Swarm threads use manual follow-ups or retry rather than automatic regeneration"

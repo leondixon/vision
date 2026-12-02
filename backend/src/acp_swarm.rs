@@ -327,13 +327,6 @@ fn resolve_thread_cwd(
             return p;
         }
     }
-    let settings_dir = settings.claude_working_dir.trim();
-    if !settings_dir.is_empty() {
-        let p = PathBuf::from(settings_dir);
-        if p.is_dir() {
-            return p;
-        }
-    }
     env::current_dir()
         .ok()
         .or_else(dirs::home_dir)
@@ -2628,9 +2621,7 @@ for raw in sys.stdin:
             provider: None,
             model: None,
             working_dir: None,
-            claude_model: Some("opus".into()),
             antigravity_model: None,
-            pi_model: None,
         };
 
         assert_eq!(resolve_antigravity_model_for_bot(&bot, &settings), "flash");
@@ -2735,7 +2726,6 @@ for raw in sys.stdin:
 
         let all_bots = db.list_bots().expect("bots");
         let mut settings = AppSettings::default();
-        settings.agent_engine = "antigravity".into();
         settings.antigravity_model = "gemini-4-neon-high".into();
         settings.antigravity_cli_path = mock_agy_path.to_string_lossy().to_string();
 

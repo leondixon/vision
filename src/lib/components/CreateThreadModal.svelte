@@ -8,9 +8,6 @@
   let topic = $state('');
   let initialMessage = $state('');
   let acpWorkingDir = $state('');
-  let executionMode = $state<'orchestrated' | 'acp_swarm'>(
-    store.settings.antigravity_thread_mode === 'acp_swarm' ? 'acp_swarm' : 'orchestrated'
-  );
   let creating = $state(false);
 
   // Pre-select preset team, or Product Team if present, or Chief of Staff + core specialists
@@ -39,11 +36,7 @@
 
     const ids: string[] = [];
     for (const b of store.bots) {
-      if (
-        b.role === 'chief_of_staff' ||
-        b.provider === 'claude_code' ||
-        b.provider === 'antigravity'
-      ) {
+      if (b.role === 'chief_of_staff' || ids.length < 3) {
         ids.push(b.id);
       }
     }
@@ -185,7 +178,6 @@
         project_ids: selectedProjectIds,
         created_by_bot_id: store.chiefOfStaffBot?.id ?? null,
         initial_message: initialMessage.trim() || undefined,
-        execution_mode: store.isAntigravity ? executionMode : undefined,
         acp_working_dir: acpWorkingDir.trim() || undefined
       });
     } catch (e: any) {
@@ -273,39 +265,29 @@
           ></textarea>
         </label>
 
-        {#if store.isAntigravity}
-          <label class="field">
-            <span class="lbl">Execution Mode</span>
-            <select class="input" bind:value={executionMode}>
-              <option value="orchestrated">Multi-bot Orchestrated (matches Claude)</option>
-              <option value="acp_swarm">Native ACP Swarm</option>
-            </select>
-          </label>
-
-          <label class="field">
-            <span class="lbl">Workspace Directory <span class="opt">(optional)</span></span>
-            <div class="dir-input-row">
-              <input
-                class="input selectable"
-                placeholder={primarySelectedProject
-                  ? `Defaults to ${primarySelectedProject.path}`
-                  : 'e.g. /path/to/repo (defaults to server workspace)'}
-                bind:value={acpWorkingDir}
-              />
-              {#if typeof window !== 'undefined' && window.clankers?.pickDirectory}
-                <button
-                  type="button"
-                  class="dir-browse-btn"
-                  onclick={pickWorkspaceDir}
-                  title="Choose workspace directory"
-                >
-                  <FolderOpen size={14} />
-                  <span>Browse</span>
-                </button>
-              {/if}
-            </div>
-          </label>
-        {/if}
+        <label class="field">
+          <span class="lbl">Workspace Directory <span class="opt">(optional)</span></span>
+          <div class="dir-input-row">
+            <input
+              class="input selectable"
+              placeholder={primarySelectedProject
+                ? `Defaults to ${primarySelectedProject.path}`
+                : 'e.g. /path/to/repo (defaults to server workspace)'}
+              bind:value={acpWorkingDir}
+            />
+            {#if typeof window !== 'undefined' && window.clankers?.pickDirectory}
+              <button
+                type="button"
+                class="dir-browse-btn"
+                onclick={pickWorkspaceDir}
+                title="Choose workspace directory"
+              >
+                <FolderOpen size={14} />
+                <span>Browse</span>
+              </button>
+            {/if}
+          </div>
+        </label>
 
         <div class="field">
           <div class="sub-hdr">

@@ -81,10 +81,7 @@
   );
   const parentThread = $derived(store.activeThread);
   const isAcpSwarm = $derived(
-    store.isAntigravity &&
-      activePaneThread?.execution_mode === 'acp_swarm' &&
-      !activePaneThread?.parent_thread_id &&
-      !activePaneThread?.decision_id
+    Boolean(activePaneThread && !activePaneThread.parent_thread_id && !activePaneThread.decision_id)
   );
   const pendingPermissions = $derived(
     activePaneThread && isAcpSwarm ? (store.pendingAcpPermissions[activePaneThread.id] ?? []) : []
