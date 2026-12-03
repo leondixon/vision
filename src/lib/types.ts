@@ -513,11 +513,37 @@ export interface MacQueryResponse {
   detail: string;
 }
 
+export interface ThreadThinkingBotSnapshot {
+  bot_id: string;
+  bot_name: string;
+  bot_shape: string;
+  bot_color: string;
+  bot_provider: string | null;
+}
+
+export interface ActiveRunSummary {
+  id: string;
+  scope_type: 'thread' | 'bot' | string;
+  scope_id: string;
+  status: string;
+  trigger_message_id: string | null;
+  active_bot_id: string | null;
+  active_bot_name: string | null;
+  active_activity: string | null;
+  working_bots: WorkingBot[];
+  thinking_bot: ThreadThinkingBotSnapshot | null;
+  streaming_text: string;
+  attempt_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface UpdatesResponse {
   server_time: string;
   updated_bots: Bot[];
   updated_threads: Thread[];
   pending_approvals: number;
+  active_runs?: ActiveRunSummary[];
 }
 
 export interface ElectronWebviewElement extends HTMLElement {

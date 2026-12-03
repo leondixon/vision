@@ -592,6 +592,11 @@ pub async fn stream_antigravity_acp(
 
     loop {
         let line_opt = tokio::select! {
+            _ = tx.closed() => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(());
+            }
             res = lines.next_line() => {
                 match res {
                     Ok(opt) => opt,

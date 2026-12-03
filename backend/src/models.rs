@@ -877,11 +877,59 @@ pub struct MacQueryResponse {
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThreadThinkingBotSnapshot {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub bot_shape: String,
+    pub bot_color: String,
+    pub bot_provider: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRunRecord {
+    pub id: String,
+    pub scope_type: String, // "thread" | "bot"
+    pub scope_id: String,
+    pub status: String, // "running" | "completed" | "cancelled" | "failed"
+    pub trigger_message_id: Option<String>,
+    pub state_json: String,
+    pub active_bot_id: Option<String>,
+    pub active_bot_name: Option<String>,
+    pub active_activity: Option<String>,
+    pub partial_output: String,
+    pub attempt_count: i64,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveRunSummary {
+    pub id: String,
+    pub scope_type: String, // "thread" | "bot"
+    pub scope_id: String,
+    pub status: String,
+    pub trigger_message_id: Option<String>,
+    pub active_bot_id: Option<String>,
+    pub active_bot_name: Option<String>,
+    pub active_activity: Option<String>,
+    pub working_bots: Vec<WorkingBot>,
+    pub thinking_bot: Option<ThreadThinkingBotSnapshot>,
+    pub streaming_text: String,
+    pub attempt_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdatesResponse {
     pub server_time: String,
     pub updated_bots: Vec<Bot>,
     pub updated_threads: Vec<Thread>,
     pub pending_approvals: usize,
+    #[serde(default)]
+    pub active_runs: Vec<ActiveRunSummary>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

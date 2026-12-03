@@ -7,10 +7,12 @@ mod macos;
 mod models;
 mod orchestrator;
 mod routes;
+mod runs;
 mod scheduler;
 
 use crate::db::Database;
 use crate::routes::{build_router, AppState};
+use crate::runs::RunManager;
 use axum::{
     extract::Request,
     http::{header, HeaderValue, Method, StatusCode},
@@ -118,6 +120,29 @@ fn build_cors_layer(port: u16) -> CorsLayer {
         ])
 }
 
+async fn shutdown_signal(runs: RunManager) {
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate => {}
+    }
+    println!("[runs] Shutting down cleanly; preserving active runs for restart...");
+    runs.shutdown_for_restart().await;
+}
+
 #[tokio::main]
 async fn main() {
     let port: u16 = env::var("CLANKERS_PORT")
@@ -143,12 +168,20 @@ async fn main() {
 
     let db = Database::open(&data_dir).expect("Failed to initialize SQLite database");
     scheduler::spawn_scheduler(db.clone());
+    let runs = RunManager::new(db.clone());
+    let resumed = runs.resume_interrupted_runs().await;
+    if resumed > 0 {
+        println!("[runs] Resumed {resumed} interrupted agent run(s)");
+    }
 
     let cors = build_cors_layer(port);
 
-    let app = build_router(AppState { db })
-        .layer(middleware::from_fn_with_state(auth_token, auth_middleware))
-        .layer(cors);
+    let app = build_router(AppState {
+        db,
+        runs: runs.clone(),
+    })
+    .layer(middleware::from_fn_with_state(auth_token, auth_middleware))
+    .layer(cors);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     println!("clankers-backend listening on http://{}", addr);
@@ -156,7 +189,10 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("Failed to bind TCP listener");
-    axum::serve(listener, app).await.expect("Server error");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(runs))
+        .await
+        .expect("Server error");
 }
 
 #[cfg(test)]

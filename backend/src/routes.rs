@@ -6,6 +6,7 @@ use crate::llm;
 use crate::macos;
 use crate::models::*;
 use crate::orchestrator;
+use crate::runs::{RunEvent, RunManager};
 use crate::scheduler;
 use axum::{
     extract::{Path, Query, State},
@@ -22,13 +23,12 @@ use chrono::Utc;
 use futures_util::stream::Stream;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fs;
 use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
@@ -38,6 +38,7 @@ const MAX_COMPUTER_FILE_BYTES: usize = 128 * 1024;
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
+    pub runs: RunManager,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -68,6 +69,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/macos/status", get(macos_status))
         .route("/api/macos/query", post(macos_query))
         .route("/api/events/updates", get(get_updates))
+        .route("/api/runs/active", get(list_active_runs))
+        .route("/api/bots/{id}/run/stream", get(attach_bot_run_stream))
+        .route("/api/bots/{id}/stop", post(stop_bot_run))
         .route("/api/messages/{id}", patch(update_message).delete(delete_message))
         .route("/api/messages/{id}/reactions", post(toggle_reaction))
         .route("/api/messages/{id}/card-answer", post(answer_card))
@@ -120,6 +124,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/threads/{id}/projects/{project_id}", delete(remove_thread_project))
         .route("/api/threads/{id}/messages", get(list_thread_messages))
         .route("/api/threads/{id}/messages/stream", post(stream_thread_message))
+        .route("/api/threads/{id}/run/stream", get(attach_thread_run_stream))
+        .route("/api/threads/{id}/stop", post(stop_thread_run))
         .route(
             "/api/threads/{id}/messages/regenerate/stream",
             post(regenerate_thread_message_stream),
@@ -198,6 +204,8 @@ async fn update_bot(
 }
 
 async fn delete_bot(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let _ = state.runs.cancel_scope("bot", &id).await;
+    let _ = state.db.delete_agent_runs_for_scope("bot", &id);
     match state.db.delete_bot(&id) {
         Ok(true) => Json(json!({ "deleted": true })).into_response(),
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
@@ -446,219 +454,68 @@ async fn stream_onboarding(
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
 
-fn spawn_kickoff_specialist_replies(
-    db: Database,
-    thread: Thread,
-    all_bots: Vec<Bot>,
-    mentioned_ids: Vec<String>,
-    settings: AppSettings,
+fn forward_bot_events_to_sse(
+    tx: mpsc::Sender<Result<Event, Infallible>>,
+    initial_events: Vec<StreamEvent>,
+    mut rx: broadcast::Receiver<RunEvent>,
 ) {
-    if mentioned_ids.is_empty() {
-        return;
-    }
     tokio::spawn(async move {
-        let mut current_thread = thread;
-        let targets: Vec<Bot> = mentioned_ids
-            .iter()
-            .filter_map(|id| all_bots.iter().find(|b| b.id == *id).cloned())
-            .filter(|b| b.role != "chief_of_staff")
-            .collect();
-        for responder in targets {
-            let history = db
-                .list_thread_messages(&current_thread.id)
-                .unwrap_or_default();
-            let skills = db.list_skills(&responder.id).unwrap_or_default();
-            let ws_ctx = build_bot_workspace_context(&db, &responder);
-            let mut llm_rx = llm::stream_thread_reply(
-                responder.clone(),
-                current_thread.clone(),
-                history,
-                skills,
-                settings.clone(),
-                ws_ctx,
-                Some(db.clone()),
-                None,
-            );
-            let mut full_text = String::new();
-            let mut had_error = false;
-            while let Some(chunk) = llm_rx.recv().await {
-                match chunk {
-                    Ok(delta) => full_text.push_str(&delta),
-                    Err(err) => {
-                        eprintln!(
-                            "[kickoff] Specialist '{}' failed in thread {}: {}",
-                            responder.name, current_thread.id, err
-                        );
-                        had_error = true;
+        let send_ev = |ev: StreamEvent| -> Result<Event, Infallible> {
+            Ok(Event::default().data(serde_json::to_string(&ev).unwrap_or_default()))
+        };
+        for ev in initial_events {
+            if tx.send(send_ev(ev)).await.is_err() {
+                return;
+            }
+        }
+        loop {
+            match rx.recv().await {
+                Ok(RunEvent::Bot(ev)) => {
+                    let is_terminal =
+                        matches!(ev, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+                    if tx.send(send_ev(ev)).await.is_err() || is_terminal {
                         break;
                     }
                 }
-            }
-            if had_error || full_text.trim().is_empty() {
-                continue;
-            }
-            let (reply_mentions, _) = orchestrator::extract_mentions(&full_text, &all_bots);
-            if let Ok(_) = db.insert_thread_message(
-                &current_thread.id,
-                "bot",
-                Some(responder.id.clone()),
-                &responder.name,
-                Some(responder.shape.clone()),
-                Some(responder.color.clone()),
-                responder.provider.clone(),
-                &full_text,
-                None,
-                reply_mentions,
-                vec![],
-                None,
-                true,
-            ) {
-                current_thread = db
-                    .get_thread(&current_thread.id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or(current_thread);
+                Ok(RunEvent::Thread(_)) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
 }
 
-async fn apply_chief_thread_plan(
-    db: &Database,
-    bot: &Bot,
-    origin_msg_id: Option<String>,
-    full_text: &str,
-    workspace_bots: &[Bot],
-    settings: &AppSettings,
-    tx: &mpsc::Sender<Result<Event, Infallible>>,
-) -> (String, Option<ThreadRef>) {
-    let send_ev = |ev: StreamEvent| -> Result<Event, Infallible> {
-        Ok(Event::default().data(serde_json::to_string(&ev).unwrap_or_default()))
-    };
-    let mut thread_ref: Option<ThreadRef> = None;
-    let (cleaned, plan_opt) = orchestrator::parse_thread_plan(full_text);
-    if let Some(plan) = plan_opt {
-        let mut participant_ids: Vec<String> = Vec::new();
-        for token in &plan.participants {
-            if let Some(bid) = orchestrator::resolve_bot_identifier(token, workspace_bots) {
-                if bid != bot.id && !participant_ids.contains(&bid) {
-                    participant_ids.push(bid);
-                }
+fn forward_thread_events_to_sse(
+    tx: mpsc::Sender<Result<Event, Infallible>>,
+    initial_events: Vec<ThreadStreamEvent>,
+    mut rx: Option<broadcast::Receiver<RunEvent>>,
+) {
+    tokio::spawn(async move {
+        let send_ev = |ev: ThreadStreamEvent| -> Result<Event, Infallible> {
+            Ok(Event::default().data(serde_json::to_string(&ev).unwrap_or_default()))
+        };
+        for ev in initial_events {
+            if tx.send(send_ev(ev)).await.is_err() {
+                return;
             }
         }
-        let create_req = CreateThreadReq {
-            title: plan.title.clone(),
-            slug: plan.slug.clone(),
-            topic: Some(plan.topic.clone()),
-            participant_ids: participant_ids.clone(),
-            team_ids: Vec::new(),
-            project_ids: Vec::new(),
-            created_by_bot_id: Some(bot.id.clone()),
-            origin_message_id: origin_msg_id,
-            initial_message: None,
-            parent_thread_id: None,
-            parent_message_id: None,
-            execution_mode: None,
-            acp_working_dir: None,
+        let Some(ref mut rx) = rx else {
+            return;
         };
-        if let Ok(created_thread) = db.create_thread(create_req) {
-            let sys_text = if created_thread.topic.is_empty() {
-                format!("{} started #{}", bot.name, created_thread.slug)
-            } else {
-                format!(
-                    "{} started #{} — {}",
-                    bot.name, created_thread.slug, created_thread.topic
-                )
-            };
-            let _ = db.insert_thread_message(
-                &created_thread.id,
-                "system",
-                None,
-                "System",
-                None,
-                None,
-                None,
-                &sys_text,
-                None,
-                vec![],
-                vec![],
-                None,
-                false,
-            );
-
-            let kickoff = if plan.kickoff.trim().is_empty() {
-                format!(
-                    "Kicking off **#{}** — {}",
-                    created_thread.slug, created_thread.topic
-                )
-            } else {
-                plan.kickoff.trim().to_string()
-            };
-            let (kickoff_mentions, _) = orchestrator::extract_mentions(&kickoff, workspace_bots);
-            let _ = db.insert_thread_message(
-                &created_thread.id,
-                "bot",
-                Some(bot.id.clone()),
-                &bot.name,
-                Some(bot.shape.clone()),
-                Some(bot.color.clone()),
-                bot.provider.clone(),
-                &kickoff,
-                None,
-                kickoff_mentions.clone(),
-                vec![],
-                None,
-                false,
-            );
-
-            let refreshed = db
-                .get_thread(&created_thread.id)
-                .ok()
-                .flatten()
-                .unwrap_or(created_thread);
-
-            let tref = ThreadRef {
-                thread_id: refreshed.id.clone(),
-                slug: refreshed.slug.clone(),
-                title: refreshed.title.clone(),
-                topic: refreshed.topic.clone(),
-                participant_ids: refreshed
-                    .participants
-                    .iter()
-                    .map(|p| p.bot_id.clone())
-                    .collect(),
-            };
-            thread_ref = Some(tref);
-
-            // Auto-trigger replies from mentioned specialists (or planned participants if none explicitly mentioned)
-            let trigger_ids = if kickoff_mentions.is_empty() {
-                participant_ids
-            } else {
-                kickoff_mentions
-            };
-            spawn_kickoff_specialist_replies(
-                db.clone(),
-                refreshed.clone(),
-                workspace_bots.to_vec(),
-                trigger_ids,
-                settings.clone(),
-            );
-
-            let _ = tx
-                .send(send_ev(StreamEvent::ThreadCreated { thread: refreshed }))
-                .await;
+        loop {
+            match rx.recv().await {
+                Ok(RunEvent::Thread(ev)) => {
+                    let is_terminal = matches!(ev, ThreadStreamEvent::StreamComplete { .. });
+                    if tx.send(send_ev(ev)).await.is_err() || is_terminal {
+                        break;
+                    }
+                }
+                Ok(RunEvent::Bot(_)) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
         }
-    }
-    let final_content = if cleaned.trim().is_empty() {
-        if let Some(ref tref) = thread_ref {
-            format!("Spun up **#{}** ({}) for this.", tref.slug, tref.title)
-        } else {
-            "Done.".to_string()
-        }
-    } else {
-        cleaned
-    };
-    (final_content, thread_ref)
+    });
 }
 
 async fn stream_message(
@@ -686,199 +543,101 @@ async fn stream_message(
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let history = state
-        .db
-        .list_messages(&id)
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let skills = state
-        .db
-        .list_skills(&id)
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let settings = state
-        .db
-        .get_settings()
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
     let is_chief = bot.role == "chief_of_staff";
-    let workspace_ctx = build_bot_workspace_context(&state.db, &bot);
-    let (extra_ctx, workspace_bots) = if is_chief {
-        let bots = state.db.list_bots().unwrap_or_default();
-        let threads = state.db.list_threads().unwrap_or_default();
-        let chief_ctx = orchestrator::build_chief_of_staff_context(&bots, &threads);
-        let combined = match workspace_ctx {
-            Some(ws) => format!("{chief_ctx}\n\n{ws}"),
-            None => chief_ctx,
-        };
-        (Some(combined), bots)
-    } else {
-        (workspace_ctx, Vec::new())
-    };
+    let (run_rx, initial_events) = state
+        .runs
+        .start_bot_run(&id, user_msg, is_chief)
+        .await
+        .map_err(|(status, msg)| err_resp(status, msg))?;
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
-    let db = state.db.clone();
-    let origin_msg_id = user_msg.id.clone();
+    forward_bot_events_to_sse(tx, initial_events, run_rx);
 
-    tokio::spawn(async move {
-        let send_ev = |ev: StreamEvent| -> Result<Event, Infallible> {
-            Ok(Event::default().data(serde_json::to_string(&ev).unwrap_or_default()))
-        };
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
 
-        let _ = tx
-            .send(send_ev(StreamEvent::UserMessage { message: user_msg }))
-            .await;
-        let _ = tx.send(send_ev(StreamEvent::Thinking {})).await;
+async fn list_active_runs(State(state): State<AppState>) -> Response {
+    Json(state.runs.list_active_summaries().await).into_response()
+}
 
-        let (art_tx, mut art_rx) = mpsc::channel::<(Artifact, bool)>(16);
-        let art_hook = llm::ArtifactToolHook::new("bot", Some(bot.id.clone()), Some(art_tx));
-        let mut llm_rx = llm::stream_reply_with_context(
-            bot.clone(),
-            history,
-            skills,
-            settings.clone(),
-            extra_ctx,
-            workspace_bots.clone(),
-            Some(db.clone()),
-            Some(art_hook.clone()),
+async fn stop_bot_run(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let stopped = state.runs.cancel_scope("bot", &id).await;
+    Json(json!({ "stopped": stopped })).into_response()
+}
+
+async fn stop_thread_run(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let stopped = state.runs.cancel_scope("thread", &id).await;
+    Json(json!({ "stopped": stopped })).into_response()
+}
+
+async fn attach_bot_run_stream(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err(err_resp(StatusCode::NOT_FOUND, "Bot not found".into())),
+        Err(e) => return Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)),
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    if let Some((summary, run_rx)) = state.runs.subscribe_scope("bot", &id).await {
+        let mut initial = vec![StreamEvent::Thinking {}];
+        if !summary.streaming_text.is_empty() {
+            initial.push(StreamEvent::Delta {
+                text: summary.streaming_text,
+            });
+        }
+        forward_bot_events_to_sse(tx, initial, run_rx);
+    }
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
+async fn attach_thread_run_stream(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let thread = state
+        .db
+        .get_thread(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    if let Some((summary, run_rx)) = state.runs.subscribe_scope("thread", &id).await {
+        let mut initial = Vec::new();
+        if let Some(tb) = summary.thinking_bot {
+            initial.push(ThreadStreamEvent::BotThinking {
+                bot_id: tb.bot_id,
+                bot_name: tb.bot_name,
+                bot_shape: tb.bot_shape,
+                bot_color: tb.bot_color,
+                bot_provider: tb.bot_provider,
+            });
+        }
+        if !summary.working_bots.is_empty() {
+            initial.push(ThreadStreamEvent::WorkingBotsUpdated {
+                thread_id: id.clone(),
+                bots: summary.working_bots,
+            });
+        }
+        let is_main = thread.parent_thread_id.is_none() && thread.decision_id.is_none();
+        if !is_main && !summary.streaming_text.is_empty() {
+            if let Some(bot_id) = summary.active_bot_id {
+                initial.push(ThreadStreamEvent::BotDelta {
+                    bot_id,
+                    text: summary.streaming_text,
+                });
+            }
+        }
+        forward_thread_events_to_sse(tx, initial, Some(run_rx));
+    } else {
+        forward_thread_events_to_sse(
+            tx,
+            vec![ThreadStreamEvent::StreamComplete { thread }],
+            None,
         );
-        let mut full_text = String::new();
-        let mut plan_filter = orchestrator::ThreadPlanStreamFilter::new();
-        let mut art_filter = artifacts::ArtifactBlockStreamFilter::new();
-        loop {
-            tokio::select! {
-                biased;
-                Some((art, auto_open)) = art_rx.recv() => {
-                    let _ = tx
-                        .send(send_ev(StreamEvent::ArtifactCreated {
-                            artifact: art,
-                            auto_open,
-                        }))
-                        .await;
-                }
-                chunk = llm_rx.recv() => {
-                    let Some(chunk) = chunk else { break; };
-                    match chunk {
-                        Ok(delta) => {
-                            full_text.push_str(&delta);
-                            let after_plan = if is_chief {
-                                plan_filter.push(&delta)
-                            } else {
-                                delta
-                            };
-                            let visible = art_filter.push(&after_plan);
-                            if !visible.is_empty()
-                                && tx
-                                    .send(send_ev(StreamEvent::Delta { text: visible }))
-                                    .await
-                                    .is_err()
-                            {
-                                return;
-                            }
-                        }
-                        Err(err) => {
-                            let _ = tx.send(send_ev(StreamEvent::Error { error: err })).await;
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-        while let Ok((art, auto_open)) = art_rx.try_recv() {
-            let _ = tx
-                .send(send_ev(StreamEvent::ArtifactCreated {
-                    artifact: art,
-                    auto_open,
-                }))
-                .await;
-        }
-        let mut tail = String::new();
-        if is_chief {
-            let plan_tail = plan_filter.finish();
-            if !plan_tail.is_empty() {
-                tail.push_str(&art_filter.push(&plan_tail));
-            }
-        }
-        tail.push_str(&art_filter.finish());
-        if !tail.is_empty() {
-            let _ = tx.send(send_ev(StreamEvent::Delta { text: tail })).await;
-        }
-
-        let (raw_final_content, thread_ref) = if is_chief {
-            apply_chief_thread_plan(
-                &db,
-                &bot,
-                Some(origin_msg_id),
-                &full_text,
-                &workspace_bots,
-                &settings,
-                &tx,
-            )
-            .await
-        } else if full_text.trim().is_empty() {
-            ("Done.".to_string(), None)
-        } else {
-            (full_text, None)
-        };
-
-        let (cleaned_content, artifact_blocks) = artifacts::parse_artifact_blocks(&raw_final_content);
-        let final_content = if cleaned_content.trim().is_empty() {
-            if !artifact_blocks.is_empty() {
-                "Opened in Viewer.".to_string()
-            } else {
-                "Done.".to_string()
-            }
-        } else {
-            cleaned_content
-        };
-
-        match db.insert_message_with_thread_ref(
-            &bot.id,
-            "assistant",
-            &final_content,
-            None,
-            vec![],
-            None,
-            thread_ref,
-            true,
-        ) {
-            Ok(mut assistant_msg) => {
-                let tool_art_ids = art_hook.take_created_ids();
-                let mut attached = db
-                    .attach_artifacts_to_message(&tool_art_ids, &assistant_msg.id)
-                    .unwrap_or_default();
-                if !artifact_blocks.is_empty() {
-                    let persisted = artifacts::persist_parsed_artifact_blocks(
-                        &db,
-                        "bot",
-                        Some(&bot.id),
-                        Some(&assistant_msg.id),
-                        Some(&bot.id),
-                        &artifact_blocks,
-                    );
-                    for (art, auto_open) in persisted {
-                        attached.push(art.clone());
-                        let _ = tx
-                            .send(send_ev(StreamEvent::ArtifactCreated {
-                                artifact: art,
-                                auto_open,
-                            }))
-                            .await;
-                    }
-                }
-                assistant_msg.artifacts = attached;
-                if let Ok(Some(updated_bot)) = db.get_bot(&bot.id) {
-                    let _ = tx
-                        .send(send_ev(StreamEvent::Done {
-                            message: assistant_msg,
-                            bot: updated_bot,
-                        }))
-                        .await;
-                }
-            }
-            Err(e) => {
-                let _ = tx.send(send_ev(StreamEvent::Error { error: e })).await;
-            }
-        }
-    });
+    }
 
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
@@ -1739,6 +1498,8 @@ async fn update_thread(
 }
 
 async fn delete_thread(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let _ = state.runs.cancel_scope("thread", &id).await;
+    let _ = state.db.delete_agent_runs_for_scope("thread", &id);
     match state.db.delete_thread(&id) {
         Ok(true) => Json(json!({ "deleted": true })).into_response(),
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
@@ -2037,7 +1798,7 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
     .into_response()
 }
 
-fn working_bot_from_bot(bot: &Bot, activity: Option<String>) -> WorkingBot {
+pub(crate) fn working_bot_from_bot(bot: &Bot, activity: Option<String>) -> WorkingBot {
     WorkingBot {
         id: bot.id.clone(),
         bot_id: Some(bot.id.clone()),
@@ -2055,7 +1816,7 @@ async fn stream_thread_message(
     Path(id): Path<String>,
     Json(req): Json<SendThreadMessageReq>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
-    let initial_thread = state
+    let _initial_thread = state
         .db
         .get_thread(&id)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -2091,889 +1852,14 @@ async fn stream_thread_message(
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
+    let (run_rx, initial_events) = state
+        .runs
+        .start_thread_run(&id, user_msg, mentioned_bot_ids, mention_all, req.target_bot_ids)
+        .await
+        .map_err(|(status, msg)| err_resp(status, msg))?;
+
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
-    let db = state.db.clone();
-
-    tokio::spawn(async move {
-        let send_ev = |ev: ThreadStreamEvent| -> Result<Event, Infallible> {
-            Ok(Event::default().data(serde_json::to_string(&ev).unwrap_or_default()))
-        };
-
-        let user_msg_id = user_msg.id.clone();
-        let _ = tx
-            .send(send_ev(ThreadStreamEvent::UserMessage { message: user_msg }))
-            .await;
-
-        let mut thread = db.get_thread(&id).ok().flatten().unwrap_or(initial_thread);
-
-        // Auto-invite any @mentioned (or explicit target) non-participant workspace bots
-        let mut invite_ids = mentioned_bot_ids.clone();
-        for tid in &req.target_bot_ids {
-            if !invite_ids.contains(tid) {
-                invite_ids.push(tid.clone());
-            }
-        }
-        for bot_id in invite_ids {
-            let already_in = thread.participants.iter().any(|p| p.bot_id == bot_id);
-            if !already_in {
-                if let Ok(Some((participant, updated_thread))) =
-                    db.add_thread_participant(&thread.id, &bot_id, false)
-                {
-                    thread = updated_thread;
-                    let _ = tx
-                        .send(send_ev(ThreadStreamEvent::ParticipantAdded {
-                            participant: participant.clone(),
-                            thread: thread.clone(),
-                        }))
-                        .await;
-                    if let Ok(sys_msg) = db.insert_thread_message(
-                        &thread.id,
-                        "system",
-                        None,
-                        "System",
-                        None,
-                        None,
-                        None,
-                        &format!("{} joined the thread.", participant.name),
-                        None,
-                        vec![],
-                        vec![],
-                        None,
-                        false,
-                    ) {
-                        let _ = tx
-                            .send(send_ev(ThreadStreamEvent::SystemMessage { message: sys_msg }))
-                            .await;
-                    }
-                }
-            }
-        }
-
-        // Select initial responders
-        let responders = orchestrator::select_thread_responders(
-            &thread,
-            &all_bots,
-            &mentioned_bot_ids,
-            mention_all,
-            &req.target_bot_ids,
-            &[],
-        );
-
-        struct HandoffTask {
-            from_bot: Bot,
-            source_message_id: String,
-            to_bot_id: String,
-            task_summary: String,
-            hop: u8,
-        }
-
-        const MAX_HANDOFF_HOPS: u8 = 3;
-
-        let mut reply_counts: HashMap<String, u8> = HashMap::new();
-        let mut queued_bot_ids: HashSet<String> = HashSet::new();
-        let mut handoff_queue: VecDeque<HandoffTask> = VecDeque::new();
-
-        let root_thread_id = thread
-            .parent_thread_id
-            .clone()
-            .unwrap_or_else(|| thread.id.clone());
-        let current_side_thread_id = if thread.parent_thread_id.is_some() && thread.decision_id.is_none() {
-            Some(thread.id.clone())
-        } else {
-            None
-        };
-
-        let enqueue_handoffs = |from_bot: &Bot,
-                                source_message_id: &str,
-                                final_content: &str,
-                                reply_mentions: &[String],
-                                current_hop: u8,
-                                current_thread: &Thread,
-                                reply_counts: &HashMap<String, u8>,
-                                queued_ids: &mut HashSet<String>,
-                                queue: &mut VecDeque<HandoffTask>| {
-            if current_hop >= MAX_HANDOFF_HOPS {
-                return;
-            }
-            for mid in reply_mentions {
-                if mid == &from_bot.id {
-                    continue;
-                }
-                let is_participant = current_thread.participants.iter().any(|p| p.bot_id == *mid);
-                if !is_participant {
-                    continue;
-                }
-                let Some(to_bot) = all_bots.iter().find(|b| b.id == *mid) else {
-                    continue;
-                };
-                // Never re-trigger Chief of Staff in a handoff loop
-                if to_bot.role == "chief_of_staff" {
-                    continue;
-                }
-                let max_replies: u8 = if llm::is_tech_lead_bot(to_bot) && llm::is_builder_bot(from_bot) {
-                    2
-                } else {
-                    1
-                };
-                if reply_counts.get(mid).copied().unwrap_or(0) >= max_replies
-                    || queued_ids.contains(mid)
-                {
-                    continue;
-                }
-                let task_summary =
-                    orchestrator::extract_handoff_summary(final_content, &to_bot.name);
-                queued_ids.insert(mid.clone());
-                queue.push_back(HandoffTask {
-                    from_bot: from_bot.clone(),
-                    source_message_id: source_message_id.to_string(),
-                    to_bot_id: mid.clone(),
-                    task_summary,
-                    hop: current_hop + 1,
-                });
-            }
-        };
-
-        let is_main_thread = thread.parent_thread_id.is_none() && thread.decision_id.is_none();
-        let mut turn_transcript: Vec<ThreadMessage> = Vec::new();
-
-        for responder in responders {
-            let _ = tx
-                .send(send_ev(ThreadStreamEvent::BotThinking {
-                    bot_id: responder.id.clone(),
-                    bot_name: responder.name.clone(),
-                    bot_shape: responder.shape.clone(),
-                    bot_color: responder.color.clone(),
-                    bot_provider: responder.provider.clone(),
-                }))
-                .await;
-            let _ = tx
-                .send(send_ev(ThreadStreamEvent::WorkingBotsUpdated {
-                    thread_id: thread.id.clone(),
-                    bots: vec![working_bot_from_bot(&responder, None)],
-                }))
-                .await;
-
-            let mut history = db.list_thread_messages(&thread.id).unwrap_or_default();
-            history.extend(turn_transcript.iter().cloned());
-            let skills = db.list_skills(&responder.id).unwrap_or_default();
-            let ws_ctx = build_thread_bot_context(&db, &responder, &thread);
-            let (art_tx, mut art_rx) = mpsc::channel::<(Artifact, bool)>(16);
-            let art_hook =
-                llm::ArtifactToolHook::new("thread", Some(root_thread_id.clone()), Some(art_tx));
-            let mut llm_rx = llm::stream_thread_reply(
-                responder.clone(),
-                thread.clone(),
-                history,
-                skills,
-                settings.clone(),
-                ws_ctx,
-                Some(db.clone()),
-                Some(art_hook.clone()),
-            );
-
-            let mut full_text = String::new();
-            let mut art_filter = artifacts::ArtifactBlockStreamFilter::new();
-            let mut had_error = false;
-            loop {
-                tokio::select! {
-                    biased;
-                    Some((art, auto_open)) = art_rx.recv() => {
-                        let _ = tx
-                            .send(send_ev(ThreadStreamEvent::ArtifactCreated {
-                                artifact: art,
-                                auto_open,
-                            }))
-                            .await;
-                    }
-                    chunk = llm_rx.recv() => {
-                        let Some(chunk) = chunk else { break; };
-                        match chunk {
-                            Ok(delta) => {
-                                full_text.push_str(&delta);
-                                // In main threads, do not stream raw bot prose deltas to the chat
-                                if !is_main_thread {
-                                    let visible = art_filter.push(&delta);
-                                    if !visible.is_empty()
-                                        && tx
-                                            .send(send_ev(ThreadStreamEvent::BotDelta {
-                                                bot_id: responder.id.clone(),
-                                                text: visible,
-                                            }))
-                                            .await
-                                            .is_err()
-                                    {
-                                        return;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                had_error = true;
-                                let _ = tx
-                                    .send(send_ev(ThreadStreamEvent::Error {
-                                        bot_id: Some(responder.id.clone()),
-                                        error: err,
-                                    }))
-                                    .await;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            while let Ok((art, auto_open)) = art_rx.try_recv() {
-                let _ = tx
-                    .send(send_ev(ThreadStreamEvent::ArtifactCreated {
-                        artifact: art,
-                        auto_open,
-                    }))
-                    .await;
-            }
-            if !is_main_thread && !had_error {
-                let tail = art_filter.finish();
-                if !tail.is_empty() {
-                    let _ = tx
-                        .send(send_ev(ThreadStreamEvent::BotDelta {
-                            bot_id: responder.id.clone(),
-                            text: tail,
-                        }))
-                        .await;
-                }
-            }
-
-            if had_error {
-                continue;
-            }
-
-            let (stripped_content, artifact_blocks) = artifacts::parse_artifact_blocks(&full_text);
-            let final_content = if stripped_content.trim().is_empty() {
-                if !artifact_blocks.is_empty() {
-                    "Opened in Viewer.".to_string()
-                } else {
-                    "Done.".to_string()
-                }
-            } else {
-                stripped_content
-            };
-            let (reply_mentions, _) = orchestrator::extract_mentions(&final_content, &all_bots);
-            let tool_art_ids = art_hook.take_created_ids();
-
-            if is_main_thread {
-                // Keep full bot output in memory only so downstream handoff hops have full context
-                turn_transcript.push(ThreadMessage {
-                    id: format!("mem-{}", Uuid::new_v4()),
-                    thread_id: thread.id.clone(),
-                    sender_type: "bot".to_string(),
-                    sender_bot_id: Some(responder.id.clone()),
-                    sender_name: responder.name.clone(),
-                    sender_shape: Some(responder.shape.clone()),
-                    sender_color: Some(responder.color.clone()),
-                    sender_provider: responder.provider.clone(),
-                    content: final_content.clone(),
-                    reply_to_id: None,
-                    mentions: reply_mentions.clone(),
-                    attachments: vec![],
-                    reactions: vec![],
-                    metadata: None,
-                    request_id: String::new(),
-                    created_at: Utc::now().to_rfc3339(),
-                    side_thread_id: None,
-                    side_thread_reply_count: 0,
-                    decision_count: 0,
-                    open_decision_count: 0,
-                    artifacts: vec![],
-                });
-                *reply_counts.entry(responder.id.clone()).or_insert(0) += 1;
-
-                let extracted = orchestrator::extract_decisions_from_markdown(&final_content);
-                let cleaned = orchestrator::strip_decision_sections(&final_content);
-                let sig = orchestrator::extract_status_summary(&final_content, &responder.name);
-
-                let status_text = if cleaned.trim().is_empty() {
-                    String::new()
-                } else if cleaned.trim().chars().count() <= 280 && reply_mentions.is_empty() {
-                    cleaned.trim().to_string()
-                } else {
-                    sig.summary.clone()
-                };
-
-                let mut status_msg_id: Option<String> = None;
-                if !status_text.is_empty()
-                    || extracted.is_empty()
-                    || !artifact_blocks.is_empty()
-                    || !tool_art_ids.is_empty()
-                {
-                    let effective_text = if status_text.is_empty() {
-                        if !artifact_blocks.is_empty() || !tool_art_ids.is_empty() {
-                            "Shared an artifact in the Viewer.".to_string()
-                        } else {
-                            "Working on it.".to_string()
-                        }
-                    } else {
-                        status_text
-                    };
-                    if let Ok(mut status_msg) = db.insert_thread_message(
-                        &thread.id,
-                        "bot",
-                        Some(responder.id.clone()),
-                        &responder.name,
-                        Some(responder.shape.clone()),
-                        Some(responder.color.clone()),
-                        responder.provider.clone(),
-                        &effective_text,
-                        None,
-                        vec![],
-                        vec![],
-                        Some(json!({
-                            "kind": "status_update",
-                            "status": sig.status,
-                            "summary": effective_text
-                        })),
-                        true,
-                    ) {
-                        status_msg_id = Some(status_msg.id.clone());
-                        let mut attached = db
-                            .attach_artifacts_to_message(&tool_art_ids, &status_msg.id)
-                            .unwrap_or_default();
-                        if !artifact_blocks.is_empty() {
-                            let persisted = artifacts::persist_parsed_artifact_blocks(
-                                &db,
-                                "thread",
-                                Some(&root_thread_id),
-                                Some(&status_msg.id),
-                                Some(&responder.id),
-                                &artifact_blocks,
-                            );
-                            for (art, auto_open) in persisted {
-                                attached.push(art.clone());
-                                let _ = tx
-                                    .send(send_ev(ThreadStreamEvent::ArtifactCreated {
-                                        artifact: art,
-                                        auto_open,
-                                    }))
-                                    .await;
-                            }
-                        }
-                        status_msg.artifacts = attached;
-                        thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
-                        let _ = tx
-                            .send(send_ev(ThreadStreamEvent::BotDone {
-                                message: status_msg,
-                                thread: thread.clone(),
-                            }))
-                            .await;
-                    }
-                }
-
-                if !extracted.is_empty() {
-                    if let Ok((all_matched, newly_created)) = db.ensure_decisions_from_extracted(
-                        &thread.id,
-                        status_msg_id.as_deref(),
-                        &extracted,
-                        None,
-                    ) {
-                        if !all_matched.is_empty() {
-                            if let Ok(all_decisions) =
-                                db.list_thread_decisions(&root_thread_id, None)
-                            {
-                                let _ = tx
-                                    .send(send_ev(ThreadStreamEvent::DecisionsUpdated {
-                                        thread_id: root_thread_id.clone(),
-                                        decisions: all_decisions,
-                                    }))
-                                    .await;
-                            }
-                        }
-                        for dec in newly_created {
-                            if let Ok(dec_msg) = db.insert_thread_message(
-                                &thread.id,
-                                "bot",
-                                Some(responder.id.clone()),
-                                &responder.name,
-                                Some(responder.shape.clone()),
-                                Some(responder.color.clone()),
-                                responder.provider.clone(),
-                                &dec.title,
-                                status_msg_id.clone(),
-                                vec![],
-                                vec![],
-                                Some(json!({
-                                    "kind": "decision_needed",
-                                    "decision_id": dec.id,
-                                    "decision_title": dec.title,
-                                    "summary": dec.summary,
-                                    "status": dec.status
-                                })),
-                                true,
-                            ) {
-                                thread =
-                                    db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
-                                let _ = tx
-                                    .send(send_ev(ThreadStreamEvent::BotDone {
-                                        message: dec_msg,
-                                        thread: thread.clone(),
-                                    }))
-                                    .await;
-                            }
-                        }
-                    }
-                }
-
-                let handoff_source_id = status_msg_id
-                    .as_deref()
-                    .unwrap_or(user_msg_id.as_str());
-                enqueue_handoffs(
-                    &responder,
-                    handoff_source_id,
-                    &final_content,
-                    &reply_mentions,
-                    0,
-                    &thread,
-                    &reply_counts,
-                    &mut queued_bot_ids,
-                    &mut handoff_queue,
-                );
-            } else if let Ok(mut bot_msg) = db.insert_thread_message(
-                &thread.id,
-                "bot",
-                Some(responder.id.clone()),
-                &responder.name,
-                Some(responder.shape.clone()),
-                Some(responder.color.clone()),
-                responder.provider.clone(),
-                &final_content,
-                None,
-                reply_mentions.clone(),
-                vec![],
-                None,
-                true,
-            ) {
-                let mut attached = db
-                    .attach_artifacts_to_message(&tool_art_ids, &bot_msg.id)
-                    .unwrap_or_default();
-                if !artifact_blocks.is_empty() {
-                    let persisted = artifacts::persist_parsed_artifact_blocks(
-                        &db,
-                        "thread",
-                        Some(&root_thread_id),
-                        Some(&bot_msg.id),
-                        Some(&responder.id),
-                        &artifact_blocks,
-                    );
-                    for (art, auto_open) in persisted {
-                        attached.push(art.clone());
-                        let _ = tx
-                            .send(send_ev(ThreadStreamEvent::ArtifactCreated {
-                                artifact: art,
-                                auto_open,
-                            }))
-                            .await;
-                    }
-                }
-                bot_msg.artifacts = attached;
-                *reply_counts.entry(responder.id.clone()).or_insert(0) += 1;
-                thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
-                let _ = tx
-                    .send(send_ev(ThreadStreamEvent::BotDone {
-                        message: bot_msg.clone(),
-                        thread: thread.clone(),
-                    }))
-                    .await;
-
-                // Extract decisions from the bot's reply and broadcast if any were found
-                if thread.decision_id.is_none() {
-                    if let Ok(extracted) = db.ensure_decisions_for_message(
-                        &thread.id,
-                        &bot_msg.id,
-                        &final_content,
-                        current_side_thread_id.as_deref(),
-                    ) {
-                        if !extracted.is_empty() {
-                            if let Ok(all_decisions) =
-                                db.list_thread_decisions(&root_thread_id, None)
-                            {
-                                let _ = tx
-                                    .send(send_ev(ThreadStreamEvent::DecisionsUpdated {
-                                        thread_id: root_thread_id.clone(),
-                                        decisions: all_decisions,
-                                    }))
-                                    .await;
-                            }
-                        }
-                    }
-                }
-
-                // Queue handoffs for any @mentioned participant bots (up to 3 hops)
-                enqueue_handoffs(
-                    &responder,
-                    &bot_msg.id,
-                    &final_content,
-                    &reply_mentions,
-                    0,
-                    &thread,
-                    &reply_counts,
-                    &mut queued_bot_ids,
-                    &mut handoff_queue,
-                );
-            }
-        }
-
-        // Bounded 3-hop self-orchestration handoff queue: drop raw bot-to-bot chatter completely,
-        // updating only the status handoff card and emitting decision_needed cards if decisions arise.
-        while let Some(task) = handoff_queue.pop_front() {
-            queued_bot_ids.remove(&task.to_bot_id);
-            let Some(responder) = all_bots.iter().find(|b| b.id == task.to_bot_id).cloned() else {
-                continue;
-            };
-            if responder.role == "chief_of_staff" {
-                continue;
-            }
-            let max_replies: u8 =
-                if llm::is_tech_lead_bot(&responder) && llm::is_builder_bot(&task.from_bot) {
-                    2
-                } else {
-                    1
-                };
-            if reply_counts.get(&task.to_bot_id).copied().unwrap_or(0) >= max_replies {
-                continue;
-            }
-
-            // 1. Immediately insert and emit pickup trail card message
-            let mut pickup_meta = json!({
-                "kind": "handoff_pickup",
-                "status": "in_progress",
-                "from_bot_id": task.from_bot.id,
-                "from_bot_name": task.from_bot.name,
-                "from_bot_shape": task.from_bot.shape,
-                "from_bot_color": task.from_bot.color,
-                "to_bot_id": responder.id,
-                "to_bot_name": responder.name,
-                "to_bot_shape": responder.shape,
-                "to_bot_color": responder.color,
-                "source_message_id": task.source_message_id,
-                "source_thread_id": thread.id,
-                "source_thread_slug": thread.slug,
-                "task_summary": task.task_summary,
-            });
-            let pickup_content = format!(
-                "Picking this up from @{} — {}",
-                task.from_bot.name, task.task_summary
-            );
-            let pickup_msg = match db.insert_thread_message(
-                &thread.id,
-                "bot",
-                Some(responder.id.clone()),
-                &responder.name,
-                Some(responder.shape.clone()),
-                Some(responder.color.clone()),
-                responder.provider.clone(),
-                &pickup_content,
-                Some(task.source_message_id.clone()),
-                vec![],
-                vec![],
-                Some(pickup_meta.clone()),
-                false,
-            ) {
-                Ok(m) => {
-                    thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
-                    let _ = tx
-                        .send(send_ev(ThreadStreamEvent::BotDone {
-                            message: m.clone(),
-                            thread: thread.clone(),
-                        }))
-                        .await;
-                    Some(m)
-                }
-                Err(_) => None,
-            };
-
-            // 2. Run handed-off bot silently (no raw BotDelta chatter, no handoff_response stored)
-            let _ = tx
-                .send(send_ev(ThreadStreamEvent::BotThinking {
-                    bot_id: responder.id.clone(),
-                    bot_name: responder.name.clone(),
-                    bot_shape: responder.shape.clone(),
-                    bot_color: responder.color.clone(),
-                    bot_provider: responder.provider.clone(),
-                }))
-                .await;
-            let _ = tx
-                .send(send_ev(ThreadStreamEvent::WorkingBotsUpdated {
-                    thread_id: thread.id.clone(),
-                    bots: vec![working_bot_from_bot(
-                        &responder,
-                        if task.task_summary.trim().is_empty() {
-                            None
-                        } else {
-                            Some(task.task_summary.clone())
-                        },
-                    )],
-                }))
-                .await;
-
-            let mut history = db.list_thread_messages(&thread.id).unwrap_or_default();
-            history.extend(turn_transcript.iter().cloned());
-            let skills = db.list_skills(&responder.id).unwrap_or_default();
-            let ws_ctx = build_thread_bot_context(&db, &responder, &thread);
-            let (art_tx, mut art_rx) = mpsc::channel::<(Artifact, bool)>(16);
-            let art_hook =
-                llm::ArtifactToolHook::new("thread", Some(root_thread_id.clone()), Some(art_tx));
-            let mut llm_rx = llm::stream_thread_reply(
-                responder.clone(),
-                thread.clone(),
-                history,
-                skills,
-                settings.clone(),
-                ws_ctx,
-                Some(db.clone()),
-                Some(art_hook.clone()),
-            );
-
-            let mut full_text = String::new();
-            let mut had_error = false;
-            loop {
-                tokio::select! {
-                    biased;
-                    Some((art, auto_open)) = art_rx.recv() => {
-                        let _ = tx
-                            .send(send_ev(ThreadStreamEvent::ArtifactCreated {
-                                artifact: art,
-                                auto_open,
-                            }))
-                            .await;
-                    }
-                    chunk = llm_rx.recv() => {
-                        let Some(chunk) = chunk else { break; };
-                        match chunk {
-                            Ok(delta) => {
-                                full_text.push_str(&delta);
-                            }
-                            Err(err) => {
-                                had_error = true;
-                                let _ = tx
-                                    .send(send_ev(ThreadStreamEvent::Error {
-                                        bot_id: Some(responder.id.clone()),
-                                        error: err,
-                                    }))
-                                    .await;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            while let Ok((art, auto_open)) = art_rx.try_recv() {
-                let _ = tx
-                    .send(send_ev(ThreadStreamEvent::ArtifactCreated {
-                        artifact: art,
-                        auto_open,
-                    }))
-                    .await;
-            }
-
-            if had_error {
-                if let Some(ref pmsg) = pickup_msg {
-                    if let Some(obj) = pickup_meta.as_object_mut() {
-                        obj.insert("status".to_string(), json!("failed"));
-                    }
-                    if let Ok(Some(updated_pickup)) =
-                        db.update_thread_message_metadata(&pmsg.id, pickup_meta)
-                    {
-                        let _ = tx
-                            .send(send_ev(ThreadStreamEvent::MessageUpdated {
-                                message: updated_pickup,
-                            }))
-                            .await;
-                    }
-                }
-                continue;
-            }
-
-            let (stripped_content, artifact_blocks) = artifacts::parse_artifact_blocks(&full_text);
-            let final_content = if stripped_content.trim().is_empty() {
-                if !artifact_blocks.is_empty() {
-                    "Opened in Viewer.".to_string()
-                } else {
-                    "Done.".to_string()
-                }
-            } else {
-                stripped_content
-            };
-            let (reply_mentions, _) = orchestrator::extract_mentions(&final_content, &all_bots);
-            let tool_art_ids = art_hook.take_created_ids();
-
-            // Preserve full output in memory only for any subsequent hop
-            turn_transcript.push(ThreadMessage {
-                id: format!("mem-{}", Uuid::new_v4()),
-                thread_id: thread.id.clone(),
-                sender_type: "bot".to_string(),
-                sender_bot_id: Some(responder.id.clone()),
-                sender_name: responder.name.clone(),
-                sender_shape: Some(responder.shape.clone()),
-                sender_color: Some(responder.color.clone()),
-                sender_provider: responder.provider.clone(),
-                content: final_content.clone(),
-                reply_to_id: Some(task.source_message_id.clone()),
-                mentions: reply_mentions.clone(),
-                attachments: vec![],
-                reactions: vec![],
-                metadata: None,
-                request_id: String::new(),
-                created_at: Utc::now().to_rfc3339(),
-                side_thread_id: None,
-                side_thread_reply_count: 0,
-                decision_count: 0,
-                open_decision_count: 0,
-                artifacts: vec![],
-            });
-            *reply_counts.entry(responder.id.clone()).or_insert(0) += 1;
-
-            let sig = orchestrator::extract_status_summary(&final_content, &responder.name);
-            let final_status = if sig.status == "blocked" {
-                "blocked"
-            } else {
-                "completed"
-            };
-
-            // 3. Update pickup card with concise outcome_summary (never insert raw handoff_response)
-            let pickup_msg_id = pickup_msg.as_ref().map(|m| m.id.clone());
-            if let Some(ref pmsg) = pickup_msg {
-                if let Some(obj) = pickup_meta.as_object_mut() {
-                    obj.insert("status".to_string(), json!(final_status));
-                    if !sig.summary.is_empty() {
-                        obj.insert("outcome_summary".to_string(), json!(sig.summary));
-                    }
-                }
-                if let Ok(Some(mut updated_pickup)) =
-                    db.update_thread_message_metadata(&pmsg.id, pickup_meta)
-                {
-                    let mut attached = db
-                        .attach_artifacts_to_message(&tool_art_ids, &pmsg.id)
-                        .unwrap_or_default();
-                    if !artifact_blocks.is_empty() {
-                        let persisted = artifacts::persist_parsed_artifact_blocks(
-                            &db,
-                            "thread",
-                            Some(&root_thread_id),
-                            Some(&pmsg.id),
-                            Some(&responder.id),
-                            &artifact_blocks,
-                        );
-                        for (art, auto_open) in persisted {
-                            attached.push(art.clone());
-                            let _ = tx
-                                .send(send_ev(ThreadStreamEvent::ArtifactCreated {
-                                    artifact: art,
-                                    auto_open,
-                                }))
-                                .await;
-                        }
-                    }
-                    updated_pickup.artifacts = attached;
-                    let _ = tx
-                        .send(send_ev(ThreadStreamEvent::MessageUpdated {
-                            message: updated_pickup,
-                        }))
-                        .await;
-                }
-            } else if !artifact_blocks.is_empty() {
-                let persisted = artifacts::persist_parsed_artifact_blocks(
-                    &db,
-                    "thread",
-                    Some(&root_thread_id),
-                    None,
-                    Some(&responder.id),
-                    &artifact_blocks,
-                );
-                for (art, auto_open) in persisted {
-                    let _ = tx
-                        .send(send_ev(ThreadStreamEvent::ArtifactCreated {
-                            artifact: art,
-                            auto_open,
-                        }))
-                        .await;
-                }
-            }
-
-            // 4. Extract decisions from the handoff reply and surface inline decision_needed cards
-            if thread.decision_id.is_none() {
-                let extracted = orchestrator::extract_decisions_from_markdown(&final_content);
-                if !extracted.is_empty() {
-                    if let Ok((all_matched, newly_created)) = db.ensure_decisions_from_extracted(
-                        &root_thread_id,
-                        pickup_msg_id.as_deref(),
-                        &extracted,
-                        current_side_thread_id.as_deref(),
-                    ) {
-                        if !all_matched.is_empty() {
-                            if let Ok(all_decisions) =
-                                db.list_thread_decisions(&root_thread_id, None)
-                            {
-                                let _ = tx
-                                    .send(send_ev(ThreadStreamEvent::DecisionsUpdated {
-                                        thread_id: root_thread_id.clone(),
-                                        decisions: all_decisions,
-                                    }))
-                                    .await;
-                            }
-                        }
-                        for dec in newly_created {
-                            if let Ok(dec_msg) = db.insert_thread_message(
-                                &thread.id,
-                                "bot",
-                                Some(responder.id.clone()),
-                                &responder.name,
-                                Some(responder.shape.clone()),
-                                Some(responder.color.clone()),
-                                responder.provider.clone(),
-                                &dec.title,
-                                pickup_msg_id.clone(),
-                                vec![],
-                                vec![],
-                                Some(json!({
-                                    "kind": "decision_needed",
-                                    "decision_id": dec.id,
-                                    "decision_title": dec.title,
-                                    "summary": dec.summary,
-                                    "status": dec.status
-                                })),
-                                true,
-                            ) {
-                                thread =
-                                    db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
-                                let _ = tx
-                                    .send(send_ev(ThreadStreamEvent::BotDone {
-                                        message: dec_msg,
-                                        thread: thread.clone(),
-                                    }))
-                                    .await;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Allow up to 3 hops
-            let next_source_id = pickup_msg_id
-                .as_deref()
-                .unwrap_or(task.source_message_id.as_str());
-            enqueue_handoffs(
-                &responder,
-                next_source_id,
-                &final_content,
-                &reply_mentions,
-                task.hop,
-                &thread,
-                &reply_counts,
-                &mut queued_bot_ids,
-                &mut handoff_queue,
-            );
-        }
-
-        thread = db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
-        let _ = tx
-            .send(send_ev(ThreadStreamEvent::StreamComplete { thread }))
-            .await;
-    });
+    forward_thread_events_to_sse(tx, initial_events, run_rx);
 
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
@@ -3398,6 +2284,7 @@ async fn regenerate_message_stream(
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let db = state.db.clone();
+    let runs = state.runs.clone();
 
     tokio::spawn(async move {
         let send_ev = |ev: StreamEvent| -> Result<Event, Infallible> {
@@ -3481,16 +2368,20 @@ async fn regenerate_message_stream(
         }
 
         let (raw_final_content, thread_ref) = if is_chief {
-            apply_chief_thread_plan(
-                &db,
-                &bot,
-                origin_msg_id,
-                &full_text,
-                &workspace_bots,
-                &settings,
-                &tx,
-            )
-            .await
+            let (content, tref, created_thread) = runs
+                .apply_chief_thread_plan(
+                    &bot,
+                    origin_msg_id,
+                    &full_text,
+                    &workspace_bots,
+                )
+                .await;
+            if let Some(refreshed) = created_thread {
+                let _ = tx
+                    .send(send_ev(StreamEvent::ThreadCreated { thread: refreshed }))
+                    .await;
+            }
+            (content, tref)
         } else if full_text.trim().is_empty() {
             ("Done.".to_string(), None)
         } else {
@@ -3924,7 +2815,10 @@ async fn get_updates(
     Query(q): Query<UpdatesQuery>,
 ) -> Response {
     match state.db.list_updates_since(q.since.as_deref().unwrap_or("")) {
-        Ok(updates) => Json(updates).into_response(),
+        Ok(mut updates) => {
+            updates.active_runs = state.runs.list_active_summaries().await;
+            Json(updates).into_response()
+        }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -4232,7 +3126,10 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_decision_posts_main_thread_card_and_sub_chat_context() {
         let db = Database::open_in_memory().unwrap();
-        let state = AppState { db: db.clone() };
+        let state = AppState {
+            db: db.clone(),
+            runs: RunManager::new(db.clone()),
+        };
         let thread = db
             .create_thread(CreateThreadReq {
                 title: "API v2".into(),
@@ -4308,7 +3205,10 @@ mod tests {
     #[tokio::test]
     async fn test_artifacts_routes_and_preview_server() {
         let db = Database::open_in_memory().unwrap();
-        let state = AppState { db: db.clone() };
+        let state = AppState {
+            db: db.clone(),
+            runs: RunManager::new(db.clone()),
+        };
         let base = std::env::temp_dir().join(format!("clankers-route-art-{}", Uuid::new_v4()));
         let site = base.join("demo");
         fs::create_dir_all(&site).unwrap();

@@ -473,6 +473,26 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_artifacts_scope ON artifacts(scope_type, scope_id, pinned DESC, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_artifacts_message ON artifacts(message_id, created_at ASC);
             CREATE INDEX IF NOT EXISTS idx_artifacts_preview_token ON artifacts(preview_token);
+
+            CREATE TABLE IF NOT EXISTS agent_runs (
+                id TEXT PRIMARY KEY,
+                scope_type TEXT NOT NULL,
+                scope_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                trigger_message_id TEXT,
+                state_json TEXT NOT NULL,
+                active_bot_id TEXT,
+                active_bot_name TEXT,
+                active_activity TEXT,
+                partial_output TEXT NOT NULL DEFAULT '',
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_agent_runs_status ON agent_runs(status, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_agent_runs_scope ON agent_runs(scope_type, scope_id, status);
             ",
         )
         .map_err(|e| format!("init schema: {e}"))?;
@@ -4884,6 +4904,7 @@ impl Database {
                 updated_bots: self.list_bots()?,
                 updated_threads: self.list_threads()?,
                 pending_approvals,
+                active_runs: Vec::new(),
             });
         }
 
@@ -4945,6 +4966,7 @@ impl Database {
             updated_bots,
             updated_threads,
             pending_approvals,
+            active_runs: Vec::new(),
         })
     }
 
@@ -5901,6 +5923,243 @@ impl Database {
             .execute("DELETE FROM artifacts WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
+    }
+
+    // ========================================================================
+    // Durable Agent Runs Persistence
+    // ========================================================================
+
+    fn row_to_agent_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRunRecord> {
+        Ok(AgentRunRecord {
+            id: row.get(0)?,
+            scope_type: row.get(1)?,
+            scope_id: row.get(2)?,
+            status: row.get(3)?,
+            trigger_message_id: row.get(4)?,
+            state_json: row.get(5)?,
+            active_bot_id: row.get(6)?,
+            active_bot_name: row.get(7)?,
+            active_activity: row.get(8)?,
+            partial_output: row.get(9)?,
+            attempt_count: row.get(10)?,
+            last_error: row.get(11)?,
+            created_at: row.get(12)?,
+            updated_at: row.get(13)?,
+            completed_at: row.get(14)?,
+        })
+    }
+
+    pub fn create_agent_run(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+        trigger_message_id: Option<&str>,
+        state_json: &str,
+    ) -> Result<AgentRunRecord, String> {
+        let id = format!("run-{}", Uuid::new_v4());
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "INSERT INTO agent_runs (
+                    id, scope_type, scope_id, status, trigger_message_id, state_json,
+                    active_bot_id, active_bot_name, active_activity, partial_output,
+                    attempt_count, last_error, created_at, updated_at, completed_at
+                 ) VALUES (?1, ?2, ?3, 'running', ?4, ?5, NULL, NULL, NULL, '', 0, NULL, ?6, ?7, NULL)",
+                params![id, scope_type, scope_id, trigger_message_id, state_json, now, now],
+            )
+            .map_err(|e| format!("create_agent_run: {e}"))?;
+        }
+        Ok(AgentRunRecord {
+            id,
+            scope_type: scope_type.to_string(),
+            scope_id: scope_id.to_string(),
+            status: "running".to_string(),
+            trigger_message_id: trigger_message_id.map(|s| s.to_string()),
+            state_json: state_json.to_string(),
+            active_bot_id: None,
+            active_bot_name: None,
+            active_activity: None,
+            partial_output: String::new(),
+            attempt_count: 0,
+            last_error: None,
+            created_at: now.clone(),
+            updated_at: now,
+            completed_at: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn get_agent_run(&self, id: &str) -> Result<Option<AgentRunRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, scope_type, scope_id, status, trigger_message_id, state_json,
+                    active_bot_id, active_bot_name, active_activity, partial_output,
+                    attempt_count, last_error, created_at, updated_at, completed_at
+             FROM agent_runs
+             WHERE id = ?1",
+            params![id],
+            Self::row_to_agent_run,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_running_agent_runs(&self) -> Result<Vec<AgentRunRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, scope_type, scope_id, status, trigger_message_id, state_json,
+                        active_bot_id, active_bot_name, active_activity, partial_output,
+                        attempt_count, last_error, created_at, updated_at, completed_at
+                 FROM agent_runs
+                 WHERE status = 'running'
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], Self::row_to_agent_run)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    }
+
+    pub fn update_agent_run_checkpoint(
+        &self,
+        id: &str,
+        state_json: &str,
+        active_bot_id: Option<&str>,
+        active_bot_name: Option<&str>,
+        active_activity: Option<&str>,
+        partial_output: &str,
+    ) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE agent_runs
+             SET state_json = ?1,
+                 active_bot_id = ?2,
+                 active_bot_name = ?3,
+                 active_activity = ?4,
+                 partial_output = ?5,
+                 updated_at = ?6
+             WHERE id = ?7",
+            params![
+                state_json,
+                active_bot_id,
+                active_bot_name,
+                active_activity,
+                partial_output,
+                now,
+                id
+            ],
+        )
+        .map_err(|e| format!("update_agent_run_checkpoint: {e}"))?;
+        Ok(())
+    }
+
+    pub fn update_agent_run_partial_output(
+        &self,
+        id: &str,
+        partial_output: &str,
+    ) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE agent_runs SET partial_output = ?1, updated_at = ?2 WHERE id = ?3",
+            params![partial_output, now, id],
+        )
+        .map_err(|e| format!("update_agent_run_partial_output: {e}"))?;
+        Ok(())
+    }
+
+    pub fn increment_agent_run_attempt(&self, id: &str) -> Result<i64, String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE agent_runs
+             SET attempt_count = attempt_count + 1, updated_at = ?1
+             WHERE id = ?2",
+            params![now, id],
+        )
+        .map_err(|e| format!("increment_agent_run_attempt: {e}"))?;
+        let attempt: i64 = conn
+            .query_row(
+                "SELECT attempt_count FROM agent_runs WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(attempt)
+    }
+
+    pub fn finish_agent_run(
+        &self,
+        id: &str,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE agent_runs
+             SET status = ?1,
+                 active_bot_id = NULL,
+                 active_bot_name = NULL,
+                 active_activity = NULL,
+                 last_error = ?2,
+                 updated_at = ?3,
+                 completed_at = ?4
+             WHERE id = ?5",
+            params![status, last_error, now, now, id],
+        )
+        .map_err(|e| format!("finish_agent_run: {e}"))?;
+        Ok(())
+    }
+
+    pub fn cancel_running_runs_for_scope(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+    ) -> Result<usize, String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "UPDATE agent_runs
+                 SET status = 'cancelled',
+                     active_bot_id = NULL,
+                     active_bot_name = NULL,
+                     active_activity = NULL,
+                     updated_at = ?1,
+                     completed_at = ?2
+                 WHERE scope_type = ?3 AND scope_id = ?4 AND status = 'running'",
+                params![now, now, scope_type, scope_id],
+            )
+            .map_err(|e| format!("cancel_running_runs_for_scope: {e}"))?;
+        Ok(n)
+    }
+
+    pub fn delete_agent_runs_for_scope(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+    ) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "DELETE FROM agent_runs WHERE scope_type = ?1 AND scope_id = ?2",
+                params![scope_type, scope_id],
+            )
+            .map_err(|e| format!("delete_agent_runs_for_scope: {e}"))?;
+        Ok(n)
+    }
+
+    pub fn wal_checkpoint_passive(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            .map_err(|e| format!("wal_checkpoint_passive: {e}"))
     }
 }
 
@@ -7568,5 +7827,78 @@ mod tests {
         let builder_after = db.get_bot("bot-builder").unwrap().unwrap();
         assert_eq!(builder_after.antigravity_model.as_deref(), Some("gemini-4-neon-high"));
         assert_eq!(builder_after.system_prompt, "My custom builder prompt");
+    }
+
+    #[test]
+    fn test_agent_runs_crud_and_checkpointing() {
+        let db = Database::open_in_memory().unwrap();
+        let thr = db
+            .create_thread(CreateThreadReq {
+                title: "Durable Thread".into(),
+                slug: Some("durable-thread".into()),
+                topic: None,
+                participant_ids: vec!["bot-builder".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        let created = db
+            .create_agent_run("thread", &thr.id, Some("msg-1"), "{\"kind\":\"thread\"}")
+            .unwrap();
+        assert_eq!(created.status, "running");
+        assert_eq!(created.attempt_count, 0);
+
+        let running = db.list_running_agent_runs().unwrap();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].id, created.id);
+
+        db.update_agent_run_checkpoint(
+            &created.id,
+            "{\"kind\":\"thread\",\"step\":2}",
+            Some("bot-builder"),
+            Some("Builder"),
+            Some("Applying fix"),
+            "partial delta...",
+        )
+        .unwrap();
+        db.update_agent_run_partial_output(&created.id, "partial delta... more text")
+            .unwrap();
+        let attempt = db.increment_agent_run_attempt(&created.id).unwrap();
+        assert_eq!(attempt, 1);
+
+        let fetched = db.get_agent_run(&created.id).unwrap().unwrap();
+        assert_eq!(fetched.state_json, "{\"kind\":\"thread\",\"step\":2}");
+        assert_eq!(fetched.active_bot_id.as_deref(), Some("bot-builder"));
+        assert_eq!(fetched.active_activity.as_deref(), Some("Applying fix"));
+        assert_eq!(fetched.partial_output, "partial delta... more text");
+        assert_eq!(fetched.attempt_count, 1);
+
+        db.finish_agent_run(&created.id, "completed", None).unwrap();
+        assert!(db.list_running_agent_runs().unwrap().is_empty());
+        let finished = db.get_agent_run(&created.id).unwrap().unwrap();
+        assert_eq!(finished.status, "completed");
+        assert!(finished.completed_at.is_some());
+        assert_eq!(finished.active_bot_id, None);
+
+        // Cancel running runs by scope & cleanup
+        let r2 = db
+            .create_agent_run("bot", "bot-builder", None, "{\"kind\":\"bot\"}")
+            .unwrap();
+        assert_eq!(db.cancel_running_runs_for_scope("bot", "bot-builder").unwrap(), 1);
+        assert_eq!(
+            db.get_agent_run(&r2.id).unwrap().unwrap().status,
+            "cancelled"
+        );
+        assert_eq!(db.delete_agent_runs_for_scope("bot", "bot-builder").unwrap(), 1);
+        assert!(db.get_agent_run(&r2.id).unwrap().is_none());
+        db.wal_checkpoint_passive().unwrap();
     }
 }

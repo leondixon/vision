@@ -1,4 +1,5 @@
 import type {
+  ActiveRunSummary,
   AppSettings,
   Artifact,
   Attachment,
@@ -513,6 +514,11 @@ export const api = {
     jsonFetch<UpdatesResponse>(
       since ? `/api/events/updates?since=${encodeURIComponent(since)}` : '/api/events/updates'
     ),
+  listActiveRuns: () => jsonFetch<ActiveRunSummary[]>('/api/runs/active'),
+  stopThreadRun: (threadId: string) =>
+    jsonFetch<{ stopped: boolean }>(`/api/threads/${threadId}/stop`, { method: 'POST' }),
+  stopBotRun: (botId: string) =>
+    jsonFetch<{ stopped: boolean }>(`/api/bots/${botId}/stop`, { method: 'POST' }),
 
   // ---- Artifacts & Workspace Files ----
 
@@ -578,36 +584,53 @@ export const api = {
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal
     });
-    if (!res.ok) {
-      throw new Error(await parseErrorResponse(res));
-    }
-    if (!res.body) {
-      throw new Error(`Stream failed: ${res.status}`);
-    }
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
+    await readSseResponse(res, onEvent);
+  },
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) {
-        buffer += decoder.decode().replace(/\r\n/g, '\n');
-        break;
-      }
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
-      const parts = buffer.split('\n\n');
-      buffer = parts.pop() || '';
-      for (const part of parts) {
+  async subscribeSse(
+    path: string,
+    onEvent: (ev: any) => void,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const res = await fetch(`${baseUrl}${path}`, {
+      method: 'GET',
+      headers: buildAuthHeaders(),
+      signal
+    });
+    await readSseResponse(res, onEvent);
+  }
+};
+
+async function readSseResponse(res: Response, onEvent: (ev: any) => void): Promise<void> {
+  if (!res.ok) {
+    throw new Error(await parseErrorResponse(res));
+  }
+  if (!res.body) {
+    throw new Error(`Stream failed: ${res.status}`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      buffer += decoder.decode().replace(/\r\n/g, '\n');
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+    const parts = buffer.split('\n\n');
+    buffer = parts.pop() || '';
+    for (const part of parts) {
+      dispatchSsePart(part, onEvent);
+    }
+  }
+
+  if (buffer.trim()) {
+    for (const part of buffer.split('\n\n')) {
+      if (part.trim()) {
         dispatchSsePart(part, onEvent);
       }
     }
-
-    if (buffer.trim()) {
-      for (const part of buffer.split('\n\n')) {
-        if (part.trim()) {
-          dispatchSsePart(part, onEvent);
-        }
-      }
-    }
   }
-};
+}

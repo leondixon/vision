@@ -1,5 +1,6 @@
 import { api, initApiBase } from '../api';
 import type {
+  ActiveRunSummary,
   AppSettings,
   Artifact,
   ArtifactKind,
@@ -185,6 +186,7 @@ export class AppStore {
   threadWorkingBots = $state<Record<string, WorkingBot[]>>({});
   threadStreamingTexts = $state<Record<string, string>>({});
   private abortControllers = new Map<string, AbortController>();
+  private reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   happyBotId = $state<string | null>(null);
   private happyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -512,30 +514,409 @@ export class AppStore {
     saveJsonStorage(DRAFTS_STORAGE_KEY, this.drafts);
   }
 
+  private upsertById<T extends { id: string }>(list: T[], item: T): T[] {
+    const idx = list.findIndex((x) => x.id === item.id);
+    if (idx >= 0) {
+      return list.map((x) => (x.id === item.id ? item : x));
+    }
+    return [...list, item];
+  }
+
+  private clearReconnectTimer(key: string) {
+    const timer = this.reconnectTimers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      this.reconnectTimers.delete(key);
+    }
+  }
+
+  private async refreshViewedScopeMessages(scopeType: 'thread' | 'bot', scopeId: string) {
+    try {
+      if (scopeType === 'bot') {
+        if (this._activeView === 'bot' && this._activeBotId === scopeId) {
+          const msgs = await api.listMessages(scopeId);
+          if (this._activeView === 'bot' && this._activeBotId === scopeId) {
+            this.messages = msgs;
+          }
+        }
+        return;
+      }
+      if (this._activeView !== 'thread') return;
+      if (this._activeThreadId === scopeId) {
+        const [msgs, decisions] = await Promise.all([
+          api.listThreadMessages(scopeId),
+          api.listThreadDecisions(scopeId).catch(() => null)
+        ]);
+        if (this._activeView === 'thread' && this._activeThreadId === scopeId) {
+          this.threadMessages = msgs;
+          if (decisions) {
+            this.threadDecisions = this.sortDecisions(decisions);
+            this.syncThreadDecisionCounts(scopeId, decisions);
+          }
+        }
+      } else if (this.activeSideThreadId === scopeId) {
+        const msgs = await api.listThreadMessages(scopeId);
+        if (this._activeView === 'thread' && this.activeSideThreadId === scopeId) {
+          this.sideThreadMessages = msgs;
+        }
+      } else if (this.activeDecisionThread?.id === scopeId) {
+        const msgs = await api.listThreadMessages(scopeId);
+        if (this._activeView === 'thread' && this.activeDecisionThread?.id === scopeId) {
+          this.decisionMessages = msgs;
+        }
+      }
+    } catch {
+      // ignore background refresh failures
+    }
+  }
+
+  private scheduleRunReconnect(scopeType: 'thread' | 'bot', scopeId: string, attempt = 0) {
+    const key = `${scopeType}:${scopeId}`;
+    this.clearReconnectTimer(key);
+    const delays = [1000, 2000, 2000, 3000, 3000, 5000];
+    if (attempt >= delays.length) {
+      if (scopeType === 'thread') this.clearThreadStreamState(scopeId);
+      else this.clearBotStreamState(scopeId);
+      void this.refreshViewedScopeMessages(scopeType, scopeId);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      this.reconnectTimers.delete(key);
+      try {
+        const runs = await api.listActiveRuns();
+        await this.syncActiveRuns(runs);
+        const stillRunning = runs.some(
+          (r) => r.scope_type === scopeType && r.scope_id === scopeId
+        );
+        if (!stillRunning) {
+          await this.refreshViewedScopeMessages(scopeType, scopeId);
+        }
+      } catch {
+        this.scheduleRunReconnect(scopeType, scopeId, attempt + 1);
+      }
+    }, delays[attempt]);
+    this.reconnectTimers.set(key, timer);
+  }
+
+  private applyBotStreamEvent(botId: string, ev: any) {
+    const isViewing = this._activeBotId === botId;
+    if (ev.type === 'user_message' && ev.message) {
+      if (isViewing) {
+        this.messages = this.upsertById(this.messages, ev.message);
+      }
+    } else if (ev.type === 'delta') {
+      this.botStreamingTexts = {
+        ...this.botStreamingTexts,
+        [botId]: (this.botStreamingTexts[botId] ?? '') + (ev.text || '')
+      };
+    } else if (ev.type === 'thread_created' && ev.thread) {
+      this.patchThreadInList(ev.thread);
+      this.showToast(`Created thread #${ev.thread.slug}`);
+    } else if (ev.type === 'artifact_created' && ev.artifact) {
+      this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
+    } else if (ev.type === 'done') {
+      this.clearBotStreamState(botId);
+      if (isViewing && ev.message) {
+        this.messages = this.upsertById(this.messages, ev.message);
+      }
+      if (ev.bot) {
+        this.patchBotInList(ev.bot);
+      }
+      this.triggerHappyEyes(botId);
+      api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
+    } else if (ev.type === 'error') {
+      this.clearBotStreamState(botId);
+      this.showToast(`Error: ${ev.error}`);
+    }
+  }
+
+  private applyThreadStreamEvent(threadId: string, ev: any) {
+    const isViewingMain = this._activeView === 'thread' && this._activeThreadId === threadId;
+    const isViewingSide = this._activeView === 'thread' && this.activeSideThreadId === threadId;
+    const isViewingDecision =
+      this._activeView === 'thread' && this.activeDecisionThread?.id === threadId;
+    const pushMessage = (msg: ThreadMessage) => {
+      if (isViewingMain) {
+        this.threadMessages = this.upsertById(this.threadMessages, msg);
+      }
+      if (isViewingSide) {
+        this.sideThreadMessages = this.upsertById(this.sideThreadMessages, msg);
+      }
+      if (isViewingDecision) {
+        this.decisionMessages = this.upsertById(this.decisionMessages, msg);
+      }
+    };
+
+    if (ev.type === 'user_message' && ev.message) {
+      pushMessage(ev.message);
+      const side = this.sideThreads.find((t) => t.id === threadId);
+      if (side) this.syncParentMessageReplyCount(side, 1);
+      if (this.activeDecisionThread?.id === threadId && this.activeDecisionId) {
+        this.threadDecisions = this.threadDecisions.map((d) =>
+          d.id === this.activeDecisionId ? { ...d, message_count: (d.message_count ?? 0) + 1 } : d
+        );
+      }
+    } else if (ev.type === 'system_message' && ev.message) {
+      pushMessage(ev.message);
+    } else if (ev.type === 'message_updated' && ev.message) {
+      this.applyMessageUpdated(ev.message);
+    } else if (ev.type === 'decisions_updated' && Array.isArray(ev.decisions)) {
+      const targetId = ev.thread_id || this._activeThreadId;
+      if (targetId) {
+        this.syncThreadDecisionCounts(targetId, ev.decisions);
+      }
+      if (targetId === this._activeThreadId) {
+        this.threadDecisions = this.sortDecisions(ev.decisions);
+      }
+    } else if (ev.type === 'participant_added' && ev.thread) {
+      this.patchThreadInList(ev.thread);
+    } else if (ev.type === 'artifact_created' && ev.artifact) {
+      this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
+    } else if (ev.type === 'working_bots_updated' && Array.isArray(ev.bots)) {
+      const targetId = ev.thread_id || threadId;
+      this.threadWorkingBots = { ...this.threadWorkingBots, [targetId]: ev.bots };
+    } else if (ev.type === 'bot_thinking') {
+      this.threadThinkingBots = {
+        ...this.threadThinkingBots,
+        [threadId]: {
+          bot_id: ev.bot_id,
+          bot_name: ev.bot_name,
+          bot_shape: ev.bot_shape,
+          bot_color: ev.bot_color,
+          bot_provider: ev.bot_provider ?? null
+        }
+      };
+      this.threadWorkingBots = {
+        ...this.threadWorkingBots,
+        [threadId]: [
+          {
+            id: ev.bot_id,
+            bot_id: ev.bot_id,
+            name: ev.bot_name,
+            shape: ev.bot_shape,
+            color: ev.bot_color,
+            provider: ev.bot_provider ?? null,
+            status: 'working',
+            activity: null
+          }
+        ]
+      };
+      this.threadStreamingTexts = { ...this.threadStreamingTexts, [threadId]: '' };
+    } else if (ev.type === 'bot_delta') {
+      this.threadStreamingTexts = {
+        ...this.threadStreamingTexts,
+        [threadId]: (this.threadStreamingTexts[threadId] ?? '') + (ev.text || '')
+      };
+    } else if (ev.type === 'bot_done') {
+      this.threadThinkingBots = { ...this.threadThinkingBots, [threadId]: null };
+      this.threadStreamingTexts = { ...this.threadStreamingTexts, [threadId]: '' };
+      if (ev.message) {
+        pushMessage(ev.message);
+      }
+      if (ev.thread) {
+        this.patchThreadInList(ev.thread);
+        if (this.sideThreads.some((t) => t.id === ev.thread.id)) {
+          this.syncParentMessageReplyCount(ev.thread);
+        }
+      }
+      if (this.activeDecisionThread?.id === threadId && this.activeDecisionId) {
+        this.threadDecisions = this.threadDecisions.map((d) =>
+          d.id === this.activeDecisionId ? { ...d, message_count: (d.message_count ?? 0) + 1 } : d
+        );
+      }
+      if (ev.message?.sender_bot_id) {
+        this.triggerHappyEyes(ev.message.sender_bot_id);
+      }
+    } else if (ev.type === 'stream_complete') {
+      this.clearThreadStreamState(threadId);
+      if (ev.thread) {
+        this.patchThreadInList(ev.thread);
+        if (this.sideThreads.some((t) => t.id === ev.thread.id)) {
+          this.syncParentMessageReplyCount(ev.thread);
+        }
+      }
+      api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
+    } else if (ev.type === 'error') {
+      this.clearThreadStreamState(threadId);
+      this.showToast(`Error: ${ev.error}`);
+    }
+  }
+
+  async attachThreadRun(threadId: string) {
+    const streamKey = `thread:${threadId}`;
+    if (this.abortControllers.has(streamKey)) return;
+    this.clearReconnectTimer(streamKey);
+
+    const controller = new AbortController();
+    this.abortControllers.set(streamKey, controller);
+    this.streamingThreadIds = { ...this.streamingThreadIds, [threadId]: true };
+
+    let keepForReconnect = false;
+    try {
+      await api.subscribeSse(
+        `/api/threads/${threadId}/run/stream`,
+        (ev) => {
+          this.applyThreadStreamEvent(threadId, ev);
+        },
+        controller.signal
+      );
+      await this.refreshViewedScopeMessages('thread', threadId);
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') {
+        keepForReconnect = true;
+        this.scheduleRunReconnect('thread', threadId);
+      }
+    } finally {
+      if (this.abortControllers.get(streamKey) === controller) {
+        this.abortControllers.delete(streamKey);
+      }
+      if (!keepForReconnect) {
+        this.clearThreadStreamState(threadId);
+      }
+    }
+  }
+
+  async attachBotRun(botId: string) {
+    const streamKey = `bot:${botId}`;
+    if (this.abortControllers.has(streamKey)) return;
+    this.clearReconnectTimer(streamKey);
+
+    const controller = new AbortController();
+    this.abortControllers.set(streamKey, controller);
+    this.streamingBotIds = { ...this.streamingBotIds, [botId]: true };
+
+    let keepForReconnect = false;
+    try {
+      await api.subscribeSse(
+        `/api/bots/${botId}/run/stream`,
+        (ev) => {
+          this.applyBotStreamEvent(botId, ev);
+        },
+        controller.signal
+      );
+      await this.refreshViewedScopeMessages('bot', botId);
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') {
+        keepForReconnect = true;
+        this.scheduleRunReconnect('bot', botId);
+      }
+    } finally {
+      if (this.abortControllers.get(streamKey) === controller) {
+        this.abortControllers.delete(streamKey);
+      }
+      if (!keepForReconnect) {
+        this.clearBotStreamState(botId);
+      }
+    }
+  }
+
+  async syncActiveRuns(runs?: ActiveRunSummary[]) {
+    let activeList = runs;
+    if (activeList === undefined) {
+      try {
+        activeList = await api.listActiveRuns();
+      } catch {
+        return;
+      }
+    }
+
+    const seenThreads = new Set<string>();
+    const seenBots = new Set<string>();
+
+    for (const run of activeList) {
+      if (run.scope_type === 'thread') {
+        seenThreads.add(run.scope_id);
+        if (!this.streamingThreadIds[run.scope_id]) {
+          this.streamingThreadIds = { ...this.streamingThreadIds, [run.scope_id]: true };
+        }
+        if (run.working_bots?.length && !this.threadWorkingBots[run.scope_id]?.length) {
+          this.threadWorkingBots = { ...this.threadWorkingBots, [run.scope_id]: run.working_bots };
+        }
+        if (run.thinking_bot && !this.threadThinkingBots[run.scope_id]) {
+          this.threadThinkingBots = {
+            ...this.threadThinkingBots,
+            [run.scope_id]: run.thinking_bot
+          };
+        }
+        if (!this.abortControllers.has(`thread:${run.scope_id}`)) {
+          void this.attachThreadRun(run.scope_id);
+        }
+      } else if (run.scope_type === 'bot') {
+        seenBots.add(run.scope_id);
+        if (!this.streamingBotIds[run.scope_id]) {
+          this.streamingBotIds = { ...this.streamingBotIds, [run.scope_id]: true };
+        }
+        if (!this.abortControllers.has(`bot:${run.scope_id}`)) {
+          void this.attachBotRun(run.scope_id);
+        }
+      }
+    }
+
+    for (const threadId of Object.keys(this.streamingThreadIds)) {
+      if (
+        !seenThreads.has(threadId) &&
+        !this.abortControllers.has(`thread:${threadId}`) &&
+        !this.reconnectTimers.has(`thread:${threadId}`)
+      ) {
+        this.clearThreadStreamState(threadId);
+        void this.refreshViewedScopeMessages('thread', threadId);
+      }
+    }
+    for (const botId of Object.keys(this.streamingBotIds)) {
+      if (
+        !seenBots.has(botId) &&
+        !this.abortControllers.has(`bot:${botId}`) &&
+        !this.reconnectTimers.has(`bot:${botId}`)
+      ) {
+        this.clearBotStreamState(botId);
+        void this.refreshViewedScopeMessages('bot', botId);
+      }
+    }
+  }
+
   stopStreaming(targetId?: string) {
-    const keysToAbort: string[] = [];
+    const scopeTargets: Array<{ scopeType: 'thread' | 'bot'; scopeId: string; key: string }> = [];
+    const addScope = (scopeType: 'thread' | 'bot', scopeId: string) => {
+      const key = `${scopeType}:${scopeId}`;
+      if (!scopeTargets.some((t) => t.key === key)) {
+        scopeTargets.push({ scopeType, scopeId, key });
+      }
+    };
+
     if (targetId) {
-      if (this.abortControllers.has(targetId)) keysToAbort.push(targetId);
-      if (this.abortControllers.has(`bot:${targetId}`)) keysToAbort.push(`bot:${targetId}`);
-      if (this.abortControllers.has(`thread:${targetId}`)) keysToAbort.push(`thread:${targetId}`);
+      if (this.abortControllers.has(`thread:${targetId}`) || this.streamingThreadIds[targetId] || this.reconnectTimers.has(`thread:${targetId}`)) {
+        addScope('thread', targetId);
+      }
+      if (this.abortControllers.has(`bot:${targetId}`) || this.streamingBotIds[targetId] || this.reconnectTimers.has(`bot:${targetId}`)) {
+        addScope('bot', targetId);
+      }
+      if (scopeTargets.length === 0) {
+        if (this._activeView === 'thread') addScope('thread', targetId);
+        else addScope('bot', targetId);
+      }
     } else if (this._activeView === 'thread' && this._activeThreadId) {
-      keysToAbort.push(`thread:${this._activeThreadId}`);
+      addScope('thread', this._activeThreadId);
     } else if (this._activeBotId) {
-      keysToAbort.push(`bot:${this._activeBotId}`);
+      addScope('bot', this._activeBotId);
     }
 
     let stopped = false;
-    for (const key of keysToAbort) {
+    for (const { scopeType, scopeId, key } of scopeTargets) {
+      this.clearReconnectTimer(key);
       const ctrl = this.abortControllers.get(key);
       if (ctrl) {
         ctrl.abort();
         this.abortControllers.delete(key);
         stopped = true;
       }
-      if (key.startsWith('bot:')) {
-        this.clearBotStreamState(key.slice(4));
-      } else if (key.startsWith('thread:')) {
-        this.clearThreadStreamState(key.slice(7));
+      if (scopeType === 'bot') {
+        if (this.streamingBotIds[scopeId]) stopped = true;
+        this.clearBotStreamState(scopeId);
+        void api.stopBotRun(scopeId).catch(() => {});
+      } else {
+        if (this.streamingThreadIds[scopeId]) stopped = true;
+        this.clearThreadStreamState(scopeId);
+        void api.stopThreadRun(scopeId).catch(() => {});
       }
     }
     if (stopped) {
@@ -712,6 +1093,7 @@ export class AppStore {
         }
       }
       this.ready = true;
+      void this.syncActiveRuns();
     } catch (e: any) {
       this.initError = e?.message || 'Unable to connect to Clankers backend';
       this.ready = false;
@@ -926,12 +1308,14 @@ export class AppStore {
     );
 
     const streamKey = `bot:${bot.id}`;
+    this.clearReconnectTimer(streamKey);
     this.abortControllers.get(streamKey)?.abort();
     const controller = new AbortController();
     this.abortControllers.set(streamKey, controller);
     this.setBotStreaming(bot.id, true);
 
     let userMessageSaved = false;
+    let keepStreamingForReconnect = false;
 
     const restoreOptimistic = () => {
       if (userMessageSaved) return;
@@ -953,53 +1337,37 @@ export class AppStore {
           const isViewing = this._activeBotId === bot.id;
           if (ev.type === 'user_message' && ev.message) {
             userMessageSaved = true;
-            if (isViewing) {
-              this.messages = [...this.messages, ev.message];
-            }
-          } else if (ev.type === 'delta') {
-            this.botStreamingTexts = {
-              ...this.botStreamingTexts,
-              [bot.id]: (this.botStreamingTexts[bot.id] ?? '') + (ev.text || '')
-            };
-          } else if (ev.type === 'thread_created' && ev.thread) {
-            this.patchThreadInList(ev.thread);
-            this.showToast(`Created thread #${ev.thread.slug}`);
-          } else if (ev.type === 'artifact_created' && ev.artifact) {
-            this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
-          } else if (ev.type === 'done') {
-            this.clearBotStreamState(bot.id);
-            if (isViewing && ev.message) {
-              this.messages = [...this.messages, ev.message];
-            }
-            if (ev.bot) {
-              this.patchBotInList(ev.bot);
-            }
-            this.triggerHappyEyes(bot.id);
-            api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
-            if (attachments.length > 0 && isViewing) {
-              api.getLibrary(bot.id).then((lib) => {
-                if (this._activeBotId === bot.id) this.library = lib;
-              }).catch(() => {});
-            }
-          } else if (ev.type === 'error') {
-            this.clearBotStreamState(bot.id);
-            restoreOptimistic();
-            this.showToast(`Error: ${ev.error}`);
           }
+          if (ev.type === 'done' && attachments.length > 0 && isViewing) {
+            api.getLibrary(bot.id).then((lib) => {
+              if (this._activeBotId === bot.id) this.library = lib;
+            }).catch(() => {});
+          }
+          if (ev.type === 'error') {
+            restoreOptimistic();
+          }
+          this.applyBotStreamEvent(bot.id, ev);
         },
         controller.signal
       );
     } catch (e: any) {
-      this.clearBotStreamState(bot.id);
-      if (e?.name !== 'AbortError') {
-        restoreOptimistic();
-        this.showToast(e?.message || 'Failed to send message');
+      if (e?.name !== 'AbortError' && userMessageSaved) {
+        keepStreamingForReconnect = true;
+        this.scheduleRunReconnect('bot', bot.id);
+      } else {
+        this.clearBotStreamState(bot.id);
+        if (e?.name !== 'AbortError') {
+          restoreOptimistic();
+          this.showToast(e?.message || 'Failed to send message');
+        }
       }
     } finally {
       if (this.abortControllers.get(streamKey) === controller) {
         this.abortControllers.delete(streamKey);
       }
-      this.clearBotStreamState(bot.id);
+      if (!keepStreamingForReconnect) {
+        this.clearBotStreamState(bot.id);
+      }
     }
   }
 
@@ -1790,6 +2158,7 @@ export class AppStore {
     this.setDraft(`thread:${thread.id}`, '');
 
     const streamKey = `thread:${thread.id}`;
+    this.clearReconnectTimer(streamKey);
     this.abortControllers.get(streamKey)?.abort();
     const controller = new AbortController();
     this.abortControllers.set(streamKey, controller);
@@ -1798,6 +2167,7 @@ export class AppStore {
     this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
 
     let userMessageSaved = false;
+    let keepStreamingForReconnect = false;
 
     const restoreOptimistic = () => {
       if (userMessageSaved) return;
@@ -1820,102 +2190,33 @@ export class AppStore {
           target_bot_ids: targetBotIds
         },
         (ev) => {
-          const isViewing = this._activeThreadId === thread.id;
           if (ev.type === 'user_message' && ev.message) {
             userMessageSaved = true;
-            if (isViewing) {
-              this.threadMessages = [...this.threadMessages, ev.message];
-            }
-          } else if (ev.type === 'system_message' && ev.message) {
-            if (isViewing) {
-              this.threadMessages = [...this.threadMessages, ev.message];
-            }
-          } else if (ev.type === 'message_updated' && ev.message) {
-            this.applyMessageUpdated(ev.message);
-          } else if (ev.type === 'decisions_updated' && Array.isArray(ev.decisions)) {
-            const targetId = ev.thread_id || this._activeThreadId;
-            if (targetId) {
-              this.syncThreadDecisionCounts(targetId, ev.decisions);
-            }
-            if (targetId === this._activeThreadId) {
-              this.threadDecisions = this.sortDecisions(ev.decisions);
-            }
-          } else if (ev.type === 'participant_added' && ev.thread) {
-            this.patchThreadInList(ev.thread);
-          } else if (ev.type === 'artifact_created' && ev.artifact) {
-            this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
-          } else if (ev.type === 'working_bots_updated' && Array.isArray(ev.bots)) {
-            const targetId = ev.thread_id || thread.id;
-            this.threadWorkingBots = { ...this.threadWorkingBots, [targetId]: ev.bots };
-          } else if (ev.type === 'bot_thinking') {
-            this.threadThinkingBots = {
-              ...this.threadThinkingBots,
-              [thread.id]: {
-                bot_id: ev.bot_id,
-                bot_name: ev.bot_name,
-                bot_shape: ev.bot_shape,
-                bot_color: ev.bot_color,
-                bot_provider: ev.bot_provider ?? null
-              }
-            };
-            this.threadWorkingBots = {
-              ...this.threadWorkingBots,
-              [thread.id]: [
-                {
-                  id: ev.bot_id,
-                  bot_id: ev.bot_id,
-                  name: ev.bot_name,
-                  shape: ev.bot_shape,
-                  color: ev.bot_color,
-                  provider: ev.bot_provider ?? null,
-                  status: 'working',
-                  activity: null
-                }
-              ]
-            };
-            this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
-          } else if (ev.type === 'bot_delta') {
-            this.threadStreamingTexts = {
-              ...this.threadStreamingTexts,
-              [thread.id]: (this.threadStreamingTexts[thread.id] ?? '') + (ev.text || '')
-            };
-          } else if (ev.type === 'bot_done') {
-            this.threadThinkingBots = { ...this.threadThinkingBots, [thread.id]: null };
-            this.threadStreamingTexts = { ...this.threadStreamingTexts, [thread.id]: '' };
-            if (isViewing && ev.message) {
-              this.threadMessages = [...this.threadMessages, ev.message];
-            }
-            if (ev.thread) {
-              this.patchThreadInList(ev.thread);
-            }
-            if (ev.message?.sender_bot_id) {
-              this.triggerHappyEyes(ev.message.sender_bot_id);
-            }
-          } else if (ev.type === 'stream_complete') {
-            this.clearThreadStreamState(thread.id);
-            if (ev.thread) {
-              this.patchThreadInList(ev.thread);
-            }
-            api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
           } else if (ev.type === 'error') {
-            this.clearThreadStreamState(thread.id);
             restoreOptimistic();
-            this.showToast(`Error: ${ev.error}`);
           }
+          this.applyThreadStreamEvent(thread.id, ev);
         },
         controller.signal
       );
     } catch (e: any) {
-      this.clearThreadStreamState(thread.id);
-      if (e?.name !== 'AbortError') {
-        restoreOptimistic();
-        this.showToast(e?.message || 'Failed to send thread message');
+      if (e?.name !== 'AbortError' && userMessageSaved) {
+        keepStreamingForReconnect = true;
+        this.scheduleRunReconnect('thread', thread.id);
+      } else {
+        this.clearThreadStreamState(thread.id);
+        if (e?.name !== 'AbortError') {
+          restoreOptimistic();
+          this.showToast(e?.message || 'Failed to send thread message');
+        }
       }
     } finally {
       if (this.abortControllers.get(streamKey) === controller) {
         this.abortControllers.delete(streamKey);
       }
-      this.clearThreadStreamState(thread.id);
+      if (!keepStreamingForReconnect) {
+        this.clearThreadStreamState(thread.id);
+      }
     }
   }
 
@@ -2259,6 +2560,7 @@ export class AppStore {
     this.setDraft(`side-thread:${side.id}`, '');
 
     const streamKey = `thread:${side.id}`;
+    this.clearReconnectTimer(streamKey);
     this.abortControllers.get(streamKey)?.abort();
     const controller = new AbortController();
     this.abortControllers.set(streamKey, controller);
@@ -2267,6 +2569,7 @@ export class AppStore {
     this.threadStreamingTexts = { ...this.threadStreamingTexts, [side.id]: '' };
 
     let userMessageSaved = false;
+    let keepStreamingForReconnect = false;
 
     const restoreOptimistic = () => {
       if (userMessageSaved) return;
@@ -2289,107 +2592,33 @@ export class AppStore {
           target_bot_ids: targetBotIds
         },
         (ev) => {
-          const isViewing = this.activeSideThreadId === side.id;
           if (ev.type === 'user_message' && ev.message) {
             userMessageSaved = true;
-            if (isViewing) {
-              this.sideThreadMessages = [...this.sideThreadMessages, ev.message];
-            }
-            this.syncParentMessageReplyCount(side, 1);
-          } else if (ev.type === 'system_message' && ev.message) {
-            if (isViewing) {
-              this.sideThreadMessages = [...this.sideThreadMessages, ev.message];
-            }
-          } else if (ev.type === 'message_updated' && ev.message) {
-            this.applyMessageUpdated(ev.message);
-          } else if (ev.type === 'decisions_updated' && Array.isArray(ev.decisions)) {
-            const targetId = ev.thread_id || this._activeThreadId;
-            if (targetId) {
-              this.syncThreadDecisionCounts(targetId, ev.decisions);
-            }
-            if (targetId === this._activeThreadId) {
-              this.threadDecisions = this.sortDecisions(ev.decisions);
-            }
-          } else if (ev.type === 'participant_added' && ev.thread) {
-            this.patchThreadInList(ev.thread);
-          } else if (ev.type === 'artifact_created' && ev.artifact) {
-            this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
-          } else if (ev.type === 'working_bots_updated' && Array.isArray(ev.bots)) {
-            const targetId = ev.thread_id || side.id;
-            this.threadWorkingBots = { ...this.threadWorkingBots, [targetId]: ev.bots };
-          } else if (ev.type === 'bot_thinking') {
-            this.threadThinkingBots = {
-              ...this.threadThinkingBots,
-              [side.id]: {
-                bot_id: ev.bot_id,
-                bot_name: ev.bot_name,
-                bot_shape: ev.bot_shape,
-                bot_color: ev.bot_color,
-                bot_provider: ev.bot_provider ?? null
-              }
-            };
-            this.threadWorkingBots = {
-              ...this.threadWorkingBots,
-              [side.id]: [
-                {
-                  id: ev.bot_id,
-                  bot_id: ev.bot_id,
-                  name: ev.bot_name,
-                  shape: ev.bot_shape,
-                  color: ev.bot_color,
-                  provider: ev.bot_provider ?? null,
-                  status: 'working',
-                  activity: null
-                }
-              ]
-            };
-            this.threadStreamingTexts = { ...this.threadStreamingTexts, [side.id]: '' };
-          } else if (ev.type === 'bot_delta') {
-            this.threadStreamingTexts = {
-              ...this.threadStreamingTexts,
-              [side.id]: (this.threadStreamingTexts[side.id] ?? '') + (ev.text || '')
-            };
-          } else if (ev.type === 'bot_done') {
-            this.threadThinkingBots = { ...this.threadThinkingBots, [side.id]: null };
-            this.threadStreamingTexts = { ...this.threadStreamingTexts, [side.id]: '' };
-            if (isViewing && ev.message) {
-              this.sideThreadMessages = [...this.sideThreadMessages, ev.message];
-            }
-            if (ev.thread) {
-              this.patchThreadInList(ev.thread);
-              this.syncParentMessageReplyCount(ev.thread);
-            } else {
-              this.syncParentMessageReplyCount(side, 1);
-            }
-            if (ev.message?.sender_bot_id) {
-              this.triggerHappyEyes(ev.message.sender_bot_id);
-            }
-          } else if (ev.type === 'stream_complete') {
-            this.clearThreadStreamState(side.id);
-            if (ev.thread) {
-              this.patchThreadInList(ev.thread);
-              this.syncParentMessageReplyCount(ev.thread);
-            }
-            api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
           } else if (ev.type === 'error') {
-            this.clearThreadStreamState(side.id);
             restoreOptimistic();
-            this.showToast(`Error: ${ev.error}`);
           }
+          this.applyThreadStreamEvent(side.id, ev);
         },
         controller.signal
       );
     } catch (e: any) {
-      this.clearThreadStreamState(side.id);
-      if (e?.name !== 'AbortError') {
-        restoreOptimistic();
-        this.showToast(e?.message || 'Failed to send side thread message');
+      if (e?.name !== 'AbortError' && userMessageSaved) {
+        keepStreamingForReconnect = true;
+        this.scheduleRunReconnect('thread', side.id);
+      } else {
+        this.clearThreadStreamState(side.id);
+        if (e?.name !== 'AbortError') {
+          restoreOptimistic();
+          this.showToast(e?.message || 'Failed to send side thread message');
+        }
       }
     } finally {
       if (this.abortControllers.get(streamKey) === controller) {
         this.abortControllers.delete(streamKey);
       }
-      this.clearThreadStreamState(side.id);
+      if (!keepStreamingForReconnect) {
+        this.clearThreadStreamState(side.id);
+      }
     }
   }
 
@@ -2783,6 +3012,7 @@ export class AppStore {
     this.setDraft(`decision:${decisionThread.id}`, '');
 
     const streamKey = `thread:${decisionThread.id}`;
+    this.clearReconnectTimer(streamKey);
     this.abortControllers.get(streamKey)?.abort();
     const controller = new AbortController();
     this.abortControllers.set(streamKey, controller);
@@ -2791,14 +3021,7 @@ export class AppStore {
     this.threadStreamingTexts = { ...this.threadStreamingTexts, [decisionThread.id]: '' };
 
     let userMessageSaved = false;
-
-    const bumpDecisionCount = (delta: number) => {
-      this.threadDecisions = this.threadDecisions.map((d) =>
-        d.id === decisionId
-          ? { ...d, message_count: Math.max(0, (d.message_count ?? 0) + delta) }
-          : d
-      );
-    };
+    let keepStreamingForReconnect = false;
 
     const restoreOptimistic = () => {
       if (userMessageSaved) return;
@@ -2821,105 +3044,33 @@ export class AppStore {
           target_bot_ids: targetBotIds
         },
         (ev) => {
-          const isViewing = this.activeDecisionThread?.id === decisionThread.id;
           if (ev.type === 'user_message' && ev.message) {
             userMessageSaved = true;
-            if (isViewing) {
-              this.decisionMessages = [...this.decisionMessages, ev.message];
-            }
-            bumpDecisionCount(1);
-          } else if (ev.type === 'system_message' && ev.message) {
-            if (isViewing) {
-              this.decisionMessages = [...this.decisionMessages, ev.message];
-            }
-          } else if (ev.type === 'message_updated' && ev.message) {
-            this.applyMessageUpdated(ev.message);
-          } else if (ev.type === 'decisions_updated' && Array.isArray(ev.decisions)) {
-            const targetId = ev.thread_id || this._activeThreadId;
-            if (targetId) {
-              this.syncThreadDecisionCounts(targetId, ev.decisions);
-            }
-            if (targetId === this._activeThreadId) {
-              this.threadDecisions = this.sortDecisions(ev.decisions);
-            }
-          } else if (ev.type === 'participant_added' && ev.thread) {
-            this.patchThreadInList(ev.thread);
-          } else if (ev.type === 'artifact_created' && ev.artifact) {
-            this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
-          } else if (ev.type === 'working_bots_updated' && Array.isArray(ev.bots)) {
-            const targetId = ev.thread_id || decisionThread.id;
-            this.threadWorkingBots = { ...this.threadWorkingBots, [targetId]: ev.bots };
-          } else if (ev.type === 'bot_thinking') {
-            this.threadThinkingBots = {
-              ...this.threadThinkingBots,
-              [decisionThread.id]: {
-                bot_id: ev.bot_id,
-                bot_name: ev.bot_name,
-                bot_shape: ev.bot_shape,
-                bot_color: ev.bot_color,
-                bot_provider: ev.bot_provider ?? null
-              }
-            };
-            this.threadWorkingBots = {
-              ...this.threadWorkingBots,
-              [decisionThread.id]: [
-                {
-                  id: ev.bot_id,
-                  bot_id: ev.bot_id,
-                  name: ev.bot_name,
-                  shape: ev.bot_shape,
-                  color: ev.bot_color,
-                  provider: ev.bot_provider ?? null,
-                  status: 'working',
-                  activity: null
-                }
-              ]
-            };
-            this.threadStreamingTexts = { ...this.threadStreamingTexts, [decisionThread.id]: '' };
-          } else if (ev.type === 'bot_delta') {
-            this.threadStreamingTexts = {
-              ...this.threadStreamingTexts,
-              [decisionThread.id]:
-                (this.threadStreamingTexts[decisionThread.id] ?? '') + (ev.text || '')
-            };
-          } else if (ev.type === 'bot_done') {
-            this.threadThinkingBots = { ...this.threadThinkingBots, [decisionThread.id]: null };
-            this.threadStreamingTexts = { ...this.threadStreamingTexts, [decisionThread.id]: '' };
-            if (isViewing && ev.message) {
-              this.decisionMessages = [...this.decisionMessages, ev.message];
-            }
-            if (ev.thread) {
-              this.patchThreadInList(ev.thread);
-            }
-            bumpDecisionCount(1);
-            if (ev.message?.sender_bot_id) {
-              this.triggerHappyEyes(ev.message.sender_bot_id);
-            }
-          } else if (ev.type === 'stream_complete') {
-            this.clearThreadStreamState(decisionThread.id);
-            if (ev.thread) {
-              this.patchThreadInList(ev.thread);
-            }
-            api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
           } else if (ev.type === 'error') {
-            this.clearThreadStreamState(decisionThread.id);
             restoreOptimistic();
-            this.showToast(`Error: ${ev.error}`);
           }
+          this.applyThreadStreamEvent(decisionThread.id, ev);
         },
         controller.signal
       );
     } catch (e: any) {
-      this.clearThreadStreamState(decisionThread.id);
-      if (e?.name !== 'AbortError') {
-        restoreOptimistic();
-        this.showToast(e?.message || 'Failed to send decision message');
+      if (e?.name !== 'AbortError' && userMessageSaved) {
+        keepStreamingForReconnect = true;
+        this.scheduleRunReconnect('thread', decisionThread.id);
+      } else {
+        this.clearThreadStreamState(decisionThread.id);
+        if (e?.name !== 'AbortError') {
+          restoreOptimistic();
+          this.showToast(e?.message || 'Failed to send decision message');
+        }
       }
     } finally {
       if (this.abortControllers.get(streamKey) === controller) {
         this.abortControllers.delete(streamKey);
       }
-      this.clearThreadStreamState(decisionThread.id);
+      if (!keepStreamingForReconnect) {
+        this.clearThreadStreamState(decisionThread.id);
+      }
     }
   }
 
@@ -3523,6 +3674,7 @@ export class AppStore {
       const res = await api.getUpdates(this.lastPollTime);
       this.lastPollTime = res.server_time || new Date().toISOString();
       this.pendingApprovalsCount = res.pending_approvals ?? 0;
+      void this.syncActiveRuns(res.active_runs ?? []);
 
       for (const updatedBot of res.updated_bots ?? []) {
         if (updatedBot.hidden) continue;
