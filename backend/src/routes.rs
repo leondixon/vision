@@ -1681,6 +1681,89 @@ async fn toggle_thread_reaction(
     }
 }
 
+const SUMMARIZER_SYSTEM_PROMPT: &str = concat!(
+    "Summarize this multi-bot thread as concise, scannable Markdown.\n",
+    "Rules:\n",
+    "- Use only short bullet sections as needed: `### Status`, `### Key Decisions`, `### Next Steps`.\n",
+    "- Omit any section that has no concrete items.\n",
+    "- Keep each bullet concise (one short sentence) and avoid filler or repetition.\n",
+    "- Do NOT repeat thread slug, title, topic, message count, or participant header boilerplate.\n",
+    "- Never output internal thinking or tool-activity markers.\n",
+    "- Separate every heading and list block with a blank line for clean Markdown rendering."
+);
+
+fn is_prior_summary_message(m: &ThreadMessage) -> bool {
+    let is_summary_kind = m
+        .metadata
+        .as_ref()
+        .and_then(|v| v.get("kind"))
+        .and_then(|v| v.as_str())
+        == Some("summary");
+    is_summary_kind || (m.sender_type == "system" && m.sender_name == "Summary")
+}
+
+fn build_summary_transcript(msgs: &[ThreadMessage]) -> String {
+    msgs.iter()
+        .filter(|m| !is_prior_summary_message(m))
+        .filter_map(|m| {
+            let cleaned = orchestrator::strip_acp_activity_markers(&m.content);
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(format!("[{}]: {}", m.sender_name, cleaned))
+            }
+        })
+        .rev()
+        .take(40)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn build_fallback_summary(msgs: &[ThreadMessage]) -> String {
+    let highlights: Vec<String> = msgs
+        .iter()
+        .filter(|m| m.sender_type != "system" && !is_prior_summary_message(m))
+        .filter_map(|m| {
+            let cleaned = orchestrator::strip_acp_activity_markers(&m.content);
+            let line = cleaned.lines().next()?.trim();
+            if line.is_empty() {
+                return None;
+            }
+            let clipped: String = line.chars().take(120).collect();
+            let bullet_text = if line.chars().count() > 120 {
+                format!("{}...", clipped.trim_end())
+            } else {
+                clipped
+            };
+            Some(format!("- **{}**: {}", m.sender_name, bullet_text))
+        })
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    if highlights.is_empty() {
+        "### Highlights\n\n- No messages yet.".to_string()
+    } else {
+        format!("### Highlights\n\n{}", highlights.join("\n"))
+    }
+}
+
+fn finalize_summary_text(raw_llm_output: Option<&str>, msgs: &[ThreadMessage]) -> String {
+    if let Some(raw) = raw_llm_output {
+        let cleaned = orchestrator::strip_acp_activity_markers(raw);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    build_fallback_summary(msgs)
+}
+
 async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let thread = match state.db.get_thread(&id) {
         Ok(Some(t)) => t,
@@ -1693,57 +1776,19 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
     };
     let settings = state.db.get_settings().unwrap_or_default();
 
-    let participant_names: Vec<String> = thread.participants.iter().map(|p| p.name.clone()).collect();
-    let fallback_summary = || {
-        let highlights: Vec<String> = msgs
-            .iter()
-            .filter(|m| m.sender_type != "system" && !m.content.trim().is_empty())
-            .rev()
-            .take(5)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(|m| {
-                let line = m.content.lines().next().unwrap_or("").trim();
-                let clipped: String = line.chars().take(120).collect();
-                format!("- **{}**: {}", m.sender_name, clipped)
-            })
-            .collect();
+    let fallback_summary = || build_fallback_summary(&msgs);
+    let transcript = build_summary_transcript(&msgs);
 
-        format!(
-            "**Summary of #{} ({})**\nParticipants: {}\nMessages: {}\n\n{}",
-            thread.slug,
-            thread.title,
-            participant_names.join(", "),
-            msgs.len(),
-            if highlights.is_empty() {
-                "No messages yet.".to_string()
-            } else {
-                highlights.join("\n")
-            }
-        )
-    };
-
-    let summary = if !msgs.is_empty() {
-        let transcript: String = msgs
-            .iter()
-            .filter(|m| !m.content.trim().is_empty())
-            .rev()
-            .take(40)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(|m| format!("[{}]: {}", m.sender_name, m.content.trim()))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-
+    let summary = if !transcript.is_empty() {
+        let participant_names: Vec<String> =
+            thread.participants.iter().map(|p| p.name.clone()).collect();
         let summarizer_bot = Bot {
             id: "bot-summarizer".into(),
             name: "Thread Summarizer".into(),
             shape: "star".into(),
             color: "#1884fc".into(),
             description: "Concise thread summarizer".into(),
-            system_prompt: "Summarize the following multi-bot thread concisely in Markdown with key decisions, findings, and open next steps.".into(),
+            system_prompt: SUMMARIZER_SYSTEM_PROMPT.into(),
             is_private: true,
             pinned: false,
             section: None,
@@ -1795,8 +1840,8 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
         )
         .await
         {
-            Ok(text) if !text.trim().is_empty() => text.trim().to_string(),
-            _ => fallback_summary(),
+            Ok(text) => finalize_summary_text(Some(&text), &msgs),
+            Err(_) => fallback_summary(),
         }
     } else {
         fallback_summary()
@@ -1814,7 +1859,7 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
         None,
         vec![],
         vec![],
-        Some(json!({ "kind": "summary" })),
+        Some(json!({ "kind": "summary", "title": "Thread Summary" })),
         false,
     ) {
         Ok(m) => m,
@@ -3823,5 +3868,181 @@ mod tests {
         let b2 = axum::body::to_bytes(r2.into_body(), 65536).await.unwrap();
         let j2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
         assert_eq!(j2["ready_for_spec"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn test_summarize_thread_sanitizes_and_sets_summary_metadata() {
+        let db = Database::open_in_memory().unwrap();
+        db.patch_settings(PatchSettingsReq {
+            antigravity_cli_path: Some("/usr/bin/false".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let state = AppState {
+            runs: RunManager::new(db.clone()),
+            db: db.clone(),
+        };
+        let thread = db
+            .create_thread(CreateThreadReq {
+                title: "Summary Sanitization".into(),
+                slug: None,
+                topic: Some("Verify clean summary output".into()),
+                participant_ids: vec!["bot-builder".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        // Prior summary with metadata.kind == "summary"
+        db.insert_thread_message(
+            &thread.id,
+            "system",
+            None,
+            "Summary",
+            None,
+            None,
+            None,
+            "Prior metadata summary should be excluded",
+            None,
+            vec![],
+            vec![],
+            Some(json!({ "kind": "summary", "title": "Thread Summary" })),
+            false,
+        )
+        .unwrap();
+
+        // Legacy prior summary without metadata
+        db.insert_thread_message(
+            &thread.id,
+            "system",
+            None,
+            "Summary",
+            None,
+            None,
+            None,
+            "Legacy system summary should be excluded",
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        )
+        .unwrap();
+
+        // Message that becomes empty after stripping ACP markers
+        db.insert_thread_message(
+            &thread.id,
+            "bot",
+            Some("bot-builder".into()),
+            "Builder",
+            None,
+            None,
+            None,
+            "_[Thinking...]_\n__[Using tool: Read]__",
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        )
+        .unwrap();
+
+        // Bot message containing ACP markers alongside real content
+        db.insert_thread_message(
+            &thread.id,
+            "bot",
+            Some("bot-builder".into()),
+            "Builder",
+            None,
+            None,
+            None,
+            "_[Thinking...]_\n__[Using tool: Edit]__\nImplemented summary sanitizer.",
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        )
+        .unwrap();
+
+        // User message
+        db.insert_thread_message(
+            &thread.id,
+            "user",
+            None,
+            "Alice",
+            None,
+            None,
+            None,
+            "Confirming clean markdown card output.",
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        )
+        .unwrap();
+
+        let msgs = db.list_thread_messages(&thread.id).unwrap();
+
+        // Verify transcript excludes prior summaries & marker-only messages, and strips markers
+        let transcript = build_summary_transcript(&msgs);
+        assert!(!transcript.contains("Prior metadata summary"));
+        assert!(!transcript.contains("Legacy system summary"));
+        assert!(!transcript.contains("[Thinking"));
+        assert!(!transcript.contains("[Using tool"));
+        assert!(transcript.contains("[Builder]: Implemented summary sanitizer."));
+        assert!(transcript.contains("[Alice]: Confirming clean markdown card output."));
+
+        // Verify LLM output sanitization + fallback when LLM output is empty after stripping
+        let cleaned_llm = finalize_summary_text(
+            Some("_[Thinking...]_\n### Status\n\n- Ready to ship.\n__[Using tool: Bash]__"),
+            &msgs,
+        );
+        assert_eq!(cleaned_llm, "### Status\n\n- Ready to ship.");
+
+        let fallback_on_empty_llm =
+            finalize_summary_text(Some("_[Thinking...]_\n__[Using tool: Read]__"), &msgs);
+        assert!(fallback_on_empty_llm.starts_with("### Highlights\n\n"));
+        assert!(fallback_on_empty_llm.contains("- **Builder**: Implemented summary sanitizer."));
+        assert!(fallback_on_empty_llm.contains("- **Alice**: Confirming clean markdown card output."));
+        assert!(!fallback_on_empty_llm.contains("Summary of #"));
+
+        // Verify summarize_thread endpoint end-to-end
+        let resp = summarize_thread(State(state), Path(thread.id.clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let json_body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        let summary_text = json_body["summary"].as_str().unwrap();
+        assert!(summary_text.starts_with("### Highlights\n\n"));
+        assert!(summary_text.contains("- **Builder**: Implemented summary sanitizer."));
+        assert!(summary_text.contains("- **Alice**: Confirming clean markdown card output."));
+        assert!(!summary_text.contains("Prior metadata summary"));
+        assert!(!summary_text.contains("Legacy system summary"));
+        assert!(!summary_text.contains("[Thinking"));
+        assert!(!summary_text.contains("[Using tool"));
+
+        assert_eq!(
+            json_body["message"]["metadata"],
+            json!({ "kind": "summary", "title": "Thread Summary" })
+        );
+
+        let updated_msgs = db.list_thread_messages(&thread.id).unwrap();
+        let persisted = updated_msgs.last().unwrap();
+        assert_eq!(persisted.sender_type, "system");
+        assert_eq!(persisted.sender_name, "Summary");
+        assert_eq!(persisted.content, summary_text);
+        assert_eq!(
+            persisted.metadata,
+            Some(json!({ "kind": "summary", "title": "Thread Summary" }))
+        );
     }
 }
