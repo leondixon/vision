@@ -776,6 +776,53 @@ fn contains_any_keyword(lower: &str, keywords: &[&str]) -> bool {
     keywords.iter().any(|kw| lower.contains(kw))
 }
 
+/// Removes injected Antigravity ACP activity markers (`_[Thinking...]_`, `_[Using tool: ...]_`)
+/// from agent output so summaries and persisted chatter stay clean.
+pub fn strip_acp_activity_markers(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let thinking_idx = find_ascii_ci(rest, b"_[thinking...]_");
+        let tool_idx = find_ascii_ci(rest, b"_[using tool:");
+        let next_idx = match (thinking_idx, tool_idx) {
+            (Some(a), Some(b)) => Some((a <= b, a.min(b))),
+            (Some(a), None) => Some((true, a)),
+            (None, Some(b)) => Some((false, b)),
+            (None, None) => None,
+        };
+        let Some((is_thinking, idx)) = next_idx else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        if is_thinking {
+            rest = &after["_[thinking...]_".len()..];
+        } else if let Some(close_rel) = after.find("]_") {
+            rest = &after[close_rel + 2..];
+        } else if let Some(nl_rel) = after.find('\n') {
+            rest = &after[nl_rel..];
+        } else {
+            break;
+        }
+    }
+
+    let mut collapsed = Vec::new();
+    let mut blank_run = 0usize;
+    for line in out.lines() {
+        if line.trim().is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !collapsed.is_empty() {
+                collapsed.push("");
+            }
+        } else {
+            blank_run = 0;
+            collapsed.push(line.trim_end());
+        }
+    }
+    collapsed.join("\n").trim().to_string()
+}
+
 fn detect_status_kind(lower: &str) -> String {
     const BLOCKED_KWS: &[&str] = &[
         "blocked",
@@ -786,8 +833,7 @@ fn detect_status_kind(lower: &str) -> String {
         "needs input",
         "needs your input",
         "needs decision",
-        "failed",
-        "error:",
+        "action required",
     ];
     const COMPLETED_KWS: &[&str] = &[
         "completed",
@@ -817,7 +863,13 @@ fn detect_status_kind(lower: &str) -> String {
         "in progress",
     ];
 
-    if contains_any_keyword(lower, BLOCKED_KWS) {
+    let sanitized_for_blocker = lower
+        .replace("no longer blocked", " ")
+        .replace("not blocked", " ")
+        .replace("unblocked", " ")
+        .replace("not stuck", " ");
+
+    if contains_any_keyword(&sanitized_for_blocker, BLOCKED_KWS) {
         "blocked".to_string()
     } else if contains_any_keyword(lower, COMPLETED_KWS) {
         "completed".to_string()
@@ -831,9 +883,10 @@ fn detect_status_kind(lower: &str) -> String {
 }
 
 /// Distills a bot message into a crisp 1-line status update (<= 220 chars),
-/// stripping code fences, decision sections, and leading `@mention` prefixes.
+/// stripping ACP markers, code fences, decision sections, and leading `@mention` prefixes.
 pub fn extract_status_summary(content: &str, _bot_name: &str) -> StatusUpdateSignal {
-    let without_decisions = strip_decision_sections(content);
+    let clean_raw = strip_acp_activity_markers(content);
+    let without_decisions = strip_decision_sections(&clean_raw);
     let mut in_code_fence = false;
     let mut prose_parts: Vec<String> = Vec::new();
 
@@ -927,6 +980,8 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 /// Extracts a crisp 1-line task summary (up to ~140 chars) from the sentence/line
 /// mentioning `@target_bot_name` (or fallback to the first substantive line).
 pub fn extract_handoff_summary(content: &str, target_bot_name: &str) -> String {
+    let clean_content = strip_acp_activity_markers(content);
+    let content = clean_content.as_str();
     let target_name = target_bot_name.trim();
     let target_slug = slugify(target_name);
 
@@ -1809,5 +1864,43 @@ Here is the rollout plan.
         // In-progress status
         let prog = extract_status_summary("Working on the database migration now.", "Builder");
         assert_eq!(prog.status, "in_progress");
+    }
+
+    #[test]
+    fn test_strip_acp_activity_markers_and_clean_status_summary() {
+        let raw = "\n_[Thinking...]_\n\n_[Using tool: Read db.rs]_\n\nFinished auditing the SQLite schema and added clean indexes.\n_[Thinking...]_\n";
+        let cleaned = strip_acp_activity_markers(raw);
+        assert!(!cleaned.contains("Thinking"));
+        assert!(!cleaned.contains("Using tool"));
+        assert_eq!(
+            cleaned,
+            "Finished auditing the SQLite schema and added clean indexes."
+        );
+
+        let sig = extract_status_summary(raw, "Tech Lead");
+        assert_eq!(sig.status, "completed");
+        assert_eq!(
+            sig.summary,
+            "Finished auditing the SQLite schema and added clean indexes."
+        );
+    }
+
+    #[test]
+    fn test_detect_status_kind_avoids_false_positive_blocked() {
+        let pass_report = extract_status_summary(
+            "Ran cargo test: 58 passed, 0 failed. Fixed error: stale token cache.",
+            "QA Reviewer",
+        );
+        assert_eq!(pass_report.status, "completed");
+
+        let unblocked = extract_status_summary(
+            "Builder is now unblocked and finished writing the migration.",
+            "Tech Lead",
+        );
+        assert_eq!(unblocked.status, "completed");
+
+        let real_blocker =
+            extract_status_summary("Cannot proceed until staging API key is set.", "Builder");
+        assert_eq!(real_blocker.status, "blocked");
     }
 }

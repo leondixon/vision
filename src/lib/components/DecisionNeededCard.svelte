@@ -11,8 +11,10 @@
     senderColor?: string | null;
     timestamp?: string;
     liveDecision?: ThreadDecision | null;
-    onDiscuss: (decisionId: string) => void;
-    onResolve: (decisionId: string, resolution: string) => Promise<unknown> | void;
+    replyCount?: number;
+    onOpenCard?: () => void;
+    onDiscuss?: (decisionId: string) => void;
+    onResolve?: (decisionId: string, resolution: string) => Promise<unknown> | void;
   }
 
   let {
@@ -23,6 +25,8 @@
     senderColor = '#4d9bff',
     timestamp = '',
     liveDecision = null,
+    replyCount,
+    onOpenCard,
     onDiscuss,
     onResolve
   }: Props = $props();
@@ -46,12 +50,12 @@
   const resolution = $derived(
     String(liveDecision?.resolution ?? metadata?.resolution ?? '').trim()
   );
-  const messageCount = $derived(liveDecision?.message_count ?? 0);
+  const messageCount = $derived(replyCount ?? liveDecision?.message_count ?? 0);
   const isResolved = $derived(status === 'resolved');
 
   async function submitResolve(e?: SubmitEvent) {
     e?.preventDefault();
-    if (!decisionId || resolvingBusy) return;
+    if (!decisionId || resolvingBusy || !onResolve) return;
     resolvingBusy = true;
     try {
       await onResolve(decisionId, resolutionDraft.trim() || 'Resolved');
@@ -63,7 +67,7 @@
   }
 </script>
 
-<div class="decision-card" class:is-resolved={isResolved}>
+{#snippet decisionCardContent()}
   <div class="decision-head">
     <div class="head-left">
       {#if isResolved}
@@ -103,7 +107,24 @@
     <p class="decision-summary">{summary}</p>
   {/if}
 
-  {#if !isResolved && resolvingOpen}
+  {#if onOpenCard}
+    <div class="decision-card-bar">
+      <span class="dcb-left">
+        <MessageSquare size={12} />
+        <span>
+          {messageCount > 0
+            ? `${messageCount} ${messageCount === 1 ? 'reply' : 'replies'}`
+            : isResolved
+              ? 'View resolution'
+              : 'Open & decide'}
+        </span>
+      </span>
+      <span class="dcb-open">
+        <span>{isResolved ? 'View card' : 'Review'}</span>
+        <ArrowRight size={12} />
+      </span>
+    </div>
+  {:else if !isResolved && resolvingOpen}
     <form class="quick-resolve-form" onsubmit={submitResolve}>
       <!-- svelte-ignore a11y_autofocus -->
       <input
@@ -144,7 +165,7 @@
         type="button"
         class="discuss-btn"
         class:is-secondary={isResolved}
-        onclick={() => onDiscuss(decisionId)}
+        onclick={() => onDiscuss?.(decisionId)}
       >
         <MessageSquare size={13} />
         <span>{isResolved ? 'View thread' : 'Discuss in thread'}</span>
@@ -156,7 +177,7 @@
         {/if}
       </button>
 
-      {#if !isResolved}
+      {#if !isResolved && onResolve}
         <button
           type="button"
           class="resolve-toggle-btn"
@@ -168,7 +189,22 @@
       {/if}
     </div>
   {/if}
-</div>
+{/snippet}
+
+{#if onOpenCard}
+  <button
+    type="button"
+    class="decision-card is-clickable"
+    class:is-resolved={isResolved}
+    onclick={() => onOpenCard?.()}
+  >
+    {@render decisionCardContent()}
+  </button>
+{:else}
+  <div class="decision-card" class:is-resolved={isResolved}>
+    {@render decisionCardContent()}
+  </div>
+{/if}
 
 <style>
   .decision-card {
@@ -187,6 +223,49 @@
   .decision-card.is-resolved {
     border-color: rgba(34, 197, 94, 0.28);
     border-left-color: #22c55e;
+  }
+
+  .decision-card.is-clickable {
+    width: 100%;
+    text-align: left;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .decision-card.is-clickable:hover {
+    background: var(--bg-surface-hover);
+    border-color: rgba(245, 158, 11, 0.56);
+  }
+
+  .decision-card.is-clickable.is-resolved:hover {
+    border-color: rgba(34, 197, 94, 0.48);
+  }
+
+  .decision-card-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 7px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .dcb-left,
+  .dcb-open {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .dcb-open {
+    color: #f59e0b;
+    font-weight: 600;
+  }
+
+  .decision-card.is-resolved .dcb-open {
+    color: #22c55e;
   }
 
   .decision-head {

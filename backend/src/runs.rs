@@ -214,6 +214,74 @@ fn mark_pickup_card_status(db: &Database, pickup_msg_id: &str, status: &str) -> 
         .flatten()
 }
 
+fn is_internal_agent_chatter_msg(msg: &ThreadMessage) -> bool {
+    msg.metadata
+        .as_ref()
+        .and_then(|m| m.get("kind"))
+        .and_then(|k| k.as_str())
+        == Some("agent_chatter")
+}
+
+fn resolve_chatter_recipient(
+    from_bot_id: &str,
+    reply_mentions: &[String],
+    all_bots: &[Bot],
+) -> Option<String> {
+    reply_mentions
+        .iter()
+        .find(|mid| {
+            mid.as_str() != from_bot_id
+                && all_bots
+                    .iter()
+                    .any(|b| b.id == **mid && b.role != "chief_of_staff")
+        })
+        .cloned()
+}
+
+fn persist_agent_chatter(
+    db: &Database,
+    thread: &mut Thread,
+    handle: &ActiveRunHandle,
+    responder: &Bot,
+    to_bot_id: Option<&str>,
+    handoff_label: Option<&str>,
+    content: &str,
+    reply_to_id: Option<String>,
+    reply_mentions: &[String],
+) {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let meta = json!({
+        "kind": "agent_chatter",
+        "from_bot_id": responder.id,
+        "to_bot_id": to_bot_id,
+        "handoff_label": handoff_label,
+    });
+    if let Ok(chatter_msg) = db.insert_thread_message(
+        &thread.id,
+        "bot",
+        Some(responder.id.clone()),
+        &responder.name,
+        Some(responder.shape.clone()),
+        Some(responder.color.clone()),
+        responder.provider.clone(),
+        trimmed,
+        reply_to_id,
+        reply_mentions.to_vec(),
+        vec![],
+        Some(meta),
+        false,
+    ) {
+        *thread = db.get_thread(&thread.id).ok().flatten().unwrap_or_else(|| thread.clone());
+        let _ = handle.tx.send(RunEvent::Thread(ThreadStreamEvent::BotDone {
+            message: chatter_msg,
+            thread: thread.clone(),
+        }));
+    }
+}
+
 fn enqueue_handoffs(
     from_bot: &Bot,
     source_message_id: &str,
@@ -992,10 +1060,13 @@ impl RunManager {
                     bots: vec![working],
                 }));
 
-            let mut history = self
+            let mut history: Vec<ThreadMessage> = self
                 .db
                 .list_thread_messages(&thread.id)
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| !is_internal_agent_chatter_msg(m))
+                .collect();
             history.extend(state.turn_transcript.iter().cloned());
             let skills = self.db.list_skills(&responder.id).unwrap_or_default();
             let ws_ctx = append_resume_note(
@@ -1133,14 +1204,15 @@ impl RunManager {
             if !had_error {
                 let (stripped_content, artifact_blocks) =
                     artifacts::parse_artifact_blocks(&full_text);
-                let final_content = if stripped_content.trim().is_empty() {
+                let clean_prose = orchestrator::strip_acp_activity_markers(&stripped_content);
+                let final_content = if clean_prose.trim().is_empty() {
                     if !artifact_blocks.is_empty() {
                         "Opened in Viewer.".to_string()
                     } else {
                         "Done.".to_string()
                     }
                 } else {
-                    stripped_content
+                    clean_prose
                 };
                 let (reply_mentions, _) = orchestrator::extract_mentions(&final_content, &all_bots);
                 let tool_art_ids = art_hook.take_created_ids();
@@ -1170,6 +1242,20 @@ impl RunManager {
                         artifacts: vec![],
                     });
                     *state.reply_counts.entry(responder.id.clone()).or_insert(0) += 1;
+
+                    let to_bot_id = resolve_chatter_recipient(&responder.id, &reply_mentions, &all_bots);
+                    let handoff_lbl = if to_bot_id.is_some() { Some("Handoff") } else { None };
+                    persist_agent_chatter(
+                        &self.db,
+                        &mut thread,
+                        handle,
+                        &responder,
+                        to_bot_id.as_deref(),
+                        handoff_lbl,
+                        &final_content,
+                        None,
+                        &reply_mentions,
+                    );
 
                     let extracted = orchestrator::extract_decisions_from_markdown(&final_content);
                     let cleaned = orchestrator::strip_decision_sections(&final_content);
@@ -1560,10 +1646,13 @@ impl RunManager {
                     bots: vec![working],
                 }));
 
-            let mut history = self
+            let mut history: Vec<ThreadMessage> = self
                 .db
                 .list_thread_messages(&thread.id)
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| !is_internal_agent_chatter_msg(m))
+                .collect();
             history.extend(state.turn_transcript.iter().cloned());
             let skills = self.db.list_skills(&responder.id).unwrap_or_default();
             let ws_ctx = append_resume_note(
@@ -1700,14 +1789,15 @@ impl RunManager {
             }
 
             let (stripped_content, artifact_blocks) = artifacts::parse_artifact_blocks(&full_text);
-            let final_content = if stripped_content.trim().is_empty() {
+            let clean_prose = orchestrator::strip_acp_activity_markers(&stripped_content);
+            let final_content = if clean_prose.trim().is_empty() {
                 if !artifact_blocks.is_empty() {
                     "Opened in Viewer.".to_string()
                 } else {
                     "Done.".to_string()
                 }
             } else {
-                stripped_content
+                clean_prose
             };
             let (reply_mentions, _) = orchestrator::extract_mentions(&final_content, &all_bots);
             let tool_art_ids = art_hook.take_created_ids();
@@ -1736,6 +1826,25 @@ impl RunManager {
                 artifacts: vec![],
             });
             *state.reply_counts.entry(responder.id.clone()).or_insert(0) += 1;
+
+            let next_to_bot = resolve_chatter_recipient(&responder.id, &reply_mentions, &all_bots)
+                .or_else(|| Some(task.from_bot_id.clone()));
+            let chatter_label = if task.task_summary.trim().is_empty() {
+                Some("Work update")
+            } else {
+                Some(task.task_summary.as_str())
+            };
+            persist_agent_chatter(
+                &self.db,
+                &mut thread,
+                handle,
+                &responder,
+                next_to_bot.as_deref(),
+                chatter_label,
+                &final_content,
+                Some(task.source_message_id.clone()),
+                &reply_mentions,
+            );
 
             let sig = orchestrator::extract_status_summary(&final_content, &responder.name);
             let final_status = if sig.status == "blocked" {

@@ -6,6 +6,8 @@
   import InspectorDrawer from './lib/components/InspectorDrawer.svelte';
   import ViewerPane from './lib/components/ViewerPane.svelte';
   import BotSettingsView from './lib/components/BotSettingsView.svelte';
+  import ActionCardsView from './lib/components/ActionCardsView.svelte';
+  import AllAgentsView from './lib/components/AllAgentsView.svelte';
   import CreateBotModal from './lib/components/CreateBotModal.svelte';
   import CreateThreadModal from './lib/components/CreateThreadModal.svelte';
   import TeamModal from './lib/components/TeamModal.svelte';
@@ -30,11 +32,34 @@
 
   function getCurrentNavEntry(): NavEntry | null {
     if (!store.ready) return null;
+    if (store.botSettingsOpen && store.activeBotId) {
+      return {
+        view: 'bot',
+        botId: store.activeBotId,
+        botSettingsOpen: true,
+        botSettingsTab: store.botSettingsTab,
+        botSettingsReturnView: store.botSettingsReturnView
+      };
+    }
+    if (store.activeView === 'action_cards') {
+      return { view: 'action_cards' };
+    }
+    if (store.activeView === 'all_agents') {
+      return {
+        view: 'all_agents',
+        filterBotId: store.allAgentsFilterBotId
+      };
+    }
     if (store.activeView === 'thread' && store.activeThreadId) {
       return {
         view: 'thread',
         threadId: store.activeThreadId,
-        sideThreadId: (store as any).activeSideThreadId ?? null
+        subView: store.threadSubView,
+        sideThreadId: (store as any).activeSideThreadId ?? null,
+        cardFocusKind: store.cardFocus?.kind ?? null,
+        cardFocusId: store.cardFocus?.id ?? null,
+        cardFocusScope: store.cardFocus?.scope ?? 'thread',
+        cardReturnView: store.cardFocus?.returnView ?? 'thread'
       };
     }
     if (store.activeBotId) {
@@ -42,30 +67,68 @@
         view: 'bot',
         botId: store.activeBotId,
         botSettingsOpen: store.botSettingsOpen,
-        botSettingsTab: store.botSettingsTab
+        botSettingsTab: store.botSettingsTab,
+        botSettingsReturnView: store.botSettingsReturnView
       };
     }
     return null;
   }
 
   async function applyNavEntry(entry: NavEntry): Promise<void> {
+    if (entry.view === 'action_cards') {
+      store.botSettingsOpen = false;
+      store.openActionCards();
+      return;
+    }
+    if (entry.view === 'all_agents') {
+      store.botSettingsOpen = false;
+      store.openAllAgents(entry.filterBotId ?? null);
+      return;
+    }
     if (entry.view === 'bot') {
-      if (store.activeView !== 'bot' || store.activeBotId !== entry.botId) {
-        await store.selectBot(entry.botId);
+      if (entry.botSettingsOpen) {
+        await store.openBotSettingsFrom(entry.botId, entry.botSettingsReturnView ?? 'bot');
+        store.botSettingsTab = entry.botSettingsTab;
+      } else {
+        if (store.activeView !== 'bot' || store.activeBotId !== entry.botId) {
+          await store.selectBot(entry.botId);
+        }
+        store.botSettingsTab = entry.botSettingsTab;
+        store.botSettingsOpen = false;
       }
-      store.botSettingsTab = entry.botSettingsTab;
-      store.botSettingsOpen = entry.botSettingsOpen;
     } else if (entry.view === 'thread') {
+      store.botSettingsOpen = false;
       if (store.activeView !== 'thread' || store.activeThreadId !== entry.threadId) {
         await store.selectThread(entry.threadId);
       }
-      store.botSettingsOpen = false;
-      if (entry.sideThreadId && typeof (store as any).openSideThread === 'function') {
-        await (store as any).openSideThread(entry.sideThreadId);
-      } else if (!entry.sideThreadId && typeof (store as any).closeSideThread === 'function') {
-        (store as any).closeSideThread();
+      if (entry.subView === 'card_focus' && entry.cardFocusKind && entry.cardFocusId) {
+        await store.openCardFocus({
+          kind: entry.cardFocusKind,
+          id: entry.cardFocusId,
+          threadId: entry.threadId,
+          scope: entry.cardFocusScope ?? 'thread',
+          returnView: entry.cardReturnView ?? 'thread',
+          sideThreadId: entry.sideThreadId
+        });
+      } else if (entry.subView === 'agents_chat') {
+        await store.openAgentsChat(entry.threadId);
+      } else {
+        store.exitThreadSubView();
+        if (entry.sideThreadId && typeof (store as any).openSideThread === 'function') {
+          await (store as any).openSideThread(entry.sideThreadId);
+        } else if (!entry.sideThreadId && typeof (store as any).closeSideThread === 'function') {
+          (store as any).closeSideThread();
+        }
       }
     }
+  }
+
+  function handleNavBack() {
+    void navHistory.back(applyNavEntry);
+  }
+
+  function handleNavForward() {
+    void navHistory.forward(applyNavEntry);
   }
 
   onMount(() => {
@@ -177,7 +240,8 @@
       else if (store.searchOpen) store.searchOpen = false;
       else if (store.connectAppsOpen) store.connectAppsOpen = false;
       else if (store.settingsOpen) store.settingsOpen = false;
-      else if (store.botSettingsOpen) store.botSettingsOpen = false;
+      else if (store.botSettingsOpen) store.closeBotSettings();
+      else if (store.activeView === 'thread' && store.threadSubView !== 'chat') store.exitThreadSubView();
       else if (store.viewerMaximized) store.viewerMaximized = false;
       else if (store.viewerOpen) store.closeViewer();
       else if (store.threadInfoOpen) store.threadInfoOpen = false;
@@ -192,11 +256,15 @@
   <ThreadMockup />
 {:else}
 <main class="shell" class:viewer-max={store.viewerOpen && store.viewerMaximized}>
-  <Sidebar />
+  <Sidebar onNavBack={handleNavBack} onNavForward={handleNavForward} />
 
   <div class="workspace-main">
     {#if store.botSettingsOpen}
       <BotSettingsView />
+    {:else if store.activeView === 'action_cards'}
+      <ActionCardsView />
+    {:else if store.activeView === 'all_agents'}
+      <AllAgentsView />
     {:else if store.activeView === 'thread'}
       <ThreadPane />
     {:else}

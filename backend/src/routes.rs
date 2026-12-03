@@ -69,6 +69,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/macos/status", get(macos_status))
         .route("/api/macos/query", post(macos_query))
         .route("/api/events/updates", get(get_updates))
+        .route("/api/action-cards", get(list_action_cards))
+        .route("/api/agents/tasks", get(list_agent_tasks))
         .route("/api/runs/active", get(list_active_runs))
         .route("/api/bots/{id}/run/stream", get(attach_bot_run_stream))
         .route("/api/bots/{id}/stop", post(stop_bot_run))
@@ -558,6 +560,20 @@ async fn stream_message(
 
 async fn list_active_runs(State(state): State<AppState>) -> Response {
     Json(state.runs.list_active_summaries().await).into_response()
+}
+
+async fn list_action_cards(State(state): State<AppState>) -> Response {
+    match state.db.list_global_action_cards(40) {
+        Ok(cards) => Json(cards).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn list_agent_tasks(State(state): State<AppState>) -> Response {
+    match state.db.list_global_agent_tasks(80) {
+        Ok(tasks) => Json(tasks).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 async fn stop_bot_run(State(state): State<AppState>, Path(id): Path<String>) -> Response {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CheckCircle2, AlertTriangle, Info } from 'lucide-svelte';
+  import { CheckCircle2, AlertTriangle, Info, MessageSquare, ArrowRight } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
 
   interface Props {
@@ -9,6 +9,8 @@
     timestamp?: string;
     status?: string;
     summary: string;
+    replyCount?: number;
+    onOpenCard?: () => void;
   }
 
   let {
@@ -17,7 +19,9 @@
     senderColor = '#4d9bff',
     timestamp = '',
     status = 'completed',
-    summary
+    summary,
+    replyCount = 0,
+    onOpenCard
   }: Props = $props();
 
   const normalizedStatus = $derived(String(status || 'completed').toLowerCase());
@@ -26,11 +30,7 @@
   const isCompleted = $derived(normalizedStatus === 'completed');
 </script>
 
-<div
-  class="status-card"
-  class:is-progress={isInProgress}
-  class:is-blocked={isBlocked}
->
+{#snippet cardInner()}
   <div class="status-header">
     <div class="status-actor">
       <BotAvatar
@@ -71,7 +71,44 @@
   {#if summary}
     <p class="status-summary">{summary}</p>
   {/if}
-</div>
+
+  {#if onOpenCard}
+    <div class="status-reply-bar">
+      <span class="srb-left">
+        <MessageSquare size={12} />
+        <span>
+          {replyCount > 0
+            ? `${replyCount} ${replyCount === 1 ? 'reply' : 'replies'}`
+            : 'Discuss card'}
+        </span>
+      </span>
+      <span class="srb-open">
+        <span>Open card</span>
+        <ArrowRight size={11} />
+      </span>
+    </div>
+  {/if}
+{/snippet}
+
+{#if onOpenCard}
+  <button
+    type="button"
+    class="status-card is-clickable"
+    class:is-progress={isInProgress}
+    class:is-blocked={isBlocked}
+    onclick={() => onOpenCard?.()}
+  >
+    {@render cardInner()}
+  </button>
+{:else}
+  <div
+    class="status-card"
+    class:is-progress={isInProgress}
+    class:is-blocked={isBlocked}
+  >
+    {@render cardInner()}
+  </div>
+{/if}
 
 <style>
   .status-card {
@@ -185,5 +222,40 @@
     font-size: 13px;
     line-height: 1.48;
     color: var(--text-primary);
+  }
+
+  .status-card.is-clickable {
+    width: 100%;
+    text-align: left;
+    font: inherit;
+    cursor: pointer;
+  }
+
+  .status-card.is-clickable:hover {
+    border-color: var(--border-medium);
+    background: var(--bg-surface-hover);
+  }
+
+  .status-reply-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .srb-left,
+  .srb-open {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .srb-open {
+    color: var(--accent-color);
+    font-weight: 600;
   }
 </style>

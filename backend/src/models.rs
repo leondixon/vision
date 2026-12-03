@@ -923,6 +923,56 @@ pub struct ActiveRunSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionCardItem {
+    pub id: String,
+    pub kind: String, // "decision" | "status" | "outcome"
+    pub thread_id: String,
+    pub thread_slug: String,
+    pub thread_title: String,
+    #[serde(default)]
+    pub decision_id: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub sub_thread_id: Option<String>,
+    #[serde(default)]
+    pub side_thread_id: Option<String>,
+    pub title: String,
+    pub content: String,
+    pub status: String,
+    pub resolved: bool,
+    pub resolution: String,
+    pub reply_count: i64,
+    #[serde(default)]
+    pub sender_bot_id: Option<String>,
+    pub sender_name: String,
+    #[serde(default)]
+    pub sender_shape: Option<String>,
+    #[serde(default)]
+    pub sender_color: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTaskItem {
+    pub id: String,
+    pub bot_id: String,
+    pub thread_id: String,
+    pub thread_slug: String,
+    pub thread_title: String,
+    pub status: String, // "in_progress" | "needs_input" | "done" | "failed"
+    pub title: String,
+    pub summary: String,
+    pub detail: String,
+    #[serde(default)]
+    pub decision_id: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdatesResponse {
     pub server_time: String,
     pub updated_bots: Vec<Bot>,

@@ -538,6 +538,45 @@ export interface ActiveRunSummary {
   updated_at: string;
 }
 
+export interface ActionCardItem {
+  id: string;
+  kind: 'decision' | 'status' | 'outcome' | string;
+  thread_id: string;
+  thread_slug: string;
+  thread_title: string;
+  decision_id: string | null;
+  message_id: string | null;
+  sub_thread_id: string | null;
+  side_thread_id: string | null;
+  title: string;
+  content: string;
+  status: string;
+  resolved: boolean;
+  resolution: string;
+  reply_count: number;
+  sender_bot_id: string | null;
+  sender_name: string;
+  sender_shape: string | null;
+  sender_color: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentTaskItem {
+  id: string;
+  bot_id: string;
+  thread_id: string;
+  thread_slug: string;
+  thread_title: string;
+  status: 'in_progress' | 'needs_input' | 'done' | 'failed' | string;
+  title: string;
+  summary: string;
+  detail: string;
+  decision_id: string | null;
+  message_id: string | null;
+  created_at: string;
+}
+
 export interface UpdatesResponse {
   server_time: string;
   updated_bots: Bot[];

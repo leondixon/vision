@@ -8,11 +8,24 @@ export type NavEntry =
       botId: string;
       botSettingsOpen: boolean;
       botSettingsTab: 'about' | 'general' | 'knowledge';
+      botSettingsReturnView?: 'bot' | 'all_agents' | 'thread';
     }
   | {
       view: 'thread';
       threadId: string;
+      subView: 'chat' | 'card_focus' | 'agents_chat';
       sideThreadId: string | null;
+      cardFocusKind?: 'decision' | 'message' | null;
+      cardFocusId?: string | null;
+      cardFocusScope?: 'thread' | 'global';
+      cardReturnView?: 'thread' | 'action_cards' | 'all_agents';
+    }
+  | {
+      view: 'action_cards';
+    }
+  | {
+      view: 'all_agents';
+      filterBotId: string | null;
     };
 
 const MAX_HISTORY_ENTRIES = 100;
@@ -24,11 +37,26 @@ function entriesEqual(a: NavEntry | undefined, b: NavEntry): boolean {
     return (
       a.botId === b.botId &&
       a.botSettingsOpen === b.botSettingsOpen &&
-      a.botSettingsTab === b.botSettingsTab
+      a.botSettingsTab === b.botSettingsTab &&
+      (a.botSettingsReturnView ?? 'bot') === (b.botSettingsReturnView ?? 'bot')
     );
   }
   if (a.view === 'thread' && b.view === 'thread') {
-    return a.threadId === b.threadId && a.sideThreadId === b.sideThreadId;
+    return (
+      a.threadId === b.threadId &&
+      a.subView === b.subView &&
+      a.sideThreadId === b.sideThreadId &&
+      (a.cardFocusKind ?? null) === (b.cardFocusKind ?? null) &&
+      (a.cardFocusId ?? null) === (b.cardFocusId ?? null) &&
+      (a.cardFocusScope ?? 'thread') === (b.cardFocusScope ?? 'thread') &&
+      (a.cardReturnView ?? 'thread') === (b.cardReturnView ?? 'thread')
+    );
+  }
+  if (a.view === 'action_cards' && b.view === 'action_cards') {
+    return true;
+  }
+  if (a.view === 'all_agents' && b.view === 'all_agents') {
+    return a.filterBotId === b.filterBotId;
   }
   return false;
 }

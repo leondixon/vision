@@ -1,6 +1,8 @@
 import { api, initApiBase } from '../api';
 import type {
+  ActionCardItem,
   ActiveRunSummary,
+  AgentTaskItem,
   AppSettings,
   Artifact,
   ArtifactKind,
@@ -46,8 +48,10 @@ export interface ThreadThinkingBot {
   bot_provider: string | null;
 }
 
+export type WorkspaceViewKind = 'bot' | 'thread' | 'action_cards' | 'all_agents';
+
 interface PersistedUiState {
-  activeView?: 'bot' | 'thread';
+  activeView?: WorkspaceViewKind;
   activeBotId?: string | null;
   activeThreadId?: string | null;
   inspectorOpen?: boolean;
@@ -96,7 +100,7 @@ export class AppStore {
   initError = $state<string | null>(null);
 
   // Persisted UI state backing fields
-  private _activeView = $state<'bot' | 'thread'>('bot');
+  private _activeView = $state<WorkspaceViewKind>('bot');
   private _activeBotId = $state<string | null>(null);
   private _activeThreadId = $state<string | null>(null);
   private _inspectorOpen = $state(false);
@@ -104,6 +108,23 @@ export class AppStore {
   private _threadInfoOpen = $state(false);
   private _viewerOpen = $state(false);
   private _viewerWidth = $state(560);
+
+  // Full-width Thread Card Focus, Agents Chat & Global Views
+  threadSubView = $state<'chat' | 'card_focus' | 'agents_chat'>('chat');
+  cardFocus = $state<{
+    kind: 'decision' | 'message';
+    id: string;
+    threadId: string;
+    scope: 'thread' | 'global';
+    returnView: 'thread' | 'action_cards' | 'all_agents';
+    navMode: 'actions' | 'all';
+  } | null>(null);
+  agentsChatFilterBotId = $state<string>('all');
+  allAgentsFilterBotId = $state<string | null>(null);
+  allAgentsThreadFilter = $state<string>('all');
+  botSettingsReturnView = $state<'bot' | 'all_agents' | 'thread'>('bot');
+  globalActionCards = $state<ActionCardItem[]>([]);
+  globalAgentTasks = $state<AgentTaskItem[]>([]);
 
   // Viewer & Artifacts state
   artifacts = $state<Artifact[]>([]);
@@ -265,13 +286,25 @@ export class AppStore {
   }
 
   // Persisted UI state getters/setters
-  get activeView(): 'bot' | 'thread' {
+  get activeView(): WorkspaceViewKind {
     return this._activeView;
   }
-  set activeView(val: 'bot' | 'thread') {
+  set activeView(val: WorkspaceViewKind) {
     this._activeView = val;
     this.persistUiState();
   }
+
+  openGlobalActionCards = $derived.by(() =>
+    this.globalActionCards.filter((c) => c.kind === 'decision' && !c.resolved)
+  );
+
+  isAnyBotWorking = $derived.by(
+    () =>
+      Object.values(this.streamingBotIds).some(Boolean) ||
+      Object.values(this.streamingThreadIds).some(Boolean) ||
+      Object.values(this.threadWorkingBots).some((arr) => (arr?.length ?? 0) > 0) ||
+      Object.values(this.threadThinkingBots).some(Boolean)
+  );
 
   get activeBotId(): string | null {
     return this._activeBotId;
@@ -668,6 +701,7 @@ export class AppStore {
       if (targetId === this._activeThreadId) {
         this.threadDecisions = this.sortDecisions(ev.decisions);
       }
+      void this.refreshGlobalActivity();
     } else if (ev.type === 'participant_added' && ev.thread) {
       this.patchThreadInList(ev.thread);
     } else if (ev.type === 'artifact_created' && ev.artifact) {
@@ -736,6 +770,7 @@ export class AppStore {
         }
       }
       api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
+      void this.refreshGlobalActivity();
     } else if (ev.type === 'error') {
       this.clearThreadStreamState(threadId);
       this.showToast(`Error: ${ev.error}`);
@@ -1052,6 +1087,7 @@ export class AppStore {
       this.loadHiddenBots().catch(() => {});
       this.loadMacStatus().catch(() => {});
       this.loadProviderModels().catch(() => {});
+      void this.refreshGlobalActivity();
 
       const savedUi = loadJsonStorage<PersistedUiState>(UI_STATE_STORAGE_KEY, {});
       const params = new URLSearchParams(window.location.search);
@@ -1066,6 +1102,10 @@ export class AppStore {
         await this.selectThread(paramThread);
       } else if (paramBot && bots.some((b) => b.id === paramBot)) {
         await this.selectBot(paramBot);
+      } else if (savedUi.activeView === 'action_cards') {
+        this.openActionCards();
+      } else if (savedUi.activeView === 'all_agents') {
+        this.openAllAgents(null);
       } else if (
         savedUi.activeView === 'thread' &&
         savedUi.activeThreadId &&
@@ -1134,6 +1174,9 @@ export class AppStore {
     this._activeView = 'bot';
     this._activeBotId = id;
     this.botSettingsOpen = false;
+    this.botSettingsReturnView = 'bot';
+    this.threadSubView = 'chat';
+    this.cardFocus = null;
     this._threadInfoOpen = false;
     this.activeSideThreadId = null;
     this.sideThreadMessages = [];
@@ -1784,11 +1827,154 @@ export class AppStore {
     });
   }
 
-  async selectThread(id: string) {
+  async refreshGlobalActivity() {
+    try {
+      const [cards, tasks] = await Promise.all([
+        api.listActionCards().catch(() => null),
+        api.listAgentTasks().catch(() => null)
+      ]);
+      if (cards) this.globalActionCards = cards;
+      if (tasks) this.globalAgentTasks = tasks;
+    } catch {
+      // ignore background refresh error
+    }
+  }
+
+  openActionCards() {
+    this._activeView = 'action_cards';
+    this.botSettingsOpen = false;
+    this._inspectorOpen = false;
+    this._threadInfoOpen = false;
+    this.threadSubView = 'chat';
+    this.cardFocus = null;
+    this.persistUiState();
+    void this.refreshGlobalActivity();
+  }
+
+  openAllAgents(filterBotId: string | null = null) {
+    this._activeView = 'all_agents';
+    this.allAgentsFilterBotId = filterBotId;
+    this.botSettingsOpen = false;
+    this._inspectorOpen = false;
+    this._threadInfoOpen = false;
+    this.threadSubView = 'chat';
+    this.cardFocus = null;
+    this.persistUiState();
+    void this.refreshGlobalActivity();
+  }
+
+  async openBotSettingsFrom(
+    botId: string,
+    returnView: 'bot' | 'all_agents' | 'thread' = 'all_agents'
+  ) {
+    const prevView = this._activeView;
+    const prevThreadId = this._activeThreadId;
+    if (this._activeBotId !== botId || this._activeView !== 'bot') {
+      await this.selectBot(botId);
+    }
+    if (returnView === 'all_agents') {
+      this._activeView = 'all_agents';
+    } else if (returnView === 'thread' && prevThreadId) {
+      this._activeView = 'thread';
+      this._activeThreadId = prevThreadId;
+    } else {
+      this._activeView = prevView === 'thread' ? 'thread' : 'bot';
+    }
+    this.botSettingsReturnView = returnView;
+    this.botSettingsTab = 'general';
+    this.botSettingsOpen = true;
+    this.persistUiState();
+  }
+
+  closeBotSettings() {
+    this.botSettingsOpen = false;
+    if (this.botSettingsReturnView === 'all_agents') {
+      this._activeView = 'all_agents';
+    } else if (this.botSettingsReturnView === 'thread' && this._activeThreadId) {
+      this._activeView = 'thread';
+    }
+    this.persistUiState();
+  }
+
+  async openCardFocus(opts: {
+    kind: 'decision' | 'message';
+    id: string;
+    threadId: string;
+    scope: 'thread' | 'global';
+    returnView: 'thread' | 'action_cards' | 'all_agents';
+    navMode?: 'actions' | 'all';
+    sideThreadId?: string | null;
+  }) {
+    const navMode =
+      opts.navMode ?? (opts.kind === 'decision' ? 'actions' : 'all');
+    if (this._activeThreadId !== opts.threadId || this._activeView !== 'thread') {
+      await this.selectThread(opts.threadId, { preserveSubView: true });
+    } else {
+      this._activeView = 'thread';
+      this.botSettingsOpen = false;
+      this.persistUiState();
+    }
+
+    this.cardFocus = {
+      kind: opts.kind,
+      id: opts.id,
+      threadId: opts.threadId,
+      scope: opts.scope,
+      returnView: opts.returnView,
+      navMode
+    };
+    this.threadSubView = 'card_focus';
+
+    if (opts.kind === 'decision') {
+      await this.openDecisionSubChat(opts.id);
+    } else {
+      const msg = this.threadMessages.find((m) => m.id === opts.id);
+      if (msg) {
+        await this.openSideThreadForMessage(msg);
+      } else if (opts.sideThreadId) {
+        await this.openSideThread(opts.sideThreadId);
+      }
+    }
+  }
+
+  async openAgentsChat(threadId: string, filterBotId = 'all') {
+    if (this._activeThreadId !== threadId || this._activeView !== 'thread') {
+      await this.selectThread(threadId, { preserveSubView: true });
+    } else {
+      this._activeView = 'thread';
+      this.botSettingsOpen = false;
+      this.persistUiState();
+    }
+    this.agentsChatFilterBotId = filterBotId;
+    this.cardFocus = null;
+    this.threadSubView = 'agents_chat';
+  }
+
+  exitThreadSubView() {
+    const returnView = this.cardFocus?.returnView ?? 'thread';
+    this.threadSubView = 'chat';
+    this.cardFocus = null;
+    this.closeDecisionSubChat();
+    this.closeSideThread();
+    if (returnView === 'action_cards') {
+      this.openActionCards();
+    } else if (returnView === 'all_agents') {
+      this.openAllAgents(this.allAgentsFilterBotId);
+    } else {
+      this._activeView = 'thread';
+      this.persistUiState();
+    }
+  }
+
+  async selectThread(id: string, opts?: { preserveSubView?: boolean }) {
     this._activeView = 'thread';
     this._activeThreadId = id;
     this.botSettingsOpen = false;
     this._inspectorOpen = false;
+    if (!opts?.preserveSubView) {
+      this.threadSubView = 'chat';
+      this.cardFocus = null;
+    }
     this.threadReplyTo = null;
     this.threadPendingAttachments = [];
     this.activeSideThreadId = null;
@@ -2974,6 +3160,7 @@ export class AppStore {
         }
       }
       this.showToast(`Resolved "${res.decision.title}"`);
+      void this.refreshGlobalActivity();
       return res;
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to resolve decision');
@@ -2989,6 +3176,7 @@ export class AppStore {
         this.patchThreadInList(res.parent_thread);
       }
       this.showToast(`Reopened "${res.decision.title}"`);
+      void this.refreshGlobalActivity();
       return res;
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to reopen decision');
@@ -3675,6 +3863,9 @@ export class AppStore {
       this.lastPollTime = res.server_time || new Date().toISOString();
       this.pendingApprovalsCount = res.pending_approvals ?? 0;
       void this.syncActiveRuns(res.active_runs ?? []);
+      if ((res.updated_threads?.length ?? 0) > 0) {
+        void this.refreshGlobalActivity();
+      }
 
       for (const updatedBot of res.updated_bots ?? []) {
         if (updatedBot.hidden) continue;

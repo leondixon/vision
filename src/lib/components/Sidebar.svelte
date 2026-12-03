@@ -28,11 +28,64 @@
     GitBranch,
     Folder,
     Sparkles,
-    Zap
+    Zap,
+    ChevronLeft,
+    ChevronRight,
+    Layers,
+    Bot as BotIcon,
+    AlertTriangle,
+    Circle,
+    ArrowRight
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
+  import TypingDots from './TypingDots.svelte';
+  import { navHistory } from '../navigation.svelte';
   import { store } from '../stores/app.svelte';
   import type { Bot, Project, Team, Thread } from '../types';
+
+  let {
+    onNavBack,
+    onNavForward
+  }: {
+    onNavBack?: () => void;
+    onNavForward?: () => void;
+  } = $props();
+
+  let hoveredAgentId = $state<string | null>(null);
+  let hoverPos = $state<{ top: number; left: number }>({ top: 160, left: 286 });
+  let hoverLeaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function openAgentHover(botId: string, el: HTMLElement | null) {
+    if (hoverLeaveTimer) {
+      clearTimeout(hoverLeaveTimer);
+      hoverLeaveTimer = null;
+    }
+    hoveredAgentId = botId;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      const maxTop = typeof window !== 'undefined' ? window.innerHeight - 280 : 520;
+      const maxLeft = typeof window !== 'undefined' ? window.innerWidth - 312 : 800;
+      hoverPos = {
+        top: Math.max(58, Math.min(rect.top - 12, maxTop)),
+        left: Math.min(rect.right + 10, maxLeft)
+      };
+    }
+  }
+
+  function scheduleCloseHover() {
+    if (hoverLeaveTimer) clearTimeout(hoverLeaveTimer);
+    hoverLeaveTimer = setTimeout(() => {
+      hoveredAgentId = null;
+      hoverLeaveTimer = null;
+    }, 150);
+  }
+
+  function cancelCloseHover() {
+    if (hoverLeaveTimer) {
+      clearTimeout(hoverLeaveTimer);
+      hoverLeaveTimer = null;
+    }
+  }
 
   let plusMenuOpen = $state(false);
   let userMenuOpen = $state(false);
@@ -237,6 +290,29 @@
 <aside class="sidebar">
   <!-- Top drag header with native macOS traffic light inset -->
   <div class="sidebar-header">
+    <div class="history-nav" role="group" aria-label="Navigation history">
+      <button
+        type="button"
+        class="hist-btn"
+        title="Back (Mouse Back / ⌘[)"
+        aria-label="Go back"
+        disabled={!navHistory.canGoBack}
+        onclick={() => onNavBack?.()}
+      >
+        <ChevronLeft size={14} strokeWidth={2.2} />
+      </button>
+      <button
+        type="button"
+        class="hist-btn"
+        title="Forward (Mouse Forward / ⌘])"
+        aria-label="Go forward"
+        disabled={!navHistory.canGoForward}
+        onclick={() => onNavForward?.()}
+      >
+        <ChevronRight size={14} strokeWidth={2.2} />
+      </button>
+    </div>
+
     <div class="header-actions">
       <button
         type="button"
@@ -365,6 +441,44 @@
 
   <!-- Main Scrollable Navigation -->
   <div class="bot-list">
+    <!-- Global Workspace Views -->
+    <div class="section-header-row global-hdr">
+      <span class="section-label">Global</span>
+    </div>
+
+    <button
+      type="button"
+      class="global-nav-row"
+      class:selected={store.activeView === 'action_cards' && !store.botSettingsOpen}
+      onclick={() => store.openActionCards()}
+    >
+      <span class="global-nav-ico is-cards"><Layers size={14} /></span>
+      <span class="global-nav-label">Action Cards</span>
+      {#if store.openGlobalActionCards.length > 0}
+        <span class="global-count-pill is-warn">{store.openGlobalActionCards.length}</span>
+      {:else if store.globalActionCards.length > 0}
+        <span class="global-done-ico" title="All caught up">
+          <CheckCircle2 size={13} />
+        </span>
+      {/if}
+    </button>
+
+    <button
+      type="button"
+      class="global-nav-row"
+      class:selected={(store.activeView === 'all_agents' || (store.botSettingsOpen && store.botSettingsReturnView === 'all_agents'))}
+      onclick={() => store.openAllAgents(null)}
+    >
+      <span class="global-nav-ico is-agents"><BotIcon size={14} /></span>
+      <span class="global-nav-label">All Agents</span>
+      <span class="global-nav-right">
+        {#if store.isAnyBotWorking}
+          <TypingDots size={4} color="#f59e0b" />
+        {/if}
+        <span class="global-count-muted">{store.bots.length}</span>
+      </span>
+    </button>
+
     <!-- Threads Section (Primary) -->
     <div class="section-header-row threads-hdr">
       <span class="section-label">
@@ -438,11 +552,20 @@
 
             {#if tBusy}
               <span
-                class="thread-working-dot"
+                class="thread-working-indicator"
                 title={tWorking.length > 0
                   ? `Working: ${tWorking.map((b) => b.name).join(', ')}`
                   : 'Working…'}
-              ></span>
+              >
+                <TypingDots size={4} color="#f59e0b" />
+              </span>
+            {:else if (thread.open_decision_count ?? 0) > 0}
+              <span
+                class="thread-decision-dot"
+                title="{thread.open_decision_count} open decision(s)"
+              >
+                <AlertTriangle size={11} />
+              </span>
             {/if}
 
             {#if thread.status === 'resolved'}
@@ -510,6 +633,54 @@
             <div class="thread-preview">
               {thread.last_message_preview || thread.title}
             </div>
+          {/if}
+        </div>
+      {/each}
+    {/if}
+
+    <!-- Thread Agents Section (contextual to active thread) -->
+    {#if store.activeThread && store.activeThread.participants.length > 0}
+      {@const activeThread = store.activeThread}
+      <div class="section-header-row thread-agents-hdr">
+        <span class="section-label">Thread Agents</span>
+        <span class="section-count-badge">{activeThread.participants.length}</span>
+      </div>
+
+      {#each activeThread.participants as p (p.bot_id)}
+        {@const botWorkCtx = store.getBotWorkingContext(p.bot_id)}
+        {@const latestTask = store.globalAgentTasks.find(
+          (t) => t.bot_id === p.bot_id && t.thread_id === activeThread.id
+        )}
+        <div
+          class="thread-agent-row"
+          class:working={botWorkCtx !== null}
+          class:hovered={hoveredAgentId === p.bot_id}
+          role="button"
+          tabindex="0"
+          onclick={() => store.openAllAgents(p.bot_id)}
+          onkeydown={(e) => e.key === 'Enter' && store.openAllAgents(p.bot_id)}
+          onmouseenter={(e) => openAgentHover(p.bot_id, e.currentTarget as HTMLElement)}
+          onmouseleave={scheduleCloseHover}
+          onfocus={(e) => openAgentHover(p.bot_id, e.currentTarget as HTMLElement)}
+          onblur={scheduleCloseHover}
+        >
+          <BotAvatar
+            shape={p.shape}
+            color={p.color}
+            size={20}
+            animate={botWorkCtx ? 'think' : 'none'}
+          />
+          <span class="ta-name">{p.name}</span>
+          {#if botWorkCtx}
+            <span class="ta-state is-working">
+              <TypingDots size={4} color="#f59e0b" />
+            </span>
+          {:else if latestTask?.status === 'blocked'}
+            <span class="ta-state is-blocked" title="Needs decision">
+              <AlertTriangle size={11} />
+            </span>
+          {:else}
+            <span class="ta-state is-idle">idle</span>
           {/if}
         </div>
       {/each}
@@ -1262,6 +1433,116 @@
   </div>
 {/snippet}
 
+{#if hoveredAgentId}
+  {@const hoverBot = store.bots.find((b) => b.id === hoveredAgentId) ?? null}
+  {#if hoverBot}
+    {@const hoverWorkCtx = store.getBotWorkingContext(hoverBot.id)}
+    {@const activeThreadTasks = store.activeThread
+      ? store.globalAgentTasks.filter(
+          (t) => t.bot_id === hoverBot.id && t.thread_id === store.activeThread?.id
+        )
+      : []}
+    {@const hoverTasks = (activeThreadTasks.length > 0
+      ? activeThreadTasks
+      : store.globalAgentTasks.filter((t) => t.bot_id === hoverBot.id)
+    ).slice(0, 4)}
+    <div
+      class="agent-hover-card"
+      role="dialog"
+      aria-label="{hoverBot.name} tasks"
+      tabindex="-1"
+      style:top="{hoverPos.top}px"
+      style:left="{hoverPos.left}px"
+      onmouseenter={cancelCloseHover}
+      onmouseleave={scheduleCloseHover}
+    >
+      <div class="ahc-head">
+        <BotAvatar
+          shape={hoverBot.shape}
+          color={hoverBot.color}
+          size={28}
+          animate={hoverWorkCtx ? 'think' : 'none'}
+        />
+        <div class="ahc-title-col">
+          <div class="ahc-name-row">
+            <span class="ahc-name">{hoverBot.name}</span>
+            {#if hoverWorkCtx}
+              <span class="ahc-status is-working">
+                <TypingDots size={4} color="#f59e0b" />
+                <span>Working</span>
+              </span>
+            {:else}
+              <span class="ahc-status is-idle">Idle</span>
+            {/if}
+          </div>
+          <span class="ahc-role">{hoverBot.role === 'chief_of_staff' ? 'Chief of Staff' : 'Specialist'}</span>
+        </div>
+      </div>
+
+      {#if hoverWorkCtx}
+        <div class="ahc-live-box">
+          <span class="ahc-live-label">Current focus</span>
+          <span class="ahc-live-text">{hoverWorkCtx.activity || hoverWorkCtx.label}</span>
+        </div>
+      {/if}
+
+      <div class="ahc-tasks">
+        <div class="ahc-tasks-hdr">Recent Tasks</div>
+        {#if hoverTasks.length === 0}
+          <div class="ahc-empty">No recent tasks recorded in this thread yet.</div>
+        {:else}
+          {#each hoverTasks as task (task.id)}
+            <div class="ahc-task-row">
+              <span class="ahc-task-ico is-{task.status}">
+                {#if task.status === 'working'}
+                  <TypingDots size={3} color="#f59e0b" />
+                {:else if task.status === 'blocked'}
+                  <AlertTriangle size={12} />
+                {:else if task.status === 'done'}
+                  <CheckCircle2 size={12} />
+                {:else}
+                  <Circle size={11} />
+                {/if}
+              </span>
+              <div class="ahc-task-body">
+                <div class="ahc-task-title">{task.title}</div>
+                <div class="ahc-task-meta">#{task.thread_slug} · {task.status}</div>
+              </div>
+            </div>
+          {/each}
+        {/if}
+      </div>
+
+      <div class="ahc-footer">
+        <button
+          type="button"
+          class="ahc-btn"
+          onclick={() => {
+            const id = hoverBot.id;
+            hoveredAgentId = null;
+            store.openAllAgents(id);
+          }}
+        >
+          <span>All Agents</span>
+          <ArrowRight size={12} />
+        </button>
+        <button
+          type="button"
+          class="ahc-btn is-settings"
+          onclick={() => {
+            const id = hoverBot.id;
+            hoveredAgentId = null;
+            store.openBotSettingsFrom(id, store.activeView === 'thread' ? 'thread' : 'bot');
+          }}
+        >
+          <Settings size={12} />
+          <span>Settings</span>
+        </button>
+      </div>
+    </div>
+  {/if}
+{/if}
+
 <style>
   .sidebar {
     width: 279px;
@@ -1277,32 +1558,66 @@
 
   .sidebar-header {
     height: 54px;
-    padding: 0 12px 0 78px;
+    padding: 0 10px 0 72px;
     display: flex;
     align-items: center;
-    justify-content: flex-end;
+    justify-content: space-between;
+    gap: 6px;
     -webkit-app-region: drag;
     flex-shrink: 0;
+  }
+
+  .history-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    -webkit-app-region: no-drag;
+    flex-shrink: 0;
+  }
+
+  .hist-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .hist-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: var(--border-subtle);
+    color: var(--text-strong);
+  }
+
+  .hist-btn:disabled {
+    opacity: 0.3;
+    cursor: default;
   }
 
   .header-actions {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     -webkit-app-region: no-drag;
   }
 
   .quick-task-btn {
-    height: 34px;
-    padding: 0 11px;
+    height: 28px;
+    padding: 0 9px;
     border-radius: 999px;
     background: rgba(99, 102, 241, 0.14);
     border: 1px solid rgba(129, 140, 248, 0.28);
     color: #c7d2fe;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    font-size: 12px;
+    gap: 4px;
+    font-size: 11px;
     font-weight: 500;
     white-space: nowrap;
     transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
@@ -1332,8 +1647,8 @@
   }
 
   .icon-circle {
-    width: 36px;
-    height: 36px;
+    width: 28px;
+    height: 28px;
     border-radius: 50%;
     background: #1a1a1a;
     border: 1px solid rgba(255, 255, 255, 0.06);
@@ -2018,13 +2333,360 @@
     flex-shrink: 0;
   }
 
-  .thread-working-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: #f59e0b;
+  .thread-working-indicator {
+    display: inline-flex;
+    align-items: center;
     flex-shrink: 0;
-    animation: sidebar-work-pulse 1.3s ease-in-out infinite;
+  }
+
+  .thread-decision-dot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #f59e0b;
+    flex-shrink: 0;
+  }
+
+  .global-hdr {
+    padding-top: 2px;
+  }
+
+  .global-nav-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .global-nav-row:hover {
+    background: rgba(255, 255, 255, 0.045);
+  }
+
+  .global-nav-row.selected {
+    background: var(--bg-selected);
+    color: var(--text-strong);
+  }
+
+  .global-nav-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    color: var(--text-secondary);
+  }
+
+  .global-nav-ico.is-cards {
+    color: #f59e0b;
+  }
+
+  .global-nav-ico.is-agents {
+    color: var(--accent-color);
+  }
+
+  .global-nav-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .global-nav-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .global-count-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+
+  .global-count-pill.is-warn {
+    background: rgba(245, 158, 11, 0.18);
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    color: #f59e0b;
+  }
+
+  .global-done-ico {
+    display: inline-flex;
+    color: #22c55e;
+  }
+
+  .global-count-muted {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .thread-agents-hdr {
+    padding-top: 10px;
+  }
+
+  .section-count-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .thread-agent-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 10px;
+    border-radius: 9px;
+    cursor: pointer;
+    transition: background 0.12s ease;
+  }
+
+  .thread-agent-row:hover,
+  .thread-agent-row.hovered {
+    background: rgba(255, 255, 255, 0.055);
+  }
+
+  .ta-name {
+    flex: 1;
+    min-width: 0;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .thread-agent-row.working .ta-name {
+    color: var(--text-strong);
+  }
+
+  .ta-state {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .ta-state.is-blocked {
+    color: #f59e0b;
+  }
+
+  .agent-hover-card {
+    position: fixed;
+    z-index: 95;
+    width: 296px;
+    border-radius: 13px;
+    background: var(--bg-elevated, #1c1d22);
+    border: 1px solid var(--border-medium);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.48);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .ahc-head {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+
+  .ahc-title-col {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .ahc-name-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .ahc-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-strong);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ahc-role {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .ahc-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .ahc-status.is-working {
+    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+  }
+
+  .ahc-status.is-idle {
+    color: var(--text-muted);
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .ahc-live-box {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 7px 9px;
+    border-radius: 9px;
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.24);
+  }
+
+  .ahc-live-label {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #f59e0b;
+  }
+
+  .ahc-live-text {
+    font-size: 12px;
+    color: var(--text-primary);
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .ahc-tasks {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .ahc-tasks-hdr {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+
+  .ahc-empty {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    padding: 4px 0;
+  }
+
+  .ahc-task-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    padding: 4px 6px;
+    border-radius: 7px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .ahc-task-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-top: 2px;
+    flex-shrink: 0;
+    color: var(--text-muted);
+  }
+
+  .ahc-task-ico.is-blocked {
+    color: #f59e0b;
+  }
+
+  .ahc-task-ico.is-done {
+    color: #22c55e;
+  }
+
+  .ahc-task-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .ahc-task-title {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ahc-task-meta {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .ahc-footer {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .ahc-btn {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 5px 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-composer);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .ahc-btn:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
   }
 
   .mini-av.is-working {

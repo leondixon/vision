@@ -1,5 +1,7 @@
 import type {
+  ActionCardItem,
   ActiveRunSummary,
+  AgentTaskItem,
   AppSettings,
   Artifact,
   Attachment,
@@ -515,6 +517,8 @@ export const api = {
       since ? `/api/events/updates?since=${encodeURIComponent(since)}` : '/api/events/updates'
     ),
   listActiveRuns: () => jsonFetch<ActiveRunSummary[]>('/api/runs/active'),
+  listActionCards: () => jsonFetch<ActionCardItem[]>('/api/action-cards'),
+  listAgentTasks: () => jsonFetch<AgentTaskItem[]>('/api/agents/tasks'),
   stopThreadRun: (threadId: string) =>
     jsonFetch<{ stopped: boolean }>(`/api/threads/${threadId}/stop`, { method: 'POST' }),
   stopBotRun: (botId: string) =>

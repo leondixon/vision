@@ -25,18 +25,23 @@
     Square,
     GitBranch,
     ChevronDown,
+    ChevronRight,
     MessageSquare,
+    MessagesSquare,
+    AlertTriangle,
     Folder,
     Globe
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
+  import TypingDots from './TypingDots.svelte';
   import ThreadComposer from './ThreadComposer.svelte';
   import SideThreadPane from './SideThreadPane.svelte';
+  import CardFocusView from './CardFocusView.svelte';
+  import AgentsChatView from './AgentsChatView.svelte';
   import MessageSummaryCard from './MessageSummaryCard.svelte';
   import HandoffCard from './HandoffCard.svelte';
   import StatusUpdateCard from './StatusUpdateCard.svelte';
   import DecisionNeededCard from './DecisionNeededCard.svelte';
-  import DecisionsPanel from './DecisionsPanel.svelte';
   import ArtifactCard from './ArtifactCard.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
@@ -59,8 +64,6 @@
   let newSideTopic = $state('');
   let creatingSideBusy = $state(false);
   let expandedMsgIds = $state<Record<string, boolean>>({});
-  let decisionsPanelOpen = $state(false);
-  let decisionsPanelDismissed = $state(false);
   let msgMenu = $state<{ msg: ThreadMessage; x: number; y: number } | null>(null);
   let topicDraft = $state('');
   let editingTopic = $state(false);
@@ -107,21 +110,25 @@
     store.projects.filter((p) => !attachedProjectIds.has(p.id))
   );
 
-  const openDecisionsCount = $derived(
-    store.threadDecisions.filter((d) => d.status !== 'resolved').length
+  const openDecisions = $derived(
+    store.threadDecisions.filter((d) => d.status !== 'resolved')
   );
+  const openDecisionsCount = $derived(openDecisions.length);
   const resolvedDecisionsCount = $derived(
     store.threadDecisions.filter((d) => d.status === 'resolved').length
   );
-  const showDecisionsPanel = $derived(
-    (store.threadDecisions.length > 0 && !decisionsPanelDismissed) || decisionsPanelOpen
+  const agentsChatterCount = $derived(
+    store.threadMessages.filter((m) => {
+      const k = m.metadata?.kind;
+      return k === 'agent_chatter' || k === 'handoff_pickup' || k === 'handoff_response';
+    }).length
   );
 
-  // Defensively filter out any legacy raw bot-to-bot chatter from the main thread stream
+  // Filter out agent-to-agent chatter from the main thread stream (shown in Agents Chat)
   const visibleMessages = $derived(
     store.threadMessages.filter((msg) => {
       const kind = msg.metadata?.kind;
-      if (kind === 'handoff_response') return false;
+      if (kind === 'handoff_response' || kind === 'agent_chatter') return false;
       return true;
     })
   );
@@ -151,8 +158,6 @@
       sideThreadsOpen = false;
       creatingSideThread = false;
       expandedMsgIds = {};
-      decisionsPanelOpen = false;
-      decisionsPanelDismissed = false;
       if (scrollEl && !store.highlightMessageId) {
         requestAnimationFrame(() => {
           if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -280,15 +285,51 @@
     expandedMsgIds = { ...expandedMsgIds, [msgId]: !expandedMsgIds[msgId] };
   }
 
-  function toggleDecisionsPanel() {
-    if (showDecisionsPanel) {
-      decisionsPanelOpen = false;
-      if (store.threadDecisions.length > 0) {
-        decisionsPanelDismissed = true;
-      }
+  function openFirstDecisionCard() {
+    if (!thread) return;
+    const first = openDecisions[0] ?? store.threadDecisions[0];
+    if (first) {
+      store.openCardFocus({
+        kind: 'decision',
+        id: first.id,
+        threadId: thread.id,
+        scope: 'thread',
+        returnView: 'thread',
+        navMode: 'actions'
+      });
+      return;
+    }
+    const firstCard = visibleMessages.find((m) => {
+      const k = m.metadata?.kind;
+      return k === 'status_update' || k === 'handoff_pickup' || k === 'decision_needed';
+    });
+    if (firstCard) {
+      openMessageCard(firstCard);
+    }
+  }
+
+  function openMessageCard(msg: ThreadMessage) {
+    if (!thread) return;
+    const decId = msg.metadata?.decision_id;
+    if (decId) {
+      store.openCardFocus({
+        kind: 'decision',
+        id: decId,
+        threadId: thread.id,
+        scope: 'thread',
+        returnView: 'thread',
+        navMode: 'all'
+      });
     } else {
-      decisionsPanelDismissed = false;
-      decisionsPanelOpen = true;
+      store.openCardFocus({
+        kind: 'message',
+        id: msg.id,
+        threadId: thread.id,
+        scope: 'thread',
+        returnView: 'thread',
+        navMode: 'all',
+        sideThreadId: msg.side_thread_id ?? null
+      });
     }
   }
 
@@ -412,7 +453,11 @@
 />
 
 <section class="thread-shell">
-  {#if thread}
+  {#if thread && store.threadSubView === 'card_focus' && store.cardFocus}
+    <CardFocusView />
+  {:else if thread && store.threadSubView === 'agents_chat'}
+    <AgentsChatView />
+  {:else if thread}
     <div
       class="thread-main"
       role="region"
@@ -766,37 +811,66 @@
             {/if}
           </div>
 
+          {#if store.threadDecisions.length > 0}
+            <button
+              class="hdr-btn decisions-hdr-pill"
+              class:has-open={openDecisionsCount > 0}
+              class:all-done={openDecisionsCount === 0 && resolvedDecisionsCount > 0}
+              onclick={openFirstDecisionCard}
+              title={openDecisionsCount > 0
+                ? 'Review open decisions in Card View'
+                : 'View resolved decisions in Card View'}
+            >
+              {#if openDecisionsCount > 0}
+                <AlertTriangle size={13} color="#f59e0b" />
+                <span>Needs input</span>
+                <span class="dec-pill-count">{openDecisionsCount}</span>
+              {:else}
+                <CheckCircle2 size={13} color="#22c55e" />
+                <span>All resolved</span>
+                <span class="dec-pill-count">{resolvedDecisionsCount}</span>
+              {/if}
+              <ChevronRight size={12} />
+            </button>
+          {/if}
+
           <button
-            class="hdr-btn decisions-hdr-pill"
-            class:active={showDecisionsPanel}
-            class:has-open={openDecisionsCount > 0}
-            class:all-done={openDecisionsCount === 0 && resolvedDecisionsCount > 0}
-            onclick={toggleDecisionsPanel}
-            title="Toggle decisions breakdown"
+            type="button"
+            class="hdr-btn agents-hdr-pill"
+            class:is-working={isStreaming || workingBots.length > 0}
+            onclick={() => store.openAgentsChat(thread.id)}
+            title="Inspect behind-the-scenes agent messages and handoffs"
           >
-            {#if openDecisionsCount > 0}
-              <CircleDot size={13} color="#f59e0b" />
-            {:else if resolvedDecisionsCount > 0}
-              <CheckCircle2 size={13} color="#22c55e" />
-            {:else}
-              <CircleDot size={13} />
+            <MessagesSquare size={13} />
+            <span>Agents Chat</span>
+            {#if isStreaming || workingBots.length > 0}
+              <TypingDots size={4} color="#f59e0b" />
             {/if}
-            <span>Decisions</span>
-            {#if store.threadDecisions.length > 0}
-              <span class="dec-pill-count">
-                {openDecisionsCount > 0 ? openDecisionsCount : resolvedDecisionsCount}
-              </span>
+            {#if agentsChatterCount > 0}
+              <span class="ahp-count">{agentsChatterCount}</span>
             {/if}
           </button>
 
+          {#if isStreaming}
+            <button
+              type="button"
+              class="stop-stream-pill"
+              onclick={() => store.stopStreaming(thread.id)}
+              title="Stop generating"
+            >
+              <Square size={10} fill="currentColor" />
+              <span>Stop</span>
+            </button>
+          {/if}
+
           <button
-            class="hdr-btn"
+            class="hdr-icon-btn"
             disabled={store.summarizingThread}
             onclick={() => store.summarizeActiveThread()}
-            title="Ask Chief of Staff to summarize this thread"
+            title={store.summarizingThread ? 'Summarizing…' : 'Ask Chief of Staff to summarize this thread'}
+            aria-label="Summarize thread"
           >
-            <Sparkles size={14} />
-            <span>{store.summarizingThread ? 'Summarizing…' : 'Summarize'}</span>
+            <Sparkles size={15} />
           </button>
 
           <button
@@ -826,28 +900,6 @@
           </button>
         </div>
       </header>
-
-      {#if showDecisionsPanel}
-        <div class="decisions-pin-wrap">
-          <DecisionsPanel
-            decisions={store.threadDecisions}
-            mode="main"
-            activeDecisionId={store.activeDecisionId}
-            onSelectDecision={(d) => store.openDecisionSubChat(d.id)}
-            onCreateDecision={async (title, summary) => {
-              await store.createDecision(title, summary);
-              decisionsPanelDismissed = false;
-            }}
-            onToggleResolve={(d) => {
-              if (d.status === 'resolved') {
-                store.reopenDecision(d.id);
-              } else {
-                store.resolveDecision(d.id, d.resolution || 'Resolved');
-              }
-            }}
-          />
-        </div>
-      {/if}
 
       <!-- Slack-style Left-Aligned Message Stream -->
       <div class="thread-scroll" bind:this={scrollEl} onscroll={handleScroll}>
@@ -882,6 +934,8 @@
                   timestamp={formatClockTime(msg.created_at)}
                   status={msg.metadata.status}
                   summary={msg.metadata.summary || msg.content}
+                  replyCount={msg.side_thread_reply_count ?? 0}
+                  onOpenCard={() => openMessageCard(msg)}
                 />
                 {#if (msg.artifacts?.length ?? 0) > 0}
                   <div class="artifacts-wrap">
@@ -892,6 +946,9 @@
                 {/if}
               </div>
             {:else if msg.metadata?.kind === 'decision_needed'}
+              {@const liveDecision = store.threadDecisions.find(
+                (d) => d.id === msg.metadata?.decision_id
+              ) ?? null}
               <div
                 class="system-card-row"
                 class:msg-highlight={store.highlightMessageId === msg.id}
@@ -904,11 +961,9 @@
                   senderShape={msg.sender_shape}
                   senderColor={msg.sender_color}
                   timestamp={formatClockTime(msg.created_at)}
-                  liveDecision={store.threadDecisions.find(
-                    (d) => d.id === msg.metadata?.decision_id
-                  ) ?? null}
-                  onDiscuss={(id) => store.openDecisionSubChat(id)}
-                  onResolve={(id, res) => store.resolveDecision(id, res)}
+                  {liveDecision}
+                  replyCount={liveDecision?.message_count ?? msg.side_thread_reply_count ?? 0}
+                  onOpenCard={() => openMessageCard(msg)}
                 />
                 {#if (msg.artifacts?.length ?? 0) > 0}
                   <div class="artifacts-wrap">
@@ -927,6 +982,7 @@
                 <HandoffCard
                   metadata={msg.metadata}
                   fallbackText={msg.content}
+                  onOpenSideThread={() => openMessageCard(msg)}
                 />
                 {#if (msg.artifacts?.length ?? 0) > 0}
                   <div class="artifacts-wrap">
@@ -960,10 +1016,10 @@
                       <button
                         type="button"
                         class="drc-btn"
-                        onclick={() => store.openDecisionSubChat(msg.metadata!.decision_id)}
+                        onclick={() => openMessageCard(msg)}
                       >
                         <MessageSquare size={12} />
-                        <span>View sub-chat</span>
+                        <span>View card</span>
                       </button>
                     </div>
                   {/if}
@@ -1067,7 +1123,7 @@
                         metadata={msg.metadata}
                         fallbackText={msg.content}
                         onJumpToSource={jumpToLocalMessage}
-                        onOpenSideThread={() => store.openSideThreadForMessage(msg)}
+                        onOpenSideThread={() => openMessageCard(msg)}
                       />
                     </div>
                   {:else if msg.metadata?.kind === 'decision_resolved'}
@@ -1090,10 +1146,10 @@
                             <button
                               type="button"
                               class="drc-btn"
-                              onclick={() => store.openDecisionSubChat(msg.metadata!.decision_id)}
+                              onclick={() => openMessageCard(msg)}
                             >
                               <MessageSquare size={12} />
-                              <span>View sub-chat</span>
+                              <span>View card</span>
                             </button>
                           </div>
                         {/if}
@@ -1111,7 +1167,7 @@
                         openDecisionCount={openDec}
                         resolvedDecisionCount={Math.max(0, totalDec - openDec)}
                         hasSideThread={Boolean(msg.side_thread_id)}
-                        onOpenSideThread={() => store.openSideThreadForMessage(msg)}
+                        onOpenSideThread={() => openMessageCard(msg)}
                         onToggleExpand={() => toggleExpandMsg(msg.id)}
                       />
                       {#if expanded}
@@ -1263,6 +1319,30 @@
               </div>
             {/if}
           {/each}
+
+          {#if isStreaming || workingBots.length > 0}
+            <div class="live-typing-row" role="status" aria-live="polite">
+              {#if workingBots.length > 0}
+                <div class="ltr-avatars">
+                  {#each workingBots.slice(0, 3) as wb (wb.id)}
+                    <BotAvatar shape={wb.shape} color={wb.color} size={20} animate="think" />
+                  {/each}
+                </div>
+                <span class="ltr-names">{workingBots.map((b) => b.name).join(', ')}</span>
+                <TypingDots size={4.5} color="#f59e0b" />
+                {#if workingBots.length === 1 && workingBots[0].activity}
+                  <span class="ltr-activity">{workingBots[0].activity}</span>
+                {:else}
+                  <span class="ltr-activity">
+                    {workingBots.length > 1 ? 'working together…' : 'working…'}
+                  </span>
+                {/if}
+              {:else}
+                <TypingDots size={4.5} color="#f59e0b" />
+                <span class="ltr-activity">Thinking…</span>
+              {/if}
+            </div>
+          {/if}
         </div>
       </div>
 
@@ -1278,58 +1358,12 @@
         </button>
       {/if}
 
-      <!-- Pinned Live Working Bots Bar (stays visible even when scrolled up) -->
-      {#if isStreaming || workingBots.length > 0}
-        <div class="working-banner" role="status" aria-live="polite">
-          <div class="working-banner-left">
-            <span class="working-banner-status">
-              <span class="working-dot" aria-hidden="true"></span>
-              <span>
-                {#if workingBots.length > 1}
-                  {workingBots.length} working
-                {:else}
-                  Working
-                {/if}
-              </span>
-            </span>
-
-            {#if workingBots.length > 0}
-              <div class="working-chips">
-                {#each workingBots as wb (wb.id)}
-                  <span
-                    class="working-bot-chip"
-                    title={wb.activity ? `${wb.name}: ${wb.activity}` : `${wb.name} is working`}
-                  >
-                    <BotAvatar shape={wb.shape} color={wb.color} size={18} animate="think" />
-                    <span class="wbc-name">{wb.name}</span>
-                    {#if wb.activity && workingBots.length <= 2}
-                      <span class="wbc-activity">{wb.activity}</span>
-                    {/if}
-                  </span>
-                {/each}
-              </div>
-            {:else}
-              <span class="working-starting-label">Starting…</span>
-            {/if}
-          </div>
-
-          <button
-            class="stop-stream-pill"
-            onclick={() => store.stopStreaming(thread.id)}
-            title="Stop generating"
-          >
-            <Square size={10} fill="currentColor" />
-            <span>Stop</span>
-          </button>
-        </div>
-      {/if}
-
       <!-- Bottom Thread Composer -->
       <ThreadComposer />
     </div>
 
-    <!-- Side Thread / Decision Sub-Chat Split Pane -->
-    {#if store.activeSideThread || store.activeDecisionThread}
+    <!-- Legacy Side Thread / Decision Sub-Chat Split Pane -->
+    {#if store.threadSubView === 'chat' && (store.activeSideThread || store.activeDecisionThread)}
       <SideThreadPane />
     {/if}
 
@@ -3127,13 +3161,7 @@
     border-color: rgba(16, 185, 129, 0.45);
   }
 
-  /* Decisions Header Pill & Pinned Panel */
-  .decisions-hdr-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent-color);
-  }
-
+  /* Decisions & Agents Header Pills */
   .decisions-hdr-pill.has-open {
     border-color: rgba(245, 158, 11, 0.35);
   }
@@ -3156,11 +3184,28 @@
     font-weight: 600;
   }
 
-  .decisions-pin-wrap {
-    padding: 10px 20px 6px;
-    border-bottom: 1px solid var(--border-subtle);
-    background: var(--bg-chat);
-    flex-shrink: 0;
+  .agents-hdr-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .agents-hdr-pill.is-working {
+    border-color: rgba(245, 158, 11, 0.34);
+  }
+
+  .ahp-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-strong);
+    font-size: 11px;
+    font-weight: 600;
   }
 
   .card-msg-wrap {
@@ -3269,77 +3314,38 @@
     filter: brightness(1.06);
   }
 
-  .working-banner {
+  .live-typing-row {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 8px 18px;
+    gap: 8px;
+    padding: 8px 12px;
+    margin-top: 4px;
+    border-radius: 10px;
     background: var(--bg-surface);
-    border-top: 1px solid rgba(245, 158, 11, 0.28);
+    border: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .ltr-avatars {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
     flex-shrink: 0;
   }
 
-  .working-banner-left {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-    flex: 1;
-    flex-wrap: wrap;
-  }
-
-  .working-banner-status {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11.5px;
-    font-weight: 600;
-    color: #f59e0b;
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-
-  .working-chips {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-
-  .working-bot-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 3px 9px 3px 5px;
-    border-radius: 999px;
-    background: var(--bg-composer);
-    border: 1px solid rgba(245, 158, 11, 0.3);
-    max-width: 340px;
-    min-width: 0;
-  }
-
-  .wbc-name {
-    font-size: 12px;
+  .ltr-names {
     font-weight: 600;
     color: var(--text-strong);
     white-space: nowrap;
-    flex-shrink: 0;
   }
 
-  .wbc-activity {
-    font-size: 11.5px;
+  .ltr-activity {
     color: var(--text-secondary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     min-width: 0;
-  }
-
-  .working-starting-label {
-    font-size: 12px;
-    color: var(--text-secondary);
   }
 
   .working-dot {

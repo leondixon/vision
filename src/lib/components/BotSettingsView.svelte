@@ -20,7 +20,8 @@
     RefreshCw,
     Eraser,
     FileText,
-    Sparkles
+    Sparkles,
+    ArrowLeft
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import SharePopover from './SharePopover.svelte';
@@ -359,6 +360,21 @@
   <section class="settings-view">
     <!-- Blurred pastel gradient banner tinted to bot color -->
     <div class="banner" style:background={swatch.bannerGradient}>
+      {#if store.botSettingsReturnView === 'all_agents' || store.botSettingsReturnView === 'thread'}
+        <button
+          type="button"
+          class="banner-pill banner-back"
+          title="Go back"
+          onclick={() => store.closeBotSettings()}
+        >
+          <ArrowLeft size={14} />
+          <span>
+            {store.botSettingsReturnView === 'all_agents'
+              ? 'Back to All Agents'
+              : 'Back to thread'}
+          </span>
+        </button>
+      {/if}
       <div class="banner-controls">
         <div class="private-anchor">
           <button
@@ -383,7 +399,7 @@
         <button
           class="banner-close"
           title="Back to chat"
-          onclick={() => (store.botSettingsOpen = false)}
+          onclick={() => store.closeBotSettings()}
         >
           <X size={16} />
         </button>
@@ -1084,6 +1100,21 @@
     align-items: center;
     gap: 8px;
     -webkit-app-region: no-drag;
+  }
+
+  .banner-back {
+    position: absolute;
+    top: 12px;
+    left: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    cursor: pointer;
+    -webkit-app-region: no-drag;
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+
+  .banner-back:hover {
+    background: rgba(24, 24, 26, 0.94);
+    border-color: rgba(255, 255, 255, 0.28);
   }
 
   .private-anchor {

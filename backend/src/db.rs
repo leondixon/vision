@@ -6161,6 +6161,417 @@ impl Database {
         conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
             .map_err(|e| format!("wal_checkpoint_passive: {e}"))
     }
+
+    // ========================================================================
+    // Global Action Cards & Agent Tasks Queries
+    // ========================================================================
+
+    pub fn list_global_action_cards(&self, limit: usize) -> Result<Vec<ActionCardItem>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut cards = Vec::new();
+        let cap = limit.max(1) as i64;
+
+        // 1. Decisions across all non-archived top-level threads (open first, then recent resolved)
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT d.id, d.thread_id, t.slug, t.title, d.source_message_id, d.sub_thread_id,
+                            d.side_thread_id, d.title, d.summary, d.status, d.resolution,
+                            d.created_at, d.updated_at,
+                            COALESCE(
+                                src.sender_bot_id,
+                                (SELECT tp.bot_id FROM thread_participants tp WHERE tp.thread_id = t.id ORDER BY tp.is_lead DESC, tp.joined_at ASC LIMIT 1)
+                            ) AS sender_bot_id,
+                            COALESCE(
+                                src.sender_name,
+                                (SELECT b.name FROM thread_participants tp JOIN bots b ON b.id = tp.bot_id WHERE tp.thread_id = t.id ORDER BY tp.is_lead DESC, tp.joined_at ASC LIMIT 1),
+                                'Tech Lead'
+                            ) AS sender_name,
+                            COALESCE(
+                                src.sender_shape,
+                                (SELECT b.shape FROM thread_participants tp JOIN bots b ON b.id = tp.bot_id WHERE tp.thread_id = t.id ORDER BY tp.is_lead DESC, tp.joined_at ASC LIMIT 1)
+                            ) AS sender_shape,
+                            COALESCE(
+                                src.sender_color,
+                                (SELECT b.color FROM thread_participants tp JOIN bots b ON b.id = tp.bot_id WHERE tp.thread_id = t.id ORDER BY tp.is_lead DESC, tp.joined_at ASC LIMIT 1)
+                            ) AS sender_color,
+                            CASE
+                                WHEN d.sub_thread_id IS NOT NULL THEN
+                                    (SELECT COUNT(*) FROM thread_messages sm WHERE sm.thread_id = d.sub_thread_id AND sm.sender_type != 'system')
+                                ELSE 0
+                            END AS reply_count
+                     FROM thread_decisions d
+                     JOIN threads t ON t.id = d.thread_id
+                     LEFT JOIN thread_messages src ON src.id = d.source_message_id
+                     WHERE t.parent_thread_id IS NULL AND t.status != 'archived'
+                     ORDER BY CASE WHEN d.status = 'open' THEN 0 ELSE 1 END ASC, d.updated_at DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| format!("list_global_action_cards decisions: {e}"))?;
+
+            let rows = stmt
+                .query_map(params![cap], |r| {
+                    let dec_id: String = r.get(0)?;
+                    let status: String = r.get(9)?;
+                    Ok(ActionCardItem {
+                        id: format!("dec:{dec_id}"),
+                        kind: "decision".to_string(),
+                        thread_id: r.get(1)?,
+                        thread_slug: r.get(2)?,
+                        thread_title: r.get(3)?,
+                        decision_id: Some(dec_id),
+                        message_id: r.get(4)?,
+                        sub_thread_id: r.get(5)?,
+                        side_thread_id: r.get(6)?,
+                        title: r.get(7)?,
+                        content: r.get(8)?,
+                        resolved: status == "resolved",
+                        status,
+                        resolution: r.get(10)?,
+                        created_at: r.get(11)?,
+                        updated_at: r.get(12)?,
+                        sender_bot_id: r.get(13)?,
+                        sender_name: r.get(14)?,
+                        sender_shape: r.get(15)?,
+                        sender_color: r.get(16)?,
+                        reply_count: r.get(17)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                cards.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+
+        // 2. Recent status updates and summaries across non-archived top-level threads
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT m.id, m.thread_id, t.slug, t.title, m.sender_bot_id, m.sender_name,
+                            m.sender_shape, m.sender_color, m.content, m.metadata_json, m.created_at,
+                            (SELECT st.id FROM threads st WHERE st.parent_message_id = m.id AND st.decision_id IS NULL LIMIT 1) AS side_thread_id,
+                            (SELECT COUNT(*) FROM thread_messages sm JOIN threads st2 ON st2.id = sm.thread_id
+                             WHERE st2.parent_message_id = m.id AND st2.decision_id IS NULL AND sm.sender_type != 'system') AS reply_count
+                     FROM thread_messages m
+                     JOIN threads t ON t.id = m.thread_id
+                     WHERE t.parent_thread_id IS NULL
+                       AND t.status != 'archived'
+                       AND m.metadata_json IS NOT NULL
+                     ORDER BY m.created_at DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| format!("list_global_action_cards messages: {e}"))?;
+
+            let rows = stmt
+                .query_map(params![cap * 2], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, String>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, i64>(12)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+
+            let mut count = 0usize;
+            for row in rows {
+                if count >= limit {
+                    break;
+                }
+                let (
+                    msg_id,
+                    thread_id,
+                    thread_slug,
+                    thread_title,
+                    sender_bot_id,
+                    sender_name,
+                    sender_shape,
+                    sender_color,
+                    content,
+                    meta_raw,
+                    created_at,
+                    side_thread_id,
+                    reply_count,
+                ) = row.map_err(|e| e.to_string())?;
+                let meta: serde_json::Value = meta_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                let kind_str = meta
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if kind_str != "status_update" && kind_str != "summary" {
+                    continue;
+                }
+                let card_kind = if kind_str == "summary" {
+                    "outcome".to_string()
+                } else {
+                    "status".to_string()
+                };
+                let title = meta
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        if card_kind == "outcome" {
+                            format!("{} summary", sender_name)
+                        } else {
+                            format!("{} update", sender_name)
+                        }
+                    });
+                let body = meta
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(content.trim())
+                    .to_string();
+                let status = meta
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("completed")
+                    .to_string();
+
+                cards.push(ActionCardItem {
+                    id: format!("msg:{msg_id}"),
+                    kind: card_kind,
+                    thread_id,
+                    thread_slug,
+                    thread_title,
+                    decision_id: None,
+                    message_id: Some(msg_id),
+                    sub_thread_id: None,
+                    side_thread_id,
+                    title,
+                    content: body,
+                    status,
+                    resolved: false,
+                    resolution: String::new(),
+                    reply_count,
+                    sender_bot_id,
+                    sender_name,
+                    sender_shape,
+                    sender_color,
+                    created_at: created_at.clone(),
+                    updated_at: created_at,
+                });
+                count += 1;
+            }
+        }
+
+        Ok(cards)
+    }
+
+    pub fn list_global_agent_tasks(&self, limit: usize) -> Result<Vec<AgentTaskItem>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.id, m.sender_bot_id, m.thread_id, t.slug, t.title, m.content,
+                        m.metadata_json, m.created_at
+                 FROM thread_messages m
+                 JOIN threads t ON t.id = m.thread_id
+                 WHERE t.parent_thread_id IS NULL
+                   AND t.status != 'archived'
+                   AND m.sender_bot_id IS NOT NULL
+                   AND m.metadata_json IS NOT NULL
+                 ORDER BY m.created_at DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("list_global_agent_tasks: {e}"))?;
+
+        let cap = (limit.max(1) * 2) as i64;
+        let raw_rows = stmt
+            .query_map(params![cap], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        // Build lookup for live decision statuses
+        let mut dec_status_map = std::collections::HashMap::<String, String>::new();
+        {
+            let mut dec_stmt = conn
+                .prepare("SELECT id, status FROM thread_decisions")
+                .map_err(|e| e.to_string())?;
+            let dec_rows = dec_stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            for dr in dec_rows {
+                if let Ok((did, st)) = dr {
+                    dec_status_map.insert(did, st);
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for row in raw_rows {
+            if out.len() >= limit {
+                break;
+            }
+            let (msg_id, bot_id, thread_id, thread_slug, thread_title, content, meta_raw, created_at) =
+                row.map_err(|e| e.to_string())?;
+            let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_raw) else {
+                continue;
+            };
+            let kind = meta.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "handoff_pickup" => {
+                    let raw_status = meta
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("completed");
+                    let status = match raw_status {
+                        "in_progress" => "in_progress",
+                        "blocked" => "needs_input",
+                        "failed" | "cancelled" => "failed",
+                        _ => "done",
+                    }
+                    .to_string();
+                    let task_summary = meta
+                        .get("task_summary")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(content.trim())
+                        .to_string();
+                    let outcome = meta
+                        .get("outcome_summary")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let summary = if status != "in_progress" {
+                        outcome.clone().unwrap_or_else(|| task_summary.clone())
+                    } else {
+                        task_summary.clone()
+                    };
+                    let detail = outcome.unwrap_or_else(|| content.trim().to_string());
+                    out.push(AgentTaskItem {
+                        id: format!("task:{msg_id}"),
+                        bot_id,
+                        thread_id,
+                        thread_slug,
+                        thread_title,
+                        status,
+                        title: task_summary,
+                        summary,
+                        detail,
+                        decision_id: None,
+                        message_id: Some(msg_id),
+                        created_at,
+                    });
+                }
+                "decision_needed" => {
+                    let dec_id = meta
+                        .get("decision_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let live_dec_status = dec_id
+                        .as_deref()
+                        .and_then(|id| dec_status_map.get(id))
+                        .map(String::as_str)
+                        .or_else(|| meta.get("status").and_then(|v| v.as_str()))
+                        .unwrap_or("open");
+                    let status = if live_dec_status == "resolved" {
+                        "done".to_string()
+                    } else {
+                        "needs_input".to_string()
+                    };
+                    let title = meta
+                        .get("decision_title")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(content.trim())
+                        .to_string();
+                    let summary = meta
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(content.trim())
+                        .to_string();
+                    out.push(AgentTaskItem {
+                        id: format!("task:{msg_id}"),
+                        bot_id,
+                        thread_id,
+                        thread_slug,
+                        thread_title,
+                        status,
+                        title,
+                        summary: summary.clone(),
+                        detail: summary,
+                        decision_id: dec_id,
+                        message_id: Some(msg_id),
+                        created_at,
+                    });
+                }
+                "status_update" => {
+                    let raw_status = meta
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("completed");
+                    let status = match raw_status {
+                        "in_progress" => "in_progress",
+                        "blocked" => "needs_input",
+                        "failed" => "failed",
+                        _ => "done",
+                    }
+                    .to_string();
+                    let summary = meta
+                        .get("summary")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(content.trim())
+                        .to_string();
+                    let title: String = if summary.chars().count() > 72 {
+                        let cut: String = summary.chars().take(71).collect();
+                        format!("{}…", cut.trim_end())
+                    } else {
+                        summary.clone()
+                    };
+                    out.push(AgentTaskItem {
+                        id: format!("task:{msg_id}"),
+                        bot_id,
+                        thread_id,
+                        thread_slug,
+                        thread_title,
+                        status,
+                        title,
+                        summary: summary.clone(),
+                        detail: summary,
+                        decision_id: None,
+                        message_id: Some(msg_id),
+                        created_at,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -7900,5 +8311,115 @@ mod tests {
         assert_eq!(db.delete_agent_runs_for_scope("bot", "bot-builder").unwrap(), 1);
         assert!(db.get_agent_run(&r2.id).unwrap().is_none());
         db.wal_checkpoint_passive().unwrap();
+    }
+
+    #[test]
+    fn test_list_global_action_cards_and_agent_tasks() {
+        let db = Database::open_in_memory().unwrap();
+        let thr = db
+            .create_thread(CreateThreadReq {
+                title: "Global Feed Check".into(),
+                slug: Some("global-feed-check".into()),
+                topic: None,
+                participant_ids: vec!["bot-tech-lead".into(), "bot-builder".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        let status_msg = db
+            .insert_thread_message(
+                &thr.id,
+                "bot",
+                Some("bot-tech-lead".into()),
+                "Tech Lead",
+                Some("hexagon".into()),
+                Some("#1884fc".into()),
+                None,
+                "Outlined plan and handed off.",
+                None,
+                vec![],
+                vec![],
+                Some(serde_json::json!({
+                    "kind": "status_update",
+                    "status": "completed",
+                    "summary": "Outlined plan and handed off."
+                })),
+                false,
+            )
+            .unwrap();
+
+        let _pickup = db
+            .insert_thread_message(
+                &thr.id,
+                "bot",
+                Some("bot-builder".into()),
+                "Builder",
+                Some("square".into()),
+                Some("#f97316".into()),
+                None,
+                "Picking up implementation",
+                Some(status_msg.id.clone()),
+                vec![],
+                vec![],
+                Some(serde_json::json!({
+                    "kind": "handoff_pickup",
+                    "status": "in_progress",
+                    "task_summary": "Implement sanitizer module"
+                })),
+                false,
+            )
+            .unwrap();
+
+        let dec = db
+            .create_decision(
+                &thr.id,
+                CreateDecisionReq {
+                    title: "Include legacy cleanup?".into(),
+                    summary: "Decide whether to clean old rows now.".into(),
+                    side_thread_id: None,
+                    source_message_id: Some(status_msg.id.clone()),
+                },
+            )
+            .unwrap();
+
+        let _dec_msg = db
+            .insert_thread_message(
+                &thr.id,
+                "bot",
+                Some("bot-tech-lead".into()),
+                "Tech Lead",
+                None,
+                None,
+                None,
+                &dec.title,
+                Some(status_msg.id.clone()),
+                vec![],
+                vec![],
+                Some(serde_json::json!({
+                    "kind": "decision_needed",
+                    "decision_id": dec.id,
+                    "decision_title": dec.title,
+                    "summary": dec.summary,
+                    "status": "open"
+                })),
+                false,
+            )
+            .unwrap();
+
+        let cards = db.list_global_action_cards(40).unwrap();
+        assert!(cards.iter().any(|c| c.kind == "decision" && !c.resolved && c.thread_id == thr.id));
+        assert!(cards.iter().any(|c| c.kind == "status" && c.thread_id == thr.id));
+
+        let tasks = db.list_global_agent_tasks(40).unwrap();
+        assert!(tasks.iter().any(|t| t.bot_id == "bot-builder" && t.status == "in_progress"));
+        assert!(tasks.iter().any(|t| t.bot_id == "bot-tech-lead" && t.status == "needs_input"));
     }
 }
