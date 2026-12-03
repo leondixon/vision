@@ -20,8 +20,13 @@
   import ComputerModal from './lib/components/ComputerModal.svelte';
   import TeachTaskModal from './lib/components/TeachTaskModal.svelte';
   import TeamBotsModal from './lib/components/TeamBotsModal.svelte';
+  import ThreadMockup from './lib/components/ThreadMockup.svelte';
   import { store } from './lib/stores/app.svelte';
   import { navHistory, type NavEntry } from './lib/navigation.svelte';
+
+  const isThreadMockup =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('mockup') === 'thread';
 
   function getCurrentNavEntry(): NavEntry | null {
     if (!store.ready) return null;
@@ -64,6 +69,7 @@
   }
 
   onMount(() => {
+    if (isThreadMockup) return;
     store.init();
     const pollTimer = setInterval(() => {
       store.pollUpdates();
@@ -182,6 +188,9 @@
 
 <svelte:window onkeydown={handleGlobalKeydown} />
 
+{#if isThreadMockup}
+  <ThreadMockup />
+{:else}
 <main class="shell" class:viewer-max={store.viewerOpen && store.viewerMaximized}>
   <Sidebar />
 
@@ -273,6 +282,7 @@
 
 {#if store.toastText}
   <div class="toast">{store.toastText}</div>
+{/if}
 {/if}
 
 <style>
