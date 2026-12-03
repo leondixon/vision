@@ -465,6 +465,41 @@ fn default_execution_mode() -> String {
     "orchestrated".to_string()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ThreadWorkflow {
+    pub stage: String, // "intake" | "grilling" | "spec_review" | "implementing" | "done"
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub context_summary: String,
+    #[serde(default)]
+    pub difficulty: String, // "simple" | "moderate" | "complex"
+    #[serde(default)]
+    pub risk: String, // "low" | "medium" | "high"
+    #[serde(default)]
+    pub needs_grill: bool,
+    #[serde(default)]
+    pub rationale: String,
+    #[serde(default)]
+    pub recommended_team_id: Option<String>,
+    #[serde(default)]
+    pub recommended_team_name: Option<String>,
+    #[serde(default)]
+    pub recommended_bot_ids: Vec<String>,
+    #[serde(default)]
+    pub recommended_bot_names: Vec<String>,
+    #[serde(default)]
+    pub team_applied: bool,
+    #[serde(default)]
+    pub spec_markdown: String,
+    #[serde(default)]
+    pub spec_message_id: Option<String>,
+    #[serde(default)]
+    pub spec_approved_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Thread {
     pub id: String,
@@ -499,6 +534,8 @@ pub struct Thread {
     pub execution_mode: String,
     #[serde(default)]
     pub acp_working_dir: Option<String>,
+    #[serde(default)]
+    pub workflow: Option<ThreadWorkflow>,
     #[serde(default)]
     pub projects: Vec<Project>,
 }
@@ -625,6 +662,34 @@ pub struct UpdateThreadReq {
     pub unread_count: Option<i64>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UpdateThreadWorkflowReq {
+    pub stage: Option<String>,
+    pub goal: Option<String>,
+    pub context_summary: Option<String>,
+    pub difficulty: Option<String>,
+    pub risk: Option<String>,
+    pub needs_grill: Option<bool>,
+    pub rationale: Option<String>,
+    pub recommended_team_id: Option<String>,
+    pub recommended_team_name: Option<String>,
+    pub recommended_bot_ids: Option<Vec<String>>,
+    pub recommended_bot_names: Option<Vec<String>>,
+    pub team_applied: Option<bool>,
+    pub spec_markdown: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ApproveSpecReq {
+    pub spec_markdown: Option<String>,
+    pub apply_recommended_team: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct RequestSpecChangesReq {
+    pub feedback: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AddParticipantReq {
     pub bot_id: String,
@@ -738,6 +803,9 @@ pub enum ThreadStreamEvent {
     DecisionsUpdated {
         thread_id: String,
         decisions: Vec<ThreadDecision>,
+    },
+    WorkflowUpdated {
+        thread: Thread,
     },
     Error {
         bot_id: Option<String>,

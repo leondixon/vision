@@ -704,6 +704,8 @@ export class AppStore {
       void this.refreshGlobalActivity();
     } else if (ev.type === 'participant_added' && ev.thread) {
       this.patchThreadInList(ev.thread);
+    } else if (ev.type === 'workflow_updated' && ev.thread) {
+      this.patchThreadInList(ev.thread);
     } else if (ev.type === 'artifact_created' && ev.artifact) {
       this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
     } else if (ev.type === 'working_bots_updated' && Array.isArray(ev.bots)) {
@@ -3161,11 +3163,115 @@ export class AppStore {
       }
       this.showToast(`Resolved "${res.decision.title}"`);
       void this.refreshGlobalActivity();
+      if (res.ready_for_spec && !this.isThreadStreaming(res.decision.thread_id)) {
+        if (this._activeThreadId === res.decision.thread_id && this.threadSubView === 'card_focus') {
+          this.exitThreadSubView();
+        }
+        this.showToast('All grill decisions settled — drafting spec…');
+        void this.draftThreadSpec(res.decision.thread_id);
+      }
       return res;
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to resolve decision');
       throw e;
     }
+  }
+
+  private async runWorkflowActionStream(
+    threadId: string,
+    label: string,
+    runner: (onEvent: (ev: any) => void, signal: AbortSignal) => Promise<void>
+  ) {
+    if (this.streamingThreadIds[threadId]) return;
+    const streamKey = `thread:${threadId}`;
+    this.clearReconnectTimer(streamKey);
+    this.abortControllers.get(streamKey)?.abort();
+    const controller = new AbortController();
+    this.abortControllers.set(streamKey, controller);
+
+    this.streamingThreadIds = { ...this.streamingThreadIds, [threadId]: true };
+    this.threadStreamingTexts = { ...this.threadStreamingTexts, [threadId]: '' };
+    let keepStreamingForReconnect = false;
+
+    try {
+      await runner((ev) => this.applyThreadStreamEvent(threadId, ev), controller.signal);
+    } catch (e: any) {
+      if (e?.name !== 'AbortError') {
+        keepStreamingForReconnect = true;
+        this.scheduleRunReconnect('thread', threadId);
+        this.showToast(e?.message || `Failed to ${label}`);
+      }
+    } finally {
+      if (this.abortControllers.get(streamKey) === controller) {
+        this.abortControllers.delete(streamKey);
+      }
+      if (!keepStreamingForReconnect) {
+        this.clearThreadStreamState(threadId);
+      }
+    }
+  }
+
+  async applyWorkflowTeam(threadId: string) {
+    try {
+      const res = await api.applyWorkflowTeam(threadId);
+      this.patchThreadInList(res.thread);
+      const count = res.added_participants.length;
+      this.showToast(
+        count > 0
+          ? `Assigned ${res.added_participants.map((p) => p.name).join(', ')}`
+          : 'Recommended team already assigned'
+      );
+      if (this._activeThreadId === threadId) {
+        const msgs = await api.listThreadMessages(threadId);
+        if (this._activeThreadId === threadId) {
+          this.threadMessages = msgs;
+        }
+      }
+      return res.thread;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to assign team');
+      throw e;
+    }
+  }
+
+  async updateThreadSpecDraft(threadId: string, specMarkdown: string) {
+    try {
+      const res = await api.updateThreadWorkflow(threadId, { spec_markdown: specMarkdown });
+      this.patchThreadInList(res.thread);
+      this.showToast('Spec draft saved');
+      return res.thread;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to save spec draft');
+      throw e;
+    }
+  }
+
+  async draftThreadSpec(threadId: string) {
+    await this.runWorkflowActionStream(threadId, 'draft spec', (onEvent, signal) =>
+      api.draftThreadSpecStream(threadId, onEvent, signal)
+    );
+  }
+
+  async approveThreadSpec(threadId: string, specMarkdown?: string) {
+    await this.runWorkflowActionStream(threadId, 'approve spec', (onEvent, signal) =>
+      api.approveThreadSpecStream(
+        threadId,
+        {
+          spec_markdown: specMarkdown,
+          apply_recommended_team: true
+        },
+        onEvent,
+        signal
+      )
+    );
+  }
+
+  async requestSpecChanges(threadId: string, feedback: string) {
+    const trimmed = feedback.trim();
+    if (!trimmed) return;
+    await this.runWorkflowActionStream(threadId, 'request spec changes', (onEvent, signal) =>
+      api.requestSpecChangesStream(threadId, trimmed, onEvent, signal)
+    );
   }
 
   async reopenDecision(decisionId: string) {

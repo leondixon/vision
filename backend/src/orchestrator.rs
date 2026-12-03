@@ -1,4 +1,4 @@
-use crate::models::{Bot, Thread, ThreadDecision, ThreadMessage};
+use crate::models::{Bot, Team, Thread, ThreadDecision, ThreadMessage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -7,6 +7,28 @@ pub struct ExtractedDecision {
     pub title: String,
     #[serde(default)]
     pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalAssessment {
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub context_summary: String,
+    #[serde(default)]
+    pub difficulty: String, // "simple" | "moderate" | "complex"
+    #[serde(default)]
+    pub risk: String, // "low" | "medium" | "high"
+    #[serde(default)]
+    pub needs_grill: bool,
+    #[serde(default)]
+    pub rationale: String,
+    #[serde(default)]
+    pub recommended_team: Option<String>,
+    #[serde(default)]
+    pub recommended_agents: Vec<String>,
+    #[serde(default)]
+    pub grill_questions: Vec<ExtractedDecision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,6 +274,318 @@ pub fn build_chief_of_staff_context(bots: &[Bot], threads: &[Thread]) -> String 
     );
 
     lines.join("\n\n")
+}
+
+fn normalize_difficulty(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "simple" | "easy" | "trivial" | "low" => "simple".to_string(),
+        "complex" | "hard" | "high" => "complex".to_string(),
+        _ => "moderate".to_string(),
+    }
+}
+
+fn normalize_risk(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => "low".to_string(),
+        "high" | "critical" => "high".to_string(),
+        _ => "medium".to_string(),
+    }
+}
+
+pub fn is_complex_assessment(assessment: &GoalAssessment) -> bool {
+    assessment.needs_grill
+        || assessment.difficulty == "complex"
+        || assessment.risk == "high"
+        || !assessment.grill_questions.is_empty()
+}
+
+fn find_closing_fence_offset(body: &str, nested_aware: bool) -> Option<usize> {
+    if !nested_aware {
+        return body.find("```");
+    }
+    let mut depth = 1usize;
+    let mut offset = 0usize;
+    for chunk in body.split_inclusive('\n') {
+        let trimmed = chunk.trim();
+        if let Some(after) = trimmed.strip_prefix("```") {
+            let tag = after.trim();
+            if tag.is_empty() {
+                if depth <= 1 {
+                    return Some(offset);
+                }
+                depth -= 1;
+            } else {
+                depth += 1;
+            }
+        }
+        offset += chunk.len();
+    }
+    // Fallback if model left a nested fence unclosed before EOF
+    body.rfind("```")
+}
+
+fn extract_fenced_block_ci<'a>(
+    raw: &'a str,
+    tag_needle: &[u8],
+    nested_aware: bool,
+) -> Option<(usize, usize, &'a str)> {
+    let fence_start = find_ascii_ci(raw, tag_needle)?;
+    let after_tag = &raw[fence_start + tag_needle.len()..];
+    let valid_boundary = after_tag
+        .chars()
+        .next()
+        .map(|c| matches!(c, '\n' | '\r' | ' ' | '\t'))
+        .unwrap_or(false);
+    if !valid_boundary {
+        return None;
+    }
+    let nl = after_tag.find('\n')?;
+    let body_start = fence_start + tag_needle.len() + nl + 1;
+    let body = &raw[body_start..];
+    let close_rel = find_closing_fence_offset(body, nested_aware)?;
+    let close_line_end = body[close_rel..]
+        .find('\n')
+        .map(|n| close_rel + n)
+        .unwrap_or(close_rel + 3);
+    let block_end = (body_start + close_line_end).min(raw.len());
+    Some((fence_start, block_end, body[..close_rel].trim()))
+}
+
+fn remove_span(raw: &str, start: usize, end: usize) -> String {
+    let before = raw[..start].trim_end();
+    let after = raw[end..].trim_start();
+    match (before.is_empty(), after.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => before.to_string(),
+        (true, false) => after.to_string(),
+        (false, false) => format!("{}\n\n{}", before, after),
+    }
+}
+
+/// Extracts a fenced ```goal-assessment ... ``` JSON block from a lead bot response.
+pub fn parse_goal_assessment(raw: &str) -> (String, Option<GoalAssessment>) {
+    let Some((start, end, body)) = extract_fenced_block_ci(raw, b"```goal-assessment", false) else {
+        return (raw.trim().to_string(), None);
+    };
+    let Ok(mut parsed) = serde_json::from_str::<GoalAssessment>(body) else {
+        return (raw.trim().to_string(), None);
+    };
+    parsed.goal = strip_markdown_inline(parsed.goal.trim());
+    parsed.context_summary = parsed.context_summary.trim().to_string();
+    parsed.difficulty = normalize_difficulty(&parsed.difficulty);
+    parsed.risk = normalize_risk(&parsed.risk);
+    parsed.rationale = parsed.rationale.trim().to_string();
+    parsed.recommended_team = parsed
+        .recommended_team
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    parsed.recommended_agents = parsed
+        .recommended_agents
+        .into_iter()
+        .map(|s| s.trim().trim_start_matches('@').to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parsed.goal.is_empty() {
+        return (raw.trim().to_string(), None);
+    }
+    (remove_span(raw, start, end), Some(parsed))
+}
+
+/// Extracts a fenced ```spec-draft ... ``` markdown block from a lead bot response.
+pub fn parse_spec_draft(raw: &str) -> (String, Option<String>) {
+    let Some((start, end, body)) = extract_fenced_block_ci(raw, b"```spec-draft", true) else {
+        return (raw.trim().to_string(), None);
+    };
+    if body.trim().is_empty() {
+        return (raw.trim().to_string(), None);
+    }
+    (remove_span(raw, start, end), Some(body.trim().to_string()))
+}
+
+/// Strips both ```goal-assessment and ```spec-draft blocks so raw workflow JSON/fences never leak.
+pub fn strip_workflow_blocks(raw: &str) -> String {
+    let (s1, _) = parse_goal_assessment(raw);
+    let (s2, _) = parse_spec_draft(&s1);
+    s2
+}
+
+/// Builds stage-aware instructions for the Prompt -> Goal -> Grill -> Spec Review -> Implement flow.
+pub fn build_workflow_prompt_context(
+    thread: &Thread,
+    teams: &[Team],
+    bots: &[Bot],
+    decisions: &[ThreadDecision],
+) -> String {
+    let stage = thread
+        .workflow
+        .as_ref()
+        .map(|w| w.stage.as_str())
+        .unwrap_or("intake");
+
+    let mut sections: Vec<String> = Vec::new();
+
+    match stage {
+        "grilling" => {
+            let mut buf = String::from("WORKFLOW STAGE: GRILLING (PRE-IMPLEMENTATION DESIGN)\n");
+            if let Some(ref wf) = thread.workflow {
+                buf.push_str(&format!(
+                    "- Goal: {}\n- Difficulty / Risk: {} / {}\n",
+                    wf.goal, wf.difficulty, wf.risk
+                ));
+                if let Some(ref team_name) = wf.recommended_team_name {
+                    buf.push_str(&format!("- Recommended Team: {}\n", team_name));
+                }
+                if !wf.recommended_bot_names.is_empty() {
+                    buf.push_str(&format!(
+                        "- Recommended Agents: {}\n",
+                        wf.recommended_bot_names.join(", ")
+                    ));
+                }
+            }
+            let open: Vec<&ThreadDecision> =
+                decisions.iter().filter(|d| d.status != "resolved").collect();
+            let resolved: Vec<&ThreadDecision> =
+                decisions.iter().filter(|d| d.status == "resolved").collect();
+            if !resolved.is_empty() {
+                buf.push_str("Settled decisions:\n");
+                for d in &resolved {
+                    buf.push_str(&format!(
+                        "- {}: {}\n",
+                        d.title,
+                        if d.resolution.trim().is_empty() {
+                            "Resolved"
+                        } else {
+                            d.resolution.trim()
+                        }
+                    ));
+                }
+            }
+            if !open.is_empty() {
+                buf.push_str("Open grill decisions awaiting user input:\n");
+                for d in &open {
+                    buf.push_str(&format!("- {}: {}\n", d.title, d.summary.trim()));
+                }
+            }
+            buf.push_str(
+                "\nRULES FOR GRILLING:\n\
+                 - Do NOT edit files or start implementation yet.\n\
+                 - Answer clarifying questions concisely so the user can settle open grill cards.\n\
+                 - Once all grill decisions are settled (or when asked to draft the spec), synthesize the full implementation plan, architecture, files to change, and verification plan inside a fenced ```spec-draft block:\n\
+                 ```spec-draft\n\
+                 # Implementation Spec\n\
+                 ...\n\
+                 ```",
+            );
+            sections.push(buf);
+        }
+        "spec_review" => {
+            let mut buf = String::from("WORKFLOW STAGE: SPEC REVIEW (AWAITING USER SIGN-OFF)\n");
+            if let Some(ref wf) = thread.workflow {
+                buf.push_str(&format!("- Goal: {}\n", wf.goal));
+                if !wf.spec_markdown.trim().is_empty() {
+                    buf.push_str(&format!("\nCurrent Spec:\n{}\n", wf.spec_markdown.trim()));
+                }
+            }
+            buf.push_str(
+                "\nRULES FOR SPEC REVIEW:\n\
+                 - Do NOT edit code or run implementation tasks yet; wait until the user clicks Approve & Implement.\n\
+                 - If the user asks for changes to the spec, update the spec and output the complete revised version inside a fenced ```spec-draft ... ``` block.",
+            );
+            sections.push(buf);
+        }
+        "implementing" | "done" => {
+            if let Some(ref wf) = thread.workflow {
+                let mut buf = String::from("WORKFLOW STAGE: AUTONOMOUS IMPLEMENTATION\n");
+                buf.push_str(&format!("- Approved Goal: {}\n", wf.goal));
+                if !wf.spec_markdown.trim().is_empty() {
+                    buf.push_str(&format!("\nApproved Spec:\n{}\n", wf.spec_markdown.trim()));
+                }
+                let resolved: Vec<&ThreadDecision> =
+                    decisions.iter().filter(|d| d.status == "resolved").collect();
+                if !resolved.is_empty() {
+                    buf.push_str("\nSettled Decisions:\n");
+                    for d in resolved {
+                        buf.push_str(&format!(
+                            "- {}: {}\n",
+                            d.title,
+                            if d.resolution.trim().is_empty() {
+                                "Resolved"
+                            } else {
+                                d.resolution.trim()
+                            }
+                        ));
+                    }
+                }
+                buf.push_str(
+                    "\nExecute the plan autonomously and verify changes. Coordinate teammates with `@BotName`, and only raise a `### Open Decisions` card if genuinely blocked on a user decision.",
+                );
+                sections.push(buf);
+            }
+        }
+        _ => {
+            let mut buf = String::from(
+                "WORKFLOW STAGE: GOAL & RISK INTAKE\n\
+                 Before implementing any concrete feature, fix, or multi-step task:\n\
+                 1. Gather quick context first (read relevant files if projects are attached; do NOT edit code yet unless it is obviously simple & low risk).\n\
+                 2. Identify the clear Goal, judge difficulty (`simple` | `moderate` | `complex`) and risk of change (`low` | `medium` | `high`), and recommend the best existing Team or Agents.\n\
+                 3. Append ONE fenced JSON block tagged `goal-assessment`:\n\
+                 ```goal-assessment\n\
+                 {\n  \
+                   \"goal\": \"Concise 1-sentence objective\",\n  \
+                   \"context_summary\": \"Key context gathered so far\",\n  \
+                   \"difficulty\": \"simple | moderate | complex\",\n  \
+                   \"risk\": \"low | medium | high\",\n  \
+                   \"needs_grill\": true,\n  \
+                   \"rationale\": \"Why this difficulty/risk and team recommendation fits\",\n  \
+                   \"recommended_team\": \"Exact Team Name or null\",\n  \
+                   \"recommended_agents\": [\"Builder\", \"QA Reviewer\"],\n  \
+                   \"grill_questions\": [\n    \
+                     {\"title\": \"Product or hard-to-reverse choice\", \"summary\": \"Options & trade-offs to decide before coding\"}\n  \
+                   ]\n\
+                 }\n\
+                 ```\n\
+                 - For simple + low-risk goals: set `\"needs_grill\": false`, `\"grill_questions\": []`, and tag recommended agents with `@BotName` to implement immediately.\n\
+                 - For moderate/complex or medium/high-risk tasks with meaningful product or hard-to-reverse technical choices: set `\"needs_grill\": true`, include 2-5 crisp `grill_questions`, and do NOT start implementing yet.\n\
+                 - Only omit `goal-assessment` for casual chat or simple standalone Q&A.\n",
+            );
+            if !teams.is_empty() {
+                buf.push_str("\nAvailable Teams:\n");
+                for t in teams {
+                    let members: Vec<String> = t
+                        .members
+                        .iter()
+                        .filter_map(|m| bots.iter().find(|b| b.id == m.bot_id).map(|b| b.name.clone()))
+                        .collect();
+                    let desc = if t.description.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", t.description.trim())
+                    };
+                    buf.push_str(&format!(
+                        "- {} (members: {}){}\n",
+                        t.name,
+                        members.join(", "),
+                        desc
+                    ));
+                }
+            }
+            if !bots.is_empty() {
+                buf.push_str("\nAvailable Agents:\n");
+                for b in bots {
+                    let desc = if b.description.trim().is_empty() {
+                        "Specialist"
+                    } else {
+                        b.description.trim()
+                    };
+                    buf.push_str(&format!("- {} ({}): {}\n", b.name, b.role, desc));
+                }
+            }
+            sections.push(buf);
+        }
+    }
+
+    sections.join("\n\n")
 }
 
 /// Builds a `SIDE THREAD CONTEXT` system prompt section so bots inside a side thread
@@ -1709,6 +2043,7 @@ mod tests {
             open_decision_count: 0,
             execution_mode: "orchestrated".to_string(),
             acp_working_dir: None,
+            workflow: None,
             projects: vec![],
         };
         let msg = ThreadMessage {
@@ -1902,5 +2237,122 @@ Here is the rollout plan.
         let real_blocker =
             extract_status_summary("Cannot proceed until staging API key is set.", "Builder");
         assert_eq!(real_blocker.status, "blocked");
+    }
+
+    #[test]
+    fn test_parse_goal_assessment_simple_and_complex() {
+        let complex_raw = r#"I inspected the auth module and database schema.
+
+```goal-assessment
+{
+  "goal": "Add multi-tenant RBAC across threads and projects",
+  "context_summary": "Inspected models.rs and routes.rs; SQLite tables currently lack role scoping.",
+  "difficulty": "complex",
+  "risk": "high",
+  "needs_grill": true,
+  "rationale": "Auth schema changes are hard to reverse.",
+  "recommended_team": "Engineering",
+  "recommended_agents": ["@Tech Lead", "Builder", "QA Reviewer"],
+  "grill_questions": [
+    {"title": "Role Granularity", "summary": "Workspace-wide vs per-project roles?"}
+  ]
+}
+```
+"#;
+        let (prose, parsed) = parse_goal_assessment(complex_raw);
+        assert_eq!(prose, "I inspected the auth module and database schema.");
+        let g = parsed.expect("should parse complex assessment");
+        assert_eq!(g.difficulty, "complex");
+        assert_eq!(g.risk, "high");
+        assert!(is_complex_assessment(&g));
+        assert_eq!(g.recommended_team.as_deref(), Some("Engineering"));
+        assert_eq!(
+            g.recommended_agents,
+            vec!["Tech Lead", "Builder", "QA Reviewer"]
+        );
+        assert_eq!(g.grill_questions.len(), 1);
+
+        let simple_raw = "Looks straightforward.\n```goal-assessment\n{\"goal\":\"Fix typo in README\",\"difficulty\":\"simple\",\"risk\":\"low\",\"needs_grill\":false,\"recommended_agents\":[\"Builder\"]}\n```";
+        let (s_prose, s_parsed) = parse_goal_assessment(simple_raw);
+        assert_eq!(s_prose, "Looks straightforward.");
+        let sg = s_parsed.expect("should parse simple assessment");
+        assert!(!is_complex_assessment(&sg));
+        assert_eq!(sg.difficulty, "simple");
+        assert_eq!(sg.risk, "low");
+    }
+
+    #[test]
+    fn test_parse_spec_draft_with_nested_fences() {
+        let raw = r#"Here is the draft specification:
+
+```spec-draft
+# RBAC Spec
+
+## Schema
+```sql
+CREATE TABLE roles (id TEXT PRIMARY KEY);
+```
+
+## Verification
+- Run cargo test
+```
+"#;
+        let (prose, spec) = parse_spec_draft(raw);
+        assert_eq!(prose, "Here is the draft specification:");
+        let spec_md = spec.expect("should extract spec with nested code fences");
+        assert!(spec_md.contains("CREATE TABLE roles"));
+        assert!(spec_md.contains("- Run cargo test"));
+    }
+
+    #[test]
+    fn test_build_workflow_prompt_context_stages() {
+        let thread = Thread {
+            id: "thr-w".into(),
+            title: "Build Feature".into(),
+            slug: "build-feature".into(),
+            topic: "Add goal workflow".into(),
+            status: "active".into(),
+            created_by_bot_id: None,
+            origin_message_id: None,
+            pinned: false,
+            unread_count: 0,
+            last_message_preview: String::new(),
+            last_message_at: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            participants: vec![],
+            parent_thread_id: None,
+            parent_message_id: None,
+            side_thread_count: 0,
+            message_count: 0,
+            decision_id: None,
+            decision_count: 0,
+            open_decision_count: 0,
+            execution_mode: "orchestrated".into(),
+            acp_working_dir: None,
+            workflow: Some(crate::models::ThreadWorkflow {
+                stage: "grilling".into(),
+                goal: "Ship workflow bar".into(),
+                context_summary: String::new(),
+                difficulty: "complex".into(),
+                risk: "medium".into(),
+                needs_grill: true,
+                rationale: String::new(),
+                recommended_team_id: None,
+                recommended_team_name: Some("Core".into()),
+                recommended_bot_ids: vec![],
+                recommended_bot_names: vec!["Builder".into()],
+                team_applied: false,
+                spec_markdown: String::new(),
+                spec_message_id: None,
+                spec_approved_at: None,
+                updated_at: String::new(),
+            }),
+            projects: vec![],
+        };
+        let ctx = build_workflow_prompt_context(&thread, &[], &[], &[]);
+        assert!(ctx.contains("WORKFLOW STAGE: GRILLING"));
+        assert!(ctx.contains("Ship workflow bar"));
+        assert!(ctx.contains("Do NOT edit files"));
     }
 }

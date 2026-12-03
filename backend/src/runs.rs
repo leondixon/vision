@@ -222,6 +222,67 @@ fn is_internal_agent_chatter_msg(msg: &ThreadMessage) -> bool {
         == Some("agent_chatter")
 }
 
+pub fn workflow_blocks_handoffs(thread: &Thread) -> bool {
+    matches!(
+        thread.workflow.as_ref().map(|w| w.stage.as_str()),
+        Some("grilling" | "spec_review")
+    )
+}
+
+fn resolve_recommended_team_and_bots(
+    db: &Database,
+    all_bots: &[Bot],
+    team_hint: Option<&str>,
+    agent_hints: &[String],
+) -> (Option<String>, Option<String>, Vec<String>, Vec<String>) {
+    let mut rec_team_id: Option<String> = None;
+    let mut rec_team_name: Option<String> = None;
+    let mut bot_ids: Vec<String> = Vec::new();
+    let mut bot_names: Vec<String> = Vec::new();
+
+    if let Some(hint) = team_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(teams) = db.list_teams() {
+            let found = teams
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(hint) || t.id == hint)
+                .or_else(|| {
+                    let hl = hint.to_lowercase();
+                    teams.iter().find(|t| t.name.to_lowercase().contains(&hl))
+                });
+            if let Some(team) = found {
+                rec_team_id = Some(team.id.clone());
+                rec_team_name = Some(team.name.clone());
+                for m in &team.members {
+                    if let Some(b) = all_bots.iter().find(|b| b.id == m.bot_id) {
+                        if !bot_ids.contains(&b.id) {
+                            bot_ids.push(b.id.clone());
+                            bot_names.push(b.name.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for hint in agent_hints {
+        let trimmed = hint.trim().trim_start_matches('@');
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(b) = all_bots
+            .iter()
+            .find(|b| b.name.eq_ignore_ascii_case(trimmed) || b.id == trimmed)
+        {
+            if !bot_ids.contains(&b.id) {
+                bot_ids.push(b.id.clone());
+                bot_names.push(b.name.clone());
+            }
+        }
+    }
+
+    (rec_team_id, rec_team_name, bot_ids, bot_names)
+}
+
 fn resolve_chatter_recipient(
     from_bot_id: &str,
     reply_mentions: &[String],
@@ -1205,14 +1266,28 @@ impl RunManager {
                 let (stripped_content, artifact_blocks) =
                     artifacts::parse_artifact_blocks(&full_text);
                 let clean_prose = orchestrator::strip_acp_activity_markers(&stripped_content);
-                let final_content = if clean_prose.trim().is_empty() {
+                let (after_goal_prose, parsed_goal_assessment) = if state.is_main_thread {
+                    orchestrator::parse_goal_assessment(&clean_prose)
+                } else {
+                    (clean_prose.clone(), None)
+                };
+                let (visible_prose, parsed_spec_draft) = if state.is_main_thread {
+                    orchestrator::parse_spec_draft(&after_goal_prose)
+                } else {
+                    (after_goal_prose, None)
+                };
+                let final_content = if visible_prose.trim().is_empty() {
                     if !artifact_blocks.is_empty() {
                         "Opened in Viewer.".to_string()
+                    } else if let Some(ref g) = parsed_goal_assessment {
+                        g.goal.clone()
+                    } else if parsed_spec_draft.is_some() {
+                        "Drafted implementation spec for review.".to_string()
                     } else {
                         "Done.".to_string()
                     }
                 } else {
-                    clean_prose
+                    visible_prose
                 };
                 let (reply_mentions, _) = orchestrator::extract_mentions(&final_content, &all_bots);
                 let tool_art_ids = art_hook.take_created_ids();
@@ -1261,6 +1336,270 @@ impl RunManager {
                     let cleaned = orchestrator::strip_decision_sections(&final_content);
                     let sig = orchestrator::extract_status_summary(&final_content, &responder.name);
 
+                    let mut emitted_workflow_card = false;
+                    let mut decisions_already_handled = false;
+                    let mut simple_goal_fallback_bot_id: Option<String> = None;
+                    let mut simple_goal_text: Option<String> = None;
+
+                    if let Some(assessment) = parsed_goal_assessment {
+                        let (rec_team_id, rec_team_name, rec_bot_ids, rec_bot_names) =
+                            resolve_recommended_team_and_bots(
+                                &self.db,
+                                &all_bots,
+                                assessment.recommended_team.as_deref(),
+                                &assessment.recommended_agents,
+                            );
+                        let needs_grill = orchestrator::is_complex_assessment(&assessment);
+                        let stage = if needs_grill {
+                            "grilling".to_string()
+                        } else {
+                            "implementing".to_string()
+                        };
+                        let mut team_applied = false;
+
+                        if !needs_grill && !rec_bot_ids.is_empty() {
+                            for bid in &rec_bot_ids {
+                                if !thread.participants.iter().any(|p| p.bot_id == *bid) {
+                                    if let Ok(Some((participant, updated_thread))) =
+                                        self.db.add_thread_participant(&thread.id, bid, false)
+                                    {
+                                        thread = updated_thread;
+                                        let _ = handle.tx.send(RunEvent::Thread(
+                                            ThreadStreamEvent::ParticipantAdded {
+                                                participant,
+                                                thread: thread.clone(),
+                                            },
+                                        ));
+                                    }
+                                }
+                                if simple_goal_fallback_bot_id.is_none() && bid != &responder.id {
+                                    if all_bots
+                                        .iter()
+                                        .any(|b| b.id == *bid && b.role != "chief_of_staff")
+                                    {
+                                        simple_goal_fallback_bot_id = Some(bid.clone());
+                                    }
+                                }
+                            }
+                            team_applied = true;
+                            simple_goal_text = Some(assessment.goal.clone());
+                        }
+
+                        let wf = ThreadWorkflow {
+                            stage,
+                            goal: assessment.goal.clone(),
+                            context_summary: assessment.context_summary.clone(),
+                            difficulty: assessment.difficulty.clone(),
+                            risk: assessment.risk.clone(),
+                            needs_grill,
+                            rationale: assessment.rationale.clone(),
+                            recommended_team_id: rec_team_id,
+                            recommended_team_name: rec_team_name,
+                            recommended_bot_ids: rec_bot_ids,
+                            recommended_bot_names: rec_bot_names,
+                            team_applied,
+                            spec_markdown: String::new(),
+                            spec_message_id: None,
+                            spec_approved_at: None,
+                            updated_at: Utc::now().to_rfc3339(),
+                        };
+
+                        if let Ok(Some(updated_thread)) =
+                            self.db.update_thread_workflow(&thread.id, Some(&wf))
+                        {
+                            thread = updated_thread;
+                            let _ = handle.tx.send(RunEvent::Thread(
+                                ThreadStreamEvent::WorkflowUpdated {
+                                    thread: thread.clone(),
+                                },
+                            ));
+                        }
+
+                        if let Ok(mut goal_msg) = self.db.insert_thread_message(
+                            &thread.id,
+                            "bot",
+                            Some(responder.id.clone()),
+                            &responder.name,
+                            Some(responder.shape.clone()),
+                            Some(responder.color.clone()),
+                            responder.provider.clone(),
+                            &wf.goal,
+                            None,
+                            vec![],
+                            vec![],
+                            Some(json!({
+                                "kind": "goal_card",
+                                "workflow": wf,
+                                "summary": wf.goal
+                            })),
+                            true,
+                        ) {
+                            let attached = self
+                                .db
+                                .attach_artifacts_to_message(&tool_art_ids, &goal_msg.id)
+                                .unwrap_or_default();
+                            goal_msg.artifacts = attached;
+                            thread = self.db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
+                            let _ = handle.tx.send(RunEvent::Thread(ThreadStreamEvent::BotDone {
+                                message: goal_msg.clone(),
+                                thread: thread.clone(),
+                            }));
+                            emitted_workflow_card = true;
+
+                            if needs_grill {
+                                let mut combined_questions = assessment.grill_questions;
+                                for ex in &extracted {
+                                    if !combined_questions
+                                        .iter()
+                                        .any(|q| q.title.eq_ignore_ascii_case(&ex.title))
+                                    {
+                                        combined_questions.push(ex.clone());
+                                    }
+                                }
+                                if !combined_questions.is_empty() {
+                                    decisions_already_handled = true;
+                                    if let Ok((all_matched, newly_created)) =
+                                        self.db.ensure_decisions_from_extracted(
+                                            &thread.id,
+                                            Some(&goal_msg.id),
+                                            &combined_questions,
+                                            None,
+                                        )
+                                    {
+                                        if !all_matched.is_empty() {
+                                            if let Ok(all_decisions) =
+                                                self.db.list_thread_decisions(&root_thread_id, None)
+                                            {
+                                                let _ = handle.tx.send(RunEvent::Thread(
+                                                    ThreadStreamEvent::DecisionsUpdated {
+                                                        thread_id: root_thread_id.clone(),
+                                                        decisions: all_decisions,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                        for dec in newly_created {
+                                            if let Ok(dec_msg) = self.db.insert_thread_message(
+                                                &thread.id,
+                                                "bot",
+                                                Some(responder.id.clone()),
+                                                &responder.name,
+                                                Some(responder.shape.clone()),
+                                                Some(responder.color.clone()),
+                                                responder.provider.clone(),
+                                                &dec.title,
+                                                Some(goal_msg.id.clone()),
+                                                vec![],
+                                                vec![],
+                                                Some(json!({
+                                                    "kind": "decision_needed",
+                                                    "decision_kind": "grill",
+                                                    "decision_id": dec.id,
+                                                    "decision_title": dec.title,
+                                                    "summary": dec.summary,
+                                                    "status": dec.status
+                                                })),
+                                                true,
+                                            ) {
+                                                thread = self
+                                                    .db
+                                                    .get_thread(&thread.id)
+                                                    .ok()
+                                                    .flatten()
+                                                    .unwrap_or(thread);
+                                                let _ = handle.tx.send(RunEvent::Thread(
+                                                    ThreadStreamEvent::BotDone {
+                                                        message: dec_msg,
+                                                        thread: thread.clone(),
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(spec_md) = parsed_spec_draft {
+                        let mut wf = thread.workflow.clone().unwrap_or_else(|| ThreadWorkflow {
+                            stage: "spec_review".to_string(),
+                            goal: thread.title.clone(),
+                            context_summary: thread.topic.clone(),
+                            difficulty: "moderate".to_string(),
+                            risk: "medium".to_string(),
+                            needs_grill: true,
+                            rationale: String::new(),
+                            recommended_team_id: None,
+                            recommended_team_name: None,
+                            recommended_bot_ids: Vec::new(),
+                            recommended_bot_names: Vec::new(),
+                            team_applied: false,
+                            spec_markdown: String::new(),
+                            spec_message_id: None,
+                            spec_approved_at: None,
+                            updated_at: Utc::now().to_rfc3339(),
+                        });
+                        wf.stage = "spec_review".to_string();
+                        wf.spec_markdown = spec_md.clone();
+                        wf.spec_approved_at = None;
+                        wf.updated_at = Utc::now().to_rfc3339();
+
+                        let settled_count = self
+                            .db
+                            .list_thread_decisions(&root_thread_id, None)
+                            .map(|ds| ds.iter().filter(|d| d.status == "resolved").count())
+                            .unwrap_or(0);
+
+                        if let Ok(mut spec_msg) = self.db.insert_thread_message(
+                            &thread.id,
+                            "bot",
+                            Some(responder.id.clone()),
+                            &responder.name,
+                            Some(responder.shape.clone()),
+                            Some(responder.color.clone()),
+                            responder.provider.clone(),
+                            &spec_md,
+                            None,
+                            vec![],
+                            vec![],
+                            Some(json!({
+                                "kind": "spec_card",
+                                "spec_markdown": spec_md,
+                                "goal": wf.goal,
+                                "difficulty": wf.difficulty,
+                                "risk": wf.risk,
+                                "recommended_team_name": wf.recommended_team_name,
+                                "recommended_bot_names": wf.recommended_bot_names,
+                                "settled_decision_count": settled_count
+                            })),
+                            true,
+                        ) {
+                            wf.spec_message_id = Some(spec_msg.id.clone());
+                            if let Ok(Some(updated_thread)) =
+                                self.db.update_thread_workflow(&thread.id, Some(&wf))
+                            {
+                                thread = updated_thread;
+                            }
+                            let attached = self
+                                .db
+                                .attach_artifacts_to_message(&tool_art_ids, &spec_msg.id)
+                                .unwrap_or_default();
+                            spec_msg.artifacts = attached;
+                            thread = self.db.get_thread(&thread.id).ok().flatten().unwrap_or(thread);
+                            let _ = handle.tx.send(RunEvent::Thread(ThreadStreamEvent::BotDone {
+                                message: spec_msg,
+                                thread: thread.clone(),
+                            }));
+                            let _ = handle.tx.send(RunEvent::Thread(
+                                ThreadStreamEvent::WorkflowUpdated {
+                                    thread: thread.clone(),
+                                },
+                            ));
+                            emitted_workflow_card = true;
+                        }
+                    }
+
                     let status_text = if cleaned.trim().is_empty() {
                         String::new()
                     } else if cleaned.trim().chars().count() <= 280 && reply_mentions.is_empty() {
@@ -1270,10 +1609,11 @@ impl RunManager {
                     };
 
                     let mut status_msg_id: Option<String> = None;
-                    if !status_text.is_empty()
-                        || extracted.is_empty()
-                        || !artifact_blocks.is_empty()
-                        || !tool_art_ids.is_empty()
+                    if !emitted_workflow_card
+                        && (!status_text.is_empty()
+                            || extracted.is_empty()
+                            || !artifact_blocks.is_empty()
+                            || !tool_art_ids.is_empty())
                     {
                         let effective_text = if status_text.is_empty() {
                             if !artifact_blocks.is_empty() || !tool_art_ids.is_empty() {
@@ -1336,7 +1676,7 @@ impl RunManager {
                         }
                     }
 
-                    if !extracted.is_empty() {
+                    if !decisions_already_handled && !extracted.is_empty() {
                         if let Ok((all_matched, newly_created)) =
                             self.db.ensure_decisions_from_extracted(
                                 &thread.id,
@@ -1395,16 +1735,33 @@ impl RunManager {
                         .as_deref()
                         .unwrap_or(state.user_msg_id.as_str())
                         .to_string();
-                    enqueue_handoffs(
-                        &responder,
-                        &handoff_source_id,
-                        &final_content,
-                        &reply_mentions,
-                        0,
-                        &thread,
-                        &all_bots,
-                        &mut state,
-                    );
+                    if !workflow_blocks_handoffs(&thread) {
+                        enqueue_handoffs(
+                            &responder,
+                            &handoff_source_id,
+                            &final_content,
+                            &reply_mentions,
+                            0,
+                            &thread,
+                            &all_bots,
+                            &mut state,
+                        );
+                        if state.handoff_queue.is_empty() {
+                            if let (Some(bot_id), Some(goal_str)) =
+                                (simple_goal_fallback_bot_id, simple_goal_text)
+                            {
+                                state.queued_bot_ids.insert(bot_id.clone());
+                                state.handoff_queue.push_back(PersistedHandoffTask {
+                                    from_bot_id: responder.id.clone(),
+                                    source_message_id: handoff_source_id,
+                                    to_bot_id: bot_id,
+                                    task_summary: goal_str,
+                                    hop: 1,
+                                    pickup_message_id: None,
+                                });
+                            }
+                        }
+                    }
                 } else if let Ok(mut bot_msg) = self.db.insert_thread_message(
                     &thread.id,
                     "bot",
@@ -1789,7 +2146,9 @@ impl RunManager {
             }
 
             let (stripped_content, artifact_blocks) = artifacts::parse_artifact_blocks(&full_text);
-            let clean_prose = orchestrator::strip_acp_activity_markers(&stripped_content);
+            let clean_prose = orchestrator::strip_workflow_blocks(
+                &orchestrator::strip_acp_activity_markers(&stripped_content),
+            );
             let final_content = if clean_prose.trim().is_empty() {
                 if !artifact_blocks.is_empty() {
                     "Opened in Viewer.".to_string()
@@ -1975,16 +2334,18 @@ impl RunManager {
                 .as_deref()
                 .unwrap_or(task.source_message_id.as_str())
                 .to_string();
-            enqueue_handoffs(
-                &responder,
-                &next_source_id,
-                &final_content,
-                &reply_mentions,
-                task.hop,
-                &thread,
-                &all_bots,
-                &mut state,
-            );
+            if !workflow_blocks_handoffs(&thread) {
+                enqueue_handoffs(
+                    &responder,
+                    &next_source_id,
+                    &final_content,
+                    &reply_mentions,
+                    task.hop,
+                    &thread,
+                    &all_bots,
+                    &mut state,
+                );
+            }
 
             state.active_handoff = None;
             state.resume_note = None;
@@ -2614,5 +2975,47 @@ mod tests {
         assert_eq!(*h1.stop_tx.borrow(), StopSignal::UserCancelled);
         let row1_cancelled = db.get_agent_run(&h1.run_id).unwrap().unwrap();
         assert_eq!(row1_cancelled.status, "cancelled");
+    }
+
+    #[test]
+    fn test_workflow_blocks_handoffs_helper() {
+        let db = Database::open_in_memory().unwrap();
+        let mut thread = db
+            .create_thread(CreateThreadReq {
+                title: "Handoff Gate".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec!["bot-tech-lead".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        assert!(!workflow_blocks_handoffs(&thread));
+
+        for (stage, expected_blocked) in [
+            ("intake", false),
+            ("grilling", true),
+            ("spec_review", true),
+            ("implementing", false),
+            ("done", false),
+        ] {
+            thread.workflow = Some(ThreadWorkflow {
+                stage: stage.to_string(),
+                ..Default::default()
+            });
+            assert_eq!(
+                workflow_blocks_handoffs(&thread),
+                expected_blocked,
+                "stage={stage}"
+            );
+        }
     }
 }

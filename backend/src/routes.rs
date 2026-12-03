@@ -102,6 +102,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/integrations/test", post(test_integration))
         .route("/api/threads", get(list_threads).post(create_thread))
         .route("/api/threads/{id}", get(get_thread).patch(update_thread).delete(delete_thread))
+        .route("/api/threads/{id}/workflow", patch(update_thread_workflow))
+        .route("/api/threads/{id}/workflow/apply-team", post(apply_workflow_team))
+        .route("/api/threads/{id}/workflow/draft-spec", post(draft_thread_spec_stream))
+        .route("/api/threads/{id}/workflow/approve-spec", post(approve_thread_spec_stream))
+        .route(
+            "/api/threads/{id}/workflow/request-changes",
+            post(request_spec_changes_stream),
+        )
         .route(
             "/api/threads/{id}/side-threads",
             get(list_side_threads).post(create_side_thread),
@@ -1451,10 +1459,18 @@ async fn update_decision(
     }
 
     let parent_thread = state.db.get_thread(&updated.thread_id).ok().flatten();
+    let ready_for_spec = prev.status != "resolved"
+        && updated.status == "resolved"
+        && parent_thread.as_ref().is_some_and(|t| {
+            t.workflow.as_ref().is_some_and(|w| w.stage == "grilling")
+                && t.open_decision_count == 0
+                && t.decision_count > 0
+        });
     Json(json!({
         "decision": updated,
         "main_message": main_message,
         "parent_thread": parent_thread,
+        "ready_for_spec": ready_for_spec,
     }))
     .into_response()
 }
@@ -1880,6 +1896,384 @@ async fn stream_thread_message(
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
 
+fn collect_recommended_bot_ids(db: &Database, wf: &ThreadWorkflow) -> Vec<String> {
+    let mut ids = wf.recommended_bot_ids.clone();
+    if let Some(ref team_id) = wf.recommended_team_id {
+        if let Ok(Some(team)) = db.get_team(team_id) {
+            for m in team.members {
+                if !ids.contains(&m.bot_id) {
+                    ids.push(m.bot_id);
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn apply_recommended_participants(
+    db: &Database,
+    thread: &Thread,
+    wf: &mut ThreadWorkflow,
+) -> (Thread, Vec<ThreadParticipant>) {
+    let mut current = thread.clone();
+    let mut added = Vec::new();
+    for bot_id in collect_recommended_bot_ids(db, wf) {
+        if !current.participants.iter().any(|p| p.bot_id == bot_id) {
+            if let Ok(Some((participant, updated))) =
+                db.add_thread_participant(&current.id, &bot_id, false)
+            {
+                current = updated;
+                added.push(participant);
+            }
+        }
+    }
+    wf.team_applied = true;
+    wf.updated_at = Utc::now().to_rfc3339();
+    if let Ok(Some(updated)) = db.update_thread_workflow(&current.id, Some(wf)) {
+        current = updated;
+    }
+    (current, added)
+}
+
+fn lead_target_for_thread(thread: &Thread) -> Vec<String> {
+    thread
+        .participants
+        .iter()
+        .find(|p| p.is_lead)
+        .or_else(|| thread.participants.first())
+        .map(|p| vec![p.bot_id.clone()])
+        .unwrap_or_default()
+}
+
+async fn update_thread_workflow(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateThreadWorkflowReq>,
+) -> Response {
+    let thread = match state.db.get_thread(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let mut wf = thread.workflow.unwrap_or_else(|| ThreadWorkflow {
+        stage: "intake".to_string(),
+        goal: thread.title.clone(),
+        context_summary: thread.topic.clone(),
+        difficulty: "moderate".to_string(),
+        risk: "medium".to_string(),
+        needs_grill: true,
+        rationale: String::new(),
+        recommended_team_id: None,
+        recommended_team_name: None,
+        recommended_bot_ids: Vec::new(),
+        recommended_bot_names: Vec::new(),
+        team_applied: false,
+        spec_markdown: String::new(),
+        spec_message_id: None,
+        spec_approved_at: None,
+        updated_at: Utc::now().to_rfc3339(),
+    });
+
+    if let Some(s) = req.stage {
+        wf.stage = s;
+    }
+    if let Some(g) = req.goal {
+        wf.goal = g;
+    }
+    if let Some(cs) = req.context_summary {
+        wf.context_summary = cs;
+    }
+    if let Some(d) = req.difficulty {
+        wf.difficulty = d;
+    }
+    if let Some(r) = req.risk {
+        wf.risk = r;
+    }
+    if let Some(ng) = req.needs_grill {
+        wf.needs_grill = ng;
+    }
+    if let Some(rat) = req.rationale {
+        wf.rationale = rat;
+    }
+    if let Some(tid) = req.recommended_team_id {
+        wf.recommended_team_id = if tid.trim().is_empty() { None } else { Some(tid) };
+    }
+    if let Some(tn) = req.recommended_team_name {
+        wf.recommended_team_name = if tn.trim().is_empty() { None } else { Some(tn) };
+    }
+    if let Some(bids) = req.recommended_bot_ids {
+        wf.recommended_bot_ids = bids;
+    }
+    if let Some(bnames) = req.recommended_bot_names {
+        wf.recommended_bot_names = bnames;
+    }
+    if let Some(ta) = req.team_applied {
+        wf.team_applied = ta;
+    }
+    if let Some(sm) = req.spec_markdown {
+        wf.spec_markdown = sm;
+    }
+    wf.updated_at = Utc::now().to_rfc3339();
+
+    match state.db.update_thread_workflow(&id, Some(&wf)) {
+        Ok(Some(updated)) => Json(json!({ "thread": updated })).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn apply_workflow_team(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let thread = match state.db.get_thread(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let Some(mut wf) = thread.workflow.clone() else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Thread does not have a workflow recommendation yet.".into(),
+        );
+    };
+
+    let (mut updated_thread, added) = apply_recommended_participants(&state.db, &thread, &mut wf);
+    if !added.is_empty() {
+        let names: Vec<String> = added.iter().map(|p| p.name.clone()).collect();
+        let _ = state.db.insert_thread_message(
+            &id,
+            "system",
+            None,
+            "System",
+            None,
+            None,
+            None,
+            &format!("Assigned {} to the thread.", names.join(", ")),
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        );
+        updated_thread = state.db.get_thread(&id).ok().flatten().unwrap_or(updated_thread);
+    }
+
+    Json(json!({
+        "thread": updated_thread,
+        "added_participants": added
+    }))
+    .into_response()
+}
+
+async fn draft_thread_spec_stream(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let thread = state
+        .db
+        .get_thread(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
+    let settings = state
+        .db
+        .get_settings()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let prompt = "All grill decisions are settled (or ready for review). Synthesize the goal, gathered context, and settled decisions into a clear, actionable implementation specification inside a ```spec-draft ... ``` block so I can review and approve it.";
+    let trigger_msg = state
+        .db
+        .insert_thread_message(
+            &id,
+            "user",
+            None,
+            &settings.user_name,
+            None,
+            None,
+            None,
+            prompt,
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        )
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let target_ids = lead_target_for_thread(&thread);
+    let (run_rx, initial_events) = state
+        .runs
+        .start_thread_run(&id, trigger_msg, vec![], false, target_ids)
+        .await
+        .map_err(|(status, msg)| err_resp(status, msg))?;
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+    forward_thread_events_to_sse(tx, initial_events, run_rx);
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
+async fn approve_thread_spec_stream(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<ApproveSpecReq>>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let thread = state
+        .db
+        .get_thread(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
+    let settings = state
+        .db
+        .get_settings()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let now = Utc::now().to_rfc3339();
+    let mut wf = thread.workflow.clone().unwrap_or_else(|| ThreadWorkflow {
+        stage: "implementing".to_string(),
+        goal: thread.title.clone(),
+        context_summary: thread.topic.clone(),
+        difficulty: "moderate".to_string(),
+        risk: "medium".to_string(),
+        needs_grill: false,
+        rationale: String::new(),
+        recommended_team_id: None,
+        recommended_team_name: None,
+        recommended_bot_ids: Vec::new(),
+        recommended_bot_names: Vec::new(),
+        team_applied: false,
+        spec_markdown: String::new(),
+        spec_message_id: None,
+        spec_approved_at: None,
+        updated_at: now.clone(),
+    });
+    if let Some(sm) = req.spec_markdown.filter(|s| !s.trim().is_empty()) {
+        wf.spec_markdown = sm;
+    }
+    wf.stage = "implementing".to_string();
+    wf.spec_approved_at = Some(now.clone());
+    wf.updated_at = now;
+
+    let (updated_thread, added_participants) = if req.apply_recommended_team.unwrap_or(true) {
+        apply_recommended_participants(&state.db, &thread, &mut wf)
+    } else {
+        let updated = state
+            .db
+            .update_thread_workflow(&id, Some(&wf))
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .unwrap_or(thread);
+        (updated, Vec::new())
+    };
+
+    let approved_msg = state
+        .db
+        .insert_thread_message(
+            &id,
+            "user",
+            None,
+            &settings.user_name,
+            None,
+            None,
+            None,
+            "Spec approved — proceed with autonomous implementation and report blockers as Action Cards if needed.",
+            wf.spec_message_id.clone(),
+            vec![],
+            vec![],
+            Some(json!({
+                "kind": "spec_approved",
+                "goal": wf.goal,
+                "spec_message_id": wf.spec_message_id,
+                "recommended_team_name": wf.recommended_team_name,
+                "recommended_bot_names": wf.recommended_bot_names,
+            })),
+            false,
+        )
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let target_ids = lead_target_for_thread(&updated_thread);
+    let (run_rx, mut initial_events) = state
+        .runs
+        .start_thread_run(&id, approved_msg, vec![], false, target_ids)
+        .await
+        .map_err(|(status, msg)| err_resp(status, msg))?;
+
+    let latest_thread = state.db.get_thread(&id).ok().flatten().unwrap_or(updated_thread);
+    for p in added_participants {
+        initial_events.push(ThreadStreamEvent::ParticipantAdded {
+            participant: p,
+            thread: latest_thread.clone(),
+        });
+    }
+    initial_events.push(ThreadStreamEvent::WorkflowUpdated {
+        thread: latest_thread,
+    });
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+    forward_thread_events_to_sse(tx, initial_events, run_rx);
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
+async fn request_spec_changes_stream(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RequestSpecChangesReq>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let feedback = req.feedback.trim();
+    if feedback.is_empty() {
+        return Err(err_resp(StatusCode::BAD_REQUEST, "Feedback cannot be empty".into()));
+    }
+    let mut thread = state
+        .db
+        .get_thread(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
+    let settings = state
+        .db
+        .get_settings()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    if let Some(mut wf) = thread.workflow.clone() {
+        wf.stage = "spec_review".to_string();
+        wf.spec_approved_at = None;
+        wf.updated_at = Utc::now().to_rfc3339();
+        if let Ok(Some(updated)) = state.db.update_thread_workflow(&id, Some(&wf)) {
+            thread = updated;
+        }
+    }
+
+    let prompt = format!(
+        "Please revise the specification based on this feedback and output the updated complete version in a ```spec-draft ... ``` block:\n\n{}",
+        feedback
+    );
+    let user_msg = state
+        .db
+        .insert_thread_message(
+            &id,
+            "user",
+            None,
+            &settings.user_name,
+            None,
+            None,
+            None,
+            &prompt,
+            thread.workflow.as_ref().and_then(|w| w.spec_message_id.clone()),
+            vec![],
+            vec![],
+            None,
+            false,
+        )
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let target_ids = lead_target_for_thread(&thread);
+    let (run_rx, mut initial_events) = state
+        .runs
+        .start_thread_run(&id, user_msg, vec![], false, target_ids)
+        .await
+        .map_err(|(status, msg)| err_resp(status, msg))?;
+    initial_events.push(ThreadStreamEvent::WorkflowUpdated { thread });
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+    forward_thread_events_to_sse(tx, initial_events, run_rx);
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
 async fn regenerate_thread_message_stream(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2209,6 +2603,13 @@ pub(crate) fn build_thread_bot_context(
             }
         }
         if thread.parent_thread_id.is_none() {
+            let teams = db.list_teams().unwrap_or_default();
+            let bots = db.list_bots().unwrap_or_default();
+            let decisions = db.list_thread_decisions(&thread.id, None).unwrap_or_default();
+            let wf_ctx = orchestrator::build_workflow_prompt_context(thread, &teams, &bots, &decisions);
+            if !wf_ctx.trim().is_empty() {
+                parts.push(wf_ctx);
+            }
             parts.push(
                 "MAIN THREAD FEED RULES:\n\
                  - The user only sees concise status updates and decisions needing their input in this main thread (raw bot-to-bot chatter is hidden).\n\
@@ -3314,5 +3715,113 @@ mod tests {
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_workflow_routes_and_ready_for_spec_signal() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            runs: RunManager::new(db.clone()),
+            db: db.clone(),
+        };
+        let thread = db
+            .create_thread(CreateThreadReq {
+                title: "Workflow Route Spec Test".into(),
+                slug: None,
+                topic: Some("Verify grill -> ready_for_spec signal".into()),
+                participant_ids: vec!["bot-tech-lead".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        let _ = update_thread_workflow(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Json(UpdateThreadWorkflowReq {
+                stage: Some("grilling".into()),
+                goal: Some("Implement RBAC cleanly".into()),
+                difficulty: Some("complex".into()),
+                risk: Some("high".into()),
+                needs_grill: Some(true),
+                recommended_bot_ids: Some(vec!["bot-builder".into()]),
+                recommended_bot_names: Some(vec!["Builder".into()]),
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        let apply_resp = apply_workflow_team(State(state.clone()), Path(thread.id.clone())).await;
+        assert_eq!(apply_resp.status(), StatusCode::OK);
+        let apply_bytes = axum::body::to_bytes(apply_resp.into_body(), 65536).await.unwrap();
+        let apply_json: serde_json::Value = serde_json::from_slice(&apply_bytes).unwrap();
+        assert_eq!(apply_json["thread"]["workflow"]["team_applied"], json!(true));
+        assert!(apply_json["thread"]["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["bot_id"] == json!("bot-builder")));
+
+        let d1 = db
+            .create_decision(
+                &thread.id,
+                CreateDecisionReq {
+                    title: "Role Scope".into(),
+                    summary: "Global vs workspace?".into(),
+                    side_thread_id: None,
+                    source_message_id: None,
+                },
+            )
+            .unwrap();
+        let d2 = db
+            .create_decision(
+                &thread.id,
+                CreateDecisionReq {
+                    title: "Audit Log".into(),
+                    summary: "Sync vs async?".into(),
+                    side_thread_id: None,
+                    source_message_id: None,
+                },
+            )
+            .unwrap();
+
+        let r1 = update_decision(
+            State(state.clone()),
+            Path(d1.id.clone()),
+            Json(UpdateDecisionReq {
+                status: Some("resolved".into()),
+                resolution: Some("Per-project".into()),
+                post_to_main: Some(false),
+                title: None,
+                summary: None,
+            }),
+        )
+        .await;
+        let b1 = axum::body::to_bytes(r1.into_body(), 65536).await.unwrap();
+        let j1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(j1["ready_for_spec"], json!(false));
+
+        let r2 = update_decision(
+            State(state),
+            Path(d2.id.clone()),
+            Json(UpdateDecisionReq {
+                status: Some("resolved".into()),
+                resolution: Some("Async queue".into()),
+                post_to_main: Some(false),
+                title: None,
+                summary: None,
+            }),
+        )
+        .await;
+        let b2 = axum::body::to_bytes(r2.into_body(), 65536).await.unwrap();
+        let j2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(j2["ready_for_spec"], json!(true));
     }
 }

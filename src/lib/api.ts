@@ -28,6 +28,8 @@ import type {
   Team,
   Thread,
   ThreadDecision,
+  ThreadParticipant,
+  ThreadWorkflow,
   ThreadMessage,
   UpdateArtifactRequest,
   UpdatesResponse,
@@ -442,6 +444,7 @@ export const api = {
       decision: ThreadDecision;
       main_message: ThreadMessage | null;
       parent_thread: Thread | null;
+      ready_for_spec?: boolean;
     }>(`/api/decisions/${decisionId}`, {
       method: 'PATCH',
       body: JSON.stringify(body)
@@ -519,6 +522,39 @@ export const api = {
   listActiveRuns: () => jsonFetch<ActiveRunSummary[]>('/api/runs/active'),
   listActionCards: () => jsonFetch<ActionCardItem[]>('/api/action-cards'),
   listAgentTasks: () => jsonFetch<AgentTaskItem[]>('/api/agents/tasks'),
+  updateThreadWorkflow: (threadId: string, body: Partial<ThreadWorkflow>) =>
+    jsonFetch<{ thread: Thread }>(`/api/threads/${threadId}/workflow`, {
+      method: 'PATCH',
+      body: JSON.stringify(body)
+    }),
+  applyWorkflowTeam: (threadId: string) =>
+    jsonFetch<{ thread: Thread; added_participants: ThreadParticipant[] }>(
+      `/api/threads/${threadId}/workflow/apply-team`,
+      { method: 'POST' }
+    ),
+  draftThreadSpecStream: (
+    threadId: string,
+    onEvent: (ev: any) => void,
+    signal?: AbortSignal
+  ) => api.streamSse(`/api/threads/${threadId}/workflow/draft-spec`, undefined, onEvent, signal),
+  approveThreadSpecStream: (
+    threadId: string,
+    body: { spec_markdown?: string; apply_recommended_team?: boolean },
+    onEvent: (ev: any) => void,
+    signal?: AbortSignal
+  ) => api.streamSse(`/api/threads/${threadId}/workflow/approve-spec`, body, onEvent, signal),
+  requestSpecChangesStream: (
+    threadId: string,
+    feedback: string,
+    onEvent: (ev: any) => void,
+    signal?: AbortSignal
+  ) =>
+    api.streamSse(
+      `/api/threads/${threadId}/workflow/request-changes`,
+      { feedback },
+      onEvent,
+      signal
+    ),
   stopThreadRun: (threadId: string) =>
     jsonFetch<{ stopped: boolean }>(`/api/threads/${threadId}/stop`, { method: 'POST' }),
   stopBotRun: (botId: string) =>

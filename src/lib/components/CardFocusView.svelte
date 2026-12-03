@@ -249,6 +249,13 @@
           ? formatClockTime(liveGlobalCard.updated_at)
           : ''
   );
+  const isGrillDecision = $derived(
+    cardBadgeKind === 'decision' &&
+      (thread?.workflow?.stage === 'grilling' ||
+        store.threadMessages.some(
+          (m) => m.metadata?.decision_id === focus?.id && m.metadata?.decision_kind === 'grill'
+        ))
+  );
   const cardThreadSlug = $derived(
     thread?.slug ?? liveGlobalCard?.thread_slug ?? 'thread'
   );
@@ -406,6 +413,12 @@
                 <span class="dec-badge warn">
                   <AlertTriangle size={12} />
                   <span>Needs your input</span>
+                </span>
+              {/if}
+              {#if isGrillDecision}
+                <span class="grill-stage-pill" title="Pre-spec grill question">
+                  <Sparkles size={11} />
+                  <span>Grill</span>
                 </span>
               {/if}
             {:else if cardBadgeKind === 'outcome'}
@@ -811,6 +824,19 @@
     color: var(--accent-color);
     background: rgba(24, 132, 252, 0.13);
     border: 1px solid rgba(24, 132, 252, 0.28);
+  }
+
+  .grill-stage-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #c084fc;
+    background: rgba(168, 85, 247, 0.14);
+    border: 1px solid rgba(168, 85, 247, 0.32);
   }
 
   .focus-title {

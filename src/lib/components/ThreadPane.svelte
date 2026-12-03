@@ -42,6 +42,8 @@
   import HandoffCard from './HandoffCard.svelte';
   import StatusUpdateCard from './StatusUpdateCard.svelte';
   import DecisionNeededCard from './DecisionNeededCard.svelte';
+  import GoalCard from './GoalCard.svelte';
+  import SpecReviewCard from './SpecReviewCard.svelte';
   import ArtifactCard from './ArtifactCard.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
@@ -64,6 +66,7 @@
   let newSideTopic = $state('');
   let creatingSideBusy = $state(false);
   let expandedMsgIds = $state<Record<string, boolean>>({});
+  let assigningWorkflowTeam = $state(false);
   let msgMenu = $state<{ msg: ThreadMessage; x: number; y: number } | null>(null);
   let topicDraft = $state('');
   let editingTopic = $state(false);
@@ -139,8 +142,21 @@
       kind === 'status_update' ||
       kind === 'decision_needed' ||
       kind === 'handoff_pickup' ||
-      kind === 'decision_resolved'
+      kind === 'decision_resolved' ||
+      kind === 'goal_card' ||
+      kind === 'spec_card' ||
+      kind === 'spec_approved'
     );
+  }
+
+  async function handleApplyWorkflowTeam() {
+    if (!thread || assigningWorkflowTeam) return;
+    assigningWorkflowTeam = true;
+    try {
+      await store.applyWorkflowTeam(thread.id);
+    } finally {
+      assigningWorkflowTeam = false;
+    }
   }
 
   // Sync drafts & scroll state when active thread changes
@@ -901,6 +917,93 @@
         </div>
       </header>
 
+      {#if thread.workflow}
+        {@const wf = thread.workflow}
+        {@const stage = wf.stage}
+        {@const skipMid = !wf.needs_grill}
+        <div class="workflow-phase-bar">
+          <div class="wpb-steps">
+            <span
+              class="wpb-step"
+              class:is-active={stage === 'intake'}
+              class:is-done={stage !== 'intake'}
+            >
+              1. Goal
+            </span>
+            <span class="wpb-arrow">→</span>
+            <span
+              class="wpb-step"
+              class:is-skipped={skipMid}
+              class:is-active={!skipMid && stage === 'grilling'}
+              class:is-done={!skipMid && (stage === 'spec_review' || stage === 'implementing' || stage === 'done')}
+            >
+              2. Grill{#if !skipMid && stage === 'grilling' && openDecisionsCount > 0} ({openDecisionsCount}){/if}
+            </span>
+            <span class="wpb-arrow">→</span>
+            <span
+              class="wpb-step"
+              class:is-skipped={skipMid}
+              class:is-active={!skipMid && stage === 'spec_review'}
+              class:is-done={!skipMid && (stage === 'implementing' || stage === 'done')}
+            >
+              3. Spec
+            </span>
+            <span class="wpb-arrow">→</span>
+            <span
+              class="wpb-step"
+              class:is-active={stage === 'implementing'}
+              class:is-done={stage === 'done'}
+            >
+              4. Implement
+            </span>
+          </div>
+
+          <div class="wpb-actions">
+            {#if !wf.team_applied && (wf.recommended_team_name || wf.recommended_bot_ids.length > 0)}
+              <button
+                type="button"
+                class="wpb-btn"
+                disabled={assigningWorkflowTeam}
+                onclick={handleApplyWorkflowTeam}
+              >
+                {assigningWorkflowTeam ? 'Assigning…' : `Assign ${wf.recommended_team_name || 'Team'}`}
+              </button>
+            {/if}
+            {#if stage === 'grilling'}
+              {#if openDecisionsCount > 0}
+                <button type="button" class="wpb-btn is-warn" onclick={openFirstDecisionCard}>
+                  Start Grill ({openDecisionsCount})
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="wpb-btn"
+                disabled={isStreaming}
+                onclick={() => store.draftThreadSpec(thread.id)}
+              >
+                Draft Spec
+              </button>
+            {:else if stage === 'spec_review'}
+              <button
+                type="button"
+                class="wpb-btn is-ok"
+                disabled={isStreaming}
+                onclick={() => store.approveThreadSpec(thread.id)}
+              >
+                Approve &amp; Implement
+              </button>
+            {:else if stage === 'implementing'}
+              <span class="wpb-auto-tag">
+                {#if isStreaming || workingBots.length > 0}
+                  <TypingDots size={3.5} color="#22c55e" />
+                {/if}
+                <span>Autonomous</span>
+              </span>
+            {/if}
+          </div>
+        </div>
+      {/if}
+
       <!-- Slack-style Left-Aligned Message Stream -->
       <div class="thread-scroll" bind:this={scrollEl} onscroll={handleScroll}>
         <div class="thread-stream">
@@ -991,6 +1094,62 @@
                     {/each}
                   </div>
                 {/if}
+              </div>
+            {:else if msg.metadata?.kind === 'goal_card'}
+              {@const cardWf = thread.workflow ?? msg.metadata.workflow}
+              {#if cardWf}
+                <div
+                  class="system-card-row"
+                  class:msg-highlight={store.highlightMessageId === msg.id}
+                  data-msg-id={msg.id}
+                >
+                  <GoalCard
+                    workflow={cardWf}
+                    timestamp={formatClockTime(msg.created_at)}
+                    openDecisionCount={openDecisionsCount}
+                    assigning={assigningWorkflowTeam}
+                    onApplyTeam={handleApplyWorkflowTeam}
+                    onStartGrill={openDecisionsCount > 0
+                      ? openFirstDecisionCard
+                      : () => store.draftThreadSpec(thread.id)}
+                  />
+                </div>
+              {/if}
+            {:else if msg.metadata?.kind === 'spec_card'}
+              <div
+                class="system-card-row"
+                class:msg-highlight={store.highlightMessageId === msg.id}
+                data-msg-id={msg.id}
+              >
+                <SpecReviewCard
+                  specMarkdown={msg.metadata.spec_markdown || msg.content}
+                  workflow={thread.workflow}
+                  timestamp={formatClockTime(msg.created_at)}
+                  settledDecisionCount={resolvedDecisionsCount || msg.metadata.settled_decision_count || 0}
+                  busy={isStreaming}
+                  onApprove={(md) => store.approveThreadSpec(thread.id, md)}
+                  onSaveEdit={(md) => store.updateThreadSpecDraft(thread.id, md)}
+                  onRequestChanges={(fb) => store.requestSpecChanges(thread.id, fb)}
+                />
+              </div>
+            {:else if msg.metadata?.kind === 'spec_approved'}
+              <div
+                class="system-card-row"
+                class:msg-highlight={store.highlightMessageId === msg.id}
+                data-msg-id={msg.id}
+              >
+                <div class="decision-resolved-card">
+                  <div class="drc-head">
+                    <span class="drc-icon" aria-hidden="true">
+                      <CheckCircle2 size={15} color="#22c55e" />
+                    </span>
+                    <span class="drc-label">Spec Approved</span>
+                    <span class="drc-title">
+                      {msg.metadata.goal || thread.workflow?.goal || 'Implementation started'}
+                    </span>
+                  </div>
+                  <p class="drc-body">{msg.content}</p>
+                </div>
               </div>
             {:else if msg.metadata?.kind === 'decision_resolved'}
               <div
@@ -1126,7 +1285,63 @@
                         onOpenSideThread={() => openMessageCard(msg)}
                       />
                     </div>
-                  {:else if msg.metadata?.kind === 'decision_resolved'}
+                  {:else if msg.metadata?.kind === 'goal_card'}
+              {@const cardWf = thread.workflow ?? msg.metadata.workflow}
+              {#if cardWf}
+                <div
+                  class="system-card-row"
+                  class:msg-highlight={store.highlightMessageId === msg.id}
+                  data-msg-id={msg.id}
+                >
+                  <GoalCard
+                    workflow={cardWf}
+                    timestamp={formatClockTime(msg.created_at)}
+                    openDecisionCount={openDecisionsCount}
+                    assigning={assigningWorkflowTeam}
+                    onApplyTeam={handleApplyWorkflowTeam}
+                    onStartGrill={openDecisionsCount > 0
+                      ? openFirstDecisionCard
+                      : () => store.draftThreadSpec(thread.id)}
+                  />
+                </div>
+              {/if}
+            {:else if msg.metadata?.kind === 'spec_card'}
+              <div
+                class="system-card-row"
+                class:msg-highlight={store.highlightMessageId === msg.id}
+                data-msg-id={msg.id}
+              >
+                <SpecReviewCard
+                  specMarkdown={msg.metadata.spec_markdown || msg.content}
+                  workflow={thread.workflow}
+                  timestamp={formatClockTime(msg.created_at)}
+                  settledDecisionCount={resolvedDecisionsCount || msg.metadata.settled_decision_count || 0}
+                  busy={isStreaming}
+                  onApprove={(md) => store.approveThreadSpec(thread.id, md)}
+                  onSaveEdit={(md) => store.updateThreadSpecDraft(thread.id, md)}
+                  onRequestChanges={(fb) => store.requestSpecChanges(thread.id, fb)}
+                />
+              </div>
+            {:else if msg.metadata?.kind === 'spec_approved'}
+              <div
+                class="system-card-row"
+                class:msg-highlight={store.highlightMessageId === msg.id}
+                data-msg-id={msg.id}
+              >
+                <div class="decision-resolved-card">
+                  <div class="drc-head">
+                    <span class="drc-icon" aria-hidden="true">
+                      <CheckCircle2 size={15} color="#22c55e" />
+                    </span>
+                    <span class="drc-label">Spec Approved</span>
+                    <span class="drc-title">
+                      {msg.metadata.goal || thread.workflow?.goal || 'Implementation started'}
+                    </span>
+                  </div>
+                  <p class="drc-body">{msg.content}</p>
+                </div>
+              </div>
+            {:else if msg.metadata?.kind === 'decision_resolved'}
                     <div class="card-msg-wrap">
                       <div class="decision-resolved-card">
                         <div class="drc-head">
@@ -3456,5 +3671,112 @@
 
   .artifact-drawer-row:hover {
     background: var(--bg-surface-hover);
+  }
+
+  .workflow-phase-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 18px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+
+  .wpb-steps {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .wpb-step {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .wpb-step.is-active {
+    color: var(--accent-color);
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
+  .wpb-step.is-done {
+    color: #22c55e;
+    background: rgba(34, 197, 94, 0.12);
+    border-color: rgba(34, 197, 94, 0.28);
+  }
+
+  .wpb-step.is-skipped {
+    opacity: 0.45;
+    text-decoration: line-through;
+  }
+
+  .wpb-arrow {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .wpb-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .wpb-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-composer);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .wpb-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+  }
+
+  .wpb-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .wpb-btn.is-warn {
+    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.34);
+  }
+
+  .wpb-btn.is-ok {
+    color: #22c55e;
+    background: rgba(34, 197, 94, 0.14);
+    border-color: rgba(34, 197, 94, 0.36);
+  }
+
+  .wpb-auto-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #22c55e;
+    background: rgba(34, 197, 94, 0.12);
+    border: 1px solid rgba(34, 197, 94, 0.28);
   }
 </style>

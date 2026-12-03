@@ -514,6 +514,7 @@ impl Database {
             "TEXT NOT NULL DEFAULT 'orchestrated'",
         )?;
         ensure_column(&conn, "threads", "acp_working_dir", "TEXT")?;
+        ensure_column(&conn, "threads", "workflow_json", "TEXT")?;
         conn.execute_batch(
             "
             CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id, last_message_at DESC);
@@ -2746,6 +2747,11 @@ impl Database {
         let parent_thread_id: Option<String> = r.get(13)?;
         let decision_id: Option<String> = r.get(17)?;
         let execution_mode = "orchestrated".to_string();
+        let workflow_json: Option<String> = r.get(22)?;
+        let workflow = workflow_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| serde_json::from_str::<ThreadWorkflow>(s).ok());
         Ok(Thread {
             id: r.get(0)?,
             title: r.get(1)?,
@@ -2770,6 +2776,7 @@ impl Database {
             open_decision_count: r.get(19)?,
             execution_mode,
             acp_working_dir: r.get(21)?,
+            workflow,
             projects: Vec::new(),
         })
     }
@@ -2795,7 +2802,7 @@ impl Database {
                          THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                          ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                     END AS open_decision_count,
-                    t.execution_mode, t.acp_working_dir
+                    t.execution_mode, t.acp_working_dir, t.workflow_json
              FROM threads t
              ORDER BY t.pinned DESC, t.last_message_at DESC"
         } else {
@@ -2813,7 +2820,7 @@ impl Database {
                          THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                          ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                     END AS open_decision_count,
-                    t.execution_mode, t.acp_working_dir
+                    t.execution_mode, t.acp_working_dir, t.workflow_json
              FROM threads t
              WHERE t.parent_thread_id IS NULL
              ORDER BY t.pinned DESC, t.last_message_at DESC"
@@ -2853,7 +2860,7 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                         END AS open_decision_count,
-                        t.execution_mode, t.acp_working_dir
+                        t.execution_mode, t.acp_working_dir, t.workflow_json
                  FROM threads t WHERE t.id = ?1",
                 params![id],
                 Self::row_to_thread,
@@ -2889,7 +2896,7 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                         END AS open_decision_count,
-                        t.execution_mode, t.acp_working_dir
+                        t.execution_mode, t.acp_working_dir, t.workflow_json
                  FROM threads t
                  WHERE t.parent_thread_id = ?1 AND t.decision_id IS NULL
                  ORDER BY t.last_message_at DESC",
@@ -2933,7 +2940,7 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                         END AS open_decision_count,
-                        t.execution_mode, t.acp_working_dir
+                        t.execution_mode, t.acp_working_dir, t.workflow_json
                  FROM threads t
                  WHERE t.parent_thread_id = ?1 AND t.parent_message_id = ?2 AND t.decision_id IS NULL
                  ORDER BY t.created_at ASC
@@ -3305,6 +3312,30 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
         self.get_thread(id)
+    }
+
+    pub fn update_thread_workflow(
+        &self,
+        thread_id: &str,
+        workflow: Option<&ThreadWorkflow>,
+    ) -> Result<Option<Thread>, String> {
+        if self.get_thread(thread_id)?.is_none() {
+            return Ok(None);
+        }
+        let now = Utc::now().to_rfc3339();
+        let workflow_json = match workflow {
+            Some(wf) => Some(serde_json::to_string(wf).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE threads SET workflow_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params![workflow_json, now, thread_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.get_thread(thread_id)
     }
 
     pub fn delete_thread(&self, id: &str) -> Result<bool, String> {
@@ -4942,7 +4973,7 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
                              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
                         END AS open_decision_count,
-                        t.execution_mode, t.acp_working_dir
+                        t.execution_mode, t.acp_working_dir, t.workflow_json
                  FROM threads t
                  WHERE t.updated_at > ?1
                  ORDER BY t.pinned DESC, t.last_message_at DESC",
@@ -8421,5 +8452,56 @@ mod tests {
         let tasks = db.list_global_agent_tasks(40).unwrap();
         assert!(tasks.iter().any(|t| t.bot_id == "bot-builder" && t.status == "in_progress"));
         assert!(tasks.iter().any(|t| t.bot_id == "bot-tech-lead" && t.status == "needs_input"));
+    }
+
+    #[test]
+    fn test_thread_workflow_persistence() {
+        let db = Database::open_in_memory().unwrap();
+        let thr = db
+            .create_thread(CreateThreadReq {
+                title: "Workflow Feature".into(),
+                slug: None,
+                topic: Some("Verify durable workflow metadata".into()),
+                participant_ids: vec!["bot-tech-lead".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        assert!(thr.workflow.is_none());
+
+        let wf = ThreadWorkflow {
+            stage: "grilling".into(),
+            goal: "Build a durable workflow bar".into(),
+            context_summary: "Checked db and models.".into(),
+            difficulty: "complex".into(),
+            risk: "high".into(),
+            needs_grill: true,
+            rationale: "Schema changes are hard to reverse.".into(),
+            recommended_team_id: Some("team-dev".into()),
+            recommended_team_name: Some("Engineering".into()),
+            recommended_bot_ids: vec!["bot-tech-lead".into(), "bot-builder".into()],
+            recommended_bot_names: vec!["Tech Lead".into(), "Builder".into()],
+            team_applied: false,
+            spec_markdown: String::new(),
+            spec_message_id: None,
+            spec_approved_at: None,
+            updated_at: Utc::now().to_rfc3339(),
+        };
+
+        let updated = db.update_thread_workflow(&thr.id, Some(&wf)).unwrap().unwrap();
+        assert_eq!(updated.workflow.as_ref(), Some(&wf));
+
+        let reloaded = db.get_thread(&thr.id).unwrap().unwrap();
+        assert_eq!(reloaded.workflow.as_ref(), Some(&wf));
+
+        let cleared = db.update_thread_workflow(&thr.id, None).unwrap().unwrap();
+        assert!(cleared.workflow.is_none());
     }
 }

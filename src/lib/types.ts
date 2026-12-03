@@ -335,6 +335,25 @@ export interface ThreadDecision {
   resolved_at: string | null;
 }
 
+export interface ThreadWorkflow {
+  stage: 'intake' | 'grilling' | 'spec_review' | 'implementing' | 'done' | string;
+  goal: string;
+  context_summary: string;
+  difficulty: 'simple' | 'moderate' | 'complex' | string;
+  risk: 'low' | 'medium' | 'high' | string;
+  needs_grill: boolean;
+  rationale: string;
+  recommended_team_id: string | null;
+  recommended_team_name: string | null;
+  recommended_bot_ids: string[];
+  recommended_bot_names: string[];
+  team_applied: boolean;
+  spec_markdown: string;
+  spec_message_id: string | null;
+  spec_approved_at: string | null;
+  updated_at: string;
+}
+
 export interface Thread {
   id: string;
   title: string;
@@ -343,6 +362,7 @@ export interface Thread {
   status: 'active' | 'resolved' | 'archived' | string;
   execution_mode?: 'orchestrated' | string;
   acp_working_dir?: string | null;
+  workflow?: ThreadWorkflow | null;
   projects?: Project[];
   created_by_bot_id: string | null;
   origin_message_id: string | null;
