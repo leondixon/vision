@@ -1188,7 +1188,9 @@ impl RunManager {
                                     last_partial_save = Instant::now();
                                 }
                                 if !state.is_main_thread {
-                                    let visible = art_filter.push(&delta);
+                                    let visible = orchestrator::strip_acp_activity_markers(
+                                        &art_filter.push(&delta),
+                                    );
                                     if !visible.is_empty() {
                                         {
                                             let mut snap = handle.snapshot.write().await;
@@ -1249,7 +1251,7 @@ impl RunManager {
                     }));
             }
             if !state.is_main_thread && !had_error {
-                let tail = art_filter.finish();
+                let tail = orchestrator::strip_acp_activity_markers(&art_filter.finish());
                 if !tail.is_empty() {
                     let mut snap = handle.snapshot.write().await;
                     snap.streaming_text.push_str(&tail);
@@ -1608,19 +1610,19 @@ impl RunManager {
                         sig.summary.clone()
                     };
 
+                    let has_artifacts = !artifact_blocks.is_empty() || !tool_art_ids.is_empty();
+                    let is_actionable_blocker = sig.status == "blocked";
+                    let is_direct_user_reply = extracted.is_empty()
+                        && reply_mentions.is_empty()
+                        && sig.status != "in_progress"
+                        && !orchestrator::is_trivial_status_text(&status_text);
+
                     let mut status_msg_id: Option<String> = None;
                     if !emitted_workflow_card
-                        && (!status_text.is_empty()
-                            || extracted.is_empty()
-                            || !artifact_blocks.is_empty()
-                            || !tool_art_ids.is_empty())
+                        && (is_actionable_blocker || has_artifacts || is_direct_user_reply)
                     {
                         let effective_text = if status_text.is_empty() {
-                            if !artifact_blocks.is_empty() || !tool_art_ids.is_empty() {
-                                "Shared an artifact in the Viewer.".to_string()
-                            } else {
-                                "Working on it.".to_string()
-                            }
+                            "Shared an artifact in the Viewer.".to_string()
                         } else {
                             status_text
                         };

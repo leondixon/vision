@@ -39,7 +39,6 @@
   import CardFocusView from './CardFocusView.svelte';
   import AgentsChatView from './AgentsChatView.svelte';
   import MessageSummaryCard from './MessageSummaryCard.svelte';
-  import HandoffCard from './HandoffCard.svelte';
   import StatusUpdateCard from './StatusUpdateCard.svelte';
   import DecisionNeededCard from './DecisionNeededCard.svelte';
   import GoalCard from './GoalCard.svelte';
@@ -52,7 +51,9 @@
     formatClockTime,
     formatMessageTimestamp,
     renderThreadMarkdown,
-    handleMarkdownClickEvent
+    handleMarkdownClickEvent,
+    stripAcpActivityMarkers,
+    isTrivialStatusText
   } from '../markdown';
   import { formatModelBadge, type ModelBadge } from '../models';
   import type { ThreadMessage } from '../types';
@@ -120,18 +121,43 @@
   const resolvedDecisionsCount = $derived(
     store.threadDecisions.filter((d) => d.status === 'resolved').length
   );
+  function isActionableStatusMessage(msg: ThreadMessage): boolean {
+    const status = String(msg.metadata?.status ?? '').toLowerCase();
+    if (status === 'blocked' || status === 'failed') return true;
+    if ((msg.artifacts?.length ?? 0) > 0 || (msg.attachments?.length ?? 0) > 0) return true;
+    if (status === 'in_progress') return false;
+    const body = stripAcpActivityMarkers(msg.metadata?.summary || msg.content || '');
+    return !isTrivialStatusText(body) && (msg.mentions?.length ?? 0) === 0;
+  }
+
   const agentsChatterCount = $derived(
     store.threadMessages.filter((m) => {
       const k = m.metadata?.kind;
-      return k === 'agent_chatter' || k === 'handoff_pickup' || k === 'handoff_response';
+      if (k === 'agent_chatter' || k === 'handoff_pickup' || k === 'handoff_response') {
+        return true;
+      }
+      if (k === 'status_update' && !isActionableStatusMessage(m)) {
+        return Boolean(stripAcpActivityMarkers(m.metadata?.summary || m.content || ''));
+      }
+      return false;
     }).length
   );
 
-  // Filter out agent-to-agent chatter from the main thread stream (shown in Agents Chat)
+  // Main thread stream stays clean and actionable: hide agent-to-agent handoffs,
+  // chatter, tool-call progress noise, and trivial "Done." cards into Agents Chat.
   const visibleMessages = $derived(
     store.threadMessages.filter((msg) => {
       const kind = msg.metadata?.kind;
-      if (kind === 'handoff_response' || kind === 'agent_chatter') return false;
+      if (kind === 'handoff_response' || kind === 'handoff_pickup' || kind === 'agent_chatter') {
+        return false;
+      }
+      if (kind === 'status_update') {
+        return isActionableStatusMessage(msg);
+      }
+      if (msg.sender_type === 'bot' && !kind) {
+        if ((msg.artifacts?.length ?? 0) > 0 || (msg.attachments?.length ?? 0) > 0) return true;
+        return !isTrivialStatusText(msg.content);
+      }
       return true;
     })
   );
@@ -141,7 +167,6 @@
     return (
       kind === 'status_update' ||
       kind === 'decision_needed' ||
-      kind === 'handoff_pickup' ||
       kind === 'decision_resolved' ||
       kind === 'goal_card' ||
       kind === 'spec_card' ||
@@ -347,22 +372,6 @@
         sideThreadId: msg.side_thread_id ?? null
       });
     }
-  }
-
-  function jumpToLocalMessage(msgId: string) {
-    if (!scrollEl || !msgId) return;
-    store.highlightMessageId = msgId;
-    requestAnimationFrame(() => {
-      const el = scrollEl?.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(msgId)}"]`);
-      if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
-    });
-    setTimeout(() => {
-      if (store.highlightMessageId === msgId) {
-        store.highlightMessageId = null;
-      }
-    }, 2400);
   }
 
   async function submitNewSideThread() {
@@ -813,10 +822,14 @@
                         <div class="st-row-body">
                           <span class="st-row-title">{st.title}</span>
                           {#if st.last_message_preview || st.topic}
-                            <span class="st-row-sub">{st.last_message_preview || st.topic}</span>
+                            <span class="st-row-sub">
+                              {stripAcpActivityMarkers(st.last_message_preview || st.topic)}
+                            </span>
                           {/if}
                         </div>
-                        {#if (st.message_count ?? 0) > 0}
+                        {#if store.isThreadStreaming(st.id)}
+                          <TypingDots size={3.5} color="#f59e0b" />
+                        {:else if (st.message_count ?? 0) > 0}
                           <span class="st-row-count">{st.message_count}</span>
                         {/if}
                       </button>
@@ -1076,25 +1089,6 @@
                   </div>
                 {/if}
               </div>
-            {:else if msg.metadata?.kind === 'handoff_pickup'}
-              <div
-                class="system-card-row"
-                class:msg-highlight={store.highlightMessageId === msg.id}
-                data-msg-id={msg.id}
-              >
-                <HandoffCard
-                  metadata={msg.metadata}
-                  fallbackText={msg.content}
-                  onOpenSideThread={() => openMessageCard(msg)}
-                />
-                {#if (msg.artifacts?.length ?? 0) > 0}
-                  <div class="artifacts-wrap">
-                    {#each msg.artifacts ?? [] as art (art.id)}
-                      <ArtifactCard artifact={art} />
-                    {/each}
-                  </div>
-                {/if}
-              </div>
             {:else if msg.metadata?.kind === 'goal_card'}
               {@const cardWf = thread.workflow ?? msg.metadata.workflow}
               {#if cardWf}
@@ -1276,72 +1270,7 @@
                         <button class="btn-primary" onclick={() => saveEditMsg(msg)}>Save</button>
                       </div>
                     </div>
-                  {:else if msg.metadata?.kind === 'handoff_pickup'}
-                    <div class="card-msg-wrap">
-                      <HandoffCard
-                        metadata={msg.metadata}
-                        fallbackText={msg.content}
-                        onJumpToSource={jumpToLocalMessage}
-                        onOpenSideThread={() => openMessageCard(msg)}
-                      />
-                    </div>
-                  {:else if msg.metadata?.kind === 'goal_card'}
-              {@const cardWf = thread.workflow ?? msg.metadata.workflow}
-              {#if cardWf}
-                <div
-                  class="system-card-row"
-                  class:msg-highlight={store.highlightMessageId === msg.id}
-                  data-msg-id={msg.id}
-                >
-                  <GoalCard
-                    workflow={cardWf}
-                    timestamp={formatClockTime(msg.created_at)}
-                    openDecisionCount={openDecisionsCount}
-                    assigning={assigningWorkflowTeam}
-                    onApplyTeam={handleApplyWorkflowTeam}
-                    onStartGrill={openDecisionsCount > 0
-                      ? openFirstDecisionCard
-                      : () => store.draftThreadSpec(thread.id)}
-                  />
-                </div>
-              {/if}
-            {:else if msg.metadata?.kind === 'spec_card'}
-              <div
-                class="system-card-row"
-                class:msg-highlight={store.highlightMessageId === msg.id}
-                data-msg-id={msg.id}
-              >
-                <SpecReviewCard
-                  specMarkdown={msg.metadata.spec_markdown || msg.content}
-                  workflow={thread.workflow}
-                  timestamp={formatClockTime(msg.created_at)}
-                  settledDecisionCount={resolvedDecisionsCount || msg.metadata.settled_decision_count || 0}
-                  busy={isStreaming}
-                  onApprove={(md) => store.approveThreadSpec(thread.id, md)}
-                  onSaveEdit={(md) => store.updateThreadSpecDraft(thread.id, md)}
-                  onRequestChanges={(fb) => store.requestSpecChanges(thread.id, fb)}
-                />
-              </div>
-            {:else if msg.metadata?.kind === 'spec_approved'}
-              <div
-                class="system-card-row"
-                class:msg-highlight={store.highlightMessageId === msg.id}
-                data-msg-id={msg.id}
-              >
-                <div class="decision-resolved-card">
-                  <div class="drc-head">
-                    <span class="drc-icon" aria-hidden="true">
-                      <CheckCircle2 size={15} color="#22c55e" />
-                    </span>
-                    <span class="drc-label">Spec Approved</span>
-                    <span class="drc-title">
-                      {msg.metadata.goal || thread.workflow?.goal || 'Implementation started'}
-                    </span>
-                  </div>
-                  <p class="drc-body">{msg.content}</p>
-                </div>
-              </div>
-            {:else if msg.metadata?.kind === 'decision_resolved'}
+                  {:else if msg.metadata?.kind === 'decision_resolved'}
                     <div class="card-msg-wrap">
                       <div class="decision-resolved-card">
                         <div class="drc-head">

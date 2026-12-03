@@ -3,7 +3,7 @@
   import BotAvatar from './BotAvatar.svelte';
   import TypingDots from './TypingDots.svelte';
   import { store } from '../stores/app.svelte';
-  import { formatClockTime, renderThreadMarkdown, handleMarkdownClickEvent } from '../markdown';
+  import { formatClockTime, renderThreadMarkdown, handleMarkdownClickEvent, stripAcpActivityMarkers } from '../markdown';
 
   const thread = $derived(store.activeThread);
   const participants = $derived(thread?.participants ?? []);
@@ -14,9 +14,15 @@
     const filter = store.agentsChatFilterBotId;
     return store.threadMessages.filter((m) => {
       const kind = m.metadata?.kind;
-      if (kind !== 'agent_chatter' && kind !== 'handoff_pickup' && kind !== 'handoff_response') {
+      const isStatusLog =
+        kind === 'status_update' &&
+        String(m.metadata?.status ?? '').toLowerCase() !== 'blocked' &&
+        String(m.metadata?.status ?? '').toLowerCase() !== 'failed';
+      if (kind !== 'agent_chatter' && kind !== 'handoff_pickup' && kind !== 'handoff_response' && !isStatusLog) {
         return false;
       }
+      const cleanBody = stripAcpActivityMarkers(m.metadata?.summary || m.content || '');
+      if (!cleanBody && kind !== 'handoff_pickup') return false;
       if (filter === 'all') return true;
       const fromId = m.metadata?.from_bot_id ?? m.sender_bot_id;
       const toId = m.metadata?.to_bot_id;
@@ -98,7 +104,7 @@
       {#each chatterMessages as msg (msg.id)}
         {@const fromBot = resolveBot(msg.metadata?.from_bot_id ?? msg.sender_bot_id, msg.sender_name)}
         {@const toBot = resolveBot(msg.metadata?.to_bot_id)}
-        {@const handoffLabel = msg.metadata?.handoff_label || (msg.metadata?.kind === 'handoff_pickup' ? 'Picked up task' : '')}
+        {@const handoffLabel = stripAcpActivityMarkers(msg.metadata?.handoff_label || (msg.metadata?.kind === 'handoff_pickup' ? 'Picked up task' : msg.metadata?.kind === 'status_update' ? 'Progress log' : ''))}
         <div class="ap-msg">
           <div class="ap-msg-head">
             <div class="ap-trail">
@@ -122,7 +128,7 @@
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div class="ap-body md-content selectable" onclick={handleMarkdownClick}>
-            {@html renderThreadMarkdown(msg.content, knownBotNames)}
+            {@html renderThreadMarkdown(stripAcpActivityMarkers(msg.content || msg.metadata?.summary || ''), knownBotNames)}
           </div>
         </div>
       {/each}

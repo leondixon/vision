@@ -12,6 +12,7 @@
   import TypingDots from './TypingDots.svelte';
   import { store } from '../stores/app.svelte';
   import { formatModelBadge } from '../models';
+  import { stripAcpActivityMarkers } from '../markdown';
   import type { AgentTaskItem, Bot } from '../types';
 
   let expandedTaskIds = $state<Record<string, boolean>>({});
@@ -255,17 +256,17 @@
                         <Circle size={11} color="var(--text-muted)" />
                       {/if}
                     </span>
-                    <span class="agc-task-title">{task.title}</span>
+                    <span class="agc-task-title">{stripAcpActivityMarkers(task.title)}</span>
                     {#if task.thread_slug}
                       <span class="card-thread-chip">#{task.thread_slug}</span>
                     {/if}
                   </div>
-                  <div class="agc-task-summary">{task.summary}</div>
+                  <div class="agc-task-summary">{stripAcpActivityMarkers(task.summary)}</div>
                 </button>
 
                 {#if expanded}
                   <div class="agc-task-detail">
-                    <p>{task.detail}</p>
+                    <p>{stripAcpActivityMarkers(task.detail)}</p>
                     {#if task.thread_id}
                       <div class="agc-task-links">
                         <button

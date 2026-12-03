@@ -563,12 +563,71 @@ export function handleMarkdownClickEvent(
   return false;
 }
 
+export function stripAcpActivityMarkers(raw: string): string {
+  if (!raw) return '';
+  let out = raw
+    // Complete _[Thinking...]_ or __[Thinking...]__ markers
+    .replace(/_{1,2}\[\s*thinking(?:\.\.\.|…)?\s*\]_{1,2}/gi, '')
+    // Complete _[Using tool: ...]_ or __[Using tool: ...]__ markers
+    .replace(/_{1,2}\[\s*using tool:[^\n\]]*\](?:_{1,2})?/gi, '')
+    // Truncated / unclosed trailing _[Thinking... or _[Using tool:... markers
+    .replace(/_{1,2}\[\s*(?:thinking|using tool:)[^\n]*/gi, '');
+
+  const lines = out.split(/\r?\n/);
+  const kept: string[] = [];
+  let blankRun = 0;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const lower = trimmed.toLowerCase();
+    if (
+      lower === '[thinking...]' ||
+      lower === '[thinking…]' ||
+      lower.startsWith('[thinking...') ||
+      (lower.startsWith('[using tool:') && lower.endsWith(']'))
+    ) {
+      continue;
+    }
+    if (!trimmed) {
+      blankRun += 1;
+      if (blankRun <= 1 && kept.length > 0) kept.push('');
+    } else {
+      blankRun = 0;
+      kept.push(line.replace(/\s+$/, ''));
+    }
+  }
+  return kept.join('\n').trim();
+}
+
+export function isTrivialStatusText(raw: string): boolean {
+  const cleaned = stripAcpActivityMarkers(raw)
+    .trim()
+    .replace(/[.!…:\s]+$/g, '')
+    .trim()
+    .toLowerCase();
+  if (!cleaned) return true;
+  return (
+    cleaned === 'done' ||
+    cleaned === 'working on it' ||
+    cleaned === 'working' ||
+    cleaned === 'completed' ||
+    cleaned === 'complete' ||
+    cleaned === 'finished' ||
+    cleaned === 'ok' ||
+    cleaned === 'okay' ||
+    cleaned === 'sure' ||
+    cleaned === 'got it' ||
+    cleaned === 'understood' ||
+    cleaned === 'on it' ||
+    cleaned === 'acknowledged'
+  );
+}
+
 export function renderMarkdown(input: string, options?: { imageBaseUrl?: string }): string {
-  return renderCore(input, { imageBaseUrl: options?.imageBaseUrl });
+  return renderCore(stripAcpActivityMarkers(input), { imageBaseUrl: options?.imageBaseUrl });
 }
 
 export function renderThreadMarkdown(raw: string, botNames?: string[]): string {
-  return renderCore(raw, { enableMentions: true, botNames });
+  return renderCore(stripAcpActivityMarkers(raw), { enableMentions: true, botNames });
 }
 
 export function formatClockTime(iso: string): string {

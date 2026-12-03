@@ -1,6 +1,7 @@
 <script lang="ts">
   import { CheckCircle2, AlertTriangle, Info, MessageSquare, ArrowRight } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
+  import { stripAcpActivityMarkers } from '../markdown';
 
   interface Props {
     senderName: string;
@@ -25,6 +26,7 @@
   }: Props = $props();
 
   const normalizedStatus = $derived(String(status || 'completed').toLowerCase());
+  const cleanSummary = $derived(stripAcpActivityMarkers(summary));
   const isInProgress = $derived(normalizedStatus === 'in_progress');
   const isBlocked = $derived(normalizedStatus === 'blocked' || normalizedStatus === 'failed');
   const isCompleted = $derived(normalizedStatus === 'completed');
@@ -68,8 +70,8 @@
     {/if}
   </div>
 
-  {#if summary}
-    <p class="status-summary">{summary}</p>
+  {#if cleanSummary}
+    <p class="status-summary">{cleanSummary}</p>
   {/if}
 
   {#if onOpenCard}

@@ -40,6 +40,7 @@
   import BotAvatar from './BotAvatar.svelte';
   import TypingDots from './TypingDots.svelte';
   import { navHistory } from '../navigation.svelte';
+  import { stripAcpActivityMarkers } from '../markdown';
   import { store } from '../stores/app.svelte';
   import type { Bot, Project, Team, Thread } from '../types';
 
@@ -1482,7 +1483,9 @@
       {#if hoverWorkCtx}
         <div class="ahc-live-box">
           <span class="ahc-live-label">Current focus</span>
-          <span class="ahc-live-text">{hoverWorkCtx.activity || hoverWorkCtx.label}</span>
+          <span class="ahc-live-text">
+            {stripAcpActivityMarkers(hoverWorkCtx.activity || hoverWorkCtx.label)}
+          </span>
         </div>
       {/if}
 
@@ -1494,9 +1497,9 @@
           {#each hoverTasks as task (task.id)}
             <div class="ahc-task-row">
               <span class="ahc-task-ico is-{task.status}">
-                {#if task.status === 'working'}
+                {#if task.status === 'working' || task.status === 'in_progress'}
                   <TypingDots size={3} color="#f59e0b" />
-                {:else if task.status === 'blocked'}
+                {:else if task.status === 'blocked' || task.status === 'needs_input'}
                   <AlertTriangle size={12} />
                 {:else if task.status === 'done'}
                   <CheckCircle2 size={12} />
@@ -1505,8 +1508,8 @@
                 {/if}
               </span>
               <div class="ahc-task-body">
-                <div class="ahc-task-title">{task.title}</div>
-                <div class="ahc-task-meta">#{task.thread_slug} · {task.status}</div>
+                <div class="ahc-task-title">{stripAcpActivityMarkers(task.title)}</div>
+                <div class="ahc-task-meta">#{task.thread_slug} · {task.status.replace('_', ' ')}</div>
               </div>
             </div>
           {/each}
@@ -2629,7 +2632,8 @@
     color: var(--text-muted);
   }
 
-  .ahc-task-ico.is-blocked {
+  .ahc-task-ico.is-blocked,
+  .ahc-task-ico.is-needs_input {
     color: #f59e0b;
   }
 

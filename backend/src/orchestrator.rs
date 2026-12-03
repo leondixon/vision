@@ -1110,31 +1110,60 @@ fn contains_any_keyword(lower: &str, keywords: &[&str]) -> bool {
     keywords.iter().any(|kw| lower.contains(kw))
 }
 
-/// Removes injected Antigravity ACP activity markers (`_[Thinking...]_`, `_[Using tool: ...]_`)
-/// from agent output so summaries and persisted chatter stay clean.
+/// Removes injected Antigravity ACP activity markers (`_[Thinking...]_`, `__[Thinking...]__`,
+/// `_[Using tool: ...]_`, `[Thinking...]`, or truncated prefixes from older summaries)
+/// from agent output so summaries, cards, and persisted chatter stay clean.
 pub fn strip_acp_activity_markers(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let mut pass1 = String::with_capacity(raw.len());
     let mut rest = raw;
     while !rest.is_empty() {
-        let thinking_idx = find_ascii_ci(rest, b"_[thinking...]_");
-        let tool_idx = find_ascii_ci(rest, b"_[using tool:");
-        let next_idx = match (thinking_idx, tool_idx) {
-            (Some(a), Some(b)) => Some((a <= b, a.min(b))),
-            (Some(a), None) => Some((true, a)),
-            (None, Some(b)) => Some((false, b)),
-            (None, None) => None,
-        };
-        let Some((is_thinking, idx)) = next_idx else {
-            out.push_str(rest);
+        let mut next_idx: Option<usize> = None;
+        for needle in [
+            b"__[thinking".as_slice(),
+            b"_[thinking".as_slice(),
+            b"__[using tool:".as_slice(),
+            b"_[using tool:".as_slice(),
+        ] {
+            if let Some(i) = find_ascii_ci(rest, needle) {
+                next_idx = Some(match next_idx {
+                    Some(cur) => cur.min(i),
+                    None => i,
+                });
+            }
+        }
+        let Some(idx) = next_idx else {
+            pass1.push_str(rest);
             break;
         };
-        out.push_str(&rest[..idx]);
+        pass1.push_str(&rest[..idx]);
         let after = &rest[idx..];
-        if is_thinking {
-            rest = &after["_[thinking...]_".len()..];
-        } else if let Some(close_rel) = after.find("]_") {
-            rest = &after[close_rel + 2..];
-        } else if let Some(nl_rel) = after.find('\n') {
+        if let Some(close_rel) = after.find("]__") {
+            let nl_rel = after.find('\n');
+            if nl_rel.is_none_or(|nl| close_rel < nl) {
+                rest = &after[close_rel + 3..];
+                continue;
+            }
+        }
+        if let Some(close_rel) = after.find("]_") {
+            let nl_rel = after.find('\n');
+            if nl_rel.is_none_or(|nl| close_rel < nl) {
+                rest = &after[close_rel + 2..];
+                continue;
+            }
+        }
+        if let Some(close_rel) = after.find(']') {
+            let nl_rel = after.find('\n');
+            if nl_rel.is_none_or(|nl| close_rel < nl) {
+                let tail = &after[close_rel + 1..];
+                rest = tail
+                    .strip_prefix("__")
+                    .or_else(|| tail.strip_prefix('_'))
+                    .unwrap_or(tail);
+                continue;
+            }
+        }
+        // Truncated/unclosed marker (e.g. legacy 220-char summary cut inside `_[Thinking...`):
+        if let Some(nl_rel) = after.find('\n') {
             rest = &after[nl_rel..];
         } else {
             break;
@@ -1143,8 +1172,17 @@ pub fn strip_acp_activity_markers(raw: &str) -> String {
 
     let mut collapsed = Vec::new();
     let mut blank_run = 0usize;
-    for line in out.lines() {
-        if line.trim().is_empty() {
+    for line in pass1.lines() {
+        let t = line.trim();
+        let tl = t.to_ascii_lowercase();
+        let unbracketed_marker = tl == "[thinking...]"
+            || tl == "[thinking…]"
+            || tl.starts_with("[thinking...")
+            || (tl.starts_with("[using tool:") && tl.ends_with(']'));
+        if unbracketed_marker {
+            continue;
+        }
+        if t.is_empty() {
             blank_run += 1;
             if blank_run <= 1 && !collapsed.is_empty() {
                 collapsed.push("");
@@ -1155,6 +1193,34 @@ pub fn strip_acp_activity_markers(raw: &str) -> String {
         }
     }
     collapsed.join("\n").trim().to_string()
+}
+
+/// Returns `true` when cleaned output is empty or just boilerplate noise like `"Done."` or `"Working on it."`
+/// that should not clutter the main thread stream as a status card.
+pub fn is_trivial_status_text(raw: &str) -> bool {
+    let cleaned = strip_acp_activity_markers(raw);
+    let trimmed = cleaned
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '…' | ':' | ' '))
+        .trim()
+        .to_ascii_lowercase();
+    trimmed.is_empty()
+        || matches!(
+            trimmed.as_str(),
+            "done"
+                | "working on it"
+                | "working"
+                | "completed"
+                | "complete"
+                | "finished"
+                | "ok"
+                | "okay"
+                | "sure"
+                | "got it"
+                | "understood"
+                | "on it"
+                | "acknowledged"
+        )
 }
 
 fn detect_status_kind(lower: &str) -> String {
@@ -2354,5 +2420,22 @@ CREATE TABLE roles (id TEXT PRIMARY KEY);
         assert!(ctx.contains("WORKFLOW STAGE: GRILLING"));
         assert!(ctx.contains("Ship workflow bar"));
         assert!(ctx.contains("Do NOT edit files"));
+    }
+
+    #[test]
+    fn test_strip_acp_markers_handles_truncated_and_double_underscore() {
+        let messy = "__[Thinking...]__\n_[Thinking…]\nFinished checking routes. _[Using tool: Read db.rs";
+        assert_eq!(strip_acp_activity_markers(messy), "Finished checking routes.");
+
+        let legacy_chopped = "_[Thinking...]\n\n[Using tool: grep_search]\n[Thinking...]";
+        assert_eq!(strip_acp_activity_markers(legacy_chopped), "");
+    }
+
+    #[test]
+    fn test_is_trivial_status_text() {
+        assert!(is_trivial_status_text("_[Thinking...]_\n\nDone."));
+        assert!(is_trivial_status_text("Working on it…"));
+        assert!(is_trivial_status_text("OK!"));
+        assert!(!is_trivial_status_text("Refactored the auth middleware to support API keys."));
     }
 }

@@ -6244,6 +6244,9 @@ impl Database {
                 .query_map(params![cap], |r| {
                     let dec_id: String = r.get(0)?;
                     let status: String = r.get(9)?;
+                    let raw_title: String = r.get(7)?;
+                    let raw_content: String = r.get(8)?;
+                    let raw_res: String = r.get(10)?;
                     Ok(ActionCardItem {
                         id: format!("dec:{dec_id}"),
                         kind: "decision".to_string(),
@@ -6254,11 +6257,11 @@ impl Database {
                         message_id: r.get(4)?,
                         sub_thread_id: r.get(5)?,
                         side_thread_id: r.get(6)?,
-                        title: r.get(7)?,
-                        content: r.get(8)?,
+                        title: orchestrator::strip_acp_activity_markers(&raw_title),
+                        content: orchestrator::strip_acp_activity_markers(&raw_content),
                         resolved: status == "resolved",
                         status,
-                        resolution: r.get(10)?,
+                        resolution: orchestrator::strip_acp_activity_markers(&raw_res),
                         created_at: r.get(11)?,
                         updated_at: r.get(12)?,
                         sender_bot_id: r.get(13)?,
@@ -6344,6 +6347,14 @@ impl Database {
                 if kind_str != "status_update" && kind_str != "summary" {
                     continue;
                 }
+                let status = meta
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("completed")
+                    .to_string();
+                if kind_str == "status_update" && status != "blocked" && status != "failed" {
+                    continue;
+                }
                 let card_kind = if kind_str == "summary" {
                     "outcome".to_string()
                 } else {
@@ -6352,28 +6363,26 @@ impl Database {
                 let title = meta
                     .get("title")
                     .and_then(|v| v.as_str())
-                    .map(str::trim)
+                    .map(orchestrator::strip_acp_activity_markers)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string)
                     .unwrap_or_else(|| {
                         if card_kind == "outcome" {
                             format!("{} summary", sender_name)
+                        } else if status == "blocked" {
+                            format!("{} blocked", sender_name)
                         } else {
-                            format!("{} update", sender_name)
+                            format!("{} failed", sender_name)
                         }
                     });
                 let body = meta
                     .get("summary")
                     .and_then(|v| v.as_str())
-                    .map(str::trim)
+                    .map(orchestrator::strip_acp_activity_markers)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(content.trim())
-                    .to_string();
-                let status = meta
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("completed")
-                    .to_string();
+                    .unwrap_or_else(|| orchestrator::strip_acp_activity_markers(&content));
+                if body.trim().is_empty() {
+                    continue;
+                }
 
                 cards.push(ActionCardItem {
                     id: format!("msg:{msg_id}"),
@@ -6481,22 +6490,26 @@ impl Database {
                     let task_summary = meta
                         .get("task_summary")
                         .and_then(|v| v.as_str())
-                        .map(str::trim)
+                        .map(orchestrator::strip_acp_activity_markers)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or(content.trim())
-                        .to_string();
+                        .unwrap_or_else(|| {
+                            let c = orchestrator::strip_acp_activity_markers(&content);
+                            if c.is_empty() { "Working on task".to_string() } else { c }
+                        });
                     let outcome = meta
                         .get("outcome_summary")
                         .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                        .map(orchestrator::strip_acp_activity_markers)
+                        .filter(|s| !s.is_empty());
                     let summary = if status != "in_progress" {
                         outcome.clone().unwrap_or_else(|| task_summary.clone())
                     } else {
                         task_summary.clone()
                     };
-                    let detail = outcome.unwrap_or_else(|| content.trim().to_string());
+                    let detail = outcome.unwrap_or_else(|| {
+                        let c = orchestrator::strip_acp_activity_markers(&content);
+                        if c.is_empty() { task_summary.clone() } else { c }
+                    });
                     out.push(AgentTaskItem {
                         id: format!("task:{msg_id}"),
                         bot_id,
@@ -6531,17 +6544,15 @@ impl Database {
                     let title = meta
                         .get("decision_title")
                         .and_then(|v| v.as_str())
-                        .map(str::trim)
+                        .map(orchestrator::strip_acp_activity_markers)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or(content.trim())
-                        .to_string();
+                        .unwrap_or_else(|| orchestrator::strip_acp_activity_markers(&content));
                     let summary = meta
                         .get("summary")
                         .and_then(|v| v.as_str())
-                        .map(str::trim)
+                        .map(orchestrator::strip_acp_activity_markers)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or(content.trim())
-                        .to_string();
+                        .unwrap_or_else(|| orchestrator::strip_acp_activity_markers(&content));
                     out.push(AgentTaskItem {
                         id: format!("task:{msg_id}"),
                         bot_id,
@@ -6572,10 +6583,12 @@ impl Database {
                     let summary = meta
                         .get("summary")
                         .and_then(|v| v.as_str())
-                        .map(str::trim)
+                        .map(orchestrator::strip_acp_activity_markers)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or(content.trim())
-                        .to_string();
+                        .unwrap_or_else(|| orchestrator::strip_acp_activity_markers(&content));
+                    if summary.is_empty() {
+                        continue;
+                    }
                     let title: String = if summary.chars().count() > 72 {
                         let cut: String = summary.chars().take(71).collect();
                         format!("{}…", cut.trim_end())
@@ -8445,9 +8458,39 @@ mod tests {
             )
             .unwrap();
 
+        let _blocked_msg = db
+            .insert_thread_message(
+                &thr.id,
+                "bot",
+                Some("bot-tech-lead".into()),
+                "Tech Lead",
+                Some("hexagon".into()),
+                Some("#1884fc".into()),
+                None,
+                "_[Thinking...]_\nBlocked waiting on staging API token.",
+                None,
+                vec![],
+                vec![],
+                Some(serde_json::json!({
+                    "kind": "status_update",
+                    "status": "blocked",
+                    "summary": "_[Thinking...]_ Blocked waiting on staging API token."
+                })),
+                false,
+            )
+            .unwrap();
+
         let cards = db.list_global_action_cards(40).unwrap();
         assert!(cards.iter().any(|c| c.kind == "decision" && !c.resolved && c.thread_id == thr.id));
-        assert!(cards.iter().any(|c| c.kind == "status" && c.thread_id == thr.id));
+        // Routine completed status_update is filtered out of actionable cards
+        assert!(!cards.iter().any(|c| c.kind == "status" && c.message_id.as_deref() == Some(status_msg.id.as_str())));
+        // Blocked status_update IS included and has ACP markers stripped
+        let blocked_card = cards
+            .iter()
+            .find(|c| c.kind == "status" && c.status == "blocked" && c.thread_id == thr.id)
+            .expect("blocked status card should be present");
+        assert!(!blocked_card.content.contains("Thinking"));
+        assert!(blocked_card.content.contains("Blocked waiting on staging API token."));
 
         let tasks = db.list_global_agent_tasks(40).unwrap();
         assert!(tasks.iter().any(|t| t.bot_id == "bot-builder" && t.status == "in_progress"));

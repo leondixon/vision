@@ -24,6 +24,7 @@
     Send
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
+  import TypingDots from './TypingDots.svelte';
   import ThreadComposer from './ThreadComposer.svelte';
   import DecisionsPanel from './DecisionsPanel.svelte';
   import HandoffCard from './HandoffCard.svelte';
@@ -36,7 +37,8 @@
     formatClockTime,
     formatMessageTimestamp,
     renderThreadMarkdown,
-    handleMarkdownClickEvent
+    handleMarkdownClickEvent,
+    stripAcpActivityMarkers
   } from '../markdown';
   import { formatModelBadge, type ModelBadge } from '../models';
   import type { ThreadMessage } from '../types';
@@ -79,6 +81,7 @@
   const activeStreamingText = $derived(
     isDecisionMode ? store.activeDecisionStreamingText : store.activeSideThreadStreamingText
   );
+  const cleanActiveStreamingText = $derived(stripAcpActivityMarkers(activeStreamingText));
   const parentThread = $derived(store.activeThread);
   const knownBotNames = $derived(store.bots.map((b) => b.name));
   const isStreaming = $derived(
@@ -1030,7 +1033,7 @@
                 {#if tbBadge}
                   <span class="engine-badge" data-kind={tbBadge.kind}>{tbBadge.label}</span>
                 {/if}
-                <span class="typing-label">thinking…</span>
+                <TypingDots size={4} color="#f59e0b" />
                 <button
                   class="stop-stream-pill"
                   onclick={() => store.stopStreaming(activePaneThread.id)}
@@ -1040,22 +1043,23 @@
                   <span>Stop</span>
                 </button>
               </div>
-              {#if activeStreamingText}
+              {#if cleanActiveStreamingText}
                 <!-- svelte-ignore a11y_click_events_have_key_events -->
                 <!-- svelte-ignore a11y_no_static_element_interactions -->
                 <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
-                  {@html renderThreadMarkdown(activeStreamingText, knownBotNames)}
+                  {@html renderThreadMarkdown(cleanActiveStreamingText, knownBotNames)}
                 </div>
               {:else}
-                <div class="typing-dots">
-                  <span></span><span></span><span></span>
+                <div class="live-dots-bubble" aria-label="Agent is working">
+                  <TypingDots size={5.5} color="#f59e0b" />
                 </div>
               {/if}
             </div>
           </div>
         {:else if isStreaming}
           <div class="streaming-fallback-bar">
-            <span class="typing-label">Responding…</span>
+            <TypingDots size={4.5} color="#f59e0b" />
+            <span class="typing-label">Working</span>
             <button
               class="stop-stream-pill"
               onclick={() => store.stopStreaming(activePaneThread.id)}
@@ -2017,37 +2021,15 @@
     padding: 6px 14px;
   }
 
-  .typing-dots {
+  .live-dots-bubble {
     display: inline-flex;
-    gap: 4px;
-    padding: 6px 0;
-  }
-
-  .typing-dots span {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--text-muted);
-    animation: pulse-dot 1.2s infinite ease-in-out;
-  }
-
-  .typing-dots span:nth-child(2) {
-    animation-delay: 0.2s;
-  }
-
-  .typing-dots span:nth-child(3) {
-    animation-delay: 0.4s;
-  }
-
-  @keyframes pulse-dot {
-    0%, 80%, 100% {
-      opacity: 0.3;
-      transform: scale(0.85);
-    }
-    40% {
-      opacity: 1;
-      transform: scale(1);
-    }
+    align-items: center;
+    padding: 7px 11px;
+    border-radius: 11px;
+    background: var(--bg-surface);
+    border: 1px solid rgba(245, 158, 11, 0.25);
+    width: fit-content;
+    margin-top: 4px;
   }
 
   .scroll-bottom-btn {

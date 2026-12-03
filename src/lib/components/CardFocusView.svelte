@@ -14,7 +14,13 @@
   import BotAvatar from './BotAvatar.svelte';
   import TypingDots from './TypingDots.svelte';
   import { store } from '../stores/app.svelte';
-  import { formatClockTime, renderThreadMarkdown, handleMarkdownClickEvent } from '../markdown';
+  import {
+    formatClockTime,
+    renderThreadMarkdown,
+    handleMarkdownClickEvent,
+    stripAcpActivityMarkers,
+    isTrivialStatusText
+  } from '../markdown';
   import type { ThreadMessage } from '../types';
 
   interface CardNavItem {
@@ -142,7 +148,7 @@
     if (f.navMode === 'all') {
       for (const m of store.threadMessages) {
         const k = m.metadata?.kind;
-        if (k === 'status_update' || k === 'summary' || k === 'handoff_pickup') {
+        if (k === 'summary' || k === 'goal_card' || k === 'spec_card') {
           items.push({
             kind: 'message',
             id: m.id,
@@ -151,6 +157,24 @@
             sideThreadId: m.side_thread_id ?? null,
             resolved: false
           });
+        } else if (k === 'status_update') {
+          const st = String(m.metadata?.status ?? '').toLowerCase();
+          const body = stripAcpActivityMarkers(m.metadata?.summary || m.content || '');
+          const actionable =
+            st === 'blocked' ||
+            st === 'failed' ||
+            (m.artifacts?.length ?? 0) > 0 ||
+            (st !== 'in_progress' && !isTrivialStatusText(body) && (m.mentions?.length ?? 0) === 0);
+          if (actionable) {
+            items.push({
+              kind: 'message',
+              id: m.id,
+              threadId: tId,
+              threadSlug: tSlug,
+              sideThreadId: m.side_thread_id ?? null,
+              resolved: false
+            });
+          }
         }
       }
     }
@@ -219,26 +243,32 @@
     };
   });
 
+  const cleanStreamingText = $derived(stripAcpActivityMarkers(streamingText));
+
   const cardTitle = $derived(
-    isDecision
-      ? liveDecision?.title ?? liveGlobalCard?.title ?? 'Decision needed'
-      : liveGlobalCard?.title ?? ''
+    stripAcpActivityMarkers(
+      isDecision
+        ? liveDecision?.title ?? liveGlobalCard?.title ?? 'Decision needed'
+        : liveGlobalCard?.title ?? ''
+    )
   );
 
   const cardBody = $derived(
-    isDecision
-      ? liveDecision?.summary ?? liveGlobalCard?.content ?? ''
-      : liveMessage?.metadata?.summary ||
-          liveMessage?.content ||
-          liveGlobalCard?.content ||
-          ''
+    stripAcpActivityMarkers(
+      isDecision
+        ? liveDecision?.summary ?? liveGlobalCard?.content ?? ''
+        : liveMessage?.metadata?.summary ||
+            liveMessage?.content ||
+            liveGlobalCard?.content ||
+            ''
+    )
   );
 
   const cardResolved = $derived(
     isDecision && (liveDecision?.status === 'resolved' || liveGlobalCard?.resolved === true)
   );
   const cardResolution = $derived(
-    liveDecision?.resolution ?? liveGlobalCard?.resolution ?? ''
+    stripAcpActivityMarkers(liveDecision?.resolution ?? liveGlobalCard?.resolution ?? '')
   );
   const cardTime = $derived(
     liveMessage
@@ -534,11 +564,15 @@
             <div class="tp-reply-body">
               <div class="tp-reply-head">
                 <span class="tp-name">{thinkingBot?.bot_name || cardAuthor.name}</span>
-                <TypingDots size={4} color="var(--text-secondary)" />
+                <TypingDots size={4.5} color="#f59e0b" />
               </div>
-              {#if streamingText}
+              {#if cleanStreamingText}
                 <div class="tp-reply-text md-content selectable">
-                  {@html renderThreadMarkdown(streamingText, knownBotNames)}
+                  {@html renderThreadMarkdown(cleanStreamingText, knownBotNames)}
+                </div>
+              {:else}
+                <div class="live-dots-bubble" aria-label="Agent is working">
+                  <TypingDots size={5.5} color="#f59e0b" />
                 </div>
               {/if}
             </div>
@@ -956,6 +990,17 @@
     font-size: 13.5px;
     line-height: 1.5;
     color: var(--text-primary);
+  }
+
+  .live-dots-bubble {
+    display: inline-flex;
+    align-items: center;
+    padding: 8px 12px;
+    border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid rgba(245, 158, 11, 0.25);
+    width: fit-content;
+    margin-top: 2px;
   }
 
   .use-answer-btn {

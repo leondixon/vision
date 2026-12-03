@@ -9,12 +9,16 @@
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
-  import { formatClockTime } from '../markdown';
+  import { formatClockTime, stripAcpActivityMarkers } from '../markdown';
   import type { ActionCardItem } from '../types';
 
   const openDecisions = $derived(store.openGlobalActionCards);
   const recentCards = $derived(
-    store.globalActionCards.filter((c) => !(c.kind === 'decision' && !c.resolved))
+    store.globalActionCards.filter((c) => {
+      if (c.kind === 'decision' && !c.resolved) return false;
+      if (c.kind === 'status' && c.status !== 'blocked' && c.status !== 'failed') return false;
+      return true;
+    })
   );
 
   function openCard(item: ActionCardItem, navMode: 'actions' | 'all') {
@@ -176,12 +180,12 @@
             </div>
 
             {#if item.title}
-              <div class="update-title">{item.title}</div>
+              <div class="update-title">{stripAcpActivityMarkers(item.title)}</div>
             {/if}
             {#if item.resolved && item.resolution}
-              <p class="update-body">Answer: <strong>{item.resolution}</strong></p>
+              <p class="update-body">Answer: <strong>{stripAcpActivityMarkers(item.resolution)}</strong></p>
             {:else if item.content}
-              <p class="update-body">{item.content}</p>
+              <p class="update-body">{stripAcpActivityMarkers(item.content)}</p>
             {/if}
 
             <div class="slack-reply-bar">
