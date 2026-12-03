@@ -518,7 +518,7 @@ pub fn build_workflow_prompt_context(
                     }
                 }
                 buf.push_str(
-                    "\nExecute the plan autonomously and verify changes. Coordinate teammates with `@BotName`, and only raise a `### Open Decisions` card if genuinely blocked on a user decision.",
+                    "\nExecute the plan autonomously and verify changes. Coordinate teammates with `@BotName`—tagging multiple specialists (e.g. `@Builder`, `@Researcher`, `@QA Reviewer`) runs them **in parallel** in this thread, so assign clear, non-overlapping subtasks simultaneously whenever work can be parallelized. Only raise a `### Open Decisions` card if genuinely blocked on a user decision.",
                 );
                 sections.push(buf);
             }
@@ -545,7 +545,7 @@ pub fn build_workflow_prompt_context(
                    ]\n\
                  }\n\
                  ```\n\
-                 - For simple + low-risk goals: set `\"needs_grill\": false`, `\"grill_questions\": []`, and tag recommended agents with `@BotName` to implement immediately.\n\
+                 - For simple + low-risk goals: set `\"needs_grill\": false`, `\"grill_questions\": []`, and tag recommended agents with `@BotName` to implement immediately (tagging multiple specialists such as `@Builder`, `@Researcher`, `@QA Reviewer` runs them **in parallel**, so assign clear, non-overlapping subtasks simultaneously whenever work can be parallelized).\n\
                  - For moderate/complex or medium/high-risk tasks with meaningful product or hard-to-reverse technical choices: set `\"needs_grill\": true`, include 2-5 crisp `grill_questions`, and do NOT start implementing yet.\n\
                  - Only omit `goal-assessment` for casual chat or simple standalone Q&A.\n",
             );

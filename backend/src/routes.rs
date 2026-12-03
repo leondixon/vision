@@ -2614,7 +2614,7 @@ pub(crate) fn build_thread_bot_context(
                 "MAIN THREAD FEED RULES:\n\
                  - The user only sees concise status updates and decisions needing their input in this main thread (raw bot-to-bot chatter is hidden).\n\
                  - Keep your update brief (1-3 sentences on what you completed, what is in progress, or what is blocked).\n\
-                 - When handing off concrete work to another participant bot, tag them directly with `@BotName` and state the specific action clearly.\n\
+                 - When handing off concrete work to participant bots, tag them directly with `@BotName` and state each specific action clearly. Tagging multiple specialists (`@Builder`, `@Researcher`, `@QA Reviewer`, etc.) runs them **in parallel** in this thread, so assign clear, non-overlapping subtasks simultaneously whenever work can be parallelized.\n\
                  - Put any question, trade-off, or choice requiring user input under a `### Open Decisions` heading using concise `- **Title**: summary` bullets — each one becomes an interactive decision thread where the user can discuss it with you."
                     .to_string(),
             );
