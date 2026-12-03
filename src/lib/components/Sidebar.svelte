@@ -554,10 +554,14 @@
             {#if tBusy}
               <span
                 class="thread-working-indicator"
+                class:multi={tWorking.length > 1}
                 title={tWorking.length > 0
                   ? `Working: ${tWorking.map((b) => b.name).join(', ')}`
                   : 'Working…'}
               >
+                {#if tWorking.length > 1}
+                  <span class="twi-count">{tWorking.length}</span>
+                {/if}
                 <TypingDots size={4} color="#f59e0b" />
               </span>
             {:else if (thread.open_decision_count ?? 0) > 0}
@@ -2340,6 +2344,22 @@
     display: inline-flex;
     align-items: center;
     flex-shrink: 0;
+  }
+
+  .thread-working-indicator.multi {
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.34);
+    color: #f59e0b;
+    font-size: 10.5px;
+    font-weight: 650;
+    line-height: 1.3;
+  }
+
+  .twi-count {
+    font-variant-numeric: tabular-nums;
   }
 
   .thread-decision-dot {
