@@ -1,6 +1,7 @@
 use crate::models::{
-    AppSettings, IntegrationCheck, IntegrationsModelsResponse, IntegrationsStatusResponse,
-    ProviderModelOption, ProviderModelsGroup,
+    AntigravityQuotaBucket, AntigravityQuotaGroup, AntigravityUsageResponse, AppSettings,
+    IntegrationCheck, IntegrationsModelsResponse, IntegrationsStatusResponse, ProviderModelOption,
+    ProviderModelsGroup,
 };
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -1082,6 +1083,187 @@ pub async fn test_integration(
     }
 }
 
+const USAGE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn usage_cache() -> &'static RwLock<Option<(Instant, AntigravityUsageResponse)>> {
+    static CACHE: OnceLock<RwLock<Option<(Instant, AntigravityUsageResponse)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+pub fn parse_antigravity_usage_json(raw: &str) -> Result<AntigravityUsageResponse, String> {
+    let parsed: Value =
+        serde_json::from_str(raw.trim()).map_err(|e| format!("Invalid usage JSON: {e}"))?;
+
+    if let Some(status) = parsed.get("status").and_then(|v| v.as_str()) {
+        if !status.eq_ignore_ascii_case("SUCCESS") {
+            let msg = parsed
+                .get("response")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Antigravity usage returned status {status}"));
+            return Err(msg);
+        }
+    }
+
+    let data = parsed
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .ok_or_else(|| "Missing command.data in Antigravity usage output".to_string())?;
+
+    let description = data
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut groups = Vec::new();
+    if let Some(raw_groups) = data.get("groups").and_then(|v| v.as_array()) {
+        for g in raw_groups {
+            let g_name = g
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Models".to_string());
+            let g_desc = g
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let mut buckets = Vec::new();
+            if let Some(raw_buckets) = g.get("buckets").and_then(|v| v.as_array()) {
+                for b in raw_buckets {
+                    let id = b
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default();
+                    let name = b
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|| id.clone());
+                    let window = b
+                        .get("window")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default();
+                    let remaining_fraction = b
+                        .get("remaining_fraction")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    let remaining_pct = (remaining_fraction * 100.0).clamp(0.0, 100.0);
+                    let used_pct = ((1.0 - remaining_fraction) * 100.0).clamp(0.0, 100.0);
+                    let reset_time = b
+                        .get("reset_time")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty() && !s.starts_with("1970-01-01"));
+                    let b_desc = b
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+
+                    buckets.push(AntigravityQuotaBucket {
+                        id,
+                        name,
+                        window,
+                        remaining_fraction,
+                        remaining_pct,
+                        used_pct,
+                        reset_time,
+                        description: b_desc,
+                    });
+                }
+            }
+
+            groups.push(AntigravityQuotaGroup {
+                name: g_name,
+                description: g_desc,
+                buckets,
+            });
+        }
+    }
+
+    Ok(AntigravityUsageResponse {
+        available: true,
+        description,
+        groups,
+        fetched_at: Utc::now().to_rfc3339(),
+        error: None,
+    })
+}
+
+pub async fn fetch_antigravity_usage(
+    settings: &AppSettings,
+    force_refresh: bool,
+) -> AntigravityUsageResponse {
+    if !force_refresh {
+        let guard = usage_cache().read().await;
+        if let Some((ts, cached)) = guard.as_ref() {
+            if ts.elapsed() < USAGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let make_err = |msg: String| AntigravityUsageResponse {
+        available: false,
+        description: None,
+        groups: vec![],
+        fetched_at: Utc::now().to_rfc3339(),
+        error: Some(msg),
+    };
+
+    let Some(bin) = resolve_antigravity_cli(settings) else {
+        return make_err(
+            "Antigravity CLI (`agy`) not found. Install it and run `agy acp --login`."
+                .to_string(),
+        );
+    };
+
+    let mut cmd = Command::new(&bin);
+    cmd.args(["usage", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let out = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return make_err(format!("Failed to run `agy usage --json`: {e}")),
+        Err(_) => return make_err("Timed out after 10s fetching Antigravity usage".to_string()),
+    };
+
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    if !out.status.success() {
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else {
+            stdout.trim().to_string()
+        };
+        return make_err(if detail.is_empty() {
+            format!("`agy usage --json` exited with status {}", out.status)
+        } else {
+            detail
+        });
+    }
+
+    match parse_antigravity_usage_json(&stdout) {
+        Ok(res) => {
+            let mut guard = usage_cache().write().await;
+            *guard = Some((Instant::now(), res.clone()));
+            res
+        }
+        Err(e) => make_err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1446,5 +1628,80 @@ for raw in sys.stdin:
         assert!(models[0].is_default);
         assert_eq!(models[1].id, "claude-opus-5-5-high");
         assert!(!models[1].is_default);
+    }
+
+    #[test]
+    fn test_parse_antigravity_usage_json() {
+        let sample = r#"{
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "response": "Quota usage",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 4 Neon",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "description": "4 days, 8 hours",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.835,
+                                    "reset_time": "2026-12-08T07:55:37Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 1,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.5,
+                                    "reset_time": "2026-12-06T19:25:10Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+
+        let parsed = parse_antigravity_usage_json(sample).expect("parse usage json");
+        assert!(parsed.available);
+        assert!(parsed.error.is_none());
+        assert_eq!(parsed.groups.len(), 2);
+
+        let g0 = &parsed.groups[0];
+        assert_eq!(g0.name, "Gemini Models");
+        assert_eq!(g0.buckets.len(), 2);
+        assert_eq!(g0.buckets[0].window, "weekly");
+        assert!((g0.buckets[0].remaining_pct - 83.5).abs() < 0.01);
+        assert!((g0.buckets[0].used_pct - 16.5).abs() < 0.01);
+        assert_eq!(
+            g0.buckets[0].reset_time.as_deref(),
+            Some("2026-12-08T07:55:37Z")
+        );
+
+        assert_eq!(g0.buckets[1].window, "5h");
+        assert!((g0.buckets[1].remaining_pct - 100.0).abs() < 0.01);
+        assert!((g0.buckets[1].used_pct - 0.0).abs() < 0.01);
+        assert!(g0.buckets[1].reset_time.is_none());
+
+        let g1 = &parsed.groups[1];
+        assert_eq!(g1.name, "Claude and GPT models");
+        assert!((g1.buckets[0].used_pct - 50.0).abs() < 0.01);
     }
 }

@@ -100,6 +100,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/integrations/status", get(integrations_status))
         .route("/api/integrations/models", get(integrations_models))
         .route("/api/integrations/test", post(test_integration))
+        .route("/api/integrations/antigravity/usage", get(antigravity_usage))
         .route("/api/threads", get(list_threads).post(create_thread))
         .route("/api/threads/{id}", get(get_thread).patch(update_thread).delete(delete_thread))
         .route("/api/threads/{id}/workflow", patch(update_thread_workflow))
@@ -1144,6 +1145,18 @@ async fn test_integration(
         .into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
+}
+
+async fn antigravity_usage(
+    State(state): State<AppState>,
+    Query(q): Query<IntegrationModelsQuery>,
+) -> Response {
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let res = integrations::fetch_antigravity_usage(&settings, q.refresh).await;
+    Json(res).into_response()
 }
 
 // ============================================================================

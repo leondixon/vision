@@ -32,6 +32,12 @@
     groupAntigravityModels
   } from '../models';
   import { store } from '../stores/app.svelte';
+  import {
+    findQuotaBucket,
+    formatQuotaPct,
+    formatResetCountdown,
+    quotaFillColor
+  } from '../usage';
   import type { Bot, VaultEntry } from '../types';
 
   let refreshingIntegrations = $state(false);
@@ -1174,7 +1180,73 @@
 
       {:else if store.settingsTab === 'usage'}
         <h2>Usage &amp; billing</h2>
-        <div class="sec-lbl">Weekly usage</div>
+        <div class="sec-head-row">
+          <div class="sec-lbl">Antigravity quota (5h &amp; Weekly)</div>
+          <button
+            type="button"
+            class="refresh-btn"
+            disabled={store.antigravityUsageLoading}
+            onclick={() => void store.refreshAntigravityUsage(true)}
+          >
+            <RefreshCw size={12} class={store.antigravityUsageLoading ? 'spin' : ''} />
+            <span>{store.antigravityUsageLoading ? 'Refreshing…' : 'Refresh'}</span>
+          </button>
+        </div>
+
+        {#if store.antigravityUsage?.available && store.antigravityUsage.groups.length > 0}
+          {#each store.antigravityUsage.groups as group (group.name)}
+            <div class="card usage-card">
+              <div class="row runtime-header">
+                <div>
+                  <div class="r-title">{group.name}</div>
+                  {#if group.description}
+                    <div class="r-sub">{group.description}</div>
+                  {/if}
+                </div>
+              </div>
+              {#each ['5h', 'weekly'] as const as win}
+                {@const bucket = findQuotaBucket(group, win)}
+                {#if bucket}
+                  {@const resetLabel = formatResetCountdown(bucket.reset_time)}
+                  <div class="row col">
+                    <div class="usage-top">
+                      <span class="r-title">
+                        {win === '5h' ? '5-hour limit' : 'Weekly limit'}
+                      </span>
+                      <span class="r-sub">
+                        {formatQuotaPct(bucket.remaining_pct)} remaining · {formatQuotaPct(bucket.used_pct)} used
+                        {#if resetLabel}
+                          · resets in {resetLabel}
+                        {/if}
+                      </span>
+                    </div>
+                    <div class="bar-bg">
+                      <div
+                        class="bar-fill"
+                        style:width="{bucket.remaining_pct}%"
+                        style:background={quotaFillColor(bucket.remaining_pct)}
+                      ></div>
+                    </div>
+                  </div>
+                {/if}
+              {/each}
+            </div>
+          {/each}
+        {:else}
+          <div class="card usage-card">
+            <div class="row">
+              <div class="r-sub">
+                {#if store.antigravityUsageLoading}
+                  Fetching Antigravity 5h &amp; Weekly quota…
+                {:else}
+                  {store.antigravityUsage?.error || 'Antigravity quota unavailable. Sign in with `agy acp --login`.'}
+                {/if}
+              </div>
+            </div>
+          </div>
+        {/if}
+
+        <div class="sec-lbl">Local workspace activity</div>
         <div class="card">
           <div class="row col">
             <div class="usage-top">
@@ -1956,6 +2028,10 @@
   .vault-ico-btn:hover {
     color: var(--text-strong);
     background: var(--bg-surface-hover);
+  }
+
+  .usage-card {
+    margin-bottom: 12px;
   }
 
   .usage-top {

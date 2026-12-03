@@ -485,6 +485,31 @@ export interface IntegrationsModelsResponse {
   fetched_at: string;
 }
 
+export interface AntigravityQuotaBucket {
+  id: string;
+  name: string;
+  window: '5h' | 'weekly' | string;
+  remaining_fraction: number;
+  remaining_pct: number;
+  used_pct: number;
+  reset_time: string | null;
+  description: string | null;
+}
+
+export interface AntigravityQuotaGroup {
+  name: string;
+  description: string | null;
+  buckets: AntigravityQuotaBucket[];
+}
+
+export interface AntigravityUsageResponse {
+  available: boolean;
+  description: string | null;
+  groups: AntigravityQuotaGroup[];
+  fetched_at: string;
+  error: string | null;
+}
+
 export interface ComputerStateResponse {
   bot_id: string;
   status: string;

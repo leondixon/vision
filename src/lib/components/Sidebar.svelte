@@ -42,6 +42,13 @@
   import { navHistory } from '../navigation.svelte';
   import { stripAcpActivityMarkers } from '../markdown';
   import { store } from '../stores/app.svelte';
+  import {
+    findQuotaBucket,
+    formatQuotaPct,
+    formatResetCountdown,
+    quotaFillColor,
+    shortQuotaGroupName
+  } from '../usage';
   import type { Bot, Project, Team, Thread } from '../types';
 
   let {
@@ -147,6 +154,7 @@
   const activeThreads = $derived(topLevelThreads.filter((t) => t.status !== 'archived'));
   const archivedThreads = $derived(topLevelThreads.filter((t) => t.status === 'archived'));
   const visibleThreads = $derived(showArchivedThreads ? archivedThreads : activeThreads);
+  const antigravityGroups = $derived(store.antigravityUsage?.groups ?? []);
 
   function clampMenuPos(rawX: number, rawY: number, menuW = 230, menuH = 340) {
     const maxW = typeof window !== 'undefined' ? window.innerWidth : 1200;
@@ -877,6 +885,85 @@
     {/if}
   </div>
 
+  <!-- Antigravity 5h & Weekly Quota Strip -->
+  <div class="ag-usage-strip">
+    {#if store.antigravityUsage?.available && antigravityGroups.length > 0}
+      <button
+        type="button"
+        class="ag-usage-card"
+        title="Open Antigravity 5h & Weekly usage details"
+        onclick={() => {
+          closeMenus();
+          store.settingsTab = 'usage';
+          store.settingsOpen = true;
+        }}
+      >
+        <div class="ag-usage-head">
+          <span class="ag-usage-brand"><Sparkles size={11} /> Antigravity</span>
+          <span class="ag-usage-sub">5h · Weekly</span>
+        </div>
+        {#each antigravityGroups as group (group.name)}
+          {@const b5h = findQuotaBucket(group, '5h')}
+          {@const bWeekly = findQuotaBucket(group, 'weekly')}
+          <div class="ag-usage-row">
+            <span class="ag-usage-grp">{shortQuotaGroupName(group.name)}</span>
+            <div class="ag-usage-pills">
+              {#if b5h}
+                {@const r5h = formatResetCountdown(b5h.reset_time)}
+                <span
+                  class="ag-pill"
+                  title="{group.name} 5h: {formatQuotaPct(b5h.remaining_pct)} remaining{r5h ? ` (resets in ${r5h})` : ''}"
+                >
+                  <span class="ag-win">5h</span>
+                  <span class="ag-mini-bar">
+                    <span
+                      class="ag-mini-fill"
+                      style:width="{b5h.remaining_pct}%"
+                      style:background={quotaFillColor(b5h.remaining_pct)}
+                    ></span>
+                  </span>
+                  <span class="ag-pct">{formatQuotaPct(b5h.remaining_pct)}</span>
+                </span>
+              {/if}
+              {#if bWeekly}
+                {@const rWk = formatResetCountdown(bWeekly.reset_time)}
+                <span
+                  class="ag-pill"
+                  title="{group.name} Weekly: {formatQuotaPct(bWeekly.remaining_pct)} remaining{rWk ? ` (resets in ${rWk})` : ''}"
+                >
+                  <span class="ag-win">7d</span>
+                  <span class="ag-mini-bar">
+                    <span
+                      class="ag-mini-fill"
+                      style:width="{bWeekly.remaining_pct}%"
+                      style:background={quotaFillColor(bWeekly.remaining_pct)}
+                    ></span>
+                  </span>
+                  <span class="ag-pct">{formatQuotaPct(bWeekly.remaining_pct)}</span>
+                </span>
+              {/if}
+            </div>
+          </div>
+        {/each}
+      </button>
+    {:else if store.antigravityUsageLoading}
+      <div class="ag-usage-muted">Loading Antigravity usage…</div>
+    {:else if store.antigravityUsage?.error}
+      <button
+        type="button"
+        class="ag-usage-muted clickable"
+        title={store.antigravityUsage.error}
+        onclick={() => {
+          closeMenus();
+          store.settingsTab = 'usage';
+          store.settingsOpen = true;
+        }}
+      >
+        Antigravity quota unavailable
+      </button>
+    {/if}
+  </div>
+
   <!-- Bottom User & Apps Bar -->
   <div class="sidebar-footer">
     <div class="user-wrap">
@@ -889,6 +976,9 @@
           threadContextMenu = null;
           teamContextMenu = null;
           userMenuOpen = !userMenuOpen;
+          if (userMenuOpen) {
+            void store.refreshAntigravityUsage(false);
+          }
         }}
       >
         <span class="user-avatar">{store.settings.user_initials}</span>
@@ -903,17 +993,76 @@
           onclick={(e) => e.stopPropagation()}
           onkeydown={(e) => e.key === 'Escape' && closeMenus()}
         >
-          <button
-            class="menu-item between"
-            onclick={() => {
-              userMenuOpen = false;
-              store.settingsTab = 'usage';
-              store.settingsOpen = true;
-            }}
-          >
-            <span class="item-left"><Gauge size={15} /> Weekly usage</span>
-            <span class="item-meta">{store.settings.weekly_usage_pct}% used</span>
-          </button>
+          <div class="pop-usage-wrap">
+            <div class="pop-usage-head">
+              <span class="item-left"><Gauge size={14} /> Antigravity quota</span>
+              <button
+                type="button"
+                class="pop-refresh-btn"
+                title="Refresh Antigravity usage"
+                disabled={store.antigravityUsageLoading}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  void store.refreshAntigravityUsage(true);
+                }}
+              >
+                <span class:spin={store.antigravityUsageLoading}><RotateCcw size={12} /></span>
+              </button>
+            </div>
+
+            {#if store.antigravityUsage?.available && antigravityGroups.length > 0}
+              <div class="pop-usage-groups">
+                {#each antigravityGroups as group (group.name)}
+                  <div class="pop-usage-group">
+                    <div class="pop-usage-gname">{group.name}</div>
+                    {#each ['5h', 'weekly'] as const as win}
+                      {@const bucket = findQuotaBucket(group, win)}
+                      {#if bucket}
+                        {@const resetLabel = formatResetCountdown(bucket.reset_time)}
+                        <div class="pop-bucket">
+                          <div class="pop-bucket-top">
+                            <span>{win === '5h' ? '5h limit' : 'Weekly limit'}</span>
+                            <span class="pop-bucket-val">
+                              {formatQuotaPct(bucket.remaining_pct)} left
+                              {#if resetLabel}
+                                · {resetLabel}
+                              {/if}
+                            </span>
+                          </div>
+                          <div class="pop-bar-bg">
+                            <div
+                              class="pop-bar-fill"
+                              style:width="{bucket.remaining_pct}%"
+                              style:background={quotaFillColor(bucket.remaining_pct)}
+                            ></div>
+                          </div>
+                        </div>
+                      {/if}
+                    {/each}
+                  </div>
+                {/each}
+              </div>
+            {:else if store.antigravityUsageLoading}
+              <div class="pop-usage-empty">Checking Antigravity quota…</div>
+            {:else}
+              <div class="pop-usage-empty">
+                {store.antigravityUsage?.error || 'Antigravity quota unavailable'}
+              </div>
+            {/if}
+
+            <button
+              type="button"
+              class="menu-item between pop-usage-link"
+              onclick={() => {
+                userMenuOpen = false;
+                store.settingsTab = 'usage';
+                store.settingsOpen = true;
+              }}
+            >
+              <span>Usage &amp; billing</span>
+              <span class="item-meta">{store.settings.messages_sent} msgs</span>
+            </button>
+          </div>
 
           <div class="menu-divider"></div>
 
@@ -2100,6 +2249,228 @@
     margin-left: 4px;
   }
 
+  .ag-usage-strip {
+    padding: 0 12px 6px;
+    flex-shrink: 0;
+  }
+
+  .ag-usage-card {
+    width: 100%;
+    text-align: left;
+    padding: 7px 9px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .ag-usage-card:hover {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.11);
+  }
+
+  .ag-usage-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .ag-usage-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--text-secondary);
+    font-weight: 500;
+  }
+
+  .ag-usage-sub {
+    font-size: 10px;
+  }
+
+  .ag-usage-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+  }
+
+  .ag-usage-grp {
+    color: var(--text-secondary);
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+
+  .ag-usage-pills {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .ag-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .ag-win {
+    color: var(--text-muted);
+    font-size: 10px;
+  }
+
+  .ag-mini-bar {
+    width: 24px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    overflow: hidden;
+    display: inline-flex;
+  }
+
+  .ag-mini-fill {
+    height: 100%;
+    border-radius: 999px;
+  }
+
+  .ag-pct {
+    color: var(--text-primary);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+    min-width: 26px;
+    text-align: right;
+  }
+
+  .ag-usage-muted {
+    font-size: 11px;
+    color: var(--text-muted);
+    padding: 4px 6px;
+    text-align: left;
+    width: 100%;
+  }
+
+  .ag-usage-muted.clickable:hover {
+    color: var(--text-secondary);
+  }
+
+  .pop-usage-wrap {
+    padding: 4px 6px 2px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .pop-usage-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-primary);
+    padding: 2px 2px 0;
+  }
+
+  .pop-refresh-btn {
+    color: var(--text-muted);
+    padding: 4px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .pop-refresh-btn:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  .pop-refresh-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .pop-usage-groups {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 0 2px;
+  }
+
+  .pop-usage-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .pop-usage-gname {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .pop-bucket {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .pop-bucket-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .pop-bucket-val {
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pop-bar-bg {
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    overflow: hidden;
+  }
+
+  .pop-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.2s ease;
+  }
+
+  .pop-usage-empty {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    padding: 2px;
+  }
+
+  .pop-usage-link {
+    margin-top: 2px;
+    font-size: 12px;
+    padding: 6px 8px;
+  }
+
+  .spin {
+    display: inline-flex;
+    animation: spin-rot 0.9s linear infinite;
+  }
+
+  @keyframes spin-rot {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
   .sidebar-footer {
     height: 58px;
     padding: 0 12px 6px 14px;
@@ -2162,7 +2533,7 @@
   .user-popover {
     bottom: 48px;
     left: 0;
-    width: 234px;
+    width: 268px;
   }
 
   .ctx-menu {

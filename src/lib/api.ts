@@ -2,6 +2,7 @@ import type {
   ActionCardItem,
   ActiveRunSummary,
   AgentTaskItem,
+  AntigravityUsageResponse,
   AppSettings,
   Artifact,
   Attachment,
@@ -256,6 +257,12 @@ export const api = {
   getIntegrationModels: (refresh = false) =>
     jsonFetch<IntegrationsModelsResponse>(
       refresh ? '/api/integrations/models?refresh=true' : '/api/integrations/models'
+    ),
+  getAntigravityUsage: (refresh = false) =>
+    jsonFetch<AntigravityUsageResponse>(
+      refresh
+        ? '/api/integrations/antigravity/usage?refresh=true'
+        : '/api/integrations/antigravity/usage'
     ),
   testIntegration: (integration: 'antigravity' = 'antigravity') =>
     jsonFetch<{ ok: boolean; message: string; check: IntegrationCheck }>('/api/integrations/test', {

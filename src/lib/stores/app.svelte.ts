@@ -3,6 +3,7 @@ import type {
   ActionCardItem,
   ActiveRunSummary,
   AgentTaskItem,
+  AntigravityUsageResponse,
   AppSettings,
   Artifact,
   ArtifactKind,
@@ -171,6 +172,9 @@ export class AppStore {
   integrationStatus = $state<IntegrationsStatusResponse | null>(null);
   providerModels = $state<IntegrationsModelsResponse | null>(null);
   loadingProviderModels = $state(false);
+  antigravityUsage = $state<AntigravityUsageResponse | null>(null);
+  antigravityUsageLoading = $state(false);
+  private lastAntigravityUsageFetchAt = 0;
   threadReplyTo = $state<ThreadMessage | null>(null);
   threadPendingAttachments = $state<Attachment[]>([]);
   summarizingThread = $state(false);
@@ -657,6 +661,7 @@ export class AppStore {
       }
       this.triggerHappyEyes(botId);
       api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
+      void this.refreshAntigravityUsage(false);
     } else if (ev.type === 'error') {
       this.clearBotStreamState(botId);
       this.showToast(`Error: ${ev.error}`);
@@ -784,6 +789,7 @@ export class AppStore {
       }
       api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
       void this.refreshGlobalActivity();
+      void this.refreshAntigravityUsage(false);
     } else if (ev.type === 'error') {
       const errBotId = ev.bot_id as string | undefined;
       const remaining = errBotId
@@ -1123,6 +1129,7 @@ export class AppStore {
       this.loadHiddenBots().catch(() => {});
       this.loadMacStatus().catch(() => {});
       this.loadProviderModels().catch(() => {});
+      this.refreshAntigravityUsage(false).catch(() => {});
       void this.refreshGlobalActivity();
 
       const savedUi = loadJsonStorage<PersistedUiState>(UI_STATE_STORAGE_KEY, {});
@@ -1199,6 +1206,22 @@ export class AppStore {
       // keep previous models if fetch fails
     } finally {
       this.loadingProviderModels = false;
+    }
+  }
+
+  async refreshAntigravityUsage(force = false) {
+    const now = Date.now();
+    if (!force && this.antigravityUsage && now - this.lastAntigravityUsageFetchAt < 60_000) {
+      return;
+    }
+    this.antigravityUsageLoading = true;
+    try {
+      this.antigravityUsage = await api.getAntigravityUsage(force);
+      this.lastAntigravityUsageFetchAt = Date.now();
+    } catch {
+      // keep previous usage if fetch fails
+    } finally {
+      this.antigravityUsageLoading = false;
     }
   }
 

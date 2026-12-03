@@ -1103,6 +1103,34 @@ pub struct IntegrationsModelsResponse {
     pub fetched_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AntigravityQuotaBucket {
+    pub id: String,
+    pub name: String,
+    pub window: String,
+    pub remaining_fraction: f64,
+    pub remaining_pct: f64,
+    pub used_pct: f64,
+    pub reset_time: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AntigravityQuotaGroup {
+    pub name: String,
+    pub description: Option<String>,
+    pub buckets: Vec<AntigravityQuotaBucket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AntigravityUsageResponse {
+    pub available: bool,
+    pub description: Option<String>,
+    pub groups: Vec<AntigravityQuotaGroup>,
+    pub fetched_at: String,
+    pub error: Option<String>,
+}
+
 // ============================================================================
 // ============================================================================
 // Projects DTOs
