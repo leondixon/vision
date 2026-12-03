@@ -43,6 +43,7 @@
   import DecisionNeededCard from './DecisionNeededCard.svelte';
   import GoalCard from './GoalCard.svelte';
   import SpecReviewCard from './SpecReviewCard.svelte';
+  import ThreadSummaryCard from './ThreadSummaryCard.svelte';
   import ArtifactCard from './ArtifactCard.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
@@ -170,7 +171,8 @@
       kind === 'decision_resolved' ||
       kind === 'goal_card' ||
       kind === 'spec_card' ||
-      kind === 'spec_approved'
+      kind === 'spec_approved' ||
+      kind === 'summary'
     );
   }
 
@@ -1177,6 +1179,20 @@
                     </div>
                   {/if}
                 </div>
+              </div>
+            {:else if msg.metadata?.kind === 'summary' || (msg.sender_type === 'system' && msg.sender_name === 'Summary')}
+              <div
+                class="system-card-row"
+                class:msg-highlight={store.highlightMessageId === msg.id}
+                data-msg-id={msg.id}
+              >
+                <ThreadSummaryCard
+                  content={msg.content}
+                  timestamp={formatClockTime(msg.created_at)}
+                  replyCount={msg.side_thread_reply_count ?? 0}
+                  onOpenCard={() => openMessageCard(msg)}
+                  onCopy={() => store.copyText(stripAcpActivityMarkers(msg.content), 'Summary copied')}
+                />
               </div>
             {:else if msg.sender_type === 'system'}
               <div class="system-row" data-msg-id={msg.id}>
