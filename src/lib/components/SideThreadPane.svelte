@@ -30,6 +30,7 @@
   import HandoffCard from './HandoffCard.svelte';
   import StatusUpdateCard from './StatusUpdateCard.svelte';
   import DecisionNeededCard from './DecisionNeededCard.svelte';
+  import ThreadSummaryCard from './ThreadSummaryCard.svelte';
   import ArtifactCard from './ArtifactCard.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
@@ -770,20 +771,26 @@
             </div>
           {/if}
 
-          {#if msg.sender_type === 'system'}
-            {#if msg.metadata?.kind === 'handoff_pickup'}
-              <div class="system-card-row" data-msg-id={msg.id}>
-                <HandoffCard
-                  metadata={msg.metadata}
-                  fallbackText={msg.content}
-                  onJumpToSource={jumpToPaneMessage}
-                />
-              </div>
-            {:else}
-              <div class="system-row" data-msg-id={msg.id}>
-                <span class="system-pill">{msg.content}</span>
-              </div>
-            {/if}
+          {#if msg.sender_type === 'system' && msg.metadata?.kind === 'handoff_pickup'}
+            <div class="system-card-row" data-msg-id={msg.id}>
+              <HandoffCard
+                metadata={msg.metadata}
+                fallbackText={msg.content}
+                onJumpToSource={jumpToPaneMessage}
+              />
+            </div>
+          {:else if msg.metadata?.kind === 'summary' || (msg.sender_type === 'system' && msg.sender_name === 'Summary')}
+            <div class="system-card-row" data-msg-id={msg.id}>
+              <ThreadSummaryCard
+                content={msg.content}
+                timestamp={formatClockTime(msg.created_at)}
+                onCopy={() => store.copyText(stripAcpActivityMarkers(msg.content), 'Summary copied')}
+              />
+            </div>
+          {:else if msg.sender_type === 'system'}
+            <div class="system-row" data-msg-id={msg.id}>
+              <span class="system-pill">{msg.content}</span>
+            </div>
           {:else}
             {@const compact = isCompactWithPrev(idx)}
             {@const replySource = findReplySource(msg.reply_to_id)}

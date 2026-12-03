@@ -9,9 +9,10 @@
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
-  import { formatClockTime, stripAcpActivityMarkers } from '../markdown';
+  import { formatClockTime, renderThreadMarkdown, stripAcpActivityMarkers } from '../markdown';
   import type { ActionCardItem } from '../types';
 
+  const knownBotNames = $derived(store.bots.map((b) => b.name));
   const openDecisions = $derived(store.openGlobalActionCards);
   const recentCards = $derived(
     store.globalActionCards.filter((c) => {
@@ -184,6 +185,10 @@
             {/if}
             {#if item.resolved && item.resolution}
               <p class="update-body">Answer: <strong>{stripAcpActivityMarkers(item.resolution)}</strong></p>
+            {:else if item.kind === 'outcome' && item.content}
+              <div class="update-body md-content outcome-md-preview">
+                {@html renderThreadMarkdown(item.content, knownBotNames)}
+              </div>
             {:else if item.content}
               <p class="update-body">{stripAcpActivityMarkers(item.content)}</p>
             {/if}
@@ -427,6 +432,45 @@
     font-size: 13px;
     line-height: 1.45;
     color: var(--text-secondary);
+  }
+
+  .outcome-md-preview {
+    max-height: 220px;
+    overflow: hidden;
+    color: var(--text-primary);
+  }
+
+  .outcome-md-preview :global(h1),
+  .outcome-md-preview :global(h2),
+  .outcome-md-preview :global(h3),
+  .outcome-md-preview :global(h4) {
+    font-size: 12.5px;
+    margin: 8px 0 4px;
+  }
+
+  .outcome-md-preview :global(h1:first-child),
+  .outcome-md-preview :global(h2:first-child),
+  .outcome-md-preview :global(h3:first-child),
+  .outcome-md-preview :global(h4:first-child) {
+    margin-top: 0;
+  }
+
+  .outcome-md-preview :global(p) {
+    margin: 0 0 6px;
+  }
+
+  .outcome-md-preview :global(ul),
+  .outcome-md-preview :global(ol) {
+    margin: 4px 0 6px;
+    padding-left: 16px;
+  }
+
+  .outcome-md-preview :global(li) {
+    margin: 2px 0;
+  }
+
+  .outcome-md-preview :global(:last-child) {
+    margin-bottom: 0;
   }
 
   .slack-reply-bar {
