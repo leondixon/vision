@@ -722,20 +722,24 @@ export class AppStore {
           bot_provider: ev.bot_provider ?? null
         }
       };
+      const existing = this.threadWorkingBots[threadId] ?? [];
+      const existingMatch = existing.find((b) => b.bot_id === ev.bot_id || b.id === ev.bot_id);
+      const nextBot: WorkingBot = {
+        id: ev.bot_id,
+        bot_id: ev.bot_id,
+        name: ev.bot_name,
+        shape: ev.bot_shape,
+        color: ev.bot_color,
+        provider: ev.bot_provider ?? null,
+        status: 'working',
+        activity: ev.activity ?? existingMatch?.activity ?? null
+      };
+      const nextWorking = existingMatch
+        ? existing.map((b) => (b.bot_id === ev.bot_id || b.id === ev.bot_id ? nextBot : b))
+        : [...existing, nextBot];
       this.threadWorkingBots = {
         ...this.threadWorkingBots,
-        [threadId]: [
-          {
-            id: ev.bot_id,
-            bot_id: ev.bot_id,
-            name: ev.bot_name,
-            shape: ev.bot_shape,
-            color: ev.bot_color,
-            provider: ev.bot_provider ?? null,
-            status: 'working',
-            activity: null
-          }
-        ]
+        [threadId]: nextWorking
       };
       this.threadStreamingTexts = { ...this.threadStreamingTexts, [threadId]: '' };
     } else if (ev.type === 'bot_delta') {
@@ -744,7 +748,14 @@ export class AppStore {
         [threadId]: (this.threadStreamingTexts[threadId] ?? '') + (ev.text || '')
       };
     } else if (ev.type === 'bot_done') {
-      this.threadThinkingBots = { ...this.threadThinkingBots, [threadId]: null };
+      const doneBotId = ev.message?.sender_bot_id;
+      const workingList = this.threadWorkingBots[threadId] ?? [];
+      if (
+        this.threadThinkingBots[threadId]?.bot_id === doneBotId ||
+        workingList.length === 0
+      ) {
+        this.threadThinkingBots = { ...this.threadThinkingBots, [threadId]: null };
+      }
       this.threadStreamingTexts = { ...this.threadStreamingTexts, [threadId]: '' };
       if (ev.message) {
         pushMessage(ev.message);

@@ -1465,22 +1465,38 @@
           {/each}
 
           {#if isStreaming || workingBots.length > 0}
-            <div class="live-typing-row" role="status" aria-live="polite">
-              {#if workingBots.length > 0}
-                <div class="ltr-avatars">
-                  {#each workingBots.slice(0, 3) as wb (wb.id)}
-                    <BotAvatar shape={wb.shape} color={wb.color} size={20} animate="think" />
+            <div
+              class="live-typing-row"
+              class:is-multi={workingBots.length > 1}
+              role="status"
+              aria-live="polite"
+            >
+              {#if workingBots.length > 1}
+                <span class="ltr-multi-pill">
+                  <span class="working-dot" aria-hidden="true"></span>
+                  <span>{workingBots.length} agents working</span>
+                </span>
+                <div class="ltr-chips">
+                  {#each workingBots as wb (wb.id)}
+                    <div
+                      class="ltr-chip"
+                      title={wb.activity ? `${wb.name}: ${wb.activity}` : `${wb.name} is working`}
+                    >
+                      <BotAvatar shape={wb.shape} color={wb.color} size={18} animate="think" />
+                      <span class="ltr-chip-name">{wb.name}</span>
+                      <TypingDots size={4} color="#f59e0b" />
+                      {#if wb.activity}
+                        <span class="ltr-chip-activity">{wb.activity}</span>
+                      {/if}
+                    </div>
                   {/each}
                 </div>
-                <span class="ltr-names">{workingBots.map((b) => b.name).join(', ')}</span>
+              {:else if workingBots.length === 1}
+                {@const wb = workingBots[0]}
+                <BotAvatar shape={wb.shape} color={wb.color} size={20} animate="think" />
+                <span class="ltr-names">{wb.name}</span>
                 <TypingDots size={4.5} color="#f59e0b" />
-                {#if workingBots.length === 1 && workingBots[0].activity}
-                  <span class="ltr-activity">{workingBots[0].activity}</span>
-                {:else}
-                  <span class="ltr-activity">
-                    {workingBots.length > 1 ? 'working together…' : 'working…'}
-                  </span>
-                {/if}
+                <span class="ltr-activity">{wb.activity || 'working…'}</span>
               {:else}
                 <TypingDots size={4.5} color="#f59e0b" />
                 <span class="ltr-activity">Thinking…</span>
@@ -3471,11 +3487,64 @@
     color: var(--text-secondary);
   }
 
-  .ltr-avatars {
+  .live-typing-row.is-multi {
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    padding: 9px 12px;
+    border-color: rgba(245, 158, 11, 0.28);
+  }
+
+  .ltr-multi-pill {
     display: inline-flex;
     align-items: center;
-    gap: 3px;
+    gap: 6px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 650;
+    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    white-space: nowrap;
     flex-shrink: 0;
+  }
+
+  .ltr-chips {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .ltr-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 8px 3px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid var(--border-subtle);
+    max-width: 260px;
+    min-width: 0;
+  }
+
+  .ltr-chip-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-strong);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .ltr-chip-activity {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
   }
 
   .ltr-names {

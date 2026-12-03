@@ -133,8 +133,7 @@
         </div>
       {/each}
 
-      {#if workingBots.length > 0}
-        {@const activeBot = workingBots[0]}
+      {#each workingBots as activeBot (activeBot.id)}
         <div class="ap-live">
           <BotAvatar shape={activeBot.shape} color={activeBot.color} size={20} animate="think" />
           <span>{activeBot.name}</span>
@@ -143,7 +142,7 @@
             <span class="ap-live-act">{activeBot.activity}</span>
           {/if}
         </div>
-      {/if}
+      {/each}
     </div>
   </div>
 </div>
