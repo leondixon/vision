@@ -568,6 +568,25 @@ async fn stream_thread_reply_collect(
     stop_rx: &mut watch::Receiver<StopSignal>,
     stream_deltas: bool,
 ) -> CollectedThreadStream {
+    match *stop_rx.borrow() {
+        StopSignal::ServerShutdown => {
+            return CollectedThreadStream {
+                full_text: String::new(),
+                tool_art_ids: Vec::new(),
+                had_error: false,
+                stop_reason: StreamStopReason::ServerShutdown,
+            };
+        }
+        StopSignal::UserCancelled => {
+            return CollectedThreadStream {
+                full_text: String::new(),
+                tool_art_ids: Vec::new(),
+                had_error: false,
+                stop_reason: StreamStopReason::UserCancelled,
+            };
+        }
+        StopSignal::Running => {}
+    }
     let skills = db.list_skills(&responder.id).unwrap_or_default();
     let ws_ctx = append_resume_note(
         build_thread_bot_context(db, responder, thread),

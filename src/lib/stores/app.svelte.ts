@@ -785,7 +785,30 @@ export class AppStore {
       api.getSettings().then((s) => (this.settings = { ...this.settings, ...s })).catch(() => {});
       void this.refreshGlobalActivity();
     } else if (ev.type === 'error') {
-      this.clearThreadStreamState(threadId);
+      const errBotId = ev.bot_id as string | undefined;
+      const remaining = errBotId
+        ? (this.threadWorkingBots[threadId] ?? []).filter(
+            (b) => b.bot_id !== errBotId && b.id !== errBotId
+          )
+        : [];
+      if (errBotId && remaining.length > 0) {
+        this.threadWorkingBots = { ...this.threadWorkingBots, [threadId]: remaining };
+        if (this.threadThinkingBots[threadId]?.bot_id === errBotId) {
+          const next = remaining[0];
+          this.threadThinkingBots = {
+            ...this.threadThinkingBots,
+            [threadId]: {
+              bot_id: next.bot_id || next.id,
+              bot_name: next.name,
+              bot_shape: next.shape,
+              bot_color: next.color,
+              bot_provider: next.provider
+            }
+          };
+        }
+      } else {
+        this.clearThreadStreamState(threadId);
+      }
       this.showToast(`Error: ${ev.error}`);
     }
   }
