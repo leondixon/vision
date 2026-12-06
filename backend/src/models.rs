@@ -760,12 +760,6 @@ pub struct UpdateDecisionReq {
     pub proposed_change: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct ExtractDecisionsReq {
-    pub message_id: Option<String>,
-    pub side_thread_id: Option<String>,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct CreateThreadReq {
     pub title: String,
@@ -1506,15 +1500,6 @@ pub struct CreateArtifactReq {
     pub language: Option<String>,
     #[serde(default)]
     pub pinned: bool,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct UpdateArtifactReq {
-    pub title: Option<String>,
-    pub content: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub language: Option<Option<String>>,
-    pub pinned: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

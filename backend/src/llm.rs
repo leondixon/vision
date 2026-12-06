@@ -739,19 +739,6 @@ pub async fn generate_complete_reply_with_context(
     Ok(full)
 }
 
-// ============================================================================
-// Provider Connection Testing (Antigravity ACP)
-// ============================================================================
-
-pub async fn test_provider_connection(settings: &AppSettings) -> Result<String, String> {
-    let check = integrations::check_antigravity(settings).await;
-    if check.available {
-        Ok(check.detail)
-    } else {
-        Err(check.detail)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

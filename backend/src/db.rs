@@ -6998,52 +6998,6 @@ impl Database {
         Ok(map.get(message_id).cloned().unwrap_or_default())
     }
 
-    pub fn update_artifact(
-        &self,
-        id: &str,
-        req: UpdateArtifactReq,
-    ) -> Result<Option<Artifact>, String> {
-        let Some(existing) = self.get_artifact(id)? else {
-            return Ok(None);
-        };
-        let title = match req.title {
-            Some(t) => {
-                let trimmed = t.trim().to_string();
-                if trimmed.is_empty() {
-                    return Err("Artifact title cannot be empty".to_string());
-                }
-                trimmed
-            }
-            None => existing.title,
-        };
-        let content = match req.content {
-            Some(c) => {
-                if c.len() > crate::artifacts::MAX_INLINE_ARTIFACT_BYTES {
-                    return Err("Artifact content exceeds maximum size".to_string());
-                }
-                Some(c)
-            }
-            None => existing.content,
-        };
-        let language = match req.language {
-            Some(l) => l,
-            None => existing.language,
-        };
-        let pinned = req.pinned.unwrap_or(existing.pinned);
-        let pinned_int: i64 = if pinned { 1 } else { 0 };
-        let now = Utc::now().to_rfc3339();
-
-        {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            conn.execute(
-                "UPDATE artifacts SET title = ?1, content = ?2, language = ?3, pinned = ?4, updated_at = ?5 WHERE id = ?6",
-                params![title, content, language, pinned_int, now, id],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        self.get_artifact(id)
-    }
-
     pub fn delete_artifact(&self, id: &str) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let n = conn
@@ -9242,21 +9196,6 @@ mod tests {
         let hydrated = msgs.iter().find(|m| m.id == msg.id).unwrap();
         assert_eq!(hydrated.artifacts.len(), 1);
         assert_eq!(hydrated.artifacts[0].title, "API Spec");
-
-        // Update title & pin
-        let updated = db
-            .update_artifact(
-                &art.id,
-                UpdateArtifactReq {
-                    title: Some("API Spec v2".into()),
-                    pinned: Some(true),
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(updated.title, "API Spec v2");
-        assert!(updated.pinned);
 
         // Scoped listing
         let list = db.list_artifacts(Some("bot"), Some(&bot.id)).unwrap();
