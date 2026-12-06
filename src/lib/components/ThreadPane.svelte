@@ -83,7 +83,7 @@
   let feedbackMsgId = $state<string | null>(null);
   let feedbackPolarity = $state<'positive' | 'negative'>('negative');
   let feedbackText = $state('');
-  let feedbackScope = $state<'bot' | 'all'>('bot');
+  let feedbackScope = $state<'bot' | 'project' | 'all'>('bot');
   let savingFeedback = $state(false);
 
   function openThreadFeedback(msg: ThreadMessage, polarity: 'positive' | 'negative') {
@@ -93,7 +93,7 @@
     }
     feedbackMsgId = msg.id;
     feedbackPolarity = polarity;
-    feedbackScope = msg.sender_bot_id ? 'bot' : 'all';
+    feedbackScope = msg.sender_bot_id ? 'bot' : (thread?.projects?.length ? 'project' : 'all');
     feedbackText = '';
   }
 
@@ -108,8 +108,10 @@
     if (!trimmed) return;
     savingFeedback = true;
     try {
+      const primaryProject = thread.projects?.[0] ?? null;
       await store.createLesson({
         bot_id: feedbackScope === 'bot' ? msg.sender_bot_id : null,
+        project_id: feedbackScope === 'project' ? (primaryProject?.id ?? null) : null,
         polarity: feedbackPolarity,
         lesson: trimmed,
         category: 'general',
@@ -2165,6 +2167,18 @@
                           >
                             This bot
                           </button>
+                          {#if thread.projects && thread.projects.length > 0}
+                            <button
+                              type="button"
+                              class="tfb-scope-btn"
+                              class:active={feedbackScope === 'project'}
+                              aria-pressed={feedbackScope === 'project'}
+                              title={`Scope to project: ${thread.projects[0].name}`}
+                              onclick={() => (feedbackScope = 'project')}
+                            >
+                              This project
+                            </button>
+                          {/if}
                           <button
                             type="button"
                             class="tfb-scope-btn"

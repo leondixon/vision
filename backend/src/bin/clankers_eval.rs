@@ -24,9 +24,21 @@ pub struct ExportedThreadMeta {
     pub status: String,
     pub execution_mode: String,
     pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub project_ids: Vec<String>,
+    #[serde(default)]
+    pub project_names: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
     pub last_message_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectMeta {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,12 +136,30 @@ pub struct RegressionFinding {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectScoreBreakdown {
+    pub project_id: String,
+    pub project_name: String,
+    pub threads: usize,
+    pub total_decisions: usize,
+    pub resolved_decisions: usize,
+    pub decision_resolution_rate: f64,
+    pub total_lessons: usize,
+    pub positive_lessons: usize,
+    pub negative_lessons: usize,
+    pub positive_lesson_ratio: f64,
+    pub regressions_count: usize,
+    pub regressions: Vec<RegressionFinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoreReport {
     pub threads: ThreadStats,
     pub decisions: DecisionStats,
     pub workflow: WorkflowStats,
     pub feedback: FeedbackStats,
     pub regressions: Vec<RegressionFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_project: Vec<ProjectScoreBreakdown>,
 }
 
 fn discover_default_db_path() -> PathBuf {
@@ -312,6 +342,123 @@ fn load_decisions_by_thread(
     Ok(map)
 }
 
+fn load_projects(conn: &Connection) -> Result<Vec<ProjectMeta>, String> {
+    if !table_exists(conn, "projects")? {
+        return Ok(Vec::new());
+    }
+    let cols = table_columns(conn, "projects")?;
+    let slug_expr = if cols.contains("slug") { "COALESCE(slug, '')" } else { "''" };
+    let path_expr = if cols.contains("path") { "COALESCE(path, '')" } else { "''" };
+    let sql = format!("SELECT id, name, {slug_expr}, {path_expr} FROM projects ORDER BY name ASC");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("prepare projects: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(ProjectMeta {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                slug: r.get(2)?,
+                path: r.get(3)?,
+            })
+        })
+        .map_err(|e| format!("query projects: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("read project row: {e}"))?);
+    }
+    Ok(out)
+}
+
+fn load_thread_projects(conn: &Connection) -> Result<HashMap<String, Vec<String>>, String> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    if !table_exists(conn, "thread_projects")? {
+        return Ok(map);
+    }
+    let mut stmt = conn
+        .prepare("SELECT thread_id, project_id FROM thread_projects ORDER BY rowid ASC")
+        .map_err(|e| format!("prepare thread_projects: {e}"))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| format!("query thread_projects: {e}"))?;
+    for r in rows {
+        let (tid, pid) = r.map_err(|e| format!("read thread_project row: {e}"))?;
+        map.entry(tid).or_default().push(pid);
+    }
+    Ok(map)
+}
+
+fn resolve_project_filter_id(projects: &[ProjectMeta], selector: &str) -> Result<String, String> {
+    let q = selector.trim();
+    if q.is_empty() {
+        return Err("--project requires a non-empty id, name, or path".to_string());
+    }
+    let q_lower = q.to_ascii_lowercase();
+    let q_path = q.trim_end_matches('/');
+    if let Some(p) = projects.iter().find(|p| p.id == q) {
+        return Ok(p.id.clone());
+    }
+    if let Some(p) = projects
+        .iter()
+        .find(|p| p.name.trim().eq_ignore_ascii_case(&q_lower) || p.slug.trim().eq_ignore_ascii_case(&q_lower))
+    {
+        return Ok(p.id.clone());
+    }
+    if let Some(p) = projects
+        .iter()
+        .find(|p| !p.path.is_empty() && p.path.trim_end_matches('/') == q_path)
+    {
+        return Ok(p.id.clone());
+    }
+    Ok(q.to_string())
+}
+
+fn filter_records_by_project(
+    records: Vec<ExportRecord>,
+    project_selector: &str,
+    projects: &[ProjectMeta],
+) -> Result<Vec<ExportRecord>, String> {
+    let target_id = resolve_project_filter_id(projects, project_selector)?;
+    let q_lower = project_selector.trim().to_ascii_lowercase();
+    let mut matching_thread_ids: HashSet<String> = HashSet::new();
+    let mut filtered = Vec::new();
+
+    for rec in &records {
+        if let ExportRecord::Thread { thread, .. } = rec {
+            let matches = thread.project_ids.iter().any(|pid| pid == &target_id)
+                || thread
+                    .project_names
+                    .iter()
+                    .any(|name| name.trim().eq_ignore_ascii_case(&q_lower));
+            if matches {
+                matching_thread_ids.insert(thread.id.clone());
+            }
+        }
+    }
+
+    for rec in records {
+        match rec {
+            ExportRecord::Thread { ref thread, .. } => {
+                if matching_thread_ids.contains(&thread.id) {
+                    filtered.push(rec);
+                }
+            }
+            ExportRecord::Lesson { ref lesson } => {
+                let matches = lesson.project_id.as_deref() == Some(target_id.as_str())
+                    || lesson
+                        .source_thread_id
+                        .as_deref()
+                        .is_some_and(|tid| matching_thread_ids.contains(tid));
+                if matches {
+                    filtered.push(rec);
+                }
+            }
+        }
+    }
+
+    Ok(filtered)
+}
+
 fn load_lessons(conn: &Connection, raw: bool) -> Result<Vec<BotLesson>, String> {
     if !table_exists(conn, "bot_lessons")? {
         return Ok(Vec::new());
@@ -327,10 +474,11 @@ fn load_lessons(conn: &Connection, raw: bool) -> Result<Vec<BotLesson>, String> 
     };
 
     let sql = format!(
-        "SELECT id, {bot_id}, {polarity}, lesson, {category}, {source_message_id}, {source_thread_id}, {source_excerpt}, {enabled}, {applied_count}, {created_at}, {updated_at}
+        "SELECT id, {bot_id}, {project_id}, {polarity}, lesson, {category}, {source_message_id}, {source_thread_id}, {source_excerpt}, {enabled}, {applied_count}, {created_at}, {updated_at}
          FROM bot_lessons
          ORDER BY created_at ASC, rowid ASC",
         bot_id = opt_col("bot_id", "NULL"),
+        project_id = opt_col("project_id", "NULL"),
         polarity = opt_col("polarity", "'negative'"),
         category = opt_col("category", "'general'"),
         source_message_id = opt_col("source_message_id", "NULL"),
@@ -348,20 +496,21 @@ fn load_lessons(conn: &Connection, raw: bool) -> Result<Vec<BotLesson>, String> 
 
     let rows = stmt
         .query_map([], |r| {
-            let enabled_int: i64 = r.get(8)?;
+            let enabled_int: i64 = r.get(9)?;
             Ok(BotLesson {
                 id: r.get(0)?,
                 bot_id: r.get(1)?,
-                polarity: r.get(2)?,
-                lesson: maybe_anonymize(r.get::<_, String>(3)?, raw),
-                category: r.get(4)?,
-                source_message_id: r.get(5)?,
-                source_thread_id: r.get(6)?,
-                source_excerpt: maybe_anonymize(r.get::<_, String>(7)?, raw),
+                project_id: r.get(2)?,
+                polarity: r.get(3)?,
+                lesson: maybe_anonymize(r.get::<_, String>(4)?, raw),
+                category: r.get(5)?,
+                source_message_id: r.get(6)?,
+                source_thread_id: r.get(7)?,
+                source_excerpt: maybe_anonymize(r.get::<_, String>(8)?, raw),
                 enabled: enabled_int != 0,
-                applied_count: r.get(9)?,
-                created_at: r.get(10)?,
-                updated_at: r.get(11)?,
+                applied_count: r.get(10)?,
+                created_at: r.get(11)?,
+                updated_at: r.get(12)?,
             })
         })
         .map_err(|e| format!("query bot_lessons: {e}"))?;
@@ -375,6 +524,12 @@ fn load_lessons(conn: &Connection, raw: bool) -> Result<Vec<BotLesson>, String> 
 
 pub fn load_records_from_sqlite(conn: &Connection, raw: bool) -> Result<Vec<ExportRecord>, String> {
     let mut records = Vec::new();
+    let projects = load_projects(conn)?;
+    let project_name_by_id: HashMap<String, String> = projects
+        .iter()
+        .map(|p| (p.id.clone(), maybe_anonymize(p.name.clone(), raw)))
+        .collect();
+    let mut projects_by_thread = load_thread_projects(conn)?;
 
     if table_exists(conn, "threads")? {
         let mut messages_by_thread = load_messages_by_thread(conn, raw)?;
@@ -417,6 +572,8 @@ pub fn load_records_from_sqlite(conn: &Connection, raw: bool) -> Result<Vec<Expo
                     status: r.get(4)?,
                     execution_mode: r.get(5)?,
                     parent_thread_id: r.get(6)?,
+                    project_ids: Vec::new(),
+                    project_names: Vec::new(),
                     created_at: r.get(7)?,
                     updated_at: r.get(8)?,
                     last_message_at: r.get(9)?,
@@ -427,7 +584,19 @@ pub fn load_records_from_sqlite(conn: &Connection, raw: bool) -> Result<Vec<Expo
             .map_err(|e| format!("query threads: {e}"))?;
 
         for row in rows {
-            let (meta, workflow_raw) = row.map_err(|e| format!("read thread row: {e}"))?;
+            let (mut meta, workflow_raw) = row.map_err(|e| format!("read thread row: {e}"))?;
+            let pids = projects_by_thread.remove(&meta.id).unwrap_or_default();
+            let pnames: Vec<String> = pids
+                .iter()
+                .map(|pid| {
+                    project_name_by_id
+                        .get(pid)
+                        .cloned()
+                        .unwrap_or_else(|| pid.clone())
+                })
+                .collect();
+            meta.project_ids = pids;
+            meta.project_names = pnames;
             let assessment = extract_workflow_goal_assessment(workflow_raw.as_deref()).map(|val| {
                 if raw {
                     val
@@ -726,7 +895,90 @@ pub fn score_records(records: &[ExportRecord]) -> ScoreReport {
             most_applied_lessons,
         },
         regressions,
+        by_project: Vec::new(),
     }
+}
+
+pub fn score_records_by_project(
+    records: &[ExportRecord],
+    known_projects: &[ProjectMeta],
+) -> Vec<ProjectScoreBreakdown> {
+    let mut name_map: HashMap<String, String> = known_projects
+        .iter()
+        .map(|p| (p.id.clone(), p.name.clone()))
+        .collect();
+    let mut buckets: BTreeMap<String, Vec<ExportRecord>> = BTreeMap::new();
+    let mut thread_projects: HashMap<String, Vec<String>> = HashMap::new();
+
+    for rec in records {
+        if let ExportRecord::Thread { thread, .. } = rec {
+            for (pid, pname) in thread.project_ids.iter().zip(thread.project_names.iter()) {
+                name_map.entry(pid.clone()).or_insert_with(|| pname.clone());
+            }
+            if thread.project_ids.is_empty() {
+                buckets
+                    .entry("__unassigned__".to_string())
+                    .or_default()
+                    .push(rec.clone());
+            } else {
+                thread_projects.insert(thread.id.clone(), thread.project_ids.clone());
+                for pid in &thread.project_ids {
+                    buckets.entry(pid.clone()).or_default().push(rec.clone());
+                }
+            }
+        }
+    }
+
+    for rec in records {
+        if let ExportRecord::Lesson { lesson } = rec {
+            let mut target_pids: Vec<String> = Vec::new();
+            if let Some(ref pid) = lesson.project_id {
+                if !pid.trim().is_empty() {
+                    target_pids.push(pid.clone());
+                }
+            } else if let Some(ref tid) = lesson.source_thread_id {
+                if let Some(pids) = thread_projects.get(tid) {
+                    target_pids.extend(pids.iter().cloned());
+                }
+            }
+            if target_pids.is_empty() {
+                buckets
+                    .entry("__unassigned__".to_string())
+                    .or_default()
+                    .push(rec.clone());
+            } else {
+                for pid in target_pids {
+                    buckets.entry(pid).or_default().push(rec.clone());
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (pid, sub_records) in buckets {
+        let sub = score_records(&sub_records);
+        let project_name = if pid == "__unassigned__" {
+            "(Unassigned / Workspace-wide)".to_string()
+        } else {
+            name_map.get(&pid).cloned().unwrap_or_else(|| pid.clone())
+        };
+        out.push(ProjectScoreBreakdown {
+            project_id: pid,
+            project_name,
+            threads: sub.threads.total_threads,
+            total_decisions: sub.decisions.total_decisions,
+            resolved_decisions: sub.decisions.resolved_decisions,
+            decision_resolution_rate: sub.decisions.resolution_rate,
+            total_lessons: sub.feedback.total_lessons,
+            positive_lessons: sub.feedback.positive_lessons,
+            negative_lessons: sub.feedback.negative_lessons,
+            positive_lesson_ratio: sub.feedback.positive_ratio,
+            regressions_count: sub.regressions.len(),
+            regressions: sub.regressions,
+        });
+    }
+    out.sort_by(|a, b| a.project_name.to_lowercase().cmp(&b.project_name.to_lowercase()));
+    out
 }
 
 fn format_human_report(report: &ScoreReport) -> String {
@@ -820,6 +1072,25 @@ fn format_human_report(report: &ScoreReport) -> String {
         }
     }
 
+    if !report.by_project.is_empty() {
+        out.push_str("\nPer-Project Breakdown\n");
+        for p in &report.by_project {
+            out.push_str(&format!(
+                "  - {} [{}]: threads={}, decisions={}/{} ({:.1}%), lessons=+{} / -{} ({:.1}% pos), regressions={}\n",
+                p.project_name,
+                p.project_id,
+                p.threads,
+                p.resolved_decisions,
+                p.total_decisions,
+                p.decision_resolution_rate * 100.0,
+                p.positive_lessons,
+                p.negative_lessons,
+                p.positive_lesson_ratio * 100.0,
+                p.regressions_count
+            ));
+        }
+    }
+
     out
 }
 
@@ -829,17 +1100,19 @@ fn print_usage() {
             "clankers_eval — Pure-Rust Clankers transcript export & eval CLI\n",
             "\n",
             "USAGE:\n",
-            "  clankers_eval export [--db <path>] [--out <path>] [--raw]\n",
-            "  clankers_eval score  [--db <path>] [--input <jsonl>] [--json] [--strict]\n",
+            "  clankers_eval export [--db <path>] [--out <path>] [--project <id|name|path>] [--raw]\n",
+            "  clankers_eval score  [--db <path>] [--input <jsonl>] [--project <id|name|path>] [--by-project] [--json] [--strict]\n",
             "\n",
             "OPTIONS:\n",
-            "  --db <path>      Path to SQLite database (default: $CLANKERS_DB_PATH or standard data dir)\n",
-            "  --out <path>     Write JSONL output to file instead of stdout (export)\n",
-            "  --raw            Skip anonymization during export (export)\n",
-            "  --input <jsonl>  Score an exported JSONL file, or '-' for stdin (score)\n",
-            "  --json           Emit score report as pretty JSON (score)\n",
-            "  --strict         Exit with code 1 if any regressions are detected (score)\n",
-            "  -h, --help       Show this help message\n",
+            "  --db <path>                 Path to SQLite database (default: $CLANKERS_DB_PATH or standard data dir)\n",
+            "  --out <path>                Write JSONL output to file instead of stdout (export)\n",
+            "  --raw                       Skip anonymization during export (export)\n",
+            "  --input <jsonl>             Score an exported JSONL file, or '-' for stdin (score)\n",
+            "  --project <id|name|path>    Filter threads & lessons to a single project/workspace\n",
+            "  --by-project                Include per-project scorecard breakdown (score)\n",
+            "  --json                      Emit score report as pretty JSON (score)\n",
+            "  --strict                    Exit with code 1 if any regressions are detected (score)\n",
+            "  -h, --help                  Show this help message\n",
         )
     );
 }
@@ -847,6 +1120,7 @@ fn print_usage() {
 fn run_export(args: &[String]) -> Result<ExitCode, String> {
     let mut db_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut project_filter: Option<String> = None;
     let mut raw = false;
 
     let mut i = 0;
@@ -866,6 +1140,11 @@ fn run_export(args: &[String]) -> Result<ExitCode, String> {
                 let val = args.get(i).ok_or("--out requires a path argument")?;
                 out_path = Some(PathBuf::from(val));
             }
+            "--project" => {
+                i += 1;
+                let val = args.get(i).ok_or("--project requires an id, name, or path argument")?;
+                project_filter = Some(val.clone());
+            }
             "--raw" => {
                 raw = true;
             }
@@ -878,7 +1157,11 @@ fn run_export(args: &[String]) -> Result<ExitCode, String> {
 
     let resolved_db = db_path.unwrap_or_else(discover_default_db_path);
     let conn = open_db_read_only(&resolved_db)?;
-    let records = load_records_from_sqlite(&conn, raw)?;
+    let projects = load_projects(&conn)?;
+    let mut records = load_records_from_sqlite(&conn, raw)?;
+    if let Some(ref sel) = project_filter {
+        records = filter_records_by_project(records, sel, &projects)?;
+    }
 
     let mut thread_count = 0usize;
     let mut message_count = 0usize;
@@ -930,6 +1213,8 @@ fn run_export(args: &[String]) -> Result<ExitCode, String> {
 fn run_score(args: &[String]) -> Result<ExitCode, String> {
     let mut db_path: Option<PathBuf> = None;
     let mut input_path: Option<PathBuf> = None;
+    let mut project_filter: Option<String> = None;
+    let mut by_project = false;
     let mut as_json = false;
     let mut strict = false;
 
@@ -950,6 +1235,14 @@ fn run_score(args: &[String]) -> Result<ExitCode, String> {
                 let val = args.get(i).ok_or("--input requires a path argument")?;
                 input_path = Some(PathBuf::from(val));
             }
+            "--project" => {
+                i += 1;
+                let val = args.get(i).ok_or("--project requires an id, name, or path argument")?;
+                project_filter = Some(val.clone());
+            }
+            "--by-project" => {
+                by_project = true;
+            }
             "--json" => {
                 as_json = true;
             }
@@ -967,7 +1260,8 @@ fn run_score(args: &[String]) -> Result<ExitCode, String> {
         return Err("Specify either --db or --input, not both".to_string());
     }
 
-    let records = if let Some(path) = input_path {
+    let mut known_projects: Vec<ProjectMeta> = Vec::new();
+    let mut records = if let Some(path) = input_path {
         if path.as_os_str() == "-" {
             let stdin = io::stdin();
             load_records_from_jsonl(BufReader::new(stdin.lock()))?
@@ -979,10 +1273,18 @@ fn run_score(args: &[String]) -> Result<ExitCode, String> {
     } else {
         let resolved_db = db_path.unwrap_or_else(discover_default_db_path);
         let conn = open_db_read_only(&resolved_db)?;
+        known_projects = load_projects(&conn)?;
         load_records_from_sqlite(&conn, true)?
     };
 
-    let report = score_records(&records);
+    if let Some(ref sel) = project_filter {
+        records = filter_records_by_project(records, sel, &known_projects)?;
+    }
+
+    let mut report = score_records(&records);
+    if by_project {
+        report.by_project = score_records_by_project(&records, &known_projects);
+    }
     if as_json {
         let rendered = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("serialize score JSON: {e}"))?;
@@ -1041,6 +1343,7 @@ mod tests {
         BotLesson {
             id: id.to_string(),
             bot_id: bot_id.map(str::to_string),
+            project_id: None,
             polarity: polarity.to_string(),
             lesson: lesson.to_string(),
             category: category.to_string(),
@@ -1399,6 +1702,8 @@ mod tests {
                     status: "active".to_string(),
                     execution_mode: "orchestrated".to_string(),
                     parent_thread_id: None,
+                    project_ids: Vec::new(),
+                    project_names: Vec::new(),
                     created_at: "2026-01-01T00:00:00Z".to_string(),
                     updated_at: "2026-01-01T00:05:00Z".to_string(),
                     last_message_at: "2026-01-01T00:05:00Z".to_string(),
@@ -1455,5 +1760,105 @@ mod tests {
 
         let rendered = format_human_report(&report);
         assert!(rendered.contains("FOUND 4 issue(s):"));
+    }
+
+    #[test]
+    fn test_project_filtering_and_by_project_breakdown() {
+        let conn = setup_minimal_threads_db(true);
+        conn.execute_batch(
+            "
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                slug TEXT NOT NULL,
+                path TEXT NOT NULL
+            );
+            CREATE TABLE thread_projects (
+                thread_id TEXT NOT NULL,
+                project_id TEXT NOT NULL
+            );
+            ",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, slug, path) VALUES ('proj-a', 'Alpha', 'alpha', '/tmp/alpha')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, slug, path) VALUES ('proj-b', 'Beta', 'beta', '/tmp/beta')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads (id, title, slug, topic, status, execution_mode, last_message_at, created_at, updated_at)
+             VALUES ('t-a', 'Alpha Thread', 'alpha-t', '', 'active', 'orchestrated', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO threads (id, title, slug, topic, status, execution_mode, last_message_at, created_at, updated_at)
+             VALUES ('t-b', 'Beta Thread', 'beta-t', '', 'active', 'orchestrated', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO thread_projects (thread_id, project_id) VALUES ('t-a', 'proj-a')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO thread_projects (thread_id, project_id) VALUES ('t-b', 'proj-b')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO thread_decisions (id, thread_id, title, summary, status, resolution, category, created_at, updated_at, resolved_at)
+             VALUES ('d-a', 't-a', 'Use Bun', 'Fast runtime', 'resolved', 'Yes', 'technical', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bot_lessons (id, bot_id, project_id, polarity, lesson, category, enabled, applied_count, created_at, updated_at)
+             VALUES ('l-a', NULL, 'proj-a', 'positive', 'Use Bun in Alpha', 'tooling', 1, 2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bot_lessons (id, bot_id, project_id, polarity, lesson, category, enabled, applied_count, created_at, updated_at)
+             VALUES ('l-b', NULL, 'proj-b', 'negative', 'Avoid v1 in Beta', 'api', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        let projects = load_projects(&conn).unwrap();
+        let all_records = load_records_from_sqlite(&conn, true).unwrap();
+
+        // Filter by project name "Alpha"
+        let alpha_records = filter_records_by_project(all_records.clone(), "Alpha", &projects).unwrap();
+        let alpha_report = score_records(&alpha_records);
+        assert_eq!(alpha_report.threads.total_threads, 1);
+        assert_eq!(alpha_report.decisions.resolved_decisions, 1);
+        assert_eq!(alpha_report.feedback.positive_lessons, 1);
+        assert_eq!(alpha_report.feedback.negative_lessons, 0);
+
+        // Filter by path "/tmp/beta"
+        let beta_records = filter_records_by_project(all_records.clone(), "/tmp/beta", &projects).unwrap();
+        let beta_report = score_records(&beta_records);
+        assert_eq!(beta_report.threads.total_threads, 1);
+        assert_eq!(beta_report.feedback.negative_lessons, 1);
+        assert_eq!(beta_report.feedback.positive_lessons, 0);
+
+        // Per-project breakdown
+        let mut full = score_records(&all_records);
+        full.by_project = score_records_by_project(&all_records, &projects);
+        assert_eq!(full.by_project.len(), 2);
+        assert_eq!(full.by_project[0].project_name, "Alpha");
+        assert!((full.by_project[0].decision_resolution_rate - 1.0).abs() < 1e-6);
+        assert_eq!(full.by_project[1].project_name, "Beta");
+        let rendered = format_human_report(&full);
+        assert!(rendered.contains("Per-Project Breakdown"));
+        assert!(rendered.contains("Alpha [proj-a]"));
+        assert!(rendered.contains("Beta [proj-b]"));
     }
 }

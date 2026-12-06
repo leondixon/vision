@@ -1192,7 +1192,12 @@
                         {ls.polarity === 'positive' ? 'Do' : 'Avoid'}
                       </span>
                       <span class="lesson-scope-tag">
-                        {ls.bot_id ? 'This bot' : 'All bots'}
+                        {#if ls.project_id}
+                          {@const projName = store.projects.find((p) => p.id === ls.project_id)?.name}
+                          Project: {projName || ls.project_id}
+                        {:else}
+                          {ls.bot_id ? 'This bot' : 'All bots'}
+                        {/if}
                       </span>
                       {#if ls.applied_count > 0}
                         <span class="lesson-meta-tag">Applied {ls.applied_count}×</span>

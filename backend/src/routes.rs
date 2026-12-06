@@ -94,6 +94,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/skills/{id}", patch(update_skill).delete(delete_skill))
         .route("/api/lessons", get(list_lessons_route).post(create_lesson_route))
         .route("/api/lessons/{id}", patch(update_lesson_route).delete(delete_lesson_route))
+        .route("/api/eval/summary", get(get_eval_summary_route))
         .route("/api/connectors", get(list_global_connectors))
         .route("/api/connectors/{id}/toggle", post(toggle_connector))
         .route("/api/connectors/{id}/credentials", patch(update_connector_credentials))
@@ -3556,14 +3557,34 @@ async fn analyze_teach_media_route(
 #[derive(Deserialize, Default)]
 struct ListLessonsQuery {
     bot_id: Option<String>,
+    project_id: Option<String>,
 }
 
 async fn list_lessons_route(
     State(state): State<AppState>,
     Query(q): Query<ListLessonsQuery>,
 ) -> Response {
-    match state.db.list_lessons(q.bot_id.as_deref()) {
+    match state
+        .db
+        .list_lessons_filtered(q.bot_id.as_deref(), q.project_id.as_deref())
+    {
         Ok(lessons) => Json(lessons).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct EvalSummaryQuery {
+    project_id: Option<String>,
+}
+
+async fn get_eval_summary_route(
+    State(state): State<AppState>,
+    Query(q): Query<EvalSummaryQuery>,
+) -> Response {
+    match state.db.compute_eval_summary(q.project_id.as_deref()) {
+        Ok(Some(summary)) => Json(summary).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Project not found".into()),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -4470,6 +4491,7 @@ mod tests {
             State(state.clone()),
             Query(ListLessonsQuery {
                 bot_id: Some(bot_a.id.clone()),
+                project_id: None,
             }),
         )
         .await;
@@ -4488,6 +4510,154 @@ mod tests {
         )
         .await;
         assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_project_scoped_lessons_isolation_and_eval_summary() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            db: db.clone(),
+            runs: RunManager::new(db.clone()),
+        };
+        let bot = db.list_bots().unwrap().remove(0);
+
+        let dir_a = std::env::temp_dir().join(format!("clankers-eval-proj-a-{}", Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("clankers-eval-proj-b-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let proj_a = db
+            .create_project(CreateProjectReq {
+                name: "Alpha Project".into(),
+                description: "A".into(),
+                path: Some(dir_a.to_string_lossy().to_string()),
+                color: "#1884fc".into(),
+            })
+            .unwrap();
+        let proj_b = db
+            .create_project(CreateProjectReq {
+                name: "Beta Project".into(),
+                description: "B".into(),
+                path: Some(dir_b.to_string_lossy().to_string()),
+                color: "#109c5a".into(),
+            })
+            .unwrap();
+
+        db.create_lesson(crate::feedback::CreateLessonReq {
+            bot_id: None,
+            project_id: Some(proj_a.id.clone()),
+            polarity: "positive".into(),
+            lesson: "Alpha-only rule: use Bun scripts".into(),
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        db.create_lesson(crate::feedback::CreateLessonReq {
+            bot_id: None,
+            project_id: Some(proj_b.id.clone()),
+            polarity: "negative".into(),
+            lesson: "Beta-only rule: avoid legacy v1 endpoints".into(),
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        db.create_lesson(crate::feedback::CreateLessonReq {
+            bot_id: None,
+            project_id: None,
+            polarity: "positive".into(),
+            lesson: "Global workspace rule".into(),
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Context for proj_a gets Alpha + Global, NEVER Beta
+        let mut sys_a = String::from("Base prompt");
+        llm::append_active_lessons_for_context(
+            &mut sys_a,
+            &bot.id,
+            std::slice::from_ref(&proj_a.id),
+            Some(&db),
+        );
+        assert!(sys_a.contains("Alpha-only rule"));
+        assert!(sys_a.contains("Global workspace rule"));
+        assert!(!sys_a.contains("Beta-only rule"));
+
+        // Context with no project (DM) gets Global ONLY, NEVER Alpha or Beta
+        let mut sys_dm = String::from("Base prompt");
+        llm::append_active_lessons_for_context(&mut sys_dm, &bot.id, &[], Some(&db));
+        assert!(sys_dm.contains("Global workspace rule"));
+        assert!(!sys_dm.contains("Alpha-only rule"));
+        assert!(!sys_dm.contains("Beta-only rule"));
+
+        // Create a thread + resolved decision under proj_a and verify GET /api/eval/summary
+        let thr_a = db
+            .create_thread(CreateThreadReq {
+                title: "Alpha Thread".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec![bot.id.clone()],
+                team_ids: vec![],
+                project_ids: vec![proj_a.id.clone()],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: Some("Hello Alpha".into()),
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        let dec = db
+            .create_decision(
+                &thr_a.id,
+                CreateDecisionReq {
+                    title: "Adopt Bun".into(),
+                    summary: "Use Bun for scripts".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        db.update_decision(
+            &dec.id,
+            UpdateDecisionReq {
+                status: Some("resolved".into()),
+                resolution: Some("Adopted".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let summary_a = db
+            .compute_eval_summary(Some(&proj_a.id))
+            .unwrap()
+            .expect("project A summary");
+        assert_eq!(summary_a.total_threads, 1);
+        assert_eq!(summary_a.resolved_decisions, 1);
+        assert!((summary_a.decision_resolution_rate - 1.0).abs() < 1e-6);
+        assert_eq!(summary_a.positive_lessons, 1);
+        assert_eq!(summary_a.negative_lessons, 0);
+
+        let resp_ok = get_eval_summary_route(
+            State(state.clone()),
+            Query(EvalSummaryQuery {
+                project_id: Some(proj_a.id.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+
+        let resp_404 = get_eval_summary_route(
+            State(state),
+            Query(EvalSummaryQuery {
+                project_id: Some("proj-missing".into()),
+            }),
+        )
+        .await;
+        assert_eq!(resp_404.status(), StatusCode::NOT_FOUND);
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 
     #[tokio::test]

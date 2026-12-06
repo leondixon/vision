@@ -215,6 +215,7 @@ export type LessonPolarity = 'positive' | 'negative';
 export interface BotLesson {
   id: string;
   bot_id: string | null;
+  project_id?: string | null;
   polarity: LessonPolarity | string;
   lesson: string;
   category: string;
@@ -229,6 +230,7 @@ export interface BotLesson {
 
 export interface CreateLessonReq {
   bot_id?: string | null;
+  project_id?: string | null;
   polarity?: LessonPolarity | string;
   lesson: string;
   category?: string;
@@ -240,10 +242,36 @@ export interface CreateLessonReq {
 
 export interface UpdateLessonReq {
   bot_id?: string | null;
+  project_id?: string | null;
   polarity?: LessonPolarity | string;
   lesson?: string;
   category?: string;
   enabled?: boolean;
+}
+
+export interface EvalRegressionItem {
+  code: string;
+  severity: string;
+  entity_id: string | null;
+  message: string;
+}
+
+export interface EvalSummaryResponse {
+  project_id: string | null;
+  project_name: string | null;
+  total_threads: number;
+  total_messages: number;
+  total_decisions: number;
+  open_decisions: number;
+  resolved_decisions: number;
+  decision_resolution_rate: number;
+  total_lessons: number;
+  active_lessons: number;
+  positive_lessons: number;
+  negative_lessons: number;
+  positive_lesson_ratio: number;
+  regressions_count: number;
+  regressions: EvalRegressionItem[];
 }
 
 export interface Connector {

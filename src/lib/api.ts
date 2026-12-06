@@ -17,6 +17,7 @@ import type {
   Connector,
   CreateArtifactRequest,
   CreateLessonReq,
+  EvalSummaryResponse,
   IntegrationCheck,
   IntegrationsModelsResponse,
   IntegrationsStatusResponse,
@@ -633,9 +634,12 @@ export const api = {
       method: 'DELETE'
     }),
 
-  listLessons: (botId?: string | null) => {
-    const qs = botId ? `?bot_id=${encodeURIComponent(botId)}` : '';
-    return jsonFetch<BotLesson[]>(`/api/lessons${qs}`);
+  listLessons: (botId?: string | null, projectId?: string | null) => {
+    const qs = new URLSearchParams();
+    if (botId) qs.set('bot_id', botId);
+    if (projectId) qs.set('project_id', projectId);
+    const q = qs.toString();
+    return jsonFetch<BotLesson[]>(`/api/lessons${q ? `?${q}` : ''}`);
   },
   createLesson: (body: CreateLessonReq) =>
     jsonFetch<BotLesson>('/api/lessons', {
@@ -651,6 +655,10 @@ export const api = {
     jsonFetch<{ deleted: boolean }>(`/api/lessons/${encodeURIComponent(id)}`, {
       method: 'DELETE'
     }),
+  getEvalSummary: (projectId?: string | null) => {
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    return jsonFetch<EvalSummaryResponse>(`/api/eval/summary${qs}`);
+  },
   listWorkspaceFiles: (params: {
     scope_type?: string;
     scope_id?: string | null;

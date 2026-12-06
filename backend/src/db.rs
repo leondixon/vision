@@ -1,5 +1,6 @@
 use crate::feedback::{
-    normalize_category, normalize_polarity, BotLesson, CreateLessonReq, UpdateLessonReq,
+    extract_workflow_goal_assessment, normalize_category, normalize_lesson_key, normalize_polarity,
+    BotLesson, CreateLessonReq, EvalRegressionItem, EvalSummaryResponse, UpdateLessonReq,
     BOT_LESSONS_SCHEMA_SQL,
 };
 use crate::models::*;
@@ -619,6 +620,11 @@ impl Database {
         .map_err(|e| format!("create side thread indexes: {e}"))?;
         conn.execute_batch(BOT_LESSONS_SCHEMA_SQL)
             .map_err(|e| format!("init bot_lessons schema: {e}"))?;
+        ensure_column(&conn, "bot_lessons", "project_id", "TEXT")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_bot_lessons_project ON bot_lessons(project_id, enabled, updated_at DESC);",
+        )
+        .map_err(|e| format!("create bot_lessons project index: {e}"))?;
         Ok(())
     }
 
@@ -5230,81 +5236,117 @@ impl Database {
         Ok(BotLesson {
             id: r.get(0)?,
             bot_id: r.get(1)?,
-            polarity: r.get(2)?,
-            lesson: r.get(3)?,
-            category: r.get(4)?,
-            source_message_id: r.get(5)?,
-            source_thread_id: r.get(6)?,
-            source_excerpt: r.get(7)?,
-            enabled: r.get::<_, i64>(8)? != 0,
-            applied_count: r.get(9)?,
-            created_at: r.get(10)?,
-            updated_at: r.get(11)?,
+            project_id: r.get(2)?,
+            polarity: r.get(3)?,
+            lesson: r.get(4)?,
+            category: r.get(5)?,
+            source_message_id: r.get(6)?,
+            source_thread_id: r.get(7)?,
+            source_excerpt: r.get(8)?,
+            enabled: r.get::<_, i64>(9)? != 0,
+            applied_count: r.get(10)?,
+            created_at: r.get(11)?,
+            updated_at: r.get(12)?,
         })
     }
 
+    #[allow(dead_code)]
     pub fn list_lessons(&self, bot_id: Option<&str>) -> Result<Vec<BotLesson>, String> {
+        self.list_lessons_filtered(bot_id, None)
+    }
+
+    pub fn list_lessons_filtered(
+        &self,
+        bot_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Result<Vec<BotLesson>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let cleaned_bot_id = bot_id.map(str::trim).filter(|s| !s.is_empty());
+        let cleaned_project_id = project_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, bot_id, project_id, polarity, lesson, category, source_message_id,
+                        source_thread_id, source_excerpt, enabled, applied_count,
+                        created_at, updated_at
+                 FROM bot_lessons
+                 ORDER BY updated_at DESC, rowid DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], Self::row_to_bot_lesson)
+            .map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        if let Some(bid) = cleaned_bot_id {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, bot_id, polarity, lesson, category, source_message_id,
-                            source_thread_id, source_excerpt, enabled, applied_count,
-                            created_at, updated_at
-                     FROM bot_lessons
-                     WHERE bot_id = ?1 OR bot_id IS NULL
-                     ORDER BY CASE WHEN bot_id IS NOT NULL THEN 0 ELSE 1 END,
-                              updated_at DESC, rowid DESC",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![bid], Self::row_to_bot_lesson)
-                .map_err(|e| e.to_string())?;
-            for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
+        for r in rows {
+            let item = r.map_err(|e| e.to_string())?;
+            if let Some(bid) = cleaned_bot_id {
+                if item.bot_id.as_deref().is_some_and(|b| b != bid) {
+                    continue;
+                }
             }
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, bot_id, polarity, lesson, category, source_message_id,
-                            source_thread_id, source_excerpt, enabled, applied_count,
-                            created_at, updated_at
-                     FROM bot_lessons
-                     ORDER BY updated_at DESC, rowid DESC",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], Self::row_to_bot_lesson)
-                .map_err(|e| e.to_string())?;
-            for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
+            if let Some(pid) = cleaned_project_id {
+                if item.project_id.as_deref() != Some(pid) {
+                    continue;
+                }
             }
+            out.push(item);
+        }
+        if cleaned_bot_id.is_some() {
+            out.sort_by_key(|l| {
+                let bot_rank = if l.bot_id.is_some() { 0 } else { 1 };
+                let proj_rank = if l.project_id.is_some() { 0 } else { 1 };
+                (bot_rank, proj_rank)
+            });
         }
         Ok(out)
     }
 
     pub fn list_active_lessons_for_bot(&self, bot_id: &str) -> Result<Vec<BotLesson>, String> {
+        self.list_active_lessons_for_context(bot_id, &[])
+    }
+
+    /// Returns enabled lessons matching this bot + active project IDs + global lessons,
+    /// strictly excluding lessons scoped to other bots or other projects.
+    pub fn list_active_lessons_for_context(
+        &self,
+        bot_id: &str,
+        project_ids: &[String],
+    ) -> Result<Vec<BotLesson>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, bot_id, polarity, lesson, category, source_message_id,
+                "SELECT id, bot_id, project_id, polarity, lesson, category, source_message_id,
                         source_thread_id, source_excerpt, enabled, applied_count,
                         created_at, updated_at
                  FROM bot_lessons
                  WHERE enabled = 1 AND (bot_id = ?1 OR bot_id IS NULL)
-                 ORDER BY CASE WHEN bot_id IS NOT NULL THEN 0 ELSE 1 END,
-                          updated_at DESC, rowid DESC",
+                 ORDER BY updated_at DESC, rowid DESC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![bot_id], Self::row_to_bot_lesson)
             .map_err(|e| e.to_string())?;
+        let active_projects: std::collections::HashSet<&str> = project_ids
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
         let mut out = Vec::new();
         for r in rows {
-            out.push(r.map_err(|e| e.to_string())?);
+            let item = r.map_err(|e| e.to_string())?;
+            if let Some(ref pid) = item.project_id {
+                if !active_projects.contains(pid.as_str()) {
+                    continue;
+                }
+            }
+            out.push(item);
         }
+        // Order: bot+project (0), bot-only (1), project-only (2), global (3), preserving updated_at DESC
+        out.sort_by_key(|l| match (l.bot_id.is_some(), l.project_id.is_some()) {
+            (true, true) => 0u8,
+            (true, false) => 1u8,
+            (false, true) => 2u8,
+            (false, false) => 3u8,
+        });
         Ok(out)
     }
 
@@ -5315,6 +5357,12 @@ impl Database {
         }
         let bot_id = req
             .bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let project_id = req
+            .project_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -5338,6 +5386,7 @@ impl Database {
         let item = BotLesson {
             id: format!("lesson-{}", Uuid::new_v4()),
             bot_id,
+            project_id,
             polarity,
             lesson: lesson_text,
             category,
@@ -5352,12 +5401,13 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO bot_lessons
-             (id, bot_id, polarity, lesson, category, source_message_id, source_thread_id,
+             (id, bot_id, project_id, polarity, lesson, category, source_message_id, source_thread_id,
               source_excerpt, enabled, applied_count, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 item.id,
                 item.bot_id,
+                item.project_id,
                 item.polarity,
                 item.lesson,
                 item.category,
@@ -5382,7 +5432,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let existing: Option<BotLesson> = conn
             .query_row(
-                "SELECT id, bot_id, polarity, lesson, category, source_message_id,
+                "SELECT id, bot_id, project_id, polarity, lesson, category, source_message_id,
                         source_thread_id, source_excerpt, enabled, applied_count,
                         created_at, updated_at
                  FROM bot_lessons WHERE id = ?1",
@@ -5396,6 +5446,13 @@ impl Database {
         };
         if let Some(next_bot_id) = req.bot_id {
             item.bot_id = next_bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(next_project_id) = req.project_id {
+            item.project_id = next_project_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -5420,11 +5477,12 @@ impl Database {
         item.updated_at = Utc::now().to_rfc3339();
         conn.execute(
             "UPDATE bot_lessons
-             SET bot_id = ?1, polarity = ?2, lesson = ?3, category = ?4,
-                 enabled = ?5, updated_at = ?6
-             WHERE id = ?7",
+             SET bot_id = ?1, project_id = ?2, polarity = ?3, lesson = ?4, category = ?5,
+                 enabled = ?6, updated_at = ?7
+             WHERE id = ?8",
             params![
                 item.bot_id,
+                item.project_id,
                 item.polarity,
                 item.lesson,
                 item.category,
@@ -5457,6 +5515,253 @@ impl Database {
             stmt.execute(params![id]).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    pub fn compute_eval_summary(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Option<EvalSummaryResponse>, String> {
+        let cleaned_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+        let project_name = if let Some(pid) = cleaned_pid {
+            match self.get_project(pid)? {
+                Some(p) => Some(p.name),
+                None => return Ok(None),
+            }
+        } else {
+            None
+        };
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut thread_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut thread_meta: Vec<(String, String, Option<String>)> = Vec::new();
+        if let Some(pid) = cleaned_pid {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.id, t.title, t.workflow_json
+                     FROM threads t
+                     INNER JOIN thread_projects tp ON tp.thread_id = t.id
+                     WHERE tp.project_id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![pid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let row = r.map_err(|e| e.to_string())?;
+                thread_ids.insert(row.0.clone());
+                thread_meta.push(row);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare("SELECT id, title, workflow_json FROM threads")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let row = r.map_err(|e| e.to_string())?;
+                thread_ids.insert(row.0.clone());
+                thread_meta.push(row);
+            }
+        }
+
+        let mut msg_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT thread_id, COUNT(*) FROM thread_messages GROUP BY thread_id")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (tid, cnt) = r.map_err(|e| e.to_string())?;
+                if thread_ids.contains(&tid) {
+                    msg_counts.insert(tid, cnt);
+                }
+            }
+        }
+
+        let total_threads = thread_meta.len();
+        let total_messages: usize = msg_counts.values().sum();
+        let mut regressions: Vec<EvalRegressionItem> = Vec::new();
+
+        for (tid, title, wf_raw) in &thread_meta {
+            let stage = extract_workflow_goal_assessment(wf_raw.as_deref())
+                .and_then(|v| v.get("stage").and_then(|s| s.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            let cnt = msg_counts.get(tid).copied().unwrap_or(0);
+            if stage.eq_ignore_ascii_case("intake") && cnt > 4 {
+                regressions.push(EvalRegressionItem {
+                    code: "stuck_in_intake".into(),
+                    severity: "warning".into(),
+                    entity_id: Some(tid.clone()),
+                    message: format!("Thread '{}' is still in intake with {} messages", title, cnt),
+                });
+            }
+        }
+
+        let mut total_decisions = 0usize;
+        let mut open_decisions = 0usize;
+        let mut resolved_decisions = 0usize;
+        {
+            let mut stmt = conn
+                .prepare("SELECT id, thread_id, title, status FROM thread_decisions")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (did, tid, title, status) = r.map_err(|e| e.to_string())?;
+                if !thread_ids.contains(&tid) {
+                    continue;
+                }
+                total_decisions += 1;
+                if status.eq_ignore_ascii_case("resolved") {
+                    resolved_decisions += 1;
+                } else {
+                    open_decisions += 1;
+                }
+                let trimmed = title.trim();
+                let malformed = trimmed.len() < 3
+                    || trimmed.chars().any(|c| c.is_control())
+                    || trimmed.starts_with('{')
+                    || trimmed.starts_with('[')
+                    || matches!(
+                        trimmed.to_ascii_lowercase().as_str(),
+                        "tbd" | "n/a" | "na" | "none" | "null" | "untitled" | "todo" | "???"
+                    );
+                if malformed {
+                    regressions.push(EvalRegressionItem {
+                        code: "malformed_decision_title".into(),
+                        severity: "error".into(),
+                        entity_id: Some(did),
+                        message: format!("Decision has malformed title: {:?}", title),
+                    });
+                }
+            }
+        }
+
+        let mut lessons: Vec<BotLesson> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, bot_id, project_id, polarity, lesson, category, source_message_id,
+                            source_thread_id, source_excerpt, enabled, applied_count,
+                            created_at, updated_at
+                     FROM bot_lessons",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], Self::row_to_bot_lesson)
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let item = r.map_err(|e| e.to_string())?;
+                if let Some(pid) = cleaned_pid {
+                    let matches_project = item.project_id.as_deref() == Some(pid)
+                        || item
+                            .source_thread_id
+                            .as_deref()
+                            .is_some_and(|tid| thread_ids.contains(tid));
+                    if !matches_project {
+                        continue;
+                    }
+                }
+                lessons.push(item);
+            }
+        }
+
+        let total_lessons = lessons.len();
+        let mut active_lessons = 0usize;
+        let mut positive_lessons = 0usize;
+        let mut negative_lessons = 0usize;
+        let mut seen_active: std::collections::HashMap<(String, String, &'static str, String), String> =
+            std::collections::HashMap::new();
+        for l in &lessons {
+            let pol = normalize_polarity(&l.polarity);
+            if pol == "positive" {
+                positive_lessons += 1;
+            } else {
+                negative_lessons += 1;
+            }
+            if l.enabled {
+                active_lessons += 1;
+                let norm = normalize_lesson_key(&l.lesson);
+                if norm.is_empty() {
+                    regressions.push(EvalRegressionItem {
+                        code: "empty_active_lesson".into(),
+                        severity: "error".into(),
+                        entity_id: Some(l.id.clone()),
+                        message: format!("Active lesson {} has empty text", l.id),
+                    });
+                } else {
+                    let key = (
+                        l.bot_id.clone().unwrap_or_default(),
+                        l.project_id.clone().unwrap_or_default(),
+                        pol,
+                        norm,
+                    );
+                    if let Some(first_id) = seen_active.get(&key) {
+                        regressions.push(EvalRegressionItem {
+                            code: "duplicate_active_lesson".into(),
+                            severity: "warning".into(),
+                            entity_id: Some(l.id.clone()),
+                            message: format!("Active lesson {} duplicates {}", l.id, first_id),
+                        });
+                    } else {
+                        seen_active.insert(key, l.id.clone());
+                    }
+                }
+            }
+        }
+
+        let decision_resolution_rate = if total_decisions == 0 {
+            0.0
+        } else {
+            resolved_decisions as f64 / total_decisions as f64
+        };
+        let positive_lesson_ratio = if total_lessons == 0 {
+            0.0
+        } else {
+            positive_lessons as f64 / total_lessons as f64
+        };
+
+        Ok(Some(EvalSummaryResponse {
+            project_id: cleaned_pid.map(str::to_string),
+            project_name,
+            total_threads,
+            total_messages,
+            total_decisions,
+            open_decisions,
+            resolved_decisions,
+            decision_resolution_rate,
+            total_lessons,
+            active_lessons,
+            positive_lessons,
+            negative_lessons,
+            positive_lesson_ratio,
+            regressions_count: regressions.len(),
+            regressions,
+        }))
     }
 
     // ========================================================================

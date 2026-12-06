@@ -11,6 +11,7 @@ pub const BOT_LESSONS_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS bot_lessons (
     id TEXT PRIMARY KEY,
     bot_id TEXT,
+    project_id TEXT,
     polarity TEXT NOT NULL DEFAULT 'negative',
     lesson TEXT NOT NULL,
     category TEXT NOT NULL DEFAULT 'general',
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS bot_lessons (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_bot_lessons_bot_enabled ON bot_lessons(bot_id, enabled, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_bot_lessons_project ON bot_lessons(project_id, enabled, updated_at DESC);
 ";
 
 fn default_negative_polarity() -> String {
@@ -49,6 +51,8 @@ where
 pub struct BotLesson {
     pub id: String,
     pub bot_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub polarity: String, // "positive" | "negative"
     pub lesson: String,
     pub category: String,
@@ -65,6 +69,8 @@ pub struct BotLesson {
 pub struct CreateLessonReq {
     #[serde(default)]
     pub bot_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
     #[serde(default = "default_negative_polarity")]
     pub polarity: String,
     pub lesson: String,
@@ -84,10 +90,39 @@ pub struct CreateLessonReq {
 pub struct UpdateLessonReq {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub bot_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub project_id: Option<Option<String>>,
     pub polarity: Option<String>,
     pub lesson: Option<String>,
     pub category: Option<String>,
     pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EvalRegressionItem {
+    pub code: String,
+    pub severity: String,
+    pub entity_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalSummaryResponse {
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub total_threads: usize,
+    pub total_messages: usize,
+    pub total_decisions: usize,
+    pub open_decisions: usize,
+    pub resolved_decisions: usize,
+    pub decision_resolution_rate: f64,
+    pub total_lessons: usize,
+    pub active_lessons: usize,
+    pub positive_lessons: usize,
+    pub negative_lessons: usize,
+    pub positive_lesson_ratio: f64,
+    pub regressions_count: usize,
+    pub regressions: Vec<EvalRegressionItem>,
 }
 
 pub fn normalize_polarity(raw: &str) -> &'static str {

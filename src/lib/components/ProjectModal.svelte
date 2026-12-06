@@ -1,7 +1,9 @@
 <script lang="ts">
-  import { Folder, FolderOpen, X, Check, Trash2 } from 'lucide-svelte';
+  import { Folder, FolderOpen, X, Check, Trash2, BarChart3, RefreshCw } from 'lucide-svelte';
+  import { api } from '../api';
   import { BOT_SWATCHES } from '../colors';
   import { store } from '../stores/app.svelte';
+  import type { EvalSummaryResponse } from '../types';
 
   const editing = $derived(store.editingProject);
 
@@ -11,6 +13,32 @@
   let color = $state(store.editingProject?.color ?? '#1884fc');
   let saving = $state(false);
   let deleting = $state(false);
+  let evalSummary = $state<EvalSummaryResponse | null>(null);
+  let evalLoading = $state(false);
+  let evalError = $state<string | null>(null);
+
+  async function loadProjectEval(projectId: string) {
+    evalLoading = true;
+    evalError = null;
+    try {
+      evalSummary = await api.getEvalSummary(projectId);
+    } catch (e: any) {
+      evalError = e?.message || 'Failed to load workspace eval summary';
+      evalSummary = null;
+    } finally {
+      evalLoading = false;
+    }
+  }
+
+  $effect(() => {
+    const pid = editing?.id;
+    if (pid) {
+      void loadProjectEval(pid);
+    } else {
+      evalSummary = null;
+      evalError = null;
+    }
+  });
 
   const slugPreview = $derived.by(() => {
     const s = name
@@ -197,6 +225,68 @@
           {/each}
         </div>
       </div>
+
+      {#if editing}
+        <section class="eval-card" aria-label="Workspace eval health summary">
+          <div class="eval-head">
+            <div class="eval-title">
+              <BarChart3 size={14} aria-hidden="true" />
+              <span>Workspace Eval</span>
+            </div>
+            <button
+              type="button"
+              class="eval-refresh-btn"
+              disabled={evalLoading}
+              aria-label="Refresh workspace eval summary"
+              onclick={() => editing && loadProjectEval(editing.id)}
+            >
+              <RefreshCw size={12} class={evalLoading ? 'spin' : ''} />
+              <span>{evalLoading ? 'Refreshing…' : 'Refresh'}</span>
+            </button>
+          </div>
+
+          {#if evalError}
+            <div class="eval-note" role="status">{evalError}</div>
+          {:else if evalLoading && !evalSummary}
+            <div class="eval-note" role="status">Loading workspace metrics…</div>
+          {:else if evalSummary}
+            <div class="eval-grid">
+              <div class="eval-stat">
+                <span class="eval-stat-val">{evalSummary.total_threads}</span>
+                <span class="eval-stat-lbl">Threads</span>
+              </div>
+              <div class="eval-stat">
+                <span class="eval-stat-val">
+                  {evalSummary.total_decisions > 0
+                    ? `${Math.round(evalSummary.decision_resolution_rate * 100)}%`
+                    : '—'}
+                </span>
+                <span class="eval-stat-lbl">
+                  Decisions ({evalSummary.resolved_decisions}/{evalSummary.total_decisions})
+                </span>
+              </div>
+              <div class="eval-stat">
+                <span class="eval-stat-val">
+                  +{evalSummary.positive_lessons} / -{evalSummary.negative_lessons}
+                </span>
+                <span class="eval-stat-lbl">
+                  Lessons ({evalSummary.active_lessons} active)
+                </span>
+              </div>
+              <div class="eval-stat">
+                <span
+                  class="eval-stat-val"
+                  class:eval-ok={evalSummary.regressions_count === 0}
+                  class:eval-warn={evalSummary.regressions_count > 0}
+                >
+                  {evalSummary.regressions_count}
+                </span>
+                <span class="eval-stat-lbl">Regressions</span>
+              </div>
+            </div>
+          {/if}
+        </section>
+      {/if}
     </div>
 
     <footer class="modal-foot" class:has-delete={Boolean(editing)}>
@@ -316,6 +406,109 @@
     font-size: 12px;
     font-weight: 500;
     color: var(--text-secondary);
+  }
+
+  .eval-card {
+    margin-top: 2px;
+    padding: 12px 13px;
+    border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .eval-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .eval-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .eval-refresh-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+    cursor: pointer;
+  }
+
+  .eval-refresh-btn:hover:not(:disabled) {
+    color: var(--text-strong);
+    background: var(--bg-surface-hover);
+  }
+
+  .eval-refresh-btn:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+  }
+
+  .eval-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .eval-stat {
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .eval-stat-val {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .eval-stat-val.eval-ok {
+    color: #34d399;
+  }
+
+  .eval-stat-val.eval-warn {
+    color: #f59e0b;
+  }
+
+  .eval-stat-lbl {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .eval-note {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  :global(.spin) {
+    animation: eval-spin 1s linear infinite;
+  }
+
+  @keyframes eval-spin {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   .opt {

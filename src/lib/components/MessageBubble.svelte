@@ -42,9 +42,16 @@
   let editDraft = $state('');
   let feedbackOpen = $state<'positive' | 'negative' | null>(null);
   let feedbackText = $state('');
-  let feedbackScope = $state<'bot' | 'all'>('bot');
+  let feedbackScope = $state<'bot' | 'project' | 'all'>('bot');
   let savingFeedback = $state(false);
   const quickEmojis = ['👍', '👎', '❤️', '😂', '🎉'];
+
+  const matchedBotProject = $derived.by(() => {
+    const bot = store.bots.find((b) => b.id === message.bot_id);
+    const wd = bot?.working_dir?.trim().replace(/\/+$/, '');
+    if (!wd) return null;
+    return store.projects.find((p) => p.path.trim().replace(/\/+$/, '') === wd) ?? null;
+  });
 
   const swatch = $derived(getEffectiveSwatch(botColor, store.settings.accent));
   const isUser = $derived(message.role === 'user');
@@ -114,6 +121,7 @@
     try {
       await store.createLesson({
         bot_id: feedbackScope === 'bot' ? message.bot_id : null,
+        project_id: feedbackScope === 'project' ? (matchedBotProject?.id ?? null) : null,
         polarity: feedbackOpen,
         lesson: trimmed,
         category: 'general',
@@ -334,6 +342,18 @@
               >
                 This bot
               </button>
+              {#if matchedBotProject}
+                <button
+                  type="button"
+                  class="fb-scope-btn"
+                  class:active={feedbackScope === 'project'}
+                  aria-pressed={feedbackScope === 'project'}
+                  title={`Scope to project: ${matchedBotProject.name}`}
+                  onclick={() => (feedbackScope = 'project')}
+                >
+                  This project
+                </button>
+              {/if}
               <button
                 type="button"
                 class="fb-scope-btn"

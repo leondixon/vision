@@ -536,10 +536,19 @@ pub(crate) fn append_active_lessons_for_bot(
     bot_id: &str,
     db: Option<&Database>,
 ) {
+    append_active_lessons_for_context(sys, bot_id, &[], db);
+}
+
+pub(crate) fn append_active_lessons_for_context(
+    sys: &mut String,
+    bot_id: &str,
+    project_ids: &[String],
+    db: Option<&Database>,
+) {
     let Some(database) = db else {
         return;
     };
-    let Ok(lessons) = database.list_active_lessons_for_bot(bot_id) else {
+    let Ok(lessons) = database.list_active_lessons_for_context(bot_id, project_ids) else {
         return;
     };
     if let Some(block) = crate::feedback::format_lessons_for_system_prompt(&lessons, MAX_PROMPT_LESSONS) {
@@ -634,7 +643,9 @@ pub fn stream_thread_reply(
             &settings,
             workspace_context.as_deref(),
         );
-        append_active_lessons_for_bot(&mut sys, &bot.id, db.as_ref());
+        let thread_project_ids: Vec<String> =
+            thread.projects.iter().map(|p| p.id.clone()).collect();
+        append_active_lessons_for_context(&mut sys, &bot.id, &thread_project_ids, db.as_ref());
         let effective_working_dir: Option<String> = thread
             .acp_working_dir
             .as_deref()
