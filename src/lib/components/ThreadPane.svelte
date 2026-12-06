@@ -51,10 +51,12 @@
   import GranularRefinementCard from './GranularRefinementCard.svelte';
   import SpecReviewCard from './SpecReviewCard.svelte';
   import ThreadSummaryCard from './ThreadSummaryCard.svelte';
+  import ThreadTasksCard from './ThreadTasksCard.svelte';
   import ArtifactCard from './ArtifactCard.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
   import { isLargeMessage } from '../messageSummary';
+  import { deriveThreadTasks, type ThreadTaskItem } from '../threadTasks';
   import {
     formatClockTime,
     formatMessageTimestamp,
@@ -153,6 +155,9 @@
   const workingBots = $derived(thread ? store.getThreadWorkingBots(thread.id) : []);
   const workingBotIdSet = $derived(
     new Set(workingBots.map((b) => b.bot_id).filter((id): id is string => Boolean(id)))
+  );
+  const threadTasks = $derived(
+    deriveThreadTasks(store.threadMessages, workingBots, thread?.participants ?? [])
   );
   const isStreaming = $derived(
     thread !== null &&
@@ -662,6 +667,8 @@
     }
   }
 
+  let taskHighlightTimer: ReturnType<typeof setTimeout> | null = null;
+
   function openMessageCard(msg: ThreadMessage) {
     if (!thread) return;
     const decId = msg.metadata?.decision_id;
@@ -684,6 +691,43 @@
         navMode: 'all',
         sideThreadId: msg.side_thread_id ?? null
       });
+    }
+  }
+
+  function handleSelectThreadTask(task: ThreadTaskItem) {
+    if (!thread) return;
+    if (task.messageId) {
+      const msg = store.threadMessages.find((m) => m.id === task.messageId);
+      if (msg) {
+        const hasCardDetail =
+          msg.metadata?.kind === 'handoff_pickup' ||
+          Boolean(msg.side_thread_id) ||
+          (msg.side_thread_reply_count ?? 0) > 0;
+        const isVisibleInStream = visibleMessages.some((m) => m.id === msg.id);
+        if (hasCardDetail || !isVisibleInStream) {
+          openMessageCard(msg);
+          return;
+        }
+        store.highlightMessageId = msg.id;
+        if (taskHighlightTimer) clearTimeout(taskHighlightTimer);
+        taskHighlightTimer = setTimeout(() => {
+          if (store.highlightMessageId === msg.id) {
+            store.highlightMessageId = null;
+          }
+        }, 2400);
+        requestAnimationFrame(() => {
+          const el = scrollEl?.querySelector<HTMLElement>(
+            `[data-msg-id="${CSS.escape(msg.id)}"]`
+          );
+          if (el) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+        });
+        return;
+      }
+    }
+    if (task.botId) {
+      void store.openAgentsChat(thread.id, task.botId);
     }
   }
 
@@ -1466,6 +1510,16 @@
                 <span>Done</span>
               </span>
             {/if}
+          </div>
+        </div>
+      {/if}
+
+      {#if threadTasks.length > 0}
+        <div class="thread-tasks-dock">
+          <div class="thread-tasks-dock-inner">
+            {#key thread.id}
+              <ThreadTasksCard tasks={threadTasks} onSelectTask={handleSelectThreadTask} />
+            {/key}
           </div>
         </div>
       {/if}
@@ -3245,6 +3299,17 @@
 
   :global(:root[data-theme='light']) .hash-badge {
     background: rgba(15, 23, 42, 0.07);
+  }
+
+  .thread-tasks-dock {
+    padding: 8px 20px 4px;
+    flex-shrink: 0;
+  }
+
+  .thread-tasks-dock-inner {
+    max-width: 780px;
+    margin: 0 auto;
+    width: 100%;
   }
 
   .thread-scroll {
