@@ -559,6 +559,14 @@ fn default_execution_mode() -> String {
     "orchestrated".to_string()
 }
 
+fn default_decision_category() -> String {
+    "product".to_string()
+}
+
+fn default_goal_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct ThreadWorkflow {
     pub stage: String, // "intake" | "grilling" | "spec_review" | "implementing" | "done"
@@ -590,6 +598,18 @@ pub struct ThreadWorkflow {
     pub spec_message_id: Option<String>,
     #[serde(default)]
     pub spec_approved_at: Option<String>,
+    #[serde(default = "default_goal_version")]
+    pub goal_version: u32,
+    #[serde(default)]
+    pub last_refined_note: Option<String>,
+    #[serde(default)]
+    pub last_refined_section: Option<String>,
+    #[serde(default)]
+    pub last_refined_at: Option<String>,
+    #[serde(default)]
+    pub product_promoted_at: Option<String>,
+    #[serde(default)]
+    pub technical_promoted_at: Option<String>,
     #[serde(default)]
     pub updated_at: String,
 }
@@ -677,18 +697,34 @@ pub struct ThreadDecision {
     pub sub_thread_id: Option<String>,
     #[serde(default)]
     pub message_count: i64,
+    #[serde(default = "default_decision_category")]
+    pub category: String, // "product" | "technical"
+    #[serde(default)]
+    pub refines_layer: Option<String>, // "goal" | "product" | "technical"
+    #[serde(default)]
+    pub refines_section: Option<String>,
+    #[serde(default)]
+    pub proposed_change: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub resolved_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct CreateDecisionReq {
     pub title: String,
     #[serde(default)]
     pub summary: String,
     pub side_thread_id: Option<String>,
     pub source_message_id: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub refines_layer: Option<String>,
+    #[serde(default)]
+    pub refines_section: Option<String>,
+    #[serde(default)]
+    pub proposed_change: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -698,6 +734,10 @@ pub struct UpdateDecisionReq {
     pub status: Option<String>,
     pub resolution: Option<String>,
     pub post_to_main: Option<bool>,
+    pub category: Option<String>,
+    pub refines_layer: Option<String>,
+    pub refines_section: Option<String>,
+    pub proposed_change: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

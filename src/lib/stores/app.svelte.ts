@@ -3258,7 +3258,13 @@ export class AppStore {
     title: string,
     summary = '',
     sideThreadId?: string | null,
-    sourceMessageId?: string | null
+    sourceMessageId?: string | null,
+    options?: {
+      category?: 'product' | 'technical';
+      refines_layer?: 'goal' | 'product' | 'technical' | null;
+      refines_section?: string | null;
+      proposed_change?: string | null;
+    }
   ) {
     const targetId = this._activeThreadId;
     if (!targetId) return null;
@@ -3269,10 +3275,16 @@ export class AppStore {
         title: cleanTitle,
         summary: summary.trim() || undefined,
         side_thread_id: sideThreadId ?? null,
-        source_message_id: sourceMessageId ?? null
+        source_message_id: sourceMessageId ?? null,
+        category: options?.category,
+        refines_layer: options?.refines_layer ?? null,
+        refines_section: options?.refines_section ?? null,
+        proposed_change: options?.proposed_change ?? null
       });
       this.upsertDecision(created);
+      this.syncThreadDecisionCounts(targetId, this.threadDecisions);
       this.showToast(`Added decision "${created.title}"`);
+      void this.refreshGlobalActivity();
       return created;
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to create decision');
@@ -3468,6 +3480,23 @@ export class AppStore {
       return res;
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to reopen decision');
+      throw e;
+    }
+  }
+
+  async dismissDecision(decisionId: string) {
+    const target = this.threadDecisions.find((d) => d.id === decisionId);
+    try {
+      await api.deleteDecision(decisionId);
+      const next = this.threadDecisions.filter((d) => d.id !== decisionId);
+      this.threadDecisions = next;
+      if (target?.thread_id) {
+        this.syncThreadDecisionCounts(target.thread_id, next);
+      }
+      void this.refreshGlobalActivity();
+      return true;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to dismiss decision');
       throw e;
     }
   }

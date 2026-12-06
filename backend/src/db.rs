@@ -1,3 +1,7 @@
+use crate::feedback::{
+    normalize_category, normalize_polarity, BotLesson, CreateLessonReq, UpdateLessonReq,
+    BOT_LESSONS_SCHEMA_SQL,
+};
 use crate::models::*;
 use crate::orchestrator;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -604,6 +608,8 @@ impl Database {
             ",
         )
         .map_err(|e| format!("create side thread indexes: {e}"))?;
+        conn.execute_batch(BOT_LESSONS_SCHEMA_SQL)
+            .map_err(|e| format!("init bot_lessons schema: {e}"))?;
         Ok(())
     }
 
@@ -5093,6 +5099,243 @@ impl Database {
             settings.cloud_monthly_budget_usd,
             hourly_rate_usd,
         ))
+    }
+
+    // ========================================================================
+    // Self-Learning Bot Lessons CRUD
+    // ========================================================================
+
+    fn row_to_bot_lesson(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotLesson> {
+        Ok(BotLesson {
+            id: r.get(0)?,
+            bot_id: r.get(1)?,
+            polarity: r.get(2)?,
+            lesson: r.get(3)?,
+            category: r.get(4)?,
+            source_message_id: r.get(5)?,
+            source_thread_id: r.get(6)?,
+            source_excerpt: r.get(7)?,
+            enabled: r.get::<_, i64>(8)? != 0,
+            applied_count: r.get(9)?,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+        })
+    }
+
+    pub fn list_lessons(&self, bot_id: Option<&str>) -> Result<Vec<BotLesson>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let cleaned_bot_id = bot_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut out = Vec::new();
+        if let Some(bid) = cleaned_bot_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, bot_id, polarity, lesson, category, source_message_id,
+                            source_thread_id, source_excerpt, enabled, applied_count,
+                            created_at, updated_at
+                     FROM bot_lessons
+                     WHERE bot_id = ?1 OR bot_id IS NULL
+                     ORDER BY CASE WHEN bot_id IS NOT NULL THEN 0 ELSE 1 END,
+                              updated_at DESC, rowid DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![bid], Self::row_to_bot_lesson)
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, bot_id, polarity, lesson, category, source_message_id,
+                            source_thread_id, source_excerpt, enabled, applied_count,
+                            created_at, updated_at
+                     FROM bot_lessons
+                     ORDER BY updated_at DESC, rowid DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], Self::row_to_bot_lesson)
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                out.push(r.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_active_lessons_for_bot(&self, bot_id: &str) -> Result<Vec<BotLesson>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, bot_id, polarity, lesson, category, source_message_id,
+                        source_thread_id, source_excerpt, enabled, applied_count,
+                        created_at, updated_at
+                 FROM bot_lessons
+                 WHERE enabled = 1 AND (bot_id = ?1 OR bot_id IS NULL)
+                 ORDER BY CASE WHEN bot_id IS NOT NULL THEN 0 ELSE 1 END,
+                          updated_at DESC, rowid DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![bot_id], Self::row_to_bot_lesson)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_lesson(&self, req: CreateLessonReq) -> Result<BotLesson, String> {
+        let lesson_text = req.lesson.trim().to_string();
+        if lesson_text.is_empty() {
+            return Err("Lesson text cannot be empty".to_string());
+        }
+        let bot_id = req
+            .bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let polarity = normalize_polarity(&req.polarity).to_string();
+        let category = normalize_category(&req.category);
+        let source_message_id = req
+            .source_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let source_thread_id = req
+            .source_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let source_excerpt = req.source_excerpt.trim().chars().take(400).collect::<String>();
+        let now = Utc::now().to_rfc3339();
+        let item = BotLesson {
+            id: format!("lesson-{}", Uuid::new_v4()),
+            bot_id,
+            polarity,
+            lesson: lesson_text,
+            category,
+            source_message_id,
+            source_thread_id,
+            source_excerpt,
+            enabled: req.enabled,
+            applied_count: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO bot_lessons
+             (id, bot_id, polarity, lesson, category, source_message_id, source_thread_id,
+              source_excerpt, enabled, applied_count, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                item.id,
+                item.bot_id,
+                item.polarity,
+                item.lesson,
+                item.category,
+                item.source_message_id,
+                item.source_thread_id,
+                item.source_excerpt,
+                if item.enabled { 1 } else { 0 },
+                item.applied_count,
+                item.created_at,
+                item.updated_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(item)
+    }
+
+    pub fn update_lesson(
+        &self,
+        id: &str,
+        req: UpdateLessonReq,
+    ) -> Result<Option<BotLesson>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let existing: Option<BotLesson> = conn
+            .query_row(
+                "SELECT id, bot_id, polarity, lesson, category, source_message_id,
+                        source_thread_id, source_excerpt, enabled, applied_count,
+                        created_at, updated_at
+                 FROM bot_lessons WHERE id = ?1",
+                params![id],
+                Self::row_to_bot_lesson,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(mut item) = existing else {
+            return Ok(None);
+        };
+        if let Some(next_bot_id) = req.bot_id {
+            item.bot_id = next_bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(p) = req.polarity {
+            item.polarity = normalize_polarity(&p).to_string();
+        }
+        if let Some(l) = req.lesson {
+            let trimmed = l.trim().to_string();
+            if trimmed.is_empty() {
+                return Err("Lesson text cannot be empty".to_string());
+            }
+            item.lesson = trimmed;
+        }
+        if let Some(c) = req.category {
+            item.category = normalize_category(&c);
+        }
+        if let Some(en) = req.enabled {
+            item.enabled = en;
+        }
+        item.updated_at = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE bot_lessons
+             SET bot_id = ?1, polarity = ?2, lesson = ?3, category = ?4,
+                 enabled = ?5, updated_at = ?6
+             WHERE id = ?7",
+            params![
+                item.bot_id,
+                item.polarity,
+                item.lesson,
+                item.category,
+                if item.enabled { 1 } else { 0 },
+                item.updated_at,
+                item.id,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Some(item))
+    }
+
+    pub fn delete_lesson(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let changed = conn
+            .execute("DELETE FROM bot_lessons WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub fn increment_lessons_applied(&self, ids: &[String]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("UPDATE bot_lessons SET applied_count = applied_count + 1 WHERE id = ?1")
+            .map_err(|e| e.to_string())?;
+        for id in ids {
+            stmt.execute(params![id]).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }
 
     // ========================================================================

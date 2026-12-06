@@ -1898,10 +1898,8 @@ impl RunManager {
                 recommended_bot_ids: rec_bot_ids,
                 recommended_bot_names: rec_bot_names,
                 team_applied,
-                spec_markdown: String::new(),
-                spec_message_id: None,
-                spec_approved_at: None,
                 updated_at: Utc::now().to_rfc3339(),
+                ..Default::default()
             };
 
             if let Ok(Some(updated_thread)) =
@@ -2034,16 +2032,8 @@ impl RunManager {
                 difficulty: "moderate".to_string(),
                 risk: "medium".to_string(),
                 needs_grill: true,
-                rationale: String::new(),
-                recommended_team_id: None,
-                recommended_team_name: None,
-                recommended_bot_ids: Vec::new(),
-                recommended_bot_names: Vec::new(),
-                team_applied: false,
-                spec_markdown: String::new(),
-                spec_message_id: None,
-                spec_approved_at: None,
                 updated_at: Utc::now().to_rfc3339(),
+                ..Default::default()
             });
             wf.stage = "spec_review".to_string();
             wf.spec_markdown = spec_md.clone();
@@ -3650,8 +3640,6 @@ impl RunManager {
                     risk: "low".to_string(),
                     needs_grill: false,
                     rationale: "Kicked off from Chief of Staff thread plan.".to_string(),
-                    recommended_team_id: None,
-                    recommended_team_name: None,
                     recommended_bot_ids: participant_ids.clone(),
                     recommended_bot_names: participant_ids
                         .iter()
@@ -3663,10 +3651,8 @@ impl RunManager {
                         })
                         .collect(),
                     team_applied: true,
-                    spec_markdown: String::new(),
-                    spec_message_id: None,
-                    spec_approved_at: None,
                     updated_at: Utc::now().to_rfc3339(),
+                    ..Default::default()
                 };
                 let _ = self.db.update_thread_workflow(&created_thread.id, Some(&wf));
 
@@ -4601,8 +4587,7 @@ mod tests {
                 CreateDecisionReq {
                     title: "Auth Mode".into(),
                     summary: "Pick auth mode".into(),
-                    side_thread_id: None,
-                    source_message_id: None,
+                    ..Default::default()
                 },
             )
             .unwrap();

@@ -26,6 +26,9 @@
   let showAddForm = $state(false);
   let newTitle = $state('');
   let newSummary = $state('');
+  let newCategory = $state<'product' | 'technical'>('product');
+  let newRefinesLayer = $state<'' | 'goal' | 'product' | 'technical'>('');
+  let newRefinesSection = $state('');
   let creating = $state(false);
   let resolutionDrafts = $state<Record<string, string>>({});
   let busyDecisionId = $state<string | null>(null);
@@ -48,9 +51,16 @@
     if (!cleanTitle || creating) return;
     creating = true;
     try {
-      await store.createDecision(cleanTitle, newSummary.trim());
+      await store.createDecision(cleanTitle, newSummary.trim(), null, null, {
+        category: newCategory,
+        refines_layer: newRefinesLayer || null,
+        refines_section: newRefinesLayer ? newRefinesSection.trim() || null : null
+      });
       newTitle = '';
       newSummary = '';
+      newCategory = 'product';
+      newRefinesLayer = '';
+      newRefinesSection = '';
       showAddForm = false;
     } finally {
       creating = false;
@@ -173,6 +183,46 @@
             bind:value={newSummary}
             disabled={creating}
           ></textarea>
+          <div class="dv-form-meta">
+            <div class="dv-cat-seg" role="group" aria-label="Decision category">
+              <button
+                type="button"
+                class="dv-cat-btn"
+                class:is-active={newCategory === 'product'}
+                onclick={() => (newCategory = 'product')}
+              >
+                Product
+              </button>
+              <button
+                type="button"
+                class="dv-cat-btn"
+                class:is-active={newCategory === 'technical'}
+                onclick={() => (newCategory = 'technical')}
+              >
+                Technical
+              </button>
+            </div>
+            <select
+              class="dv-refine-select"
+              bind:value={newRefinesLayer}
+              disabled={creating}
+              aria-label="Refines layer"
+            >
+              <option value="">Standalone decision</option>
+              <option value="goal">Refines Goal</option>
+              <option value="product">Refines Product</option>
+              <option value="technical">Refines Technical</option>
+            </select>
+            {#if newRefinesLayer}
+              <input
+                type="text"
+                class="dv-sec-input selectable"
+                placeholder="Section (e.g. Scope)"
+                bind:value={newRefinesSection}
+                disabled={creating}
+              />
+            {/if}
+          </div>
           <div class="dv-add-actions">
             <button
               type="button"
@@ -181,6 +231,9 @@
                 showAddForm = false;
                 newTitle = '';
                 newSummary = '';
+                newCategory = 'product';
+                newRefinesLayer = '';
+                newRefinesSection = '';
               }}
               disabled={creating}
             >
@@ -219,6 +272,17 @@
               <div class="dv-title-row">
                 <span class="dv-open-dot" aria-hidden="true"></span>
                 <div class="dv-card-title">{dec.title}</div>
+                <span
+                  class="dv-layer-pill"
+                  class:is-technical={dec.category === 'technical'}
+                >
+                  {dec.category === 'technical' ? 'Technical' : 'Product'}
+                </span>
+                {#if dec.refines_layer}
+                  <span class="dv-refine-pill">
+                    Refines {dec.refines_layer}{dec.refines_section ? `: ${dec.refines_section}` : ''}
+                  </span>
+                {/if}
               </div>
               <span class="dv-time">{formatClockTime(dec.updated_at || dec.created_at)}</span>
             </div>
@@ -277,6 +341,17 @@
               <div class="dv-title-row">
                 <Check size={13} class="dv-resolved-check" />
                 <div class="dv-card-title">{dec.title}</div>
+                <span
+                  class="dv-layer-pill"
+                  class:is-technical={dec.category === 'technical'}
+                >
+                  {dec.category === 'technical' ? 'Technical' : 'Product'}
+                </span>
+                {#if dec.refines_layer}
+                  <span class="dv-refine-pill">
+                    Refined {dec.refines_layer}{dec.refines_section ? `: ${dec.refines_section}` : ''}
+                  </span>
+                {/if}
               </div>
               <span class="dv-time">
                 {formatClockTime(dec.resolved_at || dec.updated_at || dec.created_at)}
@@ -493,6 +568,77 @@
     display: flex;
     justify-content: flex-end;
     gap: 8px;
+  }
+
+  .dv-form-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .dv-cat-seg {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 999px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .dv-cat-btn {
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .dv-cat-btn.is-active {
+    background: var(--bg-surface-active);
+    color: var(--text-strong);
+    font-weight: 600;
+  }
+
+  .dv-refine-select,
+  .dv-sec-input {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-composer);
+    color: var(--text-primary);
+    font-size: 12px;
+    outline: none;
+  }
+
+  .dv-layer-pill,
+  .dv-refine-pill {
+    padding: 1.5px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .dv-layer-pill {
+    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.28);
+  }
+
+  .dv-layer-pill.is-technical {
+    color: #a78bfa;
+    background: rgba(139, 92, 246, 0.14);
+    border: 1px solid rgba(139, 92, 246, 0.3);
+  }
+
+  .dv-refine-pill {
+    color: var(--text-secondary);
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
   }
 
   .dv-empty {

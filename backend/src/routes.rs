@@ -92,6 +92,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/routines/{id}/run", post(run_routine))
         .route("/api/bots/{id}/skills", get(list_skills).post(create_skill))
         .route("/api/skills/{id}", patch(update_skill).delete(delete_skill))
+        .route("/api/lessons", get(list_lessons_route).post(create_lesson_route))
+        .route("/api/lessons/{id}", patch(update_lesson_route).delete(delete_lesson_route))
         .route("/api/connectors", get(list_global_connectors))
         .route("/api/connectors/{id}/toggle", post(toggle_connector))
         .route("/api/connectors/{id}/credentials", patch(update_connector_credentials))
@@ -1517,6 +1519,62 @@ async fn update_decision(
         }
     }
 
+    if prev.status != "resolved" && updated.status == "resolved" {
+        if let Some(ref target_layer) = updated.refines_layer {
+            if let Ok(Some(parent)) = state.db.get_thread(&updated.thread_id) {
+                if let Some(mut wf) = parent.workflow {
+                    let now = Utc::now().to_rfc3339();
+                    let res_trimmed = updated.resolution.trim();
+                    let note = if !res_trimmed.is_empty()
+                        && !res_trimmed.eq_ignore_ascii_case("approved")
+                        && !res_trimmed.eq_ignore_ascii_case("resolved")
+                    {
+                        res_trimmed.to_string()
+                    } else if let Some(ref prop) = updated.proposed_change {
+                        if !prop.trim().is_empty() {
+                            prop.trim().to_string()
+                        } else {
+                            updated.title.clone()
+                        }
+                    } else {
+                        updated.title.clone()
+                    };
+                    let section = updated
+                        .refines_section
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| updated.title.clone());
+
+                    match target_layer.as_str() {
+                        "goal" => {
+                            wf.goal_version = wf.goal_version.max(1) + 1;
+                            wf.last_refined_note = Some(if note == updated.title {
+                                note
+                            } else {
+                                format!("{}: {}", updated.title, note)
+                            });
+                            wf.last_refined_section = Some(section);
+                            wf.last_refined_at = Some(now.clone());
+                            wf.updated_at = now;
+                        }
+                        "product" => {
+                            wf.product_promoted_at = Some(now.clone());
+                            wf.last_refined_section = Some(section);
+                            wf.updated_at = now;
+                        }
+                        "technical" => {
+                            wf.technical_promoted_at = Some(now.clone());
+                            wf.last_refined_section = Some(section);
+                            wf.updated_at = now;
+                        }
+                        _ => {}
+                    }
+                    let _ = state.db.update_thread_workflow(&updated.thread_id, Some(&wf));
+                }
+            }
+        }
+    }
+
     let parent_thread = state.db.get_thread(&updated.thread_id).ok().flatten();
     let ready_for_spec = prev.status != "resolved"
         && updated.status == "resolved"
@@ -2095,16 +2153,8 @@ async fn update_thread_workflow(
         difficulty: "moderate".to_string(),
         risk: "medium".to_string(),
         needs_grill: true,
-        rationale: String::new(),
-        recommended_team_id: None,
-        recommended_team_name: None,
-        recommended_bot_ids: Vec::new(),
-        recommended_bot_names: Vec::new(),
-        team_applied: false,
-        spec_markdown: String::new(),
-        spec_message_id: None,
-        spec_approved_at: None,
         updated_at: Utc::now().to_rfc3339(),
+        ..Default::default()
     });
 
     if let Some(s) = req.stage {
@@ -3500,6 +3550,72 @@ async fn analyze_teach_media_route(
 }
 
 // ============================================================================
+// Self-Learning Bot Lessons Endpoints
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+struct ListLessonsQuery {
+    bot_id: Option<String>,
+}
+
+async fn list_lessons_route(
+    State(state): State<AppState>,
+    Query(q): Query<ListLessonsQuery>,
+) -> Response {
+    match state.db.list_lessons(q.bot_id.as_deref()) {
+        Ok(lessons) => Json(lessons).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn create_lesson_route(
+    State(state): State<AppState>,
+    Json(req): Json<crate::feedback::CreateLessonReq>,
+) -> Response {
+    match state.db.create_lesson(req) {
+        Ok(lesson) => (StatusCode::CREATED, Json(lesson)).into_response(),
+        Err(e) => {
+            let status = if e.contains("cannot be empty") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            err_resp(status, e)
+        }
+    }
+}
+
+async fn update_lesson_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<crate::feedback::UpdateLessonReq>,
+) -> Response {
+    match state.db.update_lesson(&id, req) {
+        Ok(Some(lesson)) => Json(lesson).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Lesson not found".into()),
+        Err(e) => {
+            let status = if e.contains("cannot be empty") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            err_resp(status, e)
+        }
+    }
+}
+
+async fn delete_lesson_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.delete_lesson(&id) {
+        Ok(true) => Json(json!({ "deleted": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Lesson not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+// ============================================================================
 // macOS Native Apps Bridge Endpoints
 // ============================================================================
 
@@ -4243,6 +4359,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_lessons_crud_active_query_and_prompt_injection() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            db: db.clone(),
+            runs: RunManager::new(db.clone()),
+        };
+        let bots = db.list_bots().unwrap();
+        let bot_a = &bots[0];
+        let bot_b = &bots[1];
+
+        // 1. Validation: empty lesson -> 400
+        let bad_resp = create_lesson_route(
+            State(state.clone()),
+            Json(crate::feedback::CreateLessonReq {
+                bot_id: Some(bot_a.id.clone()),
+                polarity: "negative".into(),
+                lesson: "   ".into(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Create global, bot_a, and bot_b lessons
+        let global_lesson = db
+            .create_lesson(crate::feedback::CreateLessonReq {
+                bot_id: None,
+                polarity: "positive".into(),
+                lesson: "Always cite exact file paths".into(),
+                category: "style".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let bot_a_lesson = db
+            .create_lesson(crate::feedback::CreateLessonReq {
+                bot_id: Some(bot_a.id.clone()),
+                polarity: "negative".into(),
+                lesson: "Never dump raw JSON without explaining it".into(),
+                category: "formatting".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let _bot_b_lesson = db
+            .create_lesson(crate::feedback::CreateLessonReq {
+                bot_id: Some(bot_b.id.clone()),
+                polarity: "negative".into(),
+                lesson: "Only for bot B".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 3. Active query for bot_a returns bot_a first, then global, and excludes bot_b
+        let active_a = db.list_active_lessons_for_bot(&bot_a.id).unwrap();
+        assert_eq!(active_a.len(), 2);
+        assert_eq!(active_a[0].id, bot_a_lesson.id);
+        assert_eq!(active_a[1].id, global_lesson.id);
+
+        // 4. Prompt injection updates system prompt, ACP session key hash, and applied_count
+        let settings = db.get_settings().unwrap();
+        let base_prompt = llm::resolve_system_prompt(bot_a, &[], &settings, None);
+        let key_before = integrations::build_acp_session_key(
+            format!("dm:{}", bot_a.id),
+            None,
+            &base_prompt,
+            None,
+            &settings,
+        );
+        let mut enriched_prompt = base_prompt.clone();
+        llm::append_active_lessons_for_bot(&mut enriched_prompt, &bot_a.id, Some(&db));
+        assert!(enriched_prompt.contains("[DO / Reinforce]"));
+        assert!(enriched_prompt.contains("Always cite exact file paths"));
+        assert!(enriched_prompt.contains("[AVOID / Fix]"));
+        assert!(enriched_prompt.contains("Never dump raw JSON without explaining it"));
+        assert!(!enriched_prompt.contains("Only for bot B"));
+
+        let key_after = integrations::build_acp_session_key(
+            format!("dm:{}", bot_a.id),
+            None,
+            &enriched_prompt,
+            None,
+            &settings,
+        );
+        assert_ne!(key_before.system_prompt_hash, key_after.system_prompt_hash);
+
+        let after_apply = db.list_active_lessons_for_bot(&bot_a.id).unwrap();
+        assert_eq!(after_apply[0].applied_count, 1);
+        assert_eq!(after_apply[1].applied_count, 1);
+
+        // 5. Disable bot_a lesson via PATCH route -> excluded from active list
+        let patch_resp = update_lesson_route(
+            State(state.clone()),
+            Path(bot_a_lesson.id.clone()),
+            Json(crate::feedback::UpdateLessonReq {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let active_after_disable = db.list_active_lessons_for_bot(&bot_a.id).unwrap();
+        assert_eq!(active_after_disable.len(), 1);
+        assert_eq!(active_after_disable[0].id, global_lesson.id);
+
+        // 6. List via GET route and delete via DELETE route
+        let list_resp = list_lessons_route(
+            State(state.clone()),
+            Query(ListLessonsQuery {
+                bot_id: Some(bot_a.id.clone()),
+            }),
+        )
+        .await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+
+        let del_resp = delete_lesson_route(
+            State(state.clone()),
+            Path(bot_a_lesson.id.clone()),
+        )
+        .await;
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        let del_missing = delete_lesson_route(
+            State(state),
+            Path("lesson-missing".into()),
+        )
+        .await;
+        assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn test_resolve_decision_posts_main_thread_card_and_sub_chat_context() {
         let db = Database::open_in_memory().unwrap();
         let state = AppState {
@@ -4273,8 +4521,7 @@ mod tests {
                 CreateDecisionReq {
                     title: "Pagination style".into(),
                     summary: "Cursor vs offset pagination".into(),
-                    side_thread_id: None,
-                    source_message_id: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4482,8 +4729,7 @@ mod tests {
                 CreateDecisionReq {
                     title: "Role Scope".into(),
                     summary: "Global vs workspace?".into(),
-                    side_thread_id: None,
-                    source_message_id: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4493,8 +4739,7 @@ mod tests {
                 CreateDecisionReq {
                     title: "Audit Log".into(),
                     summary: "Sync vs async?".into(),
-                    side_thread_id: None,
-                    source_message_id: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4506,8 +4751,7 @@ mod tests {
                 status: Some("resolved".into()),
                 resolution: Some("Per-project".into()),
                 post_to_main: Some(false),
-                title: None,
-                summary: None,
+                ..Default::default()
             }),
         )
         .await;
@@ -4522,8 +4766,7 @@ mod tests {
                 status: Some("resolved".into()),
                 resolution: Some("Async queue".into()),
                 post_to_main: Some(false),
-                title: None,
-                summary: None,
+                ..Default::default()
             }),
         )
         .await;
@@ -4598,8 +4841,7 @@ mod tests {
                 CreateDecisionReq {
                     title: "Need Choice".into(),
                     summary: "Option A or B?".into(),
-                    side_thread_id: None,
-                    source_message_id: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4624,8 +4866,7 @@ mod tests {
                 CreateDecisionReq {
                     title: "Second Choice".into(),
                     summary: "Option C or D?".into(),
-                    side_thread_id: None,
-                    source_message_id: None,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -5143,5 +5384,85 @@ mod tests {
         assert!(prompt.contains("Focused Hunk Diff:"));
         assert!(prompt.contains("Q1: What does rev-parse return?"));
         assert!(prompt.contains("Why canonicalize after checking?"));
+    }
+
+    #[tokio::test]
+    async fn test_granular_refinement_resolution_promotes_and_updates_goal() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            db: db.clone(),
+            runs: RunManager::new(db.clone()),
+        };
+
+        let thread = db
+            .create_thread(CreateThreadReq {
+                title: "Focus Timer".into(),
+                slug: None,
+                topic: Some("Build focus timer".into()),
+                participant_ids: vec!["bot-tech-lead".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        let wf = ThreadWorkflow {
+            stage: "grilling".into(),
+            goal: "Build a 25:00 focus timer".into(),
+            difficulty: "simple".into(),
+            risk: "low".into(),
+            needs_grill: true,
+            goal_version: 1,
+            updated_at: Utc::now().to_rfc3339(),
+            ..Default::default()
+        };
+        db.update_thread_workflow(&thread.id, Some(&wf)).unwrap();
+
+        let dec = db
+            .create_decision(
+                &thread.id,
+                CreateDecisionReq {
+                    title: "Add custom duration preset".into(),
+                    summary: "Allow 25m / 50m preset toggle".into(),
+                    refines_layer: Some("goal".into()),
+                    refines_section: Some("Scope".into()),
+                    proposed_change: Some("Include 25m and 50m presets".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(dec.category, "product");
+        assert_eq!(dec.refines_layer.as_deref(), Some("goal"));
+        assert_eq!(dec.refines_section.as_deref(), Some("Scope"));
+
+        let resp = update_decision(
+            State(state),
+            Path(dec.id.clone()),
+            Json(UpdateDecisionReq {
+                status: Some("resolved".into()),
+                resolution: Some("Support 25m and 50m presets".into()),
+                post_to_main: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+        let json_val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        let updated_wf = &json_val["parent_thread"]["workflow"];
+        assert_eq!(updated_wf["goal_version"], json!(2));
+        assert_eq!(updated_wf["last_refined_section"], json!("Scope"));
+        assert!(updated_wf["last_refined_at"].as_str().is_some());
+        assert!(updated_wf["last_refined_note"]
+            .as_str()
+            .unwrap()
+            .contains("Support 25m and 50m presets"));
     }
 }

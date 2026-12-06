@@ -2,11 +2,88 @@ use crate::models::{Bot, Team, Thread, ThreadDecision, ThreadMessage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ExtractedDecision {
     pub title: String,
     #[serde(default)]
     pub summary: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub refines_layer: Option<String>,
+    #[serde(default)]
+    pub refines_section: Option<String>,
+    #[serde(default)]
+    pub proposed_change: Option<String>,
+}
+
+pub fn normalize_decision_category(raw: Option<&str>) -> Option<String> {
+    let val = raw.map(str::trim).filter(|s| !s.is_empty())?.to_ascii_lowercase();
+    match val.as_str() {
+        "technical" | "tech" | "architecture" | "eng" | "engineering" => Some("technical".to_string()),
+        "product" | "ux" | "design" | "scope" => Some("product".to_string()),
+        _ => None,
+    }
+}
+
+pub fn normalize_refines_layer(raw: Option<&str>) -> Option<String> {
+    let val = raw.map(str::trim).filter(|s| !s.is_empty())?.to_ascii_lowercase();
+    match val.as_str() {
+        "goal" => Some("goal".to_string()),
+        "product" => Some("product".to_string()),
+        "technical" | "tech" => Some("technical".to_string()),
+        _ => None,
+    }
+}
+
+pub fn classify_decision_category(title: &str, summary: &str, explicit: Option<&str>) -> String {
+    if let Some(norm) = normalize_decision_category(explicit) {
+        return norm;
+    }
+    let combined = format!("{} {}", title.to_ascii_lowercase(), summary.to_ascii_lowercase());
+    let tech_keywords = [
+        "api",
+        "schema",
+        "database",
+        "sqlite",
+        "postgres",
+        "migration",
+        "architecture",
+        "cache",
+        "storage",
+        "localstorage",
+        "endpoint",
+        "auth",
+        "security",
+        "token",
+        "websocket",
+        "sse",
+        "polling",
+        "concurrency",
+        "async",
+        "performance",
+        "bundle",
+        "dependency",
+        "library",
+        "framework",
+        "backend",
+        "frontend",
+        "refactor",
+        "protocol",
+        "interval",
+        "date.now",
+        "drift",
+        "query",
+        "index",
+        "route",
+        "sync",
+        "persistence",
+    ];
+    if tech_keywords.iter().any(|kw| combined.contains(kw)) {
+        "technical".to_string()
+    } else {
+        "product".to_string()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -652,6 +729,7 @@ pub fn build_workflow_prompt_context(
                 "\nRULES FOR GRILLING:\n\
                  - Do NOT edit files or start implementation yet.\n\
                  - Answer clarifying questions concisely so the user can settle open grill cards.\n\
+                 - Tag decisions as `[Product]` (UX, scope, behavior) or `[Technical]` (architecture, storage, APIs, trade-offs). If a choice only refines a specific section of the Goal, Product, or Technical layer, tag it `[Refines Goal: <section>]`, `[Refines Product: <section>]`, or `[Refines Technical: <section>]`.\n\
                  - Once all grill decisions are settled (or when asked to draft the spec), synthesize the full implementation plan, architecture, files to change, and verification plan inside a fenced ```spec-draft block:\n\
                  ```spec-draft\n\
                  # Implementation Spec\n\
@@ -701,8 +779,9 @@ pub fn build_workflow_prompt_context(
                 buf.push_str(
                     "\nExecute the plan with clear role hierarchy and verify all changes:\n\
                      - If `@Tech Lead` and `@Builder` are in the thread: `@Tech Lead` investigates read-only, writes concrete step-by-step instructions naming exact files/symbols and verification commands, and hands off to `@Builder` (never tag `@Builder` alongside `@Tech Lead` before a plan exists). `@Builder` executes `@Tech Lead`'s plan, runs builds/tests, and hands back to `@Tech Lead` when done or stuck. `@Tech Lead` reviews `@Builder`'s work and either sends fixes back to `@Builder`, hands to `@QA Reviewer`, or hands to `@Chief of Staff` (or summarizes directly if Chief of Staff is absent) once complete.\n\
+                     - **Atomic Git Commits**: When working in a git repository, break changes into **very atomic commits** (one small, focused logical change per commit) so PR Guide can isolate important behavior changes in a file from mechanical or supporting edits. Keep core behavior/feature/fix/API/security edits in separate commits from supporting edits (refactors, renames, formatting/styling, imports/boilerplate, tests, docs), especially when both touch the same file. Use clear conventional-style subjects (`feat:`, `fix:`, `security:`, `perf:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`). `@Tech Lead` structures planned steps along atomic commit boundaries; `@Builder` stages and commits each verified logical unit cleanly (`git add <paths> && git commit -m \"...\"`) instead of leaving changes uncommitted or bundled in one commit. Never push to a remote unless explicitly asked.\n\
                      - Non-overlapping research or QA tracks can be tagged in parallel when they do not depend on unbuilt edits.\n\
-                     - When all work is verified and complete, present a concise final summary of changes and verification results without tagging more teammates. Only raise a `### Open Decisions` card if genuinely blocked on a user decision.",
+                     - When all work is verified and complete, present a concise final summary of changes and verification results without tagging more teammates. Only raise a `### Open Decisions` card if genuinely blocked on a user decision (prefix with `[Product]`, `[Technical]`, or `[Refines Goal: <section>]` / `[Refines Product: <section>]` / `[Refines Technical: <section>]` when refining a specific section).",
                 );
                 sections.push(buf);
             }
@@ -725,10 +804,11 @@ pub fn build_workflow_prompt_context(
                    \"recommended_team\": \"Exact Team Name or null\",\n  \
                    \"recommended_agents\": [\"Builder\", \"QA Reviewer\"],\n  \
                    \"grill_questions\": [\n    \
-                     {\"title\": \"Product or hard-to-reverse choice\", \"summary\": \"Options & trade-offs to decide before coding\"}\n  \
+                     {\"title\": \"Product or hard-to-reverse choice\", \"summary\": \"Options & trade-offs to decide before coding\", \"category\": \"product | technical\"}\n  \
                    ]\n\
                  }\n\
                  ```\n\
+                 - Tag each `grill_questions` item with `\"category\": \"product\"` (user-facing behavior, scope, UX) or `\"category\": \"technical\"` (architecture, APIs, persistence, performance). If a question refines only a specific section of an earlier layer, also include `\"refines_layer\": \"goal\" | \"product\" | \"technical\"`, `\"refines_section\": \"Short section name\"`, and `\"proposed_change\": \"Concise delta\"`.\n\
                  - For simple + low-risk goals (including Quick Tasks): set `\"needs_grill\": false`, `\"grill_questions\": []`, and hand off engineering work **only to `@Tech Lead`** first (do NOT tag `@Builder` in the same turn—Tech Lead inspects read-only, writes the plan, and guides `@Builder`). You may optionally tag `@Researcher` alongside `@Tech Lead` for independent read-only context.\n\
                  - For moderate/complex or medium/high-risk tasks with meaningful product or hard-to-reverse technical choices: set `\"needs_grill\": true`, include 2-5 crisp `grill_questions`, and do NOT start implementing yet.\n\
                  - Only omit `goal-assessment` for casual chat or simple standalone Q&A.\n",
@@ -1029,16 +1109,77 @@ fn extract_explicit_decision_rest<'a>(candidate_body: &'a str) -> Option<&'a str
     None
 }
 
+fn parse_title_layer_tags(raw_title: &str) -> (String, Option<String>, Option<String>, Option<String>) {
+    let mut rest = raw_title.trim();
+    let mut category: Option<String> = None;
+    let mut refines_layer: Option<String> = None;
+    let mut refines_section: Option<String> = None;
+
+    while rest.starts_with('[') {
+        let Some(end_bracket) = rest.find(']') else {
+            break;
+        };
+        let tag = rest[1..end_bracket].trim();
+        let lower = tag.to_ascii_lowercase();
+        let mut matched = false;
+
+        if lower == "product" {
+            category = Some("product".to_string());
+            matched = true;
+        } else if lower == "technical" || lower == "tech" {
+            category = Some("technical".to_string());
+            matched = true;
+        } else if let Some(after_refines) = lower.strip_prefix("refines ") {
+            let orig_after = tag[8..].trim();
+            if let Some((layer_raw, sec_raw)) = orig_after.split_once(':') {
+                if let Some(layer) = normalize_refines_layer(Some(layer_raw)) {
+                    if layer == "technical" {
+                        category = Some("technical".to_string());
+                    } else if layer == "product" && category.is_none() {
+                        category = Some("product".to_string());
+                    }
+                    refines_layer = Some(layer);
+                    let sec = sec_raw.trim().to_string();
+                    if !sec.is_empty() {
+                        refines_section = Some(sec);
+                    }
+                    matched = true;
+                }
+            } else if let Some(layer) = normalize_refines_layer(Some(after_refines)) {
+                if layer == "technical" {
+                    category = Some("technical".to_string());
+                } else if layer == "product" && category.is_none() {
+                    category = Some("product".to_string());
+                }
+                refines_layer = Some(layer);
+                matched = true;
+            }
+        }
+
+        if !matched {
+            break;
+        }
+        rest = rest[end_bracket + 1..].trim_start();
+    }
+
+    (rest.to_string(), category, refines_layer, refines_section)
+}
+
 fn push_extracted_decision(
     out: &mut Vec<ExtractedDecision>,
     seen: &mut HashSet<String>,
     raw_title: &str,
     raw_summary: &str,
+    explicit_category: Option<&str>,
+    explicit_refines_layer: Option<&str>,
+    explicit_refines_section: Option<&str>,
+    explicit_proposed_change: Option<&str>,
 ) {
     if out.len() >= 10 {
         return;
     }
-    let cleaned_title = strip_markdown_inline(raw_title)
+    let (untagged_title, tag_cat, tag_layer, tag_sec) = parse_title_layer_tags(raw_title);
+    let cleaned_title = strip_markdown_inline(&untagged_title)
         .trim_matches(|c: char| matches!(c, ':' | '-' | '—' | '–' | '•' | ' '))
         .to_string();
     if cleaned_title.chars().count() < 3 {
@@ -1059,7 +1200,25 @@ fn push_extracted_decision(
     } else {
         cleaned_summary
     };
-    out.push(ExtractedDecision { title, summary });
+    let category = normalize_decision_category(explicit_category).or(tag_cat);
+    let refines_layer = normalize_refines_layer(explicit_refines_layer).or(tag_layer);
+    let refines_section = explicit_refines_section
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(tag_sec);
+    let proposed_change = explicit_proposed_change
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    out.push(ExtractedDecision {
+        title,
+        summary,
+        category,
+        refines_layer,
+        refines_section,
+        proposed_change,
+    });
 }
 
 /// Extracts structured decisions from markdown content:
@@ -1099,7 +1258,16 @@ pub fn extract_decisions_from_markdown(content: &str) -> Vec<ExtractedDecision> 
         let json_str = json_region[..close_idx].trim();
         if let Ok(items) = serde_json::from_str::<Vec<ExtractedDecision>>(json_str) {
             for item in items {
-                push_extracted_decision(&mut out, &mut seen, &item.title, &item.summary);
+                push_extracted_decision(
+                    &mut out,
+                    &mut seen,
+                    &item.title,
+                    &item.summary,
+                    item.category.as_deref(),
+                    item.refines_layer.as_deref(),
+                    item.refines_section.as_deref(),
+                    item.proposed_change.as_deref(),
+                );
             }
         }
         cursor = fence_start + needle.len() + nl + 1 + close_idx + 3;
@@ -1138,7 +1306,7 @@ pub fn extract_decisions_from_markdown(content: &str) -> Vec<ExtractedDecision> 
         let candidate_body = strip_bullet_prefix(trimmed).unwrap_or(trimmed);
         if let Some(rest) = extract_explicit_decision_rest(candidate_body) {
             let (title, summary) = split_title_and_summary(rest);
-            push_extracted_decision(&mut out, &mut seen, &title, &summary);
+            push_extracted_decision(&mut out, &mut seen, &title, &summary, None, None, None, None);
             continue;
         }
 
@@ -1146,7 +1314,16 @@ pub fn extract_decisions_from_markdown(content: &str) -> Vec<ExtractedDecision> 
             if let Some(item_body) = strip_bullet_prefix(trimmed) {
                 if !item_body.is_empty() {
                     let (title, summary) = split_title_and_summary(item_body);
-                    push_extracted_decision(&mut out, &mut seen, &title, &summary);
+                    push_extracted_decision(
+                        &mut out,
+                        &mut seen,
+                        &title,
+                        &summary,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
                 }
             }
         }
@@ -2700,20 +2877,12 @@ CREATE TABLE roles (id TEXT PRIMARY KEY);
             workflow: Some(crate::models::ThreadWorkflow {
                 stage: "grilling".into(),
                 goal: "Ship workflow bar".into(),
-                context_summary: String::new(),
                 difficulty: "complex".into(),
                 risk: "medium".into(),
                 needs_grill: true,
-                rationale: String::new(),
-                recommended_team_id: None,
                 recommended_team_name: Some("Core".into()),
-                recommended_bot_ids: vec![],
                 recommended_bot_names: vec!["Builder".into()],
-                team_applied: false,
-                spec_markdown: String::new(),
-                spec_message_id: None,
-                spec_approved_at: None,
-                updated_at: String::new(),
+                ..Default::default()
             }),
             projects: vec![],
         };

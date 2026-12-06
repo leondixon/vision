@@ -1,5 +1,13 @@
 <script lang="ts">
-  import { Target, Users, CheckCircle2, ArrowRight, Sparkles, ShieldAlert } from 'lucide-svelte';
+  import {
+    Target,
+    CheckCircle2,
+    ArrowRight,
+    Sparkles,
+    ChevronDown,
+    ChevronUp,
+    SlidersHorizontal
+  } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
   import type { ThreadWorkflow } from '../types';
@@ -10,8 +18,12 @@
     openDecisionCount?: number;
     assigning?: boolean;
     streaming?: boolean;
+    expanded?: boolean;
+    recentlyAbsorbed?: boolean;
+    onToggleExpand?: () => void;
     onApplyTeam?: () => Promise<unknown> | void;
     onStartGrill?: () => void;
+    onRefineGoal?: (section: string, proposedChange: string) => Promise<unknown> | void;
   }
 
   let {
@@ -20,9 +32,29 @@
     openDecisionCount = 0,
     assigning = false,
     streaming = false,
+    expanded = undefined,
+    recentlyAbsorbed = false,
+    onToggleExpand,
     onApplyTeam,
-    onStartGrill
+    onStartGrill,
+    onRefineGoal
   }: Props = $props();
+
+  let localExpanded = $state(true);
+  let refiningOpen = $state(false);
+  let refineSection = $state('');
+  let refineDelta = $state('');
+  let refiningBusy = $state(false);
+
+  const isExpanded = $derived(expanded ?? localExpanded);
+
+  function toggleExpand() {
+    if (onToggleExpand) {
+      onToggleExpand();
+    } else {
+      localExpanded = !localExpanded;
+    }
+  }
 
   const difficultyLabel = $derived(
     workflow.difficulty === 'complex'
@@ -34,149 +66,286 @@
   const riskLabel = $derived(
     workflow.risk === 'high' ? 'High Risk' : workflow.risk === 'low' ? 'Low Risk' : 'Medium Risk'
   );
-  const recommendedBots = $derived(
+
+  const recommendedTeam = $derived.by(() => {
+    const teamId = workflow.recommended_team_id?.trim();
+    if (teamId) {
+      const byId = store.teams.find((t) => t.id === teamId);
+      if (byId) return byId;
+    }
+    const teamName = workflow.recommended_team_name?.trim().toLowerCase();
+    if (teamName) {
+      return store.teams.find((t) => t.name.trim().toLowerCase() === teamName) ?? null;
+    }
+    return null;
+  });
+  const recommendedTeamName = $derived(
+    workflow.recommended_team_name?.trim() || recommendedTeam?.name || ''
+  );
+  const hasRecommendedTeam = $derived(Boolean(recommendedTeamName));
+  const teamMemberIds = $derived(new Set((recommendedTeam?.members ?? []).map((m) => m.bot_id)));
+  const teamMemberNames = $derived(
+    new Set((recommendedTeam?.members ?? []).map((m) => m.name.trim().toLowerCase()))
+  );
+  const resolvedRecommendedBots = $derived(
     workflow.recommended_bot_ids
       .map((id) => store.bots.find((b) => b.id === id))
       .filter((b): b is NonNullable<typeof b> => Boolean(b))
   );
+  const displayedBots = $derived.by(() => {
+    if (resolvedRecommendedBots.length === 0) return [];
+    if (!hasRecommendedTeam) return resolvedRecommendedBots;
+    return recommendedTeam
+      ? resolvedRecommendedBots.filter((b) => !teamMemberIds.has(b.id))
+      : [];
+  });
+  const displayedFallbackBotNames = $derived.by(() => {
+    if (resolvedRecommendedBots.length > 0) return [];
+    if (!hasRecommendedTeam) return workflow.recommended_bot_names;
+    return recommendedTeam
+      ? workflow.recommended_bot_names.filter(
+          (name) => !teamMemberNames.has(name.trim().toLowerCase())
+        )
+      : [];
+  });
+
+  const hasTeamRecommendation = $derived(
+    hasRecommendedTeam || displayedBots.length > 0 || displayedFallbackBotNames.length > 0
+  );
+  const goalVersion = $derived(workflow.goal_version ?? 1);
+  const hasRefinement = $derived(goalVersion > 1 || Boolean(workflow.last_refined_note));
+
+  async function submitRefineGoal(e?: SubmitEvent) {
+    e?.preventDefault();
+    if (!onRefineGoal || refiningBusy) return;
+    const sec = refineSection.trim() || 'Direction';
+    const delta = refineDelta.trim();
+    if (!delta) return;
+    refiningBusy = true;
+    try {
+      await onRefineGoal(sec, delta);
+      refineSection = '';
+      refineDelta = '';
+      refiningOpen = false;
+    } finally {
+      refiningBusy = false;
+    }
+  }
 </script>
 
-<div class="goal-card">
-  <div class="goal-head">
+<div class="goal-card" class:is-collapsed={!isExpanded} class:is-absorbing={recentlyAbsorbed}>
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="goal-head" onclick={toggleExpand}>
     <div class="goal-head-left">
       <span class="goal-badge">
-        <Target size={12} />
-        <span>Goal Identified</span>
+        <Target size={11.5} />
+        <span>Goal</span>
       </span>
-      <span class="tier-pill is-{workflow.difficulty}">{difficultyLabel}</span>
-      <span class="tier-pill is-risk-{workflow.risk}">
-        {#if workflow.risk === 'high'}
-          <ShieldAlert size={11} />
-        {/if}
-        <span>{riskLabel}</span>
-      </span>
+
+      {#if hasRecommendedTeam}
+        <span
+          class="team-name-pill"
+          title={recommendedTeam && recommendedTeam.members.length > 0
+            ? recommendedTeam.members.map((m) => m.name).join(', ')
+            : undefined}>{recommendedTeamName}</span
+        >
+      {/if}
+
+      {#if displayedBots.length > 0}
+        {#each displayedBots as bot (bot.id)}
+          <span class="rec-bot-chip">
+            <BotAvatar shape={bot.shape} color={bot.color} size={14} />
+            <span>{bot.name}</span>
+          </span>
+        {/each}
+      {:else if displayedFallbackBotNames.length > 0}
+        {#each displayedFallbackBotNames as name (name)}
+          <span class="rec-bot-chip">{name}</span>
+        {/each}
+      {/if}
+
+      <span class="goal-meta-text">{difficultyLabel} · {riskLabel}</span>
+
+      {#if hasRefinement}
+        <span class="updated-pill">Updated{goalVersion > 1 ? ` · v${goalVersion}` : ''}</span>
+      {/if}
     </div>
-    {#if timestamp}
-      <span class="goal-time">{timestamp}</span>
-    {/if}
-  </div>
 
-  <div class="goal-title">{workflow.goal}</div>
-
-  {#if workflow.context_summary}
-    <p class="goal-summary">{workflow.context_summary}</p>
-  {/if}
-
-  {#if workflow.rationale}
-    <p class="goal-rationale">{workflow.rationale}</p>
-  {/if}
-
-  {#if workflow.recommended_team_name || workflow.recommended_bot_names.length > 0}
-    <div class="team-rec-row">
-      <div class="team-rec-left">
-        <span class="team-rec-label">
-          <Users size={12} />
-          <span>Recommended:</span>
-        </span>
-        {#if workflow.recommended_team_name}
-          <span class="team-name-pill">{workflow.recommended_team_name}</span>
-        {/if}
-        {#if recommendedBots.length > 0}
-          <div class="rec-bots">
-            {#each recommendedBots as bot (bot.id)}
-              <span class="rec-bot-chip">
-                <BotAvatar shape={bot.shape} color={bot.color} size={15} />
-                <span>{bot.name}</span>
-              </span>
-            {/each}
-          </div>
-        {:else}
-          {#each workflow.recommended_bot_names as name (name)}
-            <span class="rec-bot-chip">{name}</span>
-          {/each}
-        {/if}
-      </div>
-
-      {#if workflow.team_applied}
-        <span class="assigned-pill">
-          <CheckCircle2 size={12} />
-          <span>Assigned</span>
-        </span>
-      {:else if onApplyTeam}
+    <div class="goal-head-right">
+      {#if hasTeamRecommendation && !workflow.team_applied && onApplyTeam}
         <button
           type="button"
           class="assign-btn"
           disabled={assigning}
-          onclick={() => onApplyTeam?.()}
+          onclick={(e) => {
+            e.stopPropagation();
+            onApplyTeam?.();
+          }}
         >
           <span>{assigning ? 'Assigning…' : 'Assign Team'}</span>
         </button>
       {/if}
-    </div>
-  {/if}
 
-  <div class="goal-footer">
-    {#if workflow.stage === 'done'}
-      <div class="auto-impl-bar">
-        <CheckCircle2 size={12} />
-        <span>Completed</span>
-      </div>
-    {:else if workflow.stage === 'grilling'}
+      {#if timestamp}
+        <span class="goal-time">{timestamp}</span>
+      {/if}
+
       <button
         type="button"
-        class="grill-bar"
-        onclick={() => onStartGrill?.()}
-        disabled={!onStartGrill || (openDecisionCount === 0 && streaming)}
+        class="expand-btn"
+        aria-expanded={isExpanded}
+        onclick={(e) => {
+          e.stopPropagation();
+          toggleExpand();
+        }}
       >
-        <span class="gb-left">
-          <Sparkles size={12} />
-          <span>
-            {openDecisionCount > 0
-              ? `Grill required · ${openDecisionCount} open ${openDecisionCount === 1 ? 'question' : 'questions'}`
-              : streaming
-                ? 'Drafting spec…'
-                : 'All grill decisions settled — ready for Spec'}
-          </span>
-        </span>
-        {#if onStartGrill}
-          <span class="gb-action">
-            <span>{openDecisionCount > 0 ? 'Open Decisions' : streaming ? 'Working…' : 'Draft Spec'}</span>
-            <ArrowRight size={12} />
-          </span>
+        <span>{isExpanded ? 'Collapse' : 'Expand'}</span>
+        {#if isExpanded}
+          <ChevronUp size={12} />
+        {:else}
+          <ChevronDown size={12} />
         {/if}
       </button>
-    {:else if workflow.stage === 'spec_review'}
-      <div class="spec-review-bar">
-        <Sparkles size={12} />
-        <span>Spec ready for review</span>
-      </div>
-    {:else if workflow.stage === 'implementing' && openDecisionCount > 0}
-      <button
-        type="button"
-        class="grill-bar"
-        onclick={() => onStartGrill?.()}
-        disabled={!onStartGrill}
-      >
-        <span class="gb-left">
-          <Sparkles size={12} />
-          <span>
-            Paused · {openDecisionCount} open {openDecisionCount === 1 ? 'decision' : 'decisions'}
-          </span>
+    </div>
+  </div>
+
+  <div class="goal-title">{workflow.goal}</div>
+
+  {#if isExpanded}
+    {#if workflow.context_summary}
+      <p class="goal-summary">{workflow.context_summary}</p>
+    {/if}
+
+    {#if workflow.rationale}
+      <p class="goal-rationale">{workflow.rationale}</p>
+    {/if}
+
+    {#if workflow.last_refined_note}
+      <div class="refined-highlight" class:is-fresh={recentlyAbsorbed}>
+        <span class="refined-tag">
+          Refined{workflow.last_refined_section ? ` · ${workflow.last_refined_section}` : ''}
         </span>
-        {#if onStartGrill}
-          <span class="gb-action">
-            <span>Open Decisions</span>
-            <ArrowRight size={12} />
-          </span>
-        {/if}
-      </button>
-    {:else}
-      <div class="auto-impl-bar">
-        <CheckCircle2 size={12} />
-        <span>In progress · Tech Lead guiding execution</span>
+        <span class="refined-note">{workflow.last_refined_note}</span>
       </div>
     {/if}
-  </div>
+
+    {#if refiningOpen && onRefineGoal}
+      <form class="refine-form" onsubmit={submitRefineGoal}>
+        <input
+          type="text"
+          class="refine-input is-sec selectable"
+          placeholder="Section (e.g. Scope)"
+          bind:value={refineSection}
+          disabled={refiningBusy}
+        />
+        <input
+          type="text"
+          class="refine-input is-delta selectable"
+          placeholder="Proposed change to goal…"
+          bind:value={refineDelta}
+          disabled={refiningBusy}
+        />
+        <button
+          type="submit"
+          class="refine-submit-btn"
+          disabled={refiningBusy || !refineDelta.trim()}
+        >
+          {refiningBusy ? 'Adding…' : 'Propose'}
+        </button>
+        <button
+          type="button"
+          class="refine-cancel-btn"
+          disabled={refiningBusy}
+          onclick={() => (refiningOpen = false)}
+        >
+          Cancel
+        </button>
+      </form>
+    {/if}
+
+    <div class="goal-footer">
+      <div class="goal-footer-left">
+        {#if workflow.stage === 'done'}
+          <span class="status-inline is-done">
+            <CheckCircle2 size={12} />
+            <span>Completed</span>
+          </span>
+        {:else if workflow.stage === 'grilling'}
+          <button
+            type="button"
+            class="grill-bar"
+            onclick={() => onStartGrill?.()}
+            disabled={!onStartGrill || (openDecisionCount === 0 && streaming)}
+          >
+            <span class="gb-left">
+              <Sparkles size={12} />
+              <span>
+                {openDecisionCount > 0
+                  ? `${openDecisionCount} open ${openDecisionCount === 1 ? 'decision' : 'decisions'}`
+                  : streaming
+                    ? 'Drafting spec…'
+                    : 'Decisions settled — ready for Spec'}
+              </span>
+            </span>
+            {#if onStartGrill}
+              <span class="gb-action">
+                <span
+                  >{openDecisionCount > 0
+                    ? 'Open Decisions'
+                    : streaming
+                      ? 'Working…'
+                      : 'Draft Spec'}</span
+                >
+                <ArrowRight size={12} />
+              </span>
+            {/if}
+          </button>
+        {:else if workflow.stage === 'spec_review'}
+          <span class="status-inline is-warn">
+            <Sparkles size={12} />
+            <span>Spec ready for review</span>
+          </span>
+        {:else if workflow.stage === 'implementing' && openDecisionCount > 0}
+          <button
+            type="button"
+            class="grill-bar"
+            onclick={() => onStartGrill?.()}
+            disabled={!onStartGrill}
+          >
+            <span class="gb-left">
+              <Sparkles size={12} />
+              <span>
+                Paused · {openDecisionCount} open {openDecisionCount === 1 ? 'decision' : 'decisions'}
+              </span>
+            </span>
+            {#if onStartGrill}
+              <span class="gb-action">
+                <span>Open Decisions</span>
+                <ArrowRight size={12} />
+              </span>
+            {/if}
+          </button>
+        {:else}
+          <span class="status-inline is-done">
+            <CheckCircle2 size={12} />
+            <span>In progress</span>
+          </span>
+        {/if}
+      </div>
+
+      {#if onRefineGoal && !refiningOpen}
+        <button
+          type="button"
+          class="refine-trigger-btn"
+          onclick={() => (refiningOpen = true)}
+        >
+          <SlidersHorizontal size={11} />
+          <span>Refine section</span>
+        </button>
+      {/if}
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -189,6 +358,28 @@
     background: linear-gradient(180deg, var(--accent-soft), var(--bg-surface) 38%);
     border: 1px solid var(--accent-border);
     color: var(--text-primary);
+    transition: border-color 0.22s ease, box-shadow 0.25s ease;
+  }
+
+  .goal-card.is-collapsed {
+    gap: 7px;
+    padding: 13px 18px;
+  }
+
+  .goal-card.is-absorbing {
+    animation: goal-absorb-in 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+    box-shadow: 0 0 0 1px var(--accent-color), 0 8px 24px -12px var(--accent-soft);
+  }
+
+  @keyframes goal-absorb-in {
+    0% {
+      opacity: 0.6;
+      transform: translateY(8px) scale(0.985);
+    }
+    100% {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
   }
 
   .goal-head {
@@ -197,13 +388,16 @@
     justify-content: space-between;
     gap: 8px;
     flex-wrap: wrap;
+    cursor: pointer;
   }
 
-  .goal-head-left {
+  .goal-head-left,
+  .goal-head-right {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     flex-wrap: wrap;
+    min-width: 0;
   }
 
   .goal-badge {
@@ -219,110 +413,14 @@
     border: 1px solid var(--accent-border);
   }
 
-  .tier-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 10.5px;
-    font-weight: 600;
-    background: var(--bg-composer);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-  }
-
-  .tier-pill.is-simple,
-  .tier-pill.is-risk-low {
-    color: #22c55e;
-    background: rgba(34, 197, 94, 0.12);
-    border-color: rgba(34, 197, 94, 0.28);
-  }
-
-  .tier-pill.is-moderate,
-  .tier-pill.is-risk-medium {
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.12);
-    border-color: rgba(245, 158, 11, 0.28);
-  }
-
-  .tier-pill.is-complex,
-  .tier-pill.is-risk-high {
-    color: #ef4444;
-    background: rgba(239, 68, 68, 0.12);
-    border-color: rgba(239, 68, 68, 0.28);
-  }
-
-  .goal-time {
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
-  .goal-title {
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--text-strong);
-    line-height: 1.38;
-  }
-
-  .goal-summary {
-    margin: 0;
-    font-size: 12.5px;
-    line-height: 1.46;
-    color: var(--text-secondary);
-  }
-
-  .goal-rationale {
-    margin: 0;
-    font-size: 12px;
-    line-height: 1.42;
-    color: var(--text-muted);
-  }
-
-  .team-rec-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding: 9px 12px;
-    border-radius: 14px;
-    background: var(--bg-composer);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .team-rec-left {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-
-  .team-rec-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 11.5px;
-    font-weight: 600;
-    color: var(--text-secondary);
-  }
-
   .team-name-pill {
     padding: 2px 8px;
     border-radius: 999px;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
-    color: var(--accent-color);
-  }
-
-  .rec-bots {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    flex-wrap: wrap;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
   }
 
   .rec-bot-chip {
@@ -331,29 +429,42 @@
     gap: 4px;
     padding: 2px 7px;
     border-radius: 999px;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 500;
-    background: var(--bg-surface);
+    background: var(--bg-composer);
     border: 1px solid var(--border-subtle);
     color: var(--text-primary);
   }
 
-  .assigned-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
+  .goal-meta-text {
     font-size: 11.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .updated-pill {
+    padding: 1.5px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
     font-weight: 600;
-    color: #22c55e;
+    color: var(--accent-color);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+  }
+
+  .goal-time {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
   }
 
   .assign-btn {
-    padding: 5px 12px;
+    padding: 3px 10px;
     border-radius: 999px;
     border: 1px solid var(--accent-border);
     background: var(--accent-soft);
     color: var(--accent-color);
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 600;
     cursor: pointer;
     transition: filter 0.14s ease, border-color 0.14s ease;
@@ -364,18 +475,167 @@
     border-color: var(--accent-color);
   }
 
-  .goal-footer {
-    padding-top: 6px;
-    border-top: 1px solid var(--border-subtle);
+  .expand-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-composer);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
   }
 
-  .grill-bar {
-    width: 100%;
+  .expand-btn:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
+  }
+
+  .goal-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    line-height: 1.42;
+  }
+
+  .goal-card.is-collapsed .goal-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+
+  .goal-summary {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
+
+  .goal-rationale {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-muted);
+  }
+
+  .refined-highlight {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+
+  .refined-highlight.is-fresh .refined-tag {
+    color: var(--text-strong);
+    background: var(--accent-border);
+  }
+
+  .refined-tag {
+    padding: 1.5px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--accent-color);
+    background: var(--accent-soft);
+    flex-shrink: 0;
+  }
+
+  .refined-note {
+    color: var(--text-primary);
+  }
+
+  .refine-form {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding-top: 6px;
+  }
+
+  .refine-input {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-composer);
+    color: var(--text-primary);
+    font-size: 12px;
+    outline: none;
+  }
+
+  .refine-input:focus {
+    border-color: var(--accent-border);
+  }
+
+  .refine-input.is-sec {
+    width: 130px;
+  }
+
+  .refine-input.is-delta {
+    flex: 1;
+    min-width: 160px;
+  }
+
+  .refine-submit-btn {
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: none;
+    background: var(--text-strong);
+    color: var(--bg-chat);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .refine-submit-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .refine-cancel-btn {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .goal-footer {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .goal-footer-left {
+    display: flex;
+    align-items: center;
     gap: 8px;
-    padding: 2px 0;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .grill-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0;
     border: none;
     background: transparent;
     color: #f59e0b;
@@ -396,21 +656,40 @@
     gap: 5px;
   }
 
-  .auto-impl-bar {
+  .status-inline {
     display: inline-flex;
     align-items: center;
     gap: 5px;
     font-size: 12px;
     font-weight: 500;
+  }
+
+  .status-inline.is-done {
     color: #22c55e;
   }
 
-  .spec-review-bar {
+  .status-inline.is-warn {
+    color: #f59e0b;
+  }
+
+  .refine-trigger-btn {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    font-size: 12px;
-    font-weight: 600;
-    color: #f59e0b;
+    gap: 4px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-composer);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .refine-trigger-btn:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
   }
 </style>

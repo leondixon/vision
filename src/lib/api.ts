@@ -438,6 +438,10 @@ export const api = {
       summary?: string;
       side_thread_id?: string | null;
       source_message_id?: string | null;
+      category?: 'product' | 'technical' | string;
+      refines_layer?: 'goal' | 'product' | 'technical' | null;
+      refines_section?: string | null;
+      proposed_change?: string | null;
     }
   ) =>
     jsonFetch<ThreadDecision>(`/api/threads/${threadId}/decisions`, {
@@ -460,6 +464,10 @@ export const api = {
       status?: 'open' | 'resolved';
       resolution?: string;
       post_to_main?: boolean;
+      category?: 'product' | 'technical' | string;
+      refines_layer?: 'goal' | 'product' | 'technical' | null;
+      refines_section?: string | null;
+      proposed_change?: string | null;
     }
   ) =>
     jsonFetch<{

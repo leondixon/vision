@@ -45,6 +45,8 @@
   import StatusUpdateCard from './StatusUpdateCard.svelte';
   import DecisionNeededCard from './DecisionNeededCard.svelte';
   import GoalCard from './GoalCard.svelte';
+  import DecisionStageCard from './DecisionStageCard.svelte';
+  import GranularRefinementCard from './GranularRefinementCard.svelte';
   import SpecReviewCard from './SpecReviewCard.svelte';
   import ThreadSummaryCard from './ThreadSummaryCard.svelte';
   import ArtifactCard from './ArtifactCard.svelte';
@@ -61,7 +63,7 @@
   } from '../markdown';
   import { formatModelBadge, type ModelBadge } from '../models';
   import { getEffectiveSwatch } from '../colors';
-  import type { ThreadMessage } from '../types';
+  import type { ThreadDecision, ThreadMessage } from '../types';
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let participantsOpen = $state(false);
@@ -73,6 +75,11 @@
   let creatingSideBusy = $state(false);
   let expandedMsgIds = $state<Record<string, boolean>>({});
   let assigningWorkflowTeam = $state(false);
+  let cardExpandOverrides = $state<Record<string, boolean>>({});
+  let mergingRefinementIds = $state<Record<string, boolean>>({});
+  let recentlyAbsorbedLayer = $state<'goal' | 'product' | 'technical' | null>(null);
+  let recentlyAbsorbedSection = $state<string | null>(null);
+  let absorbClearTimer: ReturnType<typeof setTimeout> | null = null;
   let msgMenu = $state<{ msg: ThreadMessage; x: number; y: number } | null>(null);
   let topicDraft = $state('');
   let editingTopic = $state(false);
@@ -145,6 +152,73 @@
   const resolvedDecisionsCount = $derived(
     store.threadDecisions.filter((d) => d.status === 'resolved').length
   );
+  const openRefinements = $derived(
+    store.threadDecisions.filter((d) => d.status !== 'resolved' && Boolean(d.refines_layer))
+  );
+  const productDecisions = $derived(
+    store.threadDecisions.filter((d) => {
+      if (d.status !== 'resolved' && d.refines_layer) return false;
+      if (d.refines_layer === 'product') return true;
+      if (d.refines_layer === 'technical') return false;
+      return (d.category || 'product') === 'product';
+    })
+  );
+  const technicalDecisions = $derived(
+    store.threadDecisions.filter((d) => {
+      if (d.status !== 'resolved' && d.refines_layer) return false;
+      if (d.refines_layer === 'technical') return true;
+      if (d.refines_layer === 'product') return false;
+      return d.category === 'technical';
+    })
+  );
+  const openProductDecisions = $derived(
+    productDecisions.filter((d) => d.status !== 'resolved')
+  );
+  const openTechnicalDecisions = $derived(
+    technicalDecisions.filter((d) => d.status !== 'resolved')
+  );
+
+  const currentIntention = $derived.by((): {
+    label: string;
+    tone: 'blue' | 'amber' | 'violet' | 'green';
+  } => {
+    if (openRefinements.length > 0) {
+      const layer = openRefinements[0].refines_layer;
+      if (layer === 'technical') {
+        return { label: 'Refining technical decisions', tone: 'violet' };
+      }
+      if (layer === 'product') {
+        return { label: 'Refining product decisions', tone: 'amber' };
+      }
+      return { label: 'Refining the goal', tone: 'blue' };
+    }
+    const wfStage = thread?.workflow?.stage ?? 'intake';
+    if (wfStage === 'intake') {
+      return { label: 'Orientating the goal', tone: 'blue' };
+    }
+    if (wfStage === 'grilling') {
+      if (openProductDecisions.length > 0) {
+        return { label: 'Defining product decisions', tone: 'amber' };
+      }
+      if (openTechnicalDecisions.length > 0) {
+        return { label: 'Shaping technical decisions', tone: 'violet' };
+      }
+      return { label: 'Ready to lock spec', tone: 'amber' };
+    }
+    if (wfStage === 'spec_review') {
+      return { label: 'Reviewing the spec', tone: 'amber' };
+    }
+    if (wfStage === 'implementing') {
+      if (openDecisionsCount > 0) {
+        return { label: 'Resolving decision before continuing', tone: 'amber' };
+      }
+      return { label: 'Implementing & verifying', tone: 'green' };
+    }
+    if (wfStage === 'done') {
+      return { label: 'Ready for PR review', tone: 'green' };
+    }
+    return { label: 'Orientating the goal', tone: 'blue' };
+  });
   function isActionableStatusMessage(msg: ThreadMessage): boolean {
     const status = String(msg.metadata?.status ?? '').toLowerCase();
     if (status === 'blocked' || status === 'failed') return true;
@@ -233,6 +307,10 @@
       sideThreadsOpen = false;
       creatingSideThread = false;
       expandedMsgIds = {};
+      cardExpandOverrides = {};
+      mergingRefinementIds = {};
+      recentlyAbsorbedLayer = null;
+      recentlyAbsorbedSection = null;
       if (scrollEl && !store.highlightMessageId) {
         requestAnimationFrame(() => {
           if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -283,6 +361,138 @@
       }
     });
   });
+
+  const hasGoalCardMsg = $derived(
+    visibleMessages.some((m) => m.metadata?.kind === 'goal_card')
+  );
+  const goalPromotedAt = $derived(thread?.workflow?.last_refined_at || null);
+  const productPromotedAt = $derived(thread?.workflow?.product_promoted_at || null);
+  const technicalPromotedAt = $derived(thread?.workflow?.technical_promoted_at || null);
+  const goalIsPromoted = $derived(Boolean(goalPromotedAt));
+  const productIsPromoted = $derived(Boolean(productPromotedAt) || !hasGoalCardMsg);
+  const technicalIsPromoted = $derived(Boolean(technicalPromotedAt) || !hasGoalCardMsg);
+
+  const promotedStageCards = $derived.by(() => {
+    const items: Array<{ key: 'goal' | 'product' | 'technical'; ts: string }> = [];
+    if (goalIsPromoted && thread?.workflow) {
+      items.push({ key: 'goal', ts: goalPromotedAt ?? '' });
+    }
+    if (productIsPromoted && productDecisions.length > 0) {
+      items.push({ key: 'product', ts: productPromotedAt ?? '1' });
+    }
+    if (technicalIsPromoted && technicalDecisions.length > 0) {
+      items.push({ key: 'technical', ts: technicalPromotedAt ?? '2' });
+    }
+    items.sort((a, b) => a.ts.localeCompare(b.ts));
+    return items;
+  });
+
+  const latestActiveCardKey = $derived.by((): 'goal' | 'product' | 'technical' | 'other' => {
+    if (recentlyAbsorbedLayer) return recentlyAbsorbedLayer;
+
+    let latestNonStageTs = '';
+    for (const m of visibleMessages) {
+      const k = m.metadata?.kind;
+      if (k === 'outcome_card' || k === 'spec_card' || k === 'summary') {
+        if (m.created_at > latestNonStageTs) latestNonStageTs = m.created_at;
+      }
+    }
+
+    const promoCandidates: Array<{ key: 'goal' | 'product' | 'technical'; ts: string }> = [];
+    if (goalPromotedAt) promoCandidates.push({ key: 'goal', ts: goalPromotedAt });
+    if (productPromotedAt) promoCandidates.push({ key: 'product', ts: productPromotedAt });
+    if (technicalPromotedAt) promoCandidates.push({ key: 'technical', ts: technicalPromotedAt });
+    promoCandidates.sort((a, b) => b.ts.localeCompare(a.ts));
+    if (promoCandidates.length > 0 && promoCandidates[0].ts >= latestNonStageTs) {
+      return promoCandidates[0].key;
+    }
+
+    const wfStage = thread?.workflow?.stage ?? 'intake';
+    if ((wfStage === 'done' || wfStage === 'spec_review') && latestNonStageTs) {
+      return 'other';
+    }
+    if (openTechnicalDecisions.length > 0) return 'technical';
+    if (openProductDecisions.length > 0) return 'product';
+    if (technicalDecisions.length > 0 && wfStage === 'grilling') return 'technical';
+    if (productDecisions.length > 0 && wfStage === 'grilling') return 'product';
+    return 'goal';
+  });
+
+  function isStageCardExpanded(key: 'goal' | 'product' | 'technical'): boolean {
+    if (key in cardExpandOverrides) {
+      return cardExpandOverrides[key];
+    }
+    return latestActiveCardKey === key;
+  }
+
+  function toggleStageCard(key: 'goal' | 'product' | 'technical') {
+    const next = !isStageCardExpanded(key);
+    cardExpandOverrides = { ...cardExpandOverrides, [key]: next };
+  }
+
+  function openDecisionFocus(dec: ThreadDecision) {
+    if (!thread) return;
+    void store.openCardFocus({
+      kind: 'decision',
+      id: dec.id,
+      threadId: thread.id,
+      scope: 'thread',
+      returnView: 'thread',
+      navMode: 'actions'
+    });
+  }
+
+  async function handleProposeLayerRefinement(
+    layer: 'goal' | 'product' | 'technical',
+    section: string,
+    proposedChange: string
+  ) {
+    const title = `Refine ${section}`;
+    const category = layer === 'technical' ? 'technical' : 'product';
+    await store.createDecision(title, proposedChange, null, null, {
+      category,
+      refines_layer: layer,
+      refines_section: section,
+      proposed_change: proposedChange
+    });
+    scrollToBottom(true);
+  }
+
+  async function handleApplyGranularRefinement(dec: ThreadDecision, resolution: string) {
+    const targetLayer =
+      dec.refines_layer === 'technical'
+        ? 'technical'
+        : dec.refines_layer === 'product'
+          ? 'product'
+          : 'goal';
+    mergingRefinementIds = { ...mergingRefinementIds, [dec.id]: true };
+    await new Promise((r) => setTimeout(r, 260));
+    try {
+      await store.resolveDecision(
+        dec.id,
+        resolution.trim() || dec.proposed_change?.trim() || 'Applied'
+      );
+      recentlyAbsorbedLayer = targetLayer;
+      recentlyAbsorbedSection = dec.refines_section || dec.title;
+      const nextOverrides = { ...cardExpandOverrides };
+      delete nextOverrides[targetLayer];
+      cardExpandOverrides = nextOverrides;
+      if (absorbClearTimer) clearTimeout(absorbClearTimer);
+      absorbClearTimer = setTimeout(() => {
+        recentlyAbsorbedLayer = null;
+        recentlyAbsorbedSection = null;
+      }, 1400);
+      requestAnimationFrame(() => scrollToBottom(true));
+    } finally {
+      const nextMerging = { ...mergingRefinementIds };
+      delete nextMerging[dec.id];
+      mergingRefinementIds = nextMerging;
+    }
+  }
+
+  async function handleDismissRefinement(dec: ThreadDecision) {
+    await store.dismissDecision(dec.id);
+  }
 
   function handleMarkdownClick(e: MouseEvent) {
     handleMarkdownClickEvent(e, {
@@ -1078,50 +1288,71 @@
         {@const stage = wf.stage}
         {@const skipMid = !wf.needs_grill}
         <div class="workflow-phase-bar">
-          <div class="wpb-steps">
-            <span
-              class="wpb-step"
-              class:is-active={stage === 'intake'}
-              class:is-done={stage !== 'intake'}
-            >
-              1. Goal
+          <div class="wpb-left">
+            <span class="wpb-intent">
+              <span class="wpb-intent-dot is-{currentIntention.tone}" aria-hidden="true"></span>
+              <span class="wpb-intent-label">{currentIntention.label}</span>
             </span>
-            <span class="wpb-arrow">→</span>
-            <span
-              class="wpb-step"
-              class:is-skipped={skipMid}
-              class:is-active={!skipMid && stage === 'grilling'}
-              class:is-done={!skipMid && (stage === 'spec_review' || stage === 'implementing' || stage === 'done')}
-            >
-              2. Grill{#if !skipMid && stage === 'grilling' && openDecisionsCount > 0} ({openDecisionsCount}){/if}
-            </span>
-            <span class="wpb-arrow">→</span>
-            <span
-              class="wpb-step"
-              class:is-skipped={skipMid}
-              class:is-active={!skipMid && stage === 'spec_review'}
-              class:is-done={!skipMid && (stage === 'implementing' || stage === 'done')}
-            >
-              3. Spec
-            </span>
-            <span class="wpb-arrow">→</span>
-            <span
-              class="wpb-step"
-              class:is-active={stage === 'implementing'}
-              class:is-done={stage === 'done'}
-            >
-              4. Implement
-            </span>
-            <span class="wpb-arrow">→</span>
-            <button
-              type="button"
-              class="wpb-step wpb-step-btn"
-              class:is-active={stage === 'done'}
-              disabled={!implementationReady}
-              onclick={() => store.openThreadPrGuide(thread.id)}
-            >
-              5. PR Guide
-            </button>
+            <div class="wpb-steps">
+              <span
+                class="wpb-step"
+                class:is-active={stage === 'intake'}
+                class:is-done={stage !== 'intake'}
+              >
+                Goal
+              </span>
+              <span class="wpb-arrow">→</span>
+              <span
+                class="wpb-step"
+                class:is-skipped={skipMid && productDecisions.length === 0}
+                class:is-active={!skipMid && stage === 'grilling' && openProductDecisions.length > 0}
+                class:is-done={!skipMid &&
+                  stage !== 'intake' &&
+                  openProductDecisions.length === 0 &&
+                  (productDecisions.length > 0 ||
+                    stage === 'spec_review' ||
+                    stage === 'implementing' ||
+                    stage === 'done')}
+              >
+                Product{#if openProductDecisions.length > 0} ({openProductDecisions.length}){/if}
+              </span>
+              <span class="wpb-arrow">→</span>
+              <span
+                class="wpb-step"
+                class:is-skipped={skipMid && technicalDecisions.length === 0}
+                class:is-active={!skipMid &&
+                  stage === 'grilling' &&
+                  openProductDecisions.length === 0 &&
+                  openTechnicalDecisions.length > 0}
+                class:is-done={!skipMid &&
+                  stage !== 'intake' &&
+                  openTechnicalDecisions.length === 0 &&
+                  (technicalDecisions.length > 0 ||
+                    stage === 'spec_review' ||
+                    stage === 'implementing' ||
+                    stage === 'done')}
+              >
+                Technical{#if openTechnicalDecisions.length > 0} ({openTechnicalDecisions.length}){/if}
+              </span>
+              <span class="wpb-arrow">→</span>
+              <span
+                class="wpb-step"
+                class:is-active={stage === 'implementing' || stage === 'spec_review'}
+                class:is-done={stage === 'done'}
+              >
+                Build
+              </span>
+              <span class="wpb-arrow">→</span>
+              <button
+                type="button"
+                class="wpb-step wpb-step-btn"
+                class:is-active={stage === 'done'}
+                disabled={!implementationReady}
+                onclick={() => store.openThreadPrGuide(thread.id)}
+              >
+                PR Guide
+              </button>
+            </div>
           </div>
 
           <div class="wpb-actions">
@@ -1263,7 +1494,7 @@
               </div>
             {:else if msg.metadata?.kind === 'goal_card'}
               {@const cardWf = thread.workflow ?? msg.metadata.workflow}
-              {#if cardWf}
+              {#if cardWf && !goalIsPromoted}
                 <div
                   class="system-card-row"
                   class:msg-highlight={store.highlightMessageId === msg.id}
@@ -1275,10 +1506,48 @@
                     openDecisionCount={openDecisionsCount}
                     assigning={assigningWorkflowTeam}
                     streaming={isStreaming}
+                    expanded={isStageCardExpanded('goal')}
+                    recentlyAbsorbed={recentlyAbsorbedLayer === 'goal'}
+                    onToggleExpand={() => toggleStageCard('goal')}
                     onApplyTeam={handleApplyWorkflowTeam}
                     onStartGrill={openDecisionsCount > 0
                       ? () => store.openThreadDecisions(thread.id)
                       : () => store.draftThreadSpec(thread.id)}
+                    onRefineGoal={(sec, delta) => handleProposeLayerRefinement('goal', sec, delta)}
+                  />
+                </div>
+              {/if}
+              {#if !productIsPromoted && productDecisions.length > 0}
+                <div class="system-card-row">
+                  <DecisionStageCard
+                    category="product"
+                    decisions={productDecisions}
+                    expanded={isStageCardExpanded('product')}
+                    recentlyAbsorbed={recentlyAbsorbedLayer === 'product'}
+                    highlightedSection={recentlyAbsorbedSection}
+                    onToggleExpand={() => toggleStageCard('product')}
+                    onOpenDecision={openDecisionFocus}
+                    onResolveDecision={(id, res) => store.resolveDecision(id, res)}
+                    onProposeRefinement={(sec, delta) =>
+                      handleProposeLayerRefinement('product', sec, delta)}
+                    onOpenAllDecisions={() => store.openThreadDecisions(thread.id)}
+                  />
+                </div>
+              {/if}
+              {#if !technicalIsPromoted && technicalDecisions.length > 0}
+                <div class="system-card-row">
+                  <DecisionStageCard
+                    category="technical"
+                    decisions={technicalDecisions}
+                    expanded={isStageCardExpanded('technical')}
+                    recentlyAbsorbed={recentlyAbsorbedLayer === 'technical'}
+                    highlightedSection={recentlyAbsorbedSection}
+                    onToggleExpand={() => toggleStageCard('technical')}
+                    onOpenDecision={openDecisionFocus}
+                    onResolveDecision={(id, res) => store.resolveDecision(id, res)}
+                    onProposeRefinement={(sec, delta) =>
+                      handleProposeLayerRefinement('technical', sec, delta)}
+                    onOpenAllDecisions={() => store.openThreadDecisions(thread.id)}
                   />
                 </div>
               {/if}
@@ -1832,35 +2101,73 @@
             {/if}
           {/each}
 
-          {#if openDecisionsCount > 0}
+          {#each promotedStageCards as promoted (promoted.key)}
+            {#if promoted.key === 'goal' && thread.workflow}
+              <div class="system-card-row">
+                <GoalCard
+                  workflow={thread.workflow}
+                  timestamp={formatClockTime(thread.workflow.last_refined_at || thread.workflow.updated_at)}
+                  openDecisionCount={openDecisionsCount}
+                  assigning={assigningWorkflowTeam}
+                  streaming={isStreaming}
+                  expanded={isStageCardExpanded('goal')}
+                  recentlyAbsorbed={recentlyAbsorbedLayer === 'goal'}
+                  onToggleExpand={() => toggleStageCard('goal')}
+                  onApplyTeam={handleApplyWorkflowTeam}
+                  onStartGrill={openDecisionsCount > 0
+                    ? () => store.openThreadDecisions(thread.id)
+                    : () => store.draftThreadSpec(thread.id)}
+                  onRefineGoal={(sec, delta) => handleProposeLayerRefinement('goal', sec, delta)}
+                />
+              </div>
+            {:else if promoted.key === 'product' && productDecisions.length > 0}
+              <div class="system-card-row">
+                <DecisionStageCard
+                  category="product"
+                  decisions={productDecisions}
+                  expanded={isStageCardExpanded('product')}
+                  recentlyAbsorbed={recentlyAbsorbedLayer === 'product'}
+                  highlightedSection={recentlyAbsorbedSection}
+                  onToggleExpand={() => toggleStageCard('product')}
+                  onOpenDecision={openDecisionFocus}
+                  onResolveDecision={(id, res) => store.resolveDecision(id, res)}
+                  onProposeRefinement={(sec, delta) =>
+                    handleProposeLayerRefinement('product', sec, delta)}
+                  onOpenAllDecisions={() => store.openThreadDecisions(thread.id)}
+                />
+              </div>
+            {:else if promoted.key === 'technical' && technicalDecisions.length > 0}
+              <div class="system-card-row">
+                <DecisionStageCard
+                  category="technical"
+                  decisions={technicalDecisions}
+                  expanded={isStageCardExpanded('technical')}
+                  recentlyAbsorbed={recentlyAbsorbedLayer === 'technical'}
+                  highlightedSection={recentlyAbsorbedSection}
+                  onToggleExpand={() => toggleStageCard('technical')}
+                  onOpenDecision={openDecisionFocus}
+                  onResolveDecision={(id, res) => store.resolveDecision(id, res)}
+                  onProposeRefinement={(sec, delta) =>
+                    handleProposeLayerRefinement('technical', sec, delta)}
+                  onOpenAllDecisions={() => store.openThreadDecisions(thread.id)}
+                />
+              </div>
+            {/if}
+          {/each}
+
+          {#each openRefinements as refDec (refDec.id)}
             <div class="system-card-row">
-              <button
-                type="button"
-                class="blocker-callout"
-                onclick={() => store.openThreadDecisions(thread.id)}
-              >
-                <div class="bc-left">
-                  <span class="bc-badge">
-                    <span class="dec-hdr-dot" aria-hidden="true"></span>
-                    <span>
-                      {openDecisionsCount}
-                      open {openDecisionsCount === 1 ? 'decision' : 'decisions'}
-                    </span>
-                  </span>
-                  <span class="bc-preview">
-                    {openDecisions
-                      .slice(0, 2)
-                      .map((d) => d.title)
-                      .join(' · ')}{openDecisionsCount > 2 ? ` · +${openDecisionsCount - 2} more` : ''}
-                  </span>
-                </div>
-                <span class="bc-cta">
-                  <span>Review</span>
-                  <ChevronRight size={13} />
-                </span>
-              </button>
+              <GranularRefinementCard
+                decision={refDec}
+                merging={!!mergingRefinementIds[refDec.id]}
+                onApply={handleApplyGranularRefinement}
+                onDiscuss={openDecisionFocus}
+                onDismiss={handleDismissRefinement}
+              />
             </div>
-          {:else if thread.workflow?.stage === 'done'}
+          {/each}
+
+          {#if openDecisionsCount === 0 && thread.workflow?.stage === 'done'}
             <div class="system-card-row">
               <button
                 type="button"
@@ -4169,6 +4476,51 @@
     flex-wrap: wrap;
   }
 
+  .wpb-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .wpb-intent {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    white-space: nowrap;
+  }
+
+  .wpb-intent-dot {
+    width: 6.5px;
+    height: 6.5px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .wpb-intent-dot.is-blue {
+    background: var(--accent-color);
+  }
+
+  .wpb-intent-dot.is-amber {
+    background: #f59e0b;
+  }
+
+  .wpb-intent-dot.is-violet {
+    background: #a78bfa;
+  }
+
+  .wpb-intent-dot.is-green {
+    background: #22c55e;
+  }
+
   .wpb-steps {
     display: flex;
     align-items: center;
@@ -4268,11 +4620,10 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 14px 16px;
-    border-radius: 12px;
-    background: var(--bg-surface);
-    border: 1px solid rgba(34, 197, 94, 0.34);
-    border-left: 3px solid #22c55e;
+    padding: 15px 18px;
+    border-radius: 18px;
+    background: linear-gradient(180deg, rgba(34, 197, 94, 0.1), var(--bg-surface) 38%);
+    border: 1px solid rgba(34, 197, 94, 0.28);
     color: var(--text-primary);
   }
 
@@ -4302,8 +4653,8 @@
   .outcome-badge {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    padding: 2px 8px;
+    gap: 5px;
+    padding: 2px 9px;
     border-radius: 999px;
     font-size: 11px;
     font-weight: 600;
@@ -4315,8 +4666,8 @@
   .outcome-source-pill {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    padding: 2px 8px;
+    gap: 5px;
+    padding: 2px 9px;
     border-radius: 999px;
     font-size: 11px;
     font-weight: 600;
@@ -4347,19 +4698,21 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 3px 8px;
-    border-radius: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-composer);
     color: var(--text-secondary);
-    font-size: 11px;
-    font-weight: 600;
+    font-size: 11.5px;
+    font-weight: 500;
     cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
   }
 
   .outcome-copy-btn:hover {
     background: var(--bg-surface-hover);
-    color: var(--text-primary);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
   }
 
   .outcome-time {
@@ -4368,8 +4721,8 @@
   }
 
   .outcome-body {
-    font-size: 13.5px;
-    line-height: 1.52;
+    font-size: 13px;
+    line-height: 1.54;
     color: var(--text-primary);
   }
 
