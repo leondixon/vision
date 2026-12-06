@@ -170,7 +170,14 @@
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="backdrop" onclick={() => (store.connectAppsOpen = false)}>
-  <div class="modal" onclick={(e) => e.stopPropagation()}>
+  <div
+    class="modal"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Connect Apps & Integrations"
+    tabindex="-1"
+    onclick={(e) => e.stopPropagation()}
+  >
     <button class="close-x" onclick={() => (store.connectAppsOpen = false)} aria-label="Close">
       <X size={16} />
     </button>

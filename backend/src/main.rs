@@ -6,6 +6,7 @@ mod llm;
 mod macos;
 mod models;
 mod orchestrator;
+mod pr_guide;
 mod routes;
 mod runs;
 mod scheduler;

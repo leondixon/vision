@@ -112,8 +112,12 @@
         });
       } else if (entry.subView === 'agents_chat') {
         await store.openAgentsChat(entry.threadId);
+      } else if (entry.subView === 'decisions') {
+        await store.openThreadDecisions(entry.threadId);
+      } else if (entry.subView === 'pr_guide') {
+        await store.openThreadPrGuide(entry.threadId);
       } else {
-        store.exitThreadSubView();
+        store.resetThreadToChat();
         if (entry.sideThreadId && typeof (store as any).openSideThread === 'function') {
           await (store as any).openSideThread(entry.sideThreadId);
         } else if (!entry.sideThreadId && typeof (store as any).closeSideThread === 'function') {
@@ -219,6 +223,7 @@
         store.toggleViewer();
       }
     } else if (e.key === 'Escape') {
+      if (e.defaultPrevented) return;
       if (store.lightboxAttachment) store.lightboxAttachment = null;
       else if (store.deleteTarget) store.deleteTarget = null;
       else if (store.deleteThreadTarget) store.deleteThreadTarget = null;
@@ -234,14 +239,17 @@
         store.teamModalOpen = false;
         store.editingTeam = null;
       } else if (store.createThreadOpen) {
-        store.closeCreateThread();
+        if (!store.createThreadSubmitting) store.closeCreateThread();
+      } else if (store.createBotOpen) {
+        if (!store.createBotSubmitting) store.createBotOpen = false;
       }
-      else if (store.createBotOpen) store.createBotOpen = false;
       else if (store.searchOpen) store.searchOpen = false;
       else if (store.connectAppsOpen) store.connectAppsOpen = false;
       else if (store.settingsOpen) store.settingsOpen = false;
       else if (store.botSettingsOpen) store.closeBotSettings();
       else if (store.activeView === 'thread' && store.threadSubView !== 'chat') store.exitThreadSubView();
+      else if (store.activeView === 'thread' && store.activeDecisionThread) store.closeDecisionSubChat();
+      else if (store.activeView === 'thread' && store.activeSideThread) store.closeSideThread();
       else if (store.viewerMaximized) store.viewerMaximized = false;
       else if (store.viewerOpen) store.closeViewer();
       else if (store.threadInfoOpen) store.threadInfoOpen = false;
@@ -418,17 +426,20 @@
 
   .toast {
     position: fixed;
-    bottom: 24px;
+    bottom: 92px;
     left: 50%;
     transform: translateX(-50%);
-    background: #28282b;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    color: #f5f5f5;
+    background: var(--bg-elevated, rgba(29, 29, 31, 0.94));
+    backdrop-filter: blur(14px);
+    border: 1px solid var(--border-medium);
+    color: var(--text-strong);
     padding: 8px 16px;
     border-radius: 999px;
     font-size: 13px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    font-weight: 500;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
     z-index: 500;
+    pointer-events: none;
     animation: fade-in 0.12s ease-out;
   }
 </style>

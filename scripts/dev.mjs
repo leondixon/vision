@@ -57,12 +57,7 @@ function runCommand(cmd, args, options = {}) {
 }
 
 async function ensureBackendBinary() {
-  const debugBin = path.join(ROOT, 'backend', 'target', 'debug', 'clankers-backend');
-  const releaseBin = path.join(ROOT, 'backend', 'target', 'release', 'clankers-backend');
-  if (fs.existsSync(debugBin) || fs.existsSync(releaseBin)) {
-    return;
-  }
-  console.log('[dev] Rust backend binary not found; building debug binary...');
+  console.log('[dev] Building Rust backend (incremental)...');
   await runCommand('cargo', ['build', '--manifest-path', 'backend/Cargo.toml']);
 }
 

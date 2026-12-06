@@ -116,9 +116,9 @@
   .status-card {
     display: flex;
     flex-direction: column;
-    gap: 7px;
-    padding: 10px 13px;
-    border-radius: 12px;
+    gap: 8px;
+    padding: 13px 16px;
+    border-radius: 18px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     color: var(--text-primary);
@@ -126,11 +126,13 @@
   }
 
   .status-card.is-progress {
-    border-color: rgba(245, 158, 11, 0.3);
+    border-color: rgba(245, 158, 11, 0.32);
+    background: linear-gradient(180deg, rgba(245, 158, 11, 0.05), var(--bg-surface) 48%);
   }
 
   .status-card.is-blocked {
     border-color: rgba(239, 68, 68, 0.34);
+    background: linear-gradient(180deg, rgba(239, 68, 68, 0.055), var(--bg-surface) 48%);
   }
 
   .status-header {

@@ -96,11 +96,10 @@
     flex-direction: column;
     gap: 10px;
     width: 100%;
-    padding: 13px 15px;
-    border-radius: 12px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    border-left: 3px solid #10b981;
+    padding: 15px 18px;
+    border-radius: 18px;
+    background: linear-gradient(180deg, rgba(16, 185, 129, 0.05), var(--bg-surface) 40%);
+    border: 1px solid rgba(16, 185, 129, 0.28);
     color: var(--text-primary);
   }
 
@@ -143,12 +142,12 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 3px 8px;
-    border-radius: 7px;
+    padding: 4px 10px;
+    border-radius: 999px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-composer);
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 500;
     cursor: pointer;
     transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;

@@ -4,7 +4,6 @@
     ChevronDown,
     ChevronUp,
     CheckCircle2,
-    CircleDot,
     ArrowLeft,
     RotateCcw,
     X,
@@ -42,6 +41,7 @@
     stripAcpActivityMarkers
   } from '../markdown';
   import { formatModelBadge, type ModelBadge } from '../models';
+  import { getEffectiveSwatch } from '../colors';
   import type { ThreadMessage } from '../types';
 
   let scrollEl: HTMLDivElement | undefined = $state();
@@ -84,6 +84,11 @@
   );
   const cleanActiveStreamingText = $derived(stripAcpActivityMarkers(activeStreamingText));
   const parentThread = $derived(store.activeThread);
+  const threadSwatch = $derived.by(() => {
+    const participants = parentThread?.participants ?? activePaneThread?.participants ?? [];
+    const lead = participants.find((p) => p.is_lead) ?? participants[0];
+    return getEffectiveSwatch(lead?.color || '#1884fc', store.settings.accent);
+  });
   const knownBotNames = $derived(store.bots.map((b) => b.name));
   const isStreaming = $derived(
     activePaneThread !== null &&
@@ -398,13 +403,13 @@
         <div class="decision-title-row">
           <span class="decision-status-icon" aria-hidden="true">
             {#if isDecResolved}
-              <CheckCircle2 size={16} color="#22c55e" />
+              <CheckCircle2 size={14} />
             {:else}
-              <CircleDot size={16} color="#f59e0b" />
+              <span class="decision-open-dot"></span>
             {/if}
           </span>
           <h3 class="decision-heading">{activeDecision.title}</h3>
-          <span class="decision-state-pill" class:is-resolved={isDecResolved}>
+          <span class="decision-state-label">
             {isDecResolved ? 'Resolved' : 'Open'}
           </span>
         </div>
@@ -417,7 +422,6 @@
           <div class="resolution-banner">
             <div class="resolution-banner-body">
               <div class="resolution-banner-head">
-                <CheckCircle2 size={13} color="#22c55e" />
                 <span>Resolution</span>
               </div>
               <p class="resolution-banner-text">
@@ -431,7 +435,7 @@
               onclick={handleReopenDecision}
             >
               <RotateCcw size={12} />
-              <span>Reopen decision</span>
+              <span>Reopen</span>
             </button>
           </div>
         {:else}
@@ -492,7 +496,13 @@
                 role="dialog"
                 tabindex="-1"
                 onclick={(e) => e.stopPropagation()}
-                onkeydown={(e) => e.key === 'Escape' && (switcherOpen = false)}
+                onkeydown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    switcherOpen = false;
+                  }
+                }}
               >
                 <div class="sp-head">
                   <span>Side Threads ({store.sideThreads.length})</span>
@@ -515,7 +525,11 @@
                       bind:value={newSideTitle}
                       onkeydown={(e) => {
                         if (e.key === 'Enter') submitNewSideThread();
-                        if (e.key === 'Escape') creatingNew = false;
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          creatingNew = false;
+                        }
                       }}
                     />
                     <input
@@ -524,7 +538,11 @@
                       bind:value={newSideTopic}
                       onkeydown={(e) => {
                         if (e.key === 'Enter') submitNewSideThread();
-                        if (e.key === 'Escape') creatingNew = false;
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          creatingNew = false;
+                        }
                       }}
                     />
                     <div class="sp-form-actions">
@@ -604,6 +622,8 @@
             onkeydown={(e) => {
               if (e.key === 'Enter') saveTitle();
               if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
                 titleDraft = sideThread.title;
                 editingTitle = false;
               }
@@ -793,6 +813,7 @@
             </div>
           {:else}
             {@const compact = isCompactWithPrev(idx)}
+            {@const isUser = msg.sender_type === 'user'}
             {@const replySource = findReplySource(msg.reply_to_id)}
             {@const badge =
               msg.sender_type === 'bot'
@@ -800,7 +821,8 @@
                 : null}
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
-              class="slack-row"
+              class="msg-row"
+              class:is-user={isUser}
               class:compact
               data-msg-id={msg.id}
               oncontextmenu={(e) => {
@@ -808,26 +830,15 @@
                 openMsgMenu(e.clientX, e.clientY, msg);
               }}
             >
-              <div class="gutter">
-                {#if !compact}
-                  {#if msg.sender_type === 'user'}
-                    <div class="user-av">{store.settings.user_initials}</div>
-                  {:else}
+              <div class="msg-col" class:is-user={isUser}>
+                {#if !isUser && !compact}
+                  <div class="speaker-line">
                     <BotAvatar
                       shape={msg.sender_shape || 'hexagon'}
                       color={msg.sender_color || '#4d9bff'}
-                      size={28}
+                      size={18}
                       expression={msg.sender_bot_id && store.happyBotId === msg.sender_bot_id ? 'happy' : 'neutral'}
                     />
-                  {/if}
-                {:else}
-                  <span class="hover-time">{formatClockTime(msg.created_at)}</span>
-                {/if}
-              </div>
-
-              <div class="body-col">
-                {#if !compact}
-                  <div class="speaker-line">
                     <span class="speaker-name">{msg.sender_name}</span>
                     {#if badge}
                       <span class="engine-badge" data-kind={badge.kind}>
@@ -859,7 +870,11 @@
                           e.preventDefault();
                           saveEditMsg(msg);
                         }
-                        if (e.key === 'Escape') editingMsgId = null;
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          editingMsgId = null;
+                        }
                       }}
                     ></textarea>
                     <div class="inline-edit-actions">
@@ -868,49 +883,123 @@
                     </div>
                   </div>
                 {:else if msg.metadata?.kind === 'handoff_pickup'}
-                  <div class="card-msg-wrap">
-                    <HandoffCard
-                      metadata={msg.metadata}
-                      fallbackText={msg.content}
-                    />
+                  <div class="bubble-line" class:is-user={isUser}>
+                    <div class="card-msg-wrap">
+                      <HandoffCard
+                        metadata={msg.metadata}
+                        fallbackText={msg.content}
+                      />
+                    </div>
                   </div>
                 {:else if msg.metadata?.kind === 'status_update'}
-                  <div class="card-msg-wrap">
-                    <StatusUpdateCard
-                      senderName={msg.sender_name}
-                      senderShape={msg.sender_shape}
-                      senderColor={msg.sender_color}
-                      timestamp={formatClockTime(msg.created_at)}
-                      status={msg.metadata.status}
-                      summary={msg.metadata.summary || msg.content}
-                    />
+                  <div class="bubble-line" class:is-user={isUser}>
+                    <div class="card-msg-wrap">
+                      <StatusUpdateCard
+                        senderName={msg.sender_name}
+                        senderShape={msg.sender_shape}
+                        senderColor={msg.sender_color}
+                        timestamp={formatClockTime(msg.created_at)}
+                        status={msg.metadata.status}
+                        summary={msg.metadata.summary || msg.content}
+                      />
+                    </div>
                   </div>
                 {:else if msg.metadata?.kind === 'decision_needed'}
-                  <div class="card-msg-wrap">
-                    <DecisionNeededCard
-                      metadata={msg.metadata}
-                      fallbackTitle={msg.content}
-                      senderName={msg.sender_name}
-                      senderShape={msg.sender_shape}
-                      senderColor={msg.sender_color}
-                      timestamp={formatClockTime(msg.created_at)}
-                      liveDecision={store.threadDecisions.find(
-                        (d) => d.id === msg.metadata?.decision_id
-                      ) ?? null}
-                      onDiscuss={(id) => store.openDecisionSubChat(id)}
-                      onResolve={(id, res) => store.resolveDecision(id, res)}
-                    />
+                  <div class="bubble-line" class:is-user={isUser}>
+                    <div class="card-msg-wrap">
+                      <DecisionNeededCard
+                        metadata={msg.metadata}
+                        fallbackTitle={msg.content}
+                        senderName={msg.sender_name}
+                        senderShape={msg.sender_shape}
+                        senderColor={msg.sender_color}
+                        timestamp={formatClockTime(msg.created_at)}
+                        liveDecision={store.threadDecisions.find(
+                          (d) => d.id === msg.metadata?.decision_id
+                        ) ?? null}
+                        onDiscuss={(id) => store.openDecisionSubChat(id)}
+                        onResolve={(id, res) => store.resolveDecision(id, res)}
+                      />
+                    </div>
                   </div>
                 {:else if msg.content}
-                  <!-- svelte-ignore a11y_click_events_have_key_events -->
-                  <!-- svelte-ignore a11y_no_static_element_interactions -->
-                  <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
-                    {@html renderThreadMarkdown(msg.content, knownBotNames)}
+                  <div class="bubble-line" class:is-user={isUser}>
+                    <!-- svelte-ignore a11y_click_events_have_key_events -->
+                    <!-- svelte-ignore a11y_no_static_element_interactions -->
+                    <div
+                      class="bubble selectable"
+                      class:user-bubble={isUser}
+                      class:bot-bubble={!isUser}
+                      style:background={isUser ? threadSwatch.bubbleBg : undefined}
+                      onclick={handleMarkdownClick}
+                    >
+                      <div class="md-content">
+                        {@html renderThreadMarkdown(msg.content, knownBotNames)}
+                      </div>
+                    </div>
+                    <div class="hover-actions">
+                      <button
+                        class="tb-btn"
+                        title="React"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                          openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
+                        }}
+                      >
+                        <Smile size={13} />
+                      </button>
+                      <button
+                        class="tb-btn"
+                        title="Reply"
+                        onclick={() => {
+                          if (isDecisionMode) store.decisionReplyTo = msg;
+                          else store.sideThreadReplyTo = msg;
+                        }}
+                      >
+                        <Reply size={13} />
+                      </button>
+                      {#if msg.sender_type === 'bot'}
+                        <button
+                          class="tb-btn"
+                          title="Regenerate"
+                          disabled={isStreaming}
+                          onclick={() =>
+                            isDecisionMode
+                              ? store.regenerateDecisionMessage(msg.id)
+                              : store.regenerateSideThreadMessage(msg.id)
+                          }
+                        >
+                          <RefreshCw size={13} />
+                        </button>
+                      {/if}
+                      <button class="tb-btn" title="Edit" onclick={() => startEditMsg(msg)}>
+                        <Pencil size={13} />
+                      </button>
+                      <button
+                        class="tb-btn"
+                        title="Copy"
+                        onclick={() => store.copyText(msg.content, 'Message copied')}
+                      >
+                        <Copy size={13} />
+                      </button>
+                      <button
+                        class="tb-btn"
+                        title="More"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                          openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
+                        }}
+                      >
+                        <MoreHorizontal size={13} />
+                      </button>
+                    </div>
                   </div>
                 {/if}
 
                 {#if msg.attachments.length > 0}
-                  <div class="attachments-wrap">
+                  <div class="attachments-wrap" class:is-user={isUser}>
                     {#each msg.attachments as att (att.id)}
                       {#if att.is_image}
                         <button
@@ -935,7 +1024,7 @@
                 {/if}
 
                 {#if (msg.artifacts?.length ?? 0) > 0}
-                  <div class="artifacts-wrap">
+                  <div class="artifacts-wrap" class:is-user={isUser}>
                     {#each msg.artifacts ?? [] as art (art.id)}
                       <ArtifactCard artifact={art} />
                     {/each}
@@ -943,7 +1032,7 @@
                 {/if}
 
                 {#if msg.reactions.length > 0}
-                  <div class="reactions-bar">
+                  <div class="reactions-bar" class:is-user={isUser}>
                     {#each msg.reactions as r}
                       <button
                         class="reaction-pill"
@@ -962,66 +1051,6 @@
                   </div>
                 {/if}
               </div>
-
-              <!-- Hover toolbar -->
-              <div class="row-toolbar">
-                <button
-                  class="tb-btn"
-                  title="React"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                    openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
-                  }}
-                >
-                  <Smile size={13} />
-                </button>
-                <button
-                  class="tb-btn"
-                  title="Reply"
-                  onclick={() => {
-                    if (isDecisionMode) store.decisionReplyTo = msg;
-                    else store.sideThreadReplyTo = msg;
-                  }}
-                >
-                  <Reply size={13} />
-                </button>
-                {#if msg.sender_type === 'bot'}
-                  <button
-                    class="tb-btn"
-                    title="Regenerate"
-                    disabled={isStreaming}
-                    onclick={() =>
-                      isDecisionMode
-                        ? store.regenerateDecisionMessage(msg.id)
-                        : store.regenerateSideThreadMessage(msg.id)
-                    }
-                  >
-                    <RefreshCw size={13} />
-                  </button>
-                {/if}
-                <button class="tb-btn" title="Edit" onclick={() => startEditMsg(msg)}>
-                  <Pencil size={13} />
-                </button>
-                <button
-                  class="tb-btn"
-                  title="Copy"
-                  onclick={() => store.copyText(msg.content, 'Message copied')}
-                >
-                  <Copy size={13} />
-                </button>
-                <button
-                  class="tb-btn"
-                  title="More"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                    openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
-                  }}
-                >
-                  <MoreHorizontal size={13} />
-                </button>
-              </div>
             </div>
           {/if}
         {/each}
@@ -1030,12 +1059,10 @@
         {#if activeThinkingBot}
           {@const tb = activeThinkingBot}
           {@const tbBadge = getBotModelBadge(tb.bot_id, tb.bot_provider)}
-          <div class="slack-row streaming-row">
-            <div class="gutter">
-              <BotAvatar shape={tb.bot_shape} color={tb.bot_color} size={28} animate="think" />
-            </div>
-            <div class="body-col">
+          <div class="msg-row streaming-row">
+            <div class="msg-col">
               <div class="speaker-line">
+                <BotAvatar shape={tb.bot_shape} color={tb.bot_color} size={18} animate="think" />
                 <span class="speaker-name">{tb.bot_name}</span>
                 {#if tbBadge}
                   <span class="engine-badge" data-kind={tbBadge.kind}>{tbBadge.label}</span>
@@ -1053,8 +1080,10 @@
               {#if cleanActiveStreamingText}
                 <!-- svelte-ignore a11y_click_events_have_key_events -->
                 <!-- svelte-ignore a11y_no_static_element_interactions -->
-                <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
-                  {@html renderThreadMarkdown(cleanActiveStreamingText, knownBotNames)}
+                <div class="bubble bot-bubble selectable" onclick={handleMarkdownClick}>
+                  <div class="md-content">
+                    {@html renderThreadMarkdown(cleanActiveStreamingText, knownBotNames)}
+                  </div>
                 </div>
               {:else}
                 <div class="live-dots-bubble" aria-label="Agent is working">
@@ -1219,12 +1248,12 @@
   }
 
   .side-header {
-    padding: 10px 14px 10px;
+    padding: 12px 14px 10px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-chat);
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
     flex-shrink: 0;
   }
 
@@ -1288,7 +1317,7 @@
     width: 280px;
     background: var(--bg-surface);
     border: 1px solid var(--border-medium);
-    border-radius: 13px;
+    border-radius: 16px;
     padding: 8px;
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.35);
     z-index: 80;
@@ -1427,10 +1456,11 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 26px;
-    padding: 0 9px;
-    border-radius: 8px;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 999px;
     background: rgba(16, 185, 129, 0.14);
+    backdrop-filter: blur(12px);
     border: 1px solid rgba(16, 185, 129, 0.32);
     color: #34d399;
     font-size: 12px;
@@ -1451,13 +1481,16 @@
   }
 
   .side-close-btn {
-    width: 26px;
-    height: 26px;
-    border-radius: 7px;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
     justify-content: center;
     color: var(--text-secondary);
+    transition: background 0.12s ease, color 0.12s ease;
   }
 
   .side-close-btn:hover {
@@ -1590,8 +1623,8 @@
 
   /* Anchored Message Card */
   .anchor-card {
-    margin: 10px 12px 4px;
-    border-radius: 12px;
+    margin: 10px 14px 4px;
+    border-radius: 16px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     display: flex;
@@ -1698,7 +1731,7 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 8px 0 12px;
+    padding: 10px 14px 12px;
   }
 
   .side-stream {
@@ -1735,30 +1768,20 @@
   }
 
   .day-divider {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin: 12px 14px 8px;
-  }
-
-  .day-divider::before,
-  .day-divider::after {
-    content: '';
-    flex: 1;
-    height: 1px;
-    background: var(--border-subtle);
+    text-align: center;
+    margin: 12px 0 10px;
   }
 
   .day-divider span {
     font-size: 11px;
-    color: var(--text-muted);
-    font-weight: 500;
+    color: var(--text-secondary);
+    font-weight: 400;
   }
 
   .system-row {
     display: flex;
     justify-content: center;
-    padding: 4px 14px;
+    padding: 4px 0;
   }
 
   .system-pill {
@@ -1769,58 +1792,30 @@
     border-radius: 999px;
   }
 
-  .slack-row {
-    position: relative;
+  .msg-row {
     display: flex;
-    gap: 10px;
-    padding: 6px 14px;
-    transition: background 0.1s ease;
+    justify-content: flex-start;
+    margin-bottom: 9px;
   }
 
-  .slack-row.compact {
-    padding-top: 2px;
-    padding-bottom: 2px;
+  .msg-row.compact {
+    margin-top: -3px;
   }
 
-  .slack-row:hover {
-    background: var(--bg-surface);
+  .msg-row.is-user {
+    justify-content: flex-end;
   }
 
-  .gutter {
-    width: 28px;
-    flex-shrink: 0;
+  .msg-col {
     display: flex;
-    justify-content: center;
-    padding-top: 2px;
-  }
-
-  .user-av {
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
-    background: var(--bg-surface-active);
-    color: var(--text-strong);
-    font-size: 11px;
-    font-weight: 600;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .hover-time {
-    font-size: 10px;
-    color: var(--text-muted);
-    opacity: 0;
-    padding-top: 3px;
-  }
-
-  .slack-row:hover .hover-time {
-    opacity: 1;
-  }
-
-  .body-col {
-    flex: 1;
+    flex-direction: column;
+    align-items: flex-start;
+    max-width: 92%;
     min-width: 0;
+  }
+
+  .msg-col.is-user {
+    align-items: flex-end;
   }
 
   .speaker-line {
@@ -1828,27 +1823,87 @@
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
-    margin-bottom: 2px;
+    margin: 0 0 4px 3px;
+    min-width: 0;
   }
 
   .speaker-name {
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 600;
     color: var(--text-strong);
+    white-space: nowrap;
   }
 
   .engine-badge {
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 500;
     padding: 1px 6px;
     border-radius: 999px;
     background: var(--bg-surface);
     color: var(--text-secondary);
+    white-space: nowrap;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .msg-time {
-    font-size: 11px;
+    font-size: 10.5px;
     color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .bubble-line {
+    position: relative;
+    display: flex;
+    align-items: center;
+    max-width: 100%;
+  }
+
+  .bubble-line.is-user {
+    flex-direction: row-reverse;
+  }
+
+  .bubble {
+    padding: 10px 14px;
+    border-radius: 18px;
+    font-size: 13.5px;
+    line-height: 1.48;
+    overflow-wrap: break-word;
+    word-break: normal;
+    max-width: 100%;
+  }
+
+  .bot-bubble {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .user-bubble {
+    color: #ffffff;
+    border-radius: 18px;
+    padding: 8px 13px;
+  }
+
+  .user-bubble :global(.md-content) {
+    color: #ffffff;
+  }
+
+  .user-bubble :global(.md-content a) {
+    color: #ffffff;
+    text-decoration: underline;
+  }
+
+  .user-bubble :global(.md-content code) {
+    background: rgba(0, 0, 0, 0.22);
+    color: #ffffff;
+  }
+
+  .user-bubble :global(.md-content .mention-pill) {
+    background: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.34);
+    color: #ffffff;
   }
 
   .reply-quote {
@@ -1858,6 +1913,7 @@
     margin: 2px 0 4px;
     font-size: 12px;
     color: var(--text-secondary);
+    max-width: 100%;
   }
 
   .rq-bar {
@@ -1879,25 +1935,19 @@
     text-overflow: ellipsis;
   }
 
-  .msg-text {
-    font-size: 13.5px;
-    line-height: 1.5;
-    color: var(--text-primary);
-    word-break: break-word;
-  }
-
   .inline-edit-box {
     display: flex;
     flex-direction: column;
     gap: 6px;
     margin-top: 4px;
+    width: min(340px, 100%);
   }
 
   .inline-edit-textarea {
     width: 100%;
     background: var(--bg-composer);
     border: 1px solid var(--accent-color);
-    border-radius: 9px;
+    border-radius: 10px;
     padding: 8px 10px;
     font-size: 13px;
     color: var(--text-strong);
@@ -1918,8 +1968,12 @@
     margin-top: 6px;
   }
 
+  .attachments-wrap.is-user {
+    justify-content: flex-end;
+  }
+
   .img-card {
-    border-radius: 10px;
+    border-radius: 12px;
     overflow: hidden;
     border: 1px solid var(--border-medium);
     max-width: 220px;
@@ -1937,7 +1991,7 @@
     align-items: center;
     gap: 6px;
     padding: 6px 10px;
-    border-radius: 9px;
+    border-radius: 10px;
     background: var(--bg-surface);
     border: 1px solid var(--border-medium);
     font-size: 12px;
@@ -1950,6 +2004,10 @@
     flex-wrap: wrap;
     gap: 5px;
     margin-top: 5px;
+  }
+
+  .reactions-bar.is-user {
+    justify-content: flex-end;
   }
 
   .reaction-pill {
@@ -1969,29 +2027,46 @@
     color: var(--text-secondary);
   }
 
-  .row-toolbar {
+  .hover-actions {
     position: absolute;
-    top: -12px;
-    right: 12px;
-    display: none;
+    top: -14px;
+    right: 8px;
+    display: flex;
     align-items: center;
     gap: 2px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
-    border-radius: 9px;
-    padding: 2px;
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.25);
-    z-index: 5;
+    padding: 2px 5px;
+    border-radius: 999px;
+    background: rgba(29, 29, 31, 0.95);
+    backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.12s ease;
+    z-index: 12;
   }
 
-  .slack-row:hover .row-toolbar {
-    display: flex;
+  .bubble-line.is-user .hover-actions {
+    right: auto;
+    left: 8px;
+  }
+
+  :global(:root[data-theme='light']) .hover-actions {
+    background: rgba(255, 255, 255, 0.96);
+    border-color: rgba(15, 23, 42, 0.12);
+    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.12);
+  }
+
+  .msg-row:hover .hover-actions,
+  .bubble-line:focus-within .hover-actions {
+    opacity: 1;
+    pointer-events: auto;
   }
 
   .tb-btn {
     width: 24px;
     height: 24px;
-    border-radius: 6px;
+    border-radius: 999px;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -2154,7 +2229,7 @@
 
   /* Side Decisions Panel Wrapper */
   .side-decisions-wrap {
-    padding: 8px 12px 6px;
+    padding: 6px 14px 4px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-chat);
     flex-shrink: 0;
@@ -2200,15 +2275,24 @@
 
   .decision-title-row {
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     gap: 7px;
   }
 
   .decision-status-icon {
     display: inline-flex;
     align-items: center;
-    margin-top: 2px;
+    justify-content: center;
+    color: var(--text-muted);
     flex-shrink: 0;
+  }
+
+  .decision-open-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #d99b26;
+    display: inline-block;
   }
 
   .decision-heading {
@@ -2221,23 +2305,11 @@
     min-width: 0;
   }
 
-  .decision-state-pill {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.3);
+  .decision-state-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-muted);
     flex-shrink: 0;
-  }
-
-  .decision-state-pill.is-resolved {
-    color: #22c55e;
-    background: rgba(34, 197, 94, 0.14);
-    border-color: rgba(34, 197, 94, 0.32);
   }
 
   .decision-summary-line {
@@ -2252,16 +2324,15 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: 10px;
-    padding: 9px 11px;
-    border-radius: 10px;
-    background: rgba(34, 197, 94, 0.09);
-    border: 1px solid rgba(34, 197, 94, 0.3);
+    padding: 8px 0 2px;
+    border-top: 1px solid var(--border-subtle);
+    background: transparent;
   }
 
   .resolution-banner-body {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 2px;
     min-width: 0;
     flex: 1;
   }
@@ -2270,11 +2341,9 @@
     display: flex;
     align-items: center;
     gap: 5px;
-    font-size: 11px;
-    font-weight: 600;
-    color: #22c55e;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-muted);
   }
 
   .resolution-banner-text {
@@ -2323,7 +2392,7 @@
   }
 
   .resolve-input:focus {
-    border-color: #22c55e;
+    border-color: var(--border-medium);
   }
 
   .resolve-input::placeholder {
@@ -2334,22 +2403,21 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 6px 10px;
-    border-radius: 8px;
-    border: 1px solid rgba(34, 197, 94, 0.4);
-    background: rgba(34, 197, 94, 0.16);
-    color: #22c55e;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: none;
+    background: var(--text-strong);
+    color: var(--bg-chat);
     font-size: 12px;
     font-weight: 600;
     white-space: nowrap;
     flex-shrink: 0;
     cursor: pointer;
-    transition: background-color 0.14s ease, border-color 0.14s ease;
+    transition: opacity 0.14s ease;
   }
 
   .mark-resolved-btn:hover:not(:disabled) {
-    background: rgba(34, 197, 94, 0.25);
-    border-color: #22c55e;
+    opacity: 0.88;
   }
 
   .mark-resolved-btn:disabled {
@@ -2362,5 +2430,10 @@
     flex-direction: column;
     gap: 6px;
     margin-top: 6px;
+    align-items: flex-start;
+  }
+
+  .artifacts-wrap.is-user {
+    align-items: flex-end;
   }
 </style>

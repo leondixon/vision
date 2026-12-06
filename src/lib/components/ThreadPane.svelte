@@ -24,6 +24,7 @@
     Trash2,
     Square,
     GitBranch,
+    GitPullRequest,
     ChevronDown,
     ChevronRight,
     MessageSquare,
@@ -38,6 +39,8 @@
   import SideThreadPane from './SideThreadPane.svelte';
   import CardFocusView from './CardFocusView.svelte';
   import AgentsChatView from './AgentsChatView.svelte';
+  import ThreadDecisionsView from './ThreadDecisionsView.svelte';
+  import PrGuideView from './PrGuideView.svelte';
   import MessageSummaryCard from './MessageSummaryCard.svelte';
   import StatusUpdateCard from './StatusUpdateCard.svelte';
   import DecisionNeededCard from './DecisionNeededCard.svelte';
@@ -57,11 +60,12 @@
     isTrivialStatusText
   } from '../markdown';
   import { formatModelBadge, type ModelBadge } from '../models';
+  import { getEffectiveSwatch } from '../colors';
   import type { ThreadMessage } from '../types';
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let participantsOpen = $state(false);
-  let statusMenuOpen = $state(false);
+  let moreMenuOpen = $state(false);
   let sideThreadsOpen = $state(false);
   let creatingSideThread = $state(false);
   let newSideTitle = $state('');
@@ -83,6 +87,11 @@
   const quickEmojis = ['👍', '🔥', '✅', '👀', '🎉'];
 
   const thread = $derived(store.activeThread);
+  const threadSwatch = $derived.by(() => {
+    const participants = thread?.participants ?? [];
+    const lead = participants.find((p) => p.is_lead) ?? participants[0];
+    return getEffectiveSwatch(lead?.color || '#1884fc', store.settings.accent);
+  });
   const knownBotNames = $derived(store.bots.map((b) => b.name));
   const workingBots = $derived(thread ? store.getThreadWorkingBots(thread.id) : []);
   const workingBotIdSet = $derived(
@@ -94,6 +103,20 @@
         store.activeThreadThinkingBot !== null ||
         workingBots.length > 0)
   );
+  const implementationReady = $derived.by(() => {
+    if (!thread) return false;
+    if (thread.workflow?.stage === 'done') return true;
+    if (thread.workflow?.stage === 'implementing') return true;
+    if (thread.status === 'resolved') return true;
+    return store.threadMessages.some(
+      (m) =>
+        m.metadata?.kind === 'summary' ||
+        m.metadata?.kind === 'outcome_card' ||
+        m.metadata?.kind === 'outcome' ||
+        (m.metadata?.kind === 'status_update' && m.metadata?.status === 'done') ||
+        m.content?.startsWith('**PR Review Feedback**')
+    );
+  });
 
   const participantIdSet = $derived(
     new Set((thread?.participants ?? []).map((p) => p.bot_id))
@@ -145,11 +168,19 @@
   );
 
   // Main thread stream stays clean and actionable: hide agent-to-agent handoffs,
-  // chatter, tool-call progress noise, and trivial "Done." cards into Agents Chat.
+  // chatter, tool-call progress noise, decision cards (live on Decisions page),
+  // workflow resume prompts, and trivial "Done." cards.
   const visibleMessages = $derived(
     store.threadMessages.filter((msg) => {
       const kind = msg.metadata?.kind;
-      if (kind === 'handoff_response' || kind === 'handoff_pickup' || kind === 'agent_chatter') {
+      if (
+        kind === 'handoff_response' ||
+        kind === 'handoff_pickup' ||
+        kind === 'agent_chatter' ||
+        kind === 'decision_needed' ||
+        kind === 'decision_resolved' ||
+        kind === 'workflow_resume'
+      ) {
         return false;
       }
       if (kind === 'status_update') {
@@ -172,6 +203,7 @@
       kind === 'goal_card' ||
       kind === 'spec_card' ||
       kind === 'spec_approved' ||
+      kind === 'outcome_card' ||
       kind === 'summary'
     );
   }
@@ -197,7 +229,7 @@
       lastThreadId = id;
       editingMsgId = null;
       isNearBottom = true;
-      statusMenuOpen = false;
+      moreMenuOpen = false;
       sideThreadsOpen = false;
       creatingSideThread = false;
       expandedMsgIds = {};
@@ -315,7 +347,7 @@
 
   function openMsgMenu(x: number, y: number, msg: ThreadMessage) {
     participantsOpen = false;
-    statusMenuOpen = false;
+    moreMenuOpen = false;
     sideThreadsOpen = false;
     msgMenu = {
       msg,
@@ -328,26 +360,45 @@
     expandedMsgIds = { ...expandedMsgIds, [msgId]: !expandedMsgIds[msgId] };
   }
 
-  function openFirstDecisionCard() {
-    if (!thread) return;
-    const first = openDecisions[0] ?? store.threadDecisions[0];
-    if (first) {
-      store.openCardFocus({
-        kind: 'decision',
-        id: first.id,
-        threadId: thread.id,
-        scope: 'thread',
-        returnView: 'thread',
-        navMode: 'actions'
-      });
-      return;
-    }
-    const firstCard = visibleMessages.find((m) => {
-      const k = m.metadata?.kind;
-      return k === 'status_update' || k === 'handoff_pickup' || k === 'decision_needed';
-    });
-    if (firstCard) {
-      openMessageCard(firstCard);
+  let headerPopPos = $state<{ top: number; left: number }>({ top: 56, left: 300 });
+
+  function positionHeaderPopover(triggerEl: HTMLElement | null, popWidth: number) {
+    if (!triggerEl || typeof window === 'undefined') return;
+    const rect = triggerEl.getBoundingClientRect();
+    const container = triggerEl.closest('.thread-main') as HTMLElement | null;
+    const bounds = container
+      ? container.getBoundingClientRect()
+      : { left: 8, right: window.innerWidth - 8 };
+    const effectiveWidth = Math.min(popWidth, window.innerWidth - 16);
+    const minLeft = Math.max(8, bounds.left + 8);
+    const maxLeft = Math.max(
+      minLeft,
+      Math.min(window.innerWidth - effectiveWidth - 8, bounds.right - effectiveWidth - 8)
+    );
+    const preferredLeft = rect.right - effectiveWidth;
+    headerPopPos = {
+      top: Math.min(rect.bottom + 8, window.innerHeight - 120),
+      left: Math.max(minLeft, Math.min(preferredLeft, maxLeft))
+    };
+  }
+
+  function closeHeaderPopovers() {
+    participantsOpen = false;
+    moreMenuOpen = false;
+    sideThreadsOpen = false;
+    creatingSideThread = false;
+    msgMenu = null;
+  }
+
+  function handleWindowKeydownCapture(e: KeyboardEvent) {
+    if (e.key === 'Escape' && (participantsOpen || moreMenuOpen || sideThreadsOpen || msgMenu)) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (creatingSideThread) {
+        creatingSideThread = false;
+      } else {
+        closeHeaderPopovers();
+      }
     }
   }
 
@@ -435,10 +486,10 @@
 
   async function setThreadStatus(status: 'active' | 'resolved' | 'archived') {
     if (!thread || thread.status === status) {
-      statusMenuOpen = false;
+      moreMenuOpen = false;
       return;
     }
-    statusMenuOpen = false;
+    moreMenuOpen = false;
     await store.updateThread(thread.id, { status });
     const label =
       status === 'resolved'
@@ -471,12 +522,8 @@
 </script>
 
 <svelte:window
-  onclick={() => {
-    participantsOpen = false;
-    statusMenuOpen = false;
-    sideThreadsOpen = false;
-    msgMenu = null;
-  }}
+  onclick={closeHeaderPopovers}
+  onkeydowncapture={handleWindowKeydownCapture}
 />
 
 <section class="thread-shell">
@@ -484,6 +531,10 @@
     <CardFocusView />
   {:else if thread && store.threadSubView === 'agents_chat'}
     <AgentsChatView />
+  {:else if thread && store.threadSubView === 'decisions'}
+    <ThreadDecisionsView />
+  {:else if thread && store.threadSubView === 'pr_guide'}
+    <PrGuideView />
   {:else if thread}
     <div
       class="thread-main"
@@ -501,22 +552,24 @@
           </div>
         </div>
       {/if}
-      <!-- Slack-like Room Header -->
+      <!-- Single-Row Frosted Header matching Bot Chat -->
       <header class="thread-header">
         <div class="header-left">
           <button
+            type="button"
             class="slug-row slug-row-btn"
             onclick={(e) => {
               e.stopPropagation();
-              participantsOpen = false;
-              statusMenuOpen = false;
-              msgMenu = null;
-              sideThreadsOpen = !sideThreadsOpen;
-              if (!sideThreadsOpen) creatingSideThread = false;
+              const next = !sideThreadsOpen;
+              closeHeaderPopovers();
+              if (next) {
+                positionHeaderPopover(e.currentTarget as HTMLElement, 320);
+                sideThreadsOpen = true;
+              }
             }}
-            title="View or start side threads"
+            title={thread.topic ? `${thread.title} — ${thread.topic}` : 'View or start side threads'}
           >
-            <span class="hash-badge"><Hash size={15} strokeWidth={2.2} /></span>
+            <span class="hash-badge"><Hash size={14} strokeWidth={2.2} /></span>
             <h2 class="thread-slug">{thread.slug}</h2>
             {#if thread.title && thread.title.toLowerCase() !== thread.slug.toLowerCase()}
               <span class="thread-title-sep">·</span>
@@ -524,95 +577,22 @@
             {/if}
             <ChevronDown size={13} class="slug-caret" />
           </button>
-          {#if thread.topic}
-            <p class="thread-topic-line">{thread.topic}</p>
-          {/if}
         </div>
 
         <div class="header-actions">
-          {#if (thread.projects?.length ?? 0) > 0}
-            {#each (thread.projects ?? []).slice(0, 2) as proj (proj.id)}
-              <button
-                type="button"
-                class="project-hdr-pill"
-                title="{proj.name} — {proj.path}"
-                onclick={() => (store.threadInfoOpen = true)}
-              >
-                <span class="project-hdr-ico" style:color={proj.color}><Folder size={12} /></span>
-                <span>{proj.name}</span>
-              </button>
-            {/each}
-          {/if}
-
-          <div class="status-anchor">
-            <button
-              class="status-pill"
-              class:resolved={thread.status === 'resolved'}
-              class:archived={thread.status === 'archived'}
-              onclick={(e) => {
-                e.stopPropagation();
-                participantsOpen = false;
-                msgMenu = null;
-                statusMenuOpen = !statusMenuOpen;
-              }}
-              title="Change thread status"
-            >
-              {#if thread.status === 'resolved'}
-                <CheckCircle2 size={13} />
-                <span>Resolved</span>
-              {:else if thread.status === 'archived'}
-                <Archive size={13} />
-                <span>Archived</span>
-              {:else}
-                <CircleDot size={13} />
-                <span>Active</span>
-              {/if}
-            </button>
-
-            {#if statusMenuOpen}
-              <div
-                class="status-dropdown"
-                role="menu"
-                tabindex="-1"
-                onclick={(e) => e.stopPropagation()}
-                onkeydown={(e) => e.key === 'Escape' && (statusMenuOpen = false)}
-              >
-                <button
-                  class="status-opt"
-                  class:selected={thread.status === 'active'}
-                  onclick={() => setThreadStatus('active')}
-                >
-                  <CircleDot size={13} />
-                  <span>Active</span>
-                </button>
-                <button
-                  class="status-opt"
-                  class:selected={thread.status === 'resolved'}
-                  onclick={() => setThreadStatus('resolved')}
-                >
-                  <CheckCircle2 size={13} />
-                  <span>Resolved</span>
-                </button>
-                <button
-                  class="status-opt"
-                  class:selected={thread.status === 'archived'}
-                  onclick={() => setThreadStatus('archived')}
-                >
-                  <Archive size={13} />
-                  <span>Archived</span>
-                </button>
-              </div>
-            {/if}
-          </div>
-
           <div class="part-anchor">
             <button
+              type="button"
               class="participants-btn"
               class:has-working={workingBots.length > 0}
               onclick={(e) => {
                 e.stopPropagation();
-                msgMenu = null;
-                participantsOpen = !participantsOpen;
+                const next = !participantsOpen;
+                closeHeaderPopovers();
+                if (next) {
+                  positionHeaderPopover(e.currentTarget as HTMLElement, 270);
+                  participantsOpen = true;
+                }
               }}
               title={workingBots.length > 0
                 ? `Working: ${workingBots.map((b) => b.name).join(', ')}`
@@ -640,8 +620,16 @@
                 class="participants-popover"
                 role="dialog"
                 tabindex="-1"
+                style:top="{headerPopPos.top}px"
+                style:left="{headerPopPos.left}px"
                 onclick={(e) => e.stopPropagation()}
-                onkeydown={(e) => e.key === 'Escape' && (participantsOpen = false)}
+                onkeydown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    participantsOpen = false;
+                  }
+                }}
               >
                 <div class="pop-title">
                   <Users size={14} />
@@ -728,159 +716,31 @@
             {/if}
           </div>
 
-          <div class="side-threads-anchor">
+          {#if openDecisionsCount > 0}
             <button
-              class="hdr-btn side-threads-btn"
-              class:active={store.activeSideThreadId !== null || sideThreadsOpen}
-              onclick={(e) => {
-                e.stopPropagation();
-                participantsOpen = false;
-                statusMenuOpen = false;
-                msgMenu = null;
-                sideThreadsOpen = !sideThreadsOpen;
-                if (!sideThreadsOpen) creatingSideThread = false;
-              }}
-              title="Side Threads"
-            >
-              <GitBranch size={14} />
-              <span>Side Threads</span>
-              {#if store.sideThreads.length > 0}
-                <span class="st-count-badge">{store.sideThreads.length}</span>
-              {/if}
-            </button>
-
-            {#if sideThreadsOpen}
-              <div
-                class="side-threads-popover"
-                role="dialog"
-                tabindex="-1"
-                onclick={(e) => e.stopPropagation()}
-                onkeydown={(e) => e.key === 'Escape' && (sideThreadsOpen = false)}
-              >
-                <div class="st-pop-head">
-                  <span class="st-pop-title">
-                    <GitBranch size={13} />
-                    <span>Side Threads ({store.sideThreads.length})</span>
-                  </span>
-                  <button
-                    class="st-new-btn"
-                    onclick={() => (creatingSideThread = !creatingSideThread)}
-                  >
-                    <Plus size={12} />
-                    <span>New side thread</span>
-                  </button>
-                </div>
-
-                {#if creatingSideThread}
-                  <div class="st-create-form">
-                    <!-- svelte-ignore a11y_autofocus -->
-                    <input
-                      class="st-input selectable"
-                      autofocus
-                      placeholder="Side thread title..."
-                      bind:value={newSideTitle}
-                      onkeydown={(e) => {
-                        if (e.key === 'Enter') submitNewSideThread();
-                        if (e.key === 'Escape') creatingSideThread = false;
-                      }}
-                    />
-                    <input
-                      class="st-input selectable"
-                      placeholder="Goal or topic (optional)"
-                      bind:value={newSideTopic}
-                      onkeydown={(e) => {
-                        if (e.key === 'Enter') submitNewSideThread();
-                        if (e.key === 'Escape') creatingSideThread = false;
-                      }}
-                    />
-                    <div class="st-form-actions">
-                      <button class="btn-ghost" onclick={() => (creatingSideThread = false)}>Cancel</button>
-                      <button
-                        class="btn-primary"
-                        disabled={!newSideTitle.trim() || creatingSideBusy}
-                        onclick={submitNewSideThread}
-                      >
-                        {creatingSideBusy ? 'Creating…' : 'Create'}
-                      </button>
-                    </div>
-                  </div>
-                {/if}
-
-                {#if store.sideThreads.length === 0}
-                  <div class="st-empty">
-                    No side threads yet. Click any long message or start one above.
-                  </div>
-                {:else}
-                  <div class="st-list">
-                    {#each store.sideThreads as st (st.id)}
-                      <button
-                        class="st-row"
-                        class:active={store.activeSideThreadId === st.id}
-                        onclick={() => {
-                          sideThreadsOpen = false;
-                          store.openSideThread(st.id);
-                        }}
-                      >
-                        <div class="st-row-body">
-                          <span class="st-row-title">{st.title}</span>
-                          {#if st.last_message_preview || st.topic}
-                            <span class="st-row-sub">
-                              {stripAcpActivityMarkers(st.last_message_preview || st.topic)}
-                            </span>
-                          {/if}
-                        </div>
-                        {#if store.isThreadStreaming(st.id)}
-                          <TypingDots size={3.5} color="#f59e0b" />
-                        {:else if (st.message_count ?? 0) > 0}
-                          <span class="st-row-count">{st.message_count}</span>
-                        {/if}
-                      </button>
-                    {/each}
-                  </div>
-                {/if}
-              </div>
-            {/if}
-          </div>
-
-          {#if store.threadDecisions.length > 0}
-            <button
+              type="button"
               class="hdr-btn decisions-hdr-pill"
-              class:has-open={openDecisionsCount > 0}
-              class:all-done={openDecisionsCount === 0 && resolvedDecisionsCount > 0}
-              onclick={openFirstDecisionCard}
-              title={openDecisionsCount > 0
-                ? 'Review open decisions in Card View'
-                : 'View resolved decisions in Card View'}
+              onclick={() => store.openThreadDecisions(thread.id)}
+              title="Review open decisions"
             >
-              {#if openDecisionsCount > 0}
-                <AlertTriangle size={13} color="#f59e0b" />
-                <span>Needs input</span>
-                <span class="dec-pill-count">{openDecisionsCount}</span>
-              {:else}
-                <CheckCircle2 size={13} color="#22c55e" />
-                <span>All resolved</span>
-                <span class="dec-pill-count">{resolvedDecisionsCount}</span>
-              {/if}
+              <span class="dec-hdr-dot" aria-hidden="true"></span>
+              <span>Decisions</span>
+              <span class="dec-pill-count">{openDecisionsCount}</span>
               <ChevronRight size={12} />
             </button>
           {/if}
 
-          <button
-            type="button"
-            class="hdr-btn agents-hdr-pill"
-            class:is-working={isStreaming || workingBots.length > 0}
-            onclick={() => store.openAgentsChat(thread.id)}
-            title="Inspect behind-the-scenes agent messages and handoffs"
-          >
-            <MessagesSquare size={13} />
-            <span>Agents Chat</span>
-            {#if isStreaming || workingBots.length > 0}
-              <TypingDots size={4} color="#f59e0b" />
-            {/if}
-            {#if agentsChatterCount > 0}
-              <span class="ahp-count">{agentsChatterCount}</span>
-            {/if}
-          </button>
+          {#if implementationReady}
+            <button
+              type="button"
+              class="hdr-btn"
+              onclick={() => store.openThreadPrGuide(thread.id)}
+              title="Review functionality added in PR Guide"
+            >
+              <GitPullRequest size={13} />
+              <span>PR Guide</span>
+            </button>
+          {/if}
 
           {#if isStreaming}
             <button
@@ -895,16 +755,6 @@
           {/if}
 
           <button
-            class="hdr-icon-btn"
-            disabled={store.summarizingThread}
-            onclick={() => store.summarizeActiveThread()}
-            title={store.summarizingThread ? 'Summarizing…' : 'Ask Chief of Staff to summarize this thread'}
-            aria-label="Summarize thread"
-          >
-            <Sparkles size={15} />
-          </button>
-
-          <button
             type="button"
             class="hdr-btn viewer-hdr-btn"
             class:active={store.viewerOpen}
@@ -912,7 +762,9 @@
             title="Toggle Website & Artifact Viewer (⌘E)"
           >
             <Globe size={14} />
-            <span>Viewer</span>
+            {#if !store.threadInfoOpen && !store.activeSideThread && !store.activeDecisionThread}
+              <span>Viewer</span>
+            {/if}
             {#if store.artifacts.length > 0 || store.viewerTabs.length > 0}
               <span class="viewer-hdr-badge">
                 {store.artifacts.length || store.viewerTabs.length}
@@ -921,15 +773,304 @@
           </button>
 
           <button
+            type="button"
             class="hdr-icon-btn"
             class:active={store.threadInfoOpen}
             onclick={() => (store.threadInfoOpen = !store.threadInfoOpen)}
             title="Thread info"
             aria-label="Toggle thread info drawer"
           >
-            <PanelRight size={16} />
+            <PanelRight size={15} />
           </button>
+
+          <div class="more-anchor">
+            <button
+              type="button"
+              class="hdr-icon-btn"
+              class:active={moreMenuOpen}
+              onclick={(e) => {
+                e.stopPropagation();
+                const next = !moreMenuOpen;
+                closeHeaderPopovers();
+                if (next) {
+                  positionHeaderPopover(e.currentTarget as HTMLElement, 248);
+                  moreMenuOpen = true;
+                }
+              }}
+              title="Thread options"
+              aria-label="Thread options"
+            >
+              <MoreHorizontal size={16} />
+            </button>
+
+            {#if moreMenuOpen}
+              <div
+                class="more-dropdown"
+                role="menu"
+                tabindex="-1"
+                style:top="{headerPopPos.top}px"
+                style:left="{headerPopPos.left}px"
+                onclick={(e) => e.stopPropagation()}
+                onkeydown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    moreMenuOpen = false;
+                  }
+                }}
+              >
+                <div class="more-sec-lbl">Thread Status</div>
+                <div class="more-status-row">
+                  <button
+                    type="button"
+                    class="status-opt"
+                    class:selected={thread.status === 'active'}
+                    onclick={() => setThreadStatus('active')}
+                  >
+                    <CircleDot size={12} />
+                    <span>Active</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="status-opt"
+                    class:selected={thread.status === 'resolved'}
+                    onclick={() => setThreadStatus('resolved')}
+                  >
+                    <CheckCircle2 size={12} />
+                    <span>Resolved</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="status-opt"
+                    class:selected={thread.status === 'archived'}
+                    onclick={() => setThreadStatus('archived')}
+                  >
+                    <Archive size={12} />
+                    <span>Archived</span>
+                  </button>
+                </div>
+
+                <div class="more-divider"></div>
+
+                <button
+                  type="button"
+                  class="more-item"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    const trigger = e.currentTarget as HTMLElement;
+                    moreMenuOpen = false;
+                    positionHeaderPopover(trigger, 320);
+                    sideThreadsOpen = true;
+                  }}
+                >
+                  <GitBranch size={14} />
+                  <span>Side Threads</span>
+                  {#if store.sideThreads.length > 0}
+                    <span class="more-badge">{store.sideThreads.length}</span>
+                  {/if}
+                </button>
+
+                <button
+                  type="button"
+                  class="more-item"
+                  onclick={() => {
+                    moreMenuOpen = false;
+                    store.openAgentsChat(thread.id);
+                  }}
+                >
+                  <MessagesSquare size={14} />
+                  <span>Agents Chat</span>
+                  {#if isStreaming || workingBots.length > 0}
+                    <TypingDots size={3.5} color="#f59e0b" />
+                  {/if}
+                  {#if agentsChatterCount > 0}
+                    <span class="more-badge">{agentsChatterCount}</span>
+                  {/if}
+                </button>
+
+                {#if store.threadDecisions.length > 0}
+                  <button
+                    type="button"
+                    class="more-item"
+                    onclick={() => {
+                      moreMenuOpen = false;
+                      store.openThreadDecisions(thread.id);
+                    }}
+                  >
+                    {#if openDecisionsCount > 0}
+                      <AlertTriangle size={14} color="#f59e0b" />
+                    {:else}
+                      <CheckCircle2 size={14} color="#22c55e" />
+                    {/if}
+                    <span>Decisions</span>
+                    <span class="more-badge">
+                      {openDecisionsCount > 0 ? `${openDecisionsCount} open` : resolvedDecisionsCount}
+                    </span>
+                  </button>
+                {/if}
+
+                <button
+                  type="button"
+                  class="more-item"
+                  onclick={() => {
+                    moreMenuOpen = false;
+                    void store.openThreadPrGuide(thread.id);
+                  }}
+                >
+                  <GitPullRequest size={14} />
+                  <span>PR Guide</span>
+                </button>
+
+                <button
+                  type="button"
+                  class="more-item"
+                  disabled={store.summarizingThread}
+                  onclick={() => {
+                    moreMenuOpen = false;
+                    void store.summarizeActiveThread();
+                  }}
+                >
+                  {#if store.summarizingThread}
+                    <RefreshCw size={14} class="tp-spin" />
+                    <span>Summarizing…</span>
+                  {:else}
+                    <Sparkles size={14} />
+                    <span>Summarize thread</span>
+                  {/if}
+                </button>
+
+                {#if (thread.projects?.length ?? 0) > 0}
+                  <div class="more-divider"></div>
+                  <div class="more-sec-lbl">Projects</div>
+                  {#each thread.projects ?? [] as proj (proj.id)}
+                    <button
+                      type="button"
+                      class="more-item"
+                      title={proj.path}
+                      onclick={() => {
+                        moreMenuOpen = false;
+                        store.threadInfoOpen = true;
+                      }}
+                    >
+                      <span class="proj-drawer-ico" style:color={proj.color}>
+                        <Folder size={13} />
+                      </span>
+                      <span class="more-proj-name">{proj.name}</span>
+                    </button>
+                  {/each}
+                {/if}
+              </div>
+            {/if}
+          </div>
         </div>
+
+        {#if sideThreadsOpen}
+          <div
+            class="side-threads-popover"
+            role="dialog"
+            tabindex="-1"
+            style:top="{headerPopPos.top}px"
+            style:left="{headerPopPos.left}px"
+            onclick={(e) => e.stopPropagation()}
+            onkeydown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                sideThreadsOpen = false;
+              }
+            }}
+          >
+            <div class="st-pop-head">
+              <span class="st-pop-title">
+                <GitBranch size={13} />
+                <span>Side Threads ({store.sideThreads.length})</span>
+              </span>
+              <button
+                class="st-new-btn"
+                onclick={() => (creatingSideThread = !creatingSideThread)}
+              >
+                <Plus size={12} />
+                <span>New side thread</span>
+              </button>
+            </div>
+
+            {#if creatingSideThread}
+              <div class="st-create-form">
+                <!-- svelte-ignore a11y_autofocus -->
+                <input
+                  class="st-input selectable"
+                  autofocus
+                  placeholder="Side thread title..."
+                  bind:value={newSideTitle}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter') submitNewSideThread();
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      creatingSideThread = false;
+                    }
+                  }}
+                />
+                <input
+                  class="st-input selectable"
+                  placeholder="Goal or topic (optional)"
+                  bind:value={newSideTopic}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter') submitNewSideThread();
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      creatingSideThread = false;
+                    }
+                  }}
+                />
+                <div class="st-form-actions">
+                  <button class="btn-ghost" onclick={() => (creatingSideThread = false)}>Cancel</button>
+                  <button
+                    class="btn-primary"
+                    disabled={!newSideTitle.trim() || creatingSideBusy}
+                    onclick={submitNewSideThread}
+                  >
+                    {creatingSideBusy ? 'Creating…' : 'Create'}
+                  </button>
+                </div>
+              </div>
+            {/if}
+
+            {#if store.sideThreads.length === 0}
+              <div class="st-empty">
+                No side threads yet. Click any long message or start one above.
+              </div>
+            {:else}
+              <div class="st-list">
+                {#each store.sideThreads as st (st.id)}
+                  <button
+                    class="st-row"
+                    class:active={store.activeSideThreadId === st.id}
+                    onclick={() => {
+                      sideThreadsOpen = false;
+                      store.openSideThread(st.id);
+                    }}
+                  >
+                    <div class="st-row-body">
+                      <span class="st-row-title">{st.title}</span>
+                      {#if st.last_message_preview || st.topic}
+                        <span class="st-row-sub">
+                          {stripAcpActivityMarkers(st.last_message_preview || st.topic)}
+                        </span>
+                      {/if}
+                    </div>
+                    {#if store.isThreadStreaming(st.id)}
+                      <TypingDots size={3.5} color="#f59e0b" />
+                    {:else if (st.message_count ?? 0) > 0}
+                      <span class="st-row-count">{st.message_count}</span>
+                    {/if}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
       </header>
 
       {#if thread.workflow}
@@ -971,6 +1112,16 @@
             >
               4. Implement
             </span>
+            <span class="wpb-arrow">→</span>
+            <button
+              type="button"
+              class="wpb-step wpb-step-btn"
+              class:is-active={stage === 'done'}
+              disabled={!implementationReady}
+              onclick={() => store.openThreadPrGuide(thread.id)}
+            >
+              5. PR Guide
+            </button>
           </div>
 
           <div class="wpb-actions">
@@ -986,8 +1137,8 @@
             {/if}
             {#if stage === 'grilling'}
               {#if openDecisionsCount > 0}
-                <button type="button" class="wpb-btn is-warn" onclick={openFirstDecisionCard}>
-                  Start Grill ({openDecisionsCount})
+                <button type="button" class="wpb-btn is-warn" onclick={() => store.openThreadDecisions(thread.id)}>
+                  Open Decisions ({openDecisionsCount})
                 </button>
               {/if}
               <button
@@ -1008,11 +1159,30 @@
                 Approve &amp; Implement
               </button>
             {:else if stage === 'implementing'}
+              <button
+                type="button"
+                class="wpb-btn"
+                onclick={() => store.openThreadPrGuide(thread.id)}
+              >
+                PR Guide
+              </button>
               <span class="wpb-auto-tag">
                 {#if isStreaming || workingBots.length > 0}
                   <TypingDots size={3.5} color="#22c55e" />
                 {/if}
                 <span>Autonomous</span>
+              </span>
+            {:else if stage === 'done'}
+              <button
+                type="button"
+                class="wpb-btn"
+                onclick={() => store.openThreadPrGuide(thread.id)}
+              >
+                PR Guide
+              </button>
+              <span class="wpb-auto-tag">
+                <CheckCircle2 size={12} />
+                <span>Done</span>
               </span>
             {/if}
           </div>
@@ -1104,9 +1274,10 @@
                     timestamp={formatClockTime(msg.created_at)}
                     openDecisionCount={openDecisionsCount}
                     assigning={assigningWorkflowTeam}
+                    streaming={isStreaming}
                     onApplyTeam={handleApplyWorkflowTeam}
                     onStartGrill={openDecisionsCount > 0
-                      ? openFirstDecisionCard
+                      ? () => store.openThreadDecisions(thread.id)
                       : () => store.draftThreadSpec(thread.id)}
                   />
                 </div>
@@ -1137,9 +1308,9 @@
                 <div class="decision-resolved-card">
                   <div class="drc-head">
                     <span class="drc-icon" aria-hidden="true">
-                      <CheckCircle2 size={15} color="#22c55e" />
+                      <CheckCircle2 size={13} />
                     </span>
-                    <span class="drc-label">Spec Approved</span>
+                    <span class="drc-label">Spec approved</span>
                     <span class="drc-title">
                       {msg.metadata.goal || thread.workflow?.goal || 'Implementation started'}
                     </span>
@@ -1156,9 +1327,9 @@
                 <div class="decision-resolved-card">
                   <div class="drc-head">
                     <span class="drc-icon" aria-hidden="true">
-                      <CheckCircle2 size={15} color="#22c55e" />
+                      <CheckCircle2 size={13} />
                     </span>
-                    <span class="drc-label">Decision Resolved</span>
+                    <span class="drc-label">Resolved</span>
                     <span class="drc-title">
                       {msg.metadata.decision_title || msg.metadata.title || 'Decision'}
                     </span>
@@ -1173,9 +1344,86 @@
                         class="drc-btn"
                         onclick={() => openMessageCard(msg)}
                       >
-                        <MessageSquare size={12} />
-                        <span>View card</span>
+                        <span>View decision</span>
+                        <ChevronRight size={12} />
                       </button>
+                    </div>
+                  {/if}
+                </div>
+              </div>
+            {:else if msg.metadata?.kind === 'outcome_card'}
+              <div
+                class="system-card-row"
+                class:msg-highlight={store.highlightMessageId === msg.id}
+                data-msg-id={msg.id}
+              >
+                <div class="outcome-card">
+                  <div class="outcome-head">
+                    <div class="outcome-actor">
+                      <BotAvatar
+                        shape={msg.sender_shape || 'star'}
+                        color={msg.sender_color || '#22c55e'}
+                        size={20}
+                      />
+                      <span class="outcome-sender">{msg.sender_name}</span>
+                      <span class="outcome-badge">
+                        <CheckCircle2 size={11} />
+                        <span>Completed</span>
+                      </span>
+                      {#if msg.metadata?.source_thread_title}
+                        <button
+                          type="button"
+                          class="outcome-source-pill"
+                          onclick={() => {
+                            const meta = msg.metadata;
+                            if (meta?.decision_id) {
+                              void store.openCardFocus({
+                                kind: 'decision',
+                                id: meta.decision_id,
+                                threadId: thread.id,
+                                scope: 'thread',
+                                returnView: 'thread',
+                                navMode: 'actions',
+                                sideThreadId: meta.source_thread_id ?? null
+                              });
+                            } else if (meta?.side_thread_id || meta?.source_thread_id) {
+                              void store.openSideThread(meta.side_thread_id || meta.source_thread_id);
+                            }
+                          }}
+                          title="Open originating sub-chat"
+                        >
+                          <GitBranch size={11} />
+                          <span>From {msg.metadata.source_thread_title}</span>
+                        </button>
+                      {/if}
+                    </div>
+                    <div class="outcome-head-right">
+                      <button
+                        type="button"
+                        class="outcome-copy-btn"
+                        onclick={() =>
+                          store.copyText(stripAcpActivityMarkers(msg.content), 'Outcome copied')}
+                        title="Copy outcome"
+                      >
+                        <Copy size={12} />
+                        <span>Copy</span>
+                      </button>
+                      <span class="outcome-time">{formatClockTime(msg.created_at)}</span>
+                    </div>
+                  </div>
+                  <!-- svelte-ignore a11y_click_events_have_key_events -->
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div class="outcome-body md-content selectable" onclick={handleMarkdownClick}>
+                    {@html renderThreadMarkdown(
+                      stripAcpActivityMarkers(msg.content),
+                      knownBotNames
+                    )}
+                  </div>
+                  {#if (msg.artifacts?.length ?? 0) > 0}
+                    <div class="artifacts-wrap">
+                      {#each msg.artifacts ?? [] as art (art.id)}
+                        <ArtifactCard artifact={art} />
+                      {/each}
                     </div>
                   {/if}
                 </div>
@@ -1200,6 +1448,7 @@
               </div>
             {:else}
               {@const compact = isCompactWithPrev(idx)}
+              {@const isUser = msg.sender_type === 'user'}
               {@const replySource = findReplySource(msg.reply_to_id)}
               {@const badge =
                 msg.sender_type === 'bot'
@@ -1207,7 +1456,8 @@
                   : null}
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div
-                class="slack-row"
+                class="msg-row"
+                class:is-user={isUser}
                 class:compact
                 class:msg-highlight={store.highlightMessageId === msg.id}
                 data-msg-id={msg.id}
@@ -1216,26 +1466,15 @@
                   openMsgMenu(e.clientX, e.clientY, msg);
                 }}
               >
-                <div class="gutter">
-                  {#if !compact}
-                    {#if msg.sender_type === 'user'}
-                      <div class="user-av">{store.settings.user_initials}</div>
-                    {:else}
+                <div class="msg-col" class:is-user={isUser}>
+                  {#if !isUser && !compact}
+                    <div class="speaker-line">
                       <BotAvatar
                         shape={msg.sender_shape || 'hexagon'}
                         color={msg.sender_color || '#4d9bff'}
-                        size={34}
+                        size={20}
                         expression={msg.sender_bot_id && store.happyBotId === msg.sender_bot_id ? 'happy' : 'neutral'}
                       />
-                    {/if}
-                  {:else}
-                    <span class="hover-time">{formatClockTime(msg.created_at)}</span>
-                  {/if}
-                </div>
-
-                <div class="body-col">
-                  {#if !compact}
-                    <div class="speaker-line">
                       <span class="speaker-name">{msg.sender_name}</span>
                       {#if badge}
                         <span class="engine-badge" data-kind={badge.kind}>
@@ -1287,62 +1526,239 @@
                       </div>
                     </div>
                   {:else if msg.metadata?.kind === 'decision_resolved'}
-                    <div class="card-msg-wrap">
-                      <div class="decision-resolved-card">
-                        <div class="drc-head">
-                          <span class="drc-icon" aria-hidden="true">
-                            <CheckCircle2 size={15} color="#22c55e" />
-                          </span>
-                          <span class="drc-label">Decision Resolved</span>
-                          <span class="drc-title">
-                            {msg.metadata.decision_title || msg.metadata.title || 'Decision'}
-                          </span>
-                        </div>
-                        {#if msg.metadata.resolution || msg.content}
-                          <p class="drc-body">{msg.metadata.resolution || msg.content}</p>
-                        {/if}
-                        {#if msg.metadata.decision_id}
-                          <div class="drc-footer">
-                            <button
-                              type="button"
-                              class="drc-btn"
-                              onclick={() => openMessageCard(msg)}
-                            >
-                              <MessageSquare size={12} />
-                              <span>View card</span>
-                            </button>
+                    <div class="bubble-line" class:is-user={isUser}>
+                      <div class="card-msg-wrap">
+                        <div class="decision-resolved-card">
+                          <div class="drc-head">
+                            <span class="drc-icon" aria-hidden="true">
+                              <CheckCircle2 size={13} />
+                            </span>
+                            <span class="drc-label">Resolved</span>
+                            <span class="drc-title">
+                              {msg.metadata.decision_title || msg.metadata.title || 'Decision'}
+                            </span>
                           </div>
-                        {/if}
+                          {#if msg.metadata.resolution || msg.content}
+                            <p class="drc-body">{msg.metadata.resolution || msg.content}</p>
+                          {/if}
+                          {#if msg.metadata.decision_id}
+                            <div class="drc-footer">
+                              <button
+                                type="button"
+                                class="drc-btn"
+                                onclick={() => openMessageCard(msg)}
+                              >
+                                <span>View decision</span>
+                                <ChevronRight size={12} />
+                              </button>
+                            </div>
+                          {/if}
+                        </div>
+                      </div>
+                      <div class="hover-actions">
+                        <button
+                          class="tb-btn"
+                          title="React"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                            openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
+                          }}
+                        >
+                          <Smile size={14} />
+                        </button>
+                        <button
+                          class="tb-btn"
+                          title="Reply"
+                          onclick={() => (store.threadReplyTo = msg)}
+                        >
+                          <Reply size={14} />
+                        </button>
+                        <button
+                          class="tb-btn"
+                          title="More"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                            openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
+                          }}
+                        >
+                          <MoreHorizontal size={14} />
+                        </button>
                       </div>
                     </div>
                   {:else if msg.content && isLargeMessage(msg.content)}
                     {@const expanded = !!expandedMsgIds[msg.id]}
                     {@const openDec = msg.open_decision_count ?? 0}
                     {@const totalDec = msg.decision_count ?? 0}
-                    <div class="card-msg-wrap">
-                      <MessageSummaryCard
-                        content={msg.content}
-                        {expanded}
-                        replyCount={msg.side_thread_reply_count ?? 0}
-                        openDecisionCount={openDec}
-                        resolvedDecisionCount={Math.max(0, totalDec - openDec)}
-                        hasSideThread={Boolean(msg.side_thread_id)}
-                        onOpenSideThread={() => openMessageCard(msg)}
-                        onToggleExpand={() => toggleExpandMsg(msg.id)}
-                      />
-                      {#if expanded}
-                        <!-- svelte-ignore a11y_click_events_have_key_events -->
-                        <!-- svelte-ignore a11y_no_static_element_interactions -->
-                        <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
-                          {@html renderThreadMarkdown(msg.content, knownBotNames)}
-                        </div>
-                      {/if}
+                    <div class="bubble-line" class:is-user={isUser}>
+                      <div class="card-msg-wrap">
+                        <MessageSummaryCard
+                          content={msg.content}
+                          {expanded}
+                          replyCount={msg.side_thread_reply_count ?? 0}
+                          openDecisionCount={openDec}
+                          resolvedDecisionCount={Math.max(0, totalDec - openDec)}
+                          hasSideThread={Boolean(msg.side_thread_id)}
+                          onOpenSideThread={() => openMessageCard(msg)}
+                          onToggleExpand={() => toggleExpandMsg(msg.id)}
+                        />
+                        {#if expanded}
+                          <!-- svelte-ignore a11y_click_events_have_key_events -->
+                          <!-- svelte-ignore a11y_no_static_element_interactions -->
+                          <div
+                            class="bubble selectable expanded-bubble"
+                            class:user-bubble={isUser}
+                            class:bot-bubble={!isUser}
+                            style:background={isUser ? threadSwatch.bubbleBg : undefined}
+                            onclick={handleMarkdownClick}
+                          >
+                            <div class="md-content">
+                              {@html renderThreadMarkdown(msg.content, knownBotNames)}
+                            </div>
+                          </div>
+                        {/if}
+                      </div>
+                      <div class="hover-actions">
+                        <button
+                          class="tb-btn"
+                          title="React"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                            openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
+                          }}
+                        >
+                          <Smile size={14} />
+                        </button>
+                        <button
+                          class="tb-btn"
+                          title="Reply"
+                          onclick={() => (store.threadReplyTo = msg)}
+                        >
+                          <Reply size={14} />
+                        </button>
+                        <button
+                          class="tb-btn"
+                          title="Side thread"
+                          onclick={() => store.openSideThreadForMessage(msg)}
+                        >
+                          <GitBranch size={14} />
+                        </button>
+                        {#if msg.sender_type === 'bot'}
+                          <button
+                            class="tb-btn"
+                            title="Regenerate"
+                            disabled={isStreaming}
+                            onclick={() => store.regenerateThreadMessage(msg.id)}
+                          >
+                            <RefreshCw size={14} />
+                          </button>
+                        {/if}
+                        <button
+                          class="tb-btn"
+                          title="Edit"
+                          onclick={() => startEditMsg(msg)}
+                        >
+                          <Pencil size={14} />
+                        </button>
+                        <button
+                          class="tb-btn"
+                          title="Copy"
+                          onclick={() => store.copyText(msg.content, 'Message copied')}
+                        >
+                          <Copy size={14} />
+                        </button>
+                        <button
+                          class="tb-btn"
+                          title="More"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                            openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
+                          }}
+                        >
+                          <MoreHorizontal size={14} />
+                        </button>
+                      </div>
                     </div>
                   {:else if msg.content}
-                    <!-- svelte-ignore a11y_click_events_have_key_events -->
-                    <!-- svelte-ignore a11y_no_static_element_interactions -->
-                    <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
-                      {@html renderThreadMarkdown(msg.content, knownBotNames)}
+                    <div class="bubble-line" class:is-user={isUser}>
+                      <!-- svelte-ignore a11y_click_events_have_key_events -->
+                      <!-- svelte-ignore a11y_no_static_element_interactions -->
+                      <div
+                        class="bubble selectable"
+                        class:user-bubble={isUser}
+                        class:bot-bubble={!isUser}
+                        style:background={isUser ? threadSwatch.bubbleBg : undefined}
+                        onclick={handleMarkdownClick}
+                      >
+                        <div class="md-content">
+                          {@html renderThreadMarkdown(msg.content, knownBotNames)}
+                        </div>
+                      </div>
+                      <div class="hover-actions">
+                        <button
+                          class="tb-btn"
+                          title="React"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                            openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
+                          }}
+                        >
+                          <Smile size={14} />
+                        </button>
+                        <button
+                          class="tb-btn"
+                          title="Reply"
+                          onclick={() => (store.threadReplyTo = msg)}
+                        >
+                          <Reply size={14} />
+                        </button>
+                        <button
+                          class="tb-btn"
+                          title="Side thread"
+                          onclick={() => store.openSideThreadForMessage(msg)}
+                        >
+                          <GitBranch size={14} />
+                        </button>
+                        {#if msg.sender_type === 'bot'}
+                          <button
+                            class="tb-btn"
+                            title="Regenerate"
+                            disabled={isStreaming}
+                            onclick={() => store.regenerateThreadMessage(msg.id)}
+                          >
+                            <RefreshCw size={14} />
+                          </button>
+                        {/if}
+                        <button
+                          class="tb-btn"
+                          title="Edit"
+                          onclick={() => startEditMsg(msg)}
+                        >
+                          <Pencil size={14} />
+                        </button>
+                        <button
+                          class="tb-btn"
+                          title="Copy"
+                          onclick={() => store.copyText(msg.content, 'Message copied')}
+                        >
+                          <Copy size={14} />
+                        </button>
+                        <button
+                          class="tb-btn"
+                          title="More"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                            openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
+                          }}
+                        >
+                          <MoreHorizontal size={14} />
+                        </button>
+                      </div>
                     </div>
                     {#if msg.side_thread_id}
                       {@const replyCount = msg.side_thread_reply_count ?? 0}
@@ -1364,7 +1780,7 @@
                   {/if}
 
                   {#if msg.attachments.length > 0}
-                    <div class="attachments-wrap">
+                    <div class="attachments-wrap" class:is-user={isUser}>
                       {#each msg.attachments as att (att.id)}
                         {#if att.is_image}
                           <button
@@ -1389,7 +1805,7 @@
                   {/if}
 
                   {#if (msg.artifacts?.length ?? 0) > 0}
-                    <div class="artifacts-wrap">
+                    <div class="artifacts-wrap" class:is-user={isUser}>
                       {#each msg.artifacts ?? [] as art (art.id)}
                         <ArtifactCard artifact={art} />
                       {/each}
@@ -1397,7 +1813,7 @@
                   {/if}
 
                   {#if msg.reactions.length > 0}
-                    <div class="reactions-bar">
+                    <div class="reactions-bar" class:is-user={isUser}>
                       {#each msg.reactions as r}
                         <button
                           class="reaction-pill"
@@ -1412,73 +1828,59 @@
                     </div>
                   {/if}
                 </div>
-
-                <!-- Hover toolbar -->
-                <div class="row-toolbar">
-                  <button
-                    class="tb-btn"
-                    title="React"
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                      openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
-                    }}
-                  >
-                    <Smile size={14} />
-                  </button>
-                  <button
-                    class="tb-btn"
-                    title="Reply"
-                    onclick={() => (store.threadReplyTo = msg)}
-                  >
-                    <Reply size={14} />
-                  </button>
-                  <button
-                    class="tb-btn"
-                    title="Side thread"
-                    onclick={() => store.openSideThreadForMessage(msg)}
-                  >
-                    <GitBranch size={14} />
-                  </button>
-                  {#if msg.sender_type === 'bot'}
-                    <button
-                      class="tb-btn"
-                      title="Regenerate"
-                      disabled={isStreaming}
-                      onclick={() => store.regenerateThreadMessage(msg.id)}
-                    >
-                      <RefreshCw size={14} />
-                    </button>
-                  {/if}
-                  <button
-                    class="tb-btn"
-                    title="Edit"
-                    onclick={() => startEditMsg(msg)}
-                  >
-                    <Pencil size={14} />
-                  </button>
-                  <button
-                    class="tb-btn"
-                    title="Copy"
-                    onclick={() => store.copyText(msg.content, 'Message copied')}
-                  >
-                    <Copy size={14} />
-                  </button>
-                  <button
-                    class="tb-btn"
-                    title="More"
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                      openMsgMenu(rect.left - 160, rect.bottom + 6, msg);
-                    }}
-                  >
-                    <MoreHorizontal size={14} />
-                  </button>
-                </div>
               </div>
             {/if}
           {/each}
+
+          {#if openDecisionsCount > 0}
+            <div class="system-card-row">
+              <button
+                type="button"
+                class="blocker-callout"
+                onclick={() => store.openThreadDecisions(thread.id)}
+              >
+                <div class="bc-left">
+                  <span class="bc-badge">
+                    <span class="dec-hdr-dot" aria-hidden="true"></span>
+                    <span>
+                      {openDecisionsCount}
+                      open {openDecisionsCount === 1 ? 'decision' : 'decisions'}
+                    </span>
+                  </span>
+                  <span class="bc-preview">
+                    {openDecisions
+                      .slice(0, 2)
+                      .map((d) => d.title)
+                      .join(' · ')}{openDecisionsCount > 2 ? ` · +${openDecisionsCount - 2} more` : ''}
+                  </span>
+                </div>
+                <span class="bc-cta">
+                  <span>Review</span>
+                  <ChevronRight size={13} />
+                </span>
+              </button>
+            </div>
+          {:else if thread.workflow?.stage === 'done'}
+            <div class="system-card-row">
+              <button
+                type="button"
+                class="blocker-callout"
+                onclick={() => store.openThreadPrGuide(thread.id)}
+              >
+                <div class="bc-left">
+                  <span class="bc-badge">
+                    <span class="pr-ready-dot" aria-hidden="true"></span>
+                    <span>Implementation done</span>
+                  </span>
+                  <span class="bc-preview">Review functionality added in PR Guide</span>
+                </div>
+                <span class="bc-cta">
+                  <span>Open PR Guide</span>
+                  <ChevronRight size={13} />
+                </span>
+              </button>
+            </div>
+          {/if}
 
           {#if isStreaming || workingBots.length > 0}
             <div
@@ -1652,7 +2054,23 @@
           <div class="info-section">
             <div class="info-label-row">
               <span class="info-label">Projects ({thread.projects?.length ?? 0})</span>
-              <button class="edit-link" onclick={() => store.openCreateProject()}>New</button>
+              <div class="info-label-actions">
+                <button
+                  type="button"
+                  class="edit-link"
+                  onclick={() =>
+                    store.openThreadPrGuide(
+                      thread.id,
+                      thread.projects?.[0]?.path ?? thread.acp_working_dir ?? null
+                    )}
+                  title="Open PR Guide for this project"
+                >
+                  PR Guide
+                </button>
+                <button type="button" class="edit-link" onclick={() => store.openCreateProject()}>
+                  New
+                </button>
+              </div>
             </div>
             {#if (thread.projects?.length ?? 0) > 0}
               <div class="drawer-roster">
@@ -2009,42 +2427,41 @@
   }
 
   .thread-header {
-    min-height: 58px;
-    padding: 10px 16px 10px 20px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-    background: rgba(18, 18, 18, 0.94);
+    height: 56px;
+    padding: 10px 14px 10px 16px;
+    background: linear-gradient(to bottom, var(--bg-chat) 65%, transparent 100%);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
+    flex-wrap: nowrap;
+    gap: 10px;
     flex-shrink: 0;
     -webkit-app-region: drag;
   }
 
   .header-left {
-    flex: 1;
-    min-width: 0;
+    flex: 1 1 0;
+    min-width: 110px;
     overflow: hidden;
     display: flex;
-    flex-direction: column;
-    gap: 2px;
+    align-items: center;
     -webkit-app-region: no-drag;
   }
 
   .slug-row {
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     min-width: 0;
     overflow: hidden;
   }
 
   .hash-badge {
-    width: 24px;
-    height: 24px;
-    border-radius: 7px;
-    background: rgba(255, 255, 255, 0.06);
-    color: #d4d4d8;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-primary);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -2053,7 +2470,7 @@
 
   .thread-slug {
     margin: 0;
-    font-size: 15px;
+    font-size: 14px;
     font-weight: 600;
     color: var(--text-strong);
     min-width: 0;
@@ -2068,7 +2485,7 @@
   }
 
   .thread-title {
-    font-size: 13.5px;
+    font-size: 13px;
     color: var(--text-secondary);
     min-width: 0;
     white-space: nowrap;
@@ -2076,52 +2493,31 @@
     text-overflow: ellipsis;
   }
 
-  .thread-topic-line {
-    margin: 0;
-    font-size: 12px;
-    color: var(--text-muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    padding-left: 30px;
-  }
-
   .header-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    justify-content: flex-end;
+    flex-wrap: nowrap;
+    gap: 6px;
     flex-shrink: 0;
     -webkit-app-region: no-drag;
   }
 
-  .status-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 30px;
-    padding: 0 11px;
-    border-radius: 999px;
-    font-size: 12px;
-    font-weight: 500;
-    white-space: nowrap;
-    flex-shrink: 0;
-    background: rgba(52, 199, 89, 0.12);
-    border: 1px solid rgba(52, 199, 89, 0.28);
-    color: #5ce07f;
-    transition: background 0.12s ease;
+  :global(.tp-spin) {
+    animation: tp-spin-anim 0.85s linear infinite;
   }
 
-  .status-pill:hover {
-    background: rgba(52, 199, 89, 0.2);
+  @keyframes tp-spin-anim {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
   }
 
-  .status-pill.resolved {
-    background: rgba(255, 255, 255, 0.06);
-    border-color: rgba(255, 255, 255, 0.12);
-    color: var(--text-secondary);
-  }
-
-  .part-anchor {
+  .part-anchor,
+  .more-anchor {
     position: relative;
   }
 
@@ -2129,18 +2525,22 @@
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    height: 30px;
-    padding: 0 10px 0 6px;
+    height: 36px;
+    padding: 0 11px 0 7px;
     border-radius: 999px;
-    background: #1f1f22;
-    border: 1px solid rgba(255, 255, 255, 0.09);
+    background: rgba(31, 31, 33, 0.88);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     color: var(--text-primary);
     font-size: 12.5px;
     font-weight: 500;
+    flex-shrink: 0;
+    transition: background 0.14s ease, border-color 0.14s ease;
   }
 
   .participants-btn:hover {
-    background: #29292d;
+    background: rgba(42, 42, 45, 0.94);
+    border-color: rgba(255, 255, 255, 0.14);
   }
 
   .avatar-stack {
@@ -2163,16 +2563,17 @@
   }
 
   .participants-popover {
-    position: absolute;
-    top: 38px;
-    right: 0;
+    position: fixed;
     width: 270px;
+    max-width: calc(100vw - 16px);
+    max-height: min(440px, calc(100vh - 80px));
+    overflow-y: auto;
     background: #1d1d20;
     border: 1px solid rgba(255, 255, 255, 0.11);
     border-radius: 14px;
     padding: 10px;
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65);
-    z-index: 60;
+    z-index: 95;
     animation: fade-in 0.1s ease-out;
   }
 
@@ -2290,20 +2691,24 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 30px;
-    padding: 0 11px;
+    height: 36px;
+    padding: 0 12px;
     border-radius: 999px;
-    background: #1f1f22;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    color: #e4e4e7;
+    background: rgba(31, 31, 33, 0.88);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--text-primary);
     font-size: 12.5px;
     font-weight: 500;
-    transition: background 0.12s ease;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
   }
 
   .hdr-btn:hover:not(:disabled) {
-    background: #2b2b2f;
-    color: #ffffff;
+    background: rgba(42, 42, 45, 0.94);
+    border-color: rgba(255, 255, 255, 0.14);
+    color: var(--text-strong);
   }
 
   .hdr-btn:disabled {
@@ -2312,31 +2717,59 @@
   }
 
   .hdr-icon-btn {
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: rgba(31, 31, 33, 0.88);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     color: var(--text-secondary);
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
   }
 
   .hdr-icon-btn:hover,
   .hdr-icon-btn.active {
-    background: rgba(255, 255, 255, 0.09);
-    color: #ffffff;
+    background: rgba(42, 42, 45, 0.94);
+    border-color: rgba(255, 255, 255, 0.14);
+    color: var(--text-strong);
+  }
+
+  :global(:root[data-theme='light']) .slug-row-btn,
+  :global(:root[data-theme='light']) .participants-btn,
+  :global(:root[data-theme='light']) .hdr-btn,
+  :global(:root[data-theme='light']) .hdr-icon-btn {
+    background: rgba(255, 255, 255, 0.88);
+    border-color: rgba(15, 23, 42, 0.1);
+    color: var(--text-primary);
+  }
+
+  :global(:root[data-theme='light']) .slug-row-btn:hover,
+  :global(:root[data-theme='light']) .participants-btn:hover,
+  :global(:root[data-theme='light']) .hdr-btn:hover:not(:disabled),
+  :global(:root[data-theme='light']) .hdr-icon-btn:hover,
+  :global(:root[data-theme='light']) .hdr-icon-btn.active {
+    background: rgba(244, 245, 247, 0.96);
+    border-color: rgba(15, 23, 42, 0.18);
+    color: var(--text-strong);
+  }
+
+  :global(:root[data-theme='light']) .hash-badge {
+    background: rgba(15, 23, 42, 0.07);
   }
 
   .thread-scroll {
     flex: 1;
     overflow-y: auto;
-    padding: 16px 0 16px;
+    padding: 14px 20px 14px;
   }
 
   .thread-stream {
-    max-width: 880px;
+    max-width: 780px;
     margin: 0 auto;
-    padding: 0 20px;
     display: flex;
     flex-direction: column;
   }
@@ -2376,30 +2809,14 @@
   }
 
   .day-divider {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    margin: 14px 0 10px;
-    position: relative;
-  }
-
-  .day-divider::before {
-    content: '';
-    position: absolute;
-    left: 0;
-    right: 0;
-    height: 1px;
-    background: rgba(255, 255, 255, 0.06);
+    text-align: center;
+    margin: 14px 0 14px;
   }
 
   .day-divider span {
-    position: relative;
-    background: var(--bg-chat);
-    padding: 2px 12px;
-    border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-secondary);
+    font-weight: 400;
   }
 
   .system-row {
@@ -2417,74 +2834,51 @@
     border-radius: 999px;
   }
 
-  .slack-row {
+  .msg-row {
     display: flex;
+    justify-content: flex-start;
+    margin-bottom: 10px;
+    border-radius: 14px;
+    transition: background 0.3s ease, box-shadow 0.3s ease;
+  }
+
+  .msg-row.compact {
+    margin-top: -4px;
+  }
+
+  .msg-row.is-user {
+    justify-content: flex-end;
+  }
+
+  .msg-row.msg-highlight {
+    background: rgba(24, 132, 252, 0.14);
+    box-shadow: 0 0 0 2px rgba(24, 132, 252, 0.4);
+    padding: 4px 6px;
+    margin: -4px -6px 6px;
+  }
+
+  .msg-col {
+    display: flex;
+    flex-direction: column;
     align-items: flex-start;
-    gap: 12px;
-    padding: 7px 10px;
-    border-radius: 10px;
-    position: relative;
-    transition: background 0.08s ease;
-  }
-
-  .slack-row.compact {
-    padding-top: 2px;
-    padding-bottom: 2px;
-  }
-
-  .slack-row:hover {
-    background: rgba(255, 255, 255, 0.032);
-  }
-
-  .gutter {
-    width: 38px;
-    flex-shrink: 0;
-    display: flex;
-    justify-content: center;
-    padding-top: 2px;
-  }
-
-  .user-av {
-    width: 34px;
-    height: 34px;
-    border-radius: 10px;
-    background: #232328;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: #e4e4e7;
-    font-size: 12.5px;
-    font-weight: 600;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .hover-time {
-    font-size: 10px;
-    color: var(--text-muted);
-    opacity: 0;
-    padding-top: 4px;
-    white-space: nowrap;
-  }
-
-  .slack-row:hover .hover-time {
-    opacity: 1;
-  }
-
-  .body-col {
-    flex: 1;
+    max-width: 82%;
     min-width: 0;
+  }
+
+  .msg-col.is-user {
+    align-items: flex-end;
   }
 
   .speaker-line {
     display: flex;
     align-items: center;
     gap: 7px;
-    margin-bottom: 2px;
+    margin: 0 0 5px 4px;
     flex-wrap: wrap;
   }
 
   .speaker-name {
-    font-size: 14px;
+    font-size: 12.5px;
     font-weight: 600;
     color: var(--text-strong);
   }
@@ -2505,8 +2899,65 @@
   }
 
   .msg-time {
-    font-size: 11.5px;
+    font-size: 11px;
     color: var(--text-muted);
+  }
+
+  .bubble-line {
+    position: relative;
+    display: flex;
+    align-items: center;
+    max-width: 100%;
+  }
+
+  .bubble-line.is-user {
+    flex-direction: row-reverse;
+  }
+
+  .bubble {
+    padding: 11px 16px;
+    border-radius: 18px;
+    font-size: 14.5px;
+    line-height: 1.48;
+    overflow-wrap: break-word;
+    word-break: normal;
+    max-width: 100%;
+  }
+
+  .bot-bubble {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .user-bubble {
+    color: #ffffff;
+    border-radius: 20px;
+    padding: 9px 15px;
+  }
+
+  .user-bubble :global(.md-content) {
+    color: #ffffff;
+  }
+
+  .user-bubble :global(.md-content a) {
+    color: #ffffff;
+    text-decoration: underline;
+  }
+
+  .user-bubble :global(.md-content code) {
+    background: rgba(0, 0, 0, 0.22);
+    color: #ffffff;
+  }
+
+  .user-bubble :global(.md-content .mention-pill) {
+    background: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.34);
+    color: #ffffff;
+  }
+
+  .expanded-bubble {
+    margin-top: 8px;
   }
 
   .reply-quote {
@@ -2516,14 +2967,15 @@
     font-size: 12px;
     color: var(--text-secondary);
     margin-bottom: 4px;
-    max-width: 520px;
+    padding: 3px 8px;
+    max-width: 360px;
   }
 
   .rq-bar {
     width: 2px;
-    height: 13px;
+    height: 14px;
     border-radius: 2px;
-    background: rgba(255, 255, 255, 0.26);
+    background: rgba(255, 255, 255, 0.25);
     flex-shrink: 0;
   }
 
@@ -2539,63 +2991,71 @@
     text-overflow: ellipsis;
   }
 
-  .msg-text {
-    font-size: 14.2px;
-    line-height: 1.5;
-    color: #eaeaea;
-    word-break: break-word;
-  }
-
   .attachments-wrap {
     margin-top: 8px;
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
     gap: 8px;
   }
 
+  .attachments-wrap.is-user {
+    align-items: flex-end;
+  }
+
   .img-card {
-    border-radius: 12px;
+    border-radius: 14px;
     overflow: hidden;
-    max-width: 320px;
+    max-width: 340px;
     border: 1px solid rgba(255, 255, 255, 0.08);
+    display: block;
+    transition: transform 0.15s ease;
+  }
+
+  .img-card:hover {
+    transform: scale(1.01);
   }
 
   .img-card img {
     display: block;
-    max-height: 220px;
-    width: auto;
+    width: 100%;
+    height: auto;
+    max-height: 240px;
     object-fit: cover;
   }
 
   .file-card {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    padding: 7px 11px;
-    border-radius: 10px;
-    background: #1f1f22;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 12px;
+    background: #1f1f21;
     border: 1px solid rgba(255, 255, 255, 0.08);
     color: var(--text-primary);
     text-decoration: none;
-    font-size: 12.5px;
+    font-size: 13px;
   }
 
   .reactions-bar {
     display: flex;
     flex-wrap: wrap;
-    gap: 5px;
+    gap: 6px;
     margin-top: 6px;
+  }
+
+  .reactions-bar.is-user {
+    justify-content: flex-end;
   }
 
   .reaction-pill {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 2px 8px;
+    padding: 3px 8px;
     border-radius: 999px;
-    background: #222226;
+    background: #232325;
     border: 1px solid rgba(255, 255, 255, 0.09);
-    font-size: 12.5px;
+    font-size: 13px;
   }
 
   .reaction-pill:hover {
@@ -2603,36 +3063,50 @@
   }
 
   .r-count {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-secondary);
   }
 
-  .row-toolbar {
+  .hover-actions {
     position: absolute;
-    top: -10px;
-    right: 10px;
+    top: -14px;
+    right: 8px;
     display: flex;
     align-items: center;
     gap: 2px;
-    padding: 2px;
-    border-radius: 9px;
-    background: #1f1f22;
+    padding: 2px 5px;
+    border-radius: 999px;
+    background: rgba(29, 29, 31, 0.95);
+    backdrop-filter: blur(12px);
     border: 1px solid rgba(255, 255, 255, 0.1);
     box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
     opacity: 0;
     pointer-events: none;
-    transition: opacity 0.1s ease;
+    transition: opacity 0.12s ease;
+    z-index: 12;
   }
 
-  .slack-row:hover .row-toolbar {
+  .bubble-line.is-user .hover-actions {
+    right: auto;
+    left: 8px;
+  }
+
+  :global(:root[data-theme='light']) .hover-actions {
+    background: rgba(255, 255, 255, 0.96);
+    border-color: rgba(15, 23, 42, 0.12);
+    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.12);
+  }
+
+  .msg-row:hover .hover-actions,
+  .bubble-line:focus-within .hover-actions {
     opacity: 1;
     pointer-events: auto;
   }
 
   .tb-btn {
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
     color: var(--text-secondary);
     display: flex;
     align-items: center;
@@ -2640,26 +3114,26 @@
   }
 
   .tb-btn:hover {
-    background: rgba(255, 255, 255, 0.09);
-    color: #ffffff;
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
   }
 
   /* Thread Info Right Drawer */
   .info-drawer {
-    width: 304px;
-    min-width: 304px;
+    width: 312px;
+    min-width: 312px;
     height: 100%;
-    background: #111113;
-    border-left: 1px solid rgba(255, 255, 255, 0.07);
+    background: var(--bg-chat);
+    border-left: 1px solid var(--border-sidebar);
     display: flex;
     flex-direction: column;
     animation: fade-in 0.12s ease-out;
   }
 
   .drawer-head {
-    height: 58px;
+    height: 56px;
     padding: 0 14px 0 18px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    border-bottom: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -2672,18 +3146,21 @@
   }
 
   .drawer-close {
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
     display: flex;
     align-items: center;
     justify-content: center;
+    transition: background 0.12s ease, color 0.12s ease;
   }
 
   .drawer-close:hover {
-    background: rgba(255, 255, 255, 0.08);
-    color: #fff;
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
   }
 
   .drawer-body {
@@ -2705,6 +3182,12 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+  }
+
+  .info-label-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
   }
 
   .info-label {
@@ -2823,55 +3306,108 @@
     color: #7cc0ff;
   }
 
-  .status-anchor {
-    position: relative;
-  }
-
-  .status-pill.archived {
-    background: rgba(255, 255, 255, 0.06);
-    border-color: rgba(255, 255, 255, 0.12);
-    color: var(--text-muted);
-  }
-
-  .status-dropdown {
-    position: absolute;
-    top: 36px;
-    right: 0;
-    width: 152px;
-    background: #1d1d20;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 12px;
-    padding: 5px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-    z-index: 60;
+  .more-dropdown {
+    position: fixed;
+    width: 248px;
+    max-width: calc(100vw - 16px);
+    max-height: min(460px, calc(100vh - 80px));
+    overflow-y: auto;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
+    border-radius: 14px;
+    padding: 6px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
+    z-index: 95;
     animation: fade-in 0.1s ease-out;
   }
 
-  .status-opt {
+  .more-sec-lbl {
+    font-size: 10.5px;
+    font-weight: 650;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    padding: 5px 8px 4px;
+  }
+
+  .more-status-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 4px;
+    padding: 2px 4px 4px;
+  }
+
+  .more-divider {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 5px 4px;
+  }
+
+  .more-item {
     width: 100%;
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 7px 9px;
-    border-radius: 8px;
-    font-size: 12.5px;
+    gap: 9px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    font-size: 13px;
     color: var(--text-primary);
     text-align: left;
+    transition: background 0.1s ease;
+  }
+
+  .more-item:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+  }
+
+  .more-item:disabled {
+    opacity: 0.55;
+    cursor: wait;
+  }
+
+  .more-badge {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .more-proj-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .status-opt {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 6px 4px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    transition: background 0.1s ease, color 0.1s ease;
   }
 
   .status-opt:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
   }
 
   .status-opt.selected {
-    background: rgba(24, 132, 252, 0.18);
-    color: #7cc0ff;
-    font-weight: 500;
-  }
-
-  .slack-row.msg-highlight {
-    background: rgba(24, 132, 252, 0.14);
-    box-shadow: 0 0 0 2px rgba(24, 132, 252, 0.4);
+    background: var(--accent-soft);
+    color: var(--accent-color);
+    font-weight: 600;
   }
 
   .inline-edit-box {
@@ -3118,18 +3654,22 @@
 
   /* Side Threads Header & Popover */
   .slug-row-btn {
-    background: transparent;
-    border: none;
-    padding: 2px 6px 2px 0;
-    border-radius: 8px;
+    height: 36px;
+    padding: 0 12px 0 8px;
+    border-radius: 999px;
+    background: rgba(31, 31, 33, 0.88);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     cursor: pointer;
     text-align: left;
+    width: fit-content;
     max-width: 100%;
-    transition: background 0.12s ease;
+    transition: background 0.14s ease, border-color 0.14s ease;
   }
 
   .slug-row-btn:hover {
-    background: var(--bg-surface);
+    background: rgba(42, 42, 45, 0.94);
+    border-color: rgba(255, 255, 255, 0.14);
   }
 
   .slug-row-btn :global(.slug-caret) {
@@ -3138,41 +3678,18 @@
     opacity: 0.7;
   }
 
-  .side-threads-anchor {
-    position: relative;
-  }
-
-  .side-threads-btn.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent-color);
-  }
-
-  .st-count-badge {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 17px;
-    height: 17px;
-    padding: 0 5px;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent-color);
-    font-size: 11px;
-    font-weight: 600;
-  }
-
   .side-threads-popover {
-    position: absolute;
-    top: calc(100% + 8px);
-    right: 0;
+    position: fixed;
     width: 320px;
+    max-width: calc(100vw - 16px);
+    max-height: min(460px, calc(100vh - 80px));
+    overflow-y: auto;
     background: var(--bg-surface);
     border: 1px solid var(--border-medium);
     border-radius: 14px;
     padding: 10px;
     box-shadow: 0 18px 46px rgba(0, 0, 0, 0.32);
-    z-index: 90;
+    z-index: 95;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -3337,13 +3854,13 @@
     border-color: rgba(16, 185, 129, 0.45);
   }
 
-  /* Decisions & Agents Header Pills */
-  .decisions-hdr-pill.has-open {
-    border-color: rgba(245, 158, 11, 0.35);
-  }
-
-  .decisions-hdr-pill.all-done {
-    border-color: rgba(34, 197, 94, 0.35);
+  /* Decisions Header Dot & Inline Notice */
+  .dec-hdr-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #d99b26;
+    flex-shrink: 0;
   }
 
   .dec-pill-count {
@@ -3354,31 +3871,7 @@
     height: 17px;
     padding: 0 5px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
-    color: var(--text-strong);
-    font-size: 11px;
-    font-weight: 600;
-  }
-
-  .agents-hdr-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .agents-hdr-pill.is-working {
-    border-color: rgba(245, 158, 11, 0.34);
-  }
-
-  .ahp-count {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 17px;
-    height: 17px;
-    padding: 0 5px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--bg-surface-hover);
     color: var(--text-strong);
     font-size: 11px;
     font-weight: 600;
@@ -3389,26 +3882,24 @@
   }
 
   .system-card-row {
-    padding: 6px 0;
-    border-radius: 12px;
+    padding: 4px 0;
   }
 
-  /* Decision Resolved Green-Tick Card */
+  /* Flat Inline Resolved Decision Note */
   .decision-resolved-card {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 11px 13px;
-    border-radius: 12px;
-    background: rgba(34, 197, 94, 0.08);
-    border: 1px solid rgba(34, 197, 94, 0.3);
+    gap: 4px;
+    padding: 6px 2px 6px 12px;
+    border-left: 2px solid var(--border-medium);
+    background: transparent;
     color: var(--text-primary);
   }
 
   .drc-head {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     flex-wrap: wrap;
   }
 
@@ -3416,15 +3907,14 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    color: var(--text-muted);
     flex-shrink: 0;
   }
 
   .drc-label {
-    font-size: 11px;
-    font-weight: 600;
-    color: #22c55e;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-muted);
   }
 
   .drc-title {
@@ -3437,35 +3927,32 @@
     margin: 0;
     font-size: 13px;
     line-height: 1.46;
-    color: var(--text-primary);
+    color: var(--text-secondary);
   }
 
   .drc-footer {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding-top: 6px;
-    border-top: 1px solid rgba(34, 197, 94, 0.2);
+    padding-top: 2px;
   }
 
   .drc-btn {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 4px 9px;
-    border-radius: 7px;
-    border: 1px solid rgba(34, 197, 94, 0.35);
-    background: rgba(34, 197, 94, 0.12);
-    color: #22c55e;
+    gap: 3px;
+    padding: 2px 0;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
     cursor: pointer;
-    transition: background-color 0.14s ease, border-color 0.14s ease;
+    transition: color 0.14s ease;
   }
 
   .drc-btn:hover {
-    background: rgba(34, 197, 94, 0.2);
-    border-color: #22c55e;
+    color: var(--text-strong);
   }
 
   /* Short Message Side Thread Pill */
@@ -3491,15 +3978,17 @@
   }
 
   .live-typing-row {
-    display: flex;
+    display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 12px;
+    padding: 8px 14px;
     margin-top: 4px;
-    border-radius: 10px;
+    width: fit-content;
+    max-width: 100%;
+    border-radius: 18px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    font-size: 12.5px;
+    border: 1px solid rgba(255, 255, 255, 0.05);
+    font-size: 13px;
     color: var(--text-secondary);
   }
 
@@ -3624,30 +4113,6 @@
     }
   }
 
-  .project-hdr-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 26px;
-    padding: 0 9px;
-    border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-primary);
-    font-size: 11.5px;
-    font-weight: 500;
-    max-width: 150px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .project-hdr-pill:hover {
-    background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
-  }
-
-  .project-hdr-ico,
   .proj-drawer-ico {
     display: inline-flex;
     align-items: center;
@@ -3673,6 +4138,11 @@
     flex-direction: column;
     gap: 6px;
     margin-top: 6px;
+    align-items: flex-start;
+  }
+
+  .artifacts-wrap.is-user {
+    align-items: flex-end;
   }
 
   .artifact-drawer-row {
@@ -3792,5 +4262,200 @@
     color: #22c55e;
     background: rgba(34, 197, 94, 0.12);
     border: 1px solid rgba(34, 197, 94, 0.28);
+  }
+
+  .outcome-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 16px;
+    border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid rgba(34, 197, 94, 0.34);
+    border-left: 3px solid #22c55e;
+    color: var(--text-primary);
+  }
+
+  .outcome-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .outcome-actor,
+  .outcome-head-right {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .outcome-sender {
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--text-strong);
+  }
+
+  .outcome-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #22c55e;
+    background: rgba(34, 197, 94, 0.12);
+    border: 1px solid rgba(34, 197, 94, 0.28);
+  }
+
+  .outcome-source-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #34d399;
+    background: rgba(16, 185, 129, 0.12);
+    border: 1px solid rgba(16, 185, 129, 0.3);
+    max-width: 240px;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .outcome-source-pill span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .outcome-source-pill:hover {
+    background: rgba(16, 185, 129, 0.22);
+    border-color: rgba(16, 185, 129, 0.45);
+  }
+
+  :global(:root[data-theme="light"]) .outcome-source-pill {
+    color: #047857;
+  }
+
+  .outcome-copy-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-composer);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .outcome-copy-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .outcome-time {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .outcome-body {
+    font-size: 13.5px;
+    line-height: 1.52;
+    color: var(--text-primary);
+  }
+
+  .blocker-callout {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 10px;
+    border-radius: 10px;
+    background: transparent;
+    border: none;
+    border-top: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 0.14s ease;
+  }
+
+  .blocker-callout:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .bc-left {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .bc-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    white-space: nowrap;
+  }
+
+  .bc-preview {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .bc-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    flex-shrink: 0;
+    transition: color 0.14s ease;
+  }
+
+  .blocker-callout:hover .bc-cta {
+    color: var(--text-strong);
+  }
+
+  .wpb-step-btn {
+    padding: 0;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    transition: color 0.12s ease;
+  }
+
+  .wpb-step-btn:hover:not(:disabled) {
+    color: var(--text-strong);
+  }
+
+  .wpb-step-btn:disabled {
+    cursor: default;
+  }
+
+  .pr-ready-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-strong);
+    flex-shrink: 0;
   }
 </style>

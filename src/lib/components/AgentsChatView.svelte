@@ -162,8 +162,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 12px 22px;
-    border-bottom: 1px solid var(--border-subtle);
+    padding: 14px 22px 10px;
     flex-shrink: 0;
     flex-wrap: wrap;
   }
@@ -171,28 +170,43 @@
   .ac-hdr-left {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
+    flex-wrap: wrap;
   }
 
   .back-btn {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 5px 11px;
-    border-radius: 9px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
+    height: 34px;
+    padding: 0 13px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(31, 31, 33, 0.88);
+    backdrop-filter: blur(14px);
     color: var(--text-strong);
-    font-size: 12.5px;
-    font-weight: 600;
+    font-size: 13px;
+    font-weight: 500;
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+
+  .back-btn:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
   }
 
   .hdr-title-strong {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 14px;
-    font-weight: 650;
+    height: 34px;
+    padding: 0 13px;
+    border-radius: 999px;
+    background: rgba(31, 31, 33, 0.88);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    font-size: 13.5px;
+    font-weight: 600;
     color: var(--text-strong);
   }
 
@@ -206,27 +220,37 @@
   .ap-filter-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 4px 10px;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
     border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    background: rgba(31, 31, 33, 0.88);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     color: var(--text-secondary);
-    font-size: 12px;
-    font-weight: 600;
+    font-size: 12.5px;
+    font-weight: 500;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .ap-filter-pill:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
   }
 
   .ap-filter-pill.active {
-    background: rgba(24, 132, 252, 0.16);
-    border-color: rgba(24, 132, 252, 0.35);
-    color: #8cc4ff;
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
+    font-weight: 600;
   }
 
   .ac-scroll {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 20px 24px 28px;
+    padding: 12px 24px 32px;
   }
 
   .ac-stream {
@@ -239,19 +263,23 @@
 
   .ac-empty {
     text-align: center;
-    padding: 40px 20px;
+    margin-top: 24px;
+    padding: 40px 24px;
+    border-radius: 18px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     font-size: 13px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .ap-msg {
-    padding: 13px 15px;
-    border-radius: 12px;
+    padding: 15px 18px;
+    border-radius: 18px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
   }
 
   .ap-msg-head {
@@ -264,33 +292,34 @@
   .ap-trail {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     flex-wrap: wrap;
   }
 
   .ap-name {
-    font-size: 12.5px;
-    font-weight: 650;
+    font-size: 13px;
+    font-weight: 600;
     color: var(--text-strong);
   }
 
   .ap-time {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted);
   }
 
   .ap-tag {
     align-self: flex-start;
-    padding: 2px 8px;
-    border-radius: 6px;
-    background: rgba(255, 255, 255, 0.06);
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 600;
   }
 
   .ap-body {
-    font-size: 13px;
+    font-size: 13.5px;
     line-height: 1.5;
     color: var(--text-primary);
   }
@@ -299,11 +328,11 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 10px 14px;
-    border-radius: 10px;
+    padding: 12px 16px;
+    border-radius: 18px;
     background: var(--bg-surface);
-    border: 1px solid rgba(245, 158, 11, 0.28);
-    font-size: 12.5px;
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    font-size: 13px;
     font-weight: 600;
     color: var(--text-strong);
   }
@@ -311,6 +340,19 @@
   .ap-live-act {
     font-weight: 400;
     color: var(--text-secondary);
-    font-size: 12px;
+    font-size: 12.5px;
+  }
+
+  :global(:root[data-theme="light"]) .back-btn,
+  :global(:root[data-theme="light"]) .hdr-title-strong,
+  :global(:root[data-theme="light"]) .ap-filter-pill {
+    background: rgba(244, 244, 245, 0.92);
+    border-color: rgba(0, 0, 0, 0.09);
+  }
+
+  :global(:root[data-theme="light"]) .ap-filter-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
   }
 </style>

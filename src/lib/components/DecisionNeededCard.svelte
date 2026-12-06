@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CircleDot, CheckCircle2, MessageSquare, ArrowRight, Check, X } from 'lucide-svelte';
+  import { MessageSquare, ArrowRight, Check, X } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import type { ThreadDecision } from '../types';
 
@@ -70,17 +70,15 @@
 {#snippet decisionCardContent()}
   <div class="decision-head">
     <div class="head-left">
-      {#if isResolved}
-        <span class="state-badge is-resolved">
-          <CheckCircle2 size={12} />
-          <span>Resolved</span>
-        </span>
-      {:else}
-        <span class="state-badge is-open">
-          <CircleDot size={12} />
-          <span>Decision needed</span>
-        </span>
-      {/if}
+      <span class="status-inline">
+        {#if isResolved}
+          <Check size={12} class="status-check" />
+          <span class="status-text">Resolved</span>
+        {:else}
+          <span class="status-dot" aria-hidden="true"></span>
+          <span class="status-text">Decision</span>
+        {/if}
+      </span>
 
       {#if senderName}
         <span class="raised-by">
@@ -120,7 +118,7 @@
         </span>
       </span>
       <span class="dcb-open">
-        <span>{isResolved ? 'View card' : 'Review'}</span>
+        <span>{isResolved ? 'View' : 'Review'}</span>
         <ArrowRight size={12} />
       </span>
     </div>
@@ -183,7 +181,7 @@
           class="resolve-toggle-btn"
           onclick={() => (resolvingOpen = true)}
         >
-          <CheckCircle2 size={12} />
+          <Check size={12} />
           <span>Resolve</span>
         </button>
       {/if}
@@ -210,19 +208,15 @@
   .decision-card {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 7px;
     padding: 12px 14px;
-    border-radius: 12px;
-    background: var(--bg-surface);
-    border: 1px solid rgba(245, 158, 11, 0.36);
-    border-left: 3px solid #f59e0b;
+    border-radius: 10px;
+    background: transparent;
+    border: none;
+    border-top: 1px solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-subtle);
     color: var(--text-primary);
-    transition: border-color 0.15s ease, background-color 0.15s ease;
-  }
-
-  .decision-card.is-resolved {
-    border-color: rgba(34, 197, 94, 0.28);
-    border-left-color: #22c55e;
+    transition: background-color 0.14s ease;
   }
 
   .decision-card.is-clickable {
@@ -230,15 +224,12 @@
     text-align: left;
     font: inherit;
     cursor: pointer;
+    border-top: none;
+    padding: 11px 12px;
   }
 
   .decision-card.is-clickable:hover {
     background: var(--bg-surface-hover);
-    border-color: rgba(245, 158, 11, 0.56);
-  }
-
-  .decision-card.is-clickable.is-resolved:hover {
-    border-color: rgba(34, 197, 94, 0.48);
   }
 
   .decision-card-bar {
@@ -246,8 +237,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding-top: 7px;
-    border-top: 1px solid var(--border-subtle);
+    padding-top: 4px;
     font-size: 11.5px;
     color: var(--text-muted);
   }
@@ -260,12 +250,13 @@
   }
 
   .dcb-open {
-    color: #f59e0b;
-    font-weight: 600;
+    color: var(--text-secondary);
+    font-weight: 500;
+    transition: color 0.14s ease;
   }
 
-  .decision-card.is-resolved .dcb-open {
-    color: #22c55e;
+  .decision-card.is-clickable:hover .dcb-open {
+    color: var(--text-strong);
   }
 
   .decision-head {
@@ -284,27 +275,30 @@
     flex-wrap: wrap;
   }
 
-  .state-badge {
+  .status-inline {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-muted);
     white-space: nowrap;
   }
 
-  .state-badge.is-open {
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.32);
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #d99b26;
+    flex-shrink: 0;
   }
 
-  .state-badge.is-resolved {
-    color: #22c55e;
-    background: rgba(34, 197, 94, 0.14);
-    border: 1px solid rgba(34, 197, 94, 0.3);
+  :global(.status-check) {
+    color: var(--text-muted);
+  }
+
+  .status-text {
+    color: var(--text-muted);
   }
 
   .raised-by {
@@ -340,15 +334,14 @@
     margin: 0;
     font-size: 12.5px;
     line-height: 1.45;
-    color: #22c55e;
+    color: var(--text-secondary);
   }
 
   .decision-footer {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
+    padding-top: 4px;
     flex-wrap: wrap;
   }
 
@@ -356,34 +349,26 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 6px 11px;
-    border-radius: 8px;
-    border: 1px solid var(--accent-border);
-    background: var(--accent-soft);
-    color: var(--accent-color);
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-primary);
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
     cursor: pointer;
-    transition: filter 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
+    transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
   }
 
   .discuss-btn:hover {
-    filter: brightness(1.08);
-    border-color: var(--accent-color);
-  }
-
-  .discuss-btn.is-secondary {
-    background: var(--bg-composer);
-    border-color: var(--border-subtle);
-    color: var(--text-secondary);
-    font-weight: 500;
-  }
-
-  .discuss-btn.is-secondary:hover {
-    filter: none;
     background: var(--bg-surface-hover);
     border-color: var(--border-medium);
     color: var(--text-strong);
+  }
+
+  .discuss-btn.is-secondary {
+    color: var(--text-secondary);
   }
 
   .count-pill {
@@ -396,11 +381,6 @@
     border-radius: 999px;
     font-size: 10.5px;
     font-weight: 600;
-    background: var(--accent-color);
-    color: #ffffff;
-  }
-
-  .discuss-btn.is-secondary .count-pill {
     background: var(--bg-surface-hover);
     color: var(--text-primary);
   }
@@ -409,21 +389,20 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 6px 10px;
-    border-radius: 8px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-composer);
-    color: var(--text-secondary);
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: none;
+    background: var(--text-strong);
+    color: var(--bg-chat);
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 600;
     cursor: pointer;
-    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    transition: opacity 0.14s ease;
   }
 
   .resolve-toggle-btn:hover {
-    background: var(--bg-surface-hover);
-    border-color: rgba(34, 197, 94, 0.4);
-    color: #22c55e;
+    opacity: 0.88;
   }
 
   .quick-resolve-form {
@@ -431,34 +410,35 @@
     align-items: center;
     gap: 6px;
     padding-top: 6px;
-    border-top: 1px solid var(--border-subtle);
   }
 
   .resolve-input {
     flex: 1;
     min-width: 0;
-    padding: 6px 9px;
-    border-radius: 8px;
-    border: 1px solid var(--border-medium);
+    height: 32px;
+    padding: 0 13px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
     background: var(--bg-composer);
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: 12.5px;
     outline: none;
   }
 
   .resolve-input:focus {
-    border-color: var(--accent-color);
+    border-color: var(--border-medium);
   }
 
   .confirm-btn {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 6px 10px;
-    border-radius: 8px;
-    border: 1px solid rgba(34, 197, 94, 0.36);
-    background: rgba(34, 197, 94, 0.14);
-    color: #22c55e;
+    height: 30px;
+    padding: 0 13px;
+    border-radius: 999px;
+    border: none;
+    background: var(--text-strong);
+    color: var(--bg-chat);
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
@@ -466,7 +446,7 @@
   }
 
   .confirm-btn:disabled {
-    opacity: 0.5;
+    opacity: 0.45;
     cursor: not-allowed;
   }
 
@@ -474,9 +454,9 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 28px;
-    height: 28px;
-    border-radius: 7px;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
     border: 1px solid var(--border-subtle);
     background: transparent;
     color: var(--text-secondary);

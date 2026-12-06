@@ -13,12 +13,12 @@ export type NavEntry =
   | {
       view: 'thread';
       threadId: string;
-      subView: 'chat' | 'card_focus' | 'agents_chat';
+      subView: 'chat' | 'card_focus' | 'agents_chat' | 'decisions' | 'pr_guide';
       sideThreadId: string | null;
       cardFocusKind?: 'decision' | 'message' | null;
       cardFocusId?: string | null;
       cardFocusScope?: 'thread' | 'global';
-      cardReturnView?: 'thread' | 'action_cards' | 'all_agents';
+      cardReturnView?: 'thread' | 'decisions' | 'action_cards' | 'all_agents';
     }
   | {
       view: 'action_cards';

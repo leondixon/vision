@@ -67,6 +67,17 @@
     }
   });
 
+  const filteredArtifacts = $derived.by(() => {
+    const q = libraryQuery.trim().toLowerCase();
+    if (!q) return store.artifacts;
+    return store.artifacts.filter(
+      (a) =>
+        a.title.toLowerCase().includes(q) ||
+        (a.url || '').toLowerCase().includes(q) ||
+        a.kind.toLowerCase().includes(q)
+    );
+  });
+
   const filteredPrivate = $derived.by(() => {
     const q = libraryQuery.trim().toLowerCase();
     if (!q) return store.library.private_files;
@@ -381,50 +392,50 @@
 
         <!-- Computer -->
         <div class="section-head"><span>Computer</span></div>
-        <div
-          class="computer-card"
-          role="button"
-          tabindex="0"
-          onclick={() => (store.computerModalOpen = true)}
-          onkeydown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              store.computerModalOpen = true;
-            }
-          }}
-        >
+        <div class="computer-card">
           <div class="comp-info">
-            <div class="comp-title-row">
-              <span class="comp-title">Bot's computer</span>
-              {#if pendingCount > 0}
-                <span class="pending-badge">{pendingCount} pending</span>
-              {/if}
-            </div>
+            <button
+              type="button"
+              class="comp-open-btn"
+              onclick={() => (store.computerModalOpen = true)}
+            >
+              <div class="comp-title-row">
+                <span class="comp-title">Bot's computer</span>
+                {#if pendingCount > 0}
+                  <span class="pending-badge">{pendingCount} pending</span>
+                {/if}
+              </div>
+            </button>
             <div class="comp-sub-row">
               <span class="comp-sub">{bot.computer_status === 'awake' ? 'Active' : 'Asleep'}</span>
               <button
+                type="button"
                 class="comp-power-btn"
                 class:awake={bot.computer_status === 'awake'}
                 disabled={togglingComputer}
                 title={bot.computer_status === 'awake' ? 'Put to sleep' : 'Wake computer'}
-                onclick={(e) => {
-                  e.stopPropagation();
-                  toggleComputer();
-                }}
+                onclick={toggleComputer}
               >
                 <Power size={11} />
                 <span>{bot.computer_status === 'awake' ? 'Sleep' : 'Wake'}</span>
               </button>
             </div>
           </div>
-          <div class="comp-screen" class:awake={bot.computer_status === 'awake'}>
+          <button
+            type="button"
+            class="comp-screen"
+            class:awake={bot.computer_status === 'awake'}
+            title="Open Bot's computer"
+            aria-label="Open Bot's computer"
+            onclick={() => (store.computerModalOpen = true)}
+          >
             <BotAvatar
               shape={bot.shape}
               color={bot.color}
               size={28}
               expression={bot.computer_status === 'awake' ? 'neutral' : 'sleeping'}
             />
-          </div>
+          </button>
         </div>
 
         <!-- Voice chat -->
@@ -458,10 +469,10 @@
             <span>Language</span>
             <select
               class="dark-select"
-              value={bot.language}
+              value={bot.language || 'Auto-detect'}
               onchange={(e) => store.updateBot(bot.id, { language: e.currentTarget.value })}
             >
-              <option value="Auto-detect">Auto-detect</option>
+              <option value="Auto-detect">Auto-detect (Follow system)</option>
               <option value="English">English</option>
               <option value="Spanish">Spanish</option>
               <option value="French">French</option>
@@ -493,10 +504,12 @@
           </button>
         </div>
         <div class="card-group lib-list">
-          {#if store.artifacts.length === 0}
-            <div class="empty-card">No artifacts yet</div>
+          {#if filteredArtifacts.length === 0}
+            <div class="empty-card">
+              {libraryQuery.trim() ? 'No matching artifacts' : 'No artifacts yet'}
+            </div>
           {:else}
-            {#each store.artifacts as art (art.id)}
+            {#each filteredArtifacts as art (art.id)}
               <button class="lib-row" onclick={() => store.openArtifactInViewer(art)}>
                 <span class="lib-ico">
                   {#if art.kind === 'website'}
@@ -564,7 +577,7 @@
   }
 
   .insp-header {
-    height: 54px;
+    height: 56px;
     padding: 0 14px;
     display: flex;
     align-items: center;
@@ -673,7 +686,7 @@
   .card-group {
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
-    border-radius: 14px;
+    border-radius: 16px;
     overflow: hidden;
   }
 
@@ -782,8 +795,8 @@
   .edit-routine-form {
     background: var(--bg-surface);
     border: 1px solid var(--border-medium);
-    border-radius: 12px;
-    padding: 10px;
+    border-radius: 16px;
+    padding: 12px;
     margin-bottom: 10px;
     display: flex;
     flex-direction: column;
@@ -829,6 +842,8 @@
 
   .lib-search {
     margin-bottom: 8px;
+    border-radius: 999px;
+    padding: 7px 13px;
   }
 
   .form-btns {
@@ -839,8 +854,8 @@
   }
 
   .btn-ghost {
-    padding: 5px 10px;
-    border-radius: 8px;
+    padding: 5px 12px;
+    border-radius: 999px;
     font-size: 12px;
     color: var(--text-secondary);
   }
@@ -850,8 +865,8 @@
   }
 
   .btn-white {
-    padding: 5px 12px;
-    border-radius: 8px;
+    padding: 5px 14px;
+    border-radius: 999px;
     font-size: 12px;
     font-weight: 500;
     background: var(--text-strong);
@@ -867,19 +882,26 @@
     width: 100%;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
-    border-radius: 14px;
+    border-radius: 16px;
     padding: 12px 14px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
     text-align: left;
-    cursor: pointer;
     transition: background 0.12s ease;
   }
 
   .computer-card:hover {
     background: var(--bg-surface-hover);
+  }
+
+  .comp-open-btn {
+    width: 100%;
+    text-align: left;
+    padding: 0;
+    color: inherit;
+    cursor: pointer;
   }
 
   .comp-info {

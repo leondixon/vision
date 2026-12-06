@@ -622,6 +622,153 @@ export interface AgentTaskItem {
   created_at: string;
 }
 
+export type PrGuideMode = 'auto' | 'working_tree' | 'branch';
+export type PrGuideFileRole =
+  | 'api'
+  | 'database'
+  | 'security'
+  | 'integration'
+  | 'logic'
+  | 'ui'
+  | 'test'
+  | 'docs'
+  | 'config';
+export type PrGuideImportance = 'critical' | 'high' | 'medium' | 'low';
+
+export interface PrGuideThreadContext {
+  thread_id: string;
+  slug: string;
+  title: string;
+  goal: string | null;
+  stage: string | null;
+}
+
+export interface PrGuideRoot {
+  label: string;
+  path: string;
+  source: string;
+  is_git_repo: boolean;
+}
+
+export interface PrGuideHunkItem {
+  index: number;
+  header: string;
+  context: string;
+  old_start: number;
+  new_start: number;
+  line_count: number;
+  additions: number;
+  deletions: number;
+  importance: 'key' | 'supporting';
+  score: number;
+  category: string;
+  reason: string;
+  diff: string;
+}
+
+export interface PrGuideFileItem {
+  path: string;
+  status: 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked';
+  role: PrGuideFileRole;
+  group_id: string;
+  group_title: string;
+  importance: PrGuideImportance;
+  focus_tier?: 'key' | 'supporting';
+  score: number;
+  additions: number;
+  deletions: number;
+  reason: string;
+  signals: string[];
+  symbols: string[];
+  is_test?: boolean;
+  is_generated?: boolean;
+  key_hunk_count?: number;
+  total_hunk_count?: number;
+  key_changes?: string[];
+}
+
+export interface PrGuideFeatureGroup {
+  id: string;
+  title: string;
+  description: string;
+  summary: string;
+  explanation?: string;
+  kind: 'feature' | 'infrastructure' | 'docs';
+  file_count: number;
+  key_file_count?: number;
+  high_impact_count: number;
+  additions: number;
+  deletions: number;
+  files: PrGuideFileItem[];
+}
+
+export interface PrGuideSummary {
+  total_files: number;
+  key_files?: number;
+  important_files: number;
+  total_additions: number;
+  total_deletions: number;
+  implementation_additions?: number;
+  implementation_deletions?: number;
+  review_minutes: number;
+  focused_review_minutes?: number;
+}
+
+export interface PrGuideResponse {
+  roots: PrGuideRoot[];
+  active_root: string | null;
+  repo_name: string | null;
+  is_git_repo: boolean;
+  branch: string | null;
+  base_ref: string | null;
+  requested_mode: PrGuideMode;
+  effective_mode: 'working_tree' | 'branch';
+  dirty_count: number;
+  thread_context: PrGuideThreadContext | null;
+  overview: string;
+  summary: PrGuideSummary;
+  must_review: PrGuideFileItem[];
+  groups: PrGuideFeatureGroup[];
+  generated_at: string;
+}
+
+export interface PrGuideDiffResponse {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  diff: string;
+  truncated: boolean;
+  hunks?: PrGuideHunkItem[];
+  key_hunk_count?: number;
+  total_hunk_count?: number;
+}
+
+export interface PrGuideQaTurn {
+  question: string;
+  answer: string;
+}
+
+export interface PrGuideAskRequest {
+  scope_type?: 'global' | 'thread' | 'bot';
+  scope_id?: string | null;
+  root?: string | null;
+  mode?: PrGuideMode;
+  path: string;
+  side?: 'old' | 'new';
+  line?: number;
+  code_snippet?: string;
+  hunk_diff?: string;
+  question: string;
+  history?: PrGuideQaTurn[];
+}
+
+export interface PrGuideAskResponse {
+  answer: string;
+  path: string;
+  line: number;
+}
+
 export interface UpdatesResponse {
   server_time: string;
   updated_bots: Bot[];
@@ -651,7 +798,7 @@ declare global {
       getBackendUrl: () => Promise<string>;
       getAuthToken?: () => Promise<string>;
       openExternal?: (url: string) => Promise<boolean>;
-      openNewWindow: (botId?: string) => Promise<boolean>;
+      openNewWindow: (target?: string | { botId?: string; threadId?: string }) => Promise<boolean>;
       pickFiles: () => Promise<Array<{ name: string; mime: string; size: number; base64: string }>>;
       pickDirectory?: () => Promise<string | null>;
       copyText: (text: string) => Promise<boolean>;

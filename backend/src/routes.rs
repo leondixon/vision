@@ -6,6 +6,7 @@ use crate::llm;
 use crate::macos;
 use crate::models::*;
 use crate::orchestrator;
+use crate::pr_guide;
 use crate::runs::{RunEvent, RunManager};
 use crate::scheduler;
 use axum::{
@@ -111,6 +112,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/threads/{id}/workflow/request-changes",
             post(request_spec_changes_stream),
         )
+        .route("/api/threads/{id}/workflow/resume", post(resume_thread_workflow_stream))
         .route(
             "/api/threads/{id}/side-threads",
             get(list_side_threads).post(create_side_thread),
@@ -157,6 +159,15 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(delete_artifact_route),
         )
         .route("/api/workspace/files", get(list_workspace_files_route))
+        .route("/api/workspace/pr-guide", get(get_workspace_pr_guide_route))
+        .route(
+            "/api/workspace/pr-guide/diff",
+            get(get_workspace_pr_guide_diff_route),
+        )
+        .route(
+            "/api/workspace/pr-guide/ask",
+            post(ask_pr_guide_question_route),
+        )
         .route("/preview/{token}", get(serve_preview_root))
         .route("/preview/{token}/", get(serve_preview_dir_index))
         .route("/preview/{token}/{*path}", get(serve_preview_subpath))
@@ -210,7 +221,14 @@ async fn update_bot(
     match state.db.update_bot(&id, req) {
         Ok(Some(bot)) => Json(bot).into_response(),
         Ok(None) => err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => {
+            let status = if e.contains("cannot be empty") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            err_resp(status, e)
+        }
     }
 }
 
@@ -1074,7 +1092,32 @@ async fn patch_settings(
     }
 }
 
-async fn test_provider(State(state): State<AppState>) -> Response {
+#[derive(Deserialize, Default)]
+struct TestProviderReq {
+    provider: Option<String>,
+}
+
+async fn test_provider(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
+    if !body.iter().all(|b| b.is_ascii_whitespace()) {
+        let req: TestProviderReq = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("Invalid JSON body: {e}")),
+        };
+        if let Some(raw_provider) = req.provider {
+            let normalized = raw_provider.trim().to_ascii_lowercase();
+            if normalized != "antigravity" && normalized != "antigravity_acp" {
+                let msg = format!(
+                    "Unsupported provider '{}'. Only 'antigravity' is supported.",
+                    raw_provider
+                );
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": msg, "message": msg })),
+                )
+                    .into_response();
+            }
+        }
+    }
     let settings = match state.db.get_settings() {
         Ok(s) => s,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1479,11 +1522,18 @@ async fn update_decision(
                 && t.open_decision_count == 0
                 && t.decision_count > 0
         });
+    let ready_to_resume = prev.status != "resolved"
+        && updated.status == "resolved"
+        && parent_thread.as_ref().is_some_and(|t| {
+            t.workflow.as_ref().is_some_and(|w| w.stage == "implementing")
+                && t.open_decision_count == 0
+        });
     Json(json!({
         "decision": updated,
         "main_message": main_message,
         "parent_thread": parent_thread,
         "ready_for_spec": ready_for_spec,
+        "ready_to_resume": ready_to_resume,
     }))
     .into_response()
 }
@@ -1538,7 +1588,14 @@ async fn update_thread(
     match state.db.update_thread(&id, req) {
         Ok(Some(t)) => Json(t).into_response(),
         Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => {
+            let status = if e.contains("cannot be empty") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            err_resp(status, e)
+        }
     }
 }
 
@@ -2003,6 +2060,20 @@ fn lead_target_for_thread(thread: &Thread) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn technical_lead_target_for_thread(db: &Database, thread: &Thread) -> Vec<String> {
+    if let Ok(bots) = db.list_bots() {
+        if let Some(p) = thread.participants.iter().find(|p| {
+            bots.iter()
+                .any(|b| b.id == p.bot_id && llm::is_tech_lead_bot(b))
+        }) {
+            return vec![p.bot_id.clone()];
+        }
+    }
+    lead_target_for_thread(thread)
+}
+
+const VALID_WORKFLOW_STAGES: &[&str] = &["intake", "grilling", "spec_review", "implementing", "done"];
+
 async fn update_thread_workflow(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -2033,7 +2104,18 @@ async fn update_thread_workflow(
     });
 
     if let Some(s) = req.stage {
-        wf.stage = s;
+        let trimmed = s.trim();
+        if !VALID_WORKFLOW_STAGES.contains(&trimmed) {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Invalid workflow stage '{}'. Expected one of: {}.",
+                    s,
+                    VALID_WORKFLOW_STAGES.join(", ")
+                ),
+            );
+        }
+        wf.stage = trimmed.to_string();
     }
     if let Some(g) = req.goal {
         wf.goal = g;
@@ -2080,7 +2162,24 @@ async fn update_thread_workflow(
     }
 }
 
-async fn apply_workflow_team(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+#[derive(Deserialize, Default)]
+struct ApplyWorkflowTeamReq {
+    team_id: Option<String>,
+}
+
+async fn apply_workflow_team(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let req: ApplyWorkflowTeamReq = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ApplyWorkflowTeamReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("Invalid JSON body: {e}")),
+        }
+    };
     let thread = match state.db.get_thread(&id) {
         Ok(Some(t)) => t,
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
@@ -2092,6 +2191,38 @@ async fn apply_workflow_team(State(state): State<AppState>, Path(id): Path<Strin
             "Thread does not have a workflow recommendation yet.".into(),
         );
     };
+
+    if let Some(explicit_tid) = req
+        .team_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match state.db.get_team(explicit_tid) {
+            Ok(Some(_)) => wf.recommended_team_id = Some(explicit_tid.to_string()),
+            Ok(None) => {
+                return err_resp(
+                    StatusCode::NOT_FOUND,
+                    format!("Team '{}' not found.", explicit_tid),
+                );
+            }
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+    } else if let Some(ref rec_tid) = wf.recommended_team_id {
+        let trimmed = rec_tid.trim();
+        if !trimmed.is_empty() {
+            match state.db.get_team(trimmed) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return err_resp(
+                        StatusCode::NOT_FOUND,
+                        format!("Recommended team '{}' not found.", trimmed),
+                    );
+                }
+                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+            }
+        }
+    }
 
     let (mut updated_thread, added) = apply_recommended_participants(&state.db, &thread, &mut wf);
     if !added.is_empty() {
@@ -2155,7 +2286,7 @@ async fn draft_thread_spec_stream(
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let target_ids = lead_target_for_thread(&thread);
+    let target_ids = technical_lead_target_for_thread(&state.db, &thread);
     let (run_rx, initial_events) = state
         .runs
         .start_thread_run(&id, trigger_msg, vec![], false, target_ids)
@@ -2184,26 +2315,29 @@ async fn approve_thread_spec_stream(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let now = Utc::now().to_rfc3339();
-    let mut wf = thread.workflow.clone().unwrap_or_else(|| ThreadWorkflow {
-        stage: "implementing".to_string(),
-        goal: thread.title.clone(),
-        context_summary: thread.topic.clone(),
-        difficulty: "moderate".to_string(),
-        risk: "medium".to_string(),
-        needs_grill: false,
-        rationale: String::new(),
-        recommended_team_id: None,
-        recommended_team_name: None,
-        recommended_bot_ids: Vec::new(),
-        recommended_bot_names: Vec::new(),
-        team_applied: false,
-        spec_markdown: String::new(),
-        spec_message_id: None,
-        spec_approved_at: None,
-        updated_at: now.clone(),
-    });
+    let mut wf = thread.workflow.clone().ok_or_else(|| {
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "Thread does not have a workflow specification to approve.".into(),
+        )
+    })?;
+    if wf.stage != "spec_review" {
+        return Err(err_resp(
+            StatusCode::CONFLICT,
+            format!(
+                "Cannot approve specification from workflow stage '{}' (expected 'spec_review').",
+                wf.stage
+            ),
+        ));
+    }
     if let Some(sm) = req.spec_markdown.filter(|s| !s.trim().is_empty()) {
         wf.spec_markdown = sm;
+    }
+    if wf.spec_markdown.trim().is_empty() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "Specification markdown cannot be empty before approving.".into(),
+        ));
     }
     wf.stage = "implementing".to_string();
     wf.spec_approved_at = Some(now.clone());
@@ -2245,7 +2379,7 @@ async fn approve_thread_spec_stream(
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let target_ids = lead_target_for_thread(&updated_thread);
+    let target_ids = technical_lead_target_for_thread(&state.db, &updated_thread);
     let (run_rx, mut initial_events) = state
         .runs
         .start_thread_run(&id, approved_msg, vec![], false, target_ids)
@@ -2319,13 +2453,116 @@ async fn request_spec_changes_stream(
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let target_ids = lead_target_for_thread(&thread);
+    let target_ids = technical_lead_target_for_thread(&state.db, &thread);
     let (run_rx, mut initial_events) = state
         .runs
         .start_thread_run(&id, user_msg, vec![], false, target_ids)
         .await
         .map_err(|(status, msg)| err_resp(status, msg))?;
     initial_events.push(ThreadStreamEvent::WorkflowUpdated { thread });
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+    forward_thread_events_to_sse(tx, initial_events, run_rx);
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
+async fn resume_thread_workflow_stream(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let thread = state
+        .db
+        .get_thread(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
+    match thread.workflow.as_ref() {
+        Some(wf) if wf.stage == "implementing" => {}
+        Some(wf) => {
+            return Err(err_resp(
+                StatusCode::CONFLICT,
+                format!(
+                    "Thread workflow cannot be resumed from stage '{}' (expected 'implementing').",
+                    wf.stage
+                ),
+            ));
+        }
+        None => {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "Thread does not have an active implementing workflow to resume.".into(),
+            ));
+        }
+    }
+    let settings = state
+        .db
+        .get_settings()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let decisions = state
+        .db
+        .list_thread_decisions(&id, None)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let open_count = decisions.iter().filter(|d| d.status != "resolved").count();
+    if open_count > 0 {
+        let noun = if open_count == 1 {
+            "decision"
+        } else {
+            "decisions"
+        };
+        let verb = if open_count == 1 { "needs" } else { "need" };
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("{open_count} open {noun} still {verb} input before resuming."),
+        ));
+    }
+
+    let settled_summary: Vec<String> = decisions
+        .iter()
+        .filter(|d| d.status == "resolved")
+        .map(|d| {
+            let res = if d.resolution.trim().is_empty() {
+                "Resolved".to_string()
+            } else {
+                d.resolution.trim().to_string()
+            };
+            format!("- {}: {}", d.title, res)
+        })
+        .collect();
+
+    let prompt = if settled_summary.is_empty() {
+        "All open decisions have been resolved by the user. Continue executing the plan using the settled decisions above.".to_string()
+    } else {
+        format!(
+            "All open decisions have been resolved by the user. Continue executing the plan using the settled decisions:\n{}",
+            settled_summary.join("\n")
+        )
+    };
+
+    let resume_msg = state
+        .db
+        .insert_thread_message(
+            &id,
+            "user",
+            None,
+            &settings.user_name,
+            None,
+            None,
+            None,
+            &prompt,
+            None,
+            vec![],
+            vec![],
+            Some(json!({ "kind": "workflow_resume" })),
+            false,
+        )
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let target_ids = technical_lead_target_for_thread(&state.db, &thread);
+    let (run_rx, initial_events) = state
+        .runs
+        .start_thread_run(&id, resume_msg, vec![], false, target_ids)
+        .await
+        .map_err(|(status, msg)| err_resp(status, msg))?;
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     forward_thread_events_to_sse(tx, initial_events, run_rx);
@@ -3406,6 +3643,355 @@ async fn list_workspace_files_route(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct PrGuideQuery {
+    scope_type: Option<String>,
+    scope_id: Option<String>,
+    root: Option<String>,
+    mode: Option<String>,
+}
+
+async fn get_workspace_pr_guide_route(
+    State(state): State<AppState>,
+    Query(q): Query<PrGuideQuery>,
+) -> Response {
+    let db = state.db.clone();
+    let scope_type = q.scope_type.unwrap_or_else(|| "global".to_string());
+    let scope_id = q.scope_id;
+    let root = q.root;
+    let mode = q.mode;
+    match tokio::task::spawn_blocking(move || {
+        pr_guide::build_pr_guide(
+            &db,
+            &scope_type,
+            scope_id.as_deref(),
+            root.as_deref(),
+            mode.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err((status, msg))) => err_resp(status, msg),
+        Err(e) => err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("PR Guide task failed: {e}"),
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PrGuideDiffQuery {
+    scope_type: Option<String>,
+    scope_id: Option<String>,
+    root: Option<String>,
+    mode: Option<String>,
+    path: Option<String>,
+}
+
+async fn get_workspace_pr_guide_diff_route(
+    State(state): State<AppState>,
+    Query(q): Query<PrGuideDiffQuery>,
+) -> Response {
+    let db = state.db.clone();
+    let scope_type = q.scope_type.unwrap_or_else(|| "global".to_string());
+    let scope_id = q.scope_id;
+    let root = q.root;
+    let mode = q.mode;
+    let path = q.path.unwrap_or_default();
+    match tokio::task::spawn_blocking(move || {
+        pr_guide::get_file_diff(
+            &db,
+            &scope_type,
+            scope_id.as_deref(),
+            root.as_deref(),
+            mode.as_deref(),
+            &path,
+        )
+    })
+    .await
+    {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err((status, msg))) => err_resp(status, msg),
+        Err(e) => err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("PR Guide diff task failed: {e}"),
+        ),
+    }
+}
+
+#[derive(Deserialize, Clone)]
+struct PrGuideQaTurn {
+    question: String,
+    answer: String,
+}
+
+#[derive(Deserialize)]
+struct PrGuideAskReq {
+    scope_type: Option<String>,
+    scope_id: Option<String>,
+    root: Option<String>,
+    mode: Option<String>,
+    path: String,
+    side: Option<String>,
+    line: Option<u32>,
+    code_snippet: Option<String>,
+    hunk_diff: Option<String>,
+    question: String,
+    history: Option<Vec<PrGuideQaTurn>>,
+}
+
+const PR_GUIDE_ASK_SYSTEM_PROMPT: &str = "\
+You are a read-only code review explainer helping a reviewer understand a specific change in a PR.\n\
+Rules:\n\
+- Answer the reviewer's question clearly and concisely (2-6 short sentences or crisp bullets) using the diff, symbol context, and thread feature goal provided.\n\
+- NEVER modify, write, or delete files, and NEVER run mutating commands.\n\
+- Cite exact symbols, conditions, or line numbers when helpful.\n\
+- If something cannot be confirmed from the provided diff/workspace, say so directly rather than guessing.";
+
+fn truncate_str_chars(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &raw[..cut]
+}
+
+fn build_pr_guide_ask_prompt(
+    thread_ctx: Option<&Thread>,
+    path: &str,
+    side: &str,
+    line: u32,
+    code_snippet: Option<&str>,
+    hunk_diff: Option<&str>,
+    file_diff: &str,
+    history: &[PrGuideQaTurn],
+    question: &str,
+) -> String {
+    let mut out = String::new();
+    if let Some(t) = thread_ctx {
+        out.push_str(&format!("Thread: #{} ({})\n", t.slug, t.title));
+        if let Some(ref wf) = t.workflow {
+            if !wf.goal.trim().is_empty() {
+                out.push_str(&format!("Feature Goal: {}\n", wf.goal.trim()));
+            }
+            if !wf.spec_markdown.trim().is_empty() {
+                let spec_slice = truncate_str_chars(wf.spec_markdown.trim(), 2000);
+                out.push_str(&format!("Spec Context:\n{spec_slice}\n"));
+            }
+        } else if !t.topic.trim().is_empty() {
+            out.push_str(&format!("Topic: {}\n", t.topic.trim()));
+        }
+        out.push('\n');
+    }
+
+    if line > 0 {
+        out.push_str(&format!("File: {path} (Line {line}, {side} side)\n"));
+    } else {
+        out.push_str(&format!("File: {path} (file-level question)\n"));
+    }
+    if let Some(snip) = code_snippet.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("Focused Line: `{snip}`\n"));
+    }
+
+    if let Some(hunk) = hunk_diff.map(str::trim).filter(|s| !s.is_empty()) {
+        let hunk_slice = truncate_str_chars(hunk, 8000);
+        out.push_str(&format!("\nFocused Hunk Diff:\n```diff\n{hunk_slice}\n```\n"));
+    }
+    if !file_diff.trim().is_empty() {
+        let file_slice = truncate_str_chars(file_diff.trim(), 12000);
+        if hunk_diff.map(str::trim).is_none_or(|h| h != file_slice) {
+            out.push_str(&format!("\nFile Diff Context:\n```diff\n{file_slice}\n```\n"));
+        }
+    }
+
+    if !history.is_empty() {
+        out.push_str("\nPrevious Q&A on this location:\n");
+        let start = history.len().saturating_sub(6);
+        for (idx, turn) in history[start..].iter().enumerate() {
+            out.push_str(&format!(
+                "Q{}: {}\nA{}: {}\n",
+                idx + 1,
+                turn.question.trim(),
+                idx + 1,
+                turn.answer.trim()
+            ));
+        }
+    }
+
+    out.push_str(&format!("\nReviewer Question:\n{}\n", question.trim()));
+    out
+}
+
+async fn ask_pr_guide_question_route(
+    State(state): State<AppState>,
+    Json(req): Json<PrGuideAskReq>,
+) -> Response {
+    let question = req.question.trim().to_string();
+    if question.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Question cannot be empty.".into());
+    }
+
+    let clean_path = match pr_guide::validate_repo_relative_path(&req.path) {
+        Ok(p) => p,
+        Err((status, msg)) => return err_resp(status, msg),
+    };
+
+    let scope_type = req
+        .scope_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("global")
+        .to_string();
+    let scope_id = req.scope_id.clone();
+    let requested_root = req.root.clone();
+    let mode = req.mode.clone();
+    let side = if req.side.as_deref() == Some("old") {
+        "old".to_string()
+    } else {
+        "new".to_string()
+    };
+    let line = req.line.unwrap_or(0);
+    let db = state.db.clone();
+    let path_for_diff = clean_path.clone();
+
+    let ctx_res = tokio::task::spawn_blocking(move || {
+        let diff_resp = pr_guide::get_file_diff(
+            &db,
+            &scope_type,
+            scope_id.as_deref(),
+            requested_root.as_deref(),
+            mode.as_deref(),
+            &path_for_diff,
+        )?;
+        let thread = if scope_type == "thread" {
+            scope_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|tid| db.get_thread(tid).ok().flatten())
+        } else {
+            None
+        };
+        let roots = pr_guide::resolve_pr_guide_roots(&db, &scope_type, scope_id.as_deref());
+        let active_root = requested_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                roots
+                    .iter()
+                    .find(|r| r.is_git_repo)
+                    .map(|r| r.path.clone())
+            });
+        let settings = db.get_settings().unwrap_or_default();
+        Ok::<_, (StatusCode, String)>((diff_resp, thread, active_root, settings))
+    })
+    .await;
+
+    let (diff_resp, thread_ctx, active_root, settings) = match ctx_res {
+        Ok(Ok(v)) => v,
+        Ok(Err((status, msg))) => return err_resp(status, msg),
+        Err(e) => {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("PR Guide ask context failed: {e}"),
+            )
+        }
+    };
+
+    let history = req.history.unwrap_or_default();
+    let prompt_content = build_pr_guide_ask_prompt(
+        thread_ctx.as_ref(),
+        &clean_path,
+        &side,
+        line,
+        req.code_snippet.as_deref(),
+        req.hunk_diff.as_deref(),
+        &diff_resp.diff,
+        &history,
+        &question,
+    );
+
+    let explainer_bot = Bot {
+        id: "bot-pr-explainer".into(),
+        name: "PR Guide Explainer".into(),
+        shape: "star".into(),
+        color: "#1884fc".into(),
+        description: "Read-only PR change explainer".into(),
+        system_prompt: PR_GUIDE_ASK_SYSTEM_PROMPT.into(),
+        is_private: true,
+        pinned: false,
+        section: None,
+        hidden: true,
+        unread_count: 0,
+        voice: String::new(),
+        voice_speed: String::new(),
+        language: "Auto-detect".into(),
+        computer_status: "asleep".into(),
+        last_message_preview: String::new(),
+        last_message_at: String::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        role: "specialist".into(),
+        provider: None,
+        model: None,
+        working_dir: active_root,
+        antigravity_model: None,
+    };
+
+    let prompt_msg = Message {
+        id: format!("pr-ask-{}", uuid::Uuid::new_v4()),
+        bot_id: explainer_bot.id.clone(),
+        role: "user".into(),
+        content: prompt_content,
+        reply_to_id: None,
+        attachments: vec![],
+        card: None,
+        reactions: vec![],
+        request_id: "pr-guide-ask".into(),
+        created_at: Utc::now().to_rfc3339(),
+        thread_ref: None,
+        artifacts: vec![],
+    };
+
+    match llm::generate_complete_reply_with_context(
+        explainer_bot,
+        vec![prompt_msg],
+        vec![],
+        settings,
+        None,
+        vec![],
+        None,
+    )
+    .await
+    {
+        Ok(raw) => {
+            let cleaned = orchestrator::strip_acp_activity_markers(&raw)
+                .trim()
+                .to_string();
+            if cleaned.is_empty() {
+                return err_resp(
+                    StatusCode::BAD_GATEWAY,
+                    "No answer returned by the model.".into(),
+                );
+            }
+            Json(json!({
+                "answer": cleaned,
+                "path": clean_path,
+                "line": line
+            }))
+            .into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, format!("Failed to answer question: {e}")),
+    }
+}
+
 fn build_preview_bytes_response(bytes: Vec<u8>, content_type: &'static str) -> Response {
     (
         StatusCode::OK,
@@ -3816,7 +4402,12 @@ mod tests {
         )
         .await;
 
-        let apply_resp = apply_workflow_team(State(state.clone()), Path(thread.id.clone())).await;
+        let apply_resp = apply_workflow_team(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await;
         assert_eq!(apply_resp.status(), StatusCode::OK);
         let apply_bytes = axum::body::to_bytes(apply_resp.into_body(), 65536).await.unwrap();
         let apply_json: serde_json::Value = serde_json::from_slice(&apply_bytes).unwrap();
@@ -3881,6 +4472,353 @@ mod tests {
         let b2 = axum::body::to_bytes(r2.into_body(), 65536).await.unwrap();
         let j2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
         assert_eq!(j2["ready_for_spec"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn test_resume_workflow_stage_and_open_decision_guards() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            runs: RunManager::new(db.clone()),
+            db: db.clone(),
+        };
+        let thread = db
+            .create_thread(CreateThreadReq {
+                title: "Resume Guard Test".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec!["bot-tech-lead".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        // No workflow -> 400 Bad Request
+        let no_wf_err = resume_thread_workflow_stream(State(state.clone()), Path(thread.id.clone()))
+            .await
+            .err()
+            .expect("missing workflow should fail");
+        assert_eq!(no_wf_err.status(), StatusCode::BAD_REQUEST);
+
+        // Non-implementing stage -> 409 Conflict
+        let _ = update_thread_workflow(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Json(UpdateThreadWorkflowReq {
+                stage: Some("grilling".into()),
+                goal: Some("Test resume guard".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let wrong_stage_err =
+            resume_thread_workflow_stream(State(state.clone()), Path(thread.id.clone()))
+                .await
+                .err()
+                .expect("grilling stage should fail resume");
+        assert_eq!(wrong_stage_err.status(), StatusCode::CONFLICT);
+
+        // Implementing stage with open decision -> 400 Bad Request
+        let _ = update_thread_workflow(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Json(UpdateThreadWorkflowReq {
+                stage: Some("implementing".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let _ = db
+            .create_decision(
+                &thread.id,
+                CreateDecisionReq {
+                    title: "Need Choice".into(),
+                    summary: "Option A or B?".into(),
+                    side_thread_id: None,
+                    source_message_id: None,
+                },
+            )
+            .unwrap();
+        let open_dec_err =
+            resume_thread_workflow_stream(State(state.clone()), Path(thread.id.clone()))
+                .await
+                .err()
+                .expect("open decision should block resume");
+        assert_eq!(open_dec_err.status(), StatusCode::BAD_REQUEST);
+        let open_body = axum::body::to_bytes(open_dec_err.into_body(), 65536)
+            .await
+            .unwrap();
+        let open_json: serde_json::Value = serde_json::from_slice(&open_body).unwrap();
+        assert_eq!(
+            open_json["error"],
+            json!("1 open decision still needs input before resuming.")
+        );
+
+        let _ = db
+            .create_decision(
+                &thread.id,
+                CreateDecisionReq {
+                    title: "Second Choice".into(),
+                    summary: "Option C or D?".into(),
+                    side_thread_id: None,
+                    source_message_id: None,
+                },
+            )
+            .unwrap();
+        let two_dec_err =
+            resume_thread_workflow_stream(State(state), Path(thread.id.clone()))
+                .await
+                .err()
+                .expect("two open decisions should block resume");
+        assert_eq!(two_dec_err.status(), StatusCode::BAD_REQUEST);
+        let two_body = axum::body::to_bytes(two_dec_err.into_body(), 65536)
+            .await
+            .unwrap();
+        let two_json: serde_json::Value = serde_json::from_slice(&two_body).unwrap();
+        assert_eq!(
+            two_json["error"],
+            json!("2 open decisions still need input before resuming.")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wave_b_workflow_and_crud_validation_guards() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            runs: RunManager::new(db.clone()),
+            db: db.clone(),
+        };
+        let thread = db
+            .create_thread(CreateThreadReq {
+                title: "Wave B Guards".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec!["bot-tech-lead".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        // 1. Invalid workflow stage -> 400
+        let bad_stage = update_thread_workflow(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Json(UpdateThreadWorkflowReq {
+                stage: Some("bogus_stage".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(bad_stage.status(), StatusCode::BAD_REQUEST);
+
+        // 2. approve-spec without workflow -> 400
+        let no_wf_approve = approve_thread_spec_stream(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            None,
+        )
+        .await
+        .err()
+        .expect("approve without workflow should fail");
+        assert_eq!(no_wf_approve.status(), StatusCode::BAD_REQUEST);
+
+        // 3. approve-spec from grilling -> 409
+        let _ = update_thread_workflow(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Json(UpdateThreadWorkflowReq {
+                stage: Some("grilling".into()),
+                recommended_team_id: Some("team-does-not-exist".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let wrong_stage_approve = approve_thread_spec_stream(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Some(Json(ApproveSpecReq {
+                spec_markdown: Some("# Spec".into()),
+                apply_recommended_team: None,
+            })),
+        )
+        .await
+        .err()
+        .expect("approve in grilling should fail");
+        assert_eq!(wrong_stage_approve.status(), StatusCode::CONFLICT);
+
+        // 4. apply-team with nonexistent recommended_team_id -> 404
+        let missing_rec_team = apply_workflow_team(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(missing_rec_team.status(), StatusCode::NOT_FOUND);
+
+        // 5. apply-team with explicit nonexistent team_id -> 404
+        let missing_explicit_team = apply_workflow_team(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            axum::body::Bytes::from_static(br#"{"team_id":"team-missing"}"#),
+        )
+        .await;
+        assert_eq!(missing_explicit_team.status(), StatusCode::NOT_FOUND);
+
+        // 6. approve-spec in spec_review with empty spec_markdown -> 400
+        let _ = update_thread_workflow(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Json(UpdateThreadWorkflowReq {
+                stage: Some("spec_review".into()),
+                spec_markdown: Some("   ".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let empty_spec_approve = approve_thread_spec_stream(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            None,
+        )
+        .await
+        .err()
+        .expect("approve with empty spec should fail");
+        assert_eq!(empty_spec_approve.status(), StatusCode::BAD_REQUEST);
+
+        // 7. PATCH bot name / thread title whitespace -> 400
+        let bad_bot_patch = update_bot(
+            State(state.clone()),
+            Path("bot-tech-lead".into()),
+            Json(UpdateBotReq {
+                name: Some("   ".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(bad_bot_patch.status(), StatusCode::BAD_REQUEST);
+
+        let bad_thread_patch = update_thread(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Json(UpdateThreadReq {
+                title: Some("   ".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(bad_thread_patch.status(), StatusCode::BAD_REQUEST);
+
+        // 8. Empty payloads for skill, routine, connector, vault -> 400
+        let empty_skill = create_skill(
+            State(state.clone()),
+            Path("bot-tech-lead".into()),
+            Json(CreateSkillReq {
+                name: "  ".into(),
+                description: String::new(),
+                instructions: String::new(),
+            }),
+        )
+        .await;
+        assert_eq!(empty_skill.status(), StatusCode::BAD_REQUEST);
+
+        let empty_routine = create_routine(
+            State(state.clone()),
+            Path("bot-tech-lead".into()),
+            Json(CreateRoutineReq {
+                title: " ".into(),
+                schedule_label: String::new(),
+                prompt: String::new(),
+                enabled: true,
+                interval_minutes: 60,
+            }),
+        )
+        .await;
+        assert_eq!(empty_routine.status(), StatusCode::BAD_REQUEST);
+
+        let empty_connector = add_bot_connector(
+            State(state.clone()),
+            Path("bot-tech-lead".into()),
+            Json(AddBotConnectorReq {
+                app_id: " ".into(),
+                name: " ".into(),
+                subtitle: String::new(),
+                category: String::new(),
+                icon_key: String::new(),
+            }),
+        )
+        .await;
+        assert_eq!(empty_connector.status(), StatusCode::BAD_REQUEST);
+
+        let empty_vault = create_vault(
+            State(state.clone()),
+            Json(CreateVaultReq {
+                bot_id: None,
+                label: " ".into(),
+                url: String::new(),
+                username: " ".into(),
+                password: String::new(),
+            }),
+        )
+        .await;
+        assert_eq!(empty_vault.status(), StatusCode::BAD_REQUEST);
+
+        // 9. Unknown bot_ids / participant_ids -> 400
+        let bad_team = create_team(
+            State(state.clone()),
+            Json(CreateTeamReq {
+                name: "Ghost Team".into(),
+                description: String::new(),
+                color: "#1884fc".into(),
+                bot_ids: vec!["bot-ghost".into()],
+                project_ids: vec![],
+                workspace_path: None,
+                auto_create_workspace: false,
+            }),
+        )
+        .await;
+        assert_eq!(bad_team.status(), StatusCode::BAD_REQUEST);
+
+        let bad_thread = create_thread(
+            State(state.clone()),
+            Json(CreateThreadReq {
+                title: "Ghost Thread".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec!["bot-ghost".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            }),
+        )
+        .await;
+        assert_eq!(bad_thread.status(), StatusCode::BAD_REQUEST);
+
+        // 10. Unsupported provider on test-provider -> 400
+        let bad_provider = test_provider(
+            State(state),
+            axum::body::Bytes::from_static(br#"{"provider":"bogus"}"#),
+        )
+        .await;
+        assert_eq!(bad_provider.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -4057,5 +4995,95 @@ mod tests {
             persisted.metadata,
             Some(json!({ "kind": "summary", "title": "Thread Summary" }))
         );
+    }
+
+    #[tokio::test]
+    async fn test_pr_guide_ask_validation_and_prompt() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            db: db.clone(),
+            runs: RunManager::new(db.clone()),
+        };
+
+        // 1. Empty question rejected with 400
+        let empty_resp = ask_pr_guide_question_route(
+            State(state.clone()),
+            Json(PrGuideAskReq {
+                scope_type: Some("global".into()),
+                scope_id: None,
+                root: None,
+                mode: Some("auto".into()),
+                path: "backend/src/routes.rs".into(),
+                side: Some("new".into()),
+                line: Some(12),
+                code_snippet: None,
+                hunk_diff: None,
+                question: "   ".into(),
+                history: None,
+            }),
+        )
+        .await;
+        assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Traversal path rejected with 400
+        let traversal_resp = ask_pr_guide_question_route(
+            State(state.clone()),
+            Json(PrGuideAskReq {
+                scope_type: Some("global".into()),
+                scope_id: None,
+                root: None,
+                mode: Some("auto".into()),
+                path: "../etc/passwd".into(),
+                side: Some("new".into()),
+                line: Some(1),
+                code_snippet: None,
+                hunk_diff: None,
+                question: "What is this?".into(),
+                history: None,
+            }),
+        )
+        .await;
+        assert_eq!(traversal_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Disallowed root rejected with 403
+        let bad_root_resp = ask_pr_guide_question_route(
+            State(state),
+            Json(PrGuideAskReq {
+                scope_type: Some("global".into()),
+                scope_id: None,
+                root: Some("/tmp".into()),
+                mode: Some("auto".into()),
+                path: "backend/src/routes.rs".into(),
+                side: Some("new".into()),
+                line: Some(10),
+                code_snippet: None,
+                hunk_diff: None,
+                question: "Why does this exist?".into(),
+                history: None,
+            }),
+        )
+        .await;
+        assert_eq!(bad_root_resp.status(), StatusCode::FORBIDDEN);
+
+        // 4. Prompt builder includes thread goal, location, snippet, hunk, and Q&A history
+        let prompt = build_pr_guide_ask_prompt(
+            None,
+            "backend/src/pr_guide.rs",
+            "new",
+            193,
+            Some("let out = run_git_string(dir, &[\"rev-parse\", \"--show-toplevel\"]).ok()?;"),
+            Some("@@ -0,0 +189,12 @@\n+fn git_toplevel() {}"),
+            "full file diff",
+            &[PrGuideQaTurn {
+                question: "What does rev-parse return?".into(),
+                answer: "It returns the repo root path.".into(),
+            }],
+            "Why canonicalize after checking?",
+        );
+        assert!(prompt.contains("File: backend/src/pr_guide.rs (Line 193, new side)"));
+        assert!(prompt.contains("Focused Line:"));
+        assert!(prompt.contains("Focused Hunk Diff:"));
+        assert!(prompt.contains("Q1: What does rev-parse return?"));
+        assert!(prompt.contains("Why canonicalize after checking?"));
     }
 }

@@ -25,7 +25,8 @@
   import {
     formatMessageTimestamp,
     renderMarkdown,
-    handleMarkdownClickEvent
+    handleMarkdownClickEvent,
+    stripAcpActivityMarkers
   } from '../markdown';
 
   let scrollEl: HTMLDivElement | undefined = $state();
@@ -259,6 +260,8 @@
           <button
             class="private-pill"
             class:compact={store.inspectorOpen}
+            title={bot.is_private ? 'Private — click to manage sharing' : 'Shared — click to manage sharing'}
+            aria-label={bot.is_private ? 'Private bot sharing settings' : 'Shared bot sharing settings'}
             onclick={(e) => {
               e.stopPropagation();
               headerMenuOpen = false;
@@ -297,7 +300,13 @@
               role="menu"
               tabindex="-1"
               onclick={(e) => e.stopPropagation()}
-              onkeydown={(e) => e.key === 'Escape' && (headerMenuOpen = false)}
+              onkeydown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  headerMenuOpen = false;
+                }
+              }}
             >
               <button
                 class="hmenu-item"
@@ -344,7 +353,12 @@
     </header>
 
     <!-- Scrollable messages -->
-    <div class="messages-scroll" bind:this={scrollEl} onscroll={handleScroll}>
+    <div
+      class="messages-scroll"
+      class:has-unread={store.unreadBannerCount > 0}
+      bind:this={scrollEl}
+      onscroll={handleScroll}
+    >
       <div class="messages-inner">
         {#if store.messages.length === 0 && isOnboarding}
           <div class="time-sep">{formatMessageTimestamp(new Date().toISOString())}</div>
@@ -374,7 +388,7 @@
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div class="bubble bot-bubble streaming selectable" onclick={handleMarkdownClick}>
-                <div class="md-content">{@html renderMarkdown(store.streamingText)}</div>
+                <div class="md-content">{@html renderMarkdown(stripAcpActivityMarkers(store.streamingText))}</div>
               </div>
             {:else if isOnboarding}
               <div class="onboard-pulse">
@@ -439,7 +453,7 @@
 <style>
   .chat-pane {
     flex: 1;
-    min-width: 0;
+    min-width: 300px;
     height: 100%;
     background: var(--bg-chat);
     display: flex;
@@ -591,6 +605,10 @@
     flex: 1;
     overflow-y: auto;
     padding: 66px 20px 14px;
+  }
+
+  .messages-scroll.has-unread {
+    padding-top: 98px;
   }
 
   .messages-inner {

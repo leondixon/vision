@@ -13,8 +13,7 @@
 
 <script lang="ts">
   import {
-    CheckCircle2,
-    CircleDot,
+    Check,
     Plus,
     ChevronDown,
     ChevronRight,
@@ -43,7 +42,6 @@
   }: Props = $props();
 
   let collapsed = $state(false);
-  let summaryExpanded = $state(false);
   let showAddForm = $state(false);
   let draftTitle = $state('');
   let draftSummary = $state('');
@@ -55,18 +53,6 @@
 
   const openCount = $derived(openDecisions.length);
   const resolvedCount = $derived(resolvedDecisions.length);
-  const allDone = $derived(decisions.length > 0 && openCount === 0);
-
-  const summaryBannerText = $derived.by(() => {
-    if (decisions.length === 0) return '';
-    if (openCount > 0) {
-      return openDecisions.map((d) => d.title).join(' · ');
-    }
-    const resolvedTitles = resolvedDecisions.map((d) => d.title).join(' · ');
-    return `All ${resolvedCount} resolved: ${resolvedTitles}`;
-  });
-
-  const isSummaryLong = $derived(summaryBannerText.length > 105 || openCount > 2 || resolvedCount > 3);
 
   function toggleCollapsed() {
     collapsed = !collapsed;
@@ -133,23 +119,12 @@
       <span class="panel-title">{title}</span>
 
       {#if openCount > 0}
-        <span class="count-badge is-open" title="{openCount} open">
-          <CircleDot size={11} />
-          <span>{openCount}</span>
+        <span class="panel-count" title="{openCount} open">
+          {openCount} open
         </span>
-      {/if}
-
-      {#if resolvedCount > 0}
-        <span class="count-badge is-resolved" title="{resolvedCount} resolved">
-          <CheckCircle2 size={11} />
-          <span>{resolvedCount}</span>
-        </span>
-      {/if}
-
-      {#if allDone}
-        <span class="all-done-badge">
-          <CheckCircle2 size={12} />
-          <span>All done</span>
+      {:else if resolvedCount > 0}
+        <span class="panel-count" title="{resolvedCount} resolved">
+          All resolved
         </span>
       {/if}
     </button>
@@ -161,27 +136,6 @@
   </div>
 
   {#if !collapsed}
-    {#if summaryBannerText}
-      <div class="summary-strip">
-        <p class="summary-clamp" class:is-expanded={summaryExpanded}>
-          {#if openCount > 0}
-            <span class="summary-prefix">To decide:</span>
-          {/if}
-          {summaryBannerText}
-        </p>
-
-        {#if isSummaryLong}
-          <button
-            type="button"
-            class="more-toggle"
-            onclick={() => (summaryExpanded = !summaryExpanded)}
-          >
-            {summaryExpanded ? 'Less' : 'More'}
-          </button>
-        {/if}
-      </div>
-    {/if}
-
     {#if showAddForm}
       <form class="add-form" onsubmit={submitAdd}>
         <input
@@ -247,17 +201,17 @@
                 onclick={(e) => handleStatusClick(e, decision)}
               >
                 {#if isResolved}
-                  <CheckCircle2 size={15} color="#22c55e" />
+                  <Check size={13} class="status-check-icon" />
                 {:else}
-                  <CircleDot size={15} color="#f59e0b" />
+                  <span class="row-dot" aria-hidden="true"></span>
                 {/if}
               </button>
             {:else}
               <span class="status-icon" aria-hidden="true">
                 {#if isResolved}
-                  <CheckCircle2 size={15} color="#22c55e" />
+                  <Check size={13} class="status-check-icon" />
                 {:else}
-                  <CircleDot size={15} color="#f59e0b" />
+                  <span class="row-dot" aria-hidden="true"></span>
                 {/if}
               </span>
             {/if}
@@ -305,11 +259,10 @@
   .decisions-panel {
     display: flex;
     flex-direction: column;
-    border-radius: 12px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    background: transparent;
+    border: none;
+    border-radius: 0;
     color: var(--text-primary);
-    overflow: hidden;
   }
 
   .panel-header {
@@ -317,12 +270,12 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 9px 12px;
-    background: var(--bg-surface);
+    padding: 6px 2px;
+    background: transparent;
   }
 
   .decisions-panel.is-side .panel-header {
-    padding: 8px 10px;
+    padding: 4px 2px;
   }
 
   .header-toggle {
@@ -354,140 +307,54 @@
     letter-spacing: 0.01em;
   }
 
-  .count-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    padding: 1px 7px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-  }
-
-  .count-badge.is-open {
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.3);
-  }
-
-  .count-badge.is-resolved {
-    color: #22c55e;
-    background: rgba(34, 197, 94, 0.14);
-    border: 1px solid rgba(34, 197, 94, 0.3);
-  }
-
-  .all-done-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 1px 8px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    color: #22c55e;
-    background: rgba(34, 197, 94, 0.14);
-    border: 1px solid rgba(34, 197, 94, 0.32);
+  .panel-count {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-muted);
   }
 
   .add-btn {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 4px 9px;
+    padding: 4px 8px;
     border-radius: 7px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-composer);
-    color: var(--text-primary);
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
     font-size: 11.5px;
-    font-weight: 600;
+    font-weight: 500;
     cursor: pointer;
     flex-shrink: 0;
     transition:
       background-color 0.14s ease,
-      border-color 0.14s ease;
+      color 0.14s ease;
   }
 
   .add-btn:hover {
     background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
-  }
-
-  .summary-strip {
-    display: flex;
-    align-items: flex-end;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 7px 12px 8px;
-    border-top: 1px solid var(--border-subtle);
-    background: var(--bg-composer);
-  }
-
-  .decisions-panel.is-side .summary-strip {
-    padding: 6px 10px 7px;
-  }
-
-  .summary-clamp {
-    margin: 0;
-    font-size: 12px;
-    line-height: 1.42;
-    color: var(--text-secondary);
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-    flex: 1;
-    min-width: 0;
-  }
-
-  .summary-clamp.is-expanded {
-    display: block;
-    -webkit-line-clamp: unset;
-    line-clamp: unset;
-    overflow: visible;
-  }
-
-  .summary-prefix {
-    font-weight: 600;
-    color: var(--text-primary);
-    margin-right: 4px;
-  }
-
-  .more-toggle {
-    padding: 1px 6px;
-    border: none;
-    border-radius: 5px;
-    background: transparent;
-    color: var(--accent-color);
-    font-size: 11.5px;
-    font-weight: 600;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-
-  .more-toggle:hover {
-    background: var(--accent-soft);
+    color: var(--text-strong);
   }
 
   .add-form {
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 9px 12px;
+    padding: 8px 2px;
     border-top: 1px solid var(--border-subtle);
-    background: var(--bg-chat);
+    background: transparent;
   }
 
   .decisions-panel.is-side .add-form {
-    padding: 8px 10px;
+    padding: 7px 2px;
   }
 
   .form-input {
     width: 100%;
     box-sizing: border-box;
-    padding: 6px 9px;
-    border-radius: 7px;
-    border: 1px solid var(--border-medium);
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
     background: var(--bg-composer);
     color: var(--text-primary);
     font-size: 12.5px;
@@ -499,7 +366,7 @@
   }
 
   .form-input:focus {
-    border-color: var(--accent-color);
+    border-color: var(--border-medium);
   }
 
   .form-input::placeholder {
@@ -517,7 +384,7 @@
   .form-btn-cancel {
     padding: 4px 9px;
     border-radius: 7px;
-    border: 1px solid var(--border-subtle);
+    border: none;
     background: transparent;
     color: var(--text-secondary);
     font-size: 11.5px;
@@ -531,11 +398,11 @@
   }
 
   .form-btn-submit {
-    padding: 4px 10px;
-    border-radius: 7px;
-    border: 1px solid var(--accent-border);
-    background: var(--accent-soft);
-    color: var(--accent-color);
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: none;
+    background: var(--text-strong);
+    color: var(--bg-chat);
     font-size: 11.5px;
     font-weight: 600;
     cursor: pointer;
@@ -547,8 +414,7 @@
   }
 
   .empty-state {
-    padding: 10px 12px;
-    border-top: 1px solid var(--border-subtle);
+    padding: 8px 2px;
     font-size: 12px;
     color: var(--text-muted);
   }
@@ -556,14 +422,15 @@
   .decision-list {
     display: flex;
     flex-direction: column;
-    border-top: 1px solid var(--border-subtle);
+    margin-top: 2px;
   }
 
   .decision-row {
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 0 8px;
+    padding: 0 4px;
+    border-radius: 8px;
     border-bottom: 1px solid var(--border-subtle);
     transition: background-color 0.14s ease;
   }
@@ -577,11 +444,23 @@
   }
 
   .decision-row.is-active {
-    background: var(--accent-soft);
+    background: var(--bg-surface-hover);
   }
 
   .decision-row.is-resolved .row-title {
     color: var(--text-secondary);
+  }
+
+  .row-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #d99b26;
+    display: inline-block;
+  }
+
+  :global(.status-check-icon) {
+    color: var(--text-muted);
   }
 
   .status-btn,
@@ -589,8 +468,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 24px;
-    height: 24px;
+    width: 22px;
+    height: 22px;
     border-radius: 6px;
     flex-shrink: 0;
   }
@@ -613,7 +492,7 @@
     gap: 10px;
     flex: 1;
     min-width: 0;
-    padding: 8px 4px;
+    padding: 7px 2px;
     border: none;
     background: transparent;
     color: inherit;
@@ -622,7 +501,7 @@
   }
 
   .decisions-panel.is-side .row-main-btn {
-    padding: 7px 2px;
+    padding: 6px 2px;
   }
 
   .row-copy {
@@ -635,7 +514,7 @@
 
   .row-title {
     font-size: 12.5px;
-    font-weight: 600;
+    font-weight: 550;
     color: var(--text-strong);
     line-height: 1.35;
     overflow: hidden;
@@ -653,10 +532,6 @@
     white-space: nowrap;
   }
 
-  .row-resolution {
-    color: #22c55e;
-  }
-
   .row-right {
     display: flex;
     align-items: center;
@@ -671,9 +546,9 @@
     padding: 1px 6px;
     border-radius: 999px;
     font-size: 10.5px;
-    font-weight: 600;
-    color: var(--text-secondary);
-    background: var(--bg-composer);
+    font-weight: 500;
+    color: var(--text-muted);
+    background: transparent;
     border: 1px solid var(--border-subtle);
   }
 
@@ -682,17 +557,20 @@
     align-items: center;
     gap: 3px;
     font-size: 11.5px;
-    font-weight: 600;
+    font-weight: 500;
     white-space: nowrap;
   }
 
   .cue.is-discuss {
-    color: var(--accent-color);
+    color: var(--text-secondary);
+  }
+
+  .decision-row:hover .cue.is-discuss {
+    color: var(--text-strong);
   }
 
   .cue.is-reopen {
     color: var(--text-muted);
-    font-weight: 500;
   }
 
   .decision-row:hover .cue.is-reopen {

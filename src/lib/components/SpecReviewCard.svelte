@@ -223,18 +223,17 @@
   .spec-card {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 13px 15px;
-    border-radius: 12px;
-    background: var(--bg-surface);
-    border: 1px solid rgba(245, 158, 11, 0.36);
-    border-left: 3px solid #f59e0b;
+    gap: 11px;
+    padding: 15px 18px;
+    border-radius: 18px;
+    background: linear-gradient(180deg, rgba(245, 158, 11, 0.055), var(--bg-surface) 38%);
+    border: 1px solid rgba(245, 158, 11, 0.34);
     color: var(--text-primary);
   }
 
   .spec-card.is-approved {
-    border-color: rgba(34, 197, 94, 0.32);
-    border-left-color: #22c55e;
+    border-color: rgba(34, 197, 94, 0.3);
+    background: linear-gradient(180deg, rgba(34, 197, 94, 0.045), var(--bg-surface) 38%);
   }
 
   .spec-head {
@@ -289,14 +288,15 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 3px 8px;
-    border-radius: 7px;
+    padding: 4px 10px;
+    border-radius: 999px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-composer);
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 500;
     cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
   }
 
   .edit-spec-btn:hover {
@@ -312,10 +312,10 @@
   .spec-body {
     max-height: 420px;
     overflow-y: auto;
-    font-size: 13px;
-    line-height: 1.5;
-    padding: 10px 12px;
-    border-radius: 9px;
+    font-size: 13.5px;
+    line-height: 1.52;
+    padding: 12px 14px;
+    border-radius: 14px;
     background: var(--bg-composer);
     border: 1px solid var(--border-subtle);
   }
@@ -328,8 +328,8 @@
 
   .spec-editor {
     width: 100%;
-    padding: 10px 12px;
-    border-radius: 9px;
+    padding: 12px 14px;
+    border-radius: 14px;
     border: 1px solid var(--border-medium);
     background: var(--bg-composer);
     color: var(--text-primary);
@@ -361,8 +361,9 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 7px 13px;
-    border-radius: 8px;
+    height: 34px;
+    padding: 0 15px;
+    border-radius: 999px;
     border: 1px solid rgba(34, 197, 94, 0.42);
     background: rgba(34, 197, 94, 0.16);
     color: #22c55e;
@@ -387,14 +388,16 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 7px 11px;
-    border-radius: 8px;
+    height: 34px;
+    padding: 0 14px;
+    border-radius: 999px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-composer);
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 500;
     cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease;
   }
 
   .sec-btn:hover:not(:disabled) {
@@ -411,8 +414,9 @@
   .changes-input {
     flex: 1;
     min-width: 0;
-    padding: 7px 10px;
-    border-radius: 8px;
+    height: 34px;
+    padding: 0 14px;
+    border-radius: 999px;
     border: 1px solid var(--border-medium);
     background: var(--bg-composer);
     color: var(--text-primary);
@@ -428,9 +432,9 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 30px;
-    height: 30px;
-    border-radius: 7px;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
     border: 1px solid var(--border-subtle);
     background: transparent;
     color: var(--text-secondary);

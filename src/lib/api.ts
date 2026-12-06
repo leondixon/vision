@@ -20,6 +20,11 @@ import type {
   MacAppStatus,
   MacQueryResponse,
   Message,
+  PrGuideAskRequest,
+  PrGuideAskResponse,
+  PrGuideDiffResponse,
+  PrGuideMode,
+  PrGuideResponse,
   Project,
   Routine,
   SearchResults,
@@ -44,6 +49,14 @@ let authToken = '';
 export async function initApiBase(): Promise<string> {
   if (window.clankers?.getBackendUrl) {
     baseUrl = await window.clankers.getBackendUrl();
+  } else if ((import.meta as any).env?.DEV && !window.clankers) {
+    const rawPort = new URLSearchParams(window.location.search).get('backendPort');
+    if (rawPort && /^\d{4,5}$/.test(rawPort)) {
+      const port = Number(rawPort);
+      if (port >= 1024 && port <= 65535) {
+        baseUrl = `http://127.0.0.1:${port}`;
+      }
+    }
   }
   if (window.clankers?.getAuthToken) {
     try {
@@ -452,6 +465,7 @@ export const api = {
       main_message: ThreadMessage | null;
       parent_thread: Thread | null;
       ready_for_spec?: boolean;
+      ready_to_resume?: boolean;
     }>(`/api/decisions/${decisionId}`, {
       method: 'PATCH',
       body: JSON.stringify(body)
@@ -562,6 +576,11 @@ export const api = {
       onEvent,
       signal
     ),
+  resumeThreadWorkflowStream: (
+    threadId: string,
+    onEvent: (ev: any) => void,
+    signal?: AbortSignal
+  ) => api.streamSse(`/api/threads/${threadId}/workflow/resume`, undefined, onEvent, signal),
   stopThreadRun: (threadId: string) =>
     jsonFetch<{ stopped: boolean }>(`/api/threads/${threadId}/stop`, { method: 'POST' }),
   stopBotRun: (botId: string) =>
@@ -618,6 +637,43 @@ export const api = {
     }
     return res.text();
   },
+
+  getPrGuide: (params?: {
+    scope_type?: 'global' | 'thread' | 'bot';
+    scope_id?: string | null;
+    root?: string | null;
+    mode?: PrGuideMode;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.scope_type) qs.set('scope_type', params.scope_type);
+    if (params?.scope_id) qs.set('scope_id', params.scope_id);
+    if (params?.root) qs.set('root', params.root);
+    if (params?.mode) qs.set('mode', params.mode);
+    const q = qs.toString();
+    return jsonFetch<PrGuideResponse>(`/api/workspace/pr-guide${q ? `?${q}` : ''}`);
+  },
+
+  getPrGuideDiff: (params: {
+    scope_type?: 'global' | 'thread' | 'bot';
+    scope_id?: string | null;
+    root?: string | null;
+    mode?: PrGuideMode;
+    path: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.scope_type) qs.set('scope_type', params.scope_type);
+    if (params.scope_id) qs.set('scope_id', params.scope_id);
+    if (params.root) qs.set('root', params.root);
+    if (params.mode) qs.set('mode', params.mode);
+    qs.set('path', params.path);
+    return jsonFetch<PrGuideDiffResponse>(`/api/workspace/pr-guide/diff?${qs.toString()}`);
+  },
+
+  askPrGuideQuestion: (body: PrGuideAskRequest) =>
+    jsonFetch<PrGuideAskResponse>('/api/workspace/pr-guide/ask', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
 
   async streamSse(
     path: string,

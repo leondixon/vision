@@ -3,6 +3,7 @@
   import { Paperclip, Mic, ArrowUp, Square, X, FileText, AtSign } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
+  import { getEffectiveSwatch } from '../colors';
   import { resolveAttachmentUrl } from '../api';
   import type { Thread } from '../types';
 
@@ -33,7 +34,7 @@
 
   let recognition: any = null;
   let dictationBaseText = '';
-  let lastDictationTrigger = 0;
+  let lastDictationTrigger = untrack(() => store.dictationTriggerCount);
   let loadedDraftKey: string | null = null;
 
   const isSide = $derived(mode === 'side');
@@ -46,6 +47,11 @@
         ? (threadProp ?? store.activeSideThread)
         : (threadProp ?? store.activeThread)
   );
+  const threadSwatch = $derived.by(() => {
+    const participants = thread?.participants ?? store.activeThread?.participants ?? [];
+    const lead = participants.find((p) => p.is_lead) ?? participants[0];
+    return getEffectiveSwatch(lead?.color || '#1884fc', store.settings.accent);
+  });
   const replyTo = $derived(
     isDecision
       ? store.decisionReplyTo
@@ -408,6 +414,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    if (e.isComposing || e.keyCode === 229) return;
     if (mentionQuery !== null && filteredCandidates.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -427,6 +434,7 @@
       }
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         mentionQuery = null;
         mentionStart = -1;
         return;
@@ -448,6 +456,7 @@
 </script>
 
 <div class="thread-composer-outer" class:side-mode={isCompactPane}>
+  <div class="thread-composer-inner">
   {#if mentionQuery !== null && filteredCandidates.length > 0}
     <div class="mention-popover" role="listbox">
       <div class="mp-header">Mention a bot</div>
@@ -603,6 +612,8 @@
         <button
           class="send-circle"
           class:ready={hasContent}
+          style:background={hasContent ? threadSwatch.btnBg : undefined}
+          style:color={hasContent ? threadSwatch.textOnAccent : undefined}
           disabled={!hasContent}
           title="Send message"
           onclick={submit}
@@ -612,29 +623,40 @@
       {/if}
     </div>
   </div>
+  </div>
 </div>
 
 <style>
   .thread-composer-outer {
-    padding: 6px 20px 14px;
-    background: linear-gradient(to top, var(--bg-chat) 78%, rgba(18, 18, 18, 0));
+    padding: 8px 16px 14px;
+    background: linear-gradient(to top, var(--bg-chat) 72%, rgba(18, 18, 18, 0));
     position: relative;
     z-index: 10;
+  }
+
+  .thread-composer-inner {
+    max-width: 780px;
+    margin: 0 auto;
+    position: relative;
   }
 
   .thread-composer-outer.side-mode {
     padding: 6px 14px 12px;
   }
 
+  .thread-composer-outer.side-mode .thread-composer-inner {
+    max-width: none;
+  }
+
   .thread-composer-outer.side-mode .mention-popover {
-    left: 14px;
-    width: min(300px, calc(100% - 28px));
+    left: 0;
+    width: min(300px, 100%);
   }
 
   .mention-popover {
     position: absolute;
-    bottom: calc(100% - 4px);
-    left: 20px;
+    bottom: calc(100% + 6px);
+    left: 0;
     width: 320px;
     max-height: 240px;
     overflow-y: auto;
@@ -796,25 +818,38 @@
     margin-bottom: 8px;
   }
 
+  .thread-composer-outer.side-mode .quick-mentions {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+
+  .thread-composer-outer.side-mode .quick-mentions::-webkit-scrollbar {
+    display: none;
+  }
+
   .qm-chip {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 24px;
-    padding: 0 9px 0 6px;
+    min-height: 26px;
+    padding: 2px 10px 2px 6px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    color: #cfcfd4;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
     font-size: 12px;
     font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
     transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
   }
 
   .qm-chip:hover {
-    background: rgba(255, 255, 255, 0.1);
-    border-color: rgba(255, 255, 255, 0.16);
-    color: #ffffff;
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
   }
 
   .qm-chip.all-chip {
@@ -834,8 +869,8 @@
     gap: 10px;
     background: var(--bg-composer);
     border: 1px solid rgba(255, 255, 255, 0.11);
-    border-radius: 18px;
-    padding: 7px 8px;
+    border-radius: 26px;
+    padding: 6px 7px;
     min-height: 46px;
     transition: border-color 0.15s ease;
   }

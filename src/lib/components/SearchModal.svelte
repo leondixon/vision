@@ -318,6 +318,7 @@
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault();
+      e.stopPropagation();
       store.searchOpen = false;
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();

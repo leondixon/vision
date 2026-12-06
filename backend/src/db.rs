@@ -1519,7 +1519,16 @@ impl Database {
             None => return Ok(None),
         };
         let now = Utc::now().to_rfc3339();
-        let name = req.name.unwrap_or(existing.name);
+        let name = match req.name {
+            Some(n) => {
+                let trimmed = n.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err("Bot name cannot be empty".to_string());
+                }
+                trimmed
+            }
+            None => existing.name,
+        };
         let shape = req.shape.unwrap_or(existing.shape);
         let color = req.color.unwrap_or(existing.color);
         let description = req.description.unwrap_or(existing.description);
@@ -2137,6 +2146,15 @@ impl Database {
     }
 
     pub fn create_routine(&self, bot_id: &str, req: CreateRoutineReq) -> Result<Routine, String> {
+        let title = req.title.trim().to_string();
+        if title.is_empty() {
+            return Err("Routine title cannot be empty".to_string());
+        }
+        let prompt = req.prompt.trim().to_string();
+        if prompt.is_empty() {
+            return Err("Routine prompt cannot be empty".to_string());
+        }
+        let schedule_label = req.schedule_label.trim().to_string();
         let id = format!("rtn-{}", Uuid::new_v4());
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -2146,9 +2164,9 @@ impl Database {
             params![
                 id,
                 bot_id,
-                req.title,
-                req.schedule_label,
-                req.prompt,
+                title,
+                schedule_label,
+                prompt,
                 req.enabled as i64,
                 req.interval_minutes,
                 now
@@ -2228,19 +2246,23 @@ impl Database {
     }
 
     pub fn create_skill(&self, bot_id: &str, req: CreateSkillReq) -> Result<Skill, String> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err("Skill name cannot be empty".to_string());
+        }
         let id = format!("skl-{}", Uuid::new_v4());
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO skills (id, bot_id, name, description, instructions, enabled, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
-            params![id, bot_id, req.name, req.description, req.instructions, now],
+            params![id, bot_id, name, req.description, req.instructions, now],
         )
         .map_err(|e| e.to_string())?;
         Ok(Skill {
             id,
             bot_id: bot_id.to_string(),
-            name: req.name,
+            name,
             description: req.description,
             instructions: req.instructions,
             enabled: true,
@@ -2372,9 +2394,17 @@ impl Database {
     }
 
     pub fn add_bot_connector(&self, bot_id: &str, req: AddBotConnectorReq) -> Result<Connector, String> {
+        let app_id = req.app_id.trim().to_string();
+        if app_id.is_empty() {
+            return Err("Connector app_id cannot be empty".to_string());
+        }
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err("Connector name cannot be empty".to_string());
+        }
         let id = format!("bconn-{}", Uuid::new_v4());
-        let icon_key = if req.icon_key.is_empty() {
-            req.app_id.clone()
+        let icon_key = if req.icon_key.trim().is_empty() {
+            app_id.clone()
         } else {
             req.icon_key
         };
@@ -2382,14 +2412,14 @@ impl Database {
         conn.execute(
             "INSERT INTO connectors (id, bot_id, app_id, name, subtitle, category, icon_key, connected, credentials)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, NULL)",
-            params![id, bot_id, req.app_id, req.name, req.subtitle, req.category, icon_key],
+            params![id, bot_id, app_id, name, req.subtitle, req.category, icon_key],
         )
         .map_err(|e| e.to_string())?;
         Ok(Connector {
             id,
             bot_id: Some(bot_id.to_string()),
-            app_id: req.app_id,
-            name: req.name,
+            app_id,
+            name,
             subtitle: req.subtitle,
             category: req.category,
             icon_key,
@@ -2505,6 +2535,14 @@ impl Database {
     }
 
     pub fn create_vault(&self, req: CreateVaultReq) -> Result<VaultEntry, String> {
+        let label = req.label.trim().to_string();
+        if label.is_empty() {
+            return Err("Vault label cannot be empty".to_string());
+        }
+        let username = req.username.trim().to_string();
+        if username.is_empty() {
+            return Err("Vault username cannot be empty".to_string());
+        }
         let id = format!("vlt-{}", Uuid::new_v4());
         let now = Utc::now().to_rfc3339();
         let enc_password = encrypt_secret(&self.secret_key, &req.password)?;
@@ -2512,15 +2550,15 @@ impl Database {
         conn.execute(
             "INSERT INTO vault_entries (id, bot_id, label, url, username, password, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![id, req.bot_id, req.label, req.url, req.username, enc_password, now],
+            params![id, req.bot_id, label, req.url, username, enc_password, now],
         )
         .map_err(|e| e.to_string())?;
         Ok(VaultEntry {
             id,
             bot_id: req.bot_id,
-            label: req.label,
+            label,
             url: req.url,
-            username: req.username,
+            username,
             password: req.password,
             created_at: now,
         })
@@ -3190,6 +3228,8 @@ impl Database {
                         pid.clone(),
                         role.unwrap_or_else(|| "specialist".to_string()),
                     ));
+                } else {
+                    return Err(format!("Participant bot '{}' not found", pid));
                 }
             }
             let has_chief_in_participants = resolved_participants
@@ -3297,7 +3337,16 @@ impl Database {
             None => return Ok(None),
         };
         let now = Utc::now().to_rfc3339();
-        let title = req.title.unwrap_or(existing.title);
+        let title = match req.title {
+            Some(t) => {
+                let trimmed = t.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err("Thread title cannot be empty".to_string());
+                }
+                trimmed
+            }
+            None => existing.title,
+        };
         let topic = req.topic.unwrap_or(existing.topic);
         let status = req.status.unwrap_or(existing.status);
         let pinned = req.pinned.unwrap_or(existing.pinned);
@@ -5005,6 +5054,24 @@ impl Database {
     // Projects CRUD & Workspace Resolution
     // ========================================================================
 
+    fn resolve_workspaces_base_dir(
+        workspaces_dir: Option<&str>,
+        data_dir: Option<&str>,
+    ) -> std::path::PathBuf {
+        workspaces_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                data_dir
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|d| std::path::PathBuf::from(d).join("workspaces"))
+            })
+            .or_else(|| dirs::home_dir().map(|h| h.join("Clankers").join("workspaces")))
+            .unwrap_or_else(|| std::path::PathBuf::from("workspaces"))
+    }
+
     fn resolve_or_create_project_path_conn(
         conn: &Connection,
         name: &str,
@@ -5021,25 +5088,24 @@ impl Database {
             } else {
                 std::path::PathBuf::from(trimmed)
             };
-            if expanded.is_file() {
+            if !expanded.is_absolute() {
+                return Err("Project path must be an absolute directory path".to_string());
+            }
+            if !expanded.exists() {
+                return Err(format!(
+                    "Project directory does not exist: {}",
+                    expanded.display()
+                ));
+            }
+            if !expanded.is_dir() {
                 return Err("Project path must be a directory, not a file".to_string());
             }
-            fs::create_dir_all(&expanded).map_err(|e| {
-                format!(
-                    "Failed to create project directory {}: {e}",
-                    expanded.display()
-                )
-            })?;
             return Ok(expanded.to_string_lossy().to_string());
         }
 
-        let base = std::env::var("CLANKERS_WORKSPACES_DIR")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| dirs::home_dir().map(|h| h.join("Clankers").join("workspaces")))
-            .unwrap_or_else(|| std::path::PathBuf::from("workspaces"));
+        let ws_env = std::env::var("CLANKERS_WORKSPACES_DIR").ok();
+        let data_env = std::env::var("CLANKERS_DATA_DIR").ok();
+        let base = Self::resolve_workspaces_base_dir(ws_env.as_deref(), data_env.as_deref());
 
         let base_slug = orchestrator::slugify(name);
         let mut candidate = base.join(&base_slug);
@@ -5472,17 +5538,18 @@ impl Database {
                 }
                 let exists: i64 = tx
                     .query_row("SELECT COUNT(*) FROM bots WHERE id = ?1", params![bid], |r| r.get(0))
-                    .unwrap_or(0);
-                if exists > 0 {
-                    seen.push(bid.clone());
-                    let added_at = (now + Duration::milliseconds(idx as i64)).to_rfc3339();
-                    tx.execute(
-                        "INSERT OR IGNORE INTO team_members (team_id, bot_id, added_at)
-                         VALUES (?1, ?2, ?3)",
-                        params![id, bid, added_at],
-                    )
                     .map_err(|e| e.to_string())?;
+                if exists == 0 {
+                    return Err(format!("Bot '{}' not found", bid));
                 }
+                seen.push(bid.clone());
+                let added_at = (now + Duration::milliseconds(idx as i64)).to_rfc3339();
+                tx.execute(
+                    "INSERT OR IGNORE INTO team_members (team_id, bot_id, added_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![id, bid, added_at],
+                )
+                .map_err(|e| e.to_string())?;
             }
 
             let mut attached_projects = Vec::new();
@@ -7529,6 +7596,19 @@ mod tests {
             })
             .is_err());
 
+        // Reject unknown bot_ids instead of silently dropping them
+        assert!(db
+            .create_team(CreateTeamReq {
+                name: "Bad Bot Team".into(),
+                description: "Contains nonexistent bot".into(),
+                color: "#13b8a3".into(),
+                bot_ids: vec!["bot-builder".into(), "bot-nonexistent".into()],
+                project_ids: vec![],
+                workspace_path: None,
+                auto_create_workspace: false,
+            })
+            .is_err());
+
         let created = db
             .create_team(CreateTeamReq {
                 name: "Platform Team".into(),
@@ -7536,7 +7616,6 @@ mod tests {
                 color: "#13b8a3".into(),
                 bot_ids: vec![
                     "bot-builder".into(),
-                    "bot-nonexistent".into(),
                     "bot-chief-of-staff".into(),
                     "bot-builder".into(),
                 ],
@@ -7548,7 +7627,7 @@ mod tests {
         assert_eq!(created.name, "Platform Team");
         assert_eq!(created.description, "Infra and reliability");
         assert_eq!(created.color, "#13b8a3");
-        // Nonexistent bot ignored, duplicate deduped, Chief of Staff ordered first
+        // Duplicate deduped, Chief of Staff ordered first
         assert_eq!(created.members.len(), 2);
         assert_eq!(created.members[0].bot_id, "bot-chief-of-staff");
         assert_eq!(created.members[1].bot_id, "bot-builder");
@@ -8007,6 +8086,46 @@ mod tests {
 
         std::env::remove_var("CLANKERS_WORKSPACES_DIR");
         let _ = fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn test_project_path_validation_and_workspaces_base_precedence() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Explicit relative path is rejected
+        assert!(db
+            .create_project(CreateProjectReq {
+                name: "Rel".into(),
+                description: String::new(),
+                path: Some("relative/path".into()),
+                color: "#1884fc".into(),
+            })
+            .is_err());
+
+        // Explicit nonexistent absolute path is rejected
+        let missing = std::env::temp_dir().join(format!("clankers-missing-{}", Uuid::new_v4()));
+        assert!(db
+            .create_project(CreateProjectReq {
+                name: "Missing".into(),
+                description: String::new(),
+                path: Some(missing.to_string_lossy().to_string()),
+                color: "#1884fc".into(),
+            })
+            .is_err());
+
+        // Precedence: CLANKERS_WORKSPACES_DIR > CLANKERS_DATA_DIR/workspaces > ~/Clankers/workspaces
+        assert_eq!(
+            Database::resolve_workspaces_base_dir(Some("/custom/ws"), Some("/custom/data")),
+            std::path::PathBuf::from("/custom/ws")
+        );
+        assert_eq!(
+            Database::resolve_workspaces_base_dir(None, Some("/tmp/clankers-isolated")),
+            std::path::PathBuf::from("/tmp/clankers-isolated/workspaces")
+        );
+        assert_eq!(
+            Database::resolve_workspaces_base_dir(Some("   "), Some("/tmp/clankers-isolated")),
+            std::path::PathBuf::from("/tmp/clankers-isolated/workspaces")
+        );
     }
 
     #[test]

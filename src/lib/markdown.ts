@@ -568,8 +568,10 @@ export function stripAcpActivityMarkers(raw: string): string {
   let out = raw
     // Complete _[Thinking...]_ or __[Thinking...]__ markers
     .replace(/_{1,2}\[\s*thinking(?:\.\.\.|…)?\s*\]_{1,2}/gi, '')
-    // Complete _[Using tool: ...]_ or __[Using tool: ...]__ markers
-    .replace(/_{1,2}\[\s*using tool:[^\n\]]*\](?:_{1,2})?/gi, '')
+    // Complete _[Using tool: ...]_ or __[Using tool: ...]__ markers (including multiline tool titles)
+    .replace(/_{1,2}\[\s*using tool:[\s\S]*?\]_{1,2}/gi, '')
+    // Complete single-line [Using tool: ...] without trailing underscores
+    .replace(/_{1,2}\[\s*using tool:[^\n\]]*\]/gi, '')
     // Truncated / unclosed trailing _[Thinking... or _[Using tool:... markers
     .replace(/_{1,2}\[\s*(?:thinking|using tool:)[^\n]*/gi, '');
 

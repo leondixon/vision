@@ -199,8 +199,12 @@ pub fn resolve_allowed_workspace_roots(
 
     match scope_type {
         "thread" => {
+            let mut has_explicit_projects = false;
             if let Some(tid) = scope_id.map(str::trim).filter(|s| !s.is_empty()) {
                 if let Ok(Some(thread)) = db.get_thread(tid) {
+                    if !thread.projects.is_empty() {
+                        has_explicit_projects = true;
+                    }
                     for proj in &thread.projects {
                         push_unique_root(&mut roots, &mut seen, proj.name.clone(), &proj.path, "project");
                     }
@@ -215,6 +219,9 @@ pub fn resolve_allowed_workspace_roots(
                     }
                     if let Some(ref parent_id) = thread.parent_thread_id {
                         if let Ok(Some(parent)) = db.get_thread(parent_id) {
+                            if !parent.projects.is_empty() {
+                                has_explicit_projects = true;
+                            }
                             for proj in &parent.projects {
                                 push_unique_root(
                                     &mut roots,
@@ -259,6 +266,28 @@ pub fn resolve_allowed_workspace_roots(
                     "bot_working_dir",
                 );
             }
+            if !has_explicit_projects
+                && roots
+                    .iter()
+                    .all(|r| !crate::pr_guide::is_git_repo_dir(Path::new(&r.path)))
+            {
+                if let Some(toplevel) = crate::pr_guide::current_git_workspace_root() {
+                    let label = toplevel
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Workspace")
+                        .to_string();
+                    push_unique_root(
+                        &mut roots,
+                        &mut seen,
+                        label,
+                        &toplevel.to_string_lossy(),
+                        "current_workspace",
+                    );
+                }
+            }
         }
         "bot" => {
             if let Some(bid) = scope_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -300,6 +329,27 @@ pub fn resolve_allowed_workspace_roots(
                             "bot_working_dir",
                         );
                     }
+                }
+            }
+            if roots
+                .iter()
+                .all(|r| !crate::pr_guide::is_git_repo_dir(Path::new(&r.path)))
+            {
+                if let Some(toplevel) = crate::pr_guide::current_git_workspace_root() {
+                    let label = toplevel
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Workspace")
+                        .to_string();
+                    push_unique_root(
+                        &mut roots,
+                        &mut seen,
+                        label,
+                        &toplevel.to_string_lossy(),
+                        "current_workspace",
+                    );
                 }
             }
         }
@@ -1390,6 +1440,112 @@ Done!"##;
         assert_eq!(bad.unwrap_err().0, StatusCode::FORBIDDEN);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_global_scope_falls_back_to_current_git_workspace_and_blocks_outside() {
+        let db = Database::open_in_memory().unwrap();
+        let Some(repo_root) = crate::pr_guide::current_git_workspace_root() else {
+            return;
+        };
+
+        let roots = resolve_allowed_workspace_roots(&db, "global", None);
+        assert!(roots.iter().any(|r| {
+            r.source == "current_workspace"
+                && fs::canonicalize(&r.path).ok().as_ref() == Some(&repo_root)
+        }));
+
+        // Canonical file inside current git repo is allowed under global scope
+        let allowed_file = repo_root.join("backend/Cargo.toml");
+        if allowed_file.is_file() {
+            let art = create_validated_artifact(
+                &db,
+                CreateArtifactReq {
+                    scope_type: "global".into(),
+                    scope_id: None,
+                    message_id: None,
+                    created_by_bot_id: None,
+                    title: "Cargo.toml".into(),
+                    kind: "code".into(),
+                    source_type: "file".into(),
+                    url: None,
+                    file_path: Some(allowed_file.to_string_lossy().to_string()),
+                    content: None,
+                    language: Some("toml".into()),
+                    pinned: false,
+                },
+            )
+            .expect("file inside current git repo should be allowed in global scope");
+            assert_eq!(art.scope_type, "global");
+        }
+
+        // /etc/passwd and outside temp file must still be rejected with 403 Forbidden
+        let etc_err = create_validated_artifact(
+            &db,
+            CreateArtifactReq {
+                scope_type: "global".into(),
+                scope_id: None,
+                message_id: None,
+                created_by_bot_id: None,
+                title: "passwd".into(),
+                kind: "text".into(),
+                source_type: "file".into(),
+                url: None,
+                file_path: Some("/etc/passwd".into()),
+                content: None,
+                language: None,
+                pinned: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(etc_err.0, StatusCode::FORBIDDEN);
+
+        let outside = std::env::temp_dir().join(format!("clankers-outside-{}.txt", Uuid::new_v4()));
+        fs::write(&outside, "secret").unwrap();
+        let outside_err = create_validated_artifact(
+            &db,
+            CreateArtifactReq {
+                scope_type: "global".into(),
+                scope_id: None,
+                message_id: None,
+                created_by_bot_id: None,
+                title: "outside".into(),
+                kind: "text".into(),
+                source_type: "file".into(),
+                url: None,
+                file_path: Some(outside.to_string_lossy().to_string()),
+                content: None,
+                language: None,
+                pinned: false,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(outside_err.0, StatusCode::FORBIDDEN);
+        let _ = fs::remove_file(&outside);
+
+        // Thread without explicit projects also falls back to current git workspace
+        let no_proj_thread = db
+            .create_thread(CreateThreadReq {
+                title: "No Project Thread".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        let thread_roots = resolve_allowed_workspace_roots(&db, "thread", Some(&no_proj_thread.id));
+        assert!(thread_roots.iter().any(|r| {
+            r.source == "current_workspace"
+                && fs::canonicalize(&r.path).ok().as_ref() == Some(&repo_root)
+        }));
     }
 
     #[test]

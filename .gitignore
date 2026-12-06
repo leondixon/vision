@@ -4,3 +4,4 @@ release/
 backend/target/
 .DS_Store
 *.log
+test-repo/

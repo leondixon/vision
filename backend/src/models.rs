@@ -815,6 +815,10 @@ pub enum ThreadStreamEvent {
         artifact: Artifact,
         auto_open: bool,
     },
+    ParentOutcomePosted {
+        message: ThreadMessage,
+        thread: Thread,
+    },
     StreamComplete {
         thread: Thread,
     },

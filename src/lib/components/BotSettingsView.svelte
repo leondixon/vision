@@ -44,6 +44,7 @@
   let editingAbout = $state(false);
   let descDraft = $state('');
   let promptDraft = $state('');
+  let savingAbout = $state(false);
   let antigravityModelDraft = $state('');
   let customAntigravityModelMode = $state(false);
   let workingDirDraft = $state('');
@@ -58,6 +59,7 @@
   let vaultUrl = $state('');
   let vaultUser = $state('');
   let vaultPass = $state('');
+  let savingVault = $state(false);
   let revealedVaultIds = $state<Record<string, boolean>>({});
 
   let editingVaultId = $state<string | null>(null);
@@ -71,6 +73,7 @@
   let skillName = $state('');
   let skillDesc = $state('');
   let skillInst = $state('');
+  let savingSkill = $state(false);
 
   let editingSkillId = $state<string | null>(null);
   let editSkillName = $state('');
@@ -147,6 +150,14 @@
     if (currentId !== lastBotId) {
       lastBotId = currentId;
       editingName = false;
+      editingAvatar = false;
+      editingAbout = false;
+      addingConnector = false;
+      connectorQuery = '';
+      addingVault = false;
+      editingVaultId = null;
+      addingSkill = false;
+      editingSkillId = null;
       confirmingClear = false;
       customAntigravityModelMode = false;
     }
@@ -238,13 +249,20 @@
   }
 
   async function saveAbout() {
-    if (!bot) return;
-    await store.updateBot(bot.id, {
-      description: descDraft.trim(),
-      system_prompt: promptDraft.trim()
-    });
-    editingAbout = false;
-    store.showToast('Bot details saved');
+    if (!bot || savingAbout) return;
+    savingAbout = true;
+    try {
+      await store.updateBot(bot.id, {
+        description: descDraft.trim(),
+        system_prompt: promptDraft.trim()
+      });
+      editingAbout = false;
+      store.showToast('Bot details saved');
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to save Bot details');
+    } finally {
+      savingAbout = false;
+    }
   }
 
   function toggleRevealVault(id: string) {
@@ -252,19 +270,26 @@
   }
 
   async function saveVault() {
-    if (!bot || !canSaveVault) return;
-    await store.addVaultEntry({
-      bot_id: bot.id,
-      label: vaultLabel.trim(),
-      url: vaultUrl.trim(),
-      username: vaultUser.trim(),
-      password: vaultPass
-    });
-    vaultLabel = '';
-    vaultUrl = '';
-    vaultUser = '';
-    vaultPass = '';
-    addingVault = false;
+    if (!bot || !canSaveVault || savingVault) return;
+    savingVault = true;
+    try {
+      await store.addVaultEntry({
+        bot_id: bot.id,
+        label: vaultLabel.trim(),
+        url: vaultUrl.trim(),
+        username: vaultUser.trim(),
+        password: vaultPass
+      });
+      vaultLabel = '';
+      vaultUrl = '';
+      vaultUser = '';
+      vaultPass = '';
+      addingVault = false;
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to save login');
+    } finally {
+      savingVault = false;
+    }
   }
 
   function startEditVault(v: VaultEntry) {
@@ -292,12 +317,19 @@
   }
 
   async function saveSkill() {
-    if (!canSaveSkill) return;
-    await store.createSkill(skillName.trim(), skillDesc.trim(), skillInst.trim());
-    skillName = '';
-    skillDesc = '';
-    skillInst = '';
-    addingSkill = false;
+    if (!canSaveSkill || savingSkill) return;
+    savingSkill = true;
+    try {
+      await store.createSkill(skillName.trim(), skillDesc.trim(), skillInst.trim());
+      skillName = '';
+      skillDesc = '';
+      skillInst = '';
+      addingSkill = false;
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to create skill');
+    } finally {
+      savingSkill = false;
+    }
   }
 
   function startEditSkill(sk: Skill) {
@@ -455,6 +487,8 @@
                 e.preventDefault();
                 saveName();
               } else if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
                 editingName = false;
               }
             }}
@@ -520,8 +554,10 @@
               <textarea class="field-ta selectable" rows="4" bind:value={promptDraft} placeholder="Custom instructions for this Bot..."></textarea>
             </label>
             <div class="edit-actions">
-              <button class="pill-ghost" onclick={() => (editingAbout = false)}>Cancel</button>
-              <button class="pill-white" onclick={saveAbout}>Save</button>
+              <button class="pill-ghost" disabled={savingAbout} onclick={() => (editingAbout = false)}>Cancel</button>
+              <button class="pill-white" disabled={savingAbout} onclick={saveAbout}>
+                {savingAbout ? 'Saving...' : 'Save'}
+              </button>
             </div>
           </div>
         {:else}
@@ -876,8 +912,10 @@
               <input class="f-in selectable" placeholder="Username / Email *" bind:value={vaultUser} />
               <input class="f-in selectable" type="password" placeholder="Password" bind:value={vaultPass} />
               <div class="edit-actions">
-                <button class="pill-ghost" onclick={() => (addingVault = false)}>Cancel</button>
-                <button class="pill-white" disabled={!canSaveVault} onclick={saveVault}>Save login</button>
+                <button class="pill-ghost" disabled={savingVault} onclick={() => (addingVault = false)}>Cancel</button>
+                <button class="pill-white" disabled={!canSaveVault || savingVault} onclick={saveVault}>
+                  {savingVault ? 'Saving...' : 'Save login'}
+                </button>
               </div>
             </div>
           {/if}
@@ -1062,8 +1100,10 @@
               <input class="f-in selectable" placeholder="Short description" bind:value={skillDesc} />
               <textarea class="field-ta selectable" rows="3" placeholder="Step-by-step instructions..." bind:value={skillInst}></textarea>
               <div class="edit-actions">
-                <button class="pill-ghost" onclick={() => (addingSkill = false)}>Cancel</button>
-                <button class="pill-white" disabled={!canSaveSkill} onclick={saveSkill}>Save skill</button>
+                <button class="pill-ghost" disabled={savingSkill} onclick={() => (addingSkill = false)}>Cancel</button>
+                <button class="pill-white" disabled={!canSaveSkill || savingSkill} onclick={saveSkill}>
+                  {savingSkill ? 'Saving...' : 'Save skill'}
+                </button>
               </div>
             </div>
           {/if}
@@ -1125,31 +1165,45 @@
     height: 36px;
     padding: 0 14px;
     border-radius: 999px;
-    background: rgba(24, 24, 26, 0.82);
-    backdrop-filter: blur(12px);
-    color: #f0f0f0;
+    background: rgba(31, 31, 33, 0.86);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #f5f5f5;
     display: inline-flex;
     align-items: center;
     gap: 7px;
     font-size: 13.5px;
     font-weight: 500;
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+
+  .banner-pill:hover {
+    background: rgba(42, 42, 45, 0.94);
+    border-color: rgba(255, 255, 255, 0.2);
   }
 
   .banner-close {
     width: 36px;
     height: 36px;
     border-radius: 50%;
-    background: rgba(24, 24, 26, 0.82);
-    backdrop-filter: blur(12px);
-    color: #f0f0f0;
+    background: rgba(31, 31, 33, 0.86);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    color: #f5f5f5;
     display: flex;
     align-items: center;
     justify-content: center;
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+
+  .banner-close:hover {
+    background: rgba(42, 42, 45, 0.94);
+    border-color: rgba(255, 255, 255, 0.2);
   }
 
   .settings-body {
-    padding: 0 32px 40px;
-    max-width: 740px;
+    padding: 0 28px 44px;
+    max-width: 780px;
     width: 100%;
     margin: 0 auto;
   }
@@ -1172,9 +1226,9 @@
 
   .avatar-picker-card {
     background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
-    border-radius: 14px;
-    padding: 12px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 18px;
+    padding: 14px;
     margin-bottom: 14px;
     display: flex;
     flex-direction: column;
@@ -1278,19 +1332,26 @@
   }
 
   .tabs {
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     margin-top: 20px;
     margin-bottom: 22px;
+    flex-wrap: wrap;
   }
 
   .tab-btn {
-    padding: 6px 14px;
+    height: 32px;
+    padding: 0 14px;
     border-radius: 999px;
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 500;
     color: var(--text-secondary);
+    transition: background 0.14s ease, color 0.14s ease;
   }
 
   .tab-btn:hover {
@@ -1300,22 +1361,24 @@
   .tab-btn.active {
     background: var(--bg-surface-hover);
     color: var(--text-strong);
+    font-weight: 600;
   }
 
   .sec-label {
-    font-size: 13px;
+    font-size: 12.5px;
+    font-weight: 500;
     color: var(--text-secondary);
-    margin: 18px 0 10px;
+    margin: 18px 4px 10px;
   }
 
   .danger-label {
-    color: #f87171;
+    color: #ef4444;
   }
 
   .section-card {
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
-    border-radius: 14px;
+    border-radius: 18px;
     overflow: hidden;
   }
 
@@ -1542,8 +1605,8 @@
   .inline-form {
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
-    border-radius: 14px;
-    padding: 14px;
+    border-radius: 18px;
+    padding: 16px;
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -1568,8 +1631,8 @@
     width: 100%;
     background: var(--bg-composer);
     border: 1px solid var(--border-medium);
-    border-radius: 10px;
-    padding: 9px 11px;
+    border-radius: 12px;
+    padding: 9px 12px;
     font-size: 13.5px;
     color: var(--text-strong);
     outline: none;
@@ -1617,11 +1680,13 @@
 
   .icon-act {
     color: var(--text-secondary);
-    padding: 6px;
-    border-radius: 8px;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
     display: flex;
     align-items: center;
     justify-content: center;
+    transition: background 0.12s ease, color 0.12s ease;
   }
 
   .icon-act:hover {
@@ -1631,16 +1696,18 @@
 
   .icon-del {
     color: var(--text-secondary);
-    padding: 6px;
-    border-radius: 8px;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
     display: flex;
     align-items: center;
     justify-content: center;
+    transition: background 0.12s ease, color 0.12s ease;
   }
 
   .icon-del:hover {
-    color: #f04d58;
-    background: rgba(240, 77, 88, 0.1);
+    color: #ef4444;
+    background: rgba(239, 68, 68, 0.12);
   }
 
   .runtime-title-row {
@@ -1651,21 +1718,21 @@
   }
 
   .rt-pill {
-    padding: 2px 8px;
+    padding: 2px 9px;
     border-radius: 999px;
     font-size: 11px;
-    font-weight: 500;
+    font-weight: 600;
     white-space: nowrap;
   }
 
   .rt-pill.ok {
-    background: rgba(20, 195, 112, 0.16);
-    color: #3be08d;
+    background: rgba(34, 197, 94, 0.14);
+    color: #22c55e;
   }
 
   .rt-pill.warn {
-    background: rgba(245, 158, 11, 0.16);
-    color: #fbbf24;
+    background: rgba(245, 158, 11, 0.14);
+    color: #f59e0b;
   }
 
   .dir-input-group {
@@ -1676,9 +1743,9 @@
   }
 
   .dir-pick-btn {
-    height: 32px;
-    width: 32px;
-    border-radius: 9px;
+    height: 34px;
+    width: 34px;
+    border-radius: 50%;
     background: var(--bg-surface-hover);
     border: 1px solid var(--border-medium);
     color: var(--text-strong);
@@ -1696,9 +1763,9 @@
   .dark-in {
     background: var(--bg-composer);
     border: 1px solid var(--border-medium);
-    border-radius: 9px;
-    padding: 0 11px;
-    height: 32px;
+    border-radius: 12px;
+    padding: 0 12px;
+    height: 34px;
     font-size: 13px;
     color: var(--text-strong);
     outline: none;

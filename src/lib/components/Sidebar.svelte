@@ -110,6 +110,12 @@
 
   let sectionPopover = $state<{ bot: Bot; x: number; y: number } | null>(null);
   let sectionDraft = $state('');
+  let confirmDeleteTeamId = $state<string | null>(null);
+  let confirmDeleteProjectId = $state<string | null>(null);
+
+  function focusOnMount(node: HTMLElement) {
+    node.focus();
+  }
 
   let showArchivedThreads = $state(false);
   let startingQuickTask = $state(false);
@@ -166,11 +172,7 @@
   }
 
   function openBotContextAt(rawX: number, rawY: number, bot: Bot) {
-    plusMenuOpen = false;
-    userMenuOpen = false;
-    threadContextMenu = null;
-    teamContextMenu = null;
-    sectionPopover = null;
+    closeMenus();
     const { x, y } = clampMenuPos(rawX, rawY, 230, 390);
     botContextMenu = { bot, x, y };
   }
@@ -188,34 +190,21 @@
 
   function openThreadContext(e: MouseEvent, thread: Thread) {
     e.preventDefault();
-    plusMenuOpen = false;
-    userMenuOpen = false;
-    botContextMenu = null;
-    teamContextMenu = null;
-    sectionPopover = null;
+    closeMenus();
     const { x, y } = clampMenuPos(e.clientX, e.clientY, 230, 320);
     threadContextMenu = { thread, x, y };
   }
 
   function openTeamContext(e: MouseEvent, team: Team) {
     e.preventDefault();
-    plusMenuOpen = false;
-    userMenuOpen = false;
-    botContextMenu = null;
-    threadContextMenu = null;
-    sectionPopover = null;
+    closeMenus();
     const { x, y } = clampMenuPos(e.clientX, e.clientY, 224, 170);
     teamContextMenu = { team, x, y };
   }
 
   function openProjectContext(e: MouseEvent, project: Project) {
     e.preventDefault();
-    plusMenuOpen = false;
-    userMenuOpen = false;
-    botContextMenu = null;
-    threadContextMenu = null;
-    teamContextMenu = null;
-    sectionPopover = null;
+    closeMenus();
     const { x, y } = clampMenuPos(e.clientX, e.clientY, 224, 190);
     projectContextMenu = { project, x, y };
   }
@@ -228,6 +217,28 @@
     teamContextMenu = null;
     projectContextMenu = null;
     sectionPopover = null;
+    confirmDeleteTeamId = null;
+    confirmDeleteProjectId = null;
+  }
+
+  function hasOpenMenu(): boolean {
+    return Boolean(
+      plusMenuOpen ||
+        userMenuOpen ||
+        botContextMenu ||
+        threadContextMenu ||
+        teamContextMenu ||
+        projectContextMenu ||
+        sectionPopover
+    );
+  }
+
+  function handleWindowKeydownCapture(e: KeyboardEvent) {
+    if (e.key === 'Escape' && hasOpenMenu()) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenus();
+    }
   }
 
   function shortenPath(rawPath: string): string {
@@ -294,7 +305,7 @@
   }
 </script>
 
-<svelte:window onclick={closeMenus} />
+<svelte:window onclick={closeMenus} onkeydowncapture={handleWindowKeydownCapture} />
 
 <aside class="sidebar">
   <!-- Top drag header with native macOS traffic light inset -->
@@ -334,36 +345,36 @@
           runQuickTask();
         }}
       >
-        <Zap size={13} strokeWidth={2.2} />
+        <Zap size={12} strokeWidth={2.2} />
         <span>{startingQuickTask ? 'Starting…' : 'Quick Task'}</span>
       </button>
 
       <button
         class="icon-circle"
         title="Search (⌘K)"
+        aria-label="Search"
         onclick={(e) => {
           e.stopPropagation();
           closeMenus();
           store.searchOpen = true;
         }}
       >
-        <Search size={16} strokeWidth={1.9} />
+        <Search size={15} strokeWidth={1.9} />
       </button>
 
       <div class="plus-wrap">
         <button
           class="icon-circle"
           title="New Bot or Thread"
+          aria-label="New Bot or Thread"
           onclick={(e) => {
             e.stopPropagation();
-            userMenuOpen = false;
-            botContextMenu = null;
-            threadContextMenu = null;
-            teamContextMenu = null;
-            plusMenuOpen = !plusMenuOpen;
+            const next = !plusMenuOpen;
+            closeMenus();
+            plusMenuOpen = next;
           }}
         >
-          <Plus size={17} strokeWidth={1.9} />
+          <Plus size={16} strokeWidth={1.9} />
         </button>
 
         {#if plusMenuOpen}
@@ -531,7 +542,7 @@
         {@const tBusy = store.isThreadStreaming(thread.id) || tWorking.length > 0}
         <div
           class="thread-row"
-          class:selected={store.activeView === 'thread' && store.activeThread?.id === thread.id}
+          class:selected={store.activeView === 'thread' && !store.botSettingsOpen && store.activeThread?.id === thread.id}
           class:resolved={thread.status === 'resolved' || thread.status === 'archived'}
           class:working={tBusy}
           role="button"
@@ -551,100 +562,106 @@
                 onclick={(e) => e.stopPropagation()}
                 onblur={() => commitRenameThread(thread)}
                 onkeydown={(e) => {
-                  if (e.key === 'Enter') commitRenameThread(thread);
-                  if (e.key === 'Escape') renamingThreadId = null;
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    commitRenameThread(thread);
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    renamingThreadId = null;
+                  }
                 }}
               />
             {:else}
-              <span class="thread-slug-text">{thread.slug}</span>
+              <span class="thread-slug-text" title={`#${thread.slug}`}>{thread.slug}</span>
             {/if}
 
-            {#if tBusy}
-              <span
-                class="thread-working-indicator"
-                class:multi={tWorking.length > 1}
-                title={tWorking.length > 0
-                  ? `Working: ${tWorking.map((b) => b.name).join(', ')}`
-                  : 'Working…'}
-              >
-                {#if tWorking.length > 1}
-                  <span class="twi-count">{tWorking.length}</span>
-                {/if}
-                <TypingDots size={4} color="#f59e0b" />
-              </span>
-            {:else if (thread.open_decision_count ?? 0) > 0}
-              <span
-                class="thread-decision-dot"
-                title="{thread.open_decision_count} open decision(s)"
-              >
-                <AlertTriangle size={11} />
-              </span>
-            {/if}
+            <div class="thread-top-right">
+              {#if tBusy}
+                <span
+                  class="thread-working-indicator"
+                  class:multi={tWorking.length > 1}
+                  title={tWorking.length > 0
+                    ? `Working: ${tWorking.map((b) => b.name).join(', ')}`
+                    : 'Working…'}
+                >
+                  {#if tWorking.length > 1}
+                    <span class="twi-count">{tWorking.length}</span>
+                  {/if}
+                  <TypingDots size={4} color="#f59e0b" />
+                </span>
+              {:else if (thread.open_decision_count ?? 0) > 0}
+                <span
+                  class="decision-count-pill"
+                  title="{thread.open_decision_count} {thread.open_decision_count === 1 ? 'decision needs' : 'decisions need'} your input"
+                >
+                  <CircleDot size={10} />
+                  <span>{thread.open_decision_count}</span>
+                </span>
+              {:else if thread.status === 'resolved'}
+                <span class="resolved-pill" title="Resolved">
+                  <CheckCircle2 size={12} />
+                </span>
+              {:else if thread.status === 'archived'}
+                <span class="archived-pill" title="Archived">
+                  <Archive size={12} />
+                </span>
+              {/if}
 
-            {#if thread.status === 'resolved'}
-              <span class="resolved-pill" title="Resolved">
-                <CheckCircle2 size={11} />
-              </span>
-            {:else if thread.status === 'archived'}
-              <span class="archived-pill" title="Archived">
-                <Archive size={11} />
-              </span>
-            {/if}
-
-            {#if (thread.open_decision_count ?? 0) > 0}
-              <span
-                class="decision-count-pill"
-                title="{thread.open_decision_count} {thread.open_decision_count === 1 ? 'decision needs' : 'decisions need'} your input"
-              >
-                <CircleDot size={10} />
-                <span>{thread.open_decision_count}</span>
-              </span>
-            {/if}
-
-            {#if (thread.side_thread_count ?? 0) > 0}
-              <span
-                class="side-count-pill"
-                title="{thread.side_thread_count} side {thread.side_thread_count === 1 ? 'thread' : 'threads'}"
-              >
-                <GitBranch size={10} />
-                <span>{thread.side_thread_count}</span>
-              </span>
-            {/if}
-
-            {#if tWorking.length > 0}
-              <div class="mini-stack">
-                {#each tWorking.slice(0, 3) as wb (wb.id)}
-                  <span class="mini-av is-working" title={`${wb.name} is working`}>
-                    <BotAvatar shape={wb.shape} color={wb.color} size={16} outlined={true} animate="think" />
-                  </span>
-                {/each}
-              </div>
-            {:else if thread.participants.length > 0}
-              <div class="mini-stack">
-                {#each thread.participants.slice(0, 3) as p (p.bot_id)}
-                  <span class="mini-av">
-                    <BotAvatar shape={p.shape} color={p.color} size={16} outlined={true} />
-                  </span>
-                {/each}
-              </div>
-            {/if}
-
-            {#if thread.unread_count > 0 && !(store.activeView === 'thread' && store.activeThread?.id === thread.id)}
-              <span class="unread-dot"></span>
-            {/if}
-          </div>
-
-          {#if tBusy}
-            <div class="thread-preview is-working-preview">
-              {#if tWorking.length > 0}
-                Working: {tWorking.map((b) => b.name).join(', ')}
-              {:else}
-                Working…
+              {#if thread.unread_count > 0 && !(store.activeView === 'thread' && store.activeThread?.id === thread.id)}
+                <span class="unread-dot"></span>
               {/if}
             </div>
-          {:else if thread.last_message_preview || thread.title}
-            <div class="thread-preview">
-              {thread.last_message_preview || thread.title}
+          </div>
+
+          {#if tBusy || thread.last_message_preview || thread.title || (thread.side_thread_count ?? 0) > 0 || thread.participants.length > 0}
+            <div class="thread-sub">
+              {#if tBusy}
+                <div class="thread-preview is-working-preview">
+                  {#if tWorking.length > 0}
+                    Working: {tWorking.map((b) => b.name).join(', ')}
+                  {:else}
+                    Working…
+                  {/if}
+                </div>
+              {:else}
+                <div class="thread-preview">
+                  {thread.last_message_preview || thread.title}
+                </div>
+              {/if}
+
+              {#if (thread.side_thread_count ?? 0) > 0 || tWorking.length > 0 || thread.participants.length > 0}
+                <div class="thread-meta-right">
+                  {#if (thread.side_thread_count ?? 0) > 0}
+                    <span
+                      class="side-count-pill"
+                      title="{thread.side_thread_count} side {thread.side_thread_count === 1 ? 'thread' : 'threads'}"
+                    >
+                      <GitBranch size={9.5} />
+                      <span>{thread.side_thread_count}</span>
+                    </span>
+                  {/if}
+
+                  {#if tWorking.length > 0}
+                    <div class="mini-stack">
+                      {#each tWorking.slice(0, 3) as wb (wb.id)}
+                        <span class="mini-av is-working" title={`${wb.name} is working`}>
+                          <BotAvatar shape={wb.shape} color={wb.color} size={15} outlined={true} animate="think" />
+                        </span>
+                      {/each}
+                    </div>
+                  {:else if thread.participants.length > 0}
+                    <div class="mini-stack">
+                      {#each thread.participants.slice(0, 3) as p (p.bot_id)}
+                        <span class="mini-av">
+                          <BotAvatar shape={p.shape} color={p.color} size={15} outlined={true} />
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
             </div>
           {/if}
         </div>
@@ -652,7 +669,7 @@
     {/if}
 
     <!-- Thread Agents Section (contextual to active thread) -->
-    {#if store.activeThread && store.activeThread.participants.length > 0}
+    {#if store.activeView === 'thread' && !store.botSettingsOpen && store.activeThread && store.activeThread.participants.length > 0}
       {@const activeThread = store.activeThread}
       <div class="section-header-row thread-agents-hdr">
         <span class="section-label">Thread Agents</span>
@@ -677,18 +694,20 @@
           onfocus={(e) => openAgentHover(p.bot_id, e.currentTarget as HTMLElement)}
           onblur={scheduleCloseHover}
         >
-          <BotAvatar
-            shape={p.shape}
-            color={p.color}
-            size={20}
-            animate={botWorkCtx ? 'think' : 'none'}
-          />
+          <span class="lead-slot">
+            <BotAvatar
+              shape={p.shape}
+              color={p.color}
+              size={20}
+              animate={botWorkCtx ? 'think' : 'none'}
+            />
+          </span>
           <span class="ta-name">{p.name}</span>
           {#if botWorkCtx}
             <span class="ta-state is-working">
               <TypingDots size={4} color="#f59e0b" />
             </span>
-          {:else if latestTask?.status === 'blocked'}
+          {:else if latestTask?.status === 'blocked' || latestTask?.status === 'needs_input'}
             <span class="ta-state is-blocked" title="Needs decision">
               <AlertTriangle size={11} />
             </span>
@@ -723,37 +742,40 @@
       {#each store.teams as team (team.id)}
         <div
           class="team-row"
-          role="button"
-          tabindex="0"
-          title={team.description || `Start thread with ${team.name}`}
-          onclick={() => store.openCreateThread(team.id)}
+          role="group"
           oncontextmenu={(e) => openTeamContext(e, team)}
-          onkeydown={(e) => e.key === 'Enter' && store.openCreateThread(team.id)}
         >
-          <span class="team-dot" style:background={team.color}></span>
-          <span class="team-name">{team.name}</span>
+          <button
+            type="button"
+            class="team-row-main"
+            title={team.description || `Start thread with ${team.name}`}
+            onclick={() => store.openCreateThread(team.id)}
+          >
+            <span class="lead-slot"><span class="team-dot" style:background={team.color}></span></span>
+            <span class="team-name">{team.name}</span>
 
-          {#if team.members.length > 0}
-            <div class="mini-stack team-stack">
-              {#each team.members.slice(0, 3) as m (m.bot_id)}
-                <span class="mini-av">
-                  <BotAvatar shape={m.shape} color={m.color} size={16} outlined={true} />
-                </span>
-              {/each}
-            </div>
-          {/if}
+            {#if team.members.length > 0}
+              <div class="mini-stack team-stack">
+                {#each team.members.slice(0, 3) as m (m.bot_id)}
+                  <span class="mini-av">
+                    <BotAvatar shape={m.shape} color={m.color} size={16} outlined={true} />
+                  </span>
+                {/each}
+              </div>
+            {/if}
 
-          {#if (team.projects?.length ?? 0) > 0}
-            <span
-              class="team-proj-badge"
-              title={(team.projects ?? []).map((p) => `${p.name}: ${p.path}`).join('\n')}
-            >
-              <Folder size={10} />
-              <span>{team.projects?.length}</span>
-            </span>
-          {/if}
+            {#if (team.projects?.length ?? 0) > 0}
+              <span
+                class="team-proj-badge"
+                title={(team.projects ?? []).map((p) => `${p.name}: ${p.path}`).join('\n')}
+              >
+                <Folder size={10} />
+                <span>{team.projects?.length}</span>
+              </span>
+            {/if}
 
-          <span class="team-count">{team.members.length}</span>
+            <span class="team-count">{team.members.length}</span>
+          </button>
 
           <button
             type="button"
@@ -795,19 +817,21 @@
       {#each store.projects as project (project.id)}
         <div
           class="team-row"
-          role="button"
-          tabindex="0"
-          title={`Start thread with ${project.name} (${project.path})`}
-          onclick={() => store.openCreateThread(null, project.id)}
+          role="group"
           oncontextmenu={(e) => openProjectContext(e, project)}
-          onkeydown={(e) =>
-            e.key === 'Enter' && e.target === e.currentTarget && store.openCreateThread(null, project.id)}
         >
-          <span class="proj-row-ico" style:color={project.color}><Folder size={13} /></span>
-          <div class="proj-row-copy">
-            <span class="team-name">{project.name}</span>
-            <span class="proj-row-path">{shortenPath(project.path)}</span>
-          </div>
+          <button
+            type="button"
+            class="team-row-main"
+            title={`Start thread with ${project.name} (${project.path})`}
+            onclick={() => store.openCreateThread(null, project.id)}
+          >
+            <span class="proj-row-ico" style:color={project.color}><Folder size={13} /></span>
+            <div class="proj-row-copy">
+              <span class="team-name">{project.name}</span>
+              <span class="proj-row-path">{shortenPath(project.path)}</span>
+            </div>
+          </button>
           <button
             type="button"
             class="team-edit-btn"
@@ -971,11 +995,9 @@
         class="user-btn"
         onclick={(e) => {
           e.stopPropagation();
-          plusMenuOpen = false;
-          botContextMenu = null;
-          threadContextMenu = null;
-          teamContextMenu = null;
-          userMenuOpen = !userMenuOpen;
+          const next = !userMenuOpen;
+          closeMenus();
+          userMenuOpen = next;
           if (userMenuOpen) {
             void store.refreshAntigravityUsage(false);
           }
@@ -1138,10 +1160,17 @@
     class="dropdown-menu ctx-menu"
     role="menu"
     tabindex="-1"
+    use:focusOnMount
     style:left="{botContextMenu.x}px"
     style:top="{botContextMenu.y}px"
     onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => e.key === 'Escape' && closeMenus()}
+    onkeydown={(e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenus();
+      }
+    }}
   >
     <button class="menu-item" onclick={() => startRenameBot(bot)}>
       <Pencil size={15} />
@@ -1265,8 +1294,15 @@
       placeholder="Section name (empty to clear)"
       bind:value={sectionDraft}
       onkeydown={(e) => {
-        if (e.key === 'Enter') saveSection(bot, sectionDraft);
-        if (e.key === 'Escape') sectionPopover = null;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.stopPropagation();
+          saveSection(bot, sectionDraft);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          sectionPopover = null;
+        }
       }}
     />
     <div class="sec-pop-actions">
@@ -1286,10 +1322,17 @@
     class="dropdown-menu ctx-menu"
     role="menu"
     tabindex="-1"
+    use:focusOnMount
     style:left="{threadContextMenu.x}px"
     style:top="{threadContextMenu.y}px"
     onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => e.key === 'Escape' && closeMenus()}
+    onkeydown={(e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenus();
+      }
+    }}
   >
     <button
       class="menu-item"
@@ -1353,7 +1396,7 @@
         const target = thread;
         threadContextMenu = null;
         if (window.clankers?.openNewWindow) {
-          window.clankers.openNewWindow();
+          window.clankers.openNewWindow({ threadId: target.id });
         } else {
           window.open(`?threadId=${encodeURIComponent(target.id)}`, '_blank');
         }
@@ -1404,10 +1447,17 @@
     class="dropdown-menu ctx-menu"
     role="menu"
     tabindex="-1"
+    use:focusOnMount
     style:left="{teamContextMenu.x}px"
     style:top="{teamContextMenu.y}px"
     onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => e.key === 'Escape' && closeMenus()}
+    onkeydown={(e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenus();
+      }
+    }}
   >
     <button
       class="menu-item"
@@ -1438,12 +1488,16 @@
       class="menu-item danger"
       onclick={() => {
         const target = team;
-        teamContextMenu = null;
+        if (confirmDeleteTeamId !== target.id) {
+          confirmDeleteTeamId = target.id;
+          return;
+        }
+        closeMenus();
         store.deleteTeam(target.id);
       }}
     >
       <Trash2 size={15} />
-      <span>Delete team</span>
+      <span>{confirmDeleteTeamId === team.id ? 'Click again to delete' : 'Delete team'}</span>
     </button>
   </div>
 {/if}
@@ -1454,10 +1508,17 @@
     class="dropdown-menu ctx-menu"
     role="menu"
     tabindex="-1"
+    use:focusOnMount
     style:left="{projectContextMenu.x}px"
     style:top="{projectContextMenu.y}px"
     onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => e.key === 'Escape' && closeMenus()}
+    onkeydown={(e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeMenus();
+      }
+    }}
   >
     <button
       class="menu-item"
@@ -1499,12 +1560,16 @@
       class="menu-item danger"
       onclick={() => {
         const target = project;
-        projectContextMenu = null;
+        if (confirmDeleteProjectId !== target.id) {
+          confirmDeleteProjectId = target.id;
+          return;
+        }
+        closeMenus();
         store.deleteProject(target.id);
       }}
     >
       <Trash2 size={15} />
-      <span>Remove project</span>
+      <span>{confirmDeleteProjectId === project.id ? 'Click again to remove' : 'Remove project'}</span>
     </button>
   </div>
 {/if}
@@ -1514,65 +1579,90 @@
   {@const isWorking = workCtx !== null}
   <div
     class="bot-row"
-    class:selected={store.activeView === 'bot' && store.activeBot?.id === bot.id}
+    class:selected={store.activeView === 'bot' && !store.botSettingsOpen && store.activeBot?.id === bot.id}
     class:working={isWorking}
-    role="button"
-    tabindex="0"
-    onclick={() => store.selectBot(bot.id)}
+    role="group"
     oncontextmenu={(e) => openBotContext(e, bot)}
-    onkeydown={(e) => e.key === 'Enter' && store.selectBot(bot.id)}
   >
-    <div class="avatar-col">
-      <BotAvatar
-        shape={bot.shape}
-        color={bot.color}
-        size={36}
-        pulsing={store.onboardingBotId === bot.id}
-        animate={isWorking && store.onboardingBotId !== bot.id ? 'think' : 'none'}
-        expression={store.happyBotId === bot.id ? 'happy' : 'neutral'}
-      />
-      {#if isWorking}
-        <span class="bot-working-badge" title={workCtx.activity || workCtx.label}></span>
-      {/if}
-    </div>
-
-    <div class="bot-meta">
-      {#if renamingBotId === bot.id}
-        <!-- svelte-ignore a11y_autofocus -->
-        <input
-          class="rename-input"
-          autofocus
-          bind:value={renameBotValue}
-          onclick={(e) => e.stopPropagation()}
-          onblur={() => commitRenameBot(bot)}
-          onkeydown={(e) => {
-            if (e.key === 'Enter') commitRenameBot(bot);
-            if (e.key === 'Escape') renamingBotId = null;
-          }}
-        />
-      {:else}
-        <div class="name-line">
-          <span class="bot-name">{bot.name}</span>
-          {#if bot.role === 'chief_of_staff'}
-            <span class="chief-badge" title="Chief of Staff">
-              <Crown size={11} />
-            </span>
-          {/if}
+    {#if renamingBotId === bot.id}
+      <div class="bot-row-main is-renaming">
+        <div class="avatar-col">
+          <BotAvatar
+            shape={bot.shape}
+            color={bot.color}
+            size={34}
+            pulsing={store.onboardingBotId === bot.id}
+            animate={isWorking && store.onboardingBotId !== bot.id ? 'think' : 'none'}
+            expression={store.happyBotId === bot.id ? 'happy' : 'neutral'}
+          />
+        </div>
+        <div class="bot-meta">
+          <!-- svelte-ignore a11y_autofocus -->
+          <input
+            class="rename-input"
+            autofocus
+            bind:value={renameBotValue}
+            onclick={(e) => e.stopPropagation()}
+            onblur={() => commitRenameBot(bot)}
+            onkeydown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                e.stopPropagation();
+                commitRenameBot(bot);
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                renamingBotId = null;
+              }
+            }}
+          />
+        </div>
+      </div>
+    {:else}
+      <button
+        type="button"
+        class="bot-row-main"
+        onclick={() => store.selectBot(bot.id)}
+      >
+        <div class="avatar-col">
+          <BotAvatar
+            shape={bot.shape}
+            color={bot.color}
+            size={34}
+            pulsing={store.onboardingBotId === bot.id}
+            animate={isWorking && store.onboardingBotId !== bot.id ? 'think' : 'none'}
+            expression={store.happyBotId === bot.id ? 'happy' : 'neutral'}
+          />
           {#if isWorking}
-            <span class="bot-working-pill" title={workCtx.activity || workCtx.label}>Working</span>
+            <span class="bot-working-badge" title={workCtx.activity || workCtx.label}></span>
           {/if}
         </div>
-      {/if}
-      {#if isWorking}
-        <div class="bot-preview is-working-preview" title={workCtx.activity || workCtx.label}>
-          {workCtx.label}
+
+        <div class="bot-meta">
+          <div class="name-line">
+            <span class="bot-name">{bot.name}</span>
+            {#if bot.role === 'chief_of_staff'}
+              <span class="chief-badge" title="Chief of Staff">
+                <Crown size={11} />
+              </span>
+            {/if}
+            {#if isWorking}
+              <span class="bot-working-pill" title={workCtx.activity || workCtx.label}>Working</span>
+            {/if}
+          </div>
+          {#if isWorking}
+            <div class="bot-preview is-working-preview" title={workCtx.activity || workCtx.label}>
+              {workCtx.label}
+            </div>
+          {:else if bot.last_message_preview}
+            <div class="bot-preview">{bot.last_message_preview}</div>
+          {/if}
         </div>
-      {:else if bot.last_message_preview}
-        <div class="bot-preview">{bot.last_message_preview}</div>
-      {/if}
-    </div>
+      </button>
+    {/if}
 
     <button
+      type="button"
       class="row-more-btn"
       title="Bot actions"
       aria-label="Actions for {bot.name}"
@@ -1701,8 +1791,8 @@
 
 <style>
   .sidebar {
-    width: 279px;
-    min-width: 279px;
+    width: 292px;
+    min-width: 292px;
     height: 100%;
     background: var(--bg-sidebar);
     border-right: 1px solid var(--border-sidebar);
@@ -1714,7 +1804,7 @@
 
   .sidebar-header {
     height: 54px;
-    padding: 0 10px 0 72px;
+    padding: 0 12px 0 70px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1732,9 +1822,9 @@
   }
 
   .hist-btn {
-    width: 24px;
-    height: 24px;
-    border-radius: 7px;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
     border: 1px solid transparent;
     background: transparent;
     color: var(--text-secondary);
@@ -1746,7 +1836,7 @@
   }
 
   .hist-btn:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--sidebar-row-hover);
     border-color: var(--border-subtle);
     color: var(--text-strong);
   }
@@ -1760,22 +1850,24 @@
     display: flex;
     align-items: center;
     gap: 5px;
+    flex-shrink: 0;
     -webkit-app-region: no-drag;
   }
 
   .quick-task-btn {
     height: 28px;
-    padding: 0 9px;
+    padding: 0 8.5px;
     border-radius: 999px;
     background: rgba(99, 102, 241, 0.14);
     border: 1px solid rgba(129, 140, 248, 0.28);
     color: #c7d2fe;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 3.5px;
     font-size: 11px;
     font-weight: 500;
     white-space: nowrap;
+    flex-shrink: 0;
     transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
   }
 
@@ -1806,18 +1898,21 @@
     width: 28px;
     height: 28px;
     border-radius: 50%;
-    background: #1a1a1a;
-    border: 1px solid rgba(255, 255, 255, 0.06);
-    color: #d4d4d8;
+    background: var(--glass-pill-bg);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--glass-pill-border);
+    color: var(--text-primary);
     display: flex;
     align-items: center;
     justify-content: center;
-    transition: background 0.14s ease, color 0.14s ease;
+    flex-shrink: 0;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
   }
 
   .icon-circle:hover {
-    background: #262626;
-    color: #ffffff;
+    background: var(--glass-pill-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
   }
 
   .plus-wrap,
@@ -1827,8 +1922,9 @@
 
   .bot-list {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
-    padding: 4px 10px 12px;
+    padding: 4px 10px 16px;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -1838,16 +1934,26 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 8px 4px 10px;
+    padding: 13px 10px 5px 10px;
   }
 
   .section-header-row.threads-hdr {
-    padding-top: 4px;
+    padding-top: 10px;
   }
 
   .section-header-row.teams-hdr,
   .section-header-row.bots-hdr {
-    padding-top: 12px;
+    padding-top: 13px;
+  }
+
+  .lead-slot {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
   }
 
   .section-label {
@@ -1994,23 +2100,36 @@
   .team-row {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 7px 8px 7px 10px;
-    border-radius: 10px;
-    cursor: pointer;
+    gap: 4px;
+    padding: 0 6px 0 0;
+    border-radius: 12px;
     transition: background 0.12s ease;
     position: relative;
   }
 
+  .team-row-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 4px 7px 10px;
+    border-radius: 12px;
+    text-align: left;
+    color: inherit;
+    cursor: pointer;
+  }
+
   .team-row:hover {
-    background: var(--bg-surface-hover);
+    background: var(--sidebar-row-hover);
   }
 
   .team-dot {
-    width: 9px;
-    height: 9px;
+    width: 10px;
+    height: 10px;
     border-radius: 50%;
     flex-shrink: 0;
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.06);
   }
 
   .team-name {
@@ -2076,35 +2195,37 @@
   .empty-threads-btn {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
     padding: 8px 10px;
-    border-radius: 10px;
+    border-radius: 12px;
     border: 1px dashed rgba(255, 255, 255, 0.1);
     color: var(--text-secondary);
     font-size: 12.5px;
+    transition: background 0.12s ease, color 0.12s ease;
   }
 
   .empty-threads-btn:hover {
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--sidebar-row-hover);
     color: var(--text-primary);
   }
 
   .thread-row {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 3px;
     padding: 7px 10px;
-    border-radius: 11px;
+    border-radius: 12px;
     cursor: pointer;
-    transition: background 0.12s ease;
+    transition: background 0.12s ease, box-shadow 0.12s ease;
   }
 
   .thread-row:hover {
-    background: rgba(255, 255, 255, 0.045);
+    background: var(--sidebar-row-hover);
   }
 
   .thread-row.selected {
     background: var(--bg-selected);
+    box-shadow: inset 0 0 0 1px var(--border-subtle);
   }
 
   .thread-row.resolved {
@@ -2114,18 +2235,25 @@
   .thread-top {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 9px;
     min-width: 0;
   }
 
   .thread-hash {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: var(--sidebar-slot-bg);
     color: var(--text-secondary);
     display: inline-flex;
+    align-items: center;
+    justify-content: center;
     flex-shrink: 0;
   }
 
   .thread-row.selected .thread-hash {
-    color: #7cc0ff;
+    color: var(--accent-color);
+    background: var(--accent-soft);
   }
 
   .thread-slug-text {
@@ -2137,6 +2265,29 @@
     text-overflow: ellipsis;
     flex: 1;
     min-width: 0;
+  }
+
+  .thread-top-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .thread-sub {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-left: 33px;
+    min-width: 0;
+  }
+
+  .thread-meta-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
   }
 
   .resolved-pill {
@@ -2161,31 +2312,49 @@
   }
 
   .thread-preview {
+    flex: 1;
+    min-width: 0;
     font-size: 12px;
     color: var(--text-secondary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    padding-left: 19px;
   }
 
   .bot-row {
     display: flex;
     align-items: center;
-    gap: 11px;
-    padding: 8px 10px;
+    gap: 4px;
+    padding: 0 6px 0 0;
     border-radius: 12px;
-    cursor: pointer;
-    transition: background 0.12s ease;
+    transition: background 0.12s ease, box-shadow 0.12s ease;
     position: relative;
   }
 
+  .bot-row-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 4px 7px 10px;
+    border-radius: 12px;
+    text-align: left;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .bot-row-main.is-renaming {
+    cursor: default;
+  }
+
   .bot-row:hover {
-    background: rgba(255, 255, 255, 0.045);
+    background: var(--sidebar-row-hover);
   }
 
   .bot-row.selected {
     background: var(--bg-selected);
+    box-shadow: inset 0 0 0 1px var(--border-subtle);
   }
 
   .avatar-col {
@@ -2250,26 +2419,34 @@
   }
 
   .ag-usage-strip {
-    padding: 0 12px 6px;
+    padding: 8px 10px 6px;
     flex-shrink: 0;
+    background: var(--bg-sidebar);
+    border-top: 1px solid var(--border-sidebar);
+    position: relative;
+    z-index: 2;
+  }
+
+  .ag-usage-strip:empty {
+    display: none;
   }
 
   .ag-usage-card {
     width: 100%;
     text-align: left;
-    padding: 7px 9px;
-    border-radius: 10px;
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    padding: 9px 11px;
+    border-radius: 14px;
+    background: var(--glass-card-bg);
+    border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
     transition: background 0.12s ease, border-color 0.12s ease;
   }
 
   .ag-usage-card:hover {
-    background: rgba(255, 255, 255, 0.06);
-    border-color: rgba(255, 255, 255, 0.11);
+    background: var(--glass-card-hover);
+    border-color: var(--border-medium);
   }
 
   .ag-usage-head {
@@ -2472,8 +2649,8 @@
   }
 
   .sidebar-footer {
-    height: 58px;
-    padding: 0 12px 6px 14px;
+    height: 54px;
+    padding: 2px 10px 8px 10px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -2483,25 +2660,25 @@
   .user-btn {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 4px 8px 4px 4px;
+    gap: 9px;
+    padding: 4px 10px 4px 4px;
     border-radius: 999px;
     transition: background 0.12s ease;
   }
 
   .user-btn:hover {
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--sidebar-row-hover);
   }
 
   .user-avatar {
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
     border-radius: 50%;
-    background: #1d1d1f;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    color: #d4d4d8;
-    font-size: 12px;
-    font-weight: 500;
+    background: var(--glass-pill-bg);
+    border: 1px solid var(--glass-pill-border);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 600;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -2515,8 +2692,9 @@
 
   .dropdown-menu {
     position: absolute;
-    background: #1d1d1f;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--bg-elevated, #1d1d1f);
+    backdrop-filter: blur(16px);
+    border: 1px solid var(--border-medium);
     border-radius: 14px;
     padding: 6px;
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
@@ -2676,8 +2854,13 @@
   }
 
   .proj-row-ico {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: var(--sidebar-slot-bg);
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     flex-shrink: 0;
   }
 
@@ -2733,45 +2916,42 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .thread-decision-dot {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    color: #f59e0b;
-    flex-shrink: 0;
-  }
-
   .global-hdr {
-    padding-top: 2px;
+    padding-top: 4px;
   }
 
   .global-nav-row {
     width: 100%;
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 6px 10px;
+    gap: 9px;
+    padding: 7px 10px;
     border: none;
-    border-radius: 10px;
+    border-radius: 12px;
     background: transparent;
     color: var(--text-primary);
-    font-size: 13px;
+    font-size: 13.2px;
     font-weight: 500;
     cursor: pointer;
     text-align: left;
-    transition: background 0.12s ease, color 0.12s ease;
+    transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
   }
 
   .global-nav-row:hover {
-    background: rgba(255, 255, 255, 0.045);
+    background: var(--sidebar-row-hover);
   }
 
   .global-nav-row.selected {
     background: var(--bg-selected);
     color: var(--text-strong);
+    box-shadow: inset 0 0 0 1px var(--border-subtle);
   }
 
   .global-nav-ico {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: var(--sidebar-slot-bg);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -2781,10 +2961,12 @@
 
   .global-nav-ico.is-cards {
     color: #f59e0b;
+    background: rgba(245, 158, 11, 0.12);
   }
 
   .global-nav-ico.is-agents {
     color: var(--accent-color);
+    background: var(--accent-soft);
   }
 
   .global-nav-label {
@@ -2832,7 +3014,7 @@
   }
 
   .thread-agents-hdr {
-    padding-top: 10px;
+    padding-top: 12px;
   }
 
   .section-count-badge {
@@ -2844,16 +3026,16 @@
   .thread-agent-row {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 5px 10px;
-    border-radius: 9px;
+    gap: 9px;
+    padding: 6px 10px;
+    border-radius: 12px;
     cursor: pointer;
     transition: background 0.12s ease;
   }
 
   .thread-agent-row:hover,
   .thread-agent-row.hovered {
-    background: rgba(255, 255, 255, 0.055);
+    background: var(--sidebar-row-hover);
   }
 
   .ta-name {
@@ -2887,8 +3069,9 @@
     position: fixed;
     z-index: 95;
     width: 296px;
-    border-radius: 13px;
+    border-radius: 16px;
     background: var(--bg-elevated, #1c1d22);
+    backdrop-filter: blur(16px);
     border: 1px solid var(--border-medium);
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.48);
     padding: 12px;

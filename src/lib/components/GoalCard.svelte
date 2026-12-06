@@ -9,6 +9,7 @@
     timestamp?: string;
     openDecisionCount?: number;
     assigning?: boolean;
+    streaming?: boolean;
     onApplyTeam?: () => Promise<unknown> | void;
     onStartGrill?: () => void;
   }
@@ -18,6 +19,7 @@
     timestamp = '',
     openDecisionCount = 0,
     assigning = false,
+    streaming = false,
     onApplyTeam,
     onStartGrill
   }: Props = $props();
@@ -114,7 +116,41 @@
   {/if}
 
   <div class="goal-footer">
-    {#if workflow.needs_grill}
+    {#if workflow.stage === 'done'}
+      <div class="auto-impl-bar">
+        <CheckCircle2 size={12} />
+        <span>Completed</span>
+      </div>
+    {:else if workflow.stage === 'grilling'}
+      <button
+        type="button"
+        class="grill-bar"
+        onclick={() => onStartGrill?.()}
+        disabled={!onStartGrill || (openDecisionCount === 0 && streaming)}
+      >
+        <span class="gb-left">
+          <Sparkles size={12} />
+          <span>
+            {openDecisionCount > 0
+              ? `Grill required · ${openDecisionCount} open ${openDecisionCount === 1 ? 'question' : 'questions'}`
+              : streaming
+                ? 'Drafting spec…'
+                : 'All grill decisions settled — ready for Spec'}
+          </span>
+        </span>
+        {#if onStartGrill}
+          <span class="gb-action">
+            <span>{openDecisionCount > 0 ? 'Open Decisions' : streaming ? 'Working…' : 'Draft Spec'}</span>
+            <ArrowRight size={12} />
+          </span>
+        {/if}
+      </button>
+    {:else if workflow.stage === 'spec_review'}
+      <div class="spec-review-bar">
+        <Sparkles size={12} />
+        <span>Spec ready for review</span>
+      </div>
+    {:else if workflow.stage === 'implementing' && openDecisionCount > 0}
       <button
         type="button"
         class="grill-bar"
@@ -124,14 +160,12 @@
         <span class="gb-left">
           <Sparkles size={12} />
           <span>
-            {openDecisionCount > 0
-              ? `Grill required · ${openDecisionCount} open ${openDecisionCount === 1 ? 'question' : 'questions'}`
-              : 'Grill questions settled — ready for Spec'}
+            Paused · {openDecisionCount} open {openDecisionCount === 1 ? 'decision' : 'decisions'}
           </span>
         </span>
         {#if onStartGrill}
           <span class="gb-action">
-            <span>{openDecisionCount > 0 ? 'Start Grill' : 'View Spec Flow'}</span>
+            <span>Open Decisions</span>
             <ArrowRight size={12} />
           </span>
         {/if}
@@ -139,7 +173,7 @@
     {:else}
       <div class="auto-impl-bar">
         <CheckCircle2 size={12} />
-        <span>Simple &amp; low risk · Autonomous implementation active</span>
+        <span>In progress · Tech Lead guiding execution</span>
       </div>
     {/if}
   </div>
@@ -149,12 +183,11 @@
   .goal-card {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 13px 15px;
-    border-radius: 12px;
-    background: var(--bg-surface);
+    gap: 10px;
+    padding: 15px 18px;
+    border-radius: 18px;
+    background: linear-gradient(180deg, var(--accent-soft), var(--bg-surface) 38%);
     border: 1px solid var(--accent-border);
-    border-left: 3px solid var(--accent-color);
     color: var(--text-primary);
   }
 
@@ -252,8 +285,8 @@
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
-    padding: 8px 10px;
-    border-radius: 9px;
+    padding: 9px 12px;
+    border-radius: 14px;
     background: var(--bg-composer);
     border: 1px solid var(--border-subtle);
   }
@@ -315,14 +348,15 @@
   }
 
   .assign-btn {
-    padding: 4px 10px;
-    border-radius: 7px;
+    padding: 5px 12px;
+    border-radius: 999px;
     border: 1px solid var(--accent-border);
     background: var(--accent-soft);
     color: var(--accent-color);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
+    transition: filter 0.14s ease, border-color 0.14s ease;
   }
 
   .assign-btn:hover:not(:disabled) {
@@ -369,5 +403,14 @@
     font-size: 12px;
     font-weight: 500;
     color: #22c55e;
+  }
+
+  .spec-review-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 600;
+    color: #f59e0b;
   }
 </style>

@@ -287,7 +287,7 @@ fn resolve_thread_system_prompt(
     let guidance = if is_main_thread {
         "The user only sees concise status updates and decisions that need their input in this main thread (raw bot-to-bot chatter is hidden). Keep your status update brief (1-3 sentences on what you did, what is in progress, or what is blocked). Tag teammates with `@Bot Name` when handing off a concrete next step behind the scenes, and put any user-facing choices or questions under a `### Open Decisions` heading using `- **Title**: context/options` bullets."
     } else {
-        "Keep your response concise, actionable, and collaborative. You can tag teammates with `@Bot Name` when handing off a concrete next step."
+        "Keep your response concise, actionable, and collaborative. You can tag teammates with `@Bot Name` when handing off a concrete next step. When this sub-chat agrees on and completes an implementation (edits, fixes, or deliverables), conclude with a crisp summary of what landed and how it was verified (optionally inside a fenced `implementation-outcome` block) so the outcome is automatically posted to the main thread."
     };
 
     let has_tech_lead = thread.participants.iter().any(|p| {
@@ -319,15 +319,15 @@ fn resolve_thread_system_prompt(
     if has_tech_lead && has_builder {
         if bot.role == "chief_of_staff" {
             extra.push_str(
-                "\n\nPlan-Execute team workflow: For engineering/implementation work, delegate planning to @Tech Lead first (who plans read-only and hands off execution to @Builder), and route non-engineering tracks to the relevant specialist.",
+                "\n\nPlan-Execute team workflow: For engineering/implementation work, delegate **only to @Tech Lead** first (do NOT tag @Builder in the same turn—@Tech Lead plans read-only and guides @Builder). You may route independent non-engineering research to @Researcher. When specialists hand back completed, verified work to you, write a crisp final summary reporting ONLY what landed (files changed + verification results) in concise prose/bullets—never include raw code blocks or test scripts—and do NOT tag anyone else.",
             );
         } else if is_tech_lead_bot(bot) {
             extra.push_str(
-                "\n\nPlan-Execute Planner & Reviewer role: Investigate read-only, produce a concrete step-by-step plan naming target files/symbols, exact verification commands, and `Re-plan if:` triggers, then hand off execution by tagging @Builder. When @Builder hands back, review their diff/results and either confirm completion or issue a revised plan.",
+                "\n\nPlan-Execute Planner & Reviewer role (higher intelligence): Investigate read-only, produce a concrete step-by-step plan naming target files/symbols, exact verification commands, and `Re-plan if:` triggers, then hand off execution by tagging @Builder. When @Builder hands back, review their diff/verification results and either send targeted fixes back to @Builder, hand to @QA Reviewer, or—once verified and complete—hand back to @Chief of Staff (or if Chief of Staff is not in the thread, write a crisp final summary reporting ONLY what landed and how it was verified, without raw code blocks or test scripts).",
             );
         } else if is_builder_bot(bot) {
             extra.push_str(
-                "\n\nPlan-Execute Executor role: Wait for @Tech Lead's plan on non-trivial changes, execute each step faithfully without re-planning, verify with builds/tests, and hand back to @Tech Lead if a `Re-plan if:` trigger hits or when ready for final review.",
+                "\n\nPlan-Execute Executor role (fast execution): Wait for @Tech Lead's plan on non-trivial changes, execute each step faithfully without re-planning, verify with builds/tests, and always hand back to @Tech Lead with concrete results if a `Re-plan if:` trigger hits, when blocked, or when ready for final review.",
             );
         }
     }

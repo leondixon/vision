@@ -74,11 +74,15 @@ function buildBackendEnv() {
 
 function findBackendBinary() {
   const root = path.resolve(__dirname, '..');
-  const candidates = [
-    process.resourcesPath ? path.join(process.resourcesPath, 'bin', 'clankers-backend') : null,
-    path.join(root, 'backend', 'target', 'release', 'clankers-backend'),
-    path.join(root, 'backend', 'target', 'debug', 'clankers-backend')
-  ].filter(Boolean);
+  const debugBin = path.join(root, 'backend', 'target', 'debug', 'clankers-backend');
+  const releaseBin = path.join(root, 'backend', 'target', 'release', 'clankers-backend');
+  const candidates = IS_DEV
+    ? [debugBin, releaseBin]
+    : [
+        process.resourcesPath ? path.join(process.resourcesPath, 'bin', 'clankers-backend') : null,
+        releaseBin,
+        debugBin
+      ].filter(Boolean);
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;
   }
@@ -308,7 +312,9 @@ function isAllowedNavigationUrl(rawUrl) {
   }
 }
 
-function createWindow(botId = null) {
+function createWindow(target = null) {
+  const botId = typeof target === 'string' ? target : target?.botId || null;
+  const threadId = typeof target === 'object' && target ? target.threadId || null : null;
   const existingCount = BrowserWindow.getAllWindows().length;
   const saved = loadWindowState();
   const offset = existingCount > 0 ? Math.min(existingCount * 24, 120) : 0;
@@ -373,12 +379,17 @@ function createWindow(botId = null) {
     }
   });
 
+  const queryObj = {};
+  if (threadId) queryObj.threadId = threadId;
+  else if (botId) queryObj.botId = botId;
+  const hasQuery = Object.keys(queryObj).length > 0;
+
   if (IS_DEV) {
-    const q = botId ? `?botId=${encodeURIComponent(botId)}` : '';
+    const q = hasQuery ? `?${new URLSearchParams(queryObj).toString()}` : '';
     win.loadURL(`${DEV_SERVER_ORIGIN}/${q}`);
   } else {
     win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), {
-      query: botId ? { botId } : undefined
+      query: hasQuery ? queryObj : undefined
     });
   }
 
@@ -426,8 +437,8 @@ ipcMain.handle('open-external', (_event, url) => {
   return true;
 });
 
-ipcMain.handle('open-new-window', (_event, botId) => {
-  createWindow(botId || null);
+ipcMain.handle('open-new-window', (_event, target) => {
+  createWindow(target || null);
   return true;
 });
 

@@ -403,6 +403,187 @@ pub fn parse_spec_draft(raw: &str) -> (String, Option<String>) {
     (remove_span(raw, start, end), Some(body.trim().to_string()))
 }
 
+/// Extracts a fenced ```implementation-outcome ... ``` block from a sub-chat bot response.
+pub fn parse_implementation_outcome(raw: &str) -> (String, Option<String>) {
+    let Some((start, end, body)) =
+        extract_fenced_block_ci(raw, b"```implementation-outcome", true)
+    else {
+        return (raw.trim().to_string(), None);
+    };
+    let trimmed_body = body.trim();
+    if trimmed_body.is_empty() {
+        return (raw.trim().to_string(), None);
+    }
+    (remove_span(raw, start, end), Some(trimmed_body.to_string()))
+}
+
+/// Returns true when the user's sub-chat message agrees to or instructs implementation.
+pub fn user_agreed_implementation(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let explicit_approvals = [
+        "go ahead",
+        "agreed",
+        "approved",
+        "let's implement",
+        "lets implement",
+        "please implement",
+        "do it",
+        "ship it",
+        "build it",
+        "fix it",
+        "lgtm",
+    ];
+    let is_question = trimmed.ends_with('?');
+    if is_question {
+        return explicit_approvals.iter().any(|p| lower.contains(p));
+    }
+    let agreement_phrases = [
+        "implement",
+        "go ahead",
+        "ship it",
+        "build it",
+        "make the change",
+        "make those changes",
+        "apply this",
+        "apply it",
+        "apply the fix",
+        "apply the change",
+        "do it",
+        "let's do it",
+        "lets do it",
+        "let's build",
+        "lets build",
+        "let's ship",
+        "proceed with",
+        "execute this",
+        "execute it",
+        "fix it",
+        "patch it",
+        "agreed",
+        "approved",
+        "lgtm",
+    ];
+    agreement_phrases.iter().any(|p| lower.contains(p))
+}
+
+/// Returns true when raw ACP output contains a mutating or execution tool marker.
+pub fn raw_output_used_implementation_tools(raw_text: &str) -> bool {
+    let lower = raw_text.to_ascii_lowercase();
+    let read_only_markers = [
+        "read_file",
+        "view_file",
+        "grep_search",
+        "grep",
+        "list_dir",
+        "find_by_name",
+        "search_files",
+        "web_search",
+        "read ",
+    ];
+    let mutating_markers = [
+        "edit",
+        "write",
+        "create",
+        "patch",
+        "run",
+        "exec",
+        "bash",
+        "shell",
+        "terminal",
+        "replace",
+        "delete",
+        "apply",
+        "multi_replace",
+        "command",
+    ];
+
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("[using tool:") {
+        let start = search_from + rel + "[using tool:".len();
+        let rest = &lower[start..];
+        let end_rel = rest.find(']').unwrap_or_else(|| rest.len().min(200));
+        let tool_desc = rest[..end_rel].trim();
+        let is_read_only = read_only_markers
+            .iter()
+            .any(|ro| tool_desc.starts_with(ro))
+            && !mutating_markers.iter().any(|m| tool_desc.contains(m));
+        if !is_read_only && mutating_markers.iter().any(|m| tool_desc.contains(m)) {
+            return true;
+        }
+        search_from = start + end_rel;
+    }
+    false
+}
+
+/// Returns true when a bot message appears to be waiting on user input rather than delivering
+/// a completed implementation outcome.
+pub fn looks_like_waiting_on_user(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let waiting_phrases = [
+        "standing by",
+        "to unblock",
+        "please share",
+        "please provide",
+        "once you share",
+        "once @local user",
+        "once the user",
+        "awaiting your",
+        "waiting on you",
+        "waiting for your",
+        "before i can",
+        "let me know which",
+        "need from you",
+    ];
+    waiting_phrases.iter().any(|p| lower.contains(p))
+}
+
+/// Decides whether a sub-chat turn represents an agreed, completed implementation outcome
+/// that should be promoted as an `outcome_card` in the main thread.
+pub fn should_promote_subchat_outcome(
+    user_text: &str,
+    raw_bot_output: &str,
+    clean_bot_output: &str,
+    explicit_outcome: Option<&str>,
+    had_handoff_work: bool,
+    has_artifacts: bool,
+    is_blocked: bool,
+) -> bool {
+    if is_blocked {
+        return false;
+    }
+    if let Some(outcome_body) = explicit_outcome {
+        let trimmed = outcome_body.trim();
+        if !trimmed.is_empty() {
+            return !looks_like_waiting_on_user(trimmed);
+        }
+    }
+    if raw_output_used_implementation_tools(raw_bot_output)
+        && !clean_bot_output.trim().is_empty()
+        && !looks_like_waiting_on_user(clean_bot_output)
+    {
+        return true;
+    }
+    if user_agreed_implementation(user_text) {
+        if has_artifacts {
+            return true;
+        }
+        if looks_like_waiting_on_user(clean_bot_output) {
+            return false;
+        }
+        let sig = extract_status_summary(clean_bot_output, "");
+        return sig.status == "completed" && !is_trivial_status_text(clean_bot_output);
+    }
+    let _ = had_handoff_work;
+    false
+}
+
 /// Strips both ```goal-assessment and ```spec-draft blocks so raw workflow JSON/fences never leak.
 pub fn strip_workflow_blocks(raw: &str) -> String {
     let (s1, _) = parse_goal_assessment(raw);
@@ -518,7 +699,10 @@ pub fn build_workflow_prompt_context(
                     }
                 }
                 buf.push_str(
-                    "\nExecute the plan autonomously and verify changes. Coordinate teammates with `@BotName`—tagging multiple specialists (e.g. `@Builder`, `@Researcher`, `@QA Reviewer`) runs them **in parallel** in this thread, so assign clear, non-overlapping subtasks simultaneously whenever work can be parallelized. Only raise a `### Open Decisions` card if genuinely blocked on a user decision.",
+                    "\nExecute the plan with clear role hierarchy and verify all changes:\n\
+                     - If `@Tech Lead` and `@Builder` are in the thread: `@Tech Lead` investigates read-only, writes concrete step-by-step instructions naming exact files/symbols and verification commands, and hands off to `@Builder` (never tag `@Builder` alongside `@Tech Lead` before a plan exists). `@Builder` executes `@Tech Lead`'s plan, runs builds/tests, and hands back to `@Tech Lead` when done or stuck. `@Tech Lead` reviews `@Builder`'s work and either sends fixes back to `@Builder`, hands to `@QA Reviewer`, or hands to `@Chief of Staff` (or summarizes directly if Chief of Staff is absent) once complete.\n\
+                     - Non-overlapping research or QA tracks can be tagged in parallel when they do not depend on unbuilt edits.\n\
+                     - When all work is verified and complete, present a concise final summary of changes and verification results without tagging more teammates. Only raise a `### Open Decisions` card if genuinely blocked on a user decision.",
                 );
                 sections.push(buf);
             }
@@ -545,7 +729,7 @@ pub fn build_workflow_prompt_context(
                    ]\n\
                  }\n\
                  ```\n\
-                 - For simple + low-risk goals: set `\"needs_grill\": false`, `\"grill_questions\": []`, and tag recommended agents with `@BotName` to implement immediately (tagging multiple specialists such as `@Builder`, `@Researcher`, `@QA Reviewer` runs them **in parallel**, so assign clear, non-overlapping subtasks simultaneously whenever work can be parallelized).\n\
+                 - For simple + low-risk goals (including Quick Tasks): set `\"needs_grill\": false`, `\"grill_questions\": []`, and hand off engineering work **only to `@Tech Lead`** first (do NOT tag `@Builder` in the same turn—Tech Lead inspects read-only, writes the plan, and guides `@Builder`). You may optionally tag `@Researcher` alongside `@Tech Lead` for independent read-only context.\n\
                  - For moderate/complex or medium/high-risk tasks with meaningful product or hard-to-reverse technical choices: set `\"needs_grill\": true`, include 2-5 crisp `grill_questions`, and do NOT start implementing yet.\n\
                  - Only omit `goal-assessment` for casual chat or simple standalone Q&A.\n",
             );
@@ -1110,6 +1294,79 @@ fn contains_any_keyword(lower: &str, keywords: &[&str]) -> bool {
     keywords.iter().any(|kw| lower.contains(kw))
 }
 
+const MAX_MULTILINE_TOOL_MARKER_BYTES: usize = 1024;
+const MAX_MULTILINE_TOOL_MARKER_LINES: usize = 10;
+
+fn find_next_acp_marker(haystack: &str) -> Option<usize> {
+    let mut next_idx: Option<usize> = None;
+    for needle in [
+        b"__[thinking".as_slice(),
+        b"_[thinking".as_slice(),
+        b"__[using tool:".as_slice(),
+        b"_[using tool:".as_slice(),
+    ] {
+        if let Some(i) = find_ascii_ci(haystack, needle) {
+            next_idx = Some(match next_idx {
+                Some(cur) => cur.min(i),
+                None => i,
+            });
+        }
+    }
+    next_idx
+}
+
+fn find_multiline_tool_close(after: &str, is_double: bool) -> Option<usize> {
+    let mut limit = after.len().min(MAX_MULTILINE_TOOL_MARKER_BYTES);
+    while limit > 0 && !after.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    if let Some((nl_idx, _)) = after[..limit]
+        .match_indices('\n')
+        .nth(MAX_MULTILINE_TOOL_MARKER_LINES)
+    {
+        limit = limit.min(nl_idx);
+    }
+    if let Some(blank) = after[..limit].find("\n\n") {
+        limit = limit.min(blank);
+    }
+    if let Some(blank) = after[..limit].find("\r\n\r\n") {
+        limit = limit.min(blank);
+    }
+    if let Some(fence) = after[..limit].find("\n```") {
+        limit = limit.min(fence);
+    }
+    let search_from = if is_double { 3 } else { 2 };
+    if limit > search_from {
+        if let Some(next_marker) = find_next_acp_marker(&after[search_from..limit]) {
+            limit = limit.min(search_from + next_marker);
+        }
+    }
+
+    let window = &after[..limit];
+    let try_delim = |delim: &str, consume_extra_underscore: bool| -> Option<usize> {
+        let close_rel = window.find(delim)?;
+        let mut end = close_rel + delim.len();
+        if consume_extra_underscore && after[end..].starts_with('_') {
+            end += 1;
+        }
+        let line_tail = after[end..].split('\n').next().unwrap_or("");
+        if !line_tail.trim().is_empty() {
+            return None;
+        }
+        let line_start = after[..close_rel].rfind('\n').map_or(0, |n| n + 1);
+        if after[line_start..close_rel].contains("_[") {
+            return None;
+        }
+        Some(end)
+    };
+
+    if is_double {
+        try_delim("]__", false).or_else(|| try_delim("]_", true))
+    } else {
+        try_delim("]_", false)
+    }
+}
+
 /// Removes injected Antigravity ACP activity markers (`_[Thinking...]_`, `__[Thinking...]__`,
 /// `_[Using tool: ...]_`, `[Thinking...]`, or truncated prefixes from older summaries)
 /// from agent output so summaries, cards, and persisted chatter stay clean.
@@ -1117,42 +1374,56 @@ pub fn strip_acp_activity_markers(raw: &str) -> String {
     let mut pass1 = String::with_capacity(raw.len());
     let mut rest = raw;
     while !rest.is_empty() {
-        let mut next_idx: Option<usize> = None;
-        for needle in [
-            b"__[thinking".as_slice(),
-            b"_[thinking".as_slice(),
-            b"__[using tool:".as_slice(),
-            b"_[using tool:".as_slice(),
-        ] {
-            if let Some(i) = find_ascii_ci(rest, needle) {
-                next_idx = Some(match next_idx {
-                    Some(cur) => cur.min(i),
-                    None => i,
-                });
-            }
-        }
-        let Some(idx) = next_idx else {
+        let Some(idx) = find_next_acp_marker(rest) else {
             pass1.push_str(rest);
             break;
         };
         pass1.push_str(&rest[..idx]);
         let after = &rest[idx..];
-        if let Some(close_rel) = after.find("]__") {
-            let nl_rel = after.find('\n');
-            if nl_rel.is_none_or(|nl| close_rel < nl) {
-                rest = &after[close_rel + 3..];
-                continue;
+        let is_double = after.starts_with("__[");
+        let is_using_tool = {
+            let prefix_len = if is_double { 14 } else { 13 };
+            after.len() >= prefix_len
+                && after.is_char_boundary(prefix_len)
+                && after[..prefix_len].eq_ignore_ascii_case(if is_double {
+                    "__[using tool:"
+                } else {
+                    "_[using tool:"
+                })
+        };
+        let nl_rel = after.find('\n');
+
+        // 1. Prefer same-line closing delimiter (`]__` / `]_`).
+        if is_double {
+            if let Some(close_rel) = after.find("]__") {
+                if nl_rel.is_none_or(|nl| close_rel < nl) {
+                    rest = &after[close_rel + 3..];
+                    continue;
+                }
             }
         }
         if let Some(close_rel) = after.find("]_") {
-            let nl_rel = after.find('\n');
             if nl_rel.is_none_or(|nl| close_rel < nl) {
-                rest = &after[close_rel + 2..];
+                let tail = &after[close_rel + 2..];
+                rest = if is_double {
+                    tail.strip_prefix('_').unwrap_or(tail)
+                } else {
+                    tail
+                };
                 continue;
             }
         }
+
+        // 2. Bounded multiline close only for `Using tool:` markers (never `Thinking`).
+        if is_using_tool {
+            if let Some(end) = find_multiline_tool_close(after, is_double) {
+                rest = &after[end..];
+                continue;
+            }
+        }
+
+        // 3. Same-line bare `]` fallback (e.g. `_[Thinking…]`).
         if let Some(close_rel) = after.find(']') {
-            let nl_rel = after.find('\n');
             if nl_rel.is_none_or(|nl| close_rel < nl) {
                 let tail = &after[close_rel + 1..];
                 rest = tail
@@ -1162,8 +1433,8 @@ pub fn strip_acp_activity_markers(raw: &str) -> String {
                 continue;
             }
         }
-        // Truncated/unclosed marker (e.g. legacy 220-char summary cut inside `_[Thinking...`):
-        if let Some(nl_rel) = after.find('\n') {
+        // 4. Truncated/unclosed marker: drop only through end of current line.
+        if let Some(nl_rel) = nl_rel {
             rest = &after[nl_rel..];
         } else {
             break;
@@ -1193,6 +1464,34 @@ pub fn strip_acp_activity_markers(raw: &str) -> String {
         }
     }
     collapsed.join("\n").trim().to_string()
+}
+
+/// Strips fenced markdown code blocks (` ```...``` `) so user-facing Outcome Cards only report
+/// what landed and how it was verified, without raw code or test scripts.
+pub fn strip_code_fences(raw: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_fence = false;
+    let mut blank_run = 0usize;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !kept.is_empty() {
+                kept.push("");
+            }
+        } else {
+            blank_run = 0;
+            kept.push(line.trim_end());
+        }
+    }
+    kept.join("\n").trim().to_string()
 }
 
 /// Returns `true` when cleaned output is empty or just boilerplate noise like `"Done."` or `"Working on it."`
@@ -2437,5 +2736,149 @@ CREATE TABLE roles (id TEXT PRIMARY KEY);
         assert!(is_trivial_status_text("Working on it…"));
         assert!(is_trivial_status_text("OK!"));
         assert!(!is_trivial_status_text("Refactored the auth middleware to support API keys."));
+    }
+
+    #[test]
+    fn test_strip_acp_markers_multiline_tool_call_and_code_fences() {
+        let multiline = "_[Using tool: bun -e 'const x = [1, 2];\nconsole.log(x);\n']_\nReviewed index.html and app.js.\n\n```js\nconsole.log('hidden');\n```\n\nAll checks passed.";
+        let clean_acp = strip_acp_activity_markers(multiline);
+        assert!(!clean_acp.contains("console.log(x)"));
+        assert!(clean_acp.contains("Reviewed index.html and app.js."));
+        assert!(clean_acp.contains("```js"));
+
+        let clean_outcome = strip_code_fences(&clean_acp);
+        assert!(!clean_outcome.contains("console.log('hidden')"));
+        assert_eq!(clean_outcome, "Reviewed index.html and app.js.\n\nAll checks passed.");
+
+        // Multiline double-underscore tool marker is also stripped cleanly.
+        let double_multiline = "__[Using tool: python -c 'a = [1]\nprint(a)\n']__\nAll good.";
+        assert_eq!(strip_acp_activity_markers(double_multiline), "All good.");
+    }
+
+    #[test]
+    fn test_strip_acp_markers_unclosed_does_not_swallow_following_text() {
+        // Unclosed `_[Thinking...` must never swallow later prose containing `]_`.
+        let unclosed_thinking =
+            "_[Thinking...\nKeep this paragraph with _[italic]_ text.\n\n_[Thinking...]_\nAnd keep this.";
+        assert_eq!(
+            strip_acp_activity_markers(unclosed_thinking),
+            "Keep this paragraph with _[italic]_ text.\n\nAnd keep this."
+        );
+
+        // Unclosed `_[Using tool:` before another ACP marker must preserve intermediate text.
+        let unclosed_before_marker =
+            "_[Using tool: Read db.rs\nKept intermediate note.\n_[Thinking...]_\nDone checking.";
+        assert_eq!(
+            strip_acp_activity_markers(unclosed_before_marker),
+            "Kept intermediate note.\n\nDone checking."
+        );
+
+        // Unclosed `_[Using tool:` before a blank line + later `]_` must preserve both paragraphs.
+        let unclosed_before_blank =
+            "_[Using tool: Read db.rs\nFirst paragraph.\n\nSecond paragraph ending with _[tag]_";
+        assert_eq!(
+            strip_acp_activity_markers(unclosed_before_blank),
+            "First paragraph.\n\nSecond paragraph ending with _[tag]_"
+        );
+
+        // Unclosed `_[Using tool:` followed immediately by prose with inline `_[tag]_` must keep prose.
+        let unclosed_inline_prose =
+            "_[Using tool: Read db.rs\nChecked _[foo]_ and verified.";
+        assert_eq!(
+            strip_acp_activity_markers(unclosed_inline_prose),
+            "Checked _[foo]_ and verified."
+        );
+    }
+
+    #[test]
+    fn test_subchat_implementation_outcome_detection_and_parsing() {
+        let raw = "Done updating the handler.\n\n```implementation-outcome\nUpdated `routes.rs` and verified all 81 tests pass.\n```\n";
+        let (stripped, extracted) = parse_implementation_outcome(raw);
+        assert_eq!(stripped, "Done updating the handler.");
+        assert_eq!(
+            extracted.as_deref(),
+            Some("Updated `routes.rs` and verified all 81 tests pass.")
+        );
+
+        assert!(!user_agreed_implementation("Should we implement caching or pagination?"));
+        assert!(!user_agreed_implementation("What are the trade-offs of this approach?"));
+        assert!(user_agreed_implementation("Agreed, go ahead and implement this!"));
+        assert!(user_agreed_implementation("Can you go ahead and implement this?"));
+        assert!(user_agreed_implementation("LGTM, ship it"));
+
+        assert!(!raw_output_used_implementation_tools("_[Using tool: read_file src/main.rs]_"));
+        assert!(raw_output_used_implementation_tools("_[Using tool: edit_file src/main.rs]_"));
+        assert!(raw_output_used_implementation_tools("__[Using tool: run_command cargo test]__"));
+
+        // Casual Q&A stays in sub-chat
+        assert!(!should_promote_subchat_outcome(
+            "What does routes.rs do?",
+            "_[Using tool: read_file backend/src/routes.rs]_",
+            "It defines the HTTP router and handlers for threads and bots.",
+            None,
+            false,
+            false,
+            false,
+        ));
+        // Mutating tool call promotes
+        assert!(should_promote_subchat_outcome(
+            "Check routes.rs",
+            "_[Using tool: edit_file backend/src/routes.rs]_",
+            "Patched validation in routes.rs.",
+            None,
+            false,
+            false,
+            false,
+        ));
+        // Explicit fence promotes
+        assert!(should_promote_subchat_outcome(
+            "Sounds good",
+            "Summary",
+            "Summary",
+            Some("Shipped feature X."),
+            false,
+            false,
+            false,
+        ));
+        // Handoff without user agreement or tools/fence does NOT promote (e.g., Q&A triggers handoff)
+        assert!(!should_promote_subchat_outcome(
+            "What should we double check before release?",
+            "",
+            "Both @Builder and @QA Reviewer are staged and ready. To unblock them, please share the repo path.",
+            None,
+            true,
+            false,
+            false,
+        ));
+        // Waiting-on-user reply never promotes even if user agreed to implement
+        assert!(!should_promote_subchat_outcome(
+            "Agreed, go ahead and implement",
+            "",
+            "Standing by—once @Local User shares the target repo path, I'll run the checks.",
+            None,
+            true,
+            false,
+            false,
+        ));
+        // User agreement + completed non-trivial reply promotes
+        assert!(should_promote_subchat_outcome(
+            "Agreed, go ahead and implement the checklist",
+            "",
+            "Implemented the release checklist and verified all smoke checks pass.",
+            None,
+            false,
+            false,
+            false,
+        ));
+        // Blocked/failed never promotes
+        assert!(!should_promote_subchat_outcome(
+            "Go ahead and implement",
+            "_[Using tool: edit_file foo.rs]_",
+            "Failed to compile due to missing dependency.",
+            Some("Blocked"),
+            true,
+            true,
+            true,
+        ));
     }
 }

@@ -15,7 +15,8 @@
     Trash2,
     RefreshCw,
     ExternalLink,
-    Search
+    Search,
+    GitPullRequest
   } from 'lucide-svelte';
   import WebViewer from './WebViewer.svelte';
   import ArtifactRenderer from './ArtifactRenderer.svelte';
@@ -146,8 +147,8 @@
 
     const onMove = (ev: PointerEvent) => {
       const delta = startX - ev.clientX;
-      const maxW = Math.max(480, window.innerWidth - 360);
-      store.viewerWidth = Math.max(360, Math.min(maxW, startWidth + delta));
+      const maxW = Math.max(320, window.innerWidth - 620);
+      store.viewerWidth = Math.max(300, Math.min(maxW, startWidth + delta));
     };
 
     const onUp = () => {
@@ -418,15 +419,28 @@
         <section class="l-section">
           <div class="l-head">
             <h3>Workspace Files</h3>
-            <button
-              type="button"
-              class="l-ghost-btn"
-              onclick={() => void loadWorkspaceFiles()}
-              disabled={wsLoading}
-            >
-              <RefreshCw size={12} class={wsLoading ? 'spin' : ''} />
-              <span>Refresh</span>
-            </button>
+            <div class="l-head-actions">
+              {#if scopeType === 'thread' && scopeId}
+                <button
+                  type="button"
+                  class="l-ghost-btn"
+                  onclick={() => store.openThreadPrGuide(scopeId, wsData?.active_root ?? null)}
+                  title="Open PR Guide for this thread"
+                >
+                  <GitPullRequest size={12} />
+                  <span>PR Guide</span>
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="l-ghost-btn"
+                onclick={() => void loadWorkspaceFiles()}
+                disabled={wsLoading}
+              >
+                <RefreshCw size={12} class={wsLoading ? 'spin' : ''} />
+                <span>Refresh</span>
+              </button>
+            </div>
           </div>
 
           {#if wsData && wsData.roots.length > 1}
@@ -577,8 +591,9 @@
     display: flex;
     flex-direction: column;
     height: 100%;
-    min-width: 360px;
-    flex-shrink: 0;
+    min-width: 300px;
+    max-width: max(300px, calc(100vw - 620px));
+    flex-shrink: 1;
     background: var(--bg-chat);
     border-left: 1px solid var(--border-subtle);
     overflow: hidden;
@@ -588,6 +603,20 @@
     flex: 1;
     width: auto;
     min-width: 0;
+    max-width: none;
+  }
+
+  @media (max-width: 1120px) {
+    .viewer-pane:not(.maximized) {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: min(520px, calc(100vw - 290px)) !important;
+      max-width: calc(100vw - 24px);
+      z-index: 45;
+      box-shadow: -12px 0 36px rgba(0, 0, 0, 0.5);
+    }
   }
 
   .resize-handle {
@@ -609,10 +638,10 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
-    height: 44px;
-    padding: 0 8px 0 10px;
-    background: var(--bg-sidebar);
+    gap: 8px;
+    height: 56px;
+    padding: 0 12px;
+    background: var(--bg-chat);
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
   }
@@ -620,7 +649,7 @@
   .tabs-scroll {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 6px;
     min-width: 0;
     flex: 1;
     overflow-x: auto;
@@ -634,14 +663,14 @@
   .v-tab {
     display: inline-flex;
     align-items: center;
-    max-width: 170px;
-    height: 28px;
-    border-radius: 7px;
+    max-width: 180px;
+    height: 32px;
+    border-radius: 999px;
     background: transparent;
     border: 1px solid transparent;
     color: var(--text-secondary);
     flex-shrink: 0;
-    transition: background-color 0.12s ease, color 0.12s ease;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
   }
 
   .v-tab:hover {
@@ -659,7 +688,7 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 0 4px 0 8px;
+    padding: 0 4px 0 11px;
     height: 100%;
     min-width: 0;
     color: inherit;
@@ -676,8 +705,8 @@
   .v-tab-close {
     width: 20px;
     height: 20px;
-    margin-right: 3px;
-    border-radius: 5px;
+    margin-right: 5px;
+    border-radius: 50%;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -692,14 +721,17 @@
 
   .tab-add-btn,
   .vc-btn {
-    width: 28px;
-    height: 28px;
-    border-radius: 7px;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
     justify-content: center;
     color: var(--text-secondary);
     flex-shrink: 0;
+    transition: background 0.12s ease, color 0.12s ease;
   }
 
   .tab-add-btn:hover,
@@ -712,7 +744,7 @@
   .viewer-controls {
     display: flex;
     align-items: center;
-    gap: 3px;
+    gap: 6px;
     flex-shrink: 0;
   }
 
@@ -746,6 +778,12 @@
     gap: 8px;
   }
 
+  .l-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
   .l-head h3 {
     margin: 0;
     font-size: 12px;
@@ -759,8 +797,8 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 5px 6px 5px 10px;
-    border-radius: 10px;
+    padding: 5px 6px 5px 14px;
+    border-radius: 999px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
@@ -781,8 +819,8 @@
   }
 
   .l-primary-btn {
-    padding: 5px 12px;
-    border-radius: 7px;
+    padding: 6px 14px;
+    border-radius: 999px;
     background: var(--accent-color);
     color: #ffffff;
     font-size: 12px;
@@ -799,8 +837,8 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 4px 9px;
-    border-radius: 7px;
+    padding: 5px 11px;
+    border-radius: 999px;
     font-size: 12px;
     font-weight: 500;
     color: var(--text-secondary);
@@ -817,8 +855,8 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    padding: 10px;
-    border-radius: 10px;
+    padding: 12px;
+    border-radius: 16px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
   }
@@ -867,8 +905,8 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 6px 10px;
-    border-radius: 8px;
+    padding: 7px 13px;
+    border-radius: 999px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     color: var(--text-muted);
@@ -900,8 +938,8 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 4px 9px;
-    border-radius: 8px;
+    padding: 5px 11px;
+    border-radius: 999px;
     font-size: 12px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
@@ -960,8 +998,8 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 6px;
-    border-radius: 9px;
+    padding: 6px 8px;
+    border-radius: 14px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
   }
@@ -1034,8 +1072,8 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 4px 8px;
-    border-radius: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
     background: rgba(34, 197, 94, 0.15);
     border: 1px solid rgba(34, 197, 94, 0.32);
     color: #22c55e;

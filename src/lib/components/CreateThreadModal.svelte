@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { Hash, X, Check, Plus, Folder, FolderOpen } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
@@ -168,6 +169,7 @@
     const trimmedTitle = effectiveTitle;
     if (!trimmedTitle || selectedIds.length === 0 || creating) return;
     creating = true;
+    store.createThreadSubmitting = true;
     try {
       await store.createThread({
         title: trimmedTitle,
@@ -184,18 +186,14 @@
       store.showToast(e?.message || 'Failed to create thread');
     } finally {
       creating = false;
+      store.createThreadSubmitting = false;
     }
   }
 
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && !store.teamModalOpen && !store.projectModalOpen) {
-      e.preventDefault();
-      closeModal();
-    }
-  }
+  onDestroy(() => {
+    store.createThreadSubmitting = false;
+  });
 </script>
-
-<svelte:window onkeydown={handleKeydown} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->

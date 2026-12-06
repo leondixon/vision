@@ -1,15 +1,18 @@
 <script lang="ts">
   import {
-    AlertTriangle,
-    CheckCircle2,
+    Check,
     ChevronRight,
     Layers,
-    MessageSquare,
-    Sparkles
+    MessageSquare
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
-  import { formatClockTime, renderThreadMarkdown, stripAcpActivityMarkers } from '../markdown';
+  import {
+    formatClockTime,
+    handleMarkdownClickEvent,
+    renderThreadMarkdown,
+    stripAcpActivityMarkers
+  } from '../markdown';
   import type { ActionCardItem } from '../types';
 
   const knownBotNames = $derived(store.bots.map((b) => b.name));
@@ -44,6 +47,19 @@
       });
     }
   }
+  function handleCardMarkdownClick(e: MouseEvent) {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('a, .code-copy-btn')) {
+      e.stopPropagation();
+      handleMarkdownClickEvent(e, {
+        onCopyCode: (code) => store.copyText(code, 'Code copied'),
+        onOpenUrl: (href, openExternal) => {
+          if (openExternal) void store.openExternalUrl(href);
+          else store.openUrlInViewer(href);
+        }
+      });
+    }
+  }
 </script>
 
 <section class="global-cards-shell">
@@ -70,7 +86,7 @@
 
   <div class="gc-scroll">
     <div class="gc-stream">
-      {#if store.globalActionCards.length === 0}
+      {#if openDecisions.length === 0 && recentCards.length === 0}
         <div class="gc-empty">
           <Layers size={24} />
           <h3>All caught up</h3>
@@ -98,10 +114,7 @@
           >
             <div class="card-head">
               <div class="card-actor">
-                <span class="dec-badge warn">
-                  <AlertTriangle size={12} />
-                  <span>Needs your input</span>
-                </span>
+                <span class="dec-dot" aria-hidden="true"></span>
                 {#if item.sender_shape && item.sender_color}
                   <BotAvatar shape={item.sender_shape} color={item.sender_color} size={18} />
                 {/if}
@@ -111,22 +124,26 @@
               <span class="msg-time">{formatClockTime(item.updated_at)}</span>
             </div>
 
-            <div class="dec-title">{item.title}</div>
+            <div class="dec-title">{stripAcpActivityMarkers(item.title)}</div>
             {#if item.content}
-              <p class="dec-summary">{item.content}</p>
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div class="dec-summary md-content" onclick={handleCardMarkdownClick}>
+                {@html renderThreadMarkdown(stripAcpActivityMarkers(item.content), knownBotNames)}
+              </div>
             {/if}
 
             <div class="slack-reply-bar">
               <div class="srb-left">
-                <MessageSquare size={12} color="var(--accent-color)" />
+                <MessageSquare size={12} />
                 <span class="srb-count">
                   {item.reply_count > 0
                     ? `${item.reply_count} ${item.reply_count === 1 ? 'reply' : 'replies'}`
-                    : 'Open card to answer'}
+                    : 'No replies yet'}
                 </span>
               </div>
               <span class="srb-cta">
-                <span>Open card</span>
+                <span>Open</span>
                 <ChevronRight size={13} />
               </span>
             </div>
@@ -155,26 +172,16 @@
           >
             <div class="card-head">
               <div class="card-actor">
+                {#if item.resolved}
+                  <Check size={13} class="resolved-check-icon" />
+                {/if}
                 {#if item.sender_shape && item.sender_color}
-                  <BotAvatar shape={item.sender_shape} color={item.sender_color} size={20} />
+                  <BotAvatar shape={item.sender_shape} color={item.sender_color} size={18} />
                 {/if}
                 <span class="actor-name">{item.sender_name}</span>
-                {#if item.resolved}
-                  <span class="dec-badge ok">
-                    <CheckCircle2 size={11} />
-                    <span>Resolved</span>
-                  </span>
-                {:else if item.kind === 'outcome'}
-                  <span class="kind-pill outcome">
-                    <Sparkles size={11} />
-                    <span>Summary</span>
-                  </span>
-                {:else}
-                  <span class="kind-pill">
-                    <CheckCircle2 size={11} />
-                    <span>Update</span>
-                  </span>
-                {/if}
+                <span class="kind-label">
+                  {item.resolved ? 'Resolved' : item.kind === 'outcome' ? 'Summary' : 'Update'}
+                </span>
                 <span class="thread-chip">#{item.thread_slug}</span>
               </div>
               <span class="msg-time">{formatClockTime(item.updated_at)}</span>
@@ -186,8 +193,10 @@
             {#if item.resolved && item.resolution}
               <p class="update-body">Answer: <strong>{stripAcpActivityMarkers(item.resolution)}</strong></p>
             {:else if item.kind === 'outcome' && item.content}
-              <div class="update-body md-content outcome-md-preview">
-                {@html renderThreadMarkdown(item.content, knownBotNames)}
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div class="update-body md-content outcome-md-preview" onclick={handleCardMarkdownClick}>
+                {@html renderThreadMarkdown(stripAcpActivityMarkers(item.content), knownBotNames)}
               </div>
             {:else if item.content}
               <p class="update-body">{stripAcpActivityMarkers(item.content)}</p>
@@ -195,15 +204,15 @@
 
             <div class="slack-reply-bar">
               <div class="srb-left">
-                <MessageSquare size={12} color="var(--text-muted)" />
+                <MessageSquare size={12} />
                 <span class="srb-count">
                   {item.reply_count > 0
                     ? `${item.reply_count} ${item.reply_count === 1 ? 'reply' : 'replies'}`
-                    : 'Discuss in card'}
+                    : 'Discuss'}
                 </span>
               </div>
               <span class="srb-cta">
-                <span>Open card</span>
+                <span>Open</span>
                 <ChevronRight size={13} />
               </span>
             </div>
@@ -229,8 +238,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 13px 22px;
-    border-bottom: 1px solid var(--border-subtle);
+    padding: 14px 22px 10px;
     flex-shrink: 0;
     flex-wrap: wrap;
   }
@@ -243,47 +251,55 @@
   }
 
   .hash-badge {
-    width: 26px;
-    height: 26px;
-    border-radius: 7px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: rgba(31, 31, 33, 0.88);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     color: var(--text-strong);
+    flex-shrink: 0;
   }
 
   .hdr-title {
     margin: 0;
     font-size: 15px;
-    font-weight: 650;
+    font-weight: 600;
     color: var(--text-strong);
   }
 
   .hdr-sub {
     font-size: 12.5px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .start-review-btn {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 6px 12px;
-    border-radius: 9px;
-    background: rgba(24, 132, 252, 0.18);
-    border: 1px solid rgba(24, 132, 252, 0.36);
-    color: #8cc4ff;
+    gap: 6px;
+    height: 32px;
+    padding: 0 13px;
+    border-radius: 999px;
+    background: var(--text-strong);
+    border: none;
+    color: var(--bg-chat);
     font-size: 12.5px;
-    font-weight: 650;
+    font-weight: 600;
+    transition: opacity 0.14s ease;
+  }
+
+  .start-review-btn:hover {
+    opacity: 0.88;
   }
 
   .gc-scroll {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 20px 24px 32px;
+    padding: 12px 24px 36px;
   }
 
   .gc-stream {
@@ -296,8 +312,12 @@
 
   .gc-empty {
     text-align: center;
-    padding: 56px 20px;
-    color: var(--text-muted);
+    padding: 48px 24px;
+    margin-top: 24px;
+    border-radius: 18px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -308,42 +328,33 @@
     margin: 0;
     color: var(--text-strong);
     font-size: 15px;
+    font-weight: 600;
   }
 
   .gc-empty p {
     margin: 0;
     font-size: 13px;
+    line-height: 1.48;
   }
 
   .ac-section-label {
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
+    font-size: 11.5px;
+    font-weight: 600;
     color: var(--text-muted);
-    margin-top: 6px;
+    margin: 12px 2px 0;
   }
 
   .decision-card,
   .update-card {
-    padding: 13px 15px;
-    border-radius: 12px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    padding: 14px 12px;
+    border-radius: 10px;
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    transition: border-color 0.12s ease, transform 0.1s ease;
-  }
-
-  .decision-card {
-    border-color: rgba(245, 158, 11, 0.36);
-    border-left: 3px solid #f59e0b;
-  }
-
-  .update-card.is-outcome {
-    border-color: rgba(34, 197, 94, 0.28);
-    border-left: 3px solid #22c55e;
+    gap: 7px;
+    transition: background 0.14s ease;
   }
 
   .clickable-card {
@@ -351,7 +362,7 @@
   }
 
   .clickable-card:hover {
-    border-color: rgba(255, 255, 255, 0.24);
+    background: var(--bg-surface-hover);
   }
 
   .card-head {
@@ -369,68 +380,55 @@
     flex-wrap: wrap;
   }
 
+  .dec-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #d99b26;
+    flex-shrink: 0;
+  }
+
+  :global(.resolved-check-icon) {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
   .actor-name {
-    font-size: 12.5px;
+    font-size: 13px;
     font-weight: 600;
     color: var(--text-strong);
   }
 
-  .thread-chip {
-    font-size: 11px;
-    font-weight: 600;
+  .kind-label {
+    font-size: 11.5px;
+    font-weight: 500;
     color: var(--text-muted);
-    background: rgba(255, 255, 255, 0.05);
-    padding: 2px 7px;
-    border-radius: 6px;
+  }
+
+  .thread-chip {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-muted);
   }
 
   .msg-time {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted);
-  }
-
-  .dec-badge,
-  .kind-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-  }
-
-  .dec-badge.warn {
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.32);
-  }
-
-  .dec-badge.ok,
-  .kind-pill.outcome {
-    color: #22c55e;
-    background: rgba(34, 197, 94, 0.14);
-    border: 1px solid rgba(34, 197, 94, 0.3);
-  }
-
-  .kind-pill {
-    color: var(--accent-color);
-    background: rgba(24, 132, 252, 0.13);
-    border: 1px solid rgba(24, 132, 252, 0.28);
   }
 
   .dec-title,
   .update-title {
-    font-size: 13.5px;
-    font-weight: 650;
+    font-size: 14px;
+    font-weight: 600;
     color: var(--text-strong);
+    line-height: 1.38;
   }
 
   .dec-summary,
   .update-body {
     margin: 0;
-    font-size: 13px;
-    line-height: 1.45;
+    font-size: 13.5px;
+    line-height: 1.5;
     color: var(--text-secondary);
   }
 
@@ -477,9 +475,9 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding-top: 6px;
-    border-top: 1px solid var(--border-subtle);
+    padding-top: 4px;
     font-size: 12px;
+    color: var(--text-muted);
   }
 
   .srb-left,
@@ -490,12 +488,22 @@
   }
 
   .srb-count {
-    color: var(--text-secondary);
+    color: var(--text-muted);
     font-weight: 500;
   }
 
   .srb-cta {
-    color: var(--accent-color);
-    font-weight: 600;
+    color: var(--text-secondary);
+    font-weight: 500;
+    transition: color 0.14s ease;
+  }
+
+  .clickable-card:hover .srb-cta {
+    color: var(--text-strong);
+  }
+
+  :global(:root[data-theme="light"]) .hash-badge {
+    background: rgba(244, 244, 245, 0.92);
+    border-color: rgba(0, 0, 0, 0.09);
   }
 </style>

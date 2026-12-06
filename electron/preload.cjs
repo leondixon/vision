@@ -5,7 +5,7 @@ contextBridge.exposeInMainWorld('clankers', {
   getBackendUrl: () => ipcRenderer.invoke('get-backend-url'),
   getAuthToken: () => ipcRenderer.invoke('get-auth-token'),
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
-  openNewWindow: (botId) => ipcRenderer.invoke('open-new-window', botId),
+  openNewWindow: (target) => ipcRenderer.invoke('open-new-window', target),
   pickFiles: () => ipcRenderer.invoke('pick-files'),
   pickDirectory: () => ipcRenderer.invoke('pick-directory'),
   copyText: (text) => ipcRenderer.invoke('copy-text', text),

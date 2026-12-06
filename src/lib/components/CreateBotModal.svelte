@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { X, Lock, Users, RefreshCw } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { BOT_SHAPES, BOT_SWATCHES } from '../colors';
@@ -102,6 +103,7 @@
   async function handleCreate() {
     if (!canCreate) return;
     creating = true;
+    store.createBotSubmitting = true;
     errorMsg = null;
     try {
       const trimmedModel = model.trim() || null;
@@ -122,18 +124,14 @@
       store.showToast(msg);
     } finally {
       creating = false;
+      store.createBotSubmitting = false;
     }
   }
 
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      closeModal();
-    }
-  }
+  onDestroy(() => {
+    store.createBotSubmitting = false;
+  });
 </script>
-
-<svelte:window onkeydown={handleKeydown} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->

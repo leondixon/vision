@@ -98,10 +98,11 @@
     return combined.slice(0, 8);
   }
 
-  function botStatusKind(bot: Bot): 'working' | 'needs_input' | 'done' | 'idle' {
+  function botStatusKind(bot: Bot): 'working' | 'needs_input' | 'failed' | 'done' | 'idle' {
     if (isBotWorkingHere(bot.id)) return 'working';
     const list = botTasksForCard(bot.id);
     if (list.some((t) => t.status === 'needs_input')) return 'needs_input';
+    if (list.some((t) => t.status === 'failed')) return 'failed';
     if (list.some((t) => t.status === 'done')) return 'done';
     return 'idle';
   }
@@ -179,6 +180,21 @@
   </div>
 
   <div class="aa-scroll">
+    {#if visibleBots.length === 0}
+      <div class="aa-empty-state">
+        <BotIcon size={26} />
+        <h3>No agents yet</h3>
+        <p>Create your first AI agent to see live status and tasks across threads.</p>
+        <button
+          type="button"
+          class="new-agent-btn"
+          onclick={() => (store.createBotOpen = true)}
+        >
+          <Plus size={13} />
+          <span>New Agent</span>
+        </button>
+      </div>
+    {:else}
     <div class="global-agents-grid" class:single={visibleBots.length === 1}>
       {#each visibleBots as bot (bot.id)}
         {@const botTasks = botTasksForCard(bot.id)}
@@ -207,7 +223,7 @@
                   </span>
                 </div>
                 <div class="agc-role">
-                  {bot.role === 'chief_of_staff' ? 'Orchestrator' : 'Specialist'}{#if badge} · {badge.label}{/if}
+                  {bot.role === 'chief_of_staff' ? 'Orchestrator' : 'Specialist'}{#if badge}{' · '}{badge.label}{/if}
                 </div>
               </div>
             </button>
@@ -221,6 +237,11 @@
               <span class="ahc-badge warn">
                 <AlertTriangle size={12} />
                 <span>Needs input</span>
+              </span>
+            {:else if statusKind === 'failed'}
+              <span class="ahc-badge err">
+                <AlertTriangle size={12} />
+                <span>Failed</span>
               </span>
             {:else if statusKind === 'done'}
               <span class="ahc-badge done">
@@ -250,6 +271,8 @@
                         <TypingDots size={3.5} color="#f59e0b" />
                       {:else if task.status === 'needs_input'}
                         <AlertTriangle size={12} color="#f59e0b" />
+                      {:else if task.status === 'failed'}
+                        <AlertTriangle size={12} color="#ef4444" />
                       {:else if task.status === 'done'}
                         <CheckCircle2 size={12} color="#22c55e" />
                       {:else}
@@ -299,6 +322,7 @@
         </div>
       {/each}
     </div>
+    {/if}
   </div>
 </section>
 
@@ -317,8 +341,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 13px 22px;
-    border-bottom: 1px solid var(--border-subtle);
+    padding: 14px 22px 8px;
     flex-shrink: 0;
     flex-wrap: wrap;
   }
@@ -332,27 +355,29 @@
   }
 
   .hash-badge {
-    width: 26px;
-    height: 26px;
-    border-radius: 7px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: rgba(31, 31, 33, 0.88);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     color: var(--text-strong);
+    flex-shrink: 0;
   }
 
   .hdr-title {
     margin: 0;
     font-size: 15px;
-    font-weight: 650;
+    font-weight: 600;
     color: var(--text-strong);
   }
 
   .hdr-sub {
     font-size: 12.5px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
   }
 
   .filter-pills {
@@ -362,12 +387,39 @@
     flex-wrap: wrap;
   }
 
+  .aa-empty-state {
+    max-width: 440px;
+    margin: 56px auto 0;
+    padding: 32px 24px;
+    border-radius: 18px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 8px;
+    color: var(--text-secondary);
+  }
+
+  .aa-empty-state h3 {
+    margin: 4px 0 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .aa-empty-state p {
+    margin: 0 0 8px;
+    font-size: 13px;
+    line-height: 1.48;
+  }
+
   .global-filter-bar {
     display: flex;
     align-items: center;
-    gap: 6px;
-    padding: 10px 22px;
-    border-bottom: 1px solid var(--border-subtle);
+    gap: 7px;
+    padding: 6px 22px 12px;
     flex-wrap: wrap;
     flex-shrink: 0;
   }
@@ -375,39 +427,55 @@
   .ap-filter-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 4px 10px;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
     border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    background: rgba(31, 31, 33, 0.88);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
     color: var(--text-secondary);
-    font-size: 12px;
-    font-weight: 600;
+    font-size: 12.5px;
+    font-weight: 500;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .ap-filter-pill:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
   }
 
   .ap-filter-pill.active {
-    background: rgba(24, 132, 252, 0.16);
-    border-color: rgba(24, 132, 252, 0.35);
-    color: #8cc4ff;
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
+    font-weight: 600;
   }
 
   .new-agent-btn {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 6px 12px;
-    border-radius: 9px;
+    gap: 6px;
+    height: 34px;
+    padding: 0 14px;
+    border-radius: 999px;
     background: var(--accent-color);
     color: #ffffff;
-    font-size: 12.5px;
-    font-weight: 650;
+    font-size: 13px;
+    font-weight: 600;
+    transition: filter 0.14s ease;
+  }
+
+  .new-agent-btn:hover {
+    filter: brightness(1.08);
   }
 
   .aa-scroll {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 20px 24px 32px;
+    padding: 12px 24px 36px;
   }
 
   .global-agents-grid {
@@ -419,18 +487,23 @@
   }
 
   .global-agents-grid.single {
-    max-width: 680px;
+    max-width: 780px;
     grid-template-columns: 1fr;
   }
 
   .agent-global-card {
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
-    border-radius: 14px;
-    padding: 14px;
+    border-radius: 18px;
+    padding: 16px;
     display: flex;
     flex-direction: column;
     gap: 12px;
+    transition: border-color 0.14s ease;
+  }
+
+  .agent-global-card:hover {
+    border-color: var(--border-medium);
   }
 
   .agc-head {
@@ -447,8 +520,13 @@
     text-align: left;
     min-width: 0;
     flex: 1;
-    padding: 2px;
-    border-radius: 9px;
+    padding: 3px 4px;
+    border-radius: 12px;
+    transition: background 0.12s ease;
+  }
+
+  .agc-actor-btn:hover {
+    background: var(--bg-surface-hover);
   }
 
   .agc-actor-btn:hover .agc-edit-cue {
@@ -466,8 +544,8 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    font-size: 13.5px;
-    font-weight: 650;
+    font-size: 14px;
+    font-weight: 600;
     color: var(--text-strong);
   }
 
@@ -482,8 +560,8 @@
   }
 
   .agc-role {
-    font-size: 11.5px;
-    color: var(--text-muted);
+    font-size: 12px;
+    color: var(--text-secondary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -493,49 +571,60 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 3px 8px;
+    padding: 4px 10px;
     border-radius: 999px;
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 600;
     flex-shrink: 0;
   }
 
   .ahc-badge.work,
   .ahc-badge.warn {
-    color: #fbbf24;
+    color: #f59e0b;
     background: rgba(245, 158, 11, 0.14);
     border: 1px solid rgba(245, 158, 11, 0.3);
   }
 
+  .ahc-badge.err {
+    color: #ef4444;
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.3);
+  }
+
   .ahc-badge.done {
-    color: #4ade80;
+    color: #22c55e;
     background: rgba(34, 197, 94, 0.13);
     border: 1px solid rgba(34, 197, 94, 0.28);
   }
 
   .ahc-badge.idle {
     color: var(--text-secondary);
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--bg-composer);
     border: 1px solid var(--border-subtle);
   }
 
   .agc-tasks {
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 8px;
   }
 
   .agc-task-item {
-    border-radius: 10px;
-    background: rgba(255, 255, 255, 0.025);
+    border-radius: 14px;
+    background: var(--bg-composer);
     border: 1px solid var(--border-subtle);
     overflow: hidden;
+    transition: border-color 0.12s ease;
+  }
+
+  .agc-task-item:hover {
+    border-color: var(--border-medium);
   }
 
   .agc-task-btn {
     width: 100%;
     text-align: left;
-    padding: 8px 10px;
+    padding: 9px 12px;
     display: flex;
     flex-direction: column;
     gap: 4px;
@@ -565,19 +654,20 @@
   }
 
   .card-thread-chip {
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 600;
-    color: var(--text-muted);
-    background: rgba(255, 255, 255, 0.05);
-    padding: 1px 6px;
-    border-radius: 5px;
+    color: var(--text-secondary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    padding: 2px 8px;
+    border-radius: 999px;
     flex-shrink: 0;
   }
 
   .agc-task-summary {
     font-size: 12px;
     color: var(--text-secondary);
-    line-height: 1.4;
+    line-height: 1.42;
     display: -webkit-box;
     -webkit-line-clamp: 2;
     line-clamp: 2;
@@ -586,7 +676,7 @@
   }
 
   .agc-task-detail {
-    padding: 8px 10px 10px;
+    padding: 9px 12px 11px;
     border-top: 1px solid var(--border-subtle);
     font-size: 12px;
     color: var(--text-primary);
@@ -597,12 +687,12 @@
 
   .agc-task-detail p {
     margin: 0;
-    line-height: 1.45;
+    line-height: 1.48;
   }
 
   .agc-task-links {
     display: flex;
-    gap: 10px;
+    gap: 8px;
     flex-wrap: wrap;
   }
 
@@ -610,14 +700,30 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
     font-size: 11.5px;
     font-weight: 600;
     color: var(--accent-color);
   }
 
   .tp-empty {
-    font-size: 12px;
+    font-size: 12.5px;
     color: var(--text-muted);
-    padding: 4px 2px;
+    padding: 6px 2px;
+  }
+
+  :global(:root[data-theme="light"]) .hash-badge,
+  :global(:root[data-theme="light"]) .ap-filter-pill {
+    background: rgba(244, 244, 245, 0.92);
+    border-color: rgba(0, 0, 0, 0.09);
+  }
+
+  :global(:root[data-theme="light"]) .ap-filter-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
   }
 </style>

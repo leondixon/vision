@@ -74,6 +74,7 @@
   let newVaultUrl = $state('');
   let newVaultUser = $state('');
   let newVaultPass = $state('');
+  let addingGlobalVault = $state(false);
 
   let editingVaultId = $state<string | null>(null);
   let editVaultLabel = $state('');
@@ -109,7 +110,8 @@
         b.name.toLowerCase().includes(q) ||
         (b.description || '').toLowerCase().includes(q) ||
         (b.provider || '').toLowerCase().includes(q) ||
-        (b.model || '').toLowerCase().includes(q)
+        (b.model || '').toLowerCase().includes(q) ||
+        (b.antigravity_model || '').toLowerCase().includes(q)
       );
     });
   });
@@ -336,18 +338,25 @@
   }
 
   async function addGlobalVault() {
-    if (!canAddVault) return;
-    await store.addVaultEntry({
-      bot_id: null,
-      label: newVaultLabel.trim(),
-      url: newVaultUrl.trim(),
-      username: newVaultUser.trim(),
-      password: newVaultPass
-    });
-    newVaultLabel = '';
-    newVaultUrl = '';
-    newVaultUser = '';
-    newVaultPass = '';
+    if (!canAddVault || addingGlobalVault) return;
+    addingGlobalVault = true;
+    try {
+      await store.addVaultEntry({
+        bot_id: null,
+        label: newVaultLabel.trim(),
+        url: newVaultUrl.trim(),
+        username: newVaultUser.trim(),
+        password: newVaultPass
+      });
+      newVaultLabel = '';
+      newVaultUrl = '';
+      newVaultUser = '';
+      newVaultPass = '';
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to save vault entry');
+    } finally {
+      addingGlobalVault = false;
+    }
   }
 
   function startEditVault(v: VaultEntry) {
@@ -378,7 +387,14 @@
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="backdrop" onclick={() => (store.settingsOpen = false)}>
-  <div class="modal" onclick={(e) => e.stopPropagation()}>
+  <div
+    class="modal"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Settings"
+    tabindex="-1"
+    onclick={(e) => e.stopPropagation()}
+  >
     <!-- Left nav sidebar -->
     <nav class="nav-col">
       <div class="nav-items">
@@ -1174,7 +1190,13 @@
             <input class="dark-in selectable" placeholder="URL (optional)" bind:value={newVaultUrl} />
             <input class="dark-in selectable" placeholder="Username *" bind:value={newVaultUser} />
             <input class="dark-in selectable" type="password" placeholder="Password" bind:value={newVaultPass} />
-            <button class="pill-btn primary" disabled={!canAddVault} onclick={addGlobalVault}>Add</button>
+            <button
+              class="pill-btn primary"
+              disabled={!canAddVault || addingGlobalVault}
+              onclick={addGlobalVault}
+            >
+              {addingGlobalVault ? 'Adding...' : 'Add'}
+            </button>
           </div>
         </div>
 

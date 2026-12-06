@@ -12,7 +12,7 @@
 
   let recognition: any = null;
   let dictationBaseText = '';
-  let lastDictationTrigger = 0;
+  let lastDictationTrigger = untrack(() => store.dictationTriggerCount);
   let loadedDraftKey: string | null = null;
 
   const bot = $derived(store.activeBot);
@@ -97,9 +97,10 @@
     const rec = new SpeechRec();
     rec.continuous = false;
     rec.interimResults = true;
+    const rawBotLang = (bot?.language || '').trim().toLowerCase();
     const preferredLang =
-      bot?.language && bot.language.toLowerCase() !== 'follow system'
-        ? bot.language
+      rawBotLang && rawBotLang !== 'follow system' && rawBotLang !== 'auto-detect' && rawBotLang !== 'auto'
+        ? bot!.language
         : store.settings.language;
     rec.lang = resolveSpeechLang(preferredLang);
 
@@ -186,6 +187,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    if (e.isComposing || e.keyCode === 229) return;
     if (store.settings.send_with_cmd_enter) {
       if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
@@ -259,7 +261,19 @@
       </button>
 
       {#if plusOpen}
-        <div class="composer-menu" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.key === 'Escape' && (plusOpen = false)}>
+        <div
+          class="composer-menu"
+          role="menu"
+          tabindex="-1"
+          onclick={(e) => e.stopPropagation()}
+          onkeydown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              plusOpen = false;
+            }
+          }}
+        >
           <button
             class="cmenu-item"
             onclick={() => {

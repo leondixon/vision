@@ -35,8 +35,14 @@
     "mac": {
       "category": "public.app-category.productivity",
       "target": [
-        { "target": "dmg", "arch": ["arm64"] },
-        { "target": "zip", "arch": ["arm64"] }
+        {
+          "target": "dmg",
+          "arch": ["arm64"]
+        },
+        {
+          "target": "zip",
+          "arch": ["arm64"]
+        }
       ],
       "identity": null,
       "extendInfo": {
@@ -50,6 +56,7 @@
     }
   },
   "dependencies": {
+    "highlight.js": "^11.12.0",
     "lucide-svelte": "^0.475.0"
   },
   "devDependencies": {

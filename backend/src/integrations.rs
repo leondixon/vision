@@ -669,7 +669,7 @@ pub async fn stream_antigravity_acp(
                     }
                     "tool_call" => {
                         in_thinking_block = false;
-                        let title = update
+                        let raw_title = update
                             .get("title")
                             .and_then(|t| t.as_str())
                             .map(str::trim)
@@ -682,6 +682,22 @@ pub async fn stream_antigravity_acp(
                                     .filter(|s| !s.is_empty())
                             })
                             .unwrap_or("tool");
+                        let first_line = raw_title
+                            .lines()
+                            .map(str::trim)
+                            .find(|l| !l.is_empty())
+                            .unwrap_or("tool");
+                        let collapsed: String = first_line
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .replace(']', ")");
+                        let title: String = if collapsed.chars().count() > 80 {
+                            let cut: String = collapsed.chars().take(79).collect();
+                            format!("{}…", cut.trim_end())
+                        } else {
+                            collapsed
+                        };
                         let dedup_key = update
                             .get("toolCallId")
                             .and_then(|id| id.as_str())
@@ -867,6 +883,7 @@ pub async fn list_antigravity_acp_models(settings: &AppSettings) -> ProviderMode
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
     {
         Ok(c) => c,
