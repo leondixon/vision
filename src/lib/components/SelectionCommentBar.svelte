@@ -151,21 +151,70 @@
     }
 
     let rafId: number | null = null;
+    let isPointerSelecting = false;
+
+    const cancelScheduledUpdate = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+
     const scheduleUpdate = () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
+      cancelScheduledUpdate();
       rafId = requestAnimationFrame(() => {
         rafId = null;
-        updateFromSelection();
+        if (!isPointerSelecting) {
+          updateFromSelection();
+        }
       });
     };
 
-    const handleMouseUp = () => scheduleUpdate();
-    const handleKeyUp = () => scheduleUpdate();
-    const handleSelectionChange = () => scheduleUpdate();
+    const isInsidePill = (target: EventTarget | null) =>
+      Boolean(pillEl && target instanceof Node && pillEl.contains(target));
 
-    const handleMouseDown = (e: MouseEvent) => {
-      if (visible && pillEl && !pillEl.contains(e.target as Node)) {
-        dismiss();
+    const handlePointerDown = (e: MouseEvent | PointerEvent) => {
+      if (isInsidePill(e.target)) return;
+      cancelScheduledUpdate();
+      dismiss();
+      if (e.button === 0) {
+        isPointerSelecting = true;
+      }
+    };
+
+    const handlePointerUp = (e: MouseEvent | PointerEvent) => {
+      if (isInsidePill(e.target)) {
+        isPointerSelecting = false;
+        return;
+      }
+      const wasSelecting = isPointerSelecting;
+      isPointerSelecting = false;
+      if (wasSelecting || e.type === 'mouseup') {
+        scheduleUpdate();
+      }
+    };
+
+    const handlePointerCancelOrBlur = () => {
+      if (!isPointerSelecting) return;
+      isPointerSelecting = false;
+      scheduleUpdate();
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (isPointerSelecting || e.key === 'Escape') return;
+      scheduleUpdate();
+    };
+
+    const handleSelectionChange = () => {
+      if (isPointerSelecting) {
+        cancelScheduledUpdate();
+        if (visible) dismiss();
+        return;
+      }
+      const sel = typeof window !== 'undefined' ? window.getSelection() : null;
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        cancelScheduledUpdate();
+        if (visible) dismiss();
       }
     };
 
@@ -178,25 +227,33 @@
     };
 
     const handleScrollOrResize = () => {
-      if (visible) {
+      if (visible && !isPointerSelecting) {
         updateFromSelection();
       }
     };
 
-    document.addEventListener('mouseup', handleMouseUp);
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('mouseup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerCancelOrBlur);
+    window.addEventListener('blur', handlePointerCancelOrBlur);
     document.addEventListener('keyup', handleKeyUp);
     document.addEventListener('selectionchange', handleSelectionChange);
-    document.addEventListener('mousedown', handleMouseDown);
     document.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('scroll', handleScrollOrResize, { capture: true, passive: true });
     window.addEventListener('resize', handleScrollOrResize, { passive: true });
 
     return () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      document.removeEventListener('mouseup', handleMouseUp);
+      cancelScheduledUpdate();
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('mouseup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerCancelOrBlur);
+      window.removeEventListener('blur', handlePointerCancelOrBlur);
       document.removeEventListener('keyup', handleKeyUp);
       document.removeEventListener('selectionchange', handleSelectionChange);
-      document.removeEventListener('mousedown', handleMouseDown);
       document.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('scroll', handleScrollOrResize, true);
       window.removeEventListener('resize', handleScrollOrResize);
