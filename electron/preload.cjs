@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('clankers', {
   getBackendUrl: () => ipcRenderer.invoke('get-backend-url'),
   getAuthToken: () => ipcRenderer.invoke('get-auth-token'),
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
+  openRexApp: () => ipcRenderer.invoke('open-rex-app'),
   openNewWindow: (target) => ipcRenderer.invoke('open-new-window', target),
   pickFiles: () => ipcRenderer.invoke('pick-files'),
   pickDirectory: () => ipcRenderer.invoke('pick-directory'),

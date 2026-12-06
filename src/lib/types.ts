@@ -25,6 +25,7 @@ export interface Bot {
   model: string | null;
   working_dir: string | null;
   antigravity_model?: string | null;
+  rex_command?: string | null;
   is_private: boolean;
   pinned: boolean;
   section: string | null;
@@ -39,6 +40,46 @@ export interface Bot {
   last_message_at: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface CreateBotReq {
+  name: string;
+  shape: string;
+  color: string;
+  description?: string;
+  system_prompt?: string;
+  role?: string;
+  provider?: string | null;
+  model?: string | null;
+  working_dir?: string | null;
+  antigravity_model?: string | null;
+  rex_command?: string | null;
+  is_private?: boolean;
+  section?: string | null;
+}
+
+export interface UpdateBotReq {
+  name?: string;
+  shape?: string;
+  color?: string;
+  description?: string;
+  system_prompt?: string;
+  role?: string;
+  provider?: string | null;
+  model?: string | null;
+  working_dir?: string | null;
+  antigravity_model?: string | null;
+  rex_command?: string | null;
+  is_private?: boolean;
+  pinned?: boolean;
+  section?: string | null;
+  hidden?: boolean;
+  unread_count?: number;
+  voice?: string;
+  voice_speed?: string;
+  language?: string;
+  computer_target?: 'local' | 'cloud' | string;
+  [key: string]: unknown;
 }
 
 export interface Attachment {
@@ -159,11 +200,13 @@ export interface WorkspaceFilesResponse {
 
 export interface ViewerTab {
   id: string;
-  type: 'url' | 'artifact' | 'attachment';
+  type: 'url' | 'artifact' | 'attachment' | 'rex';
   title: string;
   url?: string;
   artifact?: Artifact;
   attachment?: Attachment;
+  rexThreadId?: string;
+  rexBlockLabel?: string;
 }
 
 export interface Message {
@@ -308,6 +351,9 @@ export interface AppSettings {
   antigravity_model: string;
   antigravity_working_dir: string;
   antigravity_permission_mode: string;
+  rex_cli_path: string;
+  rex_server: string;
+  rex_enabled: boolean;
   cloud_computer_provider: 'none' | 'gcp_vm' | 'remote_host' | string;
   cloud_computer_url: string;
   cloud_computer_token: string;
@@ -451,6 +497,7 @@ export interface Thread {
   status: 'active' | 'resolved' | 'archived' | string;
   execution_mode?: 'orchestrated' | string;
   acp_working_dir?: string | null;
+  rex_session_label?: string | null;
   workflow?: ThreadWorkflow | null;
   projects?: Project[];
   created_by_bot_id: string | null;
@@ -982,6 +1029,89 @@ export interface UpdatesResponse {
   active_runs?: ActiveRunSummary[];
 }
 
+export interface RexStatusResponse {
+  available: boolean;
+  cli_path: string | null;
+  version: string | null;
+  server_running: boolean;
+  api_revision: number | null;
+  session_count: number;
+  tailscale_state: string | null;
+  server_target: string | null;
+  skill_status: string | null;
+  error: string | null;
+}
+
+export interface RexProgramStatus {
+  state: 'idle' | 'working' | 'done' | 'blocked' | 'error' | string;
+  kind: 'permission' | 'question' | 'auth' | string | null;
+  title: string | null;
+  msg: string | null;
+  app: string | null;
+  progress: number | null;
+  updated_at: string | null;
+}
+
+export interface RexBlockInfo {
+  block_id: string;
+  label: string;
+  flavor: string;
+  bot_id: string | null;
+  bot_name: string | null;
+  status: RexProgramStatus;
+  ports: number[];
+}
+
+export interface RexThreadState {
+  available: boolean;
+  session_label: string;
+  session_id: string | null;
+  blocks: RexBlockInfo[];
+  error: string | null;
+}
+
+export interface RexCaptureResponse {
+  session_label: string;
+  block_label: string;
+  format: 'text' | 'html' | string;
+  content: string;
+  status: RexProgramStatus;
+}
+
+export interface RexSendReq {
+  target_label: string;
+  text: string;
+  press_enter?: boolean;
+  from_bot_id?: string | null;
+  from_label?: string | null;
+  record_in_thread?: boolean;
+  wait_for_idle?: boolean;
+}
+
+export interface RexSendResponse {
+  ok: boolean;
+  delivered: boolean;
+  queued: boolean;
+  message: ThreadMessage | null;
+  error: string | null;
+}
+
+export interface RexSpawnBlockReq {
+  label: string;
+  command: string;
+  cwd?: string | null;
+  bot_id?: string | null;
+}
+
+export interface RexKeyReq {
+  key: string;
+}
+
+export interface RexSkillSetupResponse {
+  ok: boolean;
+  output: string;
+}
+
 export interface ElectronWebviewElement extends HTMLElement {
   src: string;
   partition: string;
@@ -1003,6 +1133,7 @@ declare global {
       getBackendUrl: () => Promise<string>;
       getAuthToken?: () => Promise<string>;
       openExternal?: (url: string) => Promise<boolean>;
+      openRexApp?: () => Promise<boolean>;
       openNewWindow: (target?: string | { botId?: string; threadId?: string }) => Promise<boolean>;
       pickFiles: () => Promise<Array<{ name: string; mime: string; size: number; base64: string }>>;
       pickDirectory?: () => Promise<string | null>;
