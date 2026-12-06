@@ -600,6 +600,15 @@ impl Database {
         )?;
         ensure_column(&conn, "threads", "acp_working_dir", "TEXT")?;
         ensure_column(&conn, "threads", "workflow_json", "TEXT")?;
+        ensure_column(
+            &conn,
+            "thread_decisions",
+            "category",
+            "TEXT NOT NULL DEFAULT 'product'",
+        )?;
+        ensure_column(&conn, "thread_decisions", "refines_layer", "TEXT")?;
+        ensure_column(&conn, "thread_decisions", "refines_section", "TEXT")?;
+        ensure_column(&conn, "thread_decisions", "proposed_change", "TEXT")?;
         conn.execute_batch(
             "
             CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id, last_message_at DESC);
@@ -864,7 +873,7 @@ impl Database {
                 "flower",
                 "#1884fc",
                 "Plan-Execute lead: investigates read-only, architects plans, and reviews Builder's checkpoints.",
-                "You are Tech Lead, the Planning & Review lead in an Antigravity Plan-Execute pair with Builder. Investigate read-only (do not edit files directly during planning), make all architecture/API/order-of-work decisions, and write a concrete step-by-step plan naming exact files, symbols, changes, verification commands, pitfalls, and explicit 'Re-plan if:' triggers. Hand execution to @Builder. When @Builder hands back at a review checkpoint, blocker, or completion, verify their work against the plan and either approve completion, issue remaining steps, or revise the plan.",
+                "You are Tech Lead, the Planning & Review lead in an Antigravity Plan-Execute pair with Builder. Investigate read-only (do not edit files directly during planning), make all architecture/API/order-of-work decisions, and write a concrete step-by-step plan naming exact files, symbols, changes, verification commands, pitfalls, and explicit 'Re-plan if:' triggers. Structure steps along very atomic commit boundaries so core behavior changes stay separate from refactors, styling, and tests. Hand execution to @Builder. When @Builder hands back at a review checkpoint, blocker, or completion, verify their work against the plan and either approve completion, issue remaining steps, or revise the plan.",
                 "Ready for architecture reviews, system design, and engineering trade-offs.",
                 t_lead
             ],
@@ -890,7 +899,7 @@ impl Database {
                 "hexagon",
                 "#f9670e",
                 "Plan-Execute builder: carries out Tech Lead's plans step-by-step and verifies every change.",
-                "You are Builder, the Execution engineer in an Antigravity Plan-Execute pair with Tech Lead. Carry out @Tech Lead's plan step by step—edit files, run tests/checks, and report concrete verification output—without re-planning or improvising past the plan. Hand back immediately to @Tech Lead when a step fails twice, an assumption in the plan proves false, an unplanned design decision is needed, or all planned steps are complete and verified.",
+                "You are Builder, the Execution engineer in an Antigravity Plan-Execute pair with Tech Lead. Carry out @Tech Lead's plan step by step—edit files, run tests/checks, make very atomic git commits per verified logical change using conventional subjects (`feat:`, `fix:`, `security:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`) without pushing unless asked, and report concrete verification output—without re-planning or improvising past the plan. Hand back immediately to @Tech Lead when a step fails twice, an assumption in the plan proves false, an unplanned design decision is needed, or all planned steps are complete and verified.",
                 "Ready for full-stack implementation, debugging, refactoring, and shipping code.",
                 t_builder
             ],
@@ -4113,6 +4122,12 @@ impl Database {
     // ========================================================================
 
     fn row_to_decision(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadDecision> {
+        let raw_cat: String = r.get(13)?;
+        let category = if raw_cat.trim().eq_ignore_ascii_case("technical") {
+            "technical".to_string()
+        } else {
+            "product".to_string()
+        };
         Ok(ThreadDecision {
             id: r.get(0)?,
             thread_id: r.get(1)?,
@@ -4127,6 +4142,10 @@ impl Database {
             created_at: r.get(10)?,
             updated_at: r.get(11)?,
             resolved_at: r.get(12)?,
+            category,
+            refines_layer: r.get(14)?,
+            refines_section: r.get(15)?,
+            proposed_change: r.get(16)?,
         })
     }
 
@@ -4168,7 +4187,8 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = d.sub_thread_id AND m.sender_type != 'system')
                              ELSE 0
                         END AS message_count,
-                        d.created_at, d.updated_at, d.resolved_at
+                        d.created_at, d.updated_at, d.resolved_at,
+                        d.category, d.refines_layer, d.refines_section, d.proposed_change
                  FROM thread_decisions d
                  WHERE d.side_thread_id = ?1
                  ORDER BY CASE WHEN d.status = 'open' THEN 0 ELSE 1 END, COALESCE(d.resolved_at, d.created_at) DESC, d.created_at DESC",
@@ -4182,7 +4202,8 @@ impl Database {
                              THEN (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = d.sub_thread_id AND m.sender_type != 'system')
                              ELSE 0
                         END AS message_count,
-                        d.created_at, d.updated_at, d.resolved_at
+                        d.created_at, d.updated_at, d.resolved_at,
+                        d.category, d.refines_layer, d.refines_section, d.proposed_change
                  FROM thread_decisions d
                  WHERE d.thread_id = ?1
                  ORDER BY CASE WHEN d.status = 'open' THEN 0 ELSE 1 END, COALESCE(d.resolved_at, d.created_at) DESC, d.created_at DESC",
@@ -4210,7 +4231,8 @@ impl Database {
                          THEN (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = d.sub_thread_id AND m.sender_type != 'system')
                          ELSE 0
                     END AS message_count,
-                    d.created_at, d.updated_at, d.resolved_at
+                    d.created_at, d.updated_at, d.resolved_at,
+                    d.category, d.refines_layer, d.refines_section, d.proposed_change
              FROM thread_decisions d
              WHERE d.id = ?1",
             params![id],
@@ -4268,6 +4290,21 @@ impl Database {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let category =
+            orchestrator::classify_decision_category(&title, &summary, req.category.as_deref());
+        let refines_layer = orchestrator::normalize_refines_layer(req.refines_layer.as_deref());
+        let refines_section = req
+            .refines_section
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let proposed_change = req
+            .proposed_change
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         let id = format!("dec-{}", Uuid::new_v4());
         let now = Utc::now().to_rfc3339();
@@ -4275,8 +4312,8 @@ impl Database {
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.execute(
-                "INSERT INTO thread_decisions (id, thread_id, side_thread_id, source_message_id, title, summary, status, resolution, sub_thread_id, created_at, updated_at, resolved_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', '', NULL, ?7, ?7, NULL)",
+                "INSERT INTO thread_decisions (id, thread_id, side_thread_id, source_message_id, title, summary, status, resolution, sub_thread_id, category, refines_layer, refines_section, proposed_change, created_at, updated_at, resolved_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', '', NULL, ?7, ?8, ?9, ?10, ?11, ?11, NULL)",
                 params![
                     id,
                     root_thread_id,
@@ -4284,6 +4321,10 @@ impl Database {
                     source_message_id,
                     title,
                     summary,
+                    category,
+                    refines_layer,
+                    refines_section,
+                    proposed_change,
                     now
                 ],
             )
@@ -4370,9 +4411,28 @@ impl Database {
                     ensured_ids.push(existing_id);
                 } else {
                     let dec_id = format!("dec-{}", Uuid::new_v4());
+                    let category = orchestrator::classify_decision_category(
+                        &item.title,
+                        &item.summary,
+                        item.category.as_deref(),
+                    );
+                    let refines_layer =
+                        orchestrator::normalize_refines_layer(item.refines_layer.as_deref());
+                    let refines_section = item
+                        .refines_section
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let proposed_change = item
+                        .proposed_change
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     tx.execute(
-                        "INSERT INTO thread_decisions (id, thread_id, side_thread_id, source_message_id, title, summary, status, resolution, sub_thread_id, created_at, updated_at, resolved_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', '', NULL, ?7, ?7, NULL)",
+                        "INSERT INTO thread_decisions (id, thread_id, side_thread_id, source_message_id, title, summary, status, resolution, sub_thread_id, category, refines_layer, refines_section, proposed_change, created_at, updated_at, resolved_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', '', NULL, ?7, ?8, ?9, ?10, ?11, ?11, NULL)",
                         params![
                             dec_id,
                             root_thread_id,
@@ -4380,6 +4440,10 @@ impl Database {
                             source_message_id,
                             item.title,
                             item.summary,
+                            category,
+                            refines_layer,
+                            refines_section,
+                            proposed_change,
                             now
                         ],
                     )
@@ -4480,9 +4544,28 @@ impl Database {
                     ensured_ids.push(existing_id);
                 } else {
                     let dec_id = format!("dec-{}", Uuid::new_v4());
+                    let category = orchestrator::classify_decision_category(
+                        &item.title,
+                        &item.summary,
+                        item.category.as_deref(),
+                    );
+                    let refines_layer =
+                        orchestrator::normalize_refines_layer(item.refines_layer.as_deref());
+                    let refines_section = item
+                        .refines_section
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let proposed_change = item
+                        .proposed_change
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     tx.execute(
-                        "INSERT INTO thread_decisions (id, thread_id, side_thread_id, source_message_id, title, summary, status, resolution, sub_thread_id, created_at, updated_at, resolved_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', '', NULL, ?7, ?7, NULL)",
+                        "INSERT INTO thread_decisions (id, thread_id, side_thread_id, source_message_id, title, summary, status, resolution, sub_thread_id, category, refines_layer, refines_section, proposed_change, created_at, updated_at, resolved_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', '', NULL, ?7, ?8, ?9, ?10, ?11, ?11, NULL)",
                         params![
                             dec_id,
                             root_thread_id,
@@ -4490,6 +4573,10 @@ impl Database {
                             source_message_id,
                             item.title,
                             item.summary,
+                            category,
+                            refines_layer,
+                            refines_section,
+                            proposed_change,
                             now
                         ],
                     )
@@ -4641,6 +4728,28 @@ impl Database {
             .resolution
             .map(|s| s.trim().to_string())
             .unwrap_or(existing.resolution);
+        let category = match req.category.as_deref() {
+            Some(raw) => orchestrator::normalize_decision_category(Some(raw)).unwrap_or(existing.category),
+            None => existing.category,
+        };
+        let refines_layer = match req.refines_layer {
+            Some(ref raw) => orchestrator::normalize_refines_layer(Some(raw)),
+            None => existing.refines_layer,
+        };
+        let refines_section = match req.refines_section {
+            Some(raw) => {
+                let t = raw.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            }
+            None => existing.refines_section,
+        };
+        let proposed_change = match req.proposed_change {
+            Some(raw) => {
+                let t = raw.trim().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            }
+            None => existing.proposed_change,
+        };
 
         let now = Utc::now().to_rfc3339();
         let (status, resolved_at) = match req.status {
@@ -4663,9 +4772,21 @@ impl Database {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.execute(
                 "UPDATE thread_decisions
-                 SET title = ?1, summary = ?2, status = ?3, resolution = ?4, updated_at = ?5, resolved_at = ?6
-                 WHERE id = ?7",
-                params![title, summary, status, resolution, now, resolved_at, id],
+                 SET title = ?1, summary = ?2, status = ?3, resolution = ?4, category = ?5, refines_layer = ?6, refines_section = ?7, proposed_change = ?8, updated_at = ?9, resolved_at = ?10
+                 WHERE id = ?11",
+                params![
+                    title,
+                    summary,
+                    status,
+                    resolution,
+                    category,
+                    refines_layer,
+                    refines_section,
+                    proposed_change,
+                    now,
+                    resolved_at,
+                    id
+                ],
             )
             .map_err(|e| e.to_string())?;
             conn.execute(
@@ -8520,10 +8641,12 @@ mod tests {
             orchestrator::ExtractedDecision {
                 title: "Auth Mode".into(),
                 summary: "JWT vs Cookies".into(),
+                ..Default::default()
             },
             orchestrator::ExtractedDecision {
                 title: "Token TTL".into(),
                 summary: "15m vs 1h".into(),
+                ..Default::default()
             },
         ];
         let (all1, created1) = db
@@ -8536,6 +8659,7 @@ mod tests {
         let dup = vec![orchestrator::ExtractedDecision {
             title: "auth mode".into(),
             summary: "Duplicate".into(),
+            ..Default::default()
         }];
         let (all2, created2) = db
             .ensure_decisions_from_extracted(&acp_thread.id, None, &dup, None)
@@ -9100,8 +9224,8 @@ mod tests {
                 CreateDecisionReq {
                     title: "Include legacy cleanup?".into(),
                     summary: "Decide whether to clean old rows now.".into(),
-                    side_thread_id: None,
                     source_message_id: Some(status_msg.id.clone()),
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -9204,10 +9328,8 @@ mod tests {
             recommended_bot_ids: vec!["bot-tech-lead".into(), "bot-builder".into()],
             recommended_bot_names: vec!["Tech Lead".into(), "Builder".into()],
             team_applied: false,
-            spec_markdown: String::new(),
-            spec_message_id: None,
-            spec_approved_at: None,
             updated_at: Utc::now().to_rfc3339(),
+            ..Default::default()
         };
 
         let updated = db.update_thread_workflow(&thr.id, Some(&wf)).unwrap().unwrap();
