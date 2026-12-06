@@ -8,11 +8,12 @@ use crate::macos;
 use crate::models::*;
 use crate::orchestrator;
 use crate::pr_guide;
+use crate::rex;
 use crate::runs::{RunEvent, RunManager};
 use crate::scheduler;
 use axum::{
     extract::{Path, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -26,8 +27,9 @@ use futures_util::stream::Stream;
 use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path as StdPath, PathBuf};
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
@@ -107,8 +109,27 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/integrations/models", get(integrations_models))
         .route("/api/integrations/test", post(test_integration))
         .route("/api/integrations/antigravity/usage", get(antigravity_usage))
+        .route("/api/rex/status", get(rex_status))
+        .route("/api/rex/test", post(rex_test))
+        .route("/api/rex/skill/setup", post(rex_skill_setup))
         .route("/api/threads", get(list_threads).post(create_thread))
         .route("/api/threads/{id}", get(get_thread).patch(update_thread).delete(delete_thread))
+        .route("/api/threads/{id}/rex", get(get_thread_rex))
+        .route("/api/threads/{id}/rex/blocks", post(spawn_thread_rex_block))
+        .route(
+            "/api/threads/{id}/rex/blocks/{label}/capture",
+            get(capture_thread_rex_block),
+        )
+        .route("/api/threads/{id}/rex/send", post(send_thread_rex_message))
+        .route(
+            "/api/threads/{id}/rex/blocks/{label}/key",
+            post(send_thread_rex_key),
+        )
+        .route(
+            "/api/threads/{id}/rex/blocks/{label}",
+            delete(close_thread_rex_block),
+        )
+        .route("/api/threads/{id}/rex/events", get(stream_thread_rex_events))
         .route("/api/threads/{id}/workflow", patch(update_thread_workflow))
         .route("/api/threads/{id}/workflow/apply-team", post(apply_workflow_team))
         .route("/api/threads/{id}/workflow/draft-spec", post(draft_thread_spec_stream))
@@ -4380,6 +4401,507 @@ async fn serve_preview_subpath(
     serve_preview_impl(&state, &token, Some(&subpath), true).await
 }
 
+// ============================================================================
+// Superlogical Rex Endpoints
+// ============================================================================
+
+fn clankers_api_url_from_headers(headers: &HeaderMap) -> String {
+    if let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        if host.starts_with("http://") || host.starts_with("https://") {
+            return host.trim_end_matches('/').to_string();
+        }
+        return format!("http://{host}");
+    }
+    let port: u16 = std::env::var("CLANKERS_PORT")
+        .or_else(|_| std::env::var("PORT"))
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(47821);
+    format!("http://127.0.0.1:{port}")
+}
+
+fn build_rex_block_env(
+    api_url: &str,
+    thread_id: &str,
+    session_label: &str,
+    bot_id: Option<&str>,
+    bot_label: &str,
+) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("CLANKERS_API_URL".to_string(), api_url.to_string()),
+        ("CLANKERS_THREAD_ID".to_string(), thread_id.to_string()),
+        ("CLANKERS_BOT_LABEL".to_string(), bot_label.to_string()),
+        (
+            "CLANKERS_REX_SESSION".to_string(),
+            session_label.to_string(),
+        ),
+    ];
+    if let Some(bid) = bot_id.map(str::trim).filter(|s| !s.is_empty()) {
+        env.push(("CLANKERS_BOT_ID".to_string(), bid.to_string()));
+    }
+    if let Ok(token) = std::env::var("CLANKERS_AUTH_TOKEN") {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            env.push(("CLANKERS_AUTH_TOKEN".to_string(), trimmed.to_string()));
+        }
+    }
+    env
+}
+
+fn resolve_rex_thread_cwd(
+    thread: &Thread,
+    bot: Option<&Bot>,
+    explicit_cwd: Option<&str>,
+) -> PathBuf {
+    explicit_cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && StdPath::new(s).is_dir())
+        .map(PathBuf::from)
+        .or_else(|| {
+            thread
+                .acp_working_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && StdPath::new(s).is_dir())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            thread
+                .projects
+                .iter()
+                .map(|p| p.path.trim())
+                .find(|s| !s.is_empty() && StdPath::new(s).is_dir())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            bot.and_then(|b| b.working_dir.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && StdPath::new(s).is_dir())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::current_dir().ok())
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+async fn rex_status(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let status = rex::check_rex_status(&settings).await;
+    Json(status).into_response()
+}
+
+async fn rex_test(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let status = rex::check_rex_status(&settings).await;
+    Json(status).into_response()
+}
+
+async fn rex_skill_setup(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let res = rex::setup_rex_skills(&settings).await;
+    Json(res).into_response()
+}
+
+async fn get_thread_rex(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let thread = match state.db.get_thread(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let session_label = rex::thread_session_label(&thread);
+    let all_bots = state.db.list_bots_with_hidden(true).unwrap_or_default();
+    let mut ordered_bots: Vec<Bot> = Vec::with_capacity(all_bots.len());
+    for p in &thread.participants {
+        if let Some(b) = all_bots.iter().find(|b| b.id == p.bot_id) {
+            if !ordered_bots.iter().any(|ob| ob.id == b.id) {
+                ordered_bots.push(b.clone());
+            }
+        }
+    }
+    for b in all_bots {
+        if !ordered_bots.iter().any(|ob| ob.id == b.id) {
+            ordered_bots.push(b);
+        }
+    }
+    let rex_state = rex::get_thread_state(&settings, &session_label, &ordered_bots).await;
+    Json(rex_state).into_response()
+}
+
+async fn spawn_thread_rex_block(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<RexSpawnBlockReq>,
+) -> Response {
+    let thread = match state.db.get_thread(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let bot = req
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|bid| state.db.get_bot(bid).ok().flatten());
+
+    let session_label = rex::thread_session_label(&thread);
+    let block_label = {
+        let trimmed = req.label.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else if let Some(b) = &bot {
+            rex::bot_block_label(b)
+        } else {
+            "agent".to_string()
+        }
+    };
+    let command = {
+        let trimmed = req.command.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else if let Some(b) = &bot {
+            b.rex_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("claude")
+                .to_string()
+        } else {
+            "claude".to_string()
+        }
+    };
+    let cwd = resolve_rex_thread_cwd(&thread, bot.as_ref(), req.cwd.as_deref());
+    let api_url = clankers_api_url_from_headers(&headers);
+    let extra_env = build_rex_block_env(
+        &api_url,
+        &thread.id,
+        &session_label,
+        bot.as_ref().map(|b| b.id.as_str()).or(req.bot_id.as_deref()),
+        &block_label,
+    );
+
+    match rex::ensure_block(
+        &settings,
+        &session_label,
+        &block_label,
+        &command,
+        &cwd,
+        &extra_env,
+    )
+    .await
+    {
+        Ok(mut block) => {
+            let _ = state
+                .db
+                .set_thread_rex_session_label(&thread.id, &session_label);
+            if block.bot_id.is_none() {
+                if let Some(b) = bot {
+                    block.bot_id = Some(b.id);
+                    block.bot_name = Some(b.name);
+                }
+            }
+            (StatusCode::CREATED, Json(block)).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RexCaptureQuery {
+    #[serde(default)]
+    format: Option<String>,
+}
+
+async fn capture_thread_rex_block(
+    State(state): State<AppState>,
+    Path((id, label)): Path<(String, String)>,
+    Query(q): Query<RexCaptureQuery>,
+) -> Response {
+    let thread = match state.db.get_thread(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let session_label = rex::thread_session_label(&thread);
+    let format = q.format.as_deref().unwrap_or("text");
+    match rex::capture_block(&settings, &session_label, &label, format).await {
+        Ok(cap) => Json(cap).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn send_thread_rex_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RexSendReq>,
+) -> Response {
+    let thread = match state.db.get_thread(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let target_label = req.target_label.trim();
+    if target_label.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "target_label cannot be empty".into());
+    }
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let session_label = rex::thread_session_label(&thread);
+
+    let recorded_message = if req.record_in_thread {
+        let from_bot_id = req
+            .from_bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if let Some(bot_id) = from_bot_id {
+            let bot = state.db.get_bot(&bot_id).ok().flatten();
+            let sender_name = bot
+                .as_ref()
+                .map(|b| b.name.clone())
+                .or_else(|| {
+                    req.from_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "Rex Bot".to_string());
+            let sender_shape = bot.as_ref().map(|b| b.shape.clone());
+            let sender_color = bot.as_ref().map(|b| b.color.clone());
+            let sender_provider = bot
+                .as_ref()
+                .and_then(|b| b.provider.clone())
+                .or_else(|| Some("rex".to_string()));
+            let metadata = json!({
+                "kind": "rex_handoff",
+                "target_label": target_label,
+                "from_label": req.from_label,
+                "session_label": session_label,
+            });
+            state
+                .db
+                .insert_thread_message(
+                    &thread.id,
+                    "bot",
+                    Some(bot_id),
+                    &sender_name,
+                    sender_shape,
+                    sender_color,
+                    sender_provider,
+                    &req.text,
+                    None,
+                    vec![],
+                    vec![],
+                    Some(metadata),
+                    false,
+                )
+                .ok()
+        } else {
+            let sender_name = if settings.user_name.trim().is_empty() {
+                "User".to_string()
+            } else {
+                settings.user_name.trim().to_string()
+            };
+            let metadata = json!({
+                "kind": "rex_input",
+                "target_label": target_label,
+                "session_label": session_label,
+            });
+            state
+                .db
+                .insert_thread_message(
+                    &thread.id,
+                    "user",
+                    None,
+                    &sender_name,
+                    None,
+                    None,
+                    None,
+                    &req.text,
+                    None,
+                    vec![],
+                    vec![],
+                    Some(metadata),
+                    false,
+                )
+                .ok()
+        }
+    } else {
+        None
+    };
+
+    match rex::send_input(
+        &settings,
+        &session_label,
+        target_label,
+        &req.text,
+        req.press_enter,
+        req.wait_for_idle,
+    )
+    .await
+    {
+        Ok(()) => Json(RexSendResponse {
+            ok: true,
+            delivered: true,
+            queued: false,
+            message: recorded_message,
+            error: None,
+        })
+        .into_response(),
+        Err(err) => Json(RexSendResponse {
+            ok: false,
+            delivered: false,
+            queued: false,
+            message: recorded_message,
+            error: Some(err),
+        })
+        .into_response(),
+    }
+}
+
+async fn send_thread_rex_key(
+    State(state): State<AppState>,
+    Path((id, label)): Path<(String, String)>,
+    Json(req): Json<RexKeyReq>,
+) -> Response {
+    let thread = match state.db.get_thread(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let session_label = rex::thread_session_label(&thread);
+    match rex::send_key(&settings, &session_label, &label, &req.key).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn close_thread_rex_block(
+    State(state): State<AppState>,
+    Path((id, label)): Path<(String, String)>,
+) -> Response {
+    let thread = match state.db.get_thread(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let session_label = rex::thread_session_label(&thread);
+    match rex::close_block(&settings, &session_label, &label).await {
+        Ok(()) => Json(json!({ "ok": true, "closed": true })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn stream_thread_rex_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let thread = state
+        .db
+        .get_thread(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
+    let settings = state
+        .db
+        .get_settings()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let session_label = rex::thread_session_label(&thread);
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+
+    tokio::spawn(async move {
+        let mut child = match rex::spawn_events_process(&settings, &session_label) {
+            Ok(c) => c,
+            Err(err) => {
+                let payload = json!({
+                    "type": "error",
+                    "session_label": session_label,
+                    "error": err,
+                });
+                let _ = tx.send(Ok(Event::default().data(payload.to_string()))).await;
+                return;
+            }
+        };
+
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return;
+        };
+
+        let mut lines = BufReader::new(stdout).lines();
+        loop {
+            tokio::select! {
+                _ = tx.closed() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    break;
+                }
+                line_res = lines.next_line() => {
+                    match line_res {
+                        Ok(Some(line)) => {
+                            if let Some(ev) = rex::normalize_rex_event(&line, &session_label) {
+                                if tx.send(Ok(Event::default().data(ev.to_string()))).await.is_err() {
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(None) | Err(_) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5837,5 +6359,72 @@ mod tests {
         assert_eq!(val["guide_doc"]["updates"][0]["reviewed"], json!(true));
 
         let _ = std::fs::remove_dir_all(&tmp_repo);
+    }
+
+    #[tokio::test]
+    async fn test_rex_routes_helpers_and_validation() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:49999".parse().unwrap());
+        assert_eq!(
+            clankers_api_url_from_headers(&headers),
+            "http://127.0.0.1:49999"
+        );
+
+        let env = build_rex_block_env(
+            "http://127.0.0.1:49999",
+            "thread-1",
+            "clankers-demo",
+            Some("bot-1"),
+            "builder",
+        );
+        assert!(env.iter().any(|(k, v)| k == "CLANKERS_API_URL" && v == "http://127.0.0.1:49999"));
+        assert!(env.iter().any(|(k, v)| k == "CLANKERS_THREAD_ID" && v == "thread-1"));
+        assert!(env.iter().any(|(k, v)| k == "CLANKERS_BOT_ID" && v == "bot-1"));
+        assert!(env.iter().any(|(k, v)| k == "CLANKERS_BOT_LABEL" && v == "builder"));
+        assert!(env.iter().any(|(k, v)| k == "CLANKERS_REX_SESSION" && v == "clankers-demo"));
+
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            db: db.clone(),
+            runs: RunManager::new(db.clone()),
+        };
+
+        // Missing thread returns 404
+        let resp = get_thread_rex(State(state.clone()), Path("nonexistent-thread".into())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Empty target_label returns 400
+        let thread = db
+            .create_thread(CreateThreadReq {
+                title: "Rex Route Test".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        let bad_send = send_thread_rex_message(
+            State(state),
+            Path(thread.id),
+            Json(RexSendReq {
+                target_label: "   ".into(),
+                text: "hello".into(),
+                press_enter: true,
+                from_bot_id: None,
+                from_label: None,
+                record_in_thread: true,
+                wait_for_idle: false,
+            }),
+        )
+        .await;
+        assert_eq!(bad_send.status(), StatusCode::BAD_REQUEST);
     }
 }
