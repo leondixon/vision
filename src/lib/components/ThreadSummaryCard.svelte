@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Sparkles, Copy, MessageSquare, ArrowRight } from 'lucide-svelte';
+  import { Copy, MessageSquare, ChevronRight } from 'lucide-svelte';
   import { renderThreadMarkdown, handleMarkdownClickEvent } from '../markdown';
   import { store } from '../stores/app.svelte';
 
@@ -35,16 +35,11 @@
 <div class="summary-card">
   <div class="summary-head">
     <div class="summary-head-left">
-      <span class="summary-badge">
-        <Sparkles size={12} />
-        <span>Thread Summary</span>
-      </span>
+      <span class="summary-dot" aria-hidden="true"></span>
+      <span class="summary-title">Thread Summary</span>
     </div>
 
     <div class="summary-head-right">
-      {#if timestamp}
-        <span class="summary-time">{timestamp}</span>
-      {/if}
       {#if onCopy}
         <button
           type="button"
@@ -53,9 +48,12 @@
           title="Copy summary"
           aria-label="Copy summary"
         >
-          <Copy size={11} />
+          <Copy size={11.5} aria-hidden="true" />
           <span>Copy</span>
         </button>
+      {/if}
+      {#if timestamp}
+        <span class="summary-time">{timestamp}</span>
       {/if}
     </div>
   </div>
@@ -74,7 +72,7 @@
         onclick={() => onOpenCard?.()}
       >
         <span class="srb-left">
-          <MessageSquare size={12} />
+          <MessageSquare size={12} aria-hidden="true" />
           <span>
             {replyCount > 0
               ? `${replyCount} ${replyCount === 1 ? 'reply' : 'replies'}`
@@ -83,7 +81,7 @@
         </span>
         <span class="srb-action">
           <span>Open card</span>
-          <ArrowRight size={12} />
+          <ChevronRight size={13} aria-hidden="true" />
         </span>
       </button>
     </div>
@@ -94,21 +92,22 @@
   .summary-card {
     display: flex;
     flex-direction: column;
-    gap: 10px;
     width: 100%;
-    padding: 15px 18px;
-    border-radius: 18px;
-    background: linear-gradient(180deg, rgba(16, 185, 129, 0.05), var(--bg-surface) 40%);
-    border: 1px solid rgba(16, 185, 129, 0.28);
+    border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     color: var(--text-primary);
+    overflow: hidden;
   }
 
   .summary-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
     flex-wrap: wrap;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-subtle);
   }
 
   .summary-head-left,
@@ -119,21 +118,23 @@
     flex-wrap: wrap;
   }
 
-  .summary-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 2px 9px;
-    border-radius: 999px;
-    font-size: 11px;
+  .summary-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #22c55e;
+    flex-shrink: 0;
+  }
+
+  .summary-title {
+    font-size: 12.5px;
     font-weight: 600;
-    color: #10b981;
-    background: rgba(16, 185, 129, 0.14);
-    border: 1px solid rgba(16, 185, 129, 0.3);
+    color: var(--text-strong);
+    white-space: nowrap;
   }
 
   .summary-time {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted);
     white-space: nowrap;
   }
@@ -142,27 +143,33 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-composer);
+    padding: 2px 4px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    transition: color 0.14s ease;
   }
 
   .copy-summary-btn:hover {
-    background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
     color: var(--text-strong);
   }
 
+  .copy-summary-btn:focus-visible,
+  .summary-reply-bar:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+  }
+
   .summary-body {
+    padding: 12px 14px;
     font-size: 13px;
     line-height: 1.54;
     color: var(--text-primary);
+    user-select: text;
   }
 
   .summary-body :global(h1),
@@ -189,6 +196,7 @@
 
   .summary-body :global(p) {
     margin: 0 0 7px;
+    color: var(--text-primary);
   }
 
   .summary-body :global(ul),
@@ -199,6 +207,7 @@
 
   .summary-body :global(li) {
     margin: 2px 0;
+    color: var(--text-primary);
   }
 
   .summary-body :global(:last-child) {
@@ -206,7 +215,7 @@
   }
 
   .summary-footer {
-    padding-top: 8px;
+    padding: 9px 14px;
     border-top: 1px solid var(--border-subtle);
   }
 
@@ -218,8 +227,9 @@
     gap: 8px;
     padding: 2px 0;
     border: none;
+    border-radius: 6px;
     background: transparent;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
@@ -228,7 +238,7 @@
   }
 
   .summary-reply-bar:hover {
-    color: var(--text-primary);
+    color: var(--text-strong);
   }
 
   .srb-left,
@@ -239,7 +249,13 @@
   }
 
   .srb-action {
-    color: #10b981;
-    font-weight: 600;
+    gap: 2px;
+    color: var(--text-secondary);
+    font-weight: 500;
+    transition: color 0.14s ease;
+  }
+
+  .summary-reply-bar:hover .srb-action {
+    color: var(--text-strong);
   }
 </style>

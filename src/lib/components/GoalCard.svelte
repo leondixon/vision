@@ -1,10 +1,13 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import {
     ChevronRight,
     ChevronDown,
-    SlidersHorizontal
+    SlidersHorizontal,
+    X
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
+  import SelectionCommentBar from './SelectionCommentBar.svelte';
   import { store } from '../stores/app.svelte';
   import type { ThreadWorkflow } from '../types';
 
@@ -40,7 +43,10 @@
   let refiningOpen = $state(false);
   let refineSection = $state('');
   let refineDelta = $state('');
+  let quotedExcerpt = $state('');
   let refiningBusy = $state(false);
+  let bodyEl: HTMLDivElement | undefined = $state();
+  let refineInputEl: HTMLInputElement | undefined = $state();
 
   const isExpanded = $derived(expanded ?? localExpanded);
 
@@ -124,17 +130,40 @@
       (workflow.stage === 'grilling' || workflow.stage === 'spec_review' || openDecisionCount > 0)
   );
 
+  async function handleSelectionComment(selectedText: string) {
+    if (!onRefineGoal) return;
+    quotedExcerpt = selectedText.replace(/\s+/g, ' ').trim();
+    refineSection = '';
+    refiningOpen = true;
+    await tick();
+    refineInputEl?.focus();
+  }
+
+  function closeRefineForm() {
+    refiningOpen = false;
+    quotedExcerpt = '';
+    refineSection = '';
+    refineDelta = '';
+  }
+
   async function submitRefineGoal(e?: SubmitEvent) {
     e?.preventDefault();
     if (!onRefineGoal || refiningBusy) return;
-    const sec = refineSection.trim() || 'Direction';
     const delta = refineDelta.trim();
     if (!delta) return;
+    const quote = quotedExcerpt.trim();
+    const clippedSection =
+      quote.length > 44 ? `${quote.slice(0, 44).trimEnd()}…` : quote;
+    const sec = refineSection.trim() || (quote ? clippedSection || 'Goal text' : 'Direction');
+    const formattedQuote =
+      quote.length > 220 ? `${quote.slice(0, 220).trimEnd()}…` : quote;
+    const finalDelta = quote ? `Regarding "${formattedQuote}": ${delta}` : delta;
     refiningBusy = true;
     try {
-      await onRefineGoal(sec, delta);
+      await onRefineGoal(sec, finalDelta);
       refineSection = '';
       refineDelta = '';
+      quotedExcerpt = '';
       refiningOpen = false;
     } finally {
       refiningBusy = false;
@@ -237,7 +266,13 @@
   </div>
 
   {#if isExpanded}
-    <div class="goal-body">
+    <div class="goal-body selectable" bind:this={bodyEl}>
+      <SelectionCommentBar
+        container={bodyEl}
+        disabled={!onRefineGoal}
+        onCommentSelection={handleSelectionComment}
+      />
+
       <div class="goal-title selectable">{workflow.goal}</div>
 
       <div class="goal-meta-row">
@@ -269,37 +304,68 @@
 
       {#if refiningOpen && onRefineGoal}
         <form class="refine-form" onsubmit={submitRefineGoal}>
-          <input
-            type="text"
-            class="refine-input is-sec selectable"
-            aria-label="Goal section"
-            placeholder="Section (e.g. Scope)"
-            bind:value={refineSection}
-            disabled={refiningBusy}
-          />
-          <input
-            type="text"
-            class="refine-input is-delta selectable"
-            aria-label="Proposed change to goal"
-            placeholder="Proposed change to goal…"
-            bind:value={refineDelta}
-            disabled={refiningBusy}
-          />
-          <button
-            type="submit"
-            class="refine-submit-btn"
-            disabled={refiningBusy || !refineDelta.trim()}
-          >
-            {refiningBusy ? 'Adding…' : 'Propose'}
-          </button>
-          <button
-            type="button"
-            class="refine-cancel-btn"
-            disabled={refiningBusy}
-            onclick={() => (refiningOpen = false)}
-          >
-            Cancel
-          </button>
+          {#if quotedExcerpt}
+            <div class="quote-chip" role="note" aria-label="Highlighted text to comment on">
+              <span class="quote-chip-bar" aria-hidden="true"></span>
+              <span class="quote-chip-text">“{quotedExcerpt}”</span>
+              <button
+                type="button"
+                class="quote-chip-clear"
+                aria-label="Remove highlighted quote"
+                onclick={() => (quotedExcerpt = '')}
+              >
+                <X size={11} />
+              </button>
+            </div>
+          {/if}
+          <div class="refine-row">
+            {#if !quotedExcerpt}
+              <input
+                type="text"
+                class="refine-input is-sec selectable"
+                aria-label="Goal section"
+                placeholder="Section (e.g. Scope)"
+                bind:value={refineSection}
+                disabled={refiningBusy}
+                onkeydown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    closeRefineForm();
+                  }
+                }}
+              />
+            {/if}
+            <input
+              bind:this={refineInputEl}
+              type="text"
+              class="refine-input is-delta selectable"
+              aria-label={quotedExcerpt ? 'Comment on highlighted text' : 'Proposed change to goal'}
+              placeholder={quotedExcerpt ? 'Add your comment on this passage…' : 'Proposed change to goal…'}
+              bind:value={refineDelta}
+              disabled={refiningBusy}
+              onkeydown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  closeRefineForm();
+                }
+              }}
+            />
+            <button
+              type="submit"
+              class="refine-submit-btn"
+              disabled={refiningBusy || !refineDelta.trim()}
+            >
+              {refiningBusy ? 'Adding…' : quotedExcerpt ? 'Comment' : 'Propose'}
+            </button>
+            <button
+              type="button"
+              class="refine-cancel-btn"
+              disabled={refiningBusy}
+              onclick={closeRefineForm}
+            >
+              Cancel
+            </button>
+          </div>
         </form>
       {/if}
 
@@ -459,7 +525,8 @@
   .refine-trigger-btn:focus-visible,
   .refine-submit-btn:focus-visible,
   .refine-cancel-btn:focus-visible,
-  .refine-input:focus-visible {
+  .refine-input:focus-visible,
+  .quote-chip-clear:focus-visible {
     outline: 2px solid var(--accent-color);
     outline-offset: -2px;
   }
@@ -615,6 +682,7 @@
     gap: 10px;
     padding: 12px 14px;
     border-top: 1px solid var(--border-subtle);
+    user-select: text;
   }
 
   .goal-title {
@@ -634,22 +702,22 @@
   }
 
   .goal-time {
-    color: var(--text-muted);
+    color: var(--text-secondary);
     white-space: nowrap;
   }
 
   .goal-summary {
     margin: 0;
     font-size: 13px;
-    line-height: 1.5;
-    color: var(--text-secondary);
+    line-height: 1.54;
+    color: var(--text-primary);
   }
 
   .goal-rationale {
     margin: 0;
-    font-size: 12px;
-    line-height: 1.45;
-    color: var(--text-muted);
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text-primary);
   }
 
   .refined-highlight {
@@ -660,7 +728,7 @@
     padding-top: 8px;
     border-top: 1px solid var(--border-subtle);
     font-size: 12.5px;
-    line-height: 1.45;
+    line-height: 1.48;
   }
 
   .refined-tag {
@@ -675,15 +743,72 @@
   }
 
   .refined-note {
-    color: var(--text-secondary);
+    color: var(--text-primary);
   }
 
   .refine-form {
     display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 4px;
+  }
+
+  .refine-row {
+    display: flex;
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
-    padding-top: 4px;
+  }
+
+  .quote-chip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px 6px 10px;
+    border-radius: 8px;
+    background: var(--bg-chat);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text-primary);
+  }
+
+  .quote-chip-bar {
+    width: 2px;
+    align-self: stretch;
+    border-radius: 999px;
+    background: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .quote-chip-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+
+  .quote-chip-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: color 0.14s ease, background-color 0.14s ease;
+  }
+
+  .quote-chip-clear:hover {
+    color: var(--text-strong);
+    background: var(--bg-surface-hover);
   }
 
   .refine-input {

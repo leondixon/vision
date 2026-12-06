@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import {
     Hash,
     CheckCircle2,
@@ -53,6 +54,7 @@
   import ThreadSummaryCard from './ThreadSummaryCard.svelte';
   import ThreadTasksCard from './ThreadTasksCard.svelte';
   import ArtifactCard from './ArtifactCard.svelte';
+  import SelectionCommentBar from './SelectionCommentBar.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
   import { isLargeMessage } from '../messageSummary';
@@ -70,6 +72,11 @@
   import type { ThreadDecision, ThreadMessage } from '../types';
 
   let scrollEl: HTMLDivElement | undefined = $state();
+  let streamEl: HTMLDivElement | undefined = $state();
+  let selectionComment = $state<{ msg: ThreadMessage; quote: string } | null>(null);
+  let selectionCommentDraft = $state('');
+  let selectionCommentBusy = $state(false);
+  let selectionCommentInputEl: HTMLInputElement | undefined = $state();
   let participantsOpen = $state(false);
   let moreMenuOpen = $state(false);
   let sideThreadsOpen = $state(false);
@@ -87,6 +94,45 @@
   let feedbackText = $state('');
   let feedbackScope = $state<'bot' | 'project' | 'all'>('bot');
   let savingFeedback = $state(false);
+
+  async function handleThreadSelectionComment(selectedText: string, anchorEl: HTMLElement | null) {
+    const msgId = anchorEl?.dataset.commentMsgId;
+    if (!msgId) return;
+    const msg =
+      visibleMessages.find((m) => m.id === msgId) ??
+      store.threadMessages.find((m) => m.id === msgId);
+    if (!msg) return;
+    selectionComment = { msg, quote: selectedText.replace(/\s+/g, ' ').trim() };
+    selectionCommentDraft = '';
+    await tick();
+    selectionCommentInputEl?.focus();
+    selectionCommentInputEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function cancelSelectionComment() {
+    selectionComment = null;
+    selectionCommentDraft = '';
+  }
+
+  async function submitSelectionComment(e?: SubmitEvent) {
+    e?.preventDefault();
+    if (!thread || !selectionComment || selectionCommentBusy || isStreaming) return;
+    const comment = selectionCommentDraft.trim();
+    if (!comment) return;
+    const quote = selectionComment.quote;
+    const formattedQuote = quote.length > 280 ? `${quote.slice(0, 280).trimEnd()}…` : quote;
+    const payload = `> "${formattedQuote}"\n\n${comment}`;
+    const targetMsg = selectionComment.msg;
+    selectionCommentBusy = true;
+    store.threadReplyTo = targetMsg;
+    selectionComment = null;
+    selectionCommentDraft = '';
+    try {
+      await store.sendThreadMessage(payload);
+    } finally {
+      selectionCommentBusy = false;
+    }
+  }
 
   function openThreadFeedback(msg: ThreadMessage, polarity: 'positive' | 'negative') {
     if (feedbackMsgId === msg.id && feedbackPolarity === polarity) {
@@ -366,6 +412,8 @@
       mergingRefinementIds = {};
       recentlyAbsorbedLayer = null;
       recentlyAbsorbedSection = null;
+      selectionComment = null;
+      selectionCommentDraft = '';
       if (scrollEl && !store.highlightMessageId) {
         requestAnimationFrame(() => {
           if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -656,6 +704,12 @@
   }
 
   function handleWindowKeydownCapture(e: KeyboardEvent) {
+    if (e.key === 'Escape' && selectionComment) {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelSelectionComment();
+      return;
+    }
     if (e.key === 'Escape' && (participantsOpen || moreMenuOpen || sideThreadsOpen || msgMenu)) {
       e.preventDefault();
       e.stopPropagation();
@@ -1525,8 +1579,70 @@
       {/if}
 
       <!-- Slack-style Left-Aligned Message Stream -->
+      {#snippet inlineSelectionComment(msg: ThreadMessage, embedded = false)}
+        {#if selectionComment && selectionComment.msg.id === msg.id}
+          <form
+            class="sel-comment-box"
+            class:is-embedded={embedded}
+            aria-label="Comment on highlighted text"
+            onsubmit={submitSelectionComment}
+          >
+            <div class="sel-comment-quote" role="note" aria-label="Highlighted passage">
+              <span class="sel-comment-bar" aria-hidden="true"></span>
+              <span class="sel-comment-quote-text">“{selectionComment.quote}”</span>
+              <button
+                type="button"
+                class="sel-comment-close"
+                aria-label="Close inline comment"
+                onclick={cancelSelectionComment}
+              >
+                <X size={11} />
+              </button>
+            </div>
+            <div class="sel-comment-row">
+              <input
+                bind:this={selectionCommentInputEl}
+                type="text"
+                class="sel-comment-input selectable"
+                aria-label="Add comment on highlighted text"
+                placeholder={isStreaming ? 'Wait for current reply to finish…' : 'Add a comment…'}
+                bind:value={selectionCommentDraft}
+                disabled={selectionCommentBusy}
+                onkeydown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    cancelSelectionComment();
+                  }
+                }}
+              />
+              <button
+                type="submit"
+                class="sel-comment-submit"
+                disabled={selectionCommentBusy || isStreaming || !selectionCommentDraft.trim()}
+              >
+                {selectionCommentBusy ? 'Sending…' : 'Comment'}
+              </button>
+              <button
+                type="button"
+                class="sel-comment-cancel"
+                disabled={selectionCommentBusy}
+                onclick={cancelSelectionComment}
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        {/if}
+      {/snippet}
+
       <div class="thread-scroll" bind:this={scrollEl} onscroll={handleScroll}>
-        <div class="thread-stream">
+        <div class="thread-stream" bind:this={streamEl}>
+          <SelectionCommentBar
+            container={streamEl}
+            matchSelector="[data-comment-msg-id]"
+            onCommentSelection={handleThreadSelectionComment}
+          />
           {#if visibleMessages.length === 0}
             <div class="empty-thread">
               <div class="empty-hash"><Hash size={24} /></div>
@@ -1688,7 +1804,7 @@
                       {msg.metadata.goal || thread.workflow?.goal || 'Implementation started'}
                     </span>
                   </div>
-                  <p class="drc-body">{msg.content}</p>
+                  <p class="drc-body selectable">{msg.content}</p>
                 </div>
               </div>
             {:else if msg.metadata?.kind === 'decision_resolved'}
@@ -1708,7 +1824,7 @@
                     </span>
                   </div>
                   {#if msg.metadata.resolution || msg.content}
-                    <p class="drc-body">{msg.metadata.resolution || msg.content}</p>
+                    <p class="drc-body selectable">{msg.metadata.resolution || msg.content}</p>
                   {/if}
                   {#if msg.metadata.decision_id}
                     <div class="drc-footer">
@@ -1736,17 +1852,17 @@
                       <BotAvatar
                         shape={msg.sender_shape || 'star'}
                         color={msg.sender_color || '#22c55e'}
-                        size={20}
+                        size={18}
                       />
                       <span class="outcome-sender">{msg.sender_name}</span>
-                      <span class="outcome-badge">
-                        <CheckCircle2 size={11} />
+                      <span class="outcome-status">
+                        <span class="outcome-status-dot" aria-hidden="true"></span>
                         <span>Completed</span>
                       </span>
                       {#if msg.metadata?.source_thread_title}
                         <button
                           type="button"
-                          class="outcome-source-pill"
+                          class="outcome-source-link"
                           onclick={() => {
                             const meta = msg.metadata;
                             if (meta?.decision_id) {
@@ -1765,7 +1881,7 @@
                           }}
                           title="Open originating sub-chat"
                         >
-                          <GitBranch size={11} />
+                          <GitBranch size={11} aria-hidden="true" />
                           <span>From {msg.metadata.source_thread_title}</span>
                         </button>
                       {/if}
@@ -1777,8 +1893,9 @@
                         onclick={() =>
                           store.copyText(stripAcpActivityMarkers(msg.content), 'Outcome copied')}
                         title="Copy outcome"
+                        aria-label="Copy outcome"
                       >
-                        <Copy size={12} />
+                        <Copy size={11.5} aria-hidden="true" />
                         <span>Copy</span>
                       </button>
                       <span class="outcome-time">{formatClockTime(msg.created_at)}</span>
@@ -1786,14 +1903,19 @@
                   </div>
                   <!-- svelte-ignore a11y_click_events_have_key_events -->
                   <!-- svelte-ignore a11y_no_static_element_interactions -->
-                  <div class="outcome-body md-content selectable" onclick={handleMarkdownClick}>
+                  <div
+                    class="outcome-body md-content selectable"
+                    data-comment-msg-id={msg.id}
+                    onclick={handleMarkdownClick}
+                  >
                     {@html renderThreadMarkdown(
                       stripAcpActivityMarkers(msg.content),
                       knownBotNames
                     )}
                   </div>
+                  {@render inlineSelectionComment(msg, true)}
                   {#if (msg.artifacts?.length ?? 0) > 0}
-                    <div class="artifacts-wrap">
+                    <div class="artifacts-wrap outcome-artifacts">
                       {#each msg.artifacts ?? [] as art (art.id)}
                         <ArtifactCard artifact={art} />
                       {/each}
@@ -1807,13 +1929,16 @@
                 class:msg-highlight={store.highlightMessageId === msg.id}
                 data-msg-id={msg.id}
               >
-                <ThreadSummaryCard
-                  content={msg.content}
-                  timestamp={formatClockTime(msg.created_at)}
-                  replyCount={msg.side_thread_reply_count ?? 0}
-                  onOpenCard={() => openMessageCard(msg)}
-                  onCopy={() => store.copyText(stripAcpActivityMarkers(msg.content), 'Summary copied')}
-                />
+                <div class="summary-comment-target" data-comment-msg-id={msg.id}>
+                  <ThreadSummaryCard
+                    content={msg.content}
+                    timestamp={formatClockTime(msg.created_at)}
+                    replyCount={msg.side_thread_reply_count ?? 0}
+                    onOpenCard={() => openMessageCard(msg)}
+                    onCopy={() => store.copyText(stripAcpActivityMarkers(msg.content), 'Summary copied')}
+                  />
+                </div>
+                {@render inlineSelectionComment(msg)}
               </div>
             {:else if msg.sender_type === 'system'}
               <div class="system-row" data-msg-id={msg.id}>
@@ -1912,7 +2037,7 @@
                             </span>
                           </div>
                           {#if msg.metadata.resolution || msg.content}
-                            <p class="drc-body">{msg.metadata.resolution || msg.content}</p>
+                            <p class="drc-body selectable">{msg.metadata.resolution || msg.content}</p>
                           {/if}
                           {#if msg.metadata.decision_id}
                             <div class="drc-footer">
@@ -1983,6 +2108,7 @@
                             class="bubble selectable expanded-bubble"
                             class:user-bubble={isUser}
                             class:bot-bubble={!isUser}
+                            data-comment-msg-id={!isUser ? msg.id : undefined}
                             onclick={handleMarkdownClick}
                           >
                             <div class="md-content">
@@ -2084,6 +2210,7 @@
                         class="bubble selectable"
                         class:user-bubble={isUser}
                         class:bot-bubble={!isUser}
+                        data-comment-msg-id={!isUser ? msg.id : undefined}
                         onclick={handleMarkdownClick}
                       >
                         <div class="md-content">
@@ -2193,6 +2320,8 @@
                       </button>
                     {/if}
                   {/if}
+
+                  {@render inlineSelectionComment(msg)}
 
                   {#if feedbackMsgId === msg.id && msg.sender_type === 'bot'}
                     <div
@@ -4492,8 +4621,8 @@
   .drc-body {
     margin: 0;
     font-size: 13px;
-    line-height: 1.46;
-    color: var(--text-secondary);
+    line-height: 1.48;
+    color: var(--text-primary);
   }
 
   .drc-footer {
@@ -4890,111 +5019,268 @@
   .outcome-card {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 15px 18px;
-    border-radius: 18px;
-    background: linear-gradient(180deg, rgba(34, 197, 94, 0.1), var(--bg-surface) 38%);
-    border: 1px solid rgba(34, 197, 94, 0.28);
+    border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     color: var(--text-primary);
+    overflow: hidden;
   }
 
   .outcome-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
     flex-wrap: wrap;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border-subtle);
   }
 
   .outcome-actor,
   .outcome-head-right {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
     flex-wrap: wrap;
     min-width: 0;
   }
 
   .outcome-sender {
-    font-size: 13px;
-    font-weight: 650;
+    font-size: 12.5px;
+    font-weight: 600;
     color: var(--text-strong);
+    white-space: nowrap;
   }
 
-  .outcome-badge {
+  .outcome-status {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 2px 9px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    color: #22c55e;
-    background: rgba(34, 197, 94, 0.12);
-    border: 1px solid rgba(34, 197, 94, 0.28);
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    white-space: nowrap;
   }
 
-  .outcome-source-pill {
+  .outcome-status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #22c55e;
+    flex-shrink: 0;
+  }
+
+  .outcome-source-link {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 2px 9px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    color: #34d399;
-    background: rgba(16, 185, 129, 0.12);
-    border: 1px solid rgba(16, 185, 129, 0.3);
+    gap: 4px;
+    padding: 2px 4px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
     max-width: 240px;
     cursor: pointer;
-    transition: background 0.12s ease, border-color 0.12s ease;
+    transition: color 0.14s ease;
   }
 
-  .outcome-source-pill span {
+  .outcome-source-link span {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  .outcome-source-pill:hover {
-    background: rgba(16, 185, 129, 0.22);
-    border-color: rgba(16, 185, 129, 0.45);
-  }
-
-  :global(:root[data-theme="light"]) .outcome-source-pill {
-    color: #047857;
+  .outcome-source-link:hover {
+    color: var(--text-strong);
   }
 
   .outcome-copy-btn {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-composer);
+    padding: 2px 4px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    transition: color 0.14s ease;
   }
 
   .outcome-copy-btn:hover {
-    background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
     color: var(--text-strong);
   }
 
+  .outcome-source-link:focus-visible,
+  .outcome-copy-btn:focus-visible,
+  .sel-comment-close:focus-visible,
+  .sel-comment-input:focus-visible,
+  .sel-comment-submit:focus-visible,
+  .sel-comment-cancel:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+  }
+
   .outcome-time {
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted);
+    white-space: nowrap;
   }
 
   .outcome-body {
+    padding: 12px 14px;
     font-size: 13px;
     line-height: 1.54;
     color: var(--text-primary);
+    user-select: text;
+  }
+
+  .outcome-artifacts {
+    padding: 0 14px 12px;
+    margin-top: 0;
+  }
+
+  .summary-comment-target {
+    width: 100%;
+  }
+
+  .sel-comment-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
+    max-width: 640px;
+  }
+
+  .sel-comment-box.is-embedded {
+    margin-top: 0;
+    max-width: none;
+    border-radius: 0;
+    border: none;
+    border-top: 1px solid var(--border-subtle);
+    padding: 10px 14px;
+    background: transparent;
+  }
+
+  .sel-comment-quote {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px 6px 10px;
+    border-radius: 8px;
+    background: var(--bg-chat);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text-primary);
+  }
+
+  .sel-comment-bar {
+    width: 2px;
+    align-self: stretch;
+    border-radius: 999px;
+    background: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .sel-comment-quote-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+
+  .sel-comment-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: color 0.14s ease, background-color 0.14s ease;
+  }
+
+  .sel-comment-close:hover {
+    color: var(--text-strong);
+    background: var(--bg-surface-hover);
+  }
+
+  .sel-comment-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .sel-comment-input {
+    flex: 1;
+    min-width: 160px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chat);
+    color: var(--text-primary);
+    font-size: 12px;
+  }
+
+  .sel-comment-input:focus {
+    border-color: var(--border-medium);
+  }
+
+  .sel-comment-submit {
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: none;
+    background: var(--text-strong);
+    color: var(--bg-chat);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.14s ease;
+  }
+
+  .sel-comment-submit:hover:not(:disabled) {
+    opacity: 0.88;
+  }
+
+  .sel-comment-submit:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .sel-comment-cancel {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    cursor: pointer;
+    transition: color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .sel-comment-cancel:hover:not(:disabled) {
+    color: var(--text-strong);
+    border-color: var(--border-medium);
   }
 
   .blocker-callout {
