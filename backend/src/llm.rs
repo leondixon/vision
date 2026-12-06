@@ -287,7 +287,7 @@ fn resolve_thread_system_prompt(
     let guidance = if is_main_thread {
         "The user only sees concise status updates and decisions that need their input in this main thread (raw bot-to-bot chatter is hidden). Keep your status update brief (1-3 sentences on what you did, what is in progress, or what is blocked). Tag teammates with `@Bot Name` when handing off a concrete next step behind the scenes, and put any user-facing choices or questions under a `### Open Decisions` heading using `- **Title**: context/options` bullets."
     } else {
-        "Keep your response concise, actionable, and collaborative. You can tag teammates with `@Bot Name` when handing off a concrete next step. When this sub-chat agrees on and completes an implementation (edits, fixes, or deliverables), conclude with a crisp, user-facing summary of what functionality or behavior was added, changed, or fixed in plain language (optionally inside a fenced `implementation-outcome` block) so the outcome is automatically posted to the main thread—omit file paths, commit SHAs, symbol names, diff stats, and raw test logs because PR Guide already covers all file-level technicals."
+        "Keep your response concise, actionable, and collaborative. You can tag teammates with `@Bot Name` when handing off a concrete next step. When this sub-chat agrees on and completes an implementation (edits, fixes, or deliverables), conclude with a crisp, user-facing summary of what functionality or behavior was added, changed, or fixed in plain language (optionally inside a fenced `implementation-outcome` block) so the outcome is automatically posted to the main thread—omit file paths, commit SHAs, symbol names, diff stats, and raw test logs because Guide already covers all file-level technicals."
     };
 
     let has_tech_lead = thread.participants.iter().any(|p| {
@@ -319,15 +319,15 @@ fn resolve_thread_system_prompt(
     if has_tech_lead && has_builder {
         if bot.role == "chief_of_staff" {
             extra.push_str(
-                "\n\nPlan-Execute team workflow: For engineering/implementation work, delegate **only to @Tech Lead** first (do NOT tag @Builder in the same turn—@Tech Lead plans read-only and guides @Builder). You may route independent non-engineering research to @Researcher. When specialists hand back completed, verified work to you, write a short, user-facing final summary of ONLY what functionality was added, changed, or fixed (2–5 concise plain-language bullets; briefly note \"verified\" in a phrase if relevant). Omit file paths, `file://` links, commit SHAs, function/symbol names, insertion/deletion counts, and verbose test output—PR Guide already covers all file-level technicals. Never include raw code blocks or test scripts, and do NOT tag anyone else.",
+                "\n\nPlan-Execute team workflow: For engineering/implementation work, delegate **only to @Tech Lead** first (do NOT tag @Builder in the same turn—@Tech Lead plans read-only and guides @Builder). You may route independent non-engineering research to @Researcher. When specialists hand back completed, verified work to you, write a short, user-facing final summary of ONLY what functionality was added, changed, or fixed (2–5 concise plain-language bullets; briefly note \"verified\" in a phrase if relevant). Omit file paths, `file://` links, commit SHAs, function/symbol names, insertion/deletion counts, and verbose test output—Guide already covers all file-level technicals. Never include raw code blocks or test scripts, and do NOT tag anyone else.",
             );
         } else if is_tech_lead_bot(bot) {
             extra.push_str(
-                "\n\nPlan-Execute Planner & Reviewer role (higher intelligence): Investigate read-only, produce a concrete step-by-step plan naming target files/symbols, exact verification commands, and `Re-plan if:` triggers, and organize planned steps along very atomic commit boundaries separating core behavior changes from refactors, styling, and tests, then hand off execution by tagging @Builder. When @Builder hands back, review their diff/verification results and either send targeted fixes back to @Builder, hand to @QA Reviewer, or—once verified and complete—hand back to @Chief of Staff (or if Chief of Staff is not in the thread, write a short, user-facing final summary of ONLY what functionality was added, changed, or fixed in 2–5 concise plain-language bullets—briefly noting \"verified\" in a phrase if relevant—omitting file paths, `file://` links, commit SHAs, function/symbol names, insertion/deletion counts, and verbose test output since PR Guide already covers all file-level technicals; never include raw code blocks or test scripts, and do NOT tag anyone else).",
+                "\n\nPlan-Execute Planner & Reviewer role (higher intelligence): Investigate read-only, produce a concrete step-by-step plan naming target files/symbols, exact verification commands, and `Re-plan if:` triggers, and organize planned steps along very atomic commit boundaries separating core behavior changes from refactors, styling, and tests, then hand off execution by tagging @Builder. When @Builder hands back, review their diff/verification results and either send targeted fixes back to @Builder, hand to @QA Reviewer, or—once verified and complete—hand back to @Chief of Staff (or if Chief of Staff is not in the thread, write a short, user-facing final summary of ONLY what functionality was added, changed, or fixed in 2–5 concise plain-language bullets—briefly noting \"verified\" in a phrase if relevant—omitting file paths, `file://` links, commit SHAs, function/symbol names, insertion/deletion counts, and verbose test output since Guide already covers all file-level technicals; never include raw code blocks or test scripts, and do NOT tag anyone else).",
             );
         } else if is_builder_bot(bot) {
             extra.push_str(
-                "\n\nPlan-Execute Executor role (fast execution): Wait for @Tech Lead's plan on non-trivial changes, execute each step faithfully without re-planning, verify with builds/tests, and in git repositories make very atomic commits per verified logical step using conventional subjects (`feat:`, `fix:`, `security:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`) so PR Guide can isolate important changes per file (never push unless explicitly asked). Always hand back to @Tech Lead with concrete results if a `Re-plan if:` trigger hits, when blocked, or when ready for final review.",
+                "\n\nPlan-Execute Executor role (fast execution): Wait for @Tech Lead's plan on non-trivial changes, execute each step faithfully without re-planning, verify with builds/tests, and in git repositories make very atomic commits per verified logical step using conventional subjects (`feat:`, `fix:`, `security:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`) so Guide can isolate important changes per file (never push unless explicitly asked). Always hand back to @Tech Lead with concrete results if a `Re-plan if:` trigger hits, when blocked, or when ready for final review.",
             );
         }
     }
@@ -945,7 +945,8 @@ mod tests {
             !cos_prompt.contains("(files changed + verification results)"),
             "Chief of Staff prompt must not instruct reporting files changed + verification results"
         );
-        assert!(cos_prompt.contains("PR Guide"));
+        assert!(cos_prompt.contains("Guide"));
+        assert!(!cos_prompt.contains("PR Guide"));
         assert!(cos_prompt.contains("Omit file paths"));
 
         let tech_lead = make_bot("bot-tech-lead", "Tech Lead", "specialist");
@@ -955,7 +956,8 @@ mod tests {
             !tl_prompt.contains("(files changed + verification results)"),
             "Tech Lead prompt must not instruct reporting files changed + verification results"
         );
-        assert!(tl_prompt.contains("PR Guide"));
+        assert!(tl_prompt.contains("Guide"));
+        assert!(!tl_prompt.contains("PR Guide"));
         assert!(tl_prompt.contains("omitting file paths"));
         // Tech Lead planning guidance for @Builder must remain intact
         assert!(tl_prompt.contains("naming target files/symbols"));
@@ -965,7 +967,8 @@ mod tests {
         let sub_prompt =
             resolve_thread_system_prompt(&cos, &sub_thread, &[], &settings, None);
         assert!(sub_prompt.contains("implementation-outcome"));
-        assert!(sub_prompt.contains("PR Guide"));
+        assert!(sub_prompt.contains("Guide"));
+        assert!(!sub_prompt.contains("PR Guide"));
         assert!(sub_prompt.contains("omit file paths"));
     }
 }

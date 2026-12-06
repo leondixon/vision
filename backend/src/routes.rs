@@ -1,6 +1,7 @@
 use crate::artifacts;
 use crate::computer;
 use crate::db::Database;
+use crate::guide_store;
 use crate::integrations;
 use crate::llm;
 use crate::macos;
@@ -173,6 +174,23 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/workspace/pr-guide/ask",
             post(ask_pr_guide_question_route),
+        )
+        .route(
+            "/api/workspace/pr-guide/review",
+            post(post_workspace_guide_review_route),
+        )
+        .route("/api/workspace/guide", get(get_workspace_pr_guide_route))
+        .route(
+            "/api/workspace/guide/diff",
+            get(get_workspace_pr_guide_diff_route),
+        )
+        .route(
+            "/api/workspace/guide/ask",
+            post(ask_pr_guide_question_route),
+        )
+        .route(
+            "/api/workspace/guide/review",
+            post(post_workspace_guide_review_route),
         )
         .route("/preview/{token}", get(serve_preview_root))
         .route("/preview/{token}/", get(serve_preview_dir_index))
@@ -1818,7 +1836,7 @@ const SUMMARIZER_SYSTEM_PROMPT: &str = concat!(
     "Rules:\n",
     "- Use only short bullet sections as needed: `### Status`, `### Key Decisions`, `### Next Steps`.\n",
     "- Omit any section that has no concrete items.\n",
-    "- Summarize user-facing functionality and outcomes in plain language; omit file paths, commit hashes, symbol names, diff stats, and verbose test logs (PR Guide already handles file-level technicals).\n",
+    "- Summarize user-facing functionality and outcomes in plain language; omit file paths, commit hashes, symbol names, diff stats, and verbose test logs (Guide already handles file-level technicals).\n",
     "- Keep each bullet concise (one short sentence) and avoid filler or repetition.\n",
     "- Do NOT repeat thread slug, title, topic, message count, or participant header boilerplate.\n",
     "- Never output internal thinking or tool-activity markers.\n",
@@ -3826,7 +3844,122 @@ async fn get_workspace_pr_guide_route(
         Ok(Err((status, msg))) => err_resp(status, msg),
         Err(e) => err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("PR Guide task failed: {e}"),
+            format!("Guide task failed: {e}"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct GuideReviewReq {
+    scope_type: Option<String>,
+    scope_id: Option<String>,
+    #[serde(alias = "root")]
+    repo_root: Option<String>,
+    path: Option<String>,
+    update_id: Option<String>,
+    reviewed: bool,
+}
+
+async fn post_workspace_guide_review_route(
+    State(state): State<AppState>,
+    Json(req): Json<GuideReviewReq>,
+) -> Response {
+    let clean_path = match req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match pr_guide::validate_repo_relative_path(raw) {
+            Ok(p) => Some(p),
+            Err((status, msg)) => return err_resp(status, msg),
+        },
+        None => None,
+    };
+    let clean_update_id = req
+        .update_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if clean_path.is_none() && clean_update_id.is_none() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Provide at least one of 'path' or 'update_id'.".into(),
+        );
+    }
+
+    let db = state.db.clone();
+    let scope_type = req
+        .scope_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("global")
+        .to_string();
+    let scope_id = req.scope_id;
+    let repo_root = req.repo_root;
+    let reviewed = req.reviewed;
+
+    match tokio::task::spawn_blocking(move || {
+        let Some(repo_name) = pr_guide::resolve_guide_repo_name(
+            &db,
+            &scope_type,
+            scope_id.as_deref(),
+            repo_root.as_deref(),
+        )? else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "No git repository is available for this Guide.".to_string(),
+            ));
+        };
+        let thread_slug = if scope_type == "thread" {
+            scope_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|tid| db.get_thread(tid).ok().flatten())
+                .map(|t| t.slug)
+        } else {
+            None
+        };
+
+        let mut doc = guide_store::update_guide_review_state(
+            &repo_name,
+            &scope_type,
+            scope_id.as_deref(),
+            thread_slug.as_deref(),
+            clean_path.as_deref(),
+            clean_update_id.as_deref(),
+            reviewed,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+        if doc.is_none() {
+            let _ = pr_guide::build_pr_guide(
+                &db,
+                &scope_type,
+                scope_id.as_deref(),
+                repo_root.as_deref(),
+                Some("auto"),
+            );
+            doc = guide_store::update_guide_review_state(
+                &repo_name,
+                &scope_type,
+                scope_id.as_deref(),
+                thread_slug.as_deref(),
+                clean_path.as_deref(),
+                clean_update_id.as_deref(),
+                reviewed,
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        }
+
+        Ok::<_, (StatusCode, String)>(doc)
+    })
+    .await
+    {
+        Ok(Ok(guide_doc)) => Json(json!({ "ok": true, "guide_doc": guide_doc })).into_response(),
+        Ok(Err((status, msg))) => err_resp(status, msg),
+        Err(e) => err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Guide review task failed: {e}"),
         ),
     }
 }
@@ -3866,7 +3999,7 @@ async fn get_workspace_pr_guide_diff_route(
         Ok(Err((status, msg))) => err_resp(status, msg),
         Err(e) => err_resp(
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("PR Guide diff task failed: {e}"),
+            format!("Guide diff task failed: {e}"),
         ),
     }
 }
@@ -3893,7 +4026,7 @@ struct PrGuideAskReq {
 }
 
 const PR_GUIDE_ASK_SYSTEM_PROMPT: &str = "\
-You are a read-only code review explainer helping a reviewer understand a specific change in a PR.\n\
+You are a read-only code review explainer helping a reviewer understand a specific change in a Guide.\n\
 Rules:\n\
 - Answer the reviewer's question clearly and concisely (2-6 short sentences or crisp bullets) using the diff, symbol context, and thread feature goal provided.\n\
 - NEVER modify, write, or delete files, and NEVER run mutating commands.\n\
@@ -4051,7 +4184,7 @@ async fn ask_pr_guide_question_route(
         Err(e) => {
             return err_resp(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("PR Guide ask context failed: {e}"),
+                format!("Guide ask context failed: {e}"),
             )
         }
     };
@@ -4071,10 +4204,10 @@ async fn ask_pr_guide_question_route(
 
     let explainer_bot = Bot {
         id: "bot-pr-explainer".into(),
-        name: "PR Guide Explainer".into(),
+        name: "Guide Explainer".into(),
         shape: "star".into(),
         color: "#1884fc".into(),
-        description: "Read-only PR change explainer".into(),
+        description: "Read-only change explainer".into(),
         system_prompt: PR_GUIDE_ASK_SYSTEM_PROMPT.into(),
         is_private: true,
         pinned: false,
@@ -5635,5 +5768,119 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Support 25m and 50m presets"));
+    }
+
+    #[tokio::test]
+    async fn test_guide_review_route_validation_and_persistence() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            db: db.clone(),
+            runs: RunManager::new(db.clone()),
+        };
+
+        // 1. Missing both path and update_id rejected with 400
+        let empty_resp = post_workspace_guide_review_route(
+            State(state.clone()),
+            Json(GuideReviewReq {
+                scope_type: Some("global".into()),
+                scope_id: None,
+                repo_root: None,
+                path: None,
+                update_id: None,
+                reviewed: true,
+            }),
+        )
+        .await;
+        assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Traversal path rejected with 400
+        let traversal_resp = post_workspace_guide_review_route(
+            State(state.clone()),
+            Json(GuideReviewReq {
+                scope_type: Some("global".into()),
+                scope_id: None,
+                repo_root: None,
+                path: Some("../etc/passwd".into()),
+                update_id: None,
+                reviewed: true,
+            }),
+        )
+        .await;
+        assert_eq!(traversal_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Disallowed root rejected with 403
+        let bad_root_resp = post_workspace_guide_review_route(
+            State(state.clone()),
+            Json(GuideReviewReq {
+                scope_type: Some("global".into()),
+                scope_id: None,
+                repo_root: Some("/tmp".into()),
+                path: Some("src/main.rs".into()),
+                update_id: None,
+                reviewed: true,
+            }),
+        )
+        .await;
+        assert_eq!(bad_root_resp.status(), StatusCode::FORBIDDEN);
+
+        // 4. End-to-end review toggle on a temp git repo
+        let tmp_repo = std::env::temp_dir().join(format!(
+            "clankers-guide-review-route-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp_repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&tmp_repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test User"]);
+        std::fs::write(tmp_repo.join("app.rs"), "fn main() {}\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "chore: init"]);
+        std::fs::write(
+            tmp_repo.join("app.rs"),
+            "fn main() { println!(\"hello\"); }\n",
+        )
+        .unwrap();
+
+        let proj = db
+            .create_project(CreateProjectReq {
+                name: format!("GuideReviewTest-{}", uuid::Uuid::new_v4()),
+                path: Some(tmp_repo.to_string_lossy().to_string()),
+                description: String::new(),
+                color: String::new(),
+            })
+            .unwrap();
+
+        let review_resp = post_workspace_guide_review_route(
+            State(state),
+            Json(GuideReviewReq {
+                scope_type: Some("global".into()),
+                scope_id: None,
+                repo_root: Some(proj.path.clone()),
+                path: None,
+                update_id: Some("rev-1".into()),
+                reviewed: true,
+            }),
+        )
+        .await;
+        assert_eq!(review_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(review_resp.into_body(), 131072)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["ok"], json!(true));
+        assert_eq!(val["guide_doc"]["update_count"], json!(1));
+        assert_eq!(val["guide_doc"]["unreviewed_update_count"], json!(0));
+        assert_eq!(val["guide_doc"]["updates"][0]["reviewed"], json!(true));
+
+        let _ = std::fs::remove_dir_all(&tmp_repo);
     }
 }

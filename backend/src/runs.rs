@@ -116,6 +116,20 @@ fn format_outcome_card_body(raw_content: &str, responder_name: &str) -> (String,
     (body, sig.summary)
 }
 
+fn trigger_background_guide_sync(db: Database, thread_id: String) {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        rt.spawn_blocking(move || {
+            let _ = crate::pr_guide::build_pr_guide(
+                &db,
+                "thread",
+                Some(&thread_id),
+                None,
+                Some("auto"),
+            );
+        });
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotRunState {
     pub bot_id: String,
@@ -1733,6 +1747,7 @@ impl RunManager {
                 },
             ));
         }
+        trigger_background_guide_sync(self.db.clone(), root_thread_id.to_string());
         Some(outcome_msg)
     }
 
@@ -3265,10 +3280,12 @@ impl RunManager {
         if state.is_main_thread && had_handoff_work && !workflow_blocks_handoffs(&thread) {
             let blocked_on_decisions = had_blocked_handoff || thread.open_decision_count > 0;
             if !blocked_on_decisions {
+                let mut should_sync_guide = false;
                 if let Some(mut wf) = thread.workflow.clone() {
                     if wf.stage == "implementing" {
                         wf.stage = "done".to_string();
                         wf.updated_at = Utc::now().to_rfc3339();
+                        should_sync_guide = true;
                         if let Ok(Some(updated_thread)) =
                             self.db.update_thread_workflow(&thread.id, Some(&wf))
                         {
@@ -3303,6 +3320,7 @@ impl RunManager {
                         })),
                         true,
                     ) {
+                        should_sync_guide = true;
                         if !out.all_art_ids.is_empty() {
                             let attached = self
                                 .db
@@ -3316,6 +3334,9 @@ impl RunManager {
                             thread: thread.clone(),
                         }));
                     }
+                }
+                if should_sync_guide {
+                    trigger_background_guide_sync(self.db.clone(), thread.id.clone());
                 }
             }
         } else if !state.is_main_thread && root_thread_id != thread.id {

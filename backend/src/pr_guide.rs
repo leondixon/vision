@@ -120,6 +120,8 @@ pub struct PrGuideResponse {
     pub groups: Vec<PrGuideFeatureGroup>,
     pub commits: Vec<PrGuideCommitItem>,
     pub generated_at: String,
+    #[serde(default)]
+    pub guide_doc: Option<crate::guide_store::GuideDocState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4010,7 +4012,7 @@ fn build_pr_guide_for_repo(
             },
             dirty_count: 0,
             thread_context,
-            overview: "Attach a git repository to generate a PR review guide.".to_string(),
+            overview: "Attach a git repository to generate a Guide.".to_string(),
             summary: PrGuideSummary {
                 total_files: 0,
                 key_files: 0,
@@ -4026,6 +4028,7 @@ fn build_pr_guide_for_repo(
             groups: Vec::new(),
             commits: Vec::new(),
             generated_at,
+            guide_doc: None,
         };
     };
 
@@ -4053,7 +4056,7 @@ fn build_pr_guide_for_repo(
             },
             dirty_count: 0,
             thread_context,
-            overview: "Attach a git repository to generate a PR review guide.".to_string(),
+            overview: "Attach a git repository to generate a Guide.".to_string(),
             summary: PrGuideSummary {
                 total_files: 0,
                 key_files: 0,
@@ -4069,6 +4072,7 @@ fn build_pr_guide_for_repo(
             groups: Vec::new(),
             commits: Vec::new(),
             generated_at,
+            guide_doc: None,
         };
     }
 
@@ -4232,7 +4236,30 @@ fn build_pr_guide_for_repo(
         groups,
         commits,
         generated_at,
+        guide_doc: None,
     }
+}
+
+pub fn resolve_guide_repo_name(
+    db: &Database,
+    scope_type: &str,
+    scope_id: Option<&str>,
+    requested_root: Option<&str>,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let roots = resolve_pr_guide_roots(db, scope_type, scope_id);
+    let Some(root) = select_allowed_root(&roots, requested_root)? else {
+        return Ok(None);
+    };
+    if !root.is_git_repo {
+        return Ok(None);
+    }
+    let repo_path = PathBuf::from(&root.path);
+    let repo_name = if !root.label.trim().is_empty() {
+        root.label.clone()
+    } else {
+        dir_display_name(&repo_path)
+    };
+    Ok(Some(repo_name))
 }
 
 pub fn build_pr_guide(
@@ -4246,13 +4273,17 @@ pub fn build_pr_guide(
     let roots = resolve_pr_guide_roots(db, scope_type, scope_id);
     let selected = select_allowed_root(&roots, requested_root)?.cloned();
     let (thread_context, spec_sections) = load_thread_feature_context(db, scope_type, scope_id);
-    Ok(build_pr_guide_for_repo(
+    let mut resp = build_pr_guide_for_repo(
         roots,
         selected.as_ref(),
         &mode,
         thread_context,
         &spec_sections,
-    ))
+    );
+    if resp.is_git_repo && resp.active_root.is_some() {
+        resp.guide_doc = crate::guide_store::sync_guide_doc(&resp, scope_type, scope_id).ok();
+    }
+    Ok(resp)
 }
 
 fn truncate_utf8(raw: &str, max_bytes: usize) -> (String, bool) {
@@ -4796,7 +4827,7 @@ mod tests {
         let non_git = build_pr_guide_for_repo(vec![], None, "auto", None, &[]);
         assert_eq!(
             non_git.overview,
-            "Attach a git repository to generate a PR review guide."
+            "Attach a git repository to generate a Guide."
         );
 
         // Real repo check (when running inside clankers git workspace)

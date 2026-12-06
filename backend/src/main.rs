@@ -2,6 +2,7 @@ mod artifacts;
 mod computer;
 mod db;
 mod feedback;
+mod guide_store;
 mod integrations;
 mod llm;
 mod macos;
