@@ -13,12 +13,28 @@
 
   let userExpandedOverride = $state<boolean | null>(null);
 
-  const inProgressCount = $derived(tasks.filter((t) => t.status === 'in_progress').length);
-  const needsInputCount = $derived(tasks.filter((t) => t.status === 'needs_input').length);
-  const failedCount = $derived(tasks.filter((t) => t.status === 'failed').length);
-  const doneCount = $derived(tasks.filter((t) => t.status === 'done').length);
-  const pendingCount = $derived(tasks.filter((t) => t.status === 'pending').length);
-  const totalCount = $derived(tasks.length);
+  const counts = $derived.by(() => {
+    let inProgress = 0;
+    let needsInput = 0;
+    let failed = 0;
+    let done = 0;
+    let pending = 0;
+    for (const t of tasks) {
+      if (t.status === 'in_progress') inProgress++;
+      else if (t.status === 'needs_input') needsInput++;
+      else if (t.status === 'failed') failed++;
+      else if (t.status === 'done') done++;
+      else if (t.status === 'pending') pending++;
+    }
+    return { inProgress, needsInput, failed, done, pending, total: tasks.length };
+  });
+
+  const inProgressCount = $derived(counts.inProgress);
+  const needsInputCount = $derived(counts.needsInput);
+  const failedCount = $derived(counts.failed);
+  const doneCount = $derived(counts.done);
+  const pendingCount = $derived(counts.pending);
+  const totalCount = $derived(counts.total);
 
   const hasActiveOrAttention = $derived(
     inProgressCount > 0 || needsInputCount > 0 || pendingCount > 0

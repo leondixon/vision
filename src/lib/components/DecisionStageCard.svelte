@@ -48,8 +48,17 @@
   let bodyEl: HTMLDivElement | undefined = $state();
   let proposeInputEl: HTMLInputElement | undefined = $state();
 
-  const openItems = $derived(decisions.filter((d) => d.status !== 'resolved'));
-  const resolvedItems = $derived(decisions.filter((d) => d.status === 'resolved'));
+  const partitioned = $derived.by(() => {
+    const open: ThreadDecision[] = [];
+    const resolved: ThreadDecision[] = [];
+    for (const d of decisions) {
+      if (d.status === 'resolved') resolved.push(d);
+      else open.push(d);
+    }
+    return { open, resolved };
+  });
+  const openItems = $derived(partitioned.open);
+  const resolvedItems = $derived(partitioned.resolved);
   const isProduct = $derived(category === 'product');
   const titleLabel = $derived(isProduct ? 'Product Decisions' : 'Technical Decisions');
 
@@ -64,6 +73,7 @@
   });
 
   const collapsedPreview = $derived.by(() => {
+    if (expanded) return '';
     if (openItems.length > 0) {
       const first = openItems[0].title;
       return openItems.length > 1

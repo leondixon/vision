@@ -90,9 +90,11 @@
       : null
   );
 
+  const selectedIdSet = $derived(new Set(selectedIds));
+
   function isTeamSelected(team: Team): boolean {
     if (team.members.length === 0) return false;
-    return team.members.every((m) => selectedIds.includes(m.bot_id));
+    return team.members.every((m) => selectedIdSet.has(m.bot_id));
   }
 
   const activeTeamIds = $derived(

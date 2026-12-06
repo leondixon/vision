@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import {
     X,
     Settings,
@@ -110,7 +109,12 @@
     editVaultLabel.trim().length > 0 && editVaultUser.trim().length > 0
   );
 
+  let loadedMics = false;
+  let loadedDevice = false;
+
+  const isBotsTab = $derived(store.settingsTab === 'bots');
   const allBots = $derived.by(() => {
+    if (!isBotsTab) return [] as Bot[];
     const map = new Map<string, Bot>();
     for (const b of store.bots) map.set(b.id, b);
     for (const hb of store.hiddenBots) {
@@ -120,6 +124,7 @@
   });
 
   const filteredBots = $derived.by(() => {
+    if (!isBotsTab) return [] as Bot[];
     const q = botSearch.trim().toLowerCase();
     return allBots.filter((b) => {
       if (botVisibility === 'visible' && b.hidden) return false;
@@ -136,32 +141,39 @@
   });
 
   const microphoneSelectOptions = $derived.by(() => {
-    const list = [...micOptions];
     const current = store.settings.microphone;
-    if (current && !list.includes(current)) {
-      list.push(current);
-    }
-    return list;
+    return current && !micOptions.includes(current) ? [...micOptions, current] : micOptions;
   });
 
-  const isElectron = $derived(typeof window !== 'undefined' && !!window.clankers);
-  const backendUrl = $derived(getApiBase());
-
-  onMount(() => {
-    store.loadHiddenBots();
-    store.loadMacStatus();
-    loadMicrophones();
-    loadDeviceAndVersion();
-  });
+  const isElectron = typeof window !== 'undefined' && !!window.clankers;
+  const backendUrl = getApiBase();
 
   $effect(() => {
-    if (store.settingsTab === 'general' || store.settingsTab === 'bots') {
+    const tab = store.settingsTab;
+    if (tab === 'general') {
       store.loadHiddenBots();
-    } else if (store.settingsTab === 'permissions') {
+      if (!loadedMics) {
+        loadedMics = true;
+        void loadMicrophones();
+      }
+    } else if (tab === 'bots') {
+      store.loadHiddenBots();
+    } else if (tab === 'permissions') {
       store.loadMacStatus();
-    } else if (store.settingsTab === 'computer') {
+      if (!loadedDevice) {
+        loadedDevice = true;
+        void loadDeviceAndVersion();
+      }
+    } else if (tab === 'computer') {
       syncCloudDraftsFromSettings();
       void store.refreshCloudComputerStatus();
+      if (!loadedDevice) {
+        loadedDevice = true;
+        void loadDeviceAndVersion();
+      }
+    } else if (tab === 'updates' && !loadedDevice) {
+      loadedDevice = true;
+      void loadDeviceAndVersion();
     }
   });
 
@@ -354,15 +366,15 @@
     revealedVaultIds = { ...revealedVaultIds, [id]: !revealedVaultIds[id] };
   }
 
-  const navItems: Array<{ id: typeof store.settingsTab; label: string }> = [
-    { id: 'general', label: 'General' },
-    { id: 'bots', label: 'Bots' },
-    { id: 'models', label: 'AI Models & Integrations' },
-    { id: 'computer', label: 'Computer' },
-    { id: 'permissions', label: 'Permissions' },
-    { id: 'vault', label: 'Vault' },
-    { id: 'usage', label: 'Usage & billing' },
-    { id: 'updates', label: 'Updates' }
+  const navItems: Array<{ id: typeof store.settingsTab; label: string; icon: any }> = [
+    { id: 'general', label: 'General', icon: Settings },
+    { id: 'bots', label: 'Bots', icon: BotIcon },
+    { id: 'models', label: 'AI Models & Integrations', icon: Sparkles },
+    { id: 'computer', label: 'Computer', icon: Monitor },
+    { id: 'permissions', label: 'Permissions', icon: Shield },
+    { id: 'vault', label: 'Vault', icon: KeyRound },
+    { id: 'usage', label: 'Usage & billing', icon: BarChart3 },
+    { id: 'updates', label: 'Updates', icon: Download }
   ];
 
   const antigravityCheck = $derived(store.integrationStatus?.antigravity ?? null);
@@ -424,9 +436,11 @@
   }
 
   const quickModelOptions = $derived(
-    buildAntigravityQuickModelOptions(store.providerModels, store.settings)
+    isBotsTab ? buildAntigravityQuickModelOptions(store.providerModels, store.settings) : []
   );
+  const quickModelKeySet = $derived(new Set(quickModelOptions.map((q) => q.model ?? '')));
   const quickModelGroups = $derived.by(() => {
+    if (!isBotsTab) return [] as Array<[string, typeof quickModelOptions]>;
     const map = new Map<string, typeof quickModelOptions>();
     for (const opt of quickModelOptions) {
       const list = map.get(opt.group);
@@ -435,18 +449,15 @@
     }
     return Array.from(map.entries());
   });
-  const antigravityLiveModels = $derived(store.providerModels?.antigravity?.models ?? []);
+  const antigravityLiveModels = $derived(
+    store.settingsTab === 'models' ? (store.providerModels?.antigravity?.models ?? []) : []
+  );
   const antigravityGroupedModels = $derived(
-    groupAntigravityModels(antigravityLiveModels)
+    store.settingsTab === 'models' ? groupAntigravityModels(antigravityLiveModels) : null
   );
 
   function currentBotModelKey(bot: Bot): string {
     return (bot.antigravity_model || '').trim();
-  }
-
-  function hasQuickModelMatch(bot: Bot): boolean {
-    const key = currentBotModelKey(bot);
-    return quickModelOptions.some((q) => (q.model ?? '') === key);
   }
 
   async function assignQuickModel(bot: Bot, nextVal: string) {
@@ -514,6 +525,60 @@
   }
 </script>
 
+{#snippet bearerTokenField(inputId: string)}
+  <div class="cloud-field span-2">
+    <label for={inputId}>Bearer Token</label>
+    <div class="token-row">
+      <input
+        id={inputId}
+        type={revealCloudToken ? 'text' : 'password'}
+        class="dark-in"
+        placeholder="Shared secret token for agent auth"
+        bind:value={cloudTokenDraft}
+        onblur={() => saveCloudSettings(true)}
+      />
+      <button
+        type="button"
+        class="ico-btn"
+        aria-label={revealCloudToken ? 'Hide bearer token' : 'Show bearer token'}
+        title={revealCloudToken ? 'Hide token' : 'Show token'}
+        onclick={() => (revealCloudToken = !revealCloudToken)}
+      >
+        {#if revealCloudToken}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
+      </button>
+      <button
+        type="button"
+        class="pill-btn"
+        aria-label="Generate random bearer token"
+        onclick={generateCloudToken}
+      >
+        Generate
+      </button>
+    </div>
+  </div>
+{/snippet}
+
+{#snippet cloudCmdBox(title: string, copyLabel: string, cmd: string, toastMsg: string)}
+  <div class="cloud-cmd-box">
+    <div class="cloud-cmd-head">
+      <span class="cloud-cmd-lbl">
+        <Terminal size={12} />
+        <span>{title}</span>
+      </span>
+      <button
+        type="button"
+        class="pill-btn"
+        aria-label={copyLabel}
+        onclick={() => store.copyText(cmd, toastMsg)}
+      >
+        <Copy size={12} />
+        <span>Copy</span>
+      </button>
+    </div>
+    <pre class="cloud-cmd-pre selectable">{cmd}</pre>
+  </div>
+{/snippet}
+
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="backdrop" onclick={() => (store.settingsOpen = false)}>
@@ -525,23 +590,17 @@
     tabindex="-1"
     onclick={(e) => e.stopPropagation()}
   >
-    <!-- Left nav sidebar -->
-    <nav class="nav-col">
+    <nav class="nav-col" aria-label="Settings sections">
       <div class="nav-items">
-        {#each navItems as item}
+        {#each navItems as item (item.id)}
+          {@const Icon = item.icon}
           <button
             class="nav-btn"
             class:active={store.settingsTab === item.id}
+            aria-current={store.settingsTab === item.id ? 'page' : undefined}
             onclick={() => (store.settingsTab = item.id)}
           >
-            {#if item.id === 'general'}<Settings size={15} />
-            {:else if item.id === 'bots'}<BotIcon size={15} />
-            {:else if item.id === 'models'}<Sparkles size={15} />
-            {:else if item.id === 'computer'}<Monitor size={15} />
-            {:else if item.id === 'permissions'}<Shield size={15} />
-            {:else if item.id === 'vault'}<KeyRound size={15} />
-            {:else if item.id === 'usage'}<BarChart3 size={15} />
-            {:else}<Download size={15} />{/if}
+            <Icon size={15} />
             <span>{item.label}</span>
           </button>
         {/each}
@@ -578,7 +637,7 @@
             </div>
             <div class="acct-btns">
               <button
-                class="pill-btn edit-prof-btn"
+                class="pill-btn"
                 onclick={() => (editingProfile ? (editingProfile = false) : startEditProfile())}
               >
                 <Pencil size={12} />
@@ -740,7 +799,7 @@
                 </div>
                 <div class="row-actions">
                   <button
-                    class="pill-btn restore-btn"
+                    class="pill-btn"
                     onclick={() => store.unhideBot(hb.id)}
                   >
                     <RotateCcw size={12} />
@@ -862,7 +921,7 @@
                     value={currentModelKey}
                     onchange={(e) => assignQuickModel(b, e.currentTarget.value)}
                   >
-                    {#if !hasQuickModelMatch(b)}
+                    {#if !quickModelKeySet.has(currentModelKey)}
                       <option value={currentModelKey}>
                         {badge ? `${badge.label} (custom)` : 'Custom model'}
                       </option>
@@ -891,7 +950,7 @@
                   </button>
                   {#if !b.hidden}
                     <button
-                      class="bot-ico-btn"
+                      class="ico-btn"
                       title={b.pinned ? 'Unpin bot' : 'Pin bot'}
                       aria-label={b.pinned ? 'Unpin bot' : 'Pin bot'}
                       onclick={() => store.updateBot(b.id, { pinned: !b.pinned })}
@@ -904,7 +963,7 @@
                     </button>
                   {/if}
                   <button
-                    class="bot-ico-btn"
+                    class="ico-btn"
                     title="Duplicate bot"
                     aria-label="Duplicate bot"
                     disabled={duplicatingBotId === b.id}
@@ -914,7 +973,7 @@
                   </button>
                   {#if b.hidden}
                     <button
-                      class="bot-ico-btn"
+                      class="ico-btn"
                       title="Restore to sidebar"
                       aria-label="Restore to sidebar"
                       onclick={() => store.unhideBot(b.id)}
@@ -923,7 +982,7 @@
                     </button>
                   {:else}
                     <button
-                      class="bot-ico-btn"
+                      class="ico-btn"
                       title="Hide from sidebar"
                       aria-label="Hide from sidebar"
                       onclick={() => store.updateBot(b.id, { hidden: true })}
@@ -1111,7 +1170,7 @@
               />
               <button
                 type="button"
-                class="vault-ico-btn"
+                class="ico-btn"
                 aria-label={revealGeminiKey ? 'Hide Gemini API key' : 'Show Gemini API key'}
                 aria-pressed={revealGeminiKey}
                 title={revealGeminiKey ? 'Hide API key' : 'Show API key'}
@@ -1370,60 +1429,15 @@
                 />
               </label>
 
-              <div class="cloud-field span-2">
-                <label for="cloud-gcp-token">Bearer Token</label>
-                <div class="token-row">
-                  <input
-                    id="cloud-gcp-token"
-                    type={revealCloudToken ? 'text' : 'password'}
-                    class="dark-in"
-                    placeholder="Shared secret token for agent auth"
-                    bind:value={cloudTokenDraft}
-                    onblur={() => saveCloudSettings(true)}
-                  />
-                  <button
-                    type="button"
-                    class="vault-ico-btn"
-                    aria-label={revealCloudToken ? 'Hide bearer token' : 'Show bearer token'}
-                    title={revealCloudToken ? 'Hide token' : 'Show token'}
-                    onclick={() => (revealCloudToken = !revealCloudToken)}
-                  >
-                    {#if revealCloudToken}
-                      <EyeOff size={14} />
-                    {:else}
-                      <Eye size={14} />
-                    {/if}
-                  </button>
-                  <button
-                    type="button"
-                    class="pill-btn"
-                    aria-label="Generate random bearer token"
-                    onclick={generateCloudToken}
-                  >
-                    Generate
-                  </button>
-                </div>
-              </div>
+              {@render bearerTokenField('cloud-gcp-token')}
             </div>
 
-            <div class="cloud-cmd-box">
-              <div class="cloud-cmd-head">
-                <span class="cloud-cmd-lbl">
-                  <Terminal size={12} />
-                  <span>One-command GCP VM provision</span>
-                </span>
-                <button
-                  type="button"
-                  class="pill-btn"
-                  aria-label="Copy GCP VM provision command"
-                  onclick={() => store.copyText(effectiveProvisionCmd, 'Provision command copied')}
-                >
-                  <Copy size={12} />
-                  <span>Copy</span>
-                </button>
-              </div>
-              <pre class="cloud-cmd-pre selectable">{effectiveProvisionCmd}</pre>
-            </div>
+            {@render cloudCmdBox(
+              'One-command GCP VM provision',
+              'Copy GCP VM provision command',
+              effectiveProvisionCmd,
+              'Provision command copied'
+            )}
 
             <div class="row cloud-action-bar">
               <div class="cloud-diag" role="status" aria-live="polite">
@@ -1504,60 +1518,15 @@
                 />
               </label>
 
-              <div class="cloud-field span-2">
-                <label for="cloud-remote-token">Bearer Token</label>
-                <div class="token-row">
-                  <input
-                    id="cloud-remote-token"
-                    type={revealCloudToken ? 'text' : 'password'}
-                    class="dark-in"
-                    placeholder="Shared secret token for agent auth"
-                    bind:value={cloudTokenDraft}
-                    onblur={() => saveCloudSettings(true)}
-                  />
-                  <button
-                    type="button"
-                    class="vault-ico-btn"
-                    aria-label={revealCloudToken ? 'Hide bearer token' : 'Show bearer token'}
-                    title={revealCloudToken ? 'Hide token' : 'Show token'}
-                    onclick={() => (revealCloudToken = !revealCloudToken)}
-                  >
-                    {#if revealCloudToken}
-                      <EyeOff size={14} />
-                    {:else}
-                      <Eye size={14} />
-                    {/if}
-                  </button>
-                  <button
-                    type="button"
-                    class="pill-btn"
-                    aria-label="Generate random bearer token"
-                    onclick={generateCloudToken}
-                  >
-                    Generate
-                  </button>
-                </div>
-              </div>
+              {@render bearerTokenField('cloud-remote-token')}
             </div>
 
-            <div class="cloud-cmd-box">
-              <div class="cloud-cmd-head">
-                <span class="cloud-cmd-lbl">
-                  <Terminal size={12} />
-                  <span>Run this 1-line command on your Home MacBook</span>
-                </span>
-                <button
-                  type="button"
-                  class="pill-btn"
-                  aria-label="Copy Home MacBook launch command"
-                  onclick={() => store.copyText(effectiveLaunchCmd, 'Launch command copied')}
-                >
-                  <Copy size={12} />
-                  <span>Copy</span>
-                </button>
-              </div>
-              <pre class="cloud-cmd-pre selectable">{effectiveLaunchCmd}</pre>
-            </div>
+            {@render cloudCmdBox(
+              'Run this 1-line command on your Home MacBook',
+              'Copy Home MacBook launch command',
+              effectiveLaunchCmd,
+              'Launch command copied'
+            )}
 
             <div class="row cloud-action-bar">
               <div class="cloud-diag" role="status" aria-live="polite">
@@ -1756,7 +1725,7 @@
                   </div>
                   <div class="vault-actions">
                     <button
-                      class="vault-ico-btn"
+                      class="ico-btn"
                       title={revealedVaultIds[v.id] ? 'Hide password' : 'Reveal password'}
                       aria-label={revealedVaultIds[v.id] ? 'Hide password' : 'Reveal password'}
                       onclick={() => toggleRevealVault(v.id)}
@@ -1768,7 +1737,7 @@
                       {/if}
                     </button>
                     <button
-                      class="vault-ico-btn"
+                      class="ico-btn"
                       title="Copy password"
                       aria-label="Copy password"
                       onclick={() => store.copyText(v.password, 'Password copied')}
@@ -1776,7 +1745,7 @@
                       <Copy size={14} />
                     </button>
                     <button
-                      class="vault-ico-btn"
+                      class="ico-btn"
                       title="Edit entry"
                       aria-label="Edit entry"
                       onclick={() => startEditVault(v)}
@@ -2179,35 +2148,17 @@
     color: #14c370;
   }
 
-  .badge-ok {
+  .badge-ok, .badge-warn, .badge-muted {
     padding: 4px 10px;
     border-radius: 999px;
-    background: rgba(20, 195, 112, 0.16);
-    color: #3be08d;
     font-size: 12px;
     font-weight: 500;
     white-space: nowrap;
   }
 
-  .badge-warn {
-    padding: 4px 10px;
-    border-radius: 999px;
-    background: rgba(245, 158, 11, 0.16);
-    color: #fbbf24;
-    font-size: 12px;
-    font-weight: 500;
-    white-space: nowrap;
-  }
-
-  .badge-muted {
-    padding: 4px 10px;
-    border-radius: 999px;
-    background: var(--bg-surface-hover);
-    color: var(--text-secondary);
-    font-size: 12px;
-    font-weight: 500;
-    white-space: nowrap;
-  }
+  .badge-ok { background: rgba(20, 195, 112, 0.16); color: #3be08d; }
+  .badge-warn { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
+  .badge-muted { background: var(--bg-surface-hover); color: var(--text-secondary); }
 
   .runtime-title-flex {
     display: inline-flex;
@@ -2227,12 +2178,6 @@
     background: rgba(99, 102, 241, 0.2);
     color: #c7d2fe;
     border: 1px solid rgba(129, 140, 248, 0.4);
-  }
-
-  .ge-sub {
-    font-size: 12px;
-    color: var(--text-secondary);
-    line-height: 1.35;
   }
 
   /* Bots tab */
@@ -2403,7 +2348,7 @@
     background: var(--bg-surface-active);
   }
 
-  .bot-ico-btn {
+  .ico-btn, .del-btn {
     color: var(--text-secondary);
     padding: 6px;
     border-radius: 6px;
@@ -2412,13 +2357,16 @@
     justify-content: center;
   }
 
-  .bot-ico-btn:hover:not(:disabled) {
+  .ico-btn:hover:not(:disabled) {
     color: var(--text-strong);
     background: var(--bg-surface-hover);
   }
 
-  .bot-ico-btn:disabled {
-    opacity: 0.45;
+  .ico-btn:disabled { opacity: 0.45; }
+
+  .del-btn:hover {
+    color: #f04d58;
+    background: rgba(240, 77, 88, 0.1);
   }
 
   .sec-head-row {
@@ -2554,27 +2502,6 @@
     width: 100%;
   }
 
-  .del-btn {
-    color: var(--text-secondary);
-    padding: 6px;
-    border-radius: 6px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .del-btn:hover {
-    color: #f04d58;
-    background: rgba(240, 77, 88, 0.1);
-  }
-
-  .edit-prof-btn,
-  .restore-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-
   .pill-btn.primary {
     background: #f2f2f2;
     color: #111111;
@@ -2649,23 +2576,7 @@
     flex-shrink: 0;
   }
 
-  .vault-ico-btn {
-    color: var(--text-secondary);
-    padding: 6px;
-    border-radius: 6px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .vault-ico-btn:hover {
-    color: var(--text-strong);
-    background: var(--bg-surface-hover);
-  }
-
-  .usage-card {
-    margin-bottom: 12px;
-  }
+  .usage-card, .runtime-card, .cloud-card { margin-bottom: 12px; }
 
   .usage-top {
     display: flex;
@@ -2686,14 +2597,7 @@
     border-radius: 999px;
   }
 
-  /* Cloud / Remote Computer settings */
-  .cloud-card {
-    margin-bottom: 14px;
-  }
-
-  .cloud-status-row {
-    gap: 12px;
-  }
+  .cloud-status-row, .bot-mgmt-row { gap: 12px; }
 
   .cloud-status-left {
     min-width: 0;

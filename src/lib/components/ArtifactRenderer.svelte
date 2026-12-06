@@ -107,11 +107,19 @@
     artifact?.source_type === 'file' || artifact?.source_type === 'directory'
   );
 
+  const needsCodeView = $derived(
+    viewMode === 'raw' ||
+      (!isMarkdown && !isHtmlOrSvg && !isWebsiteArtifact && !isMarkdownAttachment)
+  );
+
   const headings = $derived(
-    isMarkdown && artifact?.content ? extractMarkdownHeadings(artifact.content) : []
+    viewMode === 'rendered' && isMarkdown && artifact?.content
+      ? extractMarkdownHeadings(artifact.content)
+      : []
   );
 
   const renderedMarkdownHtml = $derived.by(() => {
+    if (viewMode !== 'rendered') return '';
     if (isMarkdown && artifact?.content) {
       return renderMarkdown(artifact.content);
     }
@@ -122,6 +130,7 @@
   });
 
   const formattedCodeText = $derived.by(() => {
+    if (!needsCodeView) return '';
     const raw = artifact?.content ?? attachmentText ?? '';
     if (isJson && prettyJson && raw.trim()) {
       try {

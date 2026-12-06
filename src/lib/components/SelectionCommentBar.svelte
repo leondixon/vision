@@ -202,6 +202,19 @@
 
     const handleKeyUp = (e: KeyboardEvent) => {
       if (isPointerSelecting || e.key === 'Escape') return;
+      if (isInsideIgnoredControl(e.target as Node | null)) return;
+      if (
+        !e.shiftKey &&
+        e.key !== 'ArrowLeft' &&
+        e.key !== 'ArrowRight' &&
+        e.key !== 'ArrowUp' &&
+        e.key !== 'ArrowDown' &&
+        e.key !== 'Home' &&
+        e.key !== 'End' &&
+        !(e.metaKey || e.ctrlKey)
+      ) {
+        return;
+      }
       scheduleUpdate();
     };
 
@@ -228,14 +241,12 @@
 
     const handleScrollOrResize = () => {
       if (visible && !isPointerSelecting) {
-        updateFromSelection();
+        scheduleUpdate();
       }
     };
 
     document.addEventListener('pointerdown', handlePointerDown);
-    document.addEventListener('mousedown', handlePointerDown);
     window.addEventListener('pointerup', handlePointerUp);
-    window.addEventListener('mouseup', handlePointerUp);
     window.addEventListener('pointercancel', handlePointerCancelOrBlur);
     window.addEventListener('blur', handlePointerCancelOrBlur);
     document.addEventListener('keyup', handleKeyUp);
@@ -247,9 +258,7 @@
     return () => {
       cancelScheduledUpdate();
       document.removeEventListener('pointerdown', handlePointerDown);
-      document.removeEventListener('mousedown', handlePointerDown);
       window.removeEventListener('pointerup', handlePointerUp);
-      window.removeEventListener('mouseup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerCancelOrBlur);
       window.removeEventListener('blur', handlePointerCancelOrBlur);
       document.removeEventListener('keyup', handleKeyUp);

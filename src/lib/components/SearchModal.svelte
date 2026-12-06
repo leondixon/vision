@@ -91,8 +91,10 @@
   let searching = $state(false);
   let searchSeq = 0;
 
+  const qLower = $derived(query.trim().toLowerCase());
+
   const filteredThreads = $derived.by(() => {
-    const q = query.trim().toLowerCase();
+    const q = qLower;
     if (!q) return store.threads.slice(0, 5);
     const local = store.threads.filter(
       (t) =>
@@ -112,7 +114,7 @@
   });
 
   const filteredBots = $derived.by(() => {
-    const q = query.trim().toLowerCase();
+    const q = qLower;
     if (!q) return store.bots;
     return store.bots.filter(
       (b) =>
@@ -123,7 +125,7 @@
   });
 
   const filteredSettings = $derived.by(() => {
-    const q = query.trim().toLowerCase();
+    const q = qLower;
     if (!q) return [] as SettingsMatch[];
     return settingsTabs.filter(
       (s) =>
@@ -215,7 +217,7 @@
   ];
 
   const filteredActions = $derived.by(() => {
-    const q = query.trim().toLowerCase();
+    const q = qLower;
     if (!q) return actions;
     return actions.filter(
       (a) => a.title.toLowerCase().includes(q) || a.sub.toLowerCase().includes(q)

@@ -215,40 +215,27 @@
     mediaError = '';
     recordingDuration = 0;
 
+    const callbacks = {
+      onDuration: (secs: number) => {
+        recordingDuration = secs;
+      },
+      onAutoStop: (res: RecordedMediaResult) => {
+        acceptRecordedMedia(res);
+      },
+      onError: (msg: string) => {
+        recorder = null;
+        recordingMode = null;
+        stoppingRecording = false;
+        mediaError = msg;
+        announce(msg);
+      }
+    };
+
     try {
       const ctrl =
         mode === 'screen'
-          ? await startScreenRecording({
-              includeMic,
-              onDuration: (secs) => {
-                recordingDuration = secs;
-              },
-              onAutoStop: (res) => {
-                acceptRecordedMedia(res);
-              },
-              onError: (msg) => {
-                recorder = null;
-                recordingMode = null;
-                stoppingRecording = false;
-                mediaError = msg;
-                announce(msg);
-              }
-            })
-          : await startAudioRecording({
-              onDuration: (secs) => {
-                recordingDuration = secs;
-              },
-              onAutoStop: (res) => {
-                acceptRecordedMedia(res);
-              },
-              onError: (msg) => {
-                recorder = null;
-                recordingMode = null;
-                stoppingRecording = false;
-                mediaError = msg;
-                announce(msg);
-              }
-            });
+          ? await startScreenRecording({ includeMic, ...callbacks })
+          : await startAudioRecording(callbacks);
 
       recorder = ctrl;
       recordingMode = mode;
@@ -364,8 +351,7 @@
     }
   }
 
-  function closeModal() {
-    if (submitting || runningNow) return;
+  function cleanupResources() {
     if (analyzeAbort) {
       analyzeAbort.abort();
       analyzeAbort = null;
@@ -376,20 +362,15 @@
       recordingMode = null;
     }
     revokePreviewUrl();
+  }
+
+  function closeModal() {
+    if (submitting || runningNow) return;
+    cleanupResources();
     store.teachTaskOpen = false;
   }
 
-  onDestroy(() => {
-    if (analyzeAbort) {
-      analyzeAbort.abort();
-      analyzeAbort = null;
-    }
-    if (recorder) {
-      recorder.cancel();
-      recorder = null;
-    }
-    revokePreviewUrl();
-  });
+  onDestroy(cleanupResources);
 
   function addStep() {
     steps = [...steps, makeEmptyStep()];

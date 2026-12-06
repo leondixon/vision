@@ -32,12 +32,8 @@
   let creating = $state(false);
   let errorMsg = $state<string | null>(null);
 
-  const row1Shapes = BOT_SHAPES.slice(0, 5);
-  const row2Shapes = BOT_SHAPES.slice(5, 10);
-  const row3Shapes = BOT_SHAPES.slice(10, 13);
-
-  const row1Swatches = BOT_SWATCHES.slice(0, 6);
-  const row2Swatches = BOT_SWATCHES.slice(6, 11);
+  const SHAPE_ROWS = [BOT_SHAPES.slice(0, 5), BOT_SHAPES.slice(5, 10), BOT_SHAPES.slice(10, 13)];
+  const SWATCH_ROWS = [BOT_SWATCHES.slice(0, 6), BOT_SWATCHES.slice(6, 11)];
 
   const canCreate = $derived(name.trim().length > 0 && !creating);
   const providerGroup = $derived(getAntigravityModels(store.providerModels));
@@ -194,73 +190,39 @@
 
       <!-- 13 shapes arranged 5 + 5 + 3 -->
       <div class="shapes-grid">
-        <div class="shape-row">
-          {#each row1Shapes as s}
-            <button
-              type="button"
-              class="shape-btn"
-              class:selected={shape === s}
-              onclick={() => (shape = s)}
-              title={s}
-            >
-              <BotAvatar shape={s} {color} size={36} />
-            </button>
-          {/each}
-        </div>
-        <div class="shape-row">
-          {#each row2Shapes as s}
-            <button
-              type="button"
-              class="shape-btn"
-              class:selected={shape === s}
-              onclick={() => (shape = s)}
-              title={s}
-            >
-              <BotAvatar shape={s} {color} size={36} />
-            </button>
-          {/each}
-        </div>
-        <div class="shape-row">
-          {#each row3Shapes as s}
-            <button
-              type="button"
-              class="shape-btn"
-              class:selected={shape === s}
-              onclick={() => (shape = s)}
-              title={s}
-            >
-              <BotAvatar shape={s} {color} size={36} />
-            </button>
-          {/each}
-        </div>
+        {#each SHAPE_ROWS as row, rIdx (rIdx)}
+          <div class="shape-row">
+            {#each row as s (s)}
+              <button
+                type="button"
+                class="shape-btn"
+                class:selected={shape === s}
+                onclick={() => (shape = s)}
+                title={s}
+              >
+                <BotAvatar shape={s} {color} size={36} />
+              </button>
+            {/each}
+          </div>
+        {/each}
       </div>
 
       <!-- 11 swatches arranged 6 + 5 -->
       <div class="swatches-grid">
-        <div class="swatch-row">
-          {#each row1Swatches as sw}
-            <button
-              type="button"
-              class="swatch-btn"
-              class:selected={color === sw.hex}
-              style:background={sw.hex}
-              onclick={() => (color = sw.hex)}
-              aria-label={sw.id}
-            ></button>
-          {/each}
-        </div>
-        <div class="swatch-row">
-          {#each row2Swatches as sw}
-            <button
-              type="button"
-              class="swatch-btn"
-              class:selected={color === sw.hex}
-              style:background={sw.hex}
-              onclick={() => (color = sw.hex)}
-              aria-label={sw.id}
-            ></button>
-          {/each}
-        </div>
+        {#each SWATCH_ROWS as row, rIdx (rIdx)}
+          <div class="swatch-row">
+            {#each row as sw (sw.id)}
+              <button
+                type="button"
+                class="swatch-btn"
+                class:selected={color === sw.hex}
+                style:background={sw.hex}
+                onclick={() => (color = sw.hex)}
+                aria-label={sw.id}
+              ></button>
+            {/each}
+          </div>
+        {/each}
       </div>
 
       <!-- Profile & Visibility -->

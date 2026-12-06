@@ -101,7 +101,7 @@
   const antigravityProviderGroup = $derived(getAntigravityModels(store.providerModels));
   const antigravityAvailableModels = $derived(antigravityProviderGroup?.models ?? []);
   const antigravityGroupedModels = $derived(
-    groupAntigravityModels(antigravityAvailableModels)
+    store.botSettingsTab === 'general' ? groupAntigravityModels(antigravityAvailableModels) : null
   );
   const effectiveBotAntigravityModel = $derived((bot?.antigravity_model || '').trim());
   const antigravityModelInList = $derived(
@@ -126,6 +126,7 @@
   const botRuntimeCheck = $derived(store.integrationStatus?.antigravity ?? null);
 
   const availableConnectors = $derived.by(() => {
+    if (!addingConnector) return [];
     const connectedIds = new Set(store.botConnectors.map((c) => c.app_id));
     const q = connectorQuery.trim().toLowerCase();
     return store.globalConnectors.filter((app) => {
@@ -148,9 +149,7 @@
   const canSaveSkill = $derived(skillName.trim().length > 0);
   const canSaveSkillEdit = $derived(editSkillName.trim().length > 0);
   const canSaveLesson = $derived(lessonText.trim().length > 0);
-  const canPickDirectory = $derived(
-    typeof window !== 'undefined' && !!window.clankers?.pickDirectory
-  );
+  const canPickDirectory = typeof window !== 'undefined' && !!window.clankers?.pickDirectory;
 
   let lastBotId = '';
   $effect(() => {

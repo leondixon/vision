@@ -41,13 +41,17 @@
     bot && store.computerState?.bot_id === bot.id ? store.computerState : null
   );
 
-  const pendingLogs = $derived(
-    (compState?.logs ?? []).filter((l) => l.status === 'pending_approval')
-  );
-
-  const historyLogs = $derived(
-    (compState?.logs ?? []).filter((l) => l.status !== 'pending_approval')
-  );
+  const logBuckets = $derived.by(() => {
+    const pending: NonNullable<typeof compState>['logs'] = [];
+    const history: NonNullable<typeof compState>['logs'] = [];
+    for (const l of compState?.logs ?? []) {
+      if (l.status === 'pending_approval') pending.push(l);
+      else history.push(l);
+    }
+    return { pending, history };
+  });
+  const pendingLogs = $derived(logBuckets.pending);
+  const historyLogs = $derived(logBuckets.history);
 
   const computerTarget = $derived<'local' | 'cloud'>(
     (bot?.computer_target || compState?.target) === 'cloud' ? 'cloud' : 'local'
@@ -80,12 +84,20 @@
 
   onMount(() => {
     if (bot) {
-      refreshState();
+      void refreshState();
+    } else {
+      void store.refreshCloudComputerStatus();
     }
-    void store.refreshCloudComputerStatus();
     const timer = setInterval(() => {
       const currentBot = store.activeBot;
-      if (currentBot && !refreshing && !runningCmd && !togglingPower && !switchingTarget) {
+      if (
+        !document.hidden &&
+        currentBot &&
+        !refreshing &&
+        !runningCmd &&
+        !togglingPower &&
+        !switchingTarget
+      ) {
         store.loadComputerState(currentBot.id);
       }
     }, 3000);

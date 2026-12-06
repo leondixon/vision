@@ -26,26 +26,56 @@
     'Developer tools'
   ];
 
+  const ICON_COLORS: Record<string, { bg: string; fg: string; glyph: string }> = {
+    gmail: { bg: '#ffffff', fg: '#ea4335', glyph: 'M' },
+    gdrive: { bg: '#ffffff', fg: '#1a73e8', glyph: '△' },
+    notion: { bg: '#ffffff', fg: '#111111', glyph: 'N' },
+    vercel: { bg: '#ffffff', fg: '#000000', glyph: '▲' },
+    datadog: { bg: '#ffffff', fg: '#632ca6', glyph: 'D' },
+    superpowers: { bg: '#1e1e22', fg: '#ffffff', glyph: '⚡' },
+    messages: { bg: '#30d158', fg: '#ffffff', glyph: '💬' },
+    notes: { bg: '#ffd60a', fg: '#1c1c1e', glyph: '📝' },
+    reminders: { bg: '#ffffff', fg: '#0a84ff', glyph: '☰' },
+    calendar: { bg: '#ffffff', fg: '#ff3b30', glyph: '28' },
+    location: { bg: '#0a84ff', fg: '#ffffff', glyph: '📍' },
+    contacts: { bg: '#8e8e93', fg: '#ffffff', glyph: '👤' },
+    slack: { bg: '#ffffff', fg: '#4a154b', glyph: '#' },
+    linear: { bg: '#5e6ad2', fg: '#ffffff', glyph: 'L' },
+    github: { bg: '#24292f', fg: '#ffffff', glyph: 'GH' },
+    '1password': { bg: '#0094f5', fg: '#ffffff', glyph: '1P' },
+    figma: { bg: '#1e1e1e', fg: '#a259ff', glyph: 'F' },
+    antigravity: { bg: '#4285f4', fg: '#ffffff', glyph: '✦' }
+  };
+
+  const qLower = $derived(query.trim().toLowerCase());
+
   const connectedCount = $derived(
     store.globalConnectors.filter((c) => c.connected).length
   );
 
   const filtered = $derived.by(() => {
-    const q = query.trim().toLowerCase();
-    return store.globalConnectors.filter((c) => {
-      if (onlyConnected && !c.connected) return false;
-      const catOk = category === 'All' || c.category === category;
-      const qOk =
-        !q ||
-        c.name.toLowerCase().includes(q) ||
-        c.subtitle.toLowerCase().includes(q) ||
-        c.category.toLowerCase().includes(q);
-      return catOk && qOk;
-    });
+    const q = qLower;
+    const rec: Connector[] = [];
+    const mac: Connector[] = [];
+    for (const c of store.globalConnectors) {
+      if (onlyConnected && !c.connected) continue;
+      if (category !== 'All' && c.category !== category) continue;
+      if (
+        q &&
+        !c.name.toLowerCase().includes(q) &&
+        !c.subtitle.toLowerCase().includes(q) &&
+        !c.category.toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+      if (c.category === 'Mac') mac.push(c);
+      else rec.push(c);
+    }
+    return { rec, mac };
   });
 
   const matchingSkills = $derived.by(() => {
-    const q = query.trim().toLowerCase();
+    const q = qLower;
     if (!q || onlyConnected) return [];
     return store.skills.filter(
       (s) =>
@@ -55,8 +85,8 @@
     );
   });
 
-  const recommended = $derived(filtered.filter((c) => c.category !== 'Mac'));
-  const macApps = $derived(filtered.filter((c) => c.category === 'Mac'));
+  const recommended = $derived(filtered.rec);
+  const macApps = $derived(filtered.mac);
 
   function resetFilters() {
     category = 'All';
@@ -65,27 +95,7 @@
   }
 
   function iconColors(key: string): { bg: string; fg: string; glyph: string } {
-    const map: Record<string, { bg: string; fg: string; glyph: string }> = {
-      gmail: { bg: '#ffffff', fg: '#ea4335', glyph: 'M' },
-      gdrive: { bg: '#ffffff', fg: '#1a73e8', glyph: '△' },
-      notion: { bg: '#ffffff', fg: '#111111', glyph: 'N' },
-      vercel: { bg: '#ffffff', fg: '#000000', glyph: '▲' },
-      datadog: { bg: '#ffffff', fg: '#632ca6', glyph: 'D' },
-      superpowers: { bg: '#1e1e22', fg: '#ffffff', glyph: '⚡' },
-      messages: { bg: '#30d158', fg: '#ffffff', glyph: '💬' },
-      notes: { bg: '#ffd60a', fg: '#1c1c1e', glyph: '📝' },
-      reminders: { bg: '#ffffff', fg: '#0a84ff', glyph: '☰' },
-      calendar: { bg: '#ffffff', fg: '#ff3b30', glyph: '28' },
-      location: { bg: '#0a84ff', fg: '#ffffff', glyph: '📍' },
-      contacts: { bg: '#8e8e93', fg: '#ffffff', glyph: '👤' },
-      slack: { bg: '#ffffff', fg: '#4a154b', glyph: '#' },
-      linear: { bg: '#5e6ad2', fg: '#ffffff', glyph: 'L' },
-      github: { bg: '#24292f', fg: '#ffffff', glyph: 'GH' },
-      '1password': { bg: '#0094f5', fg: '#ffffff', glyph: '1P' },
-      figma: { bg: '#1e1e1e', fg: '#a259ff', glyph: 'F' },
-      antigravity: { bg: '#4285f4', fg: '#ffffff', glyph: '✦' }
-    };
-    return map[key] || { bg: '#2a2a2e', fg: '#ffffff', glyph: key.slice(0, 1).toUpperCase() };
+    return ICON_COLORS[key] || { bg: '#2a2a2e', fg: '#ffffff', glyph: key.slice(0, 1).toUpperCase() };
   }
 
   function isAntigravityApp(app: Connector): boolean {
@@ -97,7 +107,7 @@
   }
 
   function supportsApiToken(app: Connector): boolean {
-    return !isAgentRuntimeApp(app) && app.category !== 'Mac';
+    return !isAntigravityApp(app) && app.category !== 'Mac';
   }
 
   function runtimeSubtitle(app: Connector): { text: string; ok: boolean } | null {

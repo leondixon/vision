@@ -185,11 +185,19 @@
   let installingId = $state<string | null>(null);
   let confirmDuplicateId = $state<string | null>(null);
 
+  const TEMPLATE_CATEGORY_BY_NAME = new Map<string, Category>(
+    TEMPLATES.map((t) => [t.name.trim().toLowerCase(), t.category])
+  );
+
   const installedByTemplateId = $derived.by(() => {
+    const botsByName = new Map<string, Bot>();
+    for (const b of store.bots) {
+      const key = b.name.trim().toLowerCase();
+      if (!botsByName.has(key)) botsByName.set(key, b);
+    }
     const map = new Map<string, Bot>();
     for (const tpl of TEMPLATES) {
-      const targetName = tpl.name.trim().toLowerCase();
-      const match = store.bots.find((b) => b.name.trim().toLowerCase() === targetName);
+      const match = botsByName.get(tpl.name.trim().toLowerCase());
       if (match) map.set(tpl.id, match);
     }
     return map;
@@ -197,10 +205,8 @@
 
   function botMatchesCategory(bot: Bot, cat: Category): boolean {
     if (cat === 'All') return true;
-    const tplMatch = TEMPLATES.find(
-      (t) => t.name.trim().toLowerCase() === bot.name.trim().toLowerCase()
-    );
-    if (tplMatch) return tplMatch.category === cat;
+    const tplCat = TEMPLATE_CATEGORY_BY_NAME.get(bot.name.trim().toLowerCase());
+    if (tplCat) return tplCat === cat;
 
     if (bot.section && bot.section.trim().toLowerCase() === cat.toLowerCase()) {
       return true;

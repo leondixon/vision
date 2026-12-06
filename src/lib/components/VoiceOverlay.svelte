@@ -235,25 +235,23 @@
       hasLiveAudio = true;
 
       const freqData = new Uint8Array(node.frequencyBinCount);
+      let wasIdle = true;
       const tick = () => {
         if (destroyed || !analyser) return;
         if (listening && !micMuted) {
+          wasIdle = false;
           analyser.getByteFrequencyData(freqData);
           const binCount = freqData.length;
-          const bands: [number, number, number, number] = [10, 10, 10, 10];
           const step = Math.max(1, Math.floor(binCount / 4));
-          for (let b = 0; b < 4; b++) {
-            let sum = 0;
-            const start = b * step;
-            const end = Math.min(binCount, start + step);
-            for (let i = start; i < end; i++) {
-              sum += freqData[i];
-            }
-            const avg = end > start ? sum / (end - start) : 0;
-            bands[b] = Math.round(10 + (avg / 255) * 44);
+          const b0 = Math.round(10 + (avgBin(freqData, 0, step, binCount) / 255) * 44);
+          const b1 = Math.round(10 + (avgBin(freqData, step, step * 2, binCount) / 255) * 44);
+          const b2 = Math.round(10 + (avgBin(freqData, step * 2, step * 3, binCount) / 255) * 44);
+          const b3 = Math.round(10 + (avgBin(freqData, step * 3, binCount, binCount) / 255) * 44);
+          if (b0 !== eqLevels[0] || b1 !== eqLevels[1] || b2 !== eqLevels[2] || b3 !== eqLevels[3]) {
+            eqLevels = [b0, b1, b2, b3];
           }
-          eqLevels = bands;
-        } else {
+        } else if (!wasIdle) {
+          wasIdle = true;
           eqLevels = [10, 10, 10, 10];
         }
         eqRafId = requestAnimationFrame(tick);
@@ -263,6 +261,14 @@
       // Graceful fallback to CSS animation if mic access is denied or unavailable
       hasLiveAudio = false;
     }
+  }
+
+  function avgBin(data: Uint8Array, start: number, end: number, len: number): number {
+    const hi = Math.min(len, end);
+    if (hi <= start) return 0;
+    let sum = 0;
+    for (let i = start; i < hi; i++) sum += data[i];
+    return sum / (hi - start);
   }
 
   function stripMarkdown(input: string): string {
@@ -574,7 +580,14 @@
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="voice-backdrop" onclick={endCall}>
-    <div class="voice-card" onclick={(e) => e.stopPropagation()}>
+    <div
+      class="voice-card"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Voice chat with {bot.name}"
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+    >
       <div class="orb-stage">
         <div
           class="eq-bars"
