@@ -774,7 +774,8 @@ pub fn score_records(records: &[ExportRecord]) -> ScoreReport {
     let mut positive_lessons = 0usize;
     let mut negative_lessons = 0usize;
     let mut active_lessons_per_bot: BTreeMap<String, usize> = BTreeMap::new();
-    let mut active_lesson_keys: HashMap<(String, &'static str, String), String> = HashMap::new();
+    let mut active_lesson_keys: HashMap<(String, String, &'static str, String), String> =
+        HashMap::new();
 
     for l in &lessons {
         let pol = normalize_polarity(&l.polarity);
@@ -804,7 +805,14 @@ pub fn score_records(records: &[ExportRecord]) -> ScoreReport {
                     message: format!("Active lesson {} has empty lesson text", l.id),
                 });
             } else {
-                let dedupe_key = (scope_key.clone(), pol, norm_text);
+                let project_key = l
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                let dedupe_key = (scope_key.clone(), project_key, pol, norm_text);
                 if let Some(first_id) = active_lesson_keys.get(&dedupe_key) {
                     regressions.push(RegressionFinding {
                         code: "duplicate_active_lesson".to_string(),
@@ -1830,6 +1838,19 @@ mod tests {
             [],
         )
         .unwrap();
+        // Identical active lesson text across two distinct projects must NOT flag duplicate_active_lesson
+        conn.execute(
+            "INSERT INTO bot_lessons (id, bot_id, project_id, polarity, lesson, category, enabled, applied_count, created_at, updated_at)
+             VALUES ('l-shared-a', NULL, 'proj-a', 'positive', 'Run smoke tests before handoff', 'qa', 1, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bot_lessons (id, bot_id, project_id, polarity, lesson, category, enabled, applied_count, created_at, updated_at)
+             VALUES ('l-shared-b', NULL, 'proj-b', 'positive', 'Run smoke tests before handoff', 'qa', 1, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
 
         let projects = load_projects(&conn).unwrap();
         let all_records = load_records_from_sqlite(&conn, true).unwrap();
@@ -1839,7 +1860,7 @@ mod tests {
         let alpha_report = score_records(&alpha_records);
         assert_eq!(alpha_report.threads.total_threads, 1);
         assert_eq!(alpha_report.decisions.resolved_decisions, 1);
-        assert_eq!(alpha_report.feedback.positive_lessons, 1);
+        assert_eq!(alpha_report.feedback.positive_lessons, 2);
         assert_eq!(alpha_report.feedback.negative_lessons, 0);
 
         // Filter by path "/tmp/beta"
@@ -1847,10 +1868,15 @@ mod tests {
         let beta_report = score_records(&beta_records);
         assert_eq!(beta_report.threads.total_threads, 1);
         assert_eq!(beta_report.feedback.negative_lessons, 1);
-        assert_eq!(beta_report.feedback.positive_lessons, 0);
+        assert_eq!(beta_report.feedback.positive_lessons, 1);
 
-        // Per-project breakdown
+        // Per-project breakdown & zero false-positive duplicate_active_lesson across projects
         let mut full = score_records(&all_records);
+        assert!(
+            full.regressions.is_empty(),
+            "identical lessons in different projects should not trigger duplicate_active_lesson: {:?}",
+            full.regressions
+        );
         full.by_project = score_records_by_project(&all_records, &projects);
         assert_eq!(full.by_project.len(), 2);
         assert_eq!(full.by_project[0].project_name, "Alpha");

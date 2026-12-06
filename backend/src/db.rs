@@ -5300,6 +5300,7 @@ impl Database {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     pub fn list_active_lessons_for_bot(&self, bot_id: &str) -> Result<Vec<BotLesson>, String> {
         self.list_active_lessons_for_context(bot_id, &[])
     }
@@ -9645,5 +9646,49 @@ mod tests {
 
         let cleared = db.update_thread_workflow(&thr.id, None).unwrap().unwrap();
         assert!(cleared.workflow.is_none());
+    }
+
+    #[test]
+    fn test_bot_lessons_legacy_migration_adds_project_id_without_crashing() {
+        let dir = std::env::temp_dir().join(format!("clankers-legacy-lessons-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("clankers.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            // Simulate a pre-project_id bot_lessons table (e.g. from origin/main 785daa4)
+            conn.execute_batch(
+                "
+                CREATE TABLE bot_lessons (
+                    id TEXT PRIMARY KEY,
+                    bot_id TEXT,
+                    polarity TEXT NOT NULL DEFAULT 'negative',
+                    lesson TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'general',
+                    source_message_id TEXT,
+                    source_thread_id TEXT,
+                    source_excerpt TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    applied_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO bot_lessons
+                    (id, bot_id, polarity, lesson, category, enabled, applied_count, created_at, updated_at)
+                VALUES
+                    ('legacy-l1', NULL, 'positive', 'Preserve legacy rules', 'general', 1, 3, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                ",
+            )
+            .unwrap();
+        }
+
+        // Opening via Database::open must migrate project_id and create idx_bot_lessons_project cleanly
+        let db = Database::open(&dir).expect("migrate legacy bot_lessons DB cleanly");
+        let lessons = db.list_lessons_filtered(None, None).unwrap();
+        assert_eq!(lessons.len(), 1);
+        assert_eq!(lessons[0].id, "legacy-l1");
+        assert_eq!(lessons[0].project_id, None);
+        assert_eq!(lessons[0].applied_count, 3);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

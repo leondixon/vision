@@ -24,7 +24,6 @@ CREATE TABLE IF NOT EXISTS bot_lessons (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_bot_lessons_bot_enabled ON bot_lessons(bot_id, enabled, updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_bot_lessons_project ON bot_lessons(project_id, enabled, updated_at DESC);
 ";
 
 fn default_negative_polarity() -> String {
