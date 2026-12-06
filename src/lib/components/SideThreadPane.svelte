@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import {
     GitBranch,
     ChevronDown,
@@ -41,7 +42,6 @@
     stripAcpActivityMarkers
   } from '../markdown';
   import { formatModelBadge, type ModelBadge } from '../models';
-  import { getEffectiveSwatch } from '../colors';
   import type { ThreadMessage } from '../types';
 
   let scrollEl: HTMLDivElement | undefined = $state();
@@ -84,11 +84,8 @@
   );
   const cleanActiveStreamingText = $derived(stripAcpActivityMarkers(activeStreamingText));
   const parentThread = $derived(store.activeThread);
-  const threadSwatch = $derived.by(() => {
-    const participants = parentThread?.participants ?? activePaneThread?.participants ?? [];
-    const lead = participants.find((p) => p.is_lead) ?? participants[0];
-    return getEffectiveSwatch(lead?.color || '#1884fc', store.settings.accent);
-  });
+  const botById = $derived(new Map(store.bots.map((b) => [b.id, b])));
+  const activeMsgById = $derived(new Map(activeMessages.map((m) => [m.id, m])));
   const knownBotNames = $derived(store.bots.map((b) => b.name));
   const isStreaming = $derived(
     activePaneThread !== null &&
@@ -150,16 +147,27 @@
     });
   }
 
+  let scrollRaf: number | null = null;
+  function scheduleScrollToBottom() {
+    if (scrollRaf !== null) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = null;
+      if (scrollEl && isNearBottom) {
+        scrollEl.scrollTop = scrollEl.scrollHeight;
+      }
+    });
+  }
+
+  onDestroy(() => {
+    if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
+  });
+
   $effect(() => {
     void activeMessages.length;
     void activeStreamingText;
     void activeThinkingBot;
     if (scrollEl && isNearBottom) {
-      requestAnimationFrame(() => {
-        if (scrollEl && isNearBottom) {
-          scrollEl.scrollTop = scrollEl.scrollHeight;
-        }
-      });
+      scheduleScrollToBottom();
     }
   });
 
@@ -180,7 +188,7 @@
     botId?: string | null,
     fallbackProvider?: string | null
   ): ModelBadge | null {
-    const bot = botId ? store.bots.find((b) => b.id === botId) : null;
+    const bot = botId ? botById.get(botId) : null;
     if (bot) {
       return formatModelBadge(bot, store.settings, store.providerModels);
     }
@@ -223,7 +231,7 @@
 
   function findReplySource(replyId: string | null): ThreadMessage | null {
     if (!replyId) return null;
-    return activeMessages.find((m) => m.id === replyId) ?? null;
+    return activeMsgById.get(replyId) ?? null;
   }
 
   function openMsgMenu(x: number, y: number, msg: ThreadMessage) {
@@ -1032,7 +1040,7 @@
 
                 {#if msg.reactions.length > 0}
                   <div class="reactions-bar" class:is-user={isUser}>
-                    {#each msg.reactions as r}
+                    {#each msg.reactions as r (r.emoji)}
                       <button
                         class="reaction-pill"
                         onclick={() =>
@@ -1136,7 +1144,7 @@
     onkeydown={(e) => e.key === 'Escape' && (msgMenu = null)}
   >
     <div class="emoji-row">
-      {#each quickEmojis as em}
+      {#each quickEmojis as em (em)}
         <button
           class="emoji-btn"
           onclick={() => {

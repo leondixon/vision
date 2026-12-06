@@ -448,7 +448,7 @@
               value={bot.voice || 'Liora'}
               onchange={(e) => store.updateBot(bot.id, { voice: e.currentTarget.value })}
             >
-              {#each voiceOptions as v}
+              {#each voiceOptions as v (v)}
                 <option value={v}>{v}</option>
               {/each}
             </select>
@@ -460,7 +460,7 @@
               value={bot.voice_speed || '1.0x'}
               onchange={(e) => store.updateBot(bot.id, { voice_speed: e.currentTarget.value })}
             >
-              {#each speedOptions as sp}
+              {#each speedOptions as sp (sp)}
                 <option value={sp}>{sp}</option>
               {/each}
             </select>

@@ -194,7 +194,7 @@
 
   function fileHasActiveComments(filePath: string): boolean {
     if (activeComposer?.path === filePath) return true;
-    return comments.some((c) => c.path === filePath && !c.resolved);
+    return (commentIndex.openCountByFile.get(filePath) ?? 0) > 0;
   }
 
   const visibleChapters = $derived.by((): VisibleChapter[] => {
@@ -468,20 +468,47 @@
     }
   }
 
-  const pendingFeedbackComments = $derived(
-    comments.filter((c) => c.kind !== 'question' && !c.resolved && !c.sentToThread)
-  );
+  const EMPTY_COMMENTS: PrGuideComment[] = [];
+
+  const commentIndex = $derived.by(() => {
+    const byAnchor = new Map<string, PrGuideComment[]>();
+    const byFile = new Map<string, PrGuideComment[]>();
+    const openCountByFile = new Map<string, number>();
+    const pendingFeedback: PrGuideComment[] = [];
+    for (const c of comments) {
+      const anchorKey = `${c.path}:${c.side}:${c.line}`;
+      let anchorList = byAnchor.get(anchorKey);
+      if (!anchorList) {
+        anchorList = [];
+        byAnchor.set(anchorKey, anchorList);
+      }
+      anchorList.push(c);
+
+      let fileList = byFile.get(c.path);
+      if (!fileList) {
+        fileList = [];
+        byFile.set(c.path, fileList);
+      }
+      fileList.push(c);
+
+      if (!c.resolved) {
+        openCountByFile.set(c.path, (openCountByFile.get(c.path) ?? 0) + 1);
+        if (c.kind !== 'question' && !c.sentToThread) {
+          pendingFeedback.push(c);
+        }
+      }
+    }
+    return { byAnchor, byFile, openCountByFile, pendingFeedback };
+  });
+
+  const pendingFeedbackComments = $derived(commentIndex.pendingFeedback);
 
   function openCommentCountForFile(filePath: string): number {
-    let count = 0;
-    for (const c of comments) {
-      if (c.path === filePath && !c.resolved) count++;
-    }
-    return count;
+    return commentIndex.openCountByFile.get(filePath) ?? 0;
   }
 
   function commentsForAnchor(filePath: string, side: 'old' | 'new', line: number): PrGuideComment[] {
-    return comments.filter((c) => c.path === filePath && c.side === side && c.line === line);
+    return commentIndex.byAnchor.get(`${filePath}:${side}:${line}`) ?? EMPTY_COMMENTS;
   }
 
   function isComposerAt(filePath: string, side: 'old' | 'new', line: number): boolean {
@@ -1622,7 +1649,8 @@
     if (activeComposer?.path === filePath && matchesRange(activeComposer.side, activeComposer.line)) {
       return true;
     }
-    return comments.some((c) => c.path === filePath && matchesRange(c.side, c.line));
+    const fileComments = commentIndex.byFile.get(filePath);
+    return fileComments ? fileComments.some((c) => matchesRange(c.side, c.line)) : false;
   }
 
   function formatHunkCategoryLabel(cat: string): string {
@@ -2165,7 +2193,7 @@
           <col class="col-code" />
         </colgroup>
         <tbody>
-          {#each displayHunks as hunk}
+          {#each displayHunks as hunk, hi (`${hunk.meta?.index ?? hi}:${hunk.header}`)}
             <tr class="hunk-row">
               <td class="hunk-icon" colspan="2">
                 <ChevronsUpDown size={11} strokeWidth={2} />
@@ -2182,7 +2210,7 @@
                 </div>
               </td>
             </tr>
-            {#each hunk.lines as line}
+            {#each hunk.lines as line, li (`${line.kind}:${line.oldLine ?? ''}:${line.newLine ?? ''}:${li}`)}
               {@const targetSide = line.kind === 'del' ? 'old' : 'new'}
               {@const targetLine =
                 line.kind === 'del' ? (line.oldLine ?? 0) : (line.newLine ?? 0)}
@@ -2240,7 +2268,7 @@
           <col class="col-split-code" />
         </colgroup>
         <tbody>
-          {#each displayHunks as hunk}
+          {#each displayHunks as hunk, hi (`${hunk.meta?.index ?? hi}:${hunk.header}`)}
             {@const splitRows = toSplitRows(hunk)}
             <tr class="hunk-row">
               <td class="hunk-icon">
@@ -2258,7 +2286,7 @@
                 </div>
               </td>
             </tr>
-            {#each splitRows as row}
+            {#each splitRows as row, ri (`${row.left?.oldLine ?? ''}:${row.right?.newLine ?? ''}:${ri}`)}
               {@const leftTargetSide = row.left?.kind === 'del' ? 'old' : 'new'}
               {@const leftTargetLine =
                 row.left?.kind === 'del'

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onDestroy, tick } from 'svelte';
   import {
     Hash,
     CheckCircle2,
@@ -68,7 +68,6 @@
     isTrivialStatusText
   } from '../markdown';
   import { formatModelBadge, type ModelBadge } from '../models';
-  import { getEffectiveSwatch } from '../colors';
   import type { ThreadDecision, ThreadMessage } from '../types';
 
   let scrollEl: HTMLDivElement | undefined = $state();
@@ -192,24 +191,23 @@
   const quickEmojis = ['👍', '🔥', '✅', '👀', '🎉'];
 
   const thread = $derived(store.activeThread);
-  const threadSwatch = $derived.by(() => {
-    const participants = thread?.participants ?? [];
-    const lead = participants.find((p) => p.is_lead) ?? participants[0];
-    return getEffectiveSwatch(lead?.color || '#1884fc', store.settings.accent);
-  });
+  const isChatSubView = $derived(thread !== null && store.threadSubView === 'chat');
+  const botById = $derived(new Map(store.bots.map((b) => [b.id, b])));
   const knownBotNames = $derived(store.bots.map((b) => b.name));
-  const workingBots = $derived(thread ? store.getThreadWorkingBots(thread.id) : []);
+  const workingBots = $derived(isChatSubView && thread ? store.getThreadWorkingBots(thread.id) : []);
   const workingBotIdSet = $derived(
     new Set(workingBots.map((b) => b.bot_id).filter((id): id is string => Boolean(id)))
   );
   const threadTasks = $derived(
-    deriveThreadTasks(
-      store.threadMessages,
-      workingBots,
-      thread?.participants ?? [],
-      thread?.workflow,
-      store.bots
-    )
+    isChatSubView
+      ? deriveThreadTasks(
+          store.threadMessages,
+          workingBots,
+          thread?.participants ?? [],
+          thread?.workflow,
+          store.bots
+        )
+      : []
   );
 
   let isWideViewport = $state(
@@ -264,11 +262,13 @@
   );
 
   const invitableBots = $derived(
-    store.bots.filter((b) => !participantIdSet.has(b.id))
+    isChatSubView ? store.bots.filter((b) => !participantIdSet.has(b.id)) : []
   );
 
   const invitableTeams = $derived(
-    store.teams.filter((t) => t.members.some((m) => !participantIdSet.has(m.bot_id)))
+    isChatSubView
+      ? store.teams.filter((t) => t.members.some((m) => !participantIdSet.has(m.bot_id)))
+      : []
   );
 
   const attachedProjectIds = $derived(
@@ -276,41 +276,56 @@
   );
 
   const attachableProjects = $derived(
-    store.projects.filter((p) => !attachedProjectIds.has(p.id))
+    isChatSubView ? store.projects.filter((p) => !attachedProjectIds.has(p.id)) : []
   );
 
-  const openDecisions = $derived(
-    store.threadDecisions.filter((d) => d.status !== 'resolved')
-  );
-  const openDecisionsCount = $derived(openDecisions.length);
-  const resolvedDecisionsCount = $derived(
-    store.threadDecisions.filter((d) => d.status === 'resolved').length
-  );
-  const openRefinements = $derived(
-    store.threadDecisions.filter((d) => d.status !== 'resolved' && Boolean(d.refines_layer))
-  );
-  const productDecisions = $derived(
-    store.threadDecisions.filter((d) => {
-      if (d.status !== 'resolved' && d.refines_layer) return false;
-      if (d.refines_layer === 'product') return true;
-      if (d.refines_layer === 'technical') return false;
-      return (d.category || 'product') === 'product';
-    })
-  );
-  const technicalDecisions = $derived(
-    store.threadDecisions.filter((d) => {
-      if (d.status !== 'resolved' && d.refines_layer) return false;
-      if (d.refines_layer === 'technical') return true;
-      if (d.refines_layer === 'product') return false;
-      return d.category === 'technical';
-    })
-  );
-  const openProductDecisions = $derived(
-    productDecisions.filter((d) => d.status !== 'resolved')
-  );
-  const openTechnicalDecisions = $derived(
-    technicalDecisions.filter((d) => d.status !== 'resolved')
-  );
+  const decisionBuckets = $derived.by(() => {
+    const open: ThreadDecision[] = [];
+    const refinements: ThreadDecision[] = [];
+    const product: ThreadDecision[] = [];
+    const technical: ThreadDecision[] = [];
+    let resolvedCount = 0;
+    let openProductCount = 0;
+    let openTechnicalCount = 0;
+    if (isChatSubView) {
+      for (const d of store.threadDecisions) {
+        const isResolved = d.status === 'resolved';
+        if (isResolved) {
+          resolvedCount++;
+        } else {
+          open.push(d);
+          if (d.refines_layer) {
+            refinements.push(d);
+            continue;
+          }
+        }
+        const isTech =
+          d.refines_layer === 'technical' ||
+          (d.refines_layer !== 'product' && d.category === 'technical');
+        if (isTech) {
+          technical.push(d);
+          if (!isResolved) openTechnicalCount++;
+        } else {
+          product.push(d);
+          if (!isResolved) openProductCount++;
+        }
+      }
+    }
+    return {
+      open,
+      resolvedCount,
+      refinements,
+      product,
+      technical,
+      openProductCount,
+      openTechnicalCount
+    };
+  });
+  const openDecisionsCount = $derived(decisionBuckets.open.length);
+  const resolvedDecisionsCount = $derived(decisionBuckets.resolvedCount);
+  const openRefinements = $derived(decisionBuckets.refinements);
+  const productDecisions = $derived(decisionBuckets.product);
+  const technicalDecisions = $derived(decisionBuckets.technical);
 
   const currentIntention = $derived.by((): {
     label: string;
@@ -331,10 +346,10 @@
       return { label: 'Orientating the goal', tone: 'blue' };
     }
     if (wfStage === 'grilling') {
-      if (openProductDecisions.length > 0) {
+      if (decisionBuckets.openProductCount > 0) {
         return { label: 'Defining product decisions', tone: 'amber' };
       }
-      if (openTechnicalDecisions.length > 0) {
+      if (decisionBuckets.openTechnicalCount > 0) {
         return { label: 'Shaping technical decisions', tone: 'violet' };
       }
       return { label: 'Ready to lock spec', tone: 'amber' };
@@ -362,45 +377,47 @@
     return !isTrivialStatusText(body) && (msg.mentions?.length ?? 0) === 0;
   }
 
-  const agentsChatterCount = $derived(
-    store.threadMessages.filter((m) => {
-      const k = m.metadata?.kind;
-      if (k === 'agent_chatter' || k === 'handoff_pickup' || k === 'handoff_response') {
-        return true;
-      }
-      if (k === 'status_update' && !isActionableStatusMessage(m)) {
-        return Boolean(stripAcpActivityMarkers(m.metadata?.summary || m.content || ''));
-      }
-      return false;
-    }).length
-  );
-
-  // Main thread stream stays clean and actionable: hide agent-to-agent handoffs,
-  // chatter, tool-call progress noise, decision cards (live on Decisions page),
-  // workflow resume prompts, and trivial "Done." cards.
-  const visibleMessages = $derived(
-    store.threadMessages.filter((msg) => {
+  const streamPartitions = $derived.by(() => {
+    if (!isChatSubView) {
+      return { visible: [] as ThreadMessage[], chatterCount: 0, byId: new Map<string, ThreadMessage>() };
+    }
+    const visible: ThreadMessage[] = [];
+    const byId = new Map<string, ThreadMessage>();
+    let chatterCount = 0;
+    for (const msg of store.threadMessages) {
       const kind = msg.metadata?.kind;
-      if (
-        kind === 'handoff_response' ||
-        kind === 'handoff_pickup' ||
-        kind === 'agent_chatter' ||
-        kind === 'decision_needed' ||
-        kind === 'decision_resolved' ||
-        kind === 'workflow_resume'
-      ) {
-        return false;
+      if (kind === 'agent_chatter' || kind === 'handoff_pickup' || kind === 'handoff_response') {
+        chatterCount++;
+        continue;
+      }
+      if (kind === 'decision_needed' || kind === 'decision_resolved' || kind === 'workflow_resume') {
+        continue;
       }
       if (kind === 'status_update') {
-        return isActionableStatusMessage(msg);
+        if (isActionableStatusMessage(msg)) {
+          visible.push(msg);
+          byId.set(msg.id, msg);
+        } else if (stripAcpActivityMarkers(msg.metadata?.summary || msg.content || '')) {
+          chatterCount++;
+        }
+        continue;
       }
-      if (msg.sender_type === 'bot' && !kind) {
-        if ((msg.artifacts?.length ?? 0) > 0 || (msg.attachments?.length ?? 0) > 0) return true;
-        return !isTrivialStatusText(msg.content);
+      if (
+        msg.sender_type === 'bot' &&
+        !kind &&
+        (msg.artifacts?.length ?? 0) === 0 &&
+        (msg.attachments?.length ?? 0) === 0 &&
+        isTrivialStatusText(msg.content)
+      ) {
+        continue;
       }
-      return true;
-    })
-  );
+      visible.push(msg);
+      byId.set(msg.id, msg);
+    }
+    return { visible, chatterCount, byId };
+  });
+  const agentsChatterCount = $derived(streamPartitions.chatterCount);
+  const visibleMessages = $derived(streamPartitions.visible);
 
   function isCardOnlyMessage(msg: ThreadMessage): boolean {
     const kind = msg.metadata?.kind;
@@ -470,18 +487,33 @@
     });
   }
 
+  let scrollRaf: number | null = null;
+
+  function scheduleScrollToBottom() {
+    if (scrollRaf !== null) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = null;
+      if (scrollEl && isNearBottom) {
+        scrollEl.scrollTop = scrollEl.scrollHeight;
+      }
+    });
+  }
+
+  onDestroy(() => {
+    if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
+    if (absorbClearTimer) clearTimeout(absorbClearTimer);
+    if (taskHighlightTimer) clearTimeout(taskHighlightTimer);
+  });
+
   // Auto-scroll to bottom only when user is near bottom
   $effect(() => {
+    if (!isChatSubView) return;
     void visibleMessages.length;
     void store.activeThreadStreamingText;
     void store.activeThreadThinkingBot;
     void workingBots.length;
     if (scrollEl && isNearBottom && !store.highlightMessageId) {
-      requestAnimationFrame(() => {
-        if (scrollEl && isNearBottom) {
-          scrollEl.scrollTop = scrollEl.scrollHeight;
-        }
-      });
+      scheduleScrollToBottom();
     }
   });
 
@@ -547,8 +579,8 @@
     if ((wfStage === 'done' || wfStage === 'spec_review') && latestNonStageTs) {
       return 'other';
     }
-    if (openTechnicalDecisions.length > 0) return 'technical';
-    if (openProductDecisions.length > 0) return 'product';
+    if (decisionBuckets.openTechnicalCount > 0) return 'technical';
+    if (decisionBuckets.openProductCount > 0) return 'product';
     if (technicalDecisions.length > 0 && wfStage === 'grilling') return 'technical';
     if (productDecisions.length > 0 && wfStage === 'grilling') return 'product';
     return 'goal';
@@ -647,7 +679,7 @@
     botId?: string | null,
     fallbackProvider?: string | null
   ): ModelBadge | null {
-    const bot = botId ? store.bots.find((b) => b.id === botId) : null;
+    const bot = botId ? botById.get(botId) : null;
     if (bot) {
       return formatModelBadge(bot, store.settings, store.providerModels);
     }
@@ -688,7 +720,7 @@
 
   function findReplySource(replyId: string | null): ThreadMessage | null {
     if (!replyId) return null;
-    return visibleMessages.find((m) => m.id === replyId) ?? null;
+    return streamPartitions.byId.get(replyId) ?? null;
   }
 
   function openMsgMenu(x: number, y: number, msg: ThreadMessage) {
@@ -1486,16 +1518,16 @@
               <span
                 class="wpb-step"
                 class:is-skipped={skipMid && productDecisions.length === 0}
-                class:is-active={!skipMid && stage === 'grilling' && openProductDecisions.length > 0}
+                class:is-active={!skipMid && stage === 'grilling' && decisionBuckets.openProductCount > 0}
                 class:is-done={!skipMid &&
                   stage !== 'intake' &&
-                  openProductDecisions.length === 0 &&
+                  decisionBuckets.openProductCount === 0 &&
                   (productDecisions.length > 0 ||
                     stage === 'spec_review' ||
                     stage === 'implementing' ||
                     stage === 'done')}
               >
-                Product{#if openProductDecisions.length > 0} ({openProductDecisions.length}){/if}
+                Product{#if decisionBuckets.openProductCount > 0} ({decisionBuckets.openProductCount}){/if}
               </span>
               <span class="wpb-arrow">→</span>
               <span
@@ -1503,17 +1535,17 @@
                 class:is-skipped={skipMid && technicalDecisions.length === 0}
                 class:is-active={!skipMid &&
                   stage === 'grilling' &&
-                  openProductDecisions.length === 0 &&
-                  openTechnicalDecisions.length > 0}
+                  decisionBuckets.openProductCount === 0 &&
+                  decisionBuckets.openTechnicalCount > 0}
                 class:is-done={!skipMid &&
                   stage !== 'intake' &&
-                  openTechnicalDecisions.length === 0 &&
+                  decisionBuckets.openTechnicalCount === 0 &&
                   (technicalDecisions.length > 0 ||
                     stage === 'spec_review' ||
                     stage === 'implementing' ||
                     stage === 'done')}
               >
-                Technical{#if openTechnicalDecisions.length > 0} ({openTechnicalDecisions.length}){/if}
+                Technical{#if decisionBuckets.openTechnicalCount > 0} ({decisionBuckets.openTechnicalCount}){/if}
               </span>
               <span class="wpb-arrow">→</span>
               <span
@@ -2482,7 +2514,7 @@
 
                   {#if msg.reactions.length > 0}
                     <div class="reactions-bar" class:is-user={isUser}>
-                      {#each msg.reactions as r}
+                      {#each msg.reactions as r (r.emoji)}
                         <button
                           class="reaction-pill"
                           onclick={() => store.toggleThreadReaction(msg.id, r.emoji)}
@@ -3021,7 +3053,7 @@
     onkeydown={(e) => e.key === 'Escape' && (msgMenu = null)}
   >
     <div class="emoji-row">
-      {#each quickEmojis as em}
+      {#each quickEmojis as em (em)}
         <button
           class="emoji-btn"
           onclick={() => {

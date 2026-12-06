@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import {
     Search,
     Plus,
@@ -97,6 +98,10 @@
     }
   }
 
+  onDestroy(() => {
+    if (hoverLeaveTimer) clearTimeout(hoverLeaveTimer);
+  });
+
   let plusMenuOpen = $state(false);
   let userMenuOpen = $state(false);
   let botContextMenu = $state<{ bot: Bot; x: number; y: number } | null>(null);
@@ -136,31 +141,46 @@
   }
 
   const chief = $derived(store.chiefOfStaffBot);
-  const pinnedSpecialists = $derived(store.specialistBots.filter((b) => b.pinned));
-  const regularSpecialists = $derived(store.specialistBots.filter((b) => !b.pinned));
-
-  const unsectionedSpecialists = $derived(
-    regularSpecialists.filter((b) => !(b.section && b.section.trim()))
-  );
-
-  const sectionedSpecialists = $derived.by(() => {
+  const specialistBuckets = $derived.by(() => {
+    const pinned: Bot[] = [];
+    const unsectioned: Bot[] = [];
     const groups = new Map<string, Bot[]>();
-    for (const bot of regularSpecialists) {
+    for (const bot of store.specialistBots) {
+      if (bot.pinned) {
+        pinned.push(bot);
+        continue;
+      }
       const sec = bot.section?.trim();
-      if (!sec) continue;
-      const existing = groups.get(sec);
-      if (existing) {
-        existing.push(bot);
+      if (!sec) {
+        unsectioned.push(bot);
       } else {
-        groups.set(sec, [bot]);
+        const existing = groups.get(sec);
+        if (existing) existing.push(bot);
+        else groups.set(sec, [bot]);
       }
     }
-    return Array.from(groups.entries()).map(([name, bots]) => ({ name, bots }));
+    return {
+      pinned,
+      unsectioned,
+      sectioned: Array.from(groups.entries()).map(([name, bots]) => ({ name, bots }))
+    };
   });
+  const pinnedSpecialists = $derived(specialistBuckets.pinned);
+  const unsectionedSpecialists = $derived(specialistBuckets.unsectioned);
+  const sectionedSpecialists = $derived(specialistBuckets.sectioned);
 
-  const topLevelThreads = $derived(store.threads.filter((t) => !t.parent_thread_id));
-  const activeThreads = $derived(topLevelThreads.filter((t) => t.status !== 'archived'));
-  const archivedThreads = $derived(topLevelThreads.filter((t) => t.status === 'archived'));
+  const threadBuckets = $derived.by(() => {
+    const active: Thread[] = [];
+    const archived: Thread[] = [];
+    for (const t of store.threads) {
+      if (t.parent_thread_id) continue;
+      if (t.status === 'archived') archived.push(t);
+      else active.push(t);
+    }
+    return { active, archived };
+  });
+  const activeThreads = $derived(threadBuckets.active);
+  const archivedThreads = $derived(threadBuckets.archived);
   const visibleThreads = $derived(showArchivedThreads ? archivedThreads : activeThreads);
   const antigravityGroups = $derived(store.antigravityUsage?.groups ?? []);
 
@@ -330,63 +350,70 @@
     return null;
   }
 
-  function getThreadTeamLabel(thread: Thread): { name: string; title: string } | null {
-    const wf = thread.workflow;
-    if (wf?.team_applied && (wf.recommended_team_id || wf.recommended_team_name?.trim())) {
-      const recId = wf.recommended_team_id?.trim() || '';
-      const recName = wf.recommended_team_name?.trim() || '';
-      const matched =
-        (recId ? store.teams.find((t) => t.id === recId) : undefined) ??
-        (recName
-          ? store.teams.find((t) => t.name.trim().toLowerCase() === recName.toLowerCase())
-          : undefined);
-      if (matched) {
-        const name = matched.name.trim();
-        if (name) {
+  const threadTeamLabelById = $derived.by(() => {
+    const teams = store.teams;
+    const teamById = new Map<string, Team>();
+    const teamByName = new Map<string, Team>();
+    for (const t of teams) {
+      teamById.set(t.id, t);
+      const norm = t.name.trim().toLowerCase();
+      if (norm) teamByName.set(norm, t);
+    }
+
+    const out = new Map<string, { name: string; title: string } | null>();
+    for (const thread of visibleThreads) {
+      let label: { name: string; title: string } | null = null;
+      const wf = thread.workflow;
+      if (wf?.team_applied && (wf.recommended_team_id || wf.recommended_team_name?.trim())) {
+        const recId = wf.recommended_team_id?.trim() || '';
+        const recName = wf.recommended_team_name?.trim() || '';
+        const matched =
+          (recId ? teamById.get(recId) : undefined) ??
+          (recName ? teamByName.get(recName.toLowerCase()) : undefined);
+        if (matched && matched.name.trim()) {
+          const name = matched.name.trim();
           const members = matched.members.map((m) => m.name).filter(Boolean);
-          return { name, title: members.join(', ') || name };
-        }
-      }
-      if (recName) {
-        return { name: recName, title: recName };
-      }
-    }
-
-    const participants = thread.participants ?? [];
-    if (participants.length >= 2 && store.teams.length > 0) {
-      const participantIds = new Set(participants.map((p) => p.bot_id));
-      let bestTeam: Team | null = null;
-      let bestExact = false;
-      let bestSize = 0;
-
-      for (const team of store.teams) {
-        if (team.members.length < 2) continue;
-        if (!team.name.trim()) continue;
-        const allPresent = team.members.every((m) => participantIds.has(m.bot_id));
-        if (!allPresent) continue;
-
-        const isExact = team.members.length === participantIds.size;
-        const size = team.members.length;
-        if (
-          !bestTeam ||
-          (isExact && !bestExact) ||
-          (isExact === bestExact && size > bestSize)
-        ) {
-          bestTeam = team;
-          bestExact = isExact;
-          bestSize = size;
+          label = { name, title: members.join(', ') || name };
+        } else if (recName) {
+          label = { name: recName, title: recName };
         }
       }
 
-      if (bestTeam) {
-        const name = bestTeam.name.trim();
-        const members = bestTeam.members.map((m) => m.name).filter(Boolean);
-        return { name, title: members.join(', ') || name };
-      }
-    }
+      if (!label) {
+        const participants = thread.participants ?? [];
+        if (participants.length >= 2 && teams.length > 0) {
+          const participantIds = new Set(participants.map((p) => p.bot_id));
+          let bestTeam: Team | null = null;
+          let bestExact = false;
+          let bestSize = 0;
 
-    return null;
-  }
+          for (const team of teams) {
+            if (team.members.length < 2 || !team.name.trim()) continue;
+            if (!team.members.every((m) => participantIds.has(m.bot_id))) continue;
+            const isExact = team.members.length === participantIds.size;
+            const size = team.members.length;
+            if (
+              !bestTeam ||
+              (isExact && !bestExact) ||
+              (isExact === bestExact && size > bestSize)
+            ) {
+              bestTeam = team;
+              bestExact = isExact;
+              bestSize = size;
+            }
+          }
+
+          if (bestTeam) {
+            const name = bestTeam.name.trim();
+            const members = bestTeam.members.map((m) => m.name).filter(Boolean);
+            label = { name, title: members.join(', ') || name };
+          }
+        }
+      }
+      out.set(thread.id, label);
+    }
+    return out;
+  });
 
   function startRenameBot(bot: Bot) {
     botContextMenu = null;
@@ -668,7 +695,7 @@
       </div>
     </div>
 
-    {#if topLevelThreads.length === 0}
+    {#if activeThreads.length === 0 && archivedThreads.length === 0}
       <button class="empty-threads-btn" onclick={() => store.openCreateThread()}>
         <Hash size={13} />
         <span>Start your first thread</span>
@@ -682,7 +709,7 @@
         {@const tWorking = store.getThreadWorkingBots(thread.id)}
         {@const tBusy = store.isThreadStreaming(thread.id) || tWorking.length > 0}
         {@const tProject = getThreadProjectLabel(thread)}
-        {@const tTeam = getThreadTeamLabel(thread)}
+        {@const tTeam = threadTeamLabelById.get(thread.id) ?? null}
         {@const hasBotsOrTeam = Boolean(tTeam || tWorking.length > 0 || thread.participants.length > 0)}
         <div
           class="thread-row"
@@ -1295,7 +1322,7 @@
                 {#each antigravityGroups as group (group.name)}
                   <div class="pop-usage-group">
                     <div class="pop-usage-gname">{group.name}</div>
-                    {#each ['5h', 'weekly'] as const as win}
+                    {#each ['5h', 'weekly'] as const as win (win)}
                       {@const bucket = findQuotaBucket(group, win)}
                       {#if bucket}
                         {@const resetLabel = formatResetCountdown(bucket.reset_time)}
@@ -2712,6 +2739,7 @@
   }
 
   .avatar-col {
+    position: relative;
     flex-shrink: 0;
     display: flex;
     align-items: center;
@@ -3741,10 +3769,6 @@
   .is-working-preview {
     color: #f59e0b !important;
     font-weight: 500;
-  }
-
-  .avatar-col {
-    position: relative;
   }
 
   .bot-working-badge {

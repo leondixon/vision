@@ -13,7 +13,7 @@
   import { store } from '../stores/app.svelte';
   import { formatModelBadge } from '../models';
   import { stripAcpActivityMarkers } from '../markdown';
-  import type { AgentTaskItem, Bot } from '../types';
+  import type { AgentTaskItem } from '../types';
 
   let expandedTaskIds = $state<Record<string, boolean>>({});
 
@@ -38,35 +38,43 @@
       .some((wb) => wb.bot_id === botId);
   }
 
-  function botTasksForCard(botId: string): AgentTaskItem[] {
-    const tFilter = store.allAgentsThreadFilter;
-    const liveEntries: AgentTaskItem[] = [];
+  const threadById = $derived(new Map(store.threads.map((t) => [t.id, t])));
 
-    if (store.streamingBotIds[botId] && tFilter === 'all') {
-      liveEntries.push({
-        id: `live-dm:${botId}`,
-        bot_id: botId,
-        thread_id: '',
-        thread_slug: 'dm',
-        thread_title: 'Direct message',
-        status: 'in_progress',
-        title: 'Replying in direct chat',
-        summary: 'Generating response…',
-        detail: 'Actively running a 1-on-1 direct message turn.',
-        decision_id: null,
-        message_id: null,
-        created_at: new Date().toISOString()
-      });
+  const botCardData = $derived.by(() => {
+    const tFilter = store.allAgentsThreadFilter;
+    const order: Record<string, number> = {
+      in_progress: 0,
+      needs_input: 1,
+      failed: 2,
+      done: 3
+    };
+    const nowIso = new Date().toISOString();
+    const persistedByBot = new Map<string, AgentTaskItem[]>();
+    for (const t of store.globalAgentTasks) {
+      if (tFilter !== 'all' && t.thread_id !== tFilter) continue;
+      let list = persistedByBot.get(t.bot_id);
+      if (!list) {
+        list = [];
+        persistedByBot.set(t.bot_id, list);
+      }
+      list.push(t);
     }
 
+    const liveByBot = new Map<string, AgentTaskItem[]>();
     for (const [threadId, wbs] of Object.entries(store.threadWorkingBots)) {
       if (tFilter !== 'all' && threadId !== tFilter) continue;
-      const match = wbs?.find((wb) => wb.bot_id === botId);
-      if (match) {
-        const th = store.threads.find((t) => t.id === threadId);
-        liveEntries.push({
-          id: `live-thr:${threadId}:${botId}`,
-          bot_id: botId,
+      if (!wbs?.length) continue;
+      const th = threadById.get(threadId);
+      for (const match of wbs) {
+        if (!match.bot_id) continue;
+        let list = liveByBot.get(match.bot_id);
+        if (!list) {
+          list = [];
+          liveByBot.set(match.bot_id, list);
+        }
+        list.push({
+          id: `live-thr:${threadId}:${match.bot_id}`,
+          bot_id: match.bot_id,
           thread_id: threadId,
           thread_slug: th?.slug ?? 'thread',
           thread_title: th?.title ?? 'Thread',
@@ -76,36 +84,48 @@
           detail: match.activity || 'Actively running in this thread.',
           decision_id: null,
           message_id: null,
-          created_at: new Date().toISOString()
+          created_at: nowIso
         });
       }
     }
 
-    const persisted = store.globalAgentTasks.filter(
-      (t) =>
-        t.bot_id === botId &&
-        (tFilter === 'all' || t.thread_id === tFilter)
-    );
-
-    const order: Record<string, number> = {
-      in_progress: 0,
-      needs_input: 1,
-      failed: 2,
-      done: 3
-    };
-    const combined = [...liveEntries, ...persisted];
-    combined.sort((a, b) => (order[a.status] ?? 4) - (order[b.status] ?? 4));
-    return combined.slice(0, 8);
-  }
-
-  function botStatusKind(bot: Bot): 'working' | 'needs_input' | 'failed' | 'done' | 'idle' {
-    if (isBotWorkingHere(bot.id)) return 'working';
-    const list = botTasksForCard(bot.id);
-    if (list.some((t) => t.status === 'needs_input')) return 'needs_input';
-    if (list.some((t) => t.status === 'failed')) return 'failed';
-    if (list.some((t) => t.status === 'done')) return 'done';
-    return 'idle';
-  }
+    const out = new Map<
+      string,
+      { tasks: AgentTaskItem[]; status: 'working' | 'needs_input' | 'failed' | 'done' | 'idle' }
+    >();
+    for (const bot of visibleBots) {
+      const liveEntries: AgentTaskItem[] = [];
+      if (store.streamingBotIds[bot.id] && tFilter === 'all') {
+        liveEntries.push({
+          id: `live-dm:${bot.id}`,
+          bot_id: bot.id,
+          thread_id: '',
+          thread_slug: 'dm',
+          thread_title: 'Direct message',
+          status: 'in_progress',
+          title: 'Replying in direct chat',
+          summary: 'Generating response…',
+          detail: 'Actively running a 1-on-1 direct message turn.',
+          decision_id: null,
+          message_id: null,
+          created_at: nowIso
+        });
+      }
+      const thrLive = liveByBot.get(bot.id);
+      if (thrLive) liveEntries.push(...thrLive);
+      const persisted = persistedByBot.get(bot.id) ?? [];
+      const combined = [...liveEntries, ...persisted];
+      combined.sort((a, b) => (order[a.status] ?? 4) - (order[b.status] ?? 4));
+      const tasks = combined.slice(0, 8);
+      let status: 'working' | 'needs_input' | 'failed' | 'done' | 'idle' = 'idle';
+      if (isBotWorkingHere(bot.id)) status = 'working';
+      else if (tasks.some((t) => t.status === 'needs_input')) status = 'needs_input';
+      else if (tasks.some((t) => t.status === 'failed')) status = 'failed';
+      else if (tasks.some((t) => t.status === 'done')) status = 'done';
+      out.set(bot.id, { tasks, status });
+    }
+    return out;
+  });
 
   function toggleTaskExpand(id: string) {
     expandedTaskIds = { ...expandedTaskIds, [id]: !expandedTaskIds[id] };
@@ -197,8 +217,9 @@
     {:else}
     <div class="global-agents-grid" class:single={visibleBots.length === 1}>
       {#each visibleBots as bot (bot.id)}
-        {@const botTasks = botTasksForCard(bot.id)}
-        {@const statusKind = botStatusKind(bot)}
+        {@const cardData = botCardData.get(bot.id)}
+        {@const botTasks = cardData?.tasks ?? []}
+        {@const statusKind = cardData?.status ?? 'idle'}
         {@const badge = formatModelBadge(bot, store.settings, store.providerModels)}
         <div class="agent-global-card">
           <div class="agc-head">

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import {
     ArrowLeft,
     ArrowRight,
@@ -309,11 +310,17 @@
     return extracted;
   });
 
+  let scrollRaf: number | null = null;
+  onDestroy(() => {
+    if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
+  });
+
   $effect(() => {
     void replies.length;
     void streamingText;
-    if (scrollEl) {
-      requestAnimationFrame(() => {
+    if (scrollEl && scrollRaf === null) {
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = null;
         if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
       });
     }
@@ -590,7 +597,7 @@
       <div class="focus-suggestions-inner">
         <span class="ts-label">Suggested replies</span>
         <div class="ts-chips">
-          {#each suggestedChoices as choice}
+          {#each suggestedChoices as choice (choice)}
             <button
               type="button"
               class="choice-chip"

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import {
     Lock,
     ArrowUp,
@@ -42,6 +43,22 @@
   const swatch = $derived(getEffectiveSwatch(bot?.color || '#fc2c3e', store.settings.accent));
   const isThinking = $derived(bot !== null && store.thinkingBotId === bot.id);
   const isOnboarding = $derived(bot !== null && store.onboardingBotId === bot.id);
+  const messageById = $derived(new Map(store.messages.map((m) => [m.id, m])));
+
+  let scrollRaf: number | null = null;
+  function scheduleScrollToBottom() {
+    if (scrollRaf !== null) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = null;
+      if (scrollEl && isNearBottom) {
+        scrollEl.scrollTop = scrollEl.scrollHeight;
+      }
+    });
+  }
+
+  onDestroy(() => {
+    if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
+  });
 
   function handleScroll() {
     if (!scrollEl) return;
@@ -80,11 +97,7 @@
     void store.streamingText;
     void isThinking;
     if (scrollEl && isNearBottom && !store.highlightMessageId) {
-      requestAnimationFrame(() => {
-        if (scrollEl && isNearBottom) {
-          scrollEl.scrollTop = scrollEl.scrollHeight;
-        }
-      });
+      scheduleScrollToBottom();
     }
   });
 
@@ -140,7 +153,7 @@
 
   function findReplySource(replyId: string | null) {
     if (!replyId) return null;
-    return store.messages.find((m) => m.id === replyId) ?? null;
+    return messageById.get(replyId) ?? null;
   }
 
   function handleDragOver(e: DragEvent) {

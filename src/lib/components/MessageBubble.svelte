@@ -17,7 +17,6 @@
   import ArtifactCard from './ArtifactCard.svelte';
   import { renderMarkdown, handleMarkdownClickEvent } from '../markdown';
   import { resolveAttachmentUrl } from '../api';
-  import { getEffectiveSwatch } from '../colors';
   import { store } from '../stores/app.svelte';
   import type { Message } from '../types';
 
@@ -47,15 +46,24 @@
   const quickEmojis = ['👍', '👎', '❤️', '😂', '🎉'];
 
   const matchedBotProject = $derived.by(() => {
+    if (!feedbackOpen) return null;
     const bot = store.bots.find((b) => b.id === message.bot_id);
     const wd = bot?.working_dir?.trim().replace(/\/+$/, '');
     if (!wd) return null;
     return store.projects.find((p) => p.path.trim().replace(/\/+$/, '') === wd) ?? null;
   });
 
-  const swatch = $derived(getEffectiveSwatch(botColor, store.settings.accent));
   const isUser = $derived(message.role === 'user');
-  const html = $derived(renderMarkdown(message.content));
+  const html = $derived(message.content ? renderMarkdown(message.content) : '');
+
+  $effect(() => {
+    if (!menuPos) return;
+    const onWinClick = () => {
+      menuPos = null;
+    };
+    window.addEventListener('click', onWinClick);
+    return () => window.removeEventListener('click', onWinClick);
+  });
 
   const threadRefParticipants = $derived.by(() => {
     const ref = message.thread_ref;
@@ -172,8 +180,6 @@
   }
 </script>
 
-<svelte:window onclick={() => (menuPos = null)} />
-
 <div class="msg-row" class:is-user={isUser}>
   <div class="msg-col" class:is-user={isUser}>
     {#if replySource}
@@ -188,7 +194,7 @@
       <div class="interactive-card" class:dimmed={card.dismissed}>
         <div class="card-title">{card.question}</div>
         <div class="card-options">
-          {#each card.options as opt, idx}
+          {#each card.options as opt, idx (`${opt.letter}-${idx}`)}
             <button
               class="card-option"
               class:selected={card.answered_index === idx}
@@ -471,7 +477,7 @@
 
       {#if message.reactions.length > 0}
         <div class="reactions-bar" class:is-user={isUser}>
-          {#each message.reactions as r}
+          {#each message.reactions as r (r.emoji)}
             <button
               class="reaction-pill"
               onclick={() => store.toggleReaction(message.id, r.emoji)}
@@ -499,7 +505,7 @@
     onkeydown={(e) => e.key === 'Escape' && (menuPos = null)}
   >
     <div class="emoji-row">
-      {#each quickEmojis as em}
+      {#each quickEmojis as em (em)}
         <button
           class="emoji-btn"
           onclick={() => {

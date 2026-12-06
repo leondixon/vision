@@ -17,9 +17,17 @@
 
   const thread = $derived(store.activeThread);
   const knownBotNames = $derived(store.bots.map((b) => b.name));
-  const decisions = $derived(store.threadDecisions);
-  const openDecisions = $derived(decisions.filter((d) => d.status !== 'resolved'));
-  const resolvedDecisions = $derived(decisions.filter((d) => d.status === 'resolved'));
+  const decisionSplit = $derived.by(() => {
+    const open: ThreadDecision[] = [];
+    const resolved: ThreadDecision[] = [];
+    for (const d of store.threadDecisions) {
+      if (d.status === 'resolved') resolved.push(d);
+      else open.push(d);
+    }
+    return { open, resolved };
+  });
+  const openDecisions = $derived(decisionSplit.open);
+  const resolvedDecisions = $derived(decisionSplit.resolved);
   const stage = $derived(thread?.workflow?.stage ?? 'intake');
   const isStreaming = $derived(thread ? store.isThreadStreaming(thread.id) : false);
 
@@ -250,7 +258,7 @@
         </form>
       {/if}
 
-      {#if decisions.length === 0}
+      {#if store.threadDecisions.length === 0}
         <div class="dv-empty">
           <ListChecks size={26} />
           <h3>No decisions in this thread</h3>
@@ -553,6 +561,8 @@
   }
 
   .dv-resolve-input {
+    flex: 1;
+    min-width: 200px;
     border-radius: 999px;
     padding: 8px 14px;
   }
@@ -755,11 +765,6 @@
     gap: 8px;
     flex-wrap: wrap;
     margin-top: 2px;
-  }
-
-  .dv-resolve-input {
-    flex: 1;
-    min-width: 200px;
   }
 
   .dv-primary-btn,

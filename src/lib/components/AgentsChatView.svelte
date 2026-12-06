@@ -7,6 +7,8 @@
 
   const thread = $derived(store.activeThread);
   const participants = $derived(thread?.participants ?? []);
+  const botById = $derived(new Map(store.bots.map((b) => [b.id, b])));
+  const participantById = $derived(new Map(participants.map((p) => [p.bot_id, p])));
   const knownBotNames = $derived(store.bots.map((b) => b.name));
   const workingBots = $derived(thread ? store.getThreadWorkingBots(thread.id) : []);
 
@@ -32,9 +34,9 @@
 
   function resolveBot(botId: string | null | undefined, fallbackName = 'Agent') {
     if (!botId) return null;
-    const found = store.bots.find((b) => b.id === botId);
+    const found = botById.get(botId);
     if (found) return found;
-    const part = participants.find((p) => p.bot_id === botId);
+    const part = participantById.get(botId);
     if (part) {
       return {
         id: part.bot_id,
