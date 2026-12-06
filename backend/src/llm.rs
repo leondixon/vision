@@ -774,6 +774,7 @@ mod tests {
             working_dir: None,
             antigravity_model: None,
             computer_target: "local".into(),
+            rex_command: None,
         };
 
         // Inherits global antigravity_model even if legacy provider was set

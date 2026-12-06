@@ -9,6 +9,7 @@ mod macos;
 mod models;
 mod orchestrator;
 mod pr_guide;
+mod rex;
 mod routes;
 mod runs;
 mod scheduler;

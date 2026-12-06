@@ -88,6 +88,8 @@ pub struct Bot {
     pub antigravity_model: Option<String>,
     #[serde(default = "default_computer_target")]
     pub computer_target: String, // "local" | "cloud"
+    #[serde(default)]
+    pub rex_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -109,6 +111,8 @@ pub struct CreateBotReq {
     pub working_dir: Option<String>,
     #[serde(default)]
     pub antigravity_model: Option<String>,
+    #[serde(default)]
+    pub rex_command: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -138,6 +142,8 @@ pub struct UpdateBotReq {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub antigravity_model: Option<Option<String>>,
     pub computer_target: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub rex_command: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -447,6 +453,12 @@ pub struct AppSettings {
     pub gemini_api_key: String,
     #[serde(default = "default_gemini_teach_model")]
     pub gemini_teach_model: String,
+    #[serde(default)]
+    pub rex_cli_path: String,
+    #[serde(default)]
+    pub rex_server: String,
+    #[serde(default = "default_true")]
+    pub rex_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -483,6 +495,9 @@ impl Default for AppSettings {
             cloud_monthly_budget_usd: default_cloud_monthly_budget_usd(),
             gemini_api_key: String::new(),
             gemini_teach_model: default_gemini_teach_model(),
+            rex_cli_path: String::new(),
+            rex_server: String::new(),
+            rex_enabled: true,
         }
     }
 }
@@ -518,6 +533,9 @@ pub struct PatchSettingsReq {
     pub cloud_monthly_budget_usd: Option<f64>,
     pub gemini_api_key: Option<String>,
     pub gemini_teach_model: Option<String>,
+    pub rex_cli_path: Option<String>,
+    pub rex_server: Option<String>,
+    pub rex_enabled: Option<bool>,
 }
 
 // Integration DTOs
@@ -672,6 +690,8 @@ pub struct Thread {
     pub workflow: Option<ThreadWorkflow>,
     #[serde(default)]
     pub projects: Vec<Project>,
+    #[serde(default)]
+    pub rex_session_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1526,4 +1546,136 @@ pub struct WorkspaceFilesResponse {
     pub active_root: Option<String>,
     pub subpath: String,
     pub entries: Vec<WorkspaceFileEntry>,
+}
+
+// ============================================================================
+// Superlogical Rex DTOs
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RexStatusResponse {
+    pub available: bool,
+    pub cli_path: Option<String>,
+    pub version: Option<String>,
+    pub server_running: bool,
+    pub api_revision: Option<i64>,
+    pub session_count: i64,
+    pub tailscale_state: Option<String>,
+    pub server_target: Option<String>,
+    pub skill_status: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RexProgramStatus {
+    pub state: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub msg: Option<String>,
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub progress: Option<i64>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+impl Default for RexProgramStatus {
+    fn default() -> Self {
+        Self {
+            state: "idle".to_string(),
+            kind: None,
+            title: None,
+            msg: None,
+            app: None,
+            progress: None,
+            updated_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RexBlockInfo {
+    pub block_id: String,
+    pub label: String,
+    pub flavor: String,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub bot_name: Option<String>,
+    #[serde(default)]
+    pub status: RexProgramStatus,
+    #[serde(default)]
+    pub ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RexThreadState {
+    pub available: bool,
+    pub session_label: String,
+    pub session_id: Option<String>,
+    pub blocks: Vec<RexBlockInfo>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RexCaptureResponse {
+    pub session_label: String,
+    pub block_label: String,
+    pub format: String,
+    pub content: String,
+    pub status: RexProgramStatus,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RexSendReq {
+    pub target_label: String,
+    pub text: String,
+    #[serde(default = "default_true")]
+    pub press_enter: bool,
+    #[serde(default)]
+    pub from_bot_id: Option<String>,
+    #[serde(default)]
+    pub from_label: Option<String>,
+    #[serde(default = "default_true")]
+    pub record_in_thread: bool,
+    #[serde(default)]
+    pub wait_for_idle: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RexSendResponse {
+    pub ok: bool,
+    pub delivered: bool,
+    pub queued: bool,
+    pub message: Option<ThreadMessage>,
+    pub error: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RexSpawnBlockReq {
+    pub label: String,
+    pub command: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RexKeyReq {
+    pub key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RexSkillSetupResponse {
+    pub ok: bool,
+    pub output: String,
 }

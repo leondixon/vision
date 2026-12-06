@@ -1,0 +1,57 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -lt 2 ]; then
+  echo "Usage: clankers-rex-msg <target-label> <message>" >&2
+  exit 2
+fi
+
+TARGET_LABEL="$1"
+shift
+MESSAGE="$*"
+
+if [ -z "${CLANKERS_API_URL:-}" ] || [ -z "${CLANKERS_THREAD_ID:-}" ]; then
+  echo "Error: CLANKERS_API_URL and CLANKERS_THREAD_ID must be set in the environment." >&2
+  exit 1
+fi
+
+API_BASE="${CLANKERS_API_URL%/}"
+URL="${API_BASE}/api/threads/${CLANKERS_THREAD_ID}/rex/send"
+
+json_escape() {
+  printf '%s' "$1" | sed \
+    -e 's/\\/\\\\/g' \
+    -e 's/"/\\"/g' \
+    -e 's/	/\\t/g' | awk '
+    BEGIN { ORS = "" }
+    NR > 1 { printf "\\n" }
+    { gsub(/\r/, "\\r"); print }
+  '
+}
+
+ESC_TARGET="$(json_escape "$TARGET_LABEL")"
+ESC_TEXT="$(json_escape "$MESSAGE")"
+
+FROM_BOT_JSON="null"
+if [ -n "${CLANKERS_BOT_ID:-}" ]; then
+  FROM_BOT_JSON="\"$(json_escape "$CLANKERS_BOT_ID")\""
+fi
+
+FROM_LABEL_JSON="null"
+if [ -n "${CLANKERS_BOT_LABEL:-}" ]; then
+  FROM_LABEL_JSON="\"$(json_escape "$CLANKERS_BOT_LABEL")\""
+fi
+
+PAYLOAD="{\"target_label\":\"${ESC_TARGET}\",\"text\":\"${ESC_TEXT}\",\"press_enter\":true,\"from_bot_id\":${FROM_BOT_JSON},\"from_label\":${FROM_LABEL_JSON},\"record_in_thread\":true,\"wait_for_idle\":true}"
+
+if [ -n "${CLANKERS_AUTH_TOKEN:-}" ]; then
+  curl -fsS -X POST "$URL" \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer ${CLANKERS_AUTH_TOKEN}" \
+    -d "$PAYLOAD"
+else
+  curl -fsS -X POST "$URL" \
+    -H "Content-Type: application/json" \
+    -d "$PAYLOAD"
+fi
+printf '\n'
