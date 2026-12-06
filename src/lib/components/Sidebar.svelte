@@ -288,6 +288,48 @@
     return clean.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~');
   }
 
+  function getPathBasename(rawPath: string): string {
+    const clean = (rawPath || '').trim().replace(/[\\/]+$/, '');
+    if (!clean) {
+      return (rawPath || '').trim() ? '/' : '';
+    }
+    const parts = clean.split(/[\\/]/).filter(Boolean);
+    return parts[parts.length - 1] ?? clean;
+  }
+
+  function getThreadProjectLabel(
+    thread: Thread
+  ): { label: string; title: string; extraCount: number } | null {
+    const projects = thread.projects ?? [];
+    if (projects.length > 0) {
+      const primary = projects[0];
+      const label = primary.name?.trim() || getPathBasename(primary.path);
+      if (!label) return null;
+      const extraCount = projects.length - 1;
+      const title = projects
+        .map((p) => {
+          const pName = p.name?.trim() || getPathBasename(p.path);
+          const pPath = (p.path || '').trim();
+          return pPath ? `${pName}: ${pPath}` : pName;
+        })
+        .join('\n');
+      return { label, title, extraCount };
+    }
+
+    const workingDir = thread.acp_working_dir?.trim();
+    if (workingDir) {
+      const basename = getPathBasename(workingDir);
+      if (!basename) return null;
+      return {
+        label: basename,
+        title: workingDir,
+        extraCount: 0
+      };
+    }
+
+    return null;
+  }
+
   function startRenameBot(bot: Bot) {
     botContextMenu = null;
     renamingBotId = bot.id;
@@ -581,6 +623,7 @@
       {#each visibleThreads as thread (thread.id)}
         {@const tWorking = store.getThreadWorkingBots(thread.id)}
         {@const tBusy = store.isThreadStreaming(thread.id) || tWorking.length > 0}
+        {@const tProject = getThreadProjectLabel(thread)}
         <div
           class="thread-row"
           class:selected={store.activeView === 'thread' && !store.botSettingsOpen && store.activeThread?.id === thread.id}
@@ -590,7 +633,13 @@
           tabindex="0"
           onclick={() => store.selectThread(thread.id)}
           oncontextmenu={(e) => openThreadContext(e, thread)}
-          onkeydown={(e) => e.key === 'Enter' && store.selectThread(thread.id)}
+          onkeydown={(e) => {
+            if (renamingThreadId === thread.id) return;
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              store.selectThread(thread.id);
+            }
+          }}
         >
           <div class="thread-top">
             <span class="thread-hash"><Hash size={13} strokeWidth={2.2} /></span>
@@ -655,6 +704,26 @@
               {/if}
             </div>
           </div>
+
+          {#if tProject}
+            <div class="thread-project-row">
+              <span
+                class="thread-project-tag"
+                title={tProject.title}
+                aria-label={tProject.extraCount > 0
+                  ? `Project: ${tProject.label} and ${tProject.extraCount} more`
+                  : `Project: ${tProject.label}`}
+              >
+                <span class="thread-project-ico" aria-hidden="true">
+                  <Folder size={10.5} strokeWidth={2} />
+                </span>
+                <span class="thread-project-name">{tProject.label}</span>
+                {#if tProject.extraCount > 0}
+                  <span class="thread-project-extra">+{tProject.extraCount}</span>
+                {/if}
+              </span>
+            </div>
+          {/if}
 
           {#if tBusy || thread.last_message_preview || thread.title || (thread.side_thread_count ?? 0) > 0 || thread.participants.length > 0}
             <div class="thread-sub">
@@ -2379,6 +2448,67 @@
     align-items: center;
     gap: 5px;
     flex-shrink: 0;
+  }
+
+  .thread-project-row {
+    display: flex;
+    align-items: center;
+    padding-left: 33px;
+    margin-top: -1px;
+    min-width: 0;
+  }
+
+  .thread-project-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    min-width: 0;
+    padding: 1px 6px 1px 5px;
+    border-radius: 5px;
+    background: var(--sidebar-slot-bg);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 1.35;
+  }
+
+  .thread-row.selected .thread-project-tag {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: var(--border-medium);
+    color: var(--text-primary);
+  }
+
+  :global([data-theme='light']) .thread-row.selected .thread-project-tag {
+    background: rgba(0, 0, 0, 0.055);
+  }
+
+  .thread-project-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    opacity: 0.8;
+  }
+
+  .thread-project-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .thread-project-extra {
+    flex-shrink: 0;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .thread-row.selected .thread-project-extra {
+    color: var(--text-secondary);
   }
 
   .thread-sub {
