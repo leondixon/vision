@@ -10,6 +10,7 @@ mod pr_guide;
 mod routes;
 mod runs;
 mod scheduler;
+mod teach;
 
 use crate::db::Database;
 use crate::routes::{build_router, AppState};
