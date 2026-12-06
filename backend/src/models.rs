@@ -567,6 +567,22 @@ fn default_goal_version() -> u32 {
     1
 }
 
+fn default_workflow_task_status() -> String {
+    "pending".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorkflowTask {
+    pub id: String,
+    pub title: String,
+    #[serde(default = "default_workflow_task_status")]
+    pub status: String, // "pending" | "in_progress" | "done" | "needs_input" | "failed"
+    #[serde(default)]
+    pub owner_bot_id: Option<String>,
+    #[serde(default)]
+    pub owner_bot_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct ThreadWorkflow {
     pub stage: String, // "intake" | "grilling" | "spec_review" | "implementing" | "done"
@@ -612,6 +628,8 @@ pub struct ThreadWorkflow {
     pub technical_promoted_at: Option<String>,
     #[serde(default)]
     pub auto_thread_title: Option<String>,
+    #[serde(default)]
+    pub tasks: Vec<WorkflowTask>,
     #[serde(default)]
     pub updated_at: String,
 }

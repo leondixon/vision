@@ -1,7 +1,13 @@
 import { isTrivialStatusText, stripAcpActivityMarkers } from './markdown';
-import type { ThreadMessage, ThreadParticipant, WorkingBot } from './types';
+import type {
+  Bot,
+  ThreadMessage,
+  ThreadParticipant,
+  ThreadWorkflow,
+  WorkingBot
+} from './types';
 
-export type ThreadTaskStatus = 'in_progress' | 'needs_input' | 'done' | 'failed';
+export type ThreadTaskStatus = 'pending' | 'in_progress' | 'needs_input' | 'done' | 'failed';
 
 export interface ThreadTaskItem {
   id: string;
@@ -23,8 +29,9 @@ const DEFAULT_BOT_NAME = 'Agent';
 const STATUS_PRIORITY: Record<ThreadTaskStatus, number> = {
   in_progress: 0,
   needs_input: 1,
-  failed: 2,
-  done: 3
+  pending: 2,
+  failed: 3,
+  done: 4
 };
 
 function cleanText(raw: unknown): string {
@@ -75,11 +82,35 @@ function mapStatusUpdateStatus(rawStatus: unknown): ThreadTaskStatus {
   return 'done';
 }
 
+function mapWorkflowTaskStatus(rawStatus: unknown): ThreadTaskStatus {
+  const normalized = String(rawStatus ?? 'pending').trim().toLowerCase();
+  if (normalized === 'in_progress' || normalized === 'working' || normalized === 'active') {
+    return 'in_progress';
+  }
+  if (normalized === 'done' || normalized === 'completed' || normalized === 'complete') {
+    return 'done';
+  }
+  if (normalized === 'needs_input' || normalized === 'blocked' || normalized === 'waiting') {
+    return 'needs_input';
+  }
+  if (normalized === 'failed' || normalized === 'cancelled' || normalized === 'canceled') {
+    return 'failed';
+  }
+  return 'pending';
+}
+
 function getRequestId(msg: ThreadMessage): string {
   const metaReq =
     typeof msg.metadata?.request_id === 'string' ? msg.metadata.request_id.trim() : '';
   const msgReq = typeof msg.request_id === 'string' ? msg.request_id.trim() : '';
   return msgReq || metaReq;
+}
+
+interface BotLookupEntry {
+  id: string;
+  name: string;
+  shape: string;
+  color: string;
 }
 
 function resolveBotIdentity(
@@ -89,19 +120,19 @@ function resolveBotIdentity(
     botShape?: string | null;
     botColor?: string | null;
   },
-  participantById: Map<string, ThreadParticipant>,
-  participantByName: Map<string, ThreadParticipant>
+  botById: Map<string, BotLookupEntry>,
+  botByName: Map<string, BotLookupEntry>
 ): { botId: string; botName: string; botShape: string; botColor: string } {
   const rawId = candidate.botId?.trim() || '';
   const rawName = candidate.botName?.trim() || '';
-  const part =
-    (rawId ? participantById.get(rawId) : undefined) ??
-    (rawName ? participantByName.get(rawName.toLowerCase()) : undefined);
+  const found =
+    (rawId ? botById.get(rawId) : undefined) ??
+    (rawName ? botByName.get(rawName.toLowerCase()) : undefined);
 
-  const botId = rawId || part?.bot_id || rawName || 'agent';
-  const botName = rawName || part?.name || DEFAULT_BOT_NAME;
-  const botShape = candidate.botShape?.trim() || part?.shape || DEFAULT_BOT_SHAPE;
-  const botColor = candidate.botColor?.trim() || part?.color || DEFAULT_BOT_COLOR;
+  const botId = rawId || found?.id || rawName || 'agent';
+  const botName = rawName || found?.name || DEFAULT_BOT_NAME;
+  const botShape = candidate.botShape?.trim() || found?.shape || DEFAULT_BOT_SHAPE;
+  const botColor = candidate.botColor?.trim() || found?.color || DEFAULT_BOT_COLOR;
 
   return { botId, botName, botShape, botColor };
 }
@@ -109,6 +140,21 @@ function resolveBotIdentity(
 function toTimestampMs(iso: string): number {
   const ms = Date.parse(iso);
   return Number.isNaN(ms) ? 0 : ms;
+}
+
+function matchesBotOwner(
+  task: { botId: string; botName: string },
+  identity: { botId: string; botName: string }
+): boolean {
+  if (task.botId && identity.botId && task.botId === identity.botId) return true;
+  if (
+    task.botName &&
+    identity.botName &&
+    task.botName.trim().toLowerCase() === identity.botName.trim().toLowerCase()
+  ) {
+    return true;
+  }
+  return false;
 }
 
 interface InternalTaskItem extends ThreadTaskItem {
@@ -119,14 +165,144 @@ interface InternalTaskItem extends ThreadTaskItem {
 export function deriveThreadTasks(
   messages: ThreadMessage[],
   workingBots: WorkingBot[],
-  participants: ThreadParticipant[]
+  participants: ThreadParticipant[],
+  workflow?: ThreadWorkflow | null,
+  allBots: Bot[] = []
 ): ThreadTaskItem[] {
-  const participantById = new Map<string, ThreadParticipant>();
-  const participantByName = new Map<string, ThreadParticipant>();
-  for (const p of participants) {
-    if (p.bot_id) participantById.set(p.bot_id, p);
-    if (p.name) participantByName.set(p.name.trim().toLowerCase(), p);
+  const botById = new Map<string, BotLookupEntry>();
+  const botByName = new Map<string, BotLookupEntry>();
+  for (const b of allBots) {
+    const entry: BotLookupEntry = {
+      id: b.id,
+      name: b.name,
+      shape: b.shape,
+      color: b.color
+    };
+    if (b.id) botById.set(b.id, entry);
+    if (b.name) botByName.set(b.name.trim().toLowerCase(), entry);
   }
+  for (const p of participants) {
+    const entry: BotLookupEntry = {
+      id: p.bot_id,
+      name: p.name,
+      shape: p.shape,
+      color: p.color
+    };
+    if (p.bot_id) botById.set(p.bot_id, entry);
+    if (p.name) botByName.set(p.name.trim().toLowerCase(), entry);
+  }
+
+  // Primary path: High-level Goal tasks from workflow.tasks in exact logical plan order
+  const workflowTasks = workflow?.tasks ?? [];
+  if (workflowTasks.length > 0) {
+    const latestMsgIdByBotId = new Map<string, string>();
+    const latestMsgIdByBotName = new Map<string, string>();
+
+    for (const msg of messages) {
+      if (msg.sender_type !== 'bot') continue;
+      const meta = msg.metadata;
+      const toBotObj =
+        meta?.to_bot && typeof meta.to_bot === 'object'
+          ? (meta.to_bot as Record<string, any>)
+          : null;
+      const candidateBotId = String(
+        meta?.to_bot_id ?? toBotObj?.id ?? meta?.bot_id ?? msg.sender_bot_id ?? ''
+      ).trim();
+      const candidateBotName = String(
+        meta?.to_bot_name ?? toBotObj?.name ?? meta?.bot_name ?? msg.sender_name ?? ''
+      ).trim();
+
+      if (candidateBotId) {
+        latestMsgIdByBotId.set(candidateBotId, msg.id);
+      }
+      if (candidateBotName) {
+        latestMsgIdByBotName.set(candidateBotName.toLowerCase(), msg.id);
+      }
+    }
+
+    const baseCreatedAt = workflow?.updated_at ?? '';
+    const planItems: ThreadTaskItem[] = workflowTasks
+      .map((wt, idx) => {
+        const title = cleanSingleLine(wt.title);
+        if (!title) return null;
+        const identity = resolveBotIdentity(
+          {
+            botId: wt.owner_bot_id,
+            botName: wt.owner_bot_name
+          },
+          botById,
+          botByName
+        );
+        const linkedMessageId =
+          (identity.botId ? latestMsgIdByBotId.get(identity.botId) : undefined) ??
+          (identity.botName
+            ? latestMsgIdByBotName.get(identity.botName.trim().toLowerCase())
+            : undefined);
+
+        const item: ThreadTaskItem = {
+          id: wt.id?.trim() || `workflow-task-${idx + 1}`,
+          botId: identity.botId,
+          botName: identity.botName,
+          botShape: identity.botShape,
+          botColor: identity.botColor,
+          status: mapWorkflowTaskStatus(wt.status),
+          title,
+          detail: title,
+          messageId: linkedMessageId,
+          createdAt: baseCreatedAt
+        };
+        return item;
+      })
+      .filter((t): t is ThreadTaskItem => t !== null);
+
+    if (planItems.length > 0) {
+      const seenLiveKeys = new Set<string>();
+      for (const wb of workingBots) {
+        const identity = resolveBotIdentity(
+          {
+            botId: wb.bot_id ?? wb.id,
+            botName: wb.name,
+            botShape: wb.shape,
+            botColor: wb.color
+          },
+          botById,
+          botByName
+        );
+        const key = identity.botId
+          ? `id:${identity.botId}`
+          : `name:${identity.botName.toLowerCase()}`;
+        if (seenLiveKeys.has(key)) continue;
+        seenLiveKeys.add(key);
+
+        const activity = cleanSingleLine(wb.activity);
+        const existingInProgress = planItems.find(
+          (t) => t.status === 'in_progress' && matchesBotOwner(t, identity)
+        );
+        if (existingInProgress) {
+          if (activity && !isGenericTaskTitle(activity)) {
+            existingInProgress.detail = activity;
+          }
+          continue;
+        }
+
+        const firstPending = planItems.find(
+          (t) => t.status === 'pending' && matchesBotOwner(t, identity)
+        );
+        if (firstPending) {
+          firstPending.status = 'in_progress';
+          if (activity && !isGenericTaskTitle(activity)) {
+            firstPending.detail = activity;
+          }
+        }
+      }
+
+      return planItems;
+    }
+  }
+
+  // Fallback for legacy threads without workflow.tasks
+  const participantById = botById;
+  const participantByName = botByName;
 
   const items: InternalTaskItem[] = [];
   const handoffById = new Map<string, InternalTaskItem>();

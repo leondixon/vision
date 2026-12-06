@@ -17,16 +17,19 @@
   const needsInputCount = $derived(tasks.filter((t) => t.status === 'needs_input').length);
   const failedCount = $derived(tasks.filter((t) => t.status === 'failed').length);
   const doneCount = $derived(tasks.filter((t) => t.status === 'done').length);
+  const pendingCount = $derived(tasks.filter((t) => t.status === 'pending').length);
   const totalCount = $derived(tasks.length);
 
-  const hasActiveOrAttention = $derived(inProgressCount > 0 || needsInputCount > 0);
+  const hasActiveOrAttention = $derived(
+    inProgressCount > 0 || needsInputCount > 0 || pendingCount > 0
+  );
   const defaultExpanded = $derived(layout === 'rail' ? true : hasActiveOrAttention);
   const expanded = $derived(
     userExpandedOverride !== null ? userExpandedOverride : defaultExpanded
   );
 
   const overallState = $derived.by((): {
-    tone: 'moving' | 'needs_input' | 'failed' | 'done';
+    tone: 'moving' | 'needs_input' | 'failed' | 'done' | 'planned';
     label: string;
   } => {
     if (inProgressCount > 0) {
@@ -38,7 +41,10 @@
     if (failedCount > 0) {
       return { tone: 'failed', label: 'Failed' };
     }
-    return { tone: 'done', label: 'Done' };
+    if (totalCount > 0 && doneCount === totalCount) {
+      return { tone: 'done', label: 'Done' };
+    }
+    return { tone: 'planned', label: 'Planned' };
   });
 
   const donePct = $derived(totalCount > 0 ? Math.min(100, (doneCount / totalCount) * 100) : 0);
@@ -55,6 +61,8 @@
 
   function statusAriaPrefix(status: ThreadTaskStatus): string {
     switch (status) {
+      case 'pending':
+        return 'Planned';
       case 'in_progress':
         return 'In progress';
       case 'needs_input':
@@ -144,6 +152,8 @@
                 <span class="warn-badge">
                   <Clock size={12} strokeWidth={2.3} />
                 </span>
+              {:else if task.status === 'pending'}
+                <span class="pending-badge"></span>
               {:else}
                 <span class="fail-badge">
                   <XCircle size={12} strokeWidth={2.3} />
@@ -237,6 +247,11 @@
 
   .status-dot.is-done {
     background: #22c55e;
+  }
+
+  .status-dot.is-planned {
+    background: var(--text-muted);
+    opacity: 0.7;
   }
 
   @keyframes tasks-dot-pulse {
@@ -454,6 +469,16 @@
     justify-content: center;
   }
 
+  .pending-badge {
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    border: 1.5px solid var(--text-muted);
+    opacity: 0.65;
+    display: inline-block;
+    box-sizing: border-box;
+  }
+
   .task-text {
     flex: 1;
     min-width: 0;
@@ -482,6 +507,7 @@
     font-weight: 500;
   }
 
+  .task-row.is-pending .task-text,
   .task-row.is-done .task-text {
     color: var(--text-secondary);
     font-weight: 400;

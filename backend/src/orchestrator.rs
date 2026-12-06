@@ -1,5 +1,5 @@
-use crate::models::{Bot, Team, Thread, ThreadDecision, ThreadMessage};
-use serde::{Deserialize, Serialize};
+use crate::models::{Bot, Team, Thread, ThreadDecision, ThreadMessage, WorkflowTask};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -86,6 +86,60 @@ pub fn classify_decision_category(title: &str, summary: &str, explicit: Option<&
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GoalTaskDraft {
+    pub title: String,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for GoalTaskDraft {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum GoalTaskDraftInput {
+            Title(String),
+            Object {
+                title: String,
+                #[serde(default, alias = "owner_bot_name", alias = "assignee")]
+                owner: Option<String>,
+                #[serde(default)]
+                status: Option<String>,
+            },
+        }
+
+        match GoalTaskDraftInput::deserialize(deserializer)? {
+            GoalTaskDraftInput::Title(title) => Ok(GoalTaskDraft {
+                title,
+                owner: None,
+                status: None,
+            }),
+            GoalTaskDraftInput::Object {
+                title,
+                owner,
+                status,
+            } => Ok(GoalTaskDraft {
+                title,
+                owner,
+                status,
+            }),
+        }
+    }
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalAssessment {
     #[serde(default)]
@@ -108,6 +162,8 @@ pub struct GoalAssessment {
     pub recommended_agents: Vec<String>,
     #[serde(default)]
     pub grill_questions: Vec<ExtractedDecision>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub tasks: Vec<GoalTaskDraft>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -818,10 +874,411 @@ pub fn parse_goal_assessment(raw: &str) -> (String, Option<GoalAssessment>) {
         .map(|s| s.trim().trim_start_matches('@').to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    parsed.tasks = clean_goal_task_drafts(parsed.tasks);
     if parsed.goal.is_empty() {
         return (raw.trim().to_string(), None);
     }
     (remove_span(raw, start, end), Some(parsed))
+}
+
+fn clean_goal_task_drafts(raw_tasks: Vec<GoalTaskDraft>) -> Vec<GoalTaskDraft> {
+    raw_tasks
+        .into_iter()
+        .filter_map(|t| {
+            let title = strip_markdown_inline(t.title.trim())
+                .trim_matches(|c: char| matches!(c, '-' | '•' | '*' | ' '))
+                .trim()
+                .to_string();
+            if title.is_empty() {
+                return None;
+            }
+            let owner = t
+                .owner
+                .map(|o| o.trim().trim_start_matches('@').trim().to_string())
+                .filter(|o| !o.is_empty());
+            let status = t
+                .status
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            Some(GoalTaskDraft {
+                title: truncate_chars(&title, 120),
+                owner,
+                status,
+            })
+        })
+        .collect()
+}
+
+pub fn normalize_workflow_task_status(raw: Option<&str>) -> String {
+    match raw
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+        .unwrap_or("pending")
+    {
+        "in_progress" | "in-progress" | "in progress" | "working" | "active" | "started"
+        | "start" => "in_progress".to_string(),
+        "done" | "completed" | "complete" | "finished" => "done".to_string(),
+        "needs_input" | "needs-input" | "needs input" | "blocked" | "waiting" => {
+            "needs_input".to_string()
+        }
+        "failed" | "error" | "cancelled" | "canceled" => "failed".to_string(),
+        _ => "pending".to_string(),
+    }
+}
+
+fn resolve_task_owner(owner_hint: Option<&str>, bots: &[Bot]) -> (Option<String>, Option<String>) {
+    let Some(raw) = owner_hint
+        .map(|s| s.trim().trim_start_matches('@').trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return (None, None);
+    };
+
+    if let Some(bot_id) = resolve_bot_identifier(raw, bots) {
+        if let Some(bot) = bots.iter().find(|b| b.id == bot_id) {
+            return (Some(bot.id.clone()), Some(bot.name.clone()));
+        }
+    }
+
+    let lower = raw.to_ascii_lowercase();
+    if let Some(bot) = bots
+        .iter()
+        .find(|b| b.name.to_ascii_lowercase().contains(&lower))
+    {
+        return (Some(bot.id.clone()), Some(bot.name.clone()));
+    }
+
+    (None, Some(raw.to_string()))
+}
+
+fn find_chief_of_staff(bots: &[Bot]) -> Option<&Bot> {
+    bots.iter().find(|b| {
+        b.id == "bot-chief-of-staff"
+            || b.role == "chief_of_staff"
+            || b.name.to_ascii_lowercase().contains("chief")
+    })
+}
+
+fn next_workflow_task_id(existing: &[WorkflowTask]) -> String {
+    let mut n = existing.len() + 1;
+    loop {
+        let candidate = format!("task-{n}");
+        if !existing.iter().any(|t| t.id == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Converts `GoalAssessment.tasks` into ordered `WorkflowTask`s, resolving owner bots
+/// case-insensitively against `bots`. Falls back to synthesizing 3–4 clean high-level
+/// milestones tailored to the goal and `needs_grill` when the assessment omits `tasks`.
+pub fn build_workflow_tasks_from_assessment(
+    assessment: &GoalAssessment,
+    bots: &[Bot],
+) -> Vec<WorkflowTask> {
+    let mut out: Vec<WorkflowTask> = Vec::new();
+    let mut seen_titles: HashSet<String> = HashSet::new();
+
+    for draft in clean_goal_task_drafts(assessment.tasks.clone()) {
+        if out.len() >= 8 {
+            break;
+        }
+        let norm = draft.title.to_ascii_lowercase();
+        if !seen_titles.insert(norm) {
+            continue;
+        }
+        let (owner_bot_id, owner_bot_name) = resolve_task_owner(draft.owner.as_deref(), bots);
+        let status = normalize_workflow_task_status(draft.status.as_deref());
+        let id = next_workflow_task_id(&out);
+        out.push(WorkflowTask {
+            id,
+            title: draft.title,
+            status,
+            owner_bot_id,
+            owner_bot_name,
+        });
+    }
+
+    if !out.is_empty() {
+        return out;
+    }
+
+    let short_goal = derive_thread_title_from_goal(
+        assessment.thread_title.as_deref(),
+        &assessment.goal,
+    )
+    .unwrap_or_else(|| {
+        let fallback = strip_markdown_inline(assessment.goal.trim());
+        if fallback.is_empty() {
+            "the goal".to_string()
+        } else {
+            truncate_chars(&fallback, 48)
+        }
+    });
+
+    let chief = find_chief_of_staff(bots);
+    let tech_lead = match_tech_lead(bots);
+    let builder = match_builder(bots);
+    let qa = match_qa_reviewer(bots);
+
+    let owner_tuple = |preferred: Option<&Bot>, fallback: Option<&Bot>, default_name: &str| {
+        if let Some(b) = preferred.or(fallback) {
+            (Some(b.id.clone()), Some(b.name.clone()))
+        } else {
+            (None, Some(default_name.to_string()))
+        }
+    };
+
+    let needs_grill = is_complex_assessment(assessment);
+    let drafts: Vec<(String, (Option<String>, Option<String>))> = if needs_grill {
+        vec![
+            (
+                "Clarify key decisions & lock spec".to_string(),
+                owner_tuple(chief, tech_lead, "Chief of Staff"),
+            ),
+            (
+                "Plan architecture & implementation steps".to_string(),
+                owner_tuple(tech_lead, chief, "Tech Lead"),
+            ),
+            (
+                format!("Implement {short_goal}"),
+                owner_tuple(builder, tech_lead, "Builder"),
+            ),
+            (
+                "Review & verify changes".to_string(),
+                owner_tuple(qa, tech_lead, "QA Reviewer"),
+            ),
+        ]
+    } else {
+        vec![
+            (
+                format!("Plan approach for {short_goal}"),
+                owner_tuple(tech_lead, chief, "Tech Lead"),
+            ),
+            (
+                format!("Implement {short_goal}"),
+                owner_tuple(builder, tech_lead, "Builder"),
+            ),
+            (
+                "Verify & review outcome".to_string(),
+                owner_tuple(qa, tech_lead, "QA Reviewer"),
+            ),
+        ]
+    };
+
+    for (title, (owner_bot_id, owner_bot_name)) in drafts {
+        let id = next_workflow_task_id(&out);
+        out.push(WorkflowTask {
+            id,
+            title,
+            status: "pending".to_string(),
+            owner_bot_id,
+            owner_bot_name,
+        });
+    }
+
+    out
+}
+
+/// Extracts an optional fenced ```task-updates ... ``` JSON block from a bot response,
+/// returning `(cleaned_prose, Option<Vec<GoalTaskDraft>>)`.
+pub fn parse_task_updates(raw: &str) -> (String, Option<Vec<GoalTaskDraft>>) {
+    let Some((start, end, body)) = extract_fenced_block_ci(raw, b"```task-updates", false) else {
+        return (raw.trim().to_string(), None);
+    };
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum TaskUpdatesPayload {
+        List(Vec<GoalTaskDraft>),
+        Wrapped { tasks: Vec<GoalTaskDraft> },
+    }
+
+    let Ok(parsed) = serde_json::from_str::<TaskUpdatesPayload>(body) else {
+        return (raw.trim().to_string(), None);
+    };
+
+    let items = match parsed {
+        TaskUpdatesPayload::List(v) => v,
+        TaskUpdatesPayload::Wrapped { tasks } => tasks,
+    };
+    let cleaned = clean_goal_task_drafts(items);
+    let prose = remove_span(raw, start, end);
+    if cleaned.is_empty() {
+        (prose, None)
+    } else {
+        (prose, Some(cleaned))
+    }
+}
+
+/// Applies task updates by matching existing tasks (case-insensitive exact or substring title),
+/// updating their status/owner, or appending new high-level tasks when unmatched.
+pub fn apply_task_updates(
+    tasks: &mut Vec<WorkflowTask>,
+    updates: &[GoalTaskDraft],
+    bots: &[Bot],
+) {
+    for update in clean_goal_task_drafts(updates.to_vec()) {
+        let ul = update.title.to_ascii_lowercase();
+        let matched_idx = tasks
+            .iter()
+            .position(|t| t.title.eq_ignore_ascii_case(&update.title))
+            .or_else(|| {
+                if ul.chars().count() < 4 {
+                    return None;
+                }
+                tasks.iter().position(|t| {
+                    let tl = t.title.to_ascii_lowercase();
+                    tl.chars().count() >= 4 && (tl.contains(&ul) || ul.contains(&tl))
+                })
+            });
+
+        let resolved_owner = update
+            .owner
+            .as_deref()
+            .map(|o| resolve_task_owner(Some(o), bots));
+        let normalized_status = update
+            .status
+            .as_deref()
+            .map(|s| normalize_workflow_task_status(Some(s)));
+
+        if let Some(idx) = matched_idx {
+            if let Some(status) = normalized_status {
+                tasks[idx].status = status;
+            }
+            if let Some((owner_id, owner_name)) = resolved_owner {
+                if owner_id.is_some() || owner_name.is_some() {
+                    tasks[idx].owner_bot_id = owner_id;
+                    tasks[idx].owner_bot_name = owner_name;
+                }
+            }
+        } else if tasks.len() < 12 {
+            let (owner_bot_id, owner_bot_name) = resolved_owner.unwrap_or((None, None));
+            let id = next_workflow_task_id(tasks);
+            tasks.push(WorkflowTask {
+                id,
+                title: update.title,
+                status: normalized_status.unwrap_or_else(|| "pending".to_string()),
+                owner_bot_id,
+                owner_bot_name,
+            });
+        }
+    }
+}
+
+fn task_owned_by_bot(task: &WorkflowTask, bot: &Bot) -> bool {
+    if let Some(ref oid) = task.owner_bot_id {
+        if oid == &bot.id {
+            return true;
+        }
+    }
+    if let Some(ref oname) = task.owner_bot_name {
+        if oname.trim().eq_ignore_ascii_case(&bot.name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_decision_or_spec_task(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    let is_impl_or_verify = lower.contains("implement")
+        || lower.contains("build")
+        || lower.contains("verify")
+        || lower.contains("test")
+        || lower.contains("qa");
+    if is_impl_or_verify {
+        return false;
+    }
+    lower.contains("clarify")
+        || lower.contains("decision")
+        || lower.contains("grill")
+        || lower.contains("spec")
+        || lower.contains("requirements")
+}
+
+/// Automatically advances high-level workflow task statuses as workflow stages and bot turns progress.
+pub fn advance_workflow_tasks_for_turn(
+    tasks: &mut [WorkflowTask],
+    bot: &Bot,
+    stage: &str,
+    turn_status: &str,
+) {
+    if tasks.is_empty() {
+        return;
+    }
+
+    if stage == "done" {
+        for t in tasks.iter_mut() {
+            if t.status != "failed" {
+                t.status = "done".to_string();
+            }
+        }
+        return;
+    }
+
+    if stage == "spec_review" || stage == "implementing" {
+        for t in tasks.iter_mut() {
+            if matches!(t.status.as_str(), "pending" | "in_progress" | "needs_input")
+                && is_decision_or_spec_task(&t.title)
+            {
+                t.status = "done".to_string();
+            }
+        }
+    }
+
+    let owns_any = tasks.iter().any(|t| task_owned_by_bot(t, bot));
+
+    match turn_status {
+        "start" => {
+            if owns_any {
+                let already_in_progress = tasks
+                    .iter()
+                    .any(|t| t.status == "in_progress" && task_owned_by_bot(t, bot));
+                if !already_in_progress {
+                    if let Some(t) = tasks
+                        .iter_mut()
+                        .find(|t| t.status == "pending" && task_owned_by_bot(t, bot))
+                    {
+                        t.status = "in_progress".to_string();
+                    }
+                }
+            } else if let Some(t) = tasks.iter_mut().find(|t| {
+                t.status == "pending"
+                    && t.owner_bot_id.is_none()
+                    && t.owner_bot_name.is_none()
+            }) {
+                t.status = "in_progress".to_string();
+            } else if !tasks.iter().any(|t| t.status == "in_progress") {
+                if let Some(t) = tasks.iter_mut().find(|t| t.status == "pending") {
+                    t.status = "in_progress".to_string();
+                }
+            }
+        }
+        "completed" | "blocked" | "failed" => {
+            let next_status = match turn_status {
+                "blocked" => "needs_input",
+                "failed" => "failed",
+                _ => "done",
+            };
+            if let Some(t) = tasks
+                .iter_mut()
+                .find(|t| t.status == "in_progress" && task_owned_by_bot(t, bot))
+            {
+                t.status = next_status.to_string();
+            } else if !owns_any {
+                if let Some(t) = tasks.iter_mut().find(|t| {
+                    t.status == "in_progress"
+                        && t.owner_bot_id.is_none()
+                        && t.owner_bot_name.is_none()
+                }) {
+                    t.status = next_status.to_string();
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Extracts a fenced ```spec-draft ... ``` markdown block from a lead bot response.
@@ -1016,11 +1473,12 @@ pub fn should_promote_subchat_outcome(
     false
 }
 
-/// Strips both ```goal-assessment and ```spec-draft blocks so raw workflow JSON/fences never leak.
+/// Strips ```goal-assessment, ```spec-draft, and ```task-updates blocks so raw workflow JSON/fences never leak.
 pub fn strip_workflow_blocks(raw: &str) -> String {
     let (s1, _) = parse_goal_assessment(raw);
     let (s2, _) = parse_spec_draft(&s1);
-    s2
+    let (s3, _) = parse_task_updates(&s2);
+    s3
 }
 
 /// Builds stage-aware instructions for the Prompt -> Goal -> Grill -> Spec Review -> Implement flow.
@@ -1131,11 +1589,19 @@ pub fn build_workflow_prompt_context(
                         ));
                     }
                 }
+                if !wf.tasks.is_empty() {
+                    buf.push_str("\nCurrent Goal Tasks:\n");
+                    for t in &wf.tasks {
+                        let owner = t.owner_bot_name.as_deref().unwrap_or("Unassigned");
+                        buf.push_str(&format!("- [{}] {} ({})\n", t.status, t.title, owner));
+                    }
+                }
                 buf.push_str(
                     "\nExecute the plan with clear role hierarchy and verify all changes:\n\
                      - If `@Tech Lead` and `@Builder` are in the thread: `@Tech Lead` investigates read-only, writes concrete step-by-step instructions naming exact files/symbols and verification commands, and hands off to `@Builder` (never tag `@Builder` alongside `@Tech Lead` before a plan exists). `@Builder` executes `@Tech Lead`'s plan, runs builds/tests, and hands back to `@Tech Lead` when done or stuck. `@Tech Lead` reviews `@Builder`'s work and either sends fixes back to `@Builder`, hands to `@QA Reviewer`, or hands to `@Chief of Staff` (or summarizes directly if Chief of Staff is absent) once complete.\n\
                      - **Atomic Git Commits**: When working in a git repository, break changes into **very atomic commits** (one small, focused logical change per commit) so Guide can isolate important behavior changes in a file from mechanical or supporting edits. Keep core behavior/feature/fix/API/security edits in separate commits from supporting edits (refactors, renames, formatting/styling, imports/boilerplate, tests, docs), especially when both touch the same file. Use clear conventional-style subjects (`feat:`, `fix:`, `security:`, `perf:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`). `@Tech Lead` structures planned steps along atomic commit boundaries; `@Builder` stages and commits each verified logical unit cleanly (`git add <paths> && git commit -m \"...\"`) instead of leaving changes uncommitted or bundled in one commit. Never push to a remote unless explicitly asked.\n\
                      - Non-overlapping research or QA tracks can be tagged in parallel when they do not depend on unbuilt edits.\n\
+                     - Optional task progress updates: when refining the high-level plan or completing a milestone, you may append a lightweight fenced ```task-updates JSON array (stripped from visible prose) like `[{\"title\": \"Short milestone\", \"status\": \"in_progress | done | needs_input | failed\", \"owner\": \"Builder\"}]`.\n\
                      - When all work is verified and complete, present a short, user-facing final summary of ONLY what functionality was added, changed, or fixed in plain language without tagging more teammates—omit file paths, commit hashes, symbol names, diff stats, and test logs because Guide already covers file-level technicals. Only raise a `### Open Decisions` card if genuinely blocked on a user decision (prefix with `[Product]`, `[Technical]`, or `[Refines Goal: <section>]` / `[Refines Product: <section>]` / `[Refines Technical: <section>]` when refining a specific section).",
                 );
                 sections.push(buf);
@@ -1159,11 +1625,15 @@ pub fn build_workflow_prompt_context(
                    \"rationale\": \"Why this difficulty/risk and team recommendation fits\",\n  \
                    \"recommended_team\": \"Exact Team Name or null\",\n  \
                    \"recommended_agents\": [\"Builder\", \"QA Reviewer\"],\n  \
+                   \"tasks\": [\n    \
+                     {\"title\": \"Short high-level milestone\", \"owner\": \"Tech Lead\"}\n  \
+                   ],\n  \
                    \"grill_questions\": [\n    \
                      {\"title\": \"Product or hard-to-reverse choice\", \"summary\": \"Options & trade-offs to decide before coding\", \"category\": \"product | technical\"}\n  \
                    ]\n\
                  }\n\
                  ```\n\
+                 - Include 3-6 concise outcome-level `tasks` in execution order explaining how to achieve the goal, each with a short `\"title\"` and `\"owner\"` (e.g. `\"Chief of Staff\"`, `\"Tech Lead\"`, `\"Builder\"`, `\"QA Reviewer\"`, or another available agent).\n\
                  - Tag each `grill_questions` item with `\"category\": \"product\"` (user-facing behavior, scope, UX) or `\"category\": \"technical\"` (architecture, APIs, persistence, performance). If a question refines only a specific section of an earlier layer, also include `\"refines_layer\": \"goal\" | \"product\" | \"technical\"`, `\"refines_section\": \"Short section name\"`, and `\"proposed_change\": \"Concise delta\"`.\n\
                  - For simple + low-risk goals (including Quick Tasks): set `\"needs_grill\": false`, `\"grill_questions\": []`, and hand off engineering work **only to `@Tech Lead`** first (do NOT tag `@Builder` in the same turn—Tech Lead inspects read-only, writes the plan, and guides `@Builder`). You may optionally tag `@Researcher` alongside `@Tech Lead` for independent read-only context.\n\
                  - For moderate/complex or medium/high-risk tasks with meaningful product or hard-to-reverse technical choices: set `\"needs_grill\": true`, include 2-5 crisp `grill_questions`, and do NOT start implementing yet.\n\
@@ -3503,5 +3973,261 @@ CREATE TABLE roles (id TEXT PRIMARY KEY);
         let (_, parsed_legacy) = parse_goal_assessment(without_title);
         let legacy = parsed_legacy.expect("should parse legacy goal assessment without thread_title");
         assert_eq!(legacy.thread_title, None);
+        assert!(legacy.tasks.is_empty());
+    }
+
+    #[test]
+    fn test_parse_goal_assessment_tasks_object_and_string_formats() {
+        let object_raw = r#"Plan is ready.
+```goal-assessment
+{
+  "thread_title": "Focus Timer",
+  "goal": "Build a 25:00 focus timer widget",
+  "difficulty": "simple",
+  "risk": "low",
+  "needs_grill": false,
+  "tasks": [
+    {"title": "Design timer state machine", "owner": "tech lead"},
+    {"title": "Implement countdown UI", "owner": "@Builder", "status": "in_progress"},
+    {"title": "Verify edge cases", "owner": "QA Reviewer"}
+  ]
+}
+```"#;
+        let (prose, parsed) = parse_goal_assessment(object_raw);
+        assert_eq!(prose, "Plan is ready.");
+        let assessment = parsed.expect("should parse object tasks");
+        assert_eq!(assessment.tasks.len(), 3);
+        assert_eq!(assessment.tasks[0].title, "Design timer state machine");
+        assert_eq!(assessment.tasks[0].owner.as_deref(), Some("tech lead"));
+        assert_eq!(assessment.tasks[1].owner.as_deref(), Some("Builder"));
+        assert_eq!(assessment.tasks[1].status.as_deref(), Some("in_progress"));
+
+        let bots = sample_bots();
+        let wf_tasks = build_workflow_tasks_from_assessment(&assessment, &bots);
+        assert_eq!(wf_tasks.len(), 3);
+        assert_eq!(wf_tasks[0].id, "task-1");
+        assert_eq!(wf_tasks[0].status, "pending");
+        assert_eq!(wf_tasks[0].owner_bot_id.as_deref(), Some("bot-tech-lead"));
+        assert_eq!(wf_tasks[0].owner_bot_name.as_deref(), Some("Tech Lead"));
+        assert_eq!(wf_tasks[1].status, "in_progress");
+        assert_eq!(wf_tasks[1].owner_bot_id.as_deref(), Some("bot-builder"));
+        assert_eq!(wf_tasks[2].owner_bot_id.as_deref(), Some("bot-qa-reviewer"));
+
+        // Plain string array format
+        let string_raw = r#"```goal-assessment
+{
+  "goal": "Add CSV export",
+  "difficulty": "simple",
+  "risk": "low",
+  "needs_grill": false,
+  "tasks": ["Define CSV schema", "Build exporter endpoint", "Add unit tests"]
+}
+```"#;
+        let (_, str_parsed) = parse_goal_assessment(string_raw);
+        let str_assessment = str_parsed.expect("should parse plain string tasks");
+        assert_eq!(str_assessment.tasks.len(), 3);
+        assert_eq!(str_assessment.tasks[0].title, "Define CSV schema");
+        assert_eq!(str_assessment.tasks[0].owner, None);
+        let str_wf_tasks = build_workflow_tasks_from_assessment(&str_assessment, &bots);
+        assert_eq!(str_wf_tasks.len(), 3);
+        assert!(str_wf_tasks.iter().all(|t| t.status == "pending"));
+    }
+
+    #[test]
+    fn test_build_workflow_tasks_fallback_synthesis() {
+        let bots = sample_bots();
+
+        let complex = GoalAssessment {
+            thread_title: Some("Multi-Tenant RBAC".into()),
+            goal: "Add multi-tenant RBAC across threads".into(),
+            context_summary: String::new(),
+            difficulty: "complex".into(),
+            risk: "high".into(),
+            needs_grill: true,
+            rationale: String::new(),
+            recommended_team: None,
+            recommended_agents: vec![],
+            grill_questions: vec![],
+            tasks: vec![],
+        };
+        let complex_tasks = build_workflow_tasks_from_assessment(&complex, &bots);
+        assert_eq!(complex_tasks.len(), 4);
+        assert_eq!(complex_tasks[0].title, "Clarify key decisions & lock spec");
+        assert_eq!(
+            complex_tasks[0].owner_bot_id.as_deref(),
+            Some("bot-chief-of-staff")
+        );
+        assert_eq!(
+            complex_tasks[1].title,
+            "Plan architecture & implementation steps"
+        );
+        assert_eq!(
+            complex_tasks[1].owner_bot_id.as_deref(),
+            Some("bot-tech-lead")
+        );
+        assert_eq!(complex_tasks[2].title, "Implement Multi-Tenant RBAC");
+        assert_eq!(
+            complex_tasks[2].owner_bot_id.as_deref(),
+            Some("bot-builder")
+        );
+        assert_eq!(complex_tasks[3].title, "Review & verify changes");
+        assert_eq!(
+            complex_tasks[3].owner_bot_id.as_deref(),
+            Some("bot-qa-reviewer")
+        );
+
+        let simple = GoalAssessment {
+            thread_title: Some("Focus Timer".into()),
+            goal: "Build a focus timer".into(),
+            context_summary: String::new(),
+            difficulty: "simple".into(),
+            risk: "low".into(),
+            needs_grill: false,
+            rationale: String::new(),
+            recommended_team: None,
+            recommended_agents: vec![],
+            grill_questions: vec![],
+            tasks: vec![],
+        };
+        let simple_tasks = build_workflow_tasks_from_assessment(&simple, &bots);
+        assert_eq!(simple_tasks.len(), 3);
+        assert_eq!(simple_tasks[0].title, "Plan approach for Focus Timer");
+        assert_eq!(simple_tasks[1].title, "Implement Focus Timer");
+        assert_eq!(simple_tasks[2].title, "Verify & review outcome");
+        assert!(simple_tasks.iter().all(|t| t.status == "pending"));
+    }
+
+    #[test]
+    fn test_parse_and_apply_task_updates() {
+        let bots = sample_bots();
+        let raw = r#"Finished designing the API contract.
+
+```task-updates
+[
+  {"title": "Plan approach", "status": "completed"},
+  {"title": "Implement Focus Timer", "status": "working", "owner": "Builder"},
+  {"title": "Add keyboard shortcuts", "owner": "Builder"}
+]
+```
+
+Handing off to @Builder."#;
+
+        let (prose, updates) = parse_task_updates(raw);
+        assert_eq!(
+            prose,
+            "Finished designing the API contract.\n\nHanding off to @Builder."
+        );
+        let updates = updates.expect("should parse task-updates block");
+        assert_eq!(updates.len(), 3);
+
+        let mut tasks = vec![
+            WorkflowTask {
+                id: "task-1".into(),
+                title: "Plan approach for Focus Timer".into(),
+                status: "in_progress".into(),
+                owner_bot_id: Some("bot-tech-lead".into()),
+                owner_bot_name: Some("Tech Lead".into()),
+            },
+            WorkflowTask {
+                id: "task-2".into(),
+                title: "Implement Focus Timer".into(),
+                status: "pending".into(),
+                owner_bot_id: None,
+                owner_bot_name: None,
+            },
+        ];
+
+        apply_task_updates(&mut tasks, &updates, &bots);
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].status, "done");
+        assert_eq!(tasks[1].status, "in_progress");
+        assert_eq!(tasks[1].owner_bot_id.as_deref(), Some("bot-builder"));
+        assert_eq!(tasks[1].owner_bot_name.as_deref(), Some("Builder"));
+        assert_eq!(tasks[2].id, "task-3");
+        assert_eq!(tasks[2].title, "Add keyboard shortcuts");
+        assert_eq!(tasks[2].status, "pending");
+        assert_eq!(tasks[2].owner_bot_id.as_deref(), Some("bot-builder"));
+
+        // strip_workflow_blocks also strips task-updates
+        let stripped = strip_workflow_blocks(raw);
+        assert!(!stripped.contains("task-updates"));
+        assert!(stripped.contains("Handing off to @Builder."));
+    }
+
+    #[test]
+    fn test_advance_workflow_tasks_for_turn_lifecycle() {
+        let bots = sample_bots();
+        let lead = bots.iter().find(|b| b.id == "bot-tech-lead").unwrap();
+        let builder = bots.iter().find(|b| b.id == "bot-builder").unwrap();
+        let qa = bots.iter().find(|b| b.id == "bot-qa-reviewer").unwrap();
+        let researcher = bots.iter().find(|b| b.id == "bot-researcher").unwrap();
+
+        let mut tasks = vec![
+            WorkflowTask {
+                id: "task-1".into(),
+                title: "Clarify key decisions & lock spec".into(),
+                status: "pending".into(),
+                owner_bot_id: Some("bot-chief-of-staff".into()),
+                owner_bot_name: Some("Chief of Staff".into()),
+            },
+            WorkflowTask {
+                id: "task-2".into(),
+                title: "Plan architecture & implementation steps".into(),
+                status: "pending".into(),
+                owner_bot_id: Some("bot-tech-lead".into()),
+                owner_bot_name: Some("Tech Lead".into()),
+            },
+            WorkflowTask {
+                id: "task-3".into(),
+                title: "Implement Focus Timer".into(),
+                status: "pending".into(),
+                owner_bot_id: Some("bot-builder".into()),
+                owner_bot_name: Some("Builder".into()),
+            },
+            WorkflowTask {
+                id: "task-4".into(),
+                title: "Review & verify changes".into(),
+                status: "pending".into(),
+                owner_bot_id: Some("bot-qa-reviewer".into()),
+                owner_bot_name: Some("QA Reviewer".into()),
+            },
+        ];
+
+        // Entering spec_review marks decision/spec task done and starts Tech Lead's planning task
+        advance_workflow_tasks_for_turn(&mut tasks, lead, "spec_review", "start");
+        assert_eq!(tasks[0].status, "done");
+        assert_eq!(tasks[1].status, "in_progress");
+        assert_eq!(tasks[2].status, "pending");
+
+        // Tech Lead completes turn -> task-2 done
+        advance_workflow_tasks_for_turn(&mut tasks, lead, "implementing", "completed");
+        assert_eq!(tasks[1].status, "done");
+
+        // Builder starts -> task-3 in_progress; blocked -> needs_input
+        advance_workflow_tasks_for_turn(&mut tasks, builder, "implementing", "start");
+        assert_eq!(tasks[2].status, "in_progress");
+        advance_workflow_tasks_for_turn(&mut tasks, builder, "implementing", "blocked");
+        assert_eq!(tasks[2].status, "needs_input");
+
+        // Generic pending task when bot has no owned task
+        let mut generic_tasks = vec![WorkflowTask {
+            id: "task-1".into(),
+            title: "Investigate benchmark results".into(),
+            status: "pending".into(),
+            owner_bot_id: None,
+            owner_bot_name: None,
+        }];
+        advance_workflow_tasks_for_turn(&mut generic_tasks, researcher, "implementing", "start");
+        assert_eq!(generic_tasks[0].status, "in_progress");
+        advance_workflow_tasks_for_turn(&mut generic_tasks, researcher, "implementing", "completed");
+        assert_eq!(generic_tasks[0].status, "done");
+
+        // Stage done marks remaining non-failed tasks done while preserving failed
+        tasks[2].status = "failed".into();
+        advance_workflow_tasks_for_turn(&mut tasks, qa, "done", "completed");
+        assert_eq!(tasks[0].status, "done");
+        assert_eq!(tasks[1].status, "done");
+        assert_eq!(tasks[2].status, "failed");
+        assert_eq!(tasks[3].status, "done");
     }
 }

@@ -2402,11 +2402,43 @@ async fn draft_thread_spec_stream(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let target_ids = technical_lead_target_for_thread(&state.db, &thread);
-    let (run_rx, initial_events) = state
+    let mut workflow_tasks_changed = false;
+    if let Some(mut wf) = thread.workflow.clone() {
+        if !wf.tasks.is_empty() {
+            let all_bots = state.db.list_bots().unwrap_or_default();
+            if let Some(lead_bot) = target_ids
+                .first()
+                .and_then(|tid| all_bots.iter().find(|b| &b.id == tid))
+                .or_else(|| all_bots.first())
+            {
+                let prev_tasks = wf.tasks.clone();
+                orchestrator::advance_workflow_tasks_for_turn(
+                    &mut wf.tasks,
+                    lead_bot,
+                    "spec_review",
+                    "start",
+                );
+                if wf.tasks != prev_tasks {
+                    wf.updated_at = Utc::now().to_rfc3339();
+                    let _ = state.db.update_thread_workflow(&id, Some(&wf));
+                    workflow_tasks_changed = true;
+                }
+            }
+        }
+    }
+
+    let (run_rx, mut initial_events) = state
         .runs
         .start_thread_run(&id, trigger_msg, vec![], false, target_ids)
         .await
         .map_err(|(status, msg)| err_resp(status, msg))?;
+
+    if workflow_tasks_changed {
+        let latest_thread = state.db.get_thread(&id).ok().flatten().unwrap_or(thread);
+        initial_events.push(ThreadStreamEvent::WorkflowUpdated {
+            thread: latest_thread,
+        });
+    }
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     forward_thread_events_to_sse(tx, initial_events, run_rx);
@@ -2456,6 +2488,22 @@ async fn approve_thread_spec_stream(
     }
     wf.stage = "implementing".to_string();
     wf.spec_approved_at = Some(now.clone());
+    if !wf.tasks.is_empty() {
+        let all_bots = state.db.list_bots().unwrap_or_default();
+        let lead_ids = technical_lead_target_for_thread(&state.db, &thread);
+        if let Some(lead_bot) = lead_ids
+            .first()
+            .and_then(|tid| all_bots.iter().find(|b| &b.id == tid))
+            .or_else(|| all_bots.first())
+        {
+            orchestrator::advance_workflow_tasks_for_turn(
+                &mut wf.tasks,
+                lead_bot,
+                "implementing",
+                "start",
+            );
+        }
+    }
     wf.updated_at = now;
 
     let (updated_thread, added_participants) = if req.apply_recommended_team.unwrap_or(true) {

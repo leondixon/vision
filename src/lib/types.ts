@@ -415,6 +415,14 @@ export interface ThreadDecision {
   resolved_at: string | null;
 }
 
+export interface WorkflowTask {
+  id: string;
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'needs_input' | 'failed' | string;
+  owner_bot_id?: string | null;
+  owner_bot_name?: string | null;
+}
+
 export interface ThreadWorkflow {
   stage: 'intake' | 'grilling' | 'spec_review' | 'implementing' | 'done' | string;
   goal: string;
@@ -438,6 +446,7 @@ export interface ThreadWorkflow {
   product_promoted_at?: string | null;
   technical_promoted_at?: string | null;
   auto_thread_title?: string | null;
+  tasks?: WorkflowTask[];
   updated_at: string;
 }
 

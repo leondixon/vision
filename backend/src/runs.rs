@@ -659,6 +659,7 @@ struct ParallelHandoffOutput {
     item: PreparedHandoffItem,
     full_text: String,
     clean_prose: String,
+    task_updates: Option<Vec<orchestrator::GoalTaskDraft>>,
     artifact_blocks: Vec<artifacts::ParsedArtifactBlock>,
     tool_art_ids: Vec<String>,
     had_error: bool,
@@ -1751,6 +1752,33 @@ impl RunManager {
         Some(outcome_msg)
     }
 
+    fn update_and_broadcast_workflow_tasks(
+        &self,
+        handle: &Arc<ActiveRunHandle>,
+        thread: &mut Thread,
+        mutate: impl FnOnce(&mut ThreadWorkflow),
+    ) {
+        let Some(mut wf) = thread.workflow.clone() else {
+            return;
+        };
+        let prev_tasks = wf.tasks.clone();
+        let prev_stage = wf.stage.clone();
+        mutate(&mut wf);
+        if wf.tasks != prev_tasks || wf.stage != prev_stage {
+            wf.updated_at = Utc::now().to_rfc3339();
+            if let Ok(Some(updated_thread)) =
+                self.db.update_thread_workflow(&thread.id, Some(&wf))
+            {
+                *thread = updated_thread;
+                let _ = handle.tx.send(RunEvent::Thread(
+                    ThreadStreamEvent::WorkflowUpdated {
+                        thread: thread.clone(),
+                    },
+                ));
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn process_main_thread_responder_output(
         &self,
@@ -1767,7 +1795,10 @@ impl RunManager {
         let clean_prose = orchestrator::strip_acp_activity_markers(&stripped_content);
         let (after_goal_prose, parsed_goal_assessment) =
             orchestrator::parse_goal_assessment(&clean_prose);
-        let (visible_prose, parsed_spec_draft) = orchestrator::parse_spec_draft(&after_goal_prose);
+        let (after_spec_prose, parsed_spec_draft) =
+            orchestrator::parse_spec_draft(&after_goal_prose);
+        let (visible_prose, parsed_task_updates) =
+            orchestrator::parse_task_updates(&after_spec_prose);
         let final_content = if visible_prose.trim().is_empty() {
             if !artifact_blocks.is_empty() {
                 "Opened in Viewer.".to_string()
@@ -1834,6 +1865,9 @@ impl RunManager {
         let mut decisions_already_handled = false;
         let mut simple_goal_fallback_bot_ids: Vec<String> = Vec::new();
         let mut simple_goal_text: Option<String> = None;
+
+        let had_goal_assessment = parsed_goal_assessment.is_some();
+        let had_spec_draft = parsed_spec_draft.is_some();
 
         if let Some(assessment) = parsed_goal_assessment {
             let prev_workflow = thread.workflow.clone();
@@ -1911,6 +1945,19 @@ impl RunManager {
                 simple_goal_text = Some(assessment.goal.clone());
             }
 
+            let prev_tasks = prev_workflow
+                .as_ref()
+                .map(|pw| pw.tasks.clone())
+                .unwrap_or_default();
+            let mut wf_tasks = if !assessment.tasks.is_empty() || prev_tasks.is_empty() {
+                orchestrator::build_workflow_tasks_from_assessment(&assessment, all_bots)
+            } else {
+                prev_tasks
+            };
+            if let Some(ref updates) = parsed_task_updates {
+                orchestrator::apply_task_updates(&mut wf_tasks, updates, all_bots);
+            }
+
             let mut wf = ThreadWorkflow {
                 stage,
                 goal: assessment.goal.clone(),
@@ -1937,6 +1984,7 @@ impl RunManager {
                     })
                     .unwrap_or(1),
                 auto_thread_title: prev_auto_title.clone(),
+                tasks: wf_tasks,
                 updated_at: Utc::now().to_rfc3339(),
                 ..Default::default()
             };
@@ -2087,6 +2135,15 @@ impl RunManager {
             wf.stage = "spec_review".to_string();
             wf.spec_markdown = spec_md.clone();
             wf.spec_approved_at = None;
+            if let Some(ref updates) = parsed_task_updates {
+                orchestrator::apply_task_updates(&mut wf.tasks, updates, all_bots);
+            }
+            orchestrator::advance_workflow_tasks_for_turn(
+                &mut wf.tasks,
+                responder,
+                "spec_review",
+                "completed",
+            );
             wf.updated_at = Utc::now().to_rfc3339();
 
             let settled_count = self
@@ -2284,6 +2341,26 @@ impl RunManager {
             }
         }
 
+        if !had_goal_assessment && !had_spec_draft {
+            let turn_status = if sig.status == "blocked" || !extracted.is_empty() {
+                "blocked"
+            } else {
+                "completed"
+            };
+            self.update_and_broadcast_workflow_tasks(handle, thread, |wf| {
+                if let Some(ref updates) = parsed_task_updates {
+                    orchestrator::apply_task_updates(&mut wf.tasks, updates, all_bots);
+                }
+                let stage = wf.stage.clone();
+                orchestrator::advance_workflow_tasks_for_turn(
+                    &mut wf.tasks,
+                    responder,
+                    &stage,
+                    turn_status,
+                );
+            });
+        }
+
         let handoff_source_id = status_msg_id
             .as_deref()
             .unwrap_or(state.user_msg_id.as_str())
@@ -2343,6 +2420,7 @@ impl RunManager {
                 },
             full_text,
             clean_prose,
+            task_updates,
             artifact_blocks,
             tool_art_ids,
             had_error: _,
@@ -2542,6 +2620,30 @@ impl RunManager {
             }
         }
 
+        let is_blocked =
+            sig.status == "blocked" || sig.status == "failed" || created_open_decision;
+        if state.is_main_thread {
+            let turn_status = if sig.status == "failed" {
+                "failed"
+            } else if is_blocked {
+                "blocked"
+            } else {
+                "completed"
+            };
+            self.update_and_broadcast_workflow_tasks(handle, thread, |wf| {
+                if let Some(ref updates) = task_updates {
+                    orchestrator::apply_task_updates(&mut wf.tasks, updates, all_bots);
+                }
+                let stage = wf.stage.clone();
+                orchestrator::advance_workflow_tasks_for_turn(
+                    &mut wf.tasks,
+                    &responder,
+                    &stage,
+                    turn_status,
+                );
+            });
+        }
+
         let next_source_id = pickup_msg_id
             .as_deref()
             .unwrap_or(task.source_message_id.as_str())
@@ -2565,9 +2667,7 @@ impl RunManager {
             final_content,
             explicit_outcome,
             all_art_ids,
-            is_blocked: sig.status == "blocked"
-                || sig.status == "failed"
-                || created_open_decision,
+            is_blocked,
         }
     }
 
@@ -2650,6 +2750,17 @@ impl RunManager {
                 );
                 self.emit_wave_start(handle, &thread.id, &active_working, &wave_bots)
                     .await;
+                self.update_and_broadcast_workflow_tasks(handle, &mut thread, |wf| {
+                    let stage = wf.stage.clone();
+                    for bot in &wave_bots {
+                        orchestrator::advance_workflow_tasks_for_turn(
+                            &mut wf.tasks,
+                            bot,
+                            &stage,
+                            "start",
+                        );
+                    }
+                });
 
                 let history_snap = self.build_thread_history_snapshot(
                     &thread.id,
@@ -2747,6 +2858,16 @@ impl RunManager {
                             &full_text,
                             &tool_art_ids,
                         );
+                    } else {
+                        self.update_and_broadcast_workflow_tasks(handle, &mut thread, |wf| {
+                            let stage = wf.stage.clone();
+                            orchestrator::advance_workflow_tasks_for_turn(
+                                &mut wf.tasks,
+                                &responder,
+                                &stage,
+                                "failed",
+                            );
+                        });
                     }
 
                     self.checkpoint_thread_state(
@@ -3098,6 +3219,19 @@ impl RunManager {
             let wave_bots: Vec<Bot> = prepared_wave.iter().map(|w| w.responder.clone()).collect();
             self.emit_wave_start(handle, &thread.id, &active_working, &wave_bots)
                 .await;
+            if state.is_main_thread {
+                self.update_and_broadcast_workflow_tasks(handle, &mut thread, |wf| {
+                    let stage = wf.stage.clone();
+                    for bot in &wave_bots {
+                        orchestrator::advance_workflow_tasks_for_turn(
+                            &mut wf.tasks,
+                            bot,
+                            &stage,
+                            "start",
+                        );
+                    }
+                });
+            }
 
             let history_snap = self.build_thread_history_snapshot(
                 &thread.id,
@@ -3132,22 +3266,25 @@ impl RunManager {
                         false,
                     )
                     .await;
-                    let (clean_prose, artifact_blocks) = if !collected.had_error
+                    let (clean_prose, task_updates, artifact_blocks) = if !collected.had_error
                         && matches!(collected.stop_reason, StreamStopReason::Completed)
                     {
                         let (stripped_content, blocks) =
                             artifacts::parse_artifact_blocks(&collected.full_text);
-                        let clean = orchestrator::strip_workflow_blocks(
-                            &orchestrator::strip_acp_activity_markers(&stripped_content),
-                        );
-                        (clean, blocks)
+                        let without_acp =
+                            orchestrator::strip_acp_activity_markers(&stripped_content);
+                        let (without_updates, parsed_updates) =
+                            orchestrator::parse_task_updates(&without_acp);
+                        let clean = orchestrator::strip_workflow_blocks(&without_updates);
+                        (clean, parsed_updates, blocks)
                     } else {
-                        (String::new(), Vec::new())
+                        (String::new(), None, Vec::new())
                     };
                     ParallelHandoffOutput {
                         item,
                         full_text: collected.full_text,
                         clean_prose,
+                        task_updates,
                         artifact_blocks,
                         tool_art_ids: collected.tool_art_ids,
                         had_error: collected.had_error,
@@ -3205,6 +3342,17 @@ impl RunManager {
                     .await;
 
                 if out.had_error {
+                    if state.is_main_thread {
+                        self.update_and_broadcast_workflow_tasks(handle, &mut thread, |wf| {
+                            let stage = wf.stage.clone();
+                            orchestrator::advance_workflow_tasks_for_turn(
+                                &mut wf.tasks,
+                                &out.item.responder,
+                                &stage,
+                                "failed",
+                            );
+                        });
+                    }
                     if let Some(ref pmsg) = out.item.pickup_msg {
                         if let Some(updated_pickup) =
                             mark_pickup_card_status(&self.db, &pmsg.id, "failed")
@@ -3318,6 +3466,24 @@ impl RunManager {
                 if let Some(mut wf) = thread.workflow.clone() {
                     if wf.stage == "implementing" {
                         wf.stage = "done".to_string();
+                        if let Some(done_bot) = last_outcome
+                            .as_ref()
+                            .map(|o| &o.responder)
+                            .or_else(|| all_bots.first())
+                        {
+                            orchestrator::advance_workflow_tasks_for_turn(
+                                &mut wf.tasks,
+                                done_bot,
+                                "done",
+                                "completed",
+                            );
+                        } else {
+                            for t in &mut wf.tasks {
+                                if t.status != "failed" {
+                                    t.status = "done".to_string();
+                                }
+                            }
+                        }
                         wf.updated_at = Utc::now().to_rfc3339();
                         should_sync_guide = true;
                         if let Ok(Some(updated_thread)) =
@@ -3687,6 +3853,23 @@ impl RunManager {
                 } else {
                     plan.topic.trim().to_string()
                 };
+                let synthetic_assessment = orchestrator::GoalAssessment {
+                    thread_title: Some(created_thread.title.clone()),
+                    goal: goal_text.clone(),
+                    context_summary: plan.kickoff.trim().to_string(),
+                    difficulty: "moderate".to_string(),
+                    risk: "low".to_string(),
+                    needs_grill: false,
+                    rationale: "Kicked off from Chief of Staff thread plan.".to_string(),
+                    recommended_team: None,
+                    recommended_agents: plan.participants.clone(),
+                    grill_questions: Vec::new(),
+                    tasks: Vec::new(),
+                };
+                let initial_tasks = orchestrator::build_workflow_tasks_from_assessment(
+                    &synthetic_assessment,
+                    &workspace_bots,
+                );
                 let wf = ThreadWorkflow {
                     stage: "implementing".to_string(),
                     goal: goal_text,
@@ -3707,6 +3890,7 @@ impl RunManager {
                         .collect(),
                     team_applied: true,
                     auto_thread_title: Some(created_thread.title.clone()),
+                    tasks: initial_tasks,
                     updated_at: Utc::now().to_rfc3339(),
                     ..Default::default()
                 };
@@ -4958,5 +5142,173 @@ mod tests {
         let persisted_after = db.get_thread(&thread.id).unwrap().unwrap();
         assert_eq!(persisted_after.title, "My Custom Timer Lab");
         assert_eq!(persisted_after.slug, "my-custom-timer-lab");
+    }
+
+    #[test]
+    fn test_goal_assessment_populates_and_updates_workflow_tasks_live() {
+        let db = Database::open_in_memory().unwrap();
+        let rm = RunManager::new(db.clone());
+        let all_bots = db.list_bots().unwrap();
+        let chief = all_bots
+            .iter()
+            .find(|b| b.id == "bot-chief-of-staff")
+            .unwrap()
+            .clone();
+        let lead = all_bots
+            .iter()
+            .find(|b| b.id == "bot-tech-lead")
+            .unwrap()
+            .clone();
+
+        let mut thread = db
+            .create_thread(CreateThreadReq {
+                title: "New Thread".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec![chief.id.clone(), lead.id.clone()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        let (tx, mut rx) = broadcast::channel(64);
+        let (stop_tx, _stop_rx) = watch::channel(StopSignal::Running);
+        let handle = Arc::new(ActiveRunHandle {
+            run_id: "run-wf-tasks".into(),
+            scope_type: "thread".into(),
+            scope_id: thread.id.clone(),
+            trigger_message_id: None,
+            created_at: Utc::now().to_rfc3339(),
+            tx,
+            stop_tx,
+            snapshot: Arc::new(RwLock::new(LiveRunSnapshot {
+                working_bots: vec![],
+                thinking_bot: None,
+                streaming_text: String::new(),
+                active_bot_id: None,
+                active_bot_name: None,
+                active_activity: None,
+                attempt_count: 1,
+                updated_at: Utc::now().to_rfc3339(),
+            })),
+        });
+        let mut state = ThreadRunState {
+            thread_id: thread.id.clone(),
+            user_msg_id: "u1".into(),
+            is_main_thread: true,
+            pending_responders: VecDeque::new(),
+            active_responder_bot_id: None,
+            active_responder_bot_ids: vec![],
+            handoff_queue: VecDeque::new(),
+            active_handoff: None,
+            active_handoffs: vec![],
+            reply_counts: HashMap::new(),
+            queued_bot_ids: HashSet::new(),
+            turn_transcript: vec![],
+            resume_note: None,
+            run_started_at: String::new(),
+        };
+        let root_id = thread.id.clone();
+
+        // 1. Initial GoalAssessment with explicit tasks populates workflow.tasks
+        let initial_reply = r#"Scoping the export workflow.
+```goal-assessment
+{
+  "thread_title": "CSV Audit Export",
+  "goal": "Build CSV export for audit logs",
+  "difficulty": "simple",
+  "risk": "low",
+  "needs_grill": false,
+  "recommended_agents": ["Tech Lead", "Builder", "QA Reviewer"],
+  "tasks": [
+    {"title": "Define CSV columns & streaming contract", "owner": "Tech Lead"},
+    {"title": "Implement export endpoint & UI button", "owner": "Builder"},
+    {"title": "Verify large dataset downloads", "owner": "QA Reviewer"}
+  ]
+}
+```"#;
+        rm.process_main_thread_responder_output(
+            &handle,
+            &mut thread,
+            &all_bots,
+            &root_id,
+            &mut state,
+            &chief,
+            initial_reply,
+            &[],
+        );
+
+        let tasks = &thread.workflow.as_ref().unwrap().tasks;
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].title, "Define CSV columns & streaming contract");
+        assert_eq!(tasks[0].owner_bot_id.as_deref(), Some("bot-tech-lead"));
+        assert_eq!(tasks[0].status, "pending");
+
+        // Drain channel
+        while rx.try_recv().is_ok() {}
+
+        // 2. Tech Lead turn with ```task-updates strips block and broadcasts live WorkflowUpdated
+        let lead_reply = r#"Contract is finalized and ready for implementation.
+```task-updates
+[
+  {"title": "Define CSV columns", "status": "done"},
+  {"title": "Implement export endpoint", "status": "in_progress"}
+]
+```"#;
+        rm.process_main_thread_responder_output(
+            &handle,
+            &mut thread,
+            &all_bots,
+            &root_id,
+            &mut state,
+            &lead,
+            lead_reply,
+            &[],
+        );
+        let updated_tasks = &thread.workflow.as_ref().unwrap().tasks;
+        assert_eq!(updated_tasks[0].status, "done");
+        assert_eq!(updated_tasks[1].status, "in_progress");
+        assert_eq!(updated_tasks[2].status, "pending");
+
+        let mut saw_wf_update = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let RunEvent::Thread(ThreadStreamEvent::WorkflowUpdated { thread: ev_thr }) = ev {
+                assert_eq!(ev_thr.workflow.as_ref().unwrap().tasks[0].status, "done");
+                saw_wf_update = true;
+            }
+        }
+        assert!(saw_wf_update, "expected WorkflowUpdated SSE after task-updates");
+
+        // 3. Goal refinement without `tasks` preserves existing tasks and progress
+        let refine_reply = r#"Tightening goal wording.
+```goal-assessment
+{
+  "goal": "Build streaming CSV export for audit logs with date filters",
+  "difficulty": "simple",
+  "risk": "low",
+  "needs_grill": false
+}
+```"#;
+        rm.process_main_thread_responder_output(
+            &handle,
+            &mut thread,
+            &all_bots,
+            &root_id,
+            &mut state,
+            &chief,
+            refine_reply,
+            &[],
+        );
+        let preserved = &thread.workflow.as_ref().unwrap().tasks;
+        assert_eq!(preserved.len(), 3);
+        assert_eq!(preserved[0].status, "done");
+        assert_eq!(preserved[1].status, "in_progress");
     }
 }

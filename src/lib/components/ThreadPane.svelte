@@ -203,7 +203,13 @@
     new Set(workingBots.map((b) => b.bot_id).filter((id): id is string => Boolean(id)))
   );
   const threadTasks = $derived(
-    deriveThreadTasks(store.threadMessages, workingBots, thread?.participants ?? [])
+    deriveThreadTasks(
+      store.threadMessages,
+      workingBots,
+      thread?.participants ?? [],
+      thread?.workflow,
+      store.bots
+    )
   );
 
   let isWideViewport = $state(
