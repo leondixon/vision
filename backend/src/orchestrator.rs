@@ -132,6 +132,16 @@ impl<'de> Deserialize<'de> for GoalTaskDraft {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TaskUpdatePayload {
+    #[serde(default)]
+    pub replace: bool,
+    #[serde(default)]
+    pub tasks: Vec<GoalTaskDraft>,
+}
+
+pub const MAX_WORKFLOW_TASKS: usize = 24;
+
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
@@ -971,7 +981,7 @@ fn next_workflow_task_id(existing: &[WorkflowTask]) -> String {
 }
 
 /// Converts `GoalAssessment.tasks` into ordered `WorkflowTask`s, resolving owner bots
-/// case-insensitively against `bots`. Falls back to synthesizing 3–4 clean high-level
+/// case-insensitively against `bots`. Falls back to synthesizing clean high-level
 /// milestones tailored to the goal and `needs_grill` when the assessment omits `tasks`.
 pub fn build_workflow_tasks_from_assessment(
     assessment: &GoalAssessment,
@@ -981,7 +991,7 @@ pub fn build_workflow_tasks_from_assessment(
     let mut seen_titles: HashSet<String> = HashSet::new();
 
     for draft in clean_goal_task_drafts(assessment.tasks.clone()) {
-        if out.len() >= 8 {
+        if out.len() >= MAX_WORKFLOW_TASKS {
             break;
         }
         let norm = draft.title.to_ascii_lowercase();
@@ -1082,57 +1092,128 @@ pub fn build_workflow_tasks_from_assessment(
 }
 
 /// Extracts an optional fenced ```task-updates ... ``` JSON block from a bot response,
-/// returning `(cleaned_prose, Option<Vec<GoalTaskDraft>>)`.
-pub fn parse_task_updates(raw: &str) -> (String, Option<Vec<GoalTaskDraft>>) {
+/// returning `(cleaned_prose, Option<TaskUpdatePayload>)`.
+/// Supports both:
+/// - JSON array form: `[{"title": "...", "status": "...", "owner": "..."}]` (`replace: false`)
+/// - JSON object form: `{"replace": true, "tasks": [{"title": "...", ...}]}`
+pub fn parse_task_updates(raw: &str) -> (String, Option<TaskUpdatePayload>) {
     let Some((start, end, body)) = extract_fenced_block_ci(raw, b"```task-updates", false) else {
         return (raw.trim().to_string(), None);
     };
 
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum TaskUpdatesPayload {
+    enum RawTaskUpdatesPayload {
         List(Vec<GoalTaskDraft>),
-        Wrapped { tasks: Vec<GoalTaskDraft> },
+        Wrapped {
+            #[serde(default)]
+            replace: bool,
+            #[serde(default)]
+            tasks: Vec<GoalTaskDraft>,
+        },
     }
 
-    let Ok(parsed) = serde_json::from_str::<TaskUpdatesPayload>(body) else {
+    let Ok(parsed) = serde_json::from_str::<RawTaskUpdatesPayload>(body) else {
         return (raw.trim().to_string(), None);
     };
 
-    let items = match parsed {
-        TaskUpdatesPayload::List(v) => v,
-        TaskUpdatesPayload::Wrapped { tasks } => tasks,
+    let (replace, items) = match parsed {
+        RawTaskUpdatesPayload::List(v) => (false, v),
+        RawTaskUpdatesPayload::Wrapped { replace, tasks } => (replace, tasks),
     };
     let cleaned = clean_goal_task_drafts(items);
     let prose = remove_span(raw, start, end);
     if cleaned.is_empty() {
         (prose, None)
     } else {
-        (prose, Some(cleaned))
+        (
+            prose,
+            Some(TaskUpdatePayload {
+                replace,
+                tasks: cleaned,
+            }),
+        )
     }
 }
 
-/// Applies task updates by matching existing tasks (case-insensitive exact or substring title),
-/// updating their status/owner, or appending new high-level tasks when unmatched.
+fn find_matching_task_index(tasks: &[WorkflowTask], title: &str) -> Option<usize> {
+    let ul = title.to_ascii_lowercase();
+    tasks
+        .iter()
+        .position(|t| t.title.eq_ignore_ascii_case(title))
+        .or_else(|| {
+            if ul.chars().count() < 4 {
+                return None;
+            }
+            tasks.iter().position(|t| {
+                let tl = t.title.to_ascii_lowercase();
+                tl.chars().count() >= 4
+                    && (contains_whole_word_ci(&tl, &ul).is_some()
+                        || contains_whole_word_ci(&ul, &tl).is_some())
+            })
+        })
+}
+
+/// Applies task updates by either replacing the list with concrete logical steps
+/// (`payload.replace == true`, preserving `done` status for matching titles so progress
+/// never regresses) or matching/updating/appending tasks (`payload.replace == false`).
 pub fn apply_task_updates(
     tasks: &mut Vec<WorkflowTask>,
-    updates: &[GoalTaskDraft],
+    payload: &TaskUpdatePayload,
     bots: &[Bot],
 ) {
-    for update in clean_goal_task_drafts(updates.to_vec()) {
-        let ul = update.title.to_ascii_lowercase();
-        let matched_idx = tasks
-            .iter()
-            .position(|t| t.title.eq_ignore_ascii_case(&update.title))
-            .or_else(|| {
-                if ul.chars().count() < 4 {
-                    return None;
-                }
-                tasks.iter().position(|t| {
-                    let tl = t.title.to_ascii_lowercase();
-                    tl.chars().count() >= 4 && (tl.contains(&ul) || ul.contains(&tl))
-                })
+    let cleaned = clean_goal_task_drafts(payload.tasks.clone());
+    if cleaned.is_empty() {
+        return;
+    }
+
+    if payload.replace {
+        let prev = tasks.clone();
+        let mut replaced: Vec<WorkflowTask> = Vec::new();
+        let mut seen_titles: HashSet<String> = HashSet::new();
+
+        for update in cleaned {
+            if replaced.len() >= MAX_WORKFLOW_TASKS {
+                break;
+            }
+            let norm = update.title.to_ascii_lowercase();
+            if !seen_titles.insert(norm) {
+                continue;
+            }
+            let prev_match = find_matching_task_index(&prev, &update.title).map(|i| &prev[i]);
+            let resolved_owner = update
+                .owner
+                .as_deref()
+                .map(|o| resolve_task_owner(Some(o), bots));
+            let (owner_bot_id, owner_bot_name) = match resolved_owner {
+                Some((id, name)) if id.is_some() || name.is_some() => (id, name),
+                _ => prev_match
+                    .map(|p| (p.owner_bot_id.clone(), p.owner_bot_name.clone()))
+                    .unwrap_or((None, None)),
+            };
+            let status = if prev_match.map(|p| p.status == "done").unwrap_or(false) {
+                "done".to_string()
+            } else {
+                normalize_workflow_task_status(update.status.as_deref())
+            };
+            let id = next_workflow_task_id(&replaced);
+            replaced.push(WorkflowTask {
+                id,
+                title: update.title,
+                status,
+                owner_bot_id,
+                owner_bot_name,
             });
+        }
+
+        if !replaced.is_empty() {
+            *tasks = replaced;
+        }
+        return;
+    }
+
+    for update in cleaned {
+        let matched_idx = find_matching_task_index(tasks, &update.title);
 
         let resolved_owner = update
             .owner
@@ -1153,7 +1234,7 @@ pub fn apply_task_updates(
                     tasks[idx].owner_bot_name = owner_name;
                 }
             }
-        } else if tasks.len() < 12 {
+        } else if tasks.len() < MAX_WORKFLOW_TASKS {
             let (owner_bot_id, owner_bot_name) = resolved_owner.unwrap_or((None, None));
             let id = next_workflow_task_id(tasks);
             tasks.push(WorkflowTask {
@@ -1164,6 +1245,581 @@ pub fn apply_task_updates(
                 owner_bot_name,
             });
         }
+    }
+}
+
+fn is_planning_task(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    let is_impl_or_verify = lower.contains("implement")
+        || lower.contains("build")
+        || lower.contains("verify")
+        || lower.contains("test")
+        || lower.contains("qa");
+    if is_impl_or_verify {
+        return false;
+    }
+    lower.contains("plan ")
+        || lower.starts_with("plan")
+        || lower.contains("planning")
+        || lower.contains("architecture")
+        || lower.contains("design ")
+        || lower.contains("define ")
+        || lower.contains("scope")
+}
+
+fn is_coarse_milestone_task(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.starts_with("implement ")
+        || lower.starts_with("review ")
+        || lower.starts_with("verify ")
+        || lower.starts_with("clarify ")
+        || lower.starts_with("plan ")
+}
+
+/// Returns true when `tasks` is empty or still looks like coarse initial intake milestones
+/// (no concrete implementation steps completed yet and list is small or milestone-level).
+pub fn can_expand_coarse_tasks_from_plan(tasks: &[WorkflowTask]) -> bool {
+    if tasks.is_empty() {
+        return true;
+    }
+    let has_done_impl_task = tasks.iter().any(|t| {
+        t.status == "done"
+            && !is_decision_or_spec_task(&t.title)
+            && !is_planning_task(&t.title)
+    });
+    if has_done_impl_task {
+        return false;
+    }
+    tasks.len() <= 5
+        || tasks.iter().all(|t| {
+            is_decision_or_spec_task(&t.title)
+                || is_planning_task(&t.title)
+                || is_coarse_milestone_task(&t.title)
+        })
+}
+
+/// Expands `tasks` with concrete logical steps extracted from a planner/implementer's
+/// numbered plan while preserving any already-`done` decision/spec/planning steps at the top.
+pub fn expand_workflow_tasks_from_plan_steps(
+    tasks: &mut Vec<WorkflowTask>,
+    steps: &[GoalTaskDraft],
+    bots: &[Bot],
+) {
+    if steps.len() < 2 {
+        return;
+    }
+    let mut combined: Vec<GoalTaskDraft> = Vec::new();
+    for existing in tasks.iter() {
+        if existing.status == "done"
+            && (is_decision_or_spec_task(&existing.title) || is_planning_task(&existing.title))
+        {
+            combined.push(GoalTaskDraft {
+                title: existing.title.clone(),
+                owner: existing.owner_bot_name.clone(),
+                status: Some("done".to_string()),
+            });
+        }
+    }
+    combined.extend(steps.iter().cloned());
+    let payload = TaskUpdatePayload {
+        replace: true,
+        tasks: combined,
+    };
+    apply_task_updates(tasks, &payload, bots);
+}
+
+fn is_excluded_plan_heading(heading_norm: &str) -> bool {
+    [
+        "re-plan",
+        "replan",
+        "open decision",
+        "open question",
+        "question",
+        "risk",
+        "caveat",
+        "assumption",
+        "non-goal",
+        "out of scope",
+        "rollback",
+        "reference",
+        "verification command",
+        "exact verification",
+    ]
+    .iter()
+    .any(|kw| heading_norm.contains(kw))
+}
+
+fn is_plan_heading(heading_norm: &str) -> bool {
+    if is_excluded_plan_heading(heading_norm) {
+        return false;
+    }
+    [
+        "plan",
+        "step",
+        "implementation",
+        "task",
+        "execution",
+        "breakdown",
+        "milestone",
+        "checklist",
+        "commit",
+        "workstream",
+        "action",
+        "approach",
+    ]
+    .iter()
+    .any(|kw| heading_norm.contains(kw))
+}
+
+fn parse_top_level_numbered_item(line: &str) -> Option<&str> {
+    if line.starts_with("  ") || line.starts_with('\t') {
+        return None;
+    }
+    let trimmed = line.trim_start();
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 || digit_len > 2 {
+        return None;
+    }
+    let after_digits = &trimmed[digit_len..];
+    let rest = after_digits
+        .strip_prefix(". ")
+        .or_else(|| after_digits.strip_prefix(") "))
+        .or_else(|| after_digits.strip_prefix(".\t"))
+        .or_else(|| after_digits.strip_prefix(")\t"))?;
+    let cleaned = rest.trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn parse_step_heading(line: &str) -> Option<&str> {
+    if line.starts_with("  ") || line.starts_with('\t') {
+        return None;
+    }
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('#') {
+        return None;
+    }
+    let after_hashes = trimmed.trim_start_matches('#').trim();
+    if let Some(after_step) = strip_leading_ci(after_hashes, "step ") {
+        let digits = after_step.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && digits <= 2 {
+            let rest = after_step[digits..]
+                .trim_start()
+                .trim_start_matches([':', '.', '-', '—', '–'])
+                .trim();
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    let digits = after_hashes.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && digits <= 2 {
+        let after_d = &after_hashes[digits..];
+        if let Some(rest) = after_d
+            .strip_prefix(". ")
+            .or_else(|| after_d.strip_prefix(") "))
+            .or_else(|| after_d.strip_prefix(": "))
+        {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
+fn parse_plan_section_heading(line: &str) -> Option<String> {
+    if line.starts_with("  ") || line.starts_with('\t') {
+        return None;
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('#') {
+        let clean = strip_markdown_inline(trimmed);
+        let norm = clean.trim_end_matches(':').trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            return Some(norm);
+        }
+        return None;
+    }
+    // Standalone label ending with `:` (e.g. `**Re-plan if:**`, `Implementation Plan:`)
+    if parse_top_level_numbered_item(line).is_none()
+        && !trimmed.starts_with('-')
+        && !trimmed.starts_with("•")
+        && trimmed.chars().count() <= 80
+    {
+        let clean = strip_markdown_inline(trimmed);
+        if clean.ends_with(':') {
+            let norm = clean.trim_end_matches(':').trim().to_ascii_lowercase();
+            if !norm.is_empty() && norm.split_whitespace().count() <= 8 {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
+fn is_replan_trigger_line(raw_item: &str) -> bool {
+    let lower = strip_markdown_inline(raw_item).to_ascii_lowercase();
+    lower.starts_with("re-plan if") || lower.starts_with("replan if")
+}
+
+fn contains_whole_word_ci(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = find_ascii_ci(&haystack[search_from..], needle.as_bytes()) {
+        let pos = search_from + rel;
+        let end = pos + needle.len();
+        let start_ok = pos == 0 || {
+            let prev = haystack[..pos].chars().next_back().unwrap_or(' ');
+            !prev.is_alphanumeric() && prev != '_'
+        };
+        let end_ok = end >= haystack.len() || {
+            let next = haystack[end..].chars().next().unwrap_or(' ');
+            !next.is_alphanumeric() && next != '_'
+        };
+        if start_ok && end_ok {
+            return Some(pos);
+        }
+        search_from = pos + 1;
+        while search_from < haystack.len() && !haystack.is_char_boundary(search_from) {
+            search_from += 1;
+        }
+    }
+    None
+}
+
+fn infer_step_owner(raw_item: &str, default_owner: Option<&str>, bots: &[Bot]) -> Option<String> {
+    // 1. Explicit @BotName mentions take top priority
+    let (mentions, _) = extract_mentions(raw_item, bots);
+    if let Some(first_id) = mentions.first() {
+        if let Some(bot) = bots.iter().find(|b| &b.id == first_id) {
+            return Some(bot.name.clone());
+        }
+    }
+
+    // 2. Explicit owner attribution patterns (parenthetical, bracketed, leading subject, trailing dash)
+    let mut sorted_bots: Vec<&Bot> = bots.iter().filter(|b| !b.name.trim().is_empty()).collect();
+    sorted_bots.sort_by(|a, b| b.name.chars().count().cmp(&a.name.chars().count()));
+
+    let plain = strip_markdown_inline(raw_item);
+    let plain_lower = plain.to_ascii_lowercase();
+    for bot in &sorted_bots {
+        let name = bot.name.trim();
+        let name_lower = name.to_ascii_lowercase();
+        let has_explicit_cue = plain_lower.contains(&format!("({name_lower})"))
+            || plain_lower.contains(&format!("(owner: {name_lower})"))
+            || plain_lower.contains(&format!("(assignee: {name_lower})"))
+            || plain_lower.contains(&format!("[{name_lower}]"))
+            || plain_lower.starts_with(&format!("{name_lower}:"))
+            || plain_lower.starts_with(&format!("{name_lower} —"))
+            || plain_lower.starts_with(&format!("{name_lower} -"))
+            || plain_lower.starts_with(&format!("{name_lower} "))
+            || plain_lower.ends_with(&format!("— {name_lower}"))
+            || plain_lower.ends_with(&format!("– {name_lower}"))
+            || plain_lower.ends_with(&format!("- {name_lower}"));
+        if has_explicit_cue {
+            return Some(name.to_string());
+        }
+    }
+
+    // 3. Default owner (e.g., handoff recipient like Builder)
+    if let Some(def) = default_owner.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(def.to_string());
+    }
+
+    // 4. Fallback whole-word bot name match anywhere in step when no default owner was given
+    for bot in &sorted_bots {
+        let name = bot.name.trim();
+        if contains_whole_word_ci(&plain, name).is_some() {
+            return Some(name.to_string());
+        }
+    }
+
+    None
+}
+
+fn strip_generic_step_label_prefix(text: &str) -> &str {
+    let trimmed = text.trim();
+    for kw in ["step ", "commit ", "phase ", "task ", "part "] {
+        if let Some(after_kw) = strip_leading_ci(trimmed, kw) {
+            let digits = after_kw.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 {
+                let mut rest = after_kw[digits..].trim_start();
+                // Allow optional short tag like `(feat)` or `(test)` after commit/step number
+                if rest.starts_with('(') {
+                    if let Some(close) = rest.find(')') {
+                        if close <= 16 {
+                            rest = rest[close + 1..].trim_start();
+                        }
+                    }
+                }
+                let stripped = rest.trim_start_matches([':', '.', '-', '—', '–']).trim();
+                return stripped;
+            }
+        }
+    }
+    trimmed
+}
+
+fn strip_trailing_owner_tags(text: &str, bots: &[Bot]) -> String {
+    let mut s = text.trim().to_string();
+    loop {
+        let before = s.clone();
+        // Strip trailing parentheticals like `(@Builder)`, `(QA Reviewer)`, `(owner: Builder)`
+        if s.ends_with(')') {
+            if let Some(open) = s.rfind('(') {
+                let inner = s[open + 1..s.len() - 1].trim();
+                let inner_clean = inner
+                    .strip_prefix("owner:")
+                    .or_else(|| inner.strip_prefix("Owner:"))
+                    .or_else(|| inner.strip_prefix("assignee:"))
+                    .or_else(|| inner.strip_prefix("Assignee:"))
+                    .unwrap_or(inner)
+                    .trim()
+                    .trim_start_matches('@')
+                    .trim();
+                let is_bot_tag = bots
+                    .iter()
+                    .any(|b| b.name.trim().eq_ignore_ascii_case(inner_clean))
+                    || matches!(
+                        inner_clean.to_ascii_lowercase().as_str(),
+                        "builder" | "tech lead" | "qa reviewer" | "qa" | "chief of staff" | "researcher"
+                    );
+                if is_bot_tag {
+                    s = s[..open].trim().to_string();
+                }
+            }
+        }
+        // Strip trailing `— @BotName` / `- BotName`
+        for sep in [" — ", " – ", " - "] {
+            if let Some(pos) = s.rfind(sep) {
+                let tail = s[pos + sep.len()..].trim().trim_start_matches('@').trim();
+                let is_bot_tag = bots
+                    .iter()
+                    .any(|b| b.name.trim().eq_ignore_ascii_case(tail));
+                if is_bot_tag && pos >= 4 {
+                    s = s[..pos].trim().to_string();
+                    break;
+                }
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s
+}
+
+fn strip_leading_owner_prefix(text: &str, bots: &[Bot]) -> String {
+    let trimmed = text.trim();
+    let without_at = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    for bot in bots {
+        let name = bot.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(rest) = strip_leading_ci(without_at, name) {
+            let after_sep = rest
+                .trim_start()
+                .strip_prefix(':')
+                .or_else(|| rest.trim_start().strip_prefix('—'))
+                .or_else(|| rest.trim_start().strip_prefix('–'))
+                .or_else(|| rest.trim_start().strip_prefix('-'));
+            if let Some(body) = after_sep {
+                let body = body.trim();
+                if body.chars().count() >= 4 {
+                    return body.to_string();
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn extract_step_title(raw_item: &str, bots: &[Bot]) -> String {
+    let trimmed = raw_item.trim();
+    let mut candidate = String::new();
+
+    // 1. Bold lead-in: `**Step title**: details...` or `**Step title** — details...`
+    if let Some(after_open) = trimmed.strip_prefix("**") {
+        if let Some(close_idx) = after_open.find("**") {
+            let bold_raw = strip_markdown_inline(&after_open[..close_idx]);
+            let bold_clean = strip_trailing_owner_tags(&bold_raw, bots);
+            let bold_clean = bold_clean
+                .trim()
+                .trim_end_matches([':', '.', '-', '—', '–'])
+                .trim();
+            let bold_stripped = strip_generic_step_label_prefix(bold_clean);
+            let rest_after_bold = after_open[close_idx + 2..]
+                .trim_start()
+                .trim_start_matches([':', '-', '—', '–'])
+                .trim();
+            let is_just_bot = bots
+                .iter()
+                .any(|b| b.name.trim().eq_ignore_ascii_case(bold_stripped.trim_start_matches('@')));
+
+            if !bold_stripped.is_empty() && bold_stripped.chars().count() >= 4 && !is_just_bot {
+                candidate = bold_stripped.to_string();
+            } else if !rest_after_bold.is_empty() {
+                candidate = strip_markdown_inline(rest_after_bold);
+            }
+        }
+    }
+
+    if candidate.is_empty() {
+        let plain = strip_markdown_inline(trimmed);
+        let no_prefix = strip_leading_owner_prefix(&plain, bots);
+        let no_generic = strip_generic_step_label_prefix(&no_prefix).to_string();
+        let no_tags = strip_trailing_owner_tags(&no_generic, bots);
+        let mut clause = no_tags.as_str();
+        for sep in [" — ", " – ", ": "] {
+            if let Some(pos) = clause.find(sep) {
+                let head = clause[..pos].trim();
+                if head.split_whitespace().count() >= 2
+                    && head.chars().count() >= 8
+                    && head.chars().count() <= 85
+                {
+                    clause = head;
+                    break;
+                }
+            }
+        }
+        if clause.chars().count() > 100 {
+            if let Some(dot) = clause.find(". ") {
+                let head = clause[..dot].trim();
+                if head.chars().count() >= 12 {
+                    clause = head;
+                }
+            }
+        }
+        candidate = clause.to_string();
+    }
+
+    let cleaned = strip_trailing_owner_tags(&candidate, bots);
+    let cleaned = cleaned
+        .trim()
+        .trim_matches(|c: char| matches!(c, '-' | '•' | '*' | ' '))
+        .trim_end_matches([':', '.', ',', ';', '-', '—', '–'])
+        .trim();
+    if cleaned.chars().count() > 100 {
+        trim_words_to_limit(cleaned, 100, None)
+    } else {
+        truncate_chars(cleaned, 120)
+    }
+}
+
+/// Fallback extractor that parses concrete numbered logical implementation steps from a
+/// planner/implementer markdown response when no explicit ```task-updates block was emitted.
+/// Ignores fenced code blocks, indented sub-bullets, and `Re-plan if:` / non-plan sections.
+pub fn extract_logical_steps_from_plan(
+    content: &str,
+    default_owner: Option<&str>,
+    bots: &[Bot],
+) -> Vec<GoalTaskDraft> {
+    struct PlanSection {
+        is_plan: bool,
+        is_excluded: bool,
+        items: Vec<String>,
+    }
+
+    let mut sections: Vec<PlanSection> = vec![PlanSection {
+        is_plan: false,
+        is_excluded: false,
+        items: Vec::new(),
+    }];
+    let mut heading_steps: Vec<String> = Vec::new();
+    let mut in_code_fence = false;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence {
+            continue;
+        }
+
+        if let Some(step_heading) = parse_step_heading(raw_line) {
+            if !sections.last().map(|s| s.is_excluded).unwrap_or(false)
+                && !is_replan_trigger_line(step_heading)
+            {
+                heading_steps.push(step_heading.to_string());
+            }
+            continue;
+        }
+
+        if let Some(heading_norm) = parse_plan_section_heading(raw_line) {
+            sections.push(PlanSection {
+                is_plan: is_plan_heading(&heading_norm),
+                is_excluded: is_excluded_plan_heading(&heading_norm),
+                items: Vec::new(),
+            });
+            continue;
+        }
+
+        if let Some(item) = parse_top_level_numbered_item(raw_line) {
+            if let Some(cur) = sections.last_mut() {
+                if !cur.is_excluded && !is_replan_trigger_line(item) {
+                    cur.items.push(item.to_string());
+                }
+            }
+        }
+    }
+
+    let plan_section_items: Vec<String> = sections
+        .iter()
+        .filter(|s| s.is_plan && !s.is_excluded)
+        .flat_map(|s| s.items.iter().cloned())
+        .collect();
+
+    let selected: Vec<String> = if plan_section_items.len() >= 2 {
+        plan_section_items
+    } else if heading_steps.len() >= 2 {
+        heading_steps
+    } else if let Some(sec) = sections
+        .iter()
+        .find(|s| !s.is_excluded && s.items.len() >= 2)
+    {
+        sec.items.clone()
+    } else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<GoalTaskDraft> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for raw_item in selected {
+        if out.len() >= MAX_WORKFLOW_TASKS {
+            break;
+        }
+        let title = extract_step_title(&raw_item, bots);
+        if title.chars().count() < 3 {
+            continue;
+        }
+        if !seen.insert(title.to_ascii_lowercase()) {
+            continue;
+        }
+        let owner = infer_step_owner(&raw_item, default_owner, bots);
+        out.push(GoalTaskDraft {
+            title,
+            owner,
+            status: None,
+        });
+    }
+
+    if out.len() < 2 {
+        Vec::new()
+    } else {
+        out
     }
 }
 
@@ -1601,7 +2257,7 @@ pub fn build_workflow_prompt_context(
                      - If `@Tech Lead` and `@Builder` are in the thread: `@Tech Lead` investigates read-only, writes concrete step-by-step instructions naming exact files/symbols and verification commands, and hands off to `@Builder` (never tag `@Builder` alongside `@Tech Lead` before a plan exists). `@Builder` executes `@Tech Lead`'s plan, runs builds/tests, and hands back to `@Tech Lead` when done or stuck. `@Tech Lead` reviews `@Builder`'s work and either sends fixes back to `@Builder`, hands to `@QA Reviewer`, or hands to `@Chief of Staff` (or summarizes directly if Chief of Staff is absent) once complete.\n\
                      - **Atomic Git Commits**: When working in a git repository, break changes into **very atomic commits** (one small, focused logical change per commit) so Guide can isolate important behavior changes in a file from mechanical or supporting edits. Keep core behavior/feature/fix/API/security edits in separate commits from supporting edits (refactors, renames, formatting/styling, imports/boilerplate, tests, docs), especially when both touch the same file. Use clear conventional-style subjects (`feat:`, `fix:`, `security:`, `perf:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`). `@Tech Lead` structures planned steps along atomic commit boundaries; `@Builder` stages and commits each verified logical unit cleanly (`git add <paths> && git commit -m \"...\"`) instead of leaving changes uncommitted or bundled in one commit. Never push to a remote unless explicitly asked.\n\
                      - Non-overlapping research or QA tracks can be tagged in parallel when they do not depend on unbuilt edits.\n\
-                     - Optional task progress updates: when refining the high-level plan or completing a milestone, you may append a lightweight fenced ```task-updates JSON array (stripped from visible prose) like `[{\"title\": \"Short milestone\", \"status\": \"in_progress | done | needs_input | failed\", \"owner\": \"Builder\"}]`.\n\
+                     - **Logical Task Breakdown & Progress (`task-updates`)**: When `@Tech Lead` produces an implementation plan and hands off to `@Builder` (or any bot begins multi-step implementation of defined work), break the work into **concrete logical implementation & verification steps** matching the actual atomic units being built (no fixed 3–6 limit) by appending a fenced ```task-updates JSON object (stripped from visible prose): `{\"replace\": true, \"tasks\": [{\"title\": \"Concrete logical step\", \"status\": \"done | in_progress | pending\", \"owner\": \"Tech Lead | Builder | QA Reviewer\"}]}` (mark completed planning/spec steps `\"done\"`, the active next step `\"in_progress\"`, and remaining steps `\"pending\"`). As each step starts or completes, `@Builder` and specialists should append lightweight ```task-updates JSON arrays like `[{\"title\": \"Concrete logical step\", \"status\": \"in_progress | done | needs_input | failed\", \"owner\": \"Builder\"}]`.\n\
                      - When all work is verified and complete, present a short, user-facing final summary of ONLY what functionality was added, changed, or fixed in plain language without tagging more teammates—omit file paths, commit hashes, symbol names, diff stats, and test logs because Guide already covers file-level technicals. Only raise a `### Open Decisions` card if genuinely blocked on a user decision (prefix with `[Product]`, `[Technical]`, or `[Refines Goal: <section>]` / `[Refines Product: <section>]` / `[Refines Technical: <section>]` when refining a specific section).",
                 );
                 sections.push(buf);
@@ -1633,7 +2289,7 @@ pub fn build_workflow_prompt_context(
                    ]\n\
                  }\n\
                  ```\n\
-                 - Include 3-6 concise outcome-level `tasks` in execution order explaining how to achieve the goal, each with a short `\"title\"` and `\"owner\"` (e.g. `\"Chief of Staff\"`, `\"Tech Lead\"`, `\"Builder\"`, `\"QA Reviewer\"`, or another available agent).\n\
+                 - Include as many or as few concise outcome-level `tasks` as the goal naturally requires (no fixed 3–6 limit — 1–2 for a tiny tweak, more for multi-part work) in execution order explaining how to achieve the goal, each with a short `\"title\"` and `\"owner\"` (e.g. `\"Chief of Staff\"`, `\"Tech Lead\"`, `\"Builder\"`, `\"QA Reviewer\"`, or another available agent).\n\
                  - Tag each `grill_questions` item with `\"category\": \"product\"` (user-facing behavior, scope, UX) or `\"category\": \"technical\"` (architecture, APIs, persistence, performance). If a question refines only a specific section of an earlier layer, also include `\"refines_layer\": \"goal\" | \"product\" | \"technical\"`, `\"refines_section\": \"Short section name\"`, and `\"proposed_change\": \"Concise delta\"`.\n\
                  - For simple + low-risk goals (including Quick Tasks): set `\"needs_grill\": false`, `\"grill_questions\": []`, and hand off engineering work **only to `@Tech Lead`** first (do NOT tag `@Builder` in the same turn—Tech Lead inspects read-only, writes the plan, and guides `@Builder`). You may optionally tag `@Researcher` alongside `@Tech Lead` for independent read-only context.\n\
                  - For moderate/complex or medium/high-risk tasks with meaningful product or hard-to-reverse technical choices: set `\"needs_grill\": true`, include 2-5 crisp `grill_questions`, and do NOT start implementing yet.\n\
@@ -4118,7 +4774,8 @@ Handing off to @Builder."#;
             "Finished designing the API contract.\n\nHanding off to @Builder."
         );
         let updates = updates.expect("should parse task-updates block");
-        assert_eq!(updates.len(), 3);
+        assert!(!updates.replace);
+        assert_eq!(updates.tasks.len(), 3);
 
         let mut tasks = vec![
             WorkflowTask {
@@ -4229,5 +4886,150 @@ Handing off to @Builder."#;
         assert_eq!(tasks[1].status, "done");
         assert_eq!(tasks[2].status, "failed");
         assert_eq!(tasks[3].status, "done");
+    }
+
+    #[test]
+    fn test_unbounded_workflow_tasks_over_eight_preserved_in_order() {
+        let bots = sample_bots();
+        let ten_titles: Vec<GoalTaskDraft> = (1..=10)
+            .map(|i| GoalTaskDraft {
+                title: format!("Logical step {i}"),
+                owner: Some("Builder".into()),
+                status: None,
+            })
+            .collect();
+        let assessment = GoalAssessment {
+            thread_title: Some("Large Multi-Step Migration".into()),
+            goal: "Migrate billing pipeline across 10 concrete steps".into(),
+            context_summary: String::new(),
+            difficulty: "complex".into(),
+            risk: "medium".into(),
+            needs_grill: false,
+            rationale: String::new(),
+            recommended_team: None,
+            recommended_agents: vec![],
+            grill_questions: vec![],
+            tasks: ten_titles,
+        };
+        let mut wf_tasks = build_workflow_tasks_from_assessment(&assessment, &bots);
+        assert_eq!(wf_tasks.len(), 10);
+        for (i, t) in wf_tasks.iter().enumerate() {
+            assert_eq!(t.title, format!("Logical step {}", i + 1));
+            assert_eq!(t.id, format!("task-{}", i + 1));
+        }
+
+        // Appending 6 more via task-updates preserves all 16 cleanly (well above old 6/8/12 caps)
+        let extra = TaskUpdatePayload {
+            replace: false,
+            tasks: (11..=16)
+                .map(|i| GoalTaskDraft {
+                    title: format!("Logical step {i}"),
+                    owner: Some("QA Reviewer".into()),
+                    status: Some("pending".into()),
+                })
+                .collect(),
+        };
+        apply_task_updates(&mut wf_tasks, &extra, &bots);
+        assert_eq!(wf_tasks.len(), 16);
+        assert_eq!(wf_tasks[15].title, "Logical step 16");
+        assert_eq!(
+            wf_tasks[15].owner_bot_id.as_deref(),
+            Some("bot-qa-reviewer")
+        );
+    }
+
+    #[test]
+    fn test_parse_and_apply_task_updates_replace_preserves_done_state() {
+        let bots = sample_bots();
+        let raw = r#"Plan locked. Handing off concrete logical steps to @Builder.
+```task-updates
+{
+  "replace": true,
+  "tasks": [
+    {"title": "Clarify key decisions & lock spec", "status": "pending", "owner": "Chief of Staff"},
+    {"title": "Add TaskUpdatePayload schema", "status": "in_progress", "owner": "Builder"},
+    {"title": "Wire plan expansion in runs.rs", "status": "pending", "owner": "Builder"},
+    {"title": "Add unit and integration tests", "status": "pending", "owner": "QA Reviewer"}
+  ]
+}
+```"#;
+
+        let (prose, payload) = parse_task_updates(raw);
+        assert_eq!(
+            prose,
+            "Plan locked. Handing off concrete logical steps to @Builder."
+        );
+        let payload = payload.expect("should parse replace object form");
+        assert!(payload.replace);
+        assert_eq!(payload.tasks.len(), 4);
+
+        let mut tasks = vec![
+            WorkflowTask {
+                id: "task-1".into(),
+                title: "Clarify key decisions & lock spec".into(),
+                status: "done".into(),
+                owner_bot_id: Some("bot-chief-of-staff".into()),
+                owner_bot_name: Some("Chief of Staff".into()),
+            },
+            WorkflowTask {
+                id: "task-2".into(),
+                title: "Implement feature".into(),
+                status: "pending".into(),
+                owner_bot_id: Some("bot-builder".into()),
+                owner_bot_name: Some("Builder".into()),
+            },
+        ];
+
+        apply_task_updates(&mut tasks, &payload, &bots);
+        assert_eq!(tasks.len(), 4);
+        // Existing matching `done` status must never regress even if incoming says `pending`
+        assert_eq!(tasks[0].title, "Clarify key decisions & lock spec");
+        assert_eq!(tasks[0].status, "done");
+        assert_eq!(tasks[1].title, "Add TaskUpdatePayload schema");
+        assert_eq!(tasks[1].status, "in_progress");
+        assert_eq!(tasks[1].owner_bot_id.as_deref(), Some("bot-builder"));
+        assert_eq!(tasks[2].title, "Wire plan expansion in runs.rs");
+        assert_eq!(tasks[2].status, "pending");
+        assert_eq!(tasks[3].title, "Add unit and integration tests");
+        assert_eq!(tasks[3].owner_bot_id.as_deref(), Some("bot-qa-reviewer"));
+    }
+
+    #[test]
+    fn test_extract_logical_steps_from_tech_lead_plan() {
+        let bots = sample_bots();
+        let plan = r#"Investigated the codebase read-only. Here is the implementation plan for @Builder:
+
+### Implementation Plan
+1. **Add TaskUpdatePayload struct**: Update `backend/src/orchestrator.rs` to support `replace: true`.
+   - Keep backwards compatibility with JSON array form.
+   - Raise safety ceiling to 24.
+2. **Implement fallback step extractor**: Add `extract_logical_steps_from_plan` in `orchestrator.rs`.
+3. **Update Tech Lead & Builder prompts**: Instruct bots in `llm.rs` to break work into concrete logical steps.
+4. **Wire auto-expansion into runs.rs** (@Builder): Hook into responder & handoff completion paths.
+5. **Verify end-to-end tests & SSE events** (@QA Reviewer): Run `cargo test` and `bun test`.
+
+```rust
+// Example snippet inside code fence — numbered lines here must be ignored:
+// 1. Not a real task
+// 2. Also not a task
+```
+
+### Re-plan if:
+1. Existing workflow SSE tests break unexpectedly.
+2. Persisted thread JSON fails deserialization."#;
+
+        let steps = extract_logical_steps_from_plan(plan, Some("Builder"), &bots);
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0].title, "Add TaskUpdatePayload struct");
+        assert_eq!(steps[0].owner.as_deref(), Some("Builder"));
+        assert_eq!(steps[1].title, "Implement fallback step extractor");
+        assert_eq!(steps[1].owner.as_deref(), Some("Builder"));
+        assert_eq!(steps[2].title, "Update Tech Lead & Builder prompts");
+        // Must NOT misattribute to Tech Lead just because "Tech Lead" appears in the title text
+        assert_eq!(steps[2].owner.as_deref(), Some("Builder"));
+        assert_eq!(steps[3].title, "Wire auto-expansion into runs.rs");
+        assert_eq!(steps[3].owner.as_deref(), Some("Builder"));
+        assert_eq!(steps[4].title, "Verify end-to-end tests & SSE events");
+        assert_eq!(steps[4].owner.as_deref(), Some("QA Reviewer"));
     }
 }

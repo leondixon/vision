@@ -659,7 +659,7 @@ struct ParallelHandoffOutput {
     item: PreparedHandoffItem,
     full_text: String,
     clean_prose: String,
-    task_updates: Option<Vec<orchestrator::GoalTaskDraft>>,
+    task_updates: Option<orchestrator::TaskUpdatePayload>,
     artifact_blocks: Vec<artifacts::ParsedArtifactBlock>,
     tool_art_ids: Vec<String>,
     had_error: bool,
@@ -1780,6 +1780,72 @@ impl RunManager {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn apply_turn_workflow_task_updates(
+        &self,
+        handle: &Arc<ActiveRunHandle>,
+        thread: &mut Thread,
+        responder: &Bot,
+        all_bots: &[Bot],
+        final_content: &str,
+        reply_mentions: &[String],
+        parsed_task_updates: Option<&orchestrator::TaskUpdatePayload>,
+        turn_status: &str,
+    ) {
+        let explicit_handoff_to_id =
+            resolve_chatter_recipient(&responder.id, reply_mentions, all_bots);
+        self.update_and_broadcast_workflow_tasks(handle, thread, |wf| {
+            let stage = wf.stage.clone();
+            orchestrator::advance_workflow_tasks_for_turn(
+                &mut wf.tasks,
+                responder,
+                &stage,
+                turn_status,
+            );
+            if let Some(updates) = parsed_task_updates {
+                orchestrator::apply_task_updates(&mut wf.tasks, updates, all_bots);
+            } else if stage == "implementing" && turn_status != "failed" {
+                let handoff_recipient_bot = explicit_handoff_to_id
+                    .as_deref()
+                    .and_then(|bid| all_bots.iter().find(|b| b.id == bid));
+                let hands_off_to_implementer = handoff_recipient_bot
+                    .map(|b| b.role != "chief_of_staff" && b.id != responder.id)
+                    .unwrap_or(false);
+                let is_planner_or_kickoff =
+                    llm::is_tech_lead_bot(responder) || hands_off_to_implementer;
+                if is_planner_or_kickoff
+                    && orchestrator::can_expand_coarse_tasks_from_plan(&wf.tasks)
+                {
+                    let default_owner = handoff_recipient_bot
+                        .filter(|b| b.role != "chief_of_staff")
+                        .map(|b| b.name.as_str())
+                        .or_else(|| {
+                            if llm::is_tech_lead_bot(responder) {
+                                all_bots
+                                    .iter()
+                                    .find(|b| llm::is_builder_bot(b))
+                                    .map(|b| b.name.as_str())
+                            } else {
+                                Some(responder.name.as_str())
+                            }
+                        });
+                    let plan_steps = orchestrator::extract_logical_steps_from_plan(
+                        final_content,
+                        default_owner,
+                        all_bots,
+                    );
+                    if plan_steps.len() >= 2 {
+                        orchestrator::expand_workflow_tasks_from_plan_steps(
+                            &mut wf.tasks,
+                            &plan_steps,
+                            all_bots,
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn process_main_thread_responder_output(
         &self,
         handle: &Arc<ActiveRunHandle>,
@@ -2135,15 +2201,15 @@ impl RunManager {
             wf.stage = "spec_review".to_string();
             wf.spec_markdown = spec_md.clone();
             wf.spec_approved_at = None;
-            if let Some(ref updates) = parsed_task_updates {
-                orchestrator::apply_task_updates(&mut wf.tasks, updates, all_bots);
-            }
             orchestrator::advance_workflow_tasks_for_turn(
                 &mut wf.tasks,
                 responder,
                 "spec_review",
                 "completed",
             );
+            if let Some(ref updates) = parsed_task_updates {
+                orchestrator::apply_task_updates(&mut wf.tasks, updates, all_bots);
+            }
             wf.updated_at = Utc::now().to_rfc3339();
 
             let settled_count = self
@@ -2347,18 +2413,16 @@ impl RunManager {
             } else {
                 "completed"
             };
-            self.update_and_broadcast_workflow_tasks(handle, thread, |wf| {
-                if let Some(ref updates) = parsed_task_updates {
-                    orchestrator::apply_task_updates(&mut wf.tasks, updates, all_bots);
-                }
-                let stage = wf.stage.clone();
-                orchestrator::advance_workflow_tasks_for_turn(
-                    &mut wf.tasks,
-                    responder,
-                    &stage,
-                    turn_status,
-                );
-            });
+            self.apply_turn_workflow_task_updates(
+                handle,
+                thread,
+                responder,
+                all_bots,
+                &final_content,
+                &reply_mentions,
+                parsed_task_updates.as_ref(),
+                turn_status,
+            );
         }
 
         let handoff_source_id = status_msg_id
@@ -2630,18 +2694,16 @@ impl RunManager {
             } else {
                 "completed"
             };
-            self.update_and_broadcast_workflow_tasks(handle, thread, |wf| {
-                if let Some(ref updates) = task_updates {
-                    orchestrator::apply_task_updates(&mut wf.tasks, updates, all_bots);
-                }
-                let stage = wf.stage.clone();
-                orchestrator::advance_workflow_tasks_for_turn(
-                    &mut wf.tasks,
-                    &responder,
-                    &stage,
-                    turn_status,
-                );
-            });
+            self.apply_turn_workflow_task_updates(
+                handle,
+                thread,
+                &responder,
+                all_bots,
+                &final_content,
+                &reply_mentions,
+                task_updates.as_ref(),
+                turn_status,
+            );
         }
 
         let next_source_id = pickup_msg_id
@@ -5310,5 +5372,190 @@ mod tests {
         assert_eq!(preserved.len(), 3);
         assert_eq!(preserved[0].status, "done");
         assert_eq!(preserved[1].status, "in_progress");
+    }
+
+    #[test]
+    fn test_tech_lead_plan_expands_coarse_tasks_into_concrete_logical_steps_and_broadcasts() {
+        let db = Database::open_in_memory().unwrap();
+        let rm = RunManager::new(db.clone());
+        let all_bots = db.list_bots().unwrap();
+        let chief = all_bots
+            .iter()
+            .find(|b| b.id == "bot-chief-of-staff")
+            .unwrap()
+            .clone();
+        let lead = all_bots
+            .iter()
+            .find(|b| b.id == "bot-tech-lead")
+            .unwrap()
+            .clone();
+        let builder = all_bots
+            .iter()
+            .find(|b| b.id == "bot-builder")
+            .unwrap()
+            .clone();
+        let qa = all_bots
+            .iter()
+            .find(|b| b.id == "bot-qa-reviewer")
+            .unwrap()
+            .clone();
+
+        let mut thread = db
+            .create_thread(CreateThreadReq {
+                title: "Focus Timer".into(),
+                slug: None,
+                topic: Some("Build focus timer".into()),
+                participant_ids: vec![
+                    chief.id.clone(),
+                    lead.id.clone(),
+                    builder.id.clone(),
+                    qa.id.clone(),
+                ],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        let (tx, mut rx) = broadcast::channel(64);
+        let (stop_tx, _stop_rx) = watch::channel(StopSignal::Running);
+        let handle = Arc::new(ActiveRunHandle {
+            run_id: "run-plan-expand".into(),
+            scope_type: "thread".into(),
+            scope_id: thread.id.clone(),
+            trigger_message_id: None,
+            created_at: Utc::now().to_rfc3339(),
+            tx,
+            stop_tx,
+            snapshot: Arc::new(RwLock::new(LiveRunSnapshot {
+                working_bots: vec![],
+                thinking_bot: None,
+                streaming_text: String::new(),
+                active_bot_id: None,
+                active_bot_name: None,
+                active_activity: None,
+                attempt_count: 1,
+                updated_at: Utc::now().to_rfc3339(),
+            })),
+        });
+        let mut state = ThreadRunState {
+            thread_id: thread.id.clone(),
+            is_main_thread: true,
+            user_msg_id: "user-msg-plan".into(),
+            pending_responders: VecDeque::new(),
+            active_responder_bot_id: None,
+            active_responder_bot_ids: vec![],
+            handoff_queue: VecDeque::new(),
+            active_handoff: None,
+            active_handoffs: vec![],
+            reply_counts: HashMap::new(),
+            queued_bot_ids: HashSet::new(),
+            turn_transcript: vec![],
+            resume_note: None,
+            run_started_at: String::new(),
+        };
+        let root_id = thread.id.clone();
+
+        // 1. Chief of Staff creates coarse initial milestones (fallback synthesis)
+        let intake_reply = r#"Looks clear and low risk. Routing to @Tech Lead.
+```goal-assessment
+{
+  "thread_title": "Focus Timer Widget",
+  "goal": "Build a 25:00 focus timer widget with keyboard controls",
+  "difficulty": "simple",
+  "risk": "low",
+  "needs_grill": false,
+  "recommended_agents": ["Tech Lead", "Builder", "QA Reviewer"]
+}
+```"#;
+        rm.process_main_thread_responder_output(
+            &handle,
+            &mut thread,
+            &all_bots,
+            &root_id,
+            &mut state,
+            &chief,
+            intake_reply,
+            &[],
+        );
+        let coarse = &thread.workflow.as_ref().unwrap().tasks;
+        assert_eq!(coarse.len(), 3);
+        assert_eq!(coarse[0].title, "Plan approach for Focus Timer Widget");
+
+        // Mark Tech Lead's planning task in_progress (as happens when Tech Lead starts its turn)
+        rm.update_and_broadcast_workflow_tasks(&handle, &mut thread, |wf| {
+            orchestrator::advance_workflow_tasks_for_turn(
+                &mut wf.tasks,
+                &lead,
+                "implementing",
+                "start",
+            );
+        });
+        assert_eq!(
+            thread.workflow.as_ref().unwrap().tasks[0].status,
+            "in_progress"
+        );
+
+        // Drain channel before Tech Lead's plan turn
+        while rx.try_recv().is_ok() {}
+
+        // 2. Tech Lead outputs a concrete numbered plan for @Builder (without ```task-updates)
+        let tech_lead_plan = r#"I've inspected the frontend layout. Here is the concrete plan for @Builder:
+
+### Implementation Plan
+1. **Create focus timer state store**: Add countdown state, pause/resume, and drift-free ticking in `src/lib/timer.ts`.
+2. **Build FocusTimer component**: Render MM:SS readout and start/pause/reset controls in `src/lib/FocusTimer.svelte`.
+3. **Wire keyboard shortcuts & ARIA live updates**: Support Space and R keys with screen-reader announcements.
+4. **Mount FocusTimer in sidebar rail**: Integrate the widget into `App.svelte`.
+5. **Verify timer behavior & accessibility** (@QA Reviewer): Run unit tests and check keyboard navigation.
+
+### Re-plan if:
+1. Existing sidebar layout overflows on narrow viewports.
+
+Handing off to @Builder."#;
+
+        rm.process_main_thread_responder_output(
+            &handle,
+            &mut thread,
+            &all_bots,
+            &root_id,
+            &mut state,
+            &lead,
+            tech_lead_plan,
+            &[],
+        );
+
+        let expanded = &thread.workflow.as_ref().unwrap().tasks;
+        // Preserves Tech Lead's completed planning task + all 5 concrete logical steps
+        assert_eq!(expanded.len(), 6);
+        assert_eq!(expanded[0].title, "Plan approach for Focus Timer Widget");
+        assert_eq!(expanded[0].status, "done");
+        assert_eq!(expanded[1].title, "Create focus timer state store");
+        assert_eq!(expanded[1].owner_bot_id.as_deref(), Some("bot-builder"));
+        assert_eq!(expanded[1].status, "pending");
+        assert_eq!(expanded[2].title, "Build FocusTimer component");
+        assert_eq!(expanded[3].title, "Wire keyboard shortcuts & ARIA live updates");
+        assert_eq!(expanded[4].title, "Mount FocusTimer in sidebar rail");
+        assert_eq!(expanded[5].title, "Verify timer behavior & accessibility");
+        assert_eq!(expanded[5].owner_bot_id.as_deref(), Some("bot-qa-reviewer"));
+
+        let mut saw_expanded_sse = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let RunEvent::Thread(ThreadStreamEvent::WorkflowUpdated { thread: ev_thr }) = ev {
+                if ev_thr.workflow.as_ref().unwrap().tasks.len() == 6 {
+                    saw_expanded_sse = true;
+                }
+            }
+        }
+        assert!(
+            saw_expanded_sse,
+            "expected WorkflowUpdated SSE with expanded logical steps"
+        );
     }
 }
