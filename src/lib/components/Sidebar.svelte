@@ -330,6 +330,64 @@
     return null;
   }
 
+  function getThreadTeamLabel(thread: Thread): { name: string; title: string } | null {
+    const wf = thread.workflow;
+    if (wf?.team_applied && (wf.recommended_team_id || wf.recommended_team_name?.trim())) {
+      const recId = wf.recommended_team_id?.trim() || '';
+      const recName = wf.recommended_team_name?.trim() || '';
+      const matched =
+        (recId ? store.teams.find((t) => t.id === recId) : undefined) ??
+        (recName
+          ? store.teams.find((t) => t.name.trim().toLowerCase() === recName.toLowerCase())
+          : undefined);
+      if (matched) {
+        const name = matched.name.trim();
+        if (name) {
+          const members = matched.members.map((m) => m.name).filter(Boolean);
+          return { name, title: members.join(', ') || name };
+        }
+      }
+      if (recName) {
+        return { name: recName, title: recName };
+      }
+    }
+
+    const participants = thread.participants ?? [];
+    if (participants.length >= 2 && store.teams.length > 0) {
+      const participantIds = new Set(participants.map((p) => p.bot_id));
+      let bestTeam: Team | null = null;
+      let bestExact = false;
+      let bestSize = 0;
+
+      for (const team of store.teams) {
+        if (team.members.length < 2) continue;
+        if (!team.name.trim()) continue;
+        const allPresent = team.members.every((m) => participantIds.has(m.bot_id));
+        if (!allPresent) continue;
+
+        const isExact = team.members.length === participantIds.size;
+        const size = team.members.length;
+        if (
+          !bestTeam ||
+          (isExact && !bestExact) ||
+          (isExact === bestExact && size > bestSize)
+        ) {
+          bestTeam = team;
+          bestExact = isExact;
+          bestSize = size;
+        }
+      }
+
+      if (bestTeam) {
+        const name = bestTeam.name.trim();
+        const members = bestTeam.members.map((m) => m.name).filter(Boolean);
+        return { name, title: members.join(', ') || name };
+      }
+    }
+
+    return null;
+  }
+
   function startRenameBot(bot: Bot) {
     botContextMenu = null;
     renamingBotId = bot.id;
@@ -624,6 +682,8 @@
         {@const tWorking = store.getThreadWorkingBots(thread.id)}
         {@const tBusy = store.isThreadStreaming(thread.id) || tWorking.length > 0}
         {@const tProject = getThreadProjectLabel(thread)}
+        {@const tTeam = getThreadTeamLabel(thread)}
+        {@const hasBotsOrTeam = Boolean(tTeam || tWorking.length > 0 || thread.participants.length > 0)}
         <div
           class="thread-row"
           class:selected={store.activeView === 'thread' && !store.botSettingsOpen && store.activeThread?.id === thread.id}
@@ -705,7 +765,7 @@
             </div>
           </div>
 
-          {#if tBusy || thread.last_message_preview || thread.title || (thread.side_thread_count ?? 0) > 0 || thread.participants.length > 0}
+          {#if tBusy || thread.last_message_preview || thread.title || (thread.side_thread_count ?? 0) > 0}
             <div class="thread-sub">
               {#if tBusy}
                 <div class="thread-preview is-working-preview">
@@ -721,57 +781,85 @@
                 </div>
               {/if}
 
-              {#if (thread.side_thread_count ?? 0) > 0 || tWorking.length > 0 || thread.participants.length > 0}
+              {#if (thread.side_thread_count ?? 0) > 0}
                 <div class="thread-meta-right">
-                  {#if (thread.side_thread_count ?? 0) > 0}
-                    <span
-                      class="side-count-pill"
-                      title="{thread.side_thread_count} side {thread.side_thread_count === 1 ? 'thread' : 'threads'}"
-                    >
-                      <GitBranch size={9.5} />
-                      <span>{thread.side_thread_count}</span>
-                    </span>
-                  {/if}
-
-                  {#if tWorking.length > 0}
-                    <div class="mini-stack">
-                      {#each tWorking.slice(0, 3) as wb (wb.id)}
-                        <span class="mini-av is-working" title={`${wb.name} is working`}>
-                          <BotAvatar shape={wb.shape} color={wb.color} size={15} outlined={true} animate="think" />
-                        </span>
-                      {/each}
-                    </div>
-                  {:else if thread.participants.length > 0}
-                    <div class="mini-stack">
-                      {#each thread.participants.slice(0, 3) as p (p.bot_id)}
-                        <span class="mini-av">
-                          <BotAvatar shape={p.shape} color={p.color} size={15} outlined={true} />
-                        </span>
-                      {/each}
-                    </div>
-                  {/if}
+                  <span
+                    class="side-count-pill"
+                    title="{thread.side_thread_count} side {thread.side_thread_count === 1 ? 'thread' : 'threads'}"
+                  >
+                    <GitBranch size={9.5} />
+                    <span>{thread.side_thread_count}</span>
+                  </span>
                 </div>
               {/if}
             </div>
           {/if}
 
-          {#if tProject}
+          {#if tProject || hasBotsOrTeam}
             <div class="thread-project-row">
-              <span
-                class="thread-project-tag"
-                title={tProject.title}
-                aria-label={tProject.extraCount > 0
-                  ? `Project: ${tProject.label} and ${tProject.extraCount} more`
-                  : `Project: ${tProject.label}`}
-              >
-                <span class="thread-project-ico" aria-hidden="true">
-                  <Folder size={9.5} strokeWidth={1.9} />
+              {#if tProject}
+                <span
+                  class="thread-project-tag"
+                  title={tProject.title}
+                  aria-label={tProject.extraCount > 0
+                    ? `Project: ${tProject.label} and ${tProject.extraCount} more`
+                    : `Project: ${tProject.label}`}
+                >
+                  <span class="thread-project-ico" aria-hidden="true">
+                    <Folder size={9.5} strokeWidth={1.9} />
+                  </span>
+                  <span class="thread-project-name">{tProject.label}</span>
+                  {#if tProject.extraCount > 0}
+                    <span class="thread-project-extra">+{tProject.extraCount}</span>
+                  {/if}
                 </span>
-                <span class="thread-project-name">{tProject.label}</span>
-                {#if tProject.extraCount > 0}
-                  <span class="thread-project-extra">+{tProject.extraCount}</span>
-                {/if}
-              </span>
+              {/if}
+
+              {#if tProject && hasBotsOrTeam}
+                <span class="thread-subtext-sep" aria-hidden="true">·</span>
+              {/if}
+
+              {#if tTeam}
+                <span
+                  class="thread-team-tag"
+                  title={tWorking.length > 0
+                    ? `${tTeam.title !== tTeam.name ? `${tTeam.name}: ${tTeam.title}` : tTeam.name} — Working: ${tWorking.map((b) => b.name).join(', ')}`
+                    : tTeam.title !== tTeam.name
+                      ? `${tTeam.name}: ${tTeam.title}`
+                      : tTeam.name}
+                  aria-label={`Team: ${tTeam.name}`}
+                >
+                  <span class="thread-team-ico" aria-hidden="true">
+                    <Users size={9.5} strokeWidth={1.9} />
+                  </span>
+                  <span class="thread-team-name">{tTeam.name}</span>
+                  {#if tWorking.length > 0}
+                    <span class="thread-team-working-dot" aria-hidden="true"></span>
+                  {/if}
+                </span>
+              {:else if tWorking.length > 0}
+                <div
+                  class="mini-stack thread-bots-stack"
+                  aria-label={`Working bots: ${tWorking.map((b) => b.name).join(', ')}`}
+                >
+                  {#each tWorking.slice(0, 3) as wb (wb.id)}
+                    <span class="mini-av is-working" title={`${wb.name} is working`}>
+                      <BotAvatar shape={wb.shape} color={wb.color} size={13} outlined={true} animate="think" />
+                    </span>
+                  {/each}
+                </div>
+              {:else if thread.participants.length > 0}
+                <div
+                  class="mini-stack thread-bots-stack"
+                  aria-label={`Bots: ${thread.participants.map((p) => p.name).join(', ')}`}
+                >
+                  {#each thread.participants.slice(0, 3) as p (p.bot_id)}
+                    <span class="mini-av" title={p.name}>
+                      <BotAvatar shape={p.shape} color={p.color} size={13} outlined={true} />
+                    </span>
+                  {/each}
+                </div>
+              {/if}
             </div>
           {/if}
         </div>
@@ -2453,8 +2541,9 @@
   .thread-project-row {
     display: flex;
     align-items: center;
+    gap: 6px;
     padding-left: 33px;
-    margin-top: 1px;
+    margin-top: 2px;
     min-width: 0;
   }
 
@@ -2464,6 +2553,7 @@
     gap: 3.5px;
     max-width: 100%;
     min-width: 0;
+    flex: 0 1 auto;
     padding: 0;
     border-radius: 0;
     background: transparent;
@@ -2474,11 +2564,13 @@
     line-height: 1.25;
   }
 
-  .thread-row.selected .thread-project-tag {
+  .thread-row.selected .thread-project-tag,
+  .thread-row.selected .thread-team-tag {
     color: var(--text-muted);
   }
 
-  .thread-project-ico {
+  .thread-project-ico,
+  .thread-team-ico {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -2486,7 +2578,8 @@
     opacity: 0.6;
   }
 
-  .thread-project-name {
+  .thread-project-name,
+  .thread-team-name {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -2500,6 +2593,54 @@
     color: var(--text-muted);
     opacity: 0.85;
     font-variant-numeric: tabular-nums;
+  }
+
+  .thread-subtext-sep {
+    flex-shrink: 0;
+    color: var(--text-muted);
+    opacity: 0.55;
+    font-size: 10.5px;
+    line-height: 1;
+    user-select: none;
+  }
+
+  .thread-team-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 3.5px;
+    max-width: 100%;
+    min-width: 0;
+    flex: 0 1 auto;
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 400;
+    line-height: 1.25;
+  }
+
+  .thread-team-working-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: #f59e0b;
+    flex-shrink: 0;
+    margin-left: 1px;
+    animation: sidebar-work-pulse 1.3s ease-in-out infinite;
+  }
+
+  .thread-bots-stack {
+    flex-shrink: 0;
+  }
+
+  .thread-bots-stack .mini-av {
+    margin-left: -4px;
+  }
+
+  .thread-bots-stack .mini-av:first-child {
+    margin-left: 0;
   }
 
   .thread-sub {
