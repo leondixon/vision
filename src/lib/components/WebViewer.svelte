@@ -41,6 +41,9 @@
   let loadError = $state<string | null>(null);
   let iframeKey = $state(0);
   let webviewEl = $state<ElectronWebviewElement | null>(null);
+  let webviewReady = false;
+  let pendingLoadUrl: string | null = null;
+  let lastPropUrl = '';
 
   const isLocalPreview = $derived.by(() => {
     try {
@@ -51,22 +54,34 @@
     }
   });
 
+  function navigateWebview(target: string) {
+    if (!isElectron || !webviewEl) return;
+    if (!webviewReady) {
+      if (!webviewEl.getAttribute('src')) {
+        webviewEl.setAttribute('src', target);
+      } else {
+        pendingLoadUrl = target;
+      }
+      return;
+    }
+    try {
+      if (webviewEl.getURL?.() !== target) {
+        void webviewEl.loadURL(target);
+      }
+    } catch {
+      pendingLoadUrl = target;
+    }
+  }
+
   $effect(() => {
     const target = url;
-    if (target && target !== currentUrl) {
-      currentUrl = target;
-      urlInput = target;
-      loadError = null;
-      if (isElectron && webviewEl) {
-        try {
-          if (webviewEl.getURL?.() !== target) {
-            void webviewEl.loadURL(target);
-          }
-        } catch {
-          // webview may not be dom-ready yet; src prop handles initial load
-        }
-      }
-    }
+    if (!target || target === lastPropUrl) return;
+    lastPropUrl = target;
+    if (target === currentUrl) return;
+    currentUrl = target;
+    urlInput = target;
+    loadError = null;
+    navigateWebview(target);
   });
 
   function normalizeAddress(raw: string): string | null {
@@ -99,13 +114,10 @@
     loadError = null;
     currentUrl = normalized;
     urlInput = normalized;
+    lastPropUrl = normalized;
     onNavigate?.(normalized);
     if (isElectron && webviewEl) {
-      try {
-        void webviewEl.loadURL(normalized);
-      } catch {
-        // fallback handled by src binding
-      }
+      navigateWebview(normalized);
     } else {
       iframeKey += 1;
     }
@@ -162,7 +174,24 @@
   function attachWebview(node: HTMLElement) {
     const wv = node as unknown as ElectronWebviewElement;
     webviewEl = wv;
+    webviewReady = false;
+    pendingLoadUrl = null;
 
+    const onDomReady = () => {
+      webviewReady = true;
+      syncNavFlags(wv);
+      if (pendingLoadUrl) {
+        const nextUrl = pendingLoadUrl;
+        pendingLoadUrl = null;
+        try {
+          if (wv.getURL?.() !== nextUrl) {
+            void wv.loadURL(nextUrl);
+          }
+        } catch {
+          // ignore
+        }
+      }
+    };
     const onStart = () => {
       loading = true;
       loadError = null;
@@ -176,6 +205,7 @@
       if (ev.url) {
         currentUrl = ev.url;
         urlInput = ev.url;
+        lastPropUrl = ev.url;
         onNavigate?.(ev.url);
       }
       syncNavFlags(wv);
@@ -198,6 +228,7 @@
       loadError = ev.errorDescription || `Failed to load page (code ${ev.errorCode ?? 'unknown'})`;
     };
 
+    wv.addEventListener('dom-ready', onDomReady);
     wv.addEventListener('did-start-loading', onStart);
     wv.addEventListener('did-stop-loading', onStop);
     wv.addEventListener('did-navigate', onNav);
@@ -205,14 +236,22 @@
     wv.addEventListener('page-title-updated', onTitle);
     wv.addEventListener('did-fail-load', onFail);
 
+    const startUrl = currentUrl || url;
+    if (startUrl) {
+      wv.setAttribute('src', startUrl);
+    }
+
     return {
       destroy() {
+        wv.removeEventListener('dom-ready', onDomReady);
         wv.removeEventListener('did-start-loading', onStart);
         wv.removeEventListener('did-stop-loading', onStop);
         wv.removeEventListener('did-navigate', onNav);
         wv.removeEventListener('did-navigate-in-page', onNav);
         wv.removeEventListener('page-title-updated', onTitle);
         wv.removeEventListener('did-fail-load', onFail);
+        webviewReady = false;
+        pendingLoadUrl = null;
         if (webviewEl === wv) webviewEl = null;
       }
     };
@@ -322,10 +361,9 @@
     {#if isElectron}
       <webview
         use:attachWebview
-        src={currentUrl || url}
         partition="persist:clankers-viewer"
         allowpopups={true}
-        class="web-surface"
+        class="web-surface webview-surface"
       ></webview>
     {:else}
       {#key iframeKey}
@@ -333,7 +371,7 @@
           src={currentUrl || url}
           {title}
           sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-          class="web-surface"
+          class="web-surface iframe-surface"
         ></iframe>
       {/key}
     {/if}
@@ -344,8 +382,12 @@
   .web-viewer {
     display: flex;
     flex-direction: column;
+    flex: 1;
+    width: 100%;
     height: 100%;
+    min-width: 0;
     min-height: 0;
+    overflow: hidden;
     background: var(--bg-chat);
   }
 
@@ -475,7 +517,11 @@
   .viewport {
     position: relative;
     flex: 1;
+    width: 100%;
+    min-width: 0;
     min-height: 0;
+    display: flex;
+    overflow: hidden;
     background: #ffffff;
   }
 
@@ -484,10 +530,19 @@
   }
 
   .web-surface {
-    display: block;
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
     border: none;
     background: #ffffff;
+  }
+
+  .webview-surface {
+    display: inline-flex;
+  }
+
+  .iframe-surface {
+    display: block;
   }
 </style>

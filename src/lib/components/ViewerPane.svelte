@@ -570,13 +570,15 @@
         </section>
       </div>
     {:else if activeTab?.type === 'url' && activeTab.url}
-      <WebViewer
-        url={activeTab.url}
-        title={activeTab.title}
-        {dragging}
-        onNavigate={(nextUrl) => store.updateViewerTab(activeTab.id, { url: nextUrl })}
-        onTitleChange={(nextTitle) => store.updateViewerTab(activeTab.id, { title: nextTitle })}
-      />
+      {#key activeTab.id}
+        <WebViewer
+          url={activeTab.url}
+          title={activeTab.title}
+          {dragging}
+          onNavigate={(nextUrl) => store.updateViewerTab(activeTab.id, { url: nextUrl })}
+          onTitleChange={(nextTitle) => store.updateViewerTab(activeTab.id, { title: nextTitle })}
+        />
+      {/key}
     {:else if activeTab?.type === 'artifact' && activeTab.artifact}
       <ArtifactRenderer artifact={activeTab.artifact} {dragging} />
     {:else if activeTab?.type === 'attachment' && activeTab.attachment}
@@ -593,7 +595,7 @@
     height: 100%;
     min-width: 300px;
     max-width: max(300px, calc(100vw - 620px));
-    flex-shrink: 1;
+    flex-shrink: 0;
     background: var(--bg-chat);
     border-left: 1px solid var(--border-subtle);
     overflow: hidden;
