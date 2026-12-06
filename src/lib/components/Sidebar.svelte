@@ -705,26 +705,6 @@
             </div>
           </div>
 
-          {#if tProject}
-            <div class="thread-project-row">
-              <span
-                class="thread-project-tag"
-                title={tProject.title}
-                aria-label={tProject.extraCount > 0
-                  ? `Project: ${tProject.label} and ${tProject.extraCount} more`
-                  : `Project: ${tProject.label}`}
-              >
-                <span class="thread-project-ico" aria-hidden="true">
-                  <Folder size={10.5} strokeWidth={2} />
-                </span>
-                <span class="thread-project-name">{tProject.label}</span>
-                {#if tProject.extraCount > 0}
-                  <span class="thread-project-extra">+{tProject.extraCount}</span>
-                {/if}
-              </span>
-            </div>
-          {/if}
-
           {#if tBusy || thread.last_message_preview || thread.title || (thread.side_thread_count ?? 0) > 0 || thread.participants.length > 0}
             <div class="thread-sub">
               {#if tBusy}
@@ -772,6 +752,26 @@
                   {/if}
                 </div>
               {/if}
+            </div>
+          {/if}
+
+          {#if tProject}
+            <div class="thread-project-row">
+              <span
+                class="thread-project-tag"
+                title={tProject.title}
+                aria-label={tProject.extraCount > 0
+                  ? `Project: ${tProject.label} and ${tProject.extraCount} more`
+                  : `Project: ${tProject.label}`}
+              >
+                <span class="thread-project-ico" aria-hidden="true">
+                  <Folder size={9.5} strokeWidth={1.9} />
+                </span>
+                <span class="thread-project-name">{tProject.label}</span>
+                {#if tProject.extraCount > 0}
+                  <span class="thread-project-extra">+{tProject.extraCount}</span>
+                {/if}
+              </span>
             </div>
           {/if}
         </div>
@@ -2454,34 +2454,28 @@
     display: flex;
     align-items: center;
     padding-left: 33px;
-    margin-top: -1px;
+    margin-top: 1px;
     min-width: 0;
   }
 
   .thread-project-tag {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 3.5px;
     max-width: 100%;
     min-width: 0;
-    padding: 1px 6px 1px 5px;
-    border-radius: 5px;
-    background: var(--sidebar-slot-bg);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
     font-size: 10.5px;
-    font-weight: 500;
-    line-height: 1.35;
+    font-weight: 400;
+    line-height: 1.25;
   }
 
   .thread-row.selected .thread-project-tag {
-    background: rgba(255, 255, 255, 0.06);
-    border-color: var(--border-medium);
-    color: var(--text-primary);
-  }
-
-  :global([data-theme='light']) .thread-row.selected .thread-project-tag {
-    background: rgba(0, 0, 0, 0.055);
+    color: var(--text-muted);
   }
 
   .thread-project-ico {
@@ -2489,7 +2483,7 @@
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    opacity: 0.8;
+    opacity: 0.6;
   }
 
   .thread-project-name {
@@ -2502,13 +2496,10 @@
   .thread-project-extra {
     flex-shrink: 0;
     font-size: 10px;
-    font-weight: 600;
+    font-weight: 400;
     color: var(--text-muted);
+    opacity: 0.85;
     font-variant-numeric: tabular-nums;
-  }
-
-  .thread-row.selected .thread-project-extra {
-    color: var(--text-secondary);
   }
 
   .thread-sub {
