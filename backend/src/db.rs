@@ -3517,6 +3517,7 @@ impl Database {
             None => return Ok(None),
         };
         let now = Utc::now().to_rfc3339();
+        let title_provided = req.title.is_some();
         let title = match req.title {
             Some(t) => {
                 let trimmed = t.trim().to_string();
@@ -3525,7 +3526,24 @@ impl Database {
                 }
                 trimmed
             }
-            None => existing.title,
+            None => existing.title.clone(),
+        };
+        let slug = match req.slug {
+            Some(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    orchestrator::derive_thread_slug(&title)
+                } else {
+                    orchestrator::derive_thread_slug(trimmed)
+                }
+            }
+            None => {
+                if title_provided && title != existing.title {
+                    orchestrator::derive_thread_slug(&title)
+                } else {
+                    existing.slug.clone()
+                }
+            }
         };
         let topic = req.topic.unwrap_or(existing.topic);
         let status = req.status.unwrap_or(existing.status);
@@ -3535,8 +3553,8 @@ impl Database {
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.execute(
-                "UPDATE threads SET title=?1, topic=?2, status=?3, pinned=?4, unread_count=?5, updated_at=?6 WHERE id=?7",
-                params![title, topic, status, pinned as i64, unread_count, now, id],
+                "UPDATE threads SET title=?1, slug=?2, topic=?3, status=?4, pinned=?5, unread_count=?6, updated_at=?7 WHERE id=?8",
+                params![title, slug, topic, status, pinned as i64, unread_count, now, id],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -3565,6 +3583,46 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
         self.get_thread(thread_id)
+    }
+
+    /// Auto-updates a main thread's title, slug (and empty topic) when its workflow
+    /// Goal is defined or refined, while safeguarding explicit manual renames.
+    /// Records `wf.auto_thread_title` whenever auto-naming applies.
+    pub fn sync_thread_title_from_goal(
+        &self,
+        thread: &Thread,
+        wf: &mut ThreadWorkflow,
+        prev_goal: Option<&str>,
+        prev_auto_title: Option<&str>,
+        explicit_title: Option<&str>,
+    ) -> Result<Option<Thread>, String> {
+        let Some((new_title, new_slug)) = orchestrator::plan_thread_title_update_for_goal(
+            thread,
+            prev_goal,
+            prev_auto_title,
+            explicit_title,
+            &wf.goal,
+        ) else {
+            return Ok(None);
+        };
+        wf.auto_thread_title = Some(new_title.clone());
+        let topic = if thread.topic.trim().is_empty() && !wf.goal.trim().is_empty() {
+            Some(wf.goal.trim().to_string())
+        } else {
+            None
+        };
+        if new_title == thread.title && new_slug == thread.slug && topic.is_none() {
+            return Ok(None);
+        }
+        self.update_thread(
+            &thread.id,
+            UpdateThreadReq {
+                title: Some(new_title),
+                slug: Some(new_slug),
+                topic,
+                ..Default::default()
+            },
+        )
     }
 
     pub fn delete_thread(&self, id: &str) -> Result<bool, String> {

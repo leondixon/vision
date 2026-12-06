@@ -437,6 +437,7 @@ export interface ThreadWorkflow {
   last_refined_at?: string | null;
   product_promoted_at?: string | null;
   technical_promoted_at?: string | null;
+  auto_thread_title?: string | null;
   updated_at: string;
 }
 

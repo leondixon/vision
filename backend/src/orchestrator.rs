@@ -89,6 +89,8 @@ pub fn classify_decision_category(title: &str, summary: &str, explicit: Option<&
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalAssessment {
     #[serde(default)]
+    pub thread_title: Option<String>,
+    #[serde(default)]
     pub goal: String,
     #[serde(default)]
     pub context_summary: String,
@@ -146,6 +148,353 @@ pub fn slugify(input: &str) -> String {
         trimmed[..48].trim_end_matches('-').to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+pub fn derive_thread_slug(title: &str) -> String {
+    const MAX_WORDS: usize = 5;
+    const MAX_LEN: usize = 36;
+    let base = slugify(title);
+    let mut out = String::new();
+    for (idx, part) in base.split('-').filter(|p| !p.is_empty()).enumerate() {
+        if idx >= MAX_WORDS {
+            break;
+        }
+        let extra = if out.is_empty() {
+            part.len()
+        } else {
+            part.len() + 1
+        };
+        if out.len() + extra > MAX_LEN {
+            if out.is_empty() {
+                out.push_str(&part[..part.len().min(MAX_LEN)]);
+            }
+            break;
+        }
+        if !out.is_empty() {
+            out.push('-');
+        }
+        out.push_str(part);
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "thread".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sanitize_title_text(raw: &str) -> String {
+    let stripped = strip_markdown_inline(raw);
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s = collapsed.trim().to_string();
+    loop {
+        let next = s
+            .trim()
+            .trim_start_matches(['#', '-', '*', '•', '"', '\'', '`', '“', '‘'])
+            .trim_end_matches(['"', '\'', '`', '”', '’', '.', ',', ';', ':', '-', '—', '–'])
+            .trim()
+            .to_string();
+        if next.len() == s.len() {
+            break;
+        }
+        s = next;
+    }
+    s
+}
+
+fn trim_words_to_limit(text: &str, max_chars: usize, max_words: Option<usize>) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return String::new();
+    }
+    let mut selected: Vec<&str> = Vec::new();
+    let mut char_len = 0usize;
+    let mut truncated = false;
+    for (idx, word) in words.iter().enumerate() {
+        if let Some(limit) = max_words {
+            if idx >= limit {
+                truncated = true;
+                break;
+            }
+        }
+        let w_chars = word.chars().count();
+        let next_len = if selected.is_empty() {
+            w_chars
+        } else {
+            char_len + 1 + w_chars
+        };
+        if next_len > max_chars {
+            if selected.is_empty() {
+                let clipped: String = word.chars().take(max_chars).collect();
+                return clipped
+                    .trim_end_matches(['.', ',', ';', ':', '-', '—', '–'])
+                    .to_string();
+            }
+            truncated = true;
+            break;
+        }
+        selected.push(word);
+        char_len = next_len;
+    }
+
+    if truncated {
+        while selected.len() > 1 {
+            let last = selected[selected.len() - 1]
+                .trim_end_matches(['.', ',', ';', ':', '-', '—', '–'])
+                .to_ascii_lowercase();
+            if matches!(
+                last.as_str(),
+                "and" | "or" | "with" | "for" | "in" | "on" | "to" | "of" | "the" | "a" | "an" | "via"
+            ) {
+                selected.pop();
+            } else {
+                break;
+            }
+        }
+    }
+
+    selected
+        .join(" ")
+        .trim_end_matches(['.', ',', ';', ':', '-', '—', '–'])
+        .trim()
+        .to_string()
+}
+
+fn capitalize_first_letter(s: &str) -> String {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(s.len());
+    for ch in first.to_uppercase() {
+        out.push(ch);
+    }
+    out.push_str(chars.as_str());
+    out
+}
+
+fn strip_leading_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    if s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn strip_trailing_qualifier(clause: &str) -> &str {
+    let lower = clause.to_ascii_lowercase();
+    let has_repo_or_file_cue = [
+        ".html",
+        ".js",
+        ".ts",
+        ".tsx",
+        ".svelte",
+        ".rs",
+        ".py",
+        ".go",
+        ".json",
+        ".md",
+        "/",
+        "repo",
+        "codebase",
+        "project",
+        "workspace",
+        "attached",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue));
+
+    let is_long = clause.chars().count() > 36;
+    if !is_long && !has_repo_or_file_cue {
+        return clause;
+    }
+
+    let mut best_cut: Option<usize> = None;
+    for marker in [" in ", " for "] {
+        let mut search_from = 0usize;
+        while let Some(rel) = find_ascii_ci(&clause[search_from..], marker.as_bytes()) {
+            let pos = search_from + rel;
+            let prefix = clause[..pos].trim();
+            if prefix.split_whitespace().count() >= 2 && prefix.chars().count() >= 8 {
+                best_cut = Some(match best_cut {
+                    Some(existing) => existing.min(pos),
+                    None => pos,
+                });
+                break;
+            }
+            search_from = pos + marker.len();
+        }
+    }
+
+    if let Some(cut) = best_cut {
+        clause[..cut].trim()
+    } else {
+        clause
+    }
+}
+
+/// Derives a crisp, sidebar-friendly thread title (<= 48 chars) from an optional
+/// explicit title (from Chief of Staff's `goal-assessment`) or the workflow Goal text.
+pub fn derive_thread_title_from_goal(explicit_title: Option<&str>, goal: &str) -> Option<String> {
+    const MAX_TITLE_CHARS: usize = 48;
+
+    if let Some(raw_explicit) = explicit_title {
+        let cleaned = sanitize_title_text(raw_explicit);
+        if !cleaned.is_empty() {
+            let trimmed = trim_words_to_limit(&cleaned, MAX_TITLE_CHARS, None);
+            if !trimmed.is_empty() {
+                return Some(capitalize_first_letter(&trimmed));
+            }
+        }
+    }
+
+    let cleaned_goal = sanitize_title_text(goal);
+    if cleaned_goal.is_empty() {
+        return None;
+    }
+
+    // Take the first concise sentence/clause
+    let mut clause = cleaned_goal.as_str();
+    for sep in [". ", "; ", " — ", " – ", " - "] {
+        if let Some(pos) = clause.find(sep) {
+            let head = clause[..pos].trim();
+            if head.split_whitespace().count() >= 2 {
+                clause = head;
+            }
+        }
+    }
+    if let Some(pos) = clause.find(" (") {
+        let head = clause[..pos].trim();
+        if head.split_whitespace().count() >= 2 {
+            clause = head;
+        }
+    }
+
+    // Strip leading filler phrases (longest first, iteratively)
+    const FILLER_PREFIXES: &[&str] = &[
+        "deliver and verify ",
+        "build and verify ",
+        "implement and test ",
+        "implement and verify ",
+        "create and verify ",
+        "design and build ",
+        "implement ",
+        "deliver ",
+        "build ",
+        "create ",
+        "add ",
+        "fix ",
+        "update ",
+        "make ",
+        "a ",
+        "an ",
+        "the ",
+    ];
+    loop {
+        let mut stripped_any = false;
+        for prefix in FILLER_PREFIXES {
+            if let Some(rest) = strip_leading_ci(clause, prefix) {
+                let rest = rest.trim();
+                if !rest.is_empty() {
+                    clause = rest;
+                    stripped_any = true;
+                    break;
+                }
+            }
+        }
+        if !stripped_any {
+            break;
+        }
+    }
+
+    clause = strip_trailing_qualifier(clause);
+    let trimmed = trim_words_to_limit(clause, MAX_TITLE_CHARS, Some(6));
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(capitalize_first_letter(&trimmed))
+    }
+}
+
+pub fn is_generic_thread_title(title: &str) -> bool {
+    let norm = title.trim().trim_start_matches('#').trim().to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "" | "new thread"
+            | "untitled"
+            | "untitled thread"
+            | "general"
+            | "thread"
+            | "quick team task"
+            | "quick task"
+            | "new chat"
+            | "new task"
+    )
+}
+
+/// Decides whether a main thread's title & slug should be auto-updated when its
+/// workflow Goal is defined or refined, while safeguarding explicit manual renames.
+pub fn plan_thread_title_update_for_goal(
+    thread: &Thread,
+    prev_goal: Option<&str>,
+    prev_auto_title: Option<&str>,
+    explicit_title: Option<&str>,
+    new_goal: &str,
+) -> Option<(String, String)> {
+    if thread.parent_thread_id.is_some() || thread.decision_id.is_some() {
+        return None;
+    }
+    let new_goal_trimmed = new_goal.trim();
+    if new_goal_trimmed.is_empty() {
+        return None;
+    }
+    let new_title = derive_thread_title_from_goal(explicit_title, new_goal_trimmed)?;
+    let new_slug = derive_thread_slug(&new_title);
+
+    let prev_goal_trimmed = prev_goal.map(str::trim).filter(|s| !s.is_empty());
+    let current_title = thread.title.trim();
+    let is_generic = is_generic_thread_title(current_title);
+
+    let should_update = match prev_goal_trimmed {
+        // Initial Goal definition: always update title & slug
+        None => true,
+        // Later Goal refinement: only update if goal/title changed AND the user hasn't
+        // manually renamed the thread away from the prior auto-derived title or generic name.
+        Some(pg) => {
+            let goal_changed = !pg.eq_ignore_ascii_case(new_goal_trimmed);
+            let explicit_changed = explicit_title
+                .and_then(|et| derive_thread_title_from_goal(Some(et), new_goal_trimmed))
+                .is_some_and(|t| !t.eq_ignore_ascii_case(current_title));
+            if !goal_changed && !explicit_changed && !is_generic {
+                false
+            } else if is_generic || current_title.eq_ignore_ascii_case(pg) {
+                true
+            } else {
+                let matches_prev_auto = prev_auto_title
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|pa| {
+                        current_title.eq_ignore_ascii_case(pa)
+                            || derive_thread_slug(pa) == thread.slug
+                    });
+                let matches_prev_derived = derive_thread_title_from_goal(None, pg)
+                    .is_some_and(|pd| {
+                        current_title.eq_ignore_ascii_case(&pd)
+                            || derive_thread_slug(&pd) == thread.slug
+                    });
+                matches_prev_auto || matches_prev_derived
+            }
+        }
+    };
+
+    if should_update {
+        Some((new_title, new_slug))
+    } else {
+        None
     }
 }
 
@@ -447,6 +796,12 @@ pub fn parse_goal_assessment(raw: &str) -> (String, Option<GoalAssessment>) {
     let Ok(mut parsed) = serde_json::from_str::<GoalAssessment>(body) else {
         return (raw.trim().to_string(), None);
     };
+    parsed.thread_title = parsed
+        .thread_title
+        .take()
+        .map(|s| strip_markdown_inline(s.trim()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     parsed.goal = strip_markdown_inline(parsed.goal.trim());
     parsed.context_summary = parsed.context_summary.trim().to_string();
     parsed.difficulty = normalize_difficulty(&parsed.difficulty);
@@ -795,6 +1150,7 @@ pub fn build_workflow_prompt_context(
                  3. Append ONE fenced JSON block tagged `goal-assessment`:\n\
                  ```goal-assessment\n\
                  {\n  \
+                   \"thread_title\": \"2-5 word crisp title\",\n  \
                    \"goal\": \"Concise 1-sentence objective\",\n  \
                    \"context_summary\": \"Key context gathered so far\",\n  \
                    \"difficulty\": \"simple | moderate | complex\",\n  \
@@ -3051,5 +3407,101 @@ CREATE TABLE roles (id TEXT PRIMARY KEY);
             true,
             true,
         ));
+    }
+
+    #[test]
+    fn test_derive_thread_title_from_goal() {
+        // Explicit title: strips quotes/markdown/whitespace and caps cleanly <= 48 chars
+        assert_eq!(
+            derive_thread_title_from_goal(
+                Some("  \"**Focus Timer Widget**\"  "),
+                "Build a 25:00 interactive timer"
+            )
+            .as_deref(),
+            Some("Focus Timer Widget")
+        );
+
+        let long_explicit = derive_thread_title_from_goal(
+            Some("Multi-Tenant Role Based Access Control With Enterprise Audit Logs"),
+            "ignored",
+        )
+        .unwrap();
+        assert!(long_explicit.chars().count() <= 48);
+        assert!(!long_explicit.ends_with("With"));
+
+        // Fallback from goal: strips leading filler phrases, parentheticals, and repo/file qualifiers
+        assert_eq!(
+            derive_thread_title_from_goal(
+                None,
+                "Deliver and verify a focus timer widget (25:00 countdown) in Test Repo"
+            )
+            .as_deref(),
+            Some("Focus timer widget")
+        );
+        assert_eq!(
+            derive_thread_title_from_goal(
+                None,
+                "Build and verify RBAC permissions in backend/src/routes.rs and db.rs"
+            )
+            .as_deref(),
+            Some("RBAC permissions")
+        );
+        assert_eq!(
+            derive_thread_title_from_goal(
+                None,
+                "Implement and test OAuth2 login flow for enterprise workspaces with SSO fallback"
+            )
+            .as_deref(),
+            Some("OAuth2 login flow")
+        );
+        assert_eq!(
+            derive_thread_title_from_goal(None, "Fix typo in README").as_deref(),
+            Some("Typo in README")
+        );
+        assert_eq!(derive_thread_title_from_goal(Some("   "), "   "), None);
+    }
+
+    #[test]
+    fn test_derive_thread_slug() {
+        assert_eq!(derive_thread_slug("Focus Timer Widget"), "focus-timer-widget");
+        // Max 5 hyphen-separated words & <= 36 chars, never ending in '-'
+        let capped = derive_thread_slug("Interactive Focus Timer Widget With Pause Reset Sounds");
+        assert!(capped.len() <= 36);
+        assert!(capped.split('-').count() <= 5);
+        assert!(!capped.ends_with('-'));
+        assert_eq!(capped, "interactive-focus-timer-widget-with");
+
+        let boundary = derive_thread_slug("Authentication Middleware Refactoring Pipeline");
+        assert!(boundary.len() <= 36);
+        assert!(!boundary.ends_with('-'));
+        assert_eq!(boundary, "authentication-middleware");
+
+        assert_eq!(derive_thread_slug("!!!"), "thread");
+    }
+
+    #[test]
+    fn test_parse_goal_assessment_with_thread_title() {
+        let with_title = r#"Ready to scope this.
+```goal-assessment
+{
+  "thread_title": "Focus Timer Widget",
+  "goal": "Build a 25:00 interactive focus timer in Test Repo",
+  "difficulty": "simple",
+  "risk": "low",
+  "needs_grill": false,
+  "recommended_agents": ["Tech Lead", "Builder"]
+}
+```"#;
+        let (prose, parsed) = parse_goal_assessment(with_title);
+        assert_eq!(prose, "Ready to scope this.");
+        let g = parsed.expect("should parse goal assessment with thread_title");
+        assert_eq!(g.thread_title.as_deref(), Some("Focus Timer Widget"));
+        assert_eq!(g.goal, "Build a 25:00 interactive focus timer in Test Repo");
+
+        // Backwards compatible when thread_title is omitted
+        let without_title = "```goal-assessment\n{\"goal\":\"Ship dark mode\",\"difficulty\":\"simple\",\"risk\":\"low\",\"needs_grill\":false}\n```";
+        let (_, parsed_legacy) = parse_goal_assessment(without_title);
+        let legacy = parsed_legacy.expect("should parse legacy goal assessment without thread_title");
+        assert_eq!(legacy.thread_title, None);
     }
 }

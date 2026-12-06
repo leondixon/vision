@@ -611,6 +611,8 @@ pub struct ThreadWorkflow {
     #[serde(default)]
     pub technical_promoted_at: Option<String>,
     #[serde(default)]
+    pub auto_thread_title: Option<String>,
+    #[serde(default)]
     pub updated_at: String,
 }
 
@@ -790,6 +792,7 @@ pub struct PostDecisionReq {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct UpdateThreadReq {
     pub title: Option<String>,
+    pub slug: Option<String>,
     pub topic: Option<String>,
     pub status: Option<String>,
     pub pinned: Option<bool>,

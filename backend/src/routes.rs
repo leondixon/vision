@@ -1541,7 +1541,7 @@ async fn update_decision(
     if prev.status != "resolved" && updated.status == "resolved" {
         if let Some(ref target_layer) = updated.refines_layer {
             if let Ok(Some(parent)) = state.db.get_thread(&updated.thread_id) {
-                if let Some(mut wf) = parent.workflow {
+                if let Some(mut wf) = parent.workflow.clone() {
                     let now = Utc::now().to_rfc3339();
                     let res_trimmed = updated.resolution.trim();
                     let note = if !res_trimmed.is_empty()
@@ -1566,6 +1566,7 @@ async fn update_decision(
 
                     match target_layer.as_str() {
                         "goal" => {
+                            let prev_auto_title = wf.auto_thread_title.clone();
                             wf.goal_version = wf.goal_version.max(1) + 1;
                             wf.last_refined_note = Some(if note == updated.title {
                                 note
@@ -1575,6 +1576,14 @@ async fn update_decision(
                             wf.last_refined_section = Some(section);
                             wf.last_refined_at = Some(now.clone());
                             wf.updated_at = now;
+                            let prev_goal = wf.goal.clone();
+                            let _ = state.db.sync_thread_title_from_goal(
+                                &parent,
+                                &mut wf,
+                                Some(prev_goal.as_str()),
+                                prev_auto_title.as_deref(),
+                                None,
+                            );
                         }
                         "product" => {
                             wf.product_promoted_at = Some(now.clone());
@@ -2166,7 +2175,19 @@ async fn update_thread_workflow(
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    let mut wf = thread.workflow.unwrap_or_else(|| ThreadWorkflow {
+    let prev_goal = thread
+        .workflow
+        .as_ref()
+        .map(|w| w.goal.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let prev_auto_title = thread
+        .workflow
+        .as_ref()
+        .and_then(|w| w.auto_thread_title.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut wf = thread.workflow.clone().unwrap_or_else(|| ThreadWorkflow {
         stage: "intake".to_string(),
         goal: thread.title.clone(),
         context_summary: thread.topic.clone(),
@@ -2191,7 +2212,17 @@ async fn update_thread_workflow(
         }
         wf.stage = trimmed.to_string();
     }
+    let mut goal_explicitly_set = false;
     if let Some(g) = req.goal {
+        let trimmed = g.trim().to_string();
+        if !trimmed.is_empty() {
+            goal_explicitly_set = true;
+            if let Some(ref pg) = prev_goal {
+                if !pg.eq_ignore_ascii_case(&trimmed) {
+                    wf.goal_version = wf.goal_version.max(1) + 1;
+                }
+            }
+        }
         wf.goal = g;
     }
     if let Some(cs) = req.context_summary {
@@ -2228,6 +2259,16 @@ async fn update_thread_workflow(
         wf.spec_markdown = sm;
     }
     wf.updated_at = Utc::now().to_rfc3339();
+
+    if goal_explicitly_set {
+        let _ = state.db.sync_thread_title_from_goal(
+            &thread,
+            &mut wf,
+            prev_goal.as_deref(),
+            prev_auto_title.as_deref(),
+            None,
+        );
+    }
 
     match state.db.update_thread_workflow(&id, Some(&wf)) {
         Ok(Some(updated)) => Json(json!({ "thread": updated })).into_response(),

@@ -2704,6 +2704,8 @@ export class AppStore {
               ...this.threadStreamingTexts,
               [thread.id]: (this.threadStreamingTexts[thread.id] ?? '') + (ev.text || '')
             };
+          } else if (ev.type === 'workflow_updated' && ev.thread) {
+            this.patchThreadInList(ev.thread);
           } else if (ev.type === 'artifact_created' && ev.artifact) {
             this.handleArtifactCreated(ev.artifact, ev.auto_open !== false);
           } else if (ev.type === 'bot_done' || ev.type === 'done') {

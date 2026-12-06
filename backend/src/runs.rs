@@ -1836,6 +1836,17 @@ impl RunManager {
         let mut simple_goal_text: Option<String> = None;
 
         if let Some(assessment) = parsed_goal_assessment {
+            let prev_workflow = thread.workflow.clone();
+            let prev_goal = prev_workflow
+                .as_ref()
+                .map(|w| w.goal.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let prev_auto_title = prev_workflow
+                .as_ref()
+                .and_then(|w| w.auto_thread_title.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let (rec_team_id, rec_team_name, rec_bot_ids, rec_bot_names) =
                 resolve_recommended_team_and_bots(
                     &self.db,
@@ -1900,7 +1911,7 @@ impl RunManager {
                 simple_goal_text = Some(assessment.goal.clone());
             }
 
-            let wf = ThreadWorkflow {
+            let mut wf = ThreadWorkflow {
                 stage,
                 goal: assessment.goal.clone(),
                 context_summary: assessment.context_summary.clone(),
@@ -1913,9 +1924,32 @@ impl RunManager {
                 recommended_bot_ids: rec_bot_ids,
                 recommended_bot_names: rec_bot_names,
                 team_applied,
+                goal_version: prev_workflow
+                    .as_ref()
+                    .map(|pw| {
+                        if !pw.goal.trim().is_empty()
+                            && !pw.goal.trim().eq_ignore_ascii_case(assessment.goal.trim())
+                        {
+                            pw.goal_version.max(1) + 1
+                        } else {
+                            pw.goal_version.max(1)
+                        }
+                    })
+                    .unwrap_or(1),
+                auto_thread_title: prev_auto_title.clone(),
                 updated_at: Utc::now().to_rfc3339(),
                 ..Default::default()
             };
+
+            if let Ok(Some(renamed_thread)) = self.db.sync_thread_title_from_goal(
+                thread,
+                &mut wf,
+                prev_goal.as_deref(),
+                prev_auto_title.as_deref(),
+                assessment.thread_title.as_deref(),
+            ) {
+                *thread = renamed_thread;
+            }
 
             if let Ok(Some(updated_thread)) =
                 self.db.update_thread_workflow(&thread.id, Some(&wf))
@@ -3672,6 +3706,7 @@ impl RunManager {
                         })
                         .collect(),
                     team_applied: true,
+                    auto_thread_title: Some(created_thread.title.clone()),
                     updated_at: Utc::now().to_rfc3339(),
                     ..Default::default()
                 };
@@ -4735,5 +4770,193 @@ mod tests {
             &qa_only,
         )
         .is_none());
+    }
+
+    #[test]
+    fn test_goal_assessment_auto_updates_thread_title_slug_and_respects_manual_rename() {
+        let db = Database::open_in_memory().unwrap();
+        let rm = RunManager::new(db.clone());
+        let all_bots = db.list_bots().unwrap();
+        let chief = all_bots
+            .iter()
+            .find(|b| b.role == "chief_of_staff")
+            .unwrap()
+            .clone();
+
+        let mut thread = db
+            .create_thread(CreateThreadReq {
+                title: "Quick Team Task".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec![chief.id.clone(), "bot-tech-lead".into(), "bot-builder".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        assert_eq!(thread.slug, "quick-team-task");
+        assert!(thread.topic.is_empty());
+
+        let (tx, mut rx) = broadcast::channel(32);
+        let (stop_tx, _) = watch::channel(StopSignal::Running);
+        let handle = Arc::new(ActiveRunHandle {
+            run_id: "run-title-sync".into(),
+            scope_type: "thread".into(),
+            scope_id: thread.id.clone(),
+            trigger_message_id: None,
+            created_at: Utc::now().to_rfc3339(),
+            tx,
+            stop_tx,
+            snapshot: Arc::new(RwLock::new(LiveRunSnapshot {
+                working_bots: vec![],
+                thinking_bot: None,
+                streaming_text: String::new(),
+                active_bot_id: None,
+                active_bot_name: None,
+                active_activity: None,
+                attempt_count: 1,
+                updated_at: Utc::now().to_rfc3339(),
+            })),
+        });
+
+        let mut state = ThreadRunState {
+            thread_id: thread.id.clone(),
+            user_msg_id: "u1".into(),
+            is_main_thread: true,
+            pending_responders: VecDeque::new(),
+            active_responder_bot_id: None,
+            active_responder_bot_ids: vec![],
+            handoff_queue: VecDeque::new(),
+            active_handoff: None,
+            active_handoffs: vec![],
+            reply_counts: HashMap::new(),
+            queued_bot_ids: HashSet::new(),
+            turn_transcript: vec![],
+            resume_note: None,
+            run_started_at: String::new(),
+        };
+
+        // 1. Initial Goal definition updates title, slug, and empty topic, and broadcasts live SSE
+        let initial_reply = r#"Scoping the focus timer task.
+```goal-assessment
+{
+  "thread_title": "Focus Timer Widget",
+  "goal": "Build an interactive 25:00 focus timer widget in Test Repo",
+  "difficulty": "simple",
+  "risk": "low",
+  "needs_grill": false,
+  "recommended_agents": ["Tech Lead", "Builder"]
+}
+```"#;
+        let root_id = thread.id.clone();
+        rm.process_main_thread_responder_output(
+            &handle,
+            &mut thread,
+            &all_bots,
+            &root_id,
+            &mut state,
+            &chief,
+            initial_reply,
+            &[],
+        );
+
+        assert_eq!(thread.title, "Focus Timer Widget");
+        assert_eq!(thread.slug, "focus-timer-widget");
+        assert_eq!(
+            thread.topic,
+            "Build an interactive 25:00 focus timer widget in Test Repo"
+        );
+        let persisted = db.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(persisted.title, "Focus Timer Widget");
+        assert_eq!(persisted.slug, "focus-timer-widget");
+
+        let mut saw_workflow_updated = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let RunEvent::Thread(ThreadStreamEvent::WorkflowUpdated { thread: ev_thr }) = ev {
+                assert_eq!(ev_thr.title, "Focus Timer Widget");
+                assert_eq!(ev_thr.slug, "focus-timer-widget");
+                saw_workflow_updated = true;
+            }
+        }
+        assert!(saw_workflow_updated, "expected WorkflowUpdated SSE with new title/slug");
+
+        // 2. Subsequent Goal refinement updates title & slug when user has NOT manually renamed
+        let refined_reply = r#"Refining goal to include Pomodoro cycles.
+```goal-assessment
+{
+  "goal": "Build a Pomodoro cycle timer with audio chime in Test Repo",
+  "difficulty": "moderate",
+  "risk": "low",
+  "needs_grill": true,
+  "recommended_agents": ["Tech Lead", "Builder"]
+}
+```"#;
+        rm.process_main_thread_responder_output(
+            &handle,
+            &mut thread,
+            &all_bots,
+            &root_id,
+            &mut state,
+            &chief,
+            refined_reply,
+            &[],
+        );
+        assert_eq!(thread.title, "Pomodoro cycle timer with audio chime");
+        assert_eq!(thread.slug, "pomodoro-cycle-timer-with-audio");
+        assert_eq!(thread.workflow.as_ref().unwrap().goal_version, 2);
+
+        // Drain channel
+        while rx.try_recv().is_ok() {}
+
+        // 3. Explicit manual rename updates slug too and is safeguarded on later refinements
+        thread = db
+            .update_thread(
+                &thread.id,
+                UpdateThreadReq {
+                    title: Some("My Custom Timer Lab".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(thread.title, "My Custom Timer Lab");
+        assert_eq!(thread.slug, "my-custom-timer-lab");
+
+        let third_reply = r#"Expanding scope to team leaderboard.
+```goal-assessment
+{
+  "thread_title": "Focus Leaderboard",
+  "goal": "Add a team focus leaderboard with weekly streaks",
+  "difficulty": "moderate",
+  "risk": "medium",
+  "needs_grill": true,
+  "recommended_agents": ["Tech Lead", "Builder"]
+}
+```"#;
+        rm.process_main_thread_responder_output(
+            &handle,
+            &mut thread,
+            &all_bots,
+            &root_id,
+            &mut state,
+            &chief,
+            third_reply,
+            &[],
+        );
+        assert_eq!(thread.title, "My Custom Timer Lab");
+        assert_eq!(thread.slug, "my-custom-timer-lab");
+        assert_eq!(
+            thread.workflow.as_ref().unwrap().goal,
+            "Add a team focus leaderboard with weekly streaks"
+        );
+        let persisted_after = db.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(persisted_after.title, "My Custom Timer Lab");
+        assert_eq!(persisted_after.slug, "my-custom-timer-lab");
     }
 }
