@@ -26,7 +26,6 @@ use futures_util::stream::Stream;
 use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
-use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
@@ -104,7 +103,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/vault", get(list_vault).post(create_vault))
         .route("/api/vault/{id}", patch(update_vault).delete(delete_vault))
         .route("/api/settings", get(get_settings).patch(patch_settings))
-        .route("/api/settings/test-provider", post(test_provider))
         .route("/api/integrations/status", get(integrations_status))
         .route("/api/integrations/models", get(integrations_models))
         .route("/api/integrations/test", post(test_integration))
@@ -128,10 +126,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/threads/{id}/decisions",
             get(list_thread_decisions).post(create_thread_decision),
-        )
-        .route(
-            "/api/threads/{id}/decisions/extract",
-            post(extract_thread_decisions),
         )
         .route(
             "/api/decisions/{id}",
@@ -161,24 +155,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/artifacts", get(list_artifacts_route).post(create_artifact_route))
         .route(
             "/api/artifacts/{id}",
-            get(get_artifact_route)
-                .patch(update_artifact_route)
-                .delete(delete_artifact_route),
+            get(get_artifact_route).delete(delete_artifact_route),
         )
         .route("/api/workspace/files", get(list_workspace_files_route))
-        .route("/api/workspace/pr-guide", get(get_workspace_pr_guide_route))
-        .route(
-            "/api/workspace/pr-guide/diff",
-            get(get_workspace_pr_guide_diff_route),
-        )
-        .route(
-            "/api/workspace/pr-guide/ask",
-            post(ask_pr_guide_question_route),
-        )
-        .route(
-            "/api/workspace/pr-guide/review",
-            post(post_workspace_guide_review_route),
-        )
         .route("/api/workspace/guide", get(get_workspace_pr_guide_route))
         .route(
             "/api/workspace/guide/diff",
@@ -752,10 +731,12 @@ fn sanitize_attachment_filename(filename: &str) -> Result<&str, String> {
     Ok(filename)
 }
 
-fn save_attachment_bytes(state: &AppState, req: UploadAttachmentReq) -> Response {
-    let bytes = match STANDARD.decode(req.base64.trim()) {
-        Ok(b) => b,
-        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("Invalid base64: {e}")),
+async fn save_attachment_bytes(state: &AppState, req: UploadAttachmentReq) -> Response {
+    let raw_b64 = req.base64;
+    let bytes = match tokio::task::spawn_blocking(move || STANDARD.decode(raw_b64.trim())).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => return err_resp(StatusCode::BAD_REQUEST, format!("Invalid base64: {e}")),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Decode failed: {e}")),
     };
     if bytes.len() > MAX_ATTACHMENT_BYTES {
         return err_resp(
@@ -775,7 +756,7 @@ fn save_attachment_bytes(state: &AppState, req: UploadAttachmentReq) -> Response
     let id = format!("att-{}", Uuid::new_v4());
     let filename = format!("{}.{}", id, ext);
     let path = state.db.attachments_dir.join(&filename);
-    if let Err(e) = fs::write(&path, &bytes) {
+    if let Err(e) = tokio::fs::write(&path, &bytes).await {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Write failed: {e}"));
     }
     let is_image = req.mime.starts_with("image/");
@@ -803,7 +784,7 @@ async fn upload_attachment(
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-    save_attachment_bytes(&state, req)
+    save_attachment_bytes(&state, req).await
 }
 
 async fn serve_attachment(
@@ -815,7 +796,7 @@ async fn serve_attachment(
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
     let path = state.db.attachments_dir.join(safe_name);
-    let bytes = match fs::read(&path) {
+    let bytes = match tokio::fs::read(&path).await {
         Ok(b) => b,
         Err(_) => return err_resp(StatusCode::NOT_FOUND, "Attachment not found".into()),
     };
@@ -870,11 +851,11 @@ async fn delete_attachment(
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
     let path = state.db.attachments_dir.join(safe_name);
-    if !path.exists() {
-        return err_resp(StatusCode::NOT_FOUND, "Attachment not found".into());
-    }
-    match fs::remove_file(&path) {
+    match tokio::fs::remove_file(&path).await {
         Ok(()) => Json(json!({ "deleted": true })).into_response(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            err_resp(StatusCode::NOT_FOUND, "Attachment not found".into())
+        }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Delete failed: {e}")),
     }
 }
@@ -1113,42 +1094,6 @@ async fn patch_settings(
     match state.db.patch_settings(req) {
         Ok(s) => Json(s).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
-}
-
-#[derive(Deserialize, Default)]
-struct TestProviderReq {
-    provider: Option<String>,
-}
-
-async fn test_provider(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
-    if !body.iter().all(|b| b.is_ascii_whitespace()) {
-        let req: TestProviderReq = match serde_json::from_slice(&body) {
-            Ok(r) => r,
-            Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("Invalid JSON body: {e}")),
-        };
-        if let Some(raw_provider) = req.provider {
-            let normalized = raw_provider.trim().to_ascii_lowercase();
-            if normalized != "antigravity" && normalized != "antigravity_acp" {
-                let msg = format!(
-                    "Unsupported provider '{}'. Only 'antigravity' is supported.",
-                    raw_provider
-                );
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "ok": false, "error": msg, "message": msg })),
-                )
-                    .into_response();
-            }
-        }
-    }
-    let settings = match state.db.get_settings() {
-        Ok(s) => s,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    match llm::test_provider_connection(&settings).await {
-        Ok(msg) => Json(json!({ "ok": true, "message": msg })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "message": e }))).into_response(),
     }
 }
 
@@ -1413,71 +1358,6 @@ async fn create_thread_decision(
             };
             err_resp(status, e)
         }
-    }
-}
-
-async fn extract_thread_decisions(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    body: Option<Json<ExtractDecisionsReq>>,
-) -> Response {
-    let req = body.map(|Json(r)| r).unwrap_or_default();
-    let thread = match state.db.get_thread(&id) {
-        Ok(Some(t)) => t,
-        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-
-    let side_opt = req
-        .side_thread_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            if thread.parent_thread_id.is_some() && thread.decision_id.is_none() {
-                Some(thread.id.clone())
-            } else {
-                None
-            }
-        });
-
-    if let Some(ref mid) = req.message_id {
-        let msg = match state.db.get_thread_message(mid) {
-            Ok(Some(m)) => m,
-            Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread message not found".into()),
-            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
-        if let Err(e) = state.db.ensure_decisions_for_message(
-            &id,
-            &msg.id,
-            &msg.content,
-            side_opt.as_deref(),
-        ) {
-            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
-    } else {
-        let scan_thread_id = side_opt.as_deref().unwrap_or(&id);
-        let msgs = match state.db.list_thread_messages(scan_thread_id) {
-            Ok(m) => m,
-            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
-        for m in msgs
-            .iter()
-            .filter(|m| m.sender_type != "system" && !m.content.trim().is_empty())
-        {
-            let _ = state.db.ensure_decisions_for_message(
-                &id,
-                &m.id,
-                &m.content,
-                side_opt.as_deref(),
-            );
-        }
-    }
-
-    match state.db.list_thread_decisions(&id, side_opt.as_deref()) {
-        Ok(decisions) => Json(decisions).into_response(),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -1825,7 +1705,7 @@ async fn upload_thread_attachment(
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-    save_attachment_bytes(&state, req)
+    save_attachment_bytes(&state, req).await
 }
 
 async fn toggle_thread_reaction(
@@ -3853,18 +3733,6 @@ async fn get_artifact_route(
     Json(art).into_response()
 }
 
-async fn update_artifact_route(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<UpdateArtifactReq>,
-) -> Response {
-    match state.db.update_artifact(&id, req) {
-        Ok(Some(art)) => Json(art).into_response(),
-        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Artifact not found".into()),
-        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
-    }
-}
-
 async fn delete_artifact_route(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -4379,8 +4247,9 @@ fn build_preview_bytes_response(bytes: Vec<u8>, content_type: &'static str) -> R
         .into_response()
 }
 
-fn read_preview_file_bounded(path: &std::path::Path) -> Result<Vec<u8>, (StatusCode, String)> {
-    let meta = fs::metadata(path)
+async fn read_preview_file_bounded(path: &std::path::Path) -> Result<Vec<u8>, (StatusCode, String)> {
+    let meta = tokio::fs::metadata(path)
+        .await
         .map_err(|_| (StatusCode::NOT_FOUND, "Preview file not found".into()))?;
     if !meta.is_file() {
         return Err((StatusCode::NOT_FOUND, "Preview target is not a file".into()));
@@ -4391,10 +4260,12 @@ fn read_preview_file_bounded(path: &std::path::Path) -> Result<Vec<u8>, (StatusC
             "Preview asset exceeds size limit".into(),
         ));
     }
-    fs::read(path).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read failed: {e}")))
+    tokio::fs::read(path)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read failed: {e}")))
 }
 
-fn serve_preview_impl(
+async fn serve_preview_impl(
     state: &AppState,
     token: &str,
     subpath: Option<&str>,
@@ -4436,7 +4307,7 @@ fn serve_preview_impl(
                 Ok(p) => p,
                 Err((status, msg)) => return err_resp(status, msg),
             };
-            let bytes = match read_preview_file_bounded(&asset) {
+            let bytes = match read_preview_file_bounded(&asset).await {
                 Ok(b) => b,
                 Err((status, msg)) => return err_resp(status, msg),
             };
@@ -4476,7 +4347,7 @@ fn serve_preview_impl(
                 Ok(p) => p,
                 Err((status, msg)) => return err_resp(status, msg),
             };
-            let bytes = match read_preview_file_bounded(&canon_file) {
+            let bytes = match read_preview_file_bounded(&canon_file).await {
                 Ok(b) => b,
                 Err((status, msg)) => return err_resp(status, msg),
             };
@@ -4490,26 +4361,27 @@ async fn serve_preview_root(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> Response {
-    serve_preview_impl(&state, &token, None, false)
+    serve_preview_impl(&state, &token, None, false).await
 }
 
 async fn serve_preview_dir_index(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> Response {
-    serve_preview_impl(&state, &token, None, true)
+    serve_preview_impl(&state, &token, None, true).await
 }
 
 async fn serve_preview_subpath(
     State(state): State<AppState>,
     Path((token, subpath)): Path<(String, String)>,
 ) -> Response {
-    serve_preview_impl(&state, &token, Some(&subpath), true)
+    serve_preview_impl(&state, &token, Some(&subpath), true).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn test_teach_task_and_workspace_context() {
@@ -5503,14 +5375,6 @@ mod tests {
         )
         .await;
         assert_eq!(bad_thread.status(), StatusCode::BAD_REQUEST);
-
-        // 10. Unsupported provider on test-provider -> 400
-        let bad_provider = test_provider(
-            State(state),
-            axum::body::Bytes::from_static(br#"{"provider":"bogus"}"#),
-        )
-        .await;
-        assert_eq!(bad_provider.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

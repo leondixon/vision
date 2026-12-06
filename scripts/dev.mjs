@@ -133,8 +133,7 @@ process.on('SIGTERM', () => {
 });
 
 async function main() {
-  await ensureBackendBinary();
-  await ensureViteServer();
+  await Promise.all([ensureBackendBinary(), ensureViteServer()]);
 
   console.log('[dev] Launching Electron...');
   const { cmd, prefixArgs } = resolveBin('electron');

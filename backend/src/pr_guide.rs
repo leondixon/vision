@@ -619,18 +619,16 @@ fn resolve_diff_base_target(
 
 fn collect_changed_files(
     repo_path: &Path,
-    effective_mode: &str,
-    has_head: bool,
-    base_ref: Option<&str>,
+    diff_target: Option<&str>,
 ) -> Vec<RawChangedFile> {
     let mut by_path: HashMap<String, RawChangedFile> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
 
-    if let Some(target) = resolve_diff_base_target(repo_path, effective_mode, has_head, base_ref) {
-        let numstat = run_git(repo_path, &["diff", "--numstat", "-z", "-M", &target])
+    if let Some(target) = diff_target {
+        let numstat = run_git(repo_path, &["diff", "--numstat", "-z", "-M", target])
             .map(|b| parse_numstat_z(&b))
             .unwrap_or_default();
-        let statuses = run_git(repo_path, &["diff", "--name-status", "-z", "-M", &target])
+        let statuses = run_git(repo_path, &["diff", "--name-status", "-z", "-M", target])
             .map(|b| parse_name_status_z(&b))
             .unwrap_or_default();
 
@@ -714,48 +712,87 @@ fn collect_changed_files(
         .collect()
 }
 
-fn fetch_file_diff_for_scan(
-    repo_path: &Path,
-    file: &RawChangedFile,
-    effective_mode: &str,
-    has_head: bool,
-    base_ref: Option<&str>,
-) -> String {
-    if file.status == "untracked" {
-        return read_bounded_text(&repo_path.join(&file.path), MAX_HUNK_SCAN_BYTES)
-            .map(|(text, _)| {
-                let mut out = String::with_capacity(text.len().min(MAX_HUNK_SCAN_BYTES));
-                for line in text.lines() {
-                    if out.len() + line.len() + 2 > MAX_HUNK_SCAN_BYTES {
-                        break;
-                    }
-                    out.push('+');
-                    out.push_str(line);
-                    out.push('\n');
+fn read_untracked_diff_for_scan(repo_path: &Path, rel_path: &str) -> String {
+    read_bounded_text(&repo_path.join(rel_path), MAX_HUNK_SCAN_BYTES)
+        .map(|(text, _)| {
+            let mut out = String::with_capacity(text.len().min(MAX_HUNK_SCAN_BYTES));
+            for line in text.lines() {
+                if out.len() + line.len() + 2 > MAX_HUNK_SCAN_BYTES {
+                    break;
                 }
-                out
-            })
-            .unwrap_or_default();
+                out.push('+');
+                out.push_str(line);
+                out.push('\n');
+            }
+            out
+        })
+        .unwrap_or_default()
+}
+
+fn extract_section_path(section: &str) -> Option<String> {
+    let mut from_minus: Option<&str> = None;
+    let mut from_rename: Option<&str> = None;
+    for line in section.lines().take(12) {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            return Some(rest.trim_end_matches('\t').to_string());
+        }
+        if let Some(rest) = line.strip_prefix("--- a/") {
+            from_minus = Some(rest.trim_end_matches('\t'));
+        } else if let Some(rest) = line.strip_prefix("rename to ") {
+            from_rename = Some(rest.trim());
+        }
     }
+    if let Some(p) = from_rename.or(from_minus) {
+        return Some(p.to_string());
+    }
+    let first = section.lines().next()?;
+    first.rsplit_once(" b/").map(|(_, b)| b.to_string())
+}
 
-    let bytes = if let Some(target) =
-        resolve_diff_base_target(repo_path, effective_mode, has_head, base_ref)
-    {
-        run_git(
-            repo_path,
-            &["diff", "-M", "--unified=1", &target, "--", &file.path],
-        )
-        .unwrap_or_default()
+fn fetch_tracked_diffs_batch(
+    repo_path: &Path,
+    diff_target: Option<&str>,
+    paths: &[&str],
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if paths.is_empty() {
+        return out;
+    }
+    let mut args: Vec<&str> = vec!["diff", "-M", "--unified=1", "--no-color"];
+    if let Some(target) = diff_target {
+        args.push(target);
     } else {
-        run_git(
-            repo_path,
-            &["diff", "-M", "--unified=1", "--cached", "--", &file.path],
-        )
-        .unwrap_or_default()
-    };
+        args.push("--cached");
+    }
+    args.push("--");
+    args.extend_from_slice(paths);
 
-    let limit = bytes.len().min(MAX_HUNK_SCAN_BYTES);
-    String::from_utf8_lossy(&bytes[..limit]).to_string()
+    let Ok(bytes) = run_git(repo_path, &args) else {
+        return out;
+    };
+    let full = String::from_utf8_lossy(&bytes);
+    let mut start = 0usize;
+    let mut found_any = full.starts_with("diff --git ");
+    let mut record = |section: &str| {
+        if let Some(path) = extract_section_path(section) {
+            let mut limit = section.len().min(MAX_HUNK_SCAN_BYTES);
+            while limit > 0 && !section.is_char_boundary(limit) {
+                limit -= 1;
+            }
+            out.insert(path, section[..limit].to_string());
+        }
+    };
+    for (idx, _) in full.match_indices("\ndiff --git ") {
+        if found_any {
+            record(&full[start..idx]);
+        }
+        start = idx + 1;
+        found_any = true;
+    }
+    if found_any && start < full.len() {
+        record(&full[start..]);
+    }
+    out
 }
 
 // ============================================================================
@@ -3988,6 +4025,49 @@ fn collect_file_commits(
     commits
 }
 
+fn empty_pr_guide_response(
+    roots: Vec<PrGuideRoot>,
+    active_root: Option<String>,
+    repo_name: String,
+    requested_mode: &str,
+    thread_context: Option<PrGuideThreadContext>,
+    generated_at: String,
+) -> PrGuideResponse {
+    PrGuideResponse {
+        roots,
+        active_root,
+        repo_name,
+        is_git_repo: false,
+        branch: String::new(),
+        base_ref: None,
+        requested_mode: requested_mode.to_string(),
+        effective_mode: if requested_mode == "branch" {
+            "branch".to_string()
+        } else {
+            "working_tree".to_string()
+        },
+        dirty_count: 0,
+        thread_context,
+        overview: "Attach a git repository to generate a Guide.".to_string(),
+        summary: PrGuideSummary {
+            total_files: 0,
+            key_files: 0,
+            important_files: 0,
+            total_additions: 0,
+            total_deletions: 0,
+            implementation_additions: 0,
+            implementation_deletions: 0,
+            review_minutes: 0,
+            focused_review_minutes: 0,
+        },
+        must_review: Vec::new(),
+        groups: Vec::new(),
+        commits: Vec::new(),
+        generated_at,
+        guide_doc: None,
+    }
+}
+
 fn build_pr_guide_for_repo(
     roots: Vec<PrGuideRoot>,
     selected_root: Option<&PrGuideRoot>,
@@ -3997,39 +4077,14 @@ fn build_pr_guide_for_repo(
 ) -> PrGuideResponse {
     let generated_at = Utc::now().to_rfc3339();
     let Some(root) = selected_root else {
-        return PrGuideResponse {
+        return empty_pr_guide_response(
             roots,
-            active_root: None,
-            repo_name: String::new(),
-            is_git_repo: false,
-            branch: String::new(),
-            base_ref: None,
-            requested_mode: requested_mode.to_string(),
-            effective_mode: if requested_mode == "branch" {
-                "branch".to_string()
-            } else {
-                "working_tree".to_string()
-            },
-            dirty_count: 0,
+            None,
+            String::new(),
+            requested_mode,
             thread_context,
-            overview: "Attach a git repository to generate a Guide.".to_string(),
-            summary: PrGuideSummary {
-                total_files: 0,
-                key_files: 0,
-                important_files: 0,
-                total_additions: 0,
-                total_deletions: 0,
-                implementation_additions: 0,
-                implementation_deletions: 0,
-                review_minutes: 0,
-                focused_review_minutes: 0,
-            },
-            must_review: Vec::new(),
-            groups: Vec::new(),
-            commits: Vec::new(),
             generated_at,
-            guide_doc: None,
-        };
+        );
     };
 
     let active_root = Some(root.path.clone());
@@ -4041,39 +4096,14 @@ fn build_pr_guide_for_repo(
     };
 
     if !root.is_git_repo {
-        return PrGuideResponse {
+        return empty_pr_guide_response(
             roots,
             active_root,
             repo_name,
-            is_git_repo: false,
-            branch: String::new(),
-            base_ref: None,
-            requested_mode: requested_mode.to_string(),
-            effective_mode: if requested_mode == "branch" {
-                "branch".to_string()
-            } else {
-                "working_tree".to_string()
-            },
-            dirty_count: 0,
+            requested_mode,
             thread_context,
-            overview: "Attach a git repository to generate a Guide.".to_string(),
-            summary: PrGuideSummary {
-                total_files: 0,
-                key_files: 0,
-                important_files: 0,
-                total_additions: 0,
-                total_deletions: 0,
-                implementation_additions: 0,
-                implementation_deletions: 0,
-                review_minutes: 0,
-                focused_review_minutes: 0,
-            },
-            must_review: Vec::new(),
-            groups: Vec::new(),
-            commits: Vec::new(),
             generated_at,
-            guide_doc: None,
-        };
+        );
     }
 
     let (has_head, branch, base_ref, dirty_count) = detect_git_state(&repo_path);
@@ -4091,7 +4121,8 @@ fn build_pr_guide_for_repo(
 
     let (commits, file_commit_counts) =
         collect_branch_commits(&repo_path, effective_mode, has_head, base_ref.as_deref());
-    let raw_files = collect_changed_files(&repo_path, effective_mode, has_head, base_ref.as_deref());
+    let diff_target = resolve_diff_base_target(&repo_path, effective_mode, has_head, base_ref.as_deref());
+    let raw_files = collect_changed_files(&repo_path, diff_target.as_deref());
 
     let mut scan_indices: Vec<usize> = (0..raw_files.len()).collect();
     scan_indices.sort_by(|&a, &b| {
@@ -4107,10 +4138,23 @@ fn build_pr_guide_for_repo(
     });
     let scan_set: HashSet<usize> = scan_indices.into_iter().take(MAX_FILES_TO_SCAN).collect();
 
+    let tracked_scan_paths: Vec<&str> = raw_files
+        .iter()
+        .enumerate()
+        .filter(|(idx, rf)| scan_set.contains(idx) && rf.status != "untracked")
+        .map(|(_, rf)| rf.path.as_str())
+        .collect();
+    let mut batched_diffs =
+        fetch_tracked_diffs_batch(&repo_path, diff_target.as_deref(), &tracked_scan_paths);
+
     let mut analyzed: Vec<AnalyzedFile> = Vec::with_capacity(raw_files.len());
     for (idx, rf) in raw_files.iter().enumerate() {
         let diff_text = if scan_set.contains(&idx) {
-            fetch_file_diff_for_scan(&repo_path, rf, effective_mode, has_head, base_ref.as_deref())
+            if rf.status == "untracked" {
+                read_untracked_diff_for_scan(&repo_path, &rf.path)
+            } else {
+                batched_diffs.remove(&rf.path).unwrap_or_default()
+            }
         } else {
             String::new()
         };

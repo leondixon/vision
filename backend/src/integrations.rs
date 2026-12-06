@@ -1382,31 +1382,6 @@ pub async fn stream_antigravity_acp_with_session(
     }
 }
 
-/// Streams a single-turn response from Antigravity via `agy acp` (JSON-RPC 2.0 over stdio).
-/// Used for 1:1 bot DMs, orchestrated multi-bot threads, side threads, decision sub-chats,
-/// message regeneration, summarization, and scheduled routines — matching Claude Code parity.
-pub async fn stream_antigravity_acp(
-    system_prompt: &str,
-    user_prompt: &str,
-    model_override: Option<&str>,
-    working_dir: Option<&str>,
-    extra_dirs: &[String],
-    settings: &AppSettings,
-    tx: &mpsc::Sender<Result<String, String>>,
-) -> Result<(), String> {
-    stream_antigravity_acp_with_session(
-        system_prompt,
-        user_prompt,
-        model_override,
-        working_dir,
-        extra_dirs,
-        settings,
-        None,
-        tx,
-    )
-    .await
-}
-
 // ============================================================================
 // Live Model Discovery (Antigravity ACP + Anthropic API + Claude Code CLI)
 // ============================================================================
@@ -1894,20 +1869,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_check_all_integrations_returns_valid_checks() {
-        let mut settings = AppSettings::default();
-        settings.antigravity_cli_path = "/nonexistent/path/to/agy".to_string();
-
-        let status = check_all_integrations(&settings).await;
-        assert_eq!(status.antigravity.id, "antigravity");
-        if status.antigravity.available {
-            assert_eq!(status.antigravity.active_transport, "acp");
-        } else {
-            assert_eq!(status.antigravity.active_transport, "none");
-        }
-    }
-
-    #[tokio::test]
     async fn test_stream_antigravity_acp_streams_chunks_sets_model_and_handles_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1990,9 +1951,18 @@ for raw in sys.stdin:
         settings.antigravity_model = "gemini-4-neon-high".to_string();
 
         let (tx, mut rx) = mpsc::channel(16);
-        stream_antigravity_acp("System prompt", "Hi bot", Some("gemini-4-neon-high"), None, &[], &settings, &tx)
-            .await
-            .expect("stream_antigravity_acp should succeed");
+        stream_antigravity_acp_with_session(
+            "System prompt",
+            "Hi bot",
+            Some("gemini-4-neon-high"),
+            None,
+            &[],
+            &settings,
+            None,
+            &tx,
+        )
+        .await
+        .expect("stream_antigravity_acp_with_session should succeed");
         drop(tx);
 
         let mut collected = String::new();
@@ -2104,13 +2074,14 @@ for raw in sys.stdin:
 
         // Explicit nonexistent working dir must fail fast before spawning
         let (tx0, _rx0) = mpsc::channel(4);
-        let dir_err = stream_antigravity_acp(
+        let dir_err = stream_antigravity_acp_with_session(
             "Sys",
             "Hi",
             None,
             Some("/nonexistent/working/dir/clankers-agy"),
             &[],
             &settings,
+            None,
             &tx0,
         )
         .await
@@ -2120,17 +2091,18 @@ for raw in sys.stdin:
         // Native systemPrompt.append + session/set_mode + --add-dir + thinking/tool markers
         let (tx, mut rx) = mpsc::channel(16);
         let extra = vec![ws2.to_string_lossy().to_string()];
-        stream_antigravity_acp(
+        stream_antigravity_acp_with_session(
             "You are Builder.",
             "Implement feature X",
             None,
             Some(&ws1.to_string_lossy()),
             &extra,
             &settings,
+            None,
             &tx,
         )
         .await
-        .expect("parity stream_antigravity_acp should succeed");
+        .expect("parity stream_antigravity_acp_with_session should succeed");
         drop(tx);
 
         let mut output = String::new();
@@ -2155,17 +2127,18 @@ for raw in sys.stdin:
         // Bypass mode passes --dangerously-skip-permissions
         settings.antigravity_permission_mode = "bypass".to_string();
         let (tx2, _rx2) = mpsc::channel(16);
-        stream_antigravity_acp(
+        stream_antigravity_acp_with_session(
             "You are Builder.",
             "Quick check",
             None,
             Some(&ws1.to_string_lossy()),
             &[],
             &settings,
+            None,
             &tx2,
         )
         .await
-        .expect("bypass stream_antigravity_acp should succeed");
+        .expect("bypass stream_antigravity_acp_with_session should succeed");
         let recorded2: Value = serde_json::from_str(&std::fs::read_to_string(&log_path).unwrap()).unwrap();
         let args2: Vec<&str> = recorded2["args"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         assert!(args2.contains(&"--dangerously-skip-permissions"));

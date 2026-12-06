@@ -10,7 +10,7 @@ use serde::Deserialize;
 use std::env;
 use std::fs;
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
@@ -60,11 +60,9 @@ pub fn is_cloud_agent_configured(settings: &AppSettings) -> bool {
     is_cloud_provider_enabled(settings) && !settings.cloud_computer_url.trim().is_empty()
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| format!("Failed to build HTTP client: {e}"))
+fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(reqwest::Client::new)
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,9 +101,9 @@ struct RemoteExecPayload {
 
 pub async fn remote_health(url: &str, _token: &str) -> Result<CloudHostInfo, String> {
     let base = normalize_agent_base_url(url)?;
-    let client = build_http_client(4)?;
-    let resp = client
+    let resp = shared_http_client()
         .get(format!("{base}/health"))
+        .timeout(Duration::from_secs(4))
         .send()
         .await
         .map_err(|e| format!("Could not reach remote agent at {base}: {e}"))?;
@@ -135,9 +133,9 @@ pub async fn remote_list_files(
     bot_id: &str,
 ) -> Result<(String, Vec<ComputerFileEntry>), String> {
     let base = normalize_agent_base_url(url)?;
-    let client = build_http_client(8)?;
-    let mut req = client
+    let mut req = shared_http_client()
         .get(format!("{base}/files"))
+        .timeout(Duration::from_secs(8))
         .query(&[("bot_id", bot_id)]);
     if !token.trim().is_empty() {
         req = req.bearer_auth(token.trim());
@@ -168,9 +166,9 @@ pub async fn remote_read_file(
     rel_path: &str,
 ) -> Result<ComputerFileResponse, (StatusCode, String)> {
     let base = normalize_agent_base_url(url).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let client = build_http_client(10).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let mut req = client
+    let mut req = shared_http_client()
         .get(format!("{base}/file"))
+        .timeout(Duration::from_secs(10))
         .query(&[("bot_id", bot_id), ("path", rel_path)]);
     if !token.trim().is_empty() {
         req = req.bearer_auth(token.trim());
@@ -226,9 +224,9 @@ pub async fn remote_exec(
 ) -> Result<(bool, Option<i32>, String, String, String), String> {
     let base = normalize_agent_base_url(url)?;
     let clamped_timeout = timeout_secs.clamp(1, 600);
-    let client = build_http_client(clamped_timeout + 15)?;
-    let mut req = client
+    let mut req = shared_http_client()
         .post(format!("{base}/exec"))
+        .timeout(Duration::from_secs(clamped_timeout + 15))
         .json(&serde_json::json!({
             "bot_id": bot_id,
             "command": command,
@@ -490,22 +488,22 @@ pub async fn test_cloud_computer(settings: &AppSettings) -> CloudTestResponse {
 
     // Verify Bearer token without creating a workspace directory (bot_id="" returns 400 after auth succeeds, 401 if token rejected)
     if let Ok(base) = normalize_agent_base_url(&settings.cloud_computer_url) {
-        if let Ok(client) = build_http_client(4) {
-            let mut req = client.get(format!("{base}/files?bot_id="));
-            if !settings.cloud_computer_token.trim().is_empty() {
-                req = req.bearer_auth(settings.cloud_computer_token.trim());
-            }
-            if let Ok(resp) = req.send().await {
-                if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-                    return CloudTestResponse {
-                        ok: false,
-                        message: format!(
-                            "Reached {} ({}), but Bearer token was rejected (401 Unauthorized).",
-                            host_info.host, host_info.platform
-                        ),
-                        host_info: Some(host_info),
-                    };
-                }
+        let mut req = shared_http_client()
+            .get(format!("{base}/files?bot_id="))
+            .timeout(Duration::from_secs(4));
+        if !settings.cloud_computer_token.trim().is_empty() {
+            req = req.bearer_auth(settings.cloud_computer_token.trim());
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                return CloudTestResponse {
+                    ok: false,
+                    message: format!(
+                        "Reached {} ({}), but Bearer token was rejected (401 Unauthorized).",
+                        host_info.host, host_info.platform
+                    ),
+                    host_info: Some(host_info),
+                };
             }
         }
     }
@@ -937,65 +935,6 @@ pub fn list_workspace_files(dir: &Path) -> Vec<ComputerFileEntry> {
     entries
 }
 
-#[allow(dead_code)]
-pub fn read_workspace_file(working_dir: &str, rel_path: &str) -> Result<(String, bool), String> {
-    let base_trimmed = working_dir.trim();
-    if base_trimmed.is_empty() {
-        return Err("Working directory cannot be empty".to_string());
-    }
-    let base_dir = Path::new(base_trimmed);
-    if !base_dir.is_dir() {
-        return Err(format!("Working directory does not exist: {}", base_trimmed));
-    }
-    let canon_base = fs::canonicalize(base_dir)
-        .map_err(|e| format!("Failed to resolve working directory: {e}"))?;
-
-    let rel_trimmed = rel_path.trim();
-    if rel_trimmed.is_empty() {
-        return Err("File path cannot be empty".to_string());
-    }
-    if rel_trimmed.starts_with('/')
-        || rel_trimmed.starts_with('~')
-        || rel_trimmed.starts_with('\\')
-    {
-        return Err("Only relative paths inside the workspace are allowed".to_string());
-    }
-
-    let rel = Path::new(rel_trimmed);
-    if rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
-    {
-        return Err("Path traversal outside workspace is not allowed".to_string());
-    }
-
-    let candidate = canon_base.join(rel);
-    let canon_target = fs::canonicalize(&candidate)
-        .map_err(|e| format!("Failed to resolve file '{}': {e}", rel_trimmed))?;
-
-    if !canon_target.starts_with(&canon_base) {
-        return Err("Resolved path escapes workspace directory".to_string());
-    }
-    if !canon_target.is_file() {
-        return Err(format!("Path is not a regular file: {}", rel_trimmed));
-    }
-
-    let file = fs::File::open(&canon_target)
-        .map_err(|e| format!("Failed to open file '{}': {e}", rel_trimmed))?;
-    let mut buf = Vec::new();
-    file.take((MAX_READ_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Failed to read file '{}': {e}", rel_trimmed))?;
-
-    let truncated = buf.len() > MAX_READ_FILE_BYTES;
-    if truncated {
-        buf.truncate(MAX_READ_FILE_BYTES);
-    }
-    let content = String::from_utf8_lossy(&buf).to_string();
-    Ok((content, truncated))
-}
-
 fn is_safe_relative_arg(token: &str) -> bool {
     let unquoted = token.trim_matches(|c| c == '"' || c == '\'');
     if unquoted.is_empty() {
@@ -1181,7 +1120,12 @@ pub async fn get_computer_state_async(
     settings: &AppSettings,
 ) -> Result<ComputerStateResponse, String> {
     if bot.computer_target != "cloud" {
-        return get_computer_state(db, bot, settings);
+        let db = db.clone();
+        let bot = bot.clone();
+        let settings = settings.clone();
+        return tokio::task::spawn_blocking(move || get_computer_state(&db, &bot, &settings))
+            .await
+            .map_err(|e| format!("Computer state task failed: {e}"))?;
     }
 
     let logs = db.list_computer_logs(&bot.id)?;
@@ -1283,52 +1227,57 @@ pub async fn read_computer_file_for_bot(
     }
 
     let working_dir = resolve_working_dir(None, bot, settings);
-    let canonical_root = fs::canonicalize(&working_dir).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("Workspace directory is not accessible: {e}"),
-        )
-    })?;
+    let trimmed = trimmed.to_string();
+    tokio::task::spawn_blocking(move || {
+        let canonical_root = fs::canonicalize(&working_dir).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("Workspace directory is not accessible: {e}"),
+            )
+        })?;
 
-    let candidate = {
-        let p = PathBuf::from(trimmed);
-        if p.is_absolute() {
-            p
-        } else {
-            canonical_root.join(p)
+        let candidate = {
+            let p = PathBuf::from(&trimmed);
+            if p.is_absolute() {
+                p
+            } else {
+                canonical_root.join(p)
+            }
+        };
+        let canonical_target = fs::canonicalize(&candidate)
+            .map_err(|_| (StatusCode::NOT_FOUND, "File not found".into()))?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Access denied: path is outside bot workspace".into(),
+            ));
         }
-    };
-    let canonical_target =
-        fs::canonicalize(&candidate).map_err(|_| (StatusCode::NOT_FOUND, "File not found".into()))?;
-    if !canonical_target.starts_with(&canonical_root) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Access denied: path is outside bot workspace".into(),
-        ));
-    }
-    let meta = fs::metadata(&canonical_target)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if meta.is_dir() {
-        return Err((StatusCode::BAD_REQUEST, "Path is a directory".into()));
-    }
+        let meta = fs::metadata(&canonical_target)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if meta.is_dir() {
+            return Err((StatusCode::BAD_REQUEST, "Path is a directory".into()));
+        }
 
-    let file = fs::File::open(&canonical_target)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let mut buf = Vec::new();
-    let mut limited = file.take((MAX_READ_FILE_BYTES + 1) as u64);
-    limited
-        .read_to_end(&mut buf)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let truncated = buf.len() > MAX_READ_FILE_BYTES;
-    if truncated {
-        buf.truncate(MAX_READ_FILE_BYTES);
-    }
-    let content = String::from_utf8_lossy(&buf).into_owned();
-    Ok(ComputerFileResponse {
-        path: canonical_target.to_string_lossy().to_string(),
-        content,
-        truncated,
+        let file = fs::File::open(&canonical_target)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let mut buf = Vec::new();
+        let mut limited = file.take((MAX_READ_FILE_BYTES + 1) as u64);
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let truncated = buf.len() > MAX_READ_FILE_BYTES;
+        if truncated {
+            buf.truncate(MAX_READ_FILE_BYTES);
+        }
+        let content = String::from_utf8_lossy(&buf).into_owned();
+        Ok(ComputerFileResponse {
+            path: canonical_target.to_string_lossy().to_string(),
+            content,
+            truncated,
+        })
     })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("File read task failed: {e}")))?
 }
 
 pub async fn exec_or_queue(
@@ -1640,8 +1589,8 @@ mod tests {
         assert!(!is_safe_auto_command("lsof"));
     }
 
-    #[test]
-    fn test_read_workspace_file_and_traversal_protection() {
+    #[tokio::test]
+    async fn test_read_workspace_file_and_traversal_protection() {
         let base = env::temp_dir().join(format!("clankers-ws-test-{}", uuid::Uuid::new_v4()));
         let sub = base.join("nested");
         fs::create_dir_all(&sub).unwrap();
@@ -1653,40 +1602,36 @@ mod tests {
         fs::write(&inside_file, "hello workspace").unwrap();
 
         let big_file = base.join("large.txt");
-        let big_data = "a".repeat(MAX_READ_FILE_BYTES + 2048);
-        fs::write(&big_file, &big_data).unwrap();
+        fs::write(&big_file, "a".repeat(MAX_READ_FILE_BYTES + 2048)).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let mut bot = db.list_bots().unwrap().remove(0);
+        bot.working_dir = Some(base.to_string_lossy().to_string());
+        bot.computer_target = "local".to_string();
+        let settings = db.get_settings().unwrap();
 
         #[cfg(unix)]
         {
             let escape_link = base.join("escape_link.txt");
             std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
             assert!(
-                read_workspace_file(&base.to_string_lossy(), "escape_link.txt").is_err(),
+                read_computer_file_for_bot(&bot, &settings, "escape_link.txt").await.is_err(),
                 "symlink escaping workspace must be rejected"
             );
         }
 
-        let base_str = base.to_string_lossy().to_string();
+        let res = read_computer_file_for_bot(&bot, &settings, "nested/hello.txt").await.unwrap();
+        assert_eq!(res.content, "hello workspace");
+        assert!(!res.truncated);
 
-        // Valid relative read
-        let (content, truncated) = read_workspace_file(&base_str, "nested/hello.txt").unwrap();
-        assert_eq!(content, "hello workspace");
-        assert!(!truncated);
+        let large = read_computer_file_for_bot(&bot, &settings, "large.txt").await.unwrap();
+        assert!(large.truncated);
+        assert_eq!(large.content.len(), MAX_READ_FILE_BYTES);
 
-        // Large file capped at 128KB
-        let (large_content, large_truncated) = read_workspace_file(&base_str, "large.txt").unwrap();
-        assert!(large_truncated);
-        assert_eq!(large_content.len(), MAX_READ_FILE_BYTES);
+        assert!(read_computer_file_for_bot(&bot, &settings, "../etc/passwd").await.is_err());
+        assert!(read_computer_file_for_bot(&bot, &settings, "nested/../../outside.txt").await.is_err());
+        assert!(read_computer_file_for_bot(&bot, &settings, "").await.is_err());
 
-        // Traversal & absolute/tilde paths rejected
-        assert!(read_workspace_file(&base_str, "../etc/passwd").is_err());
-        assert!(read_workspace_file(&base_str, "nested/../../outside.txt").is_err());
-        assert!(read_workspace_file(&base_str, "/etc/passwd").is_err());
-        assert!(read_workspace_file(&base_str, "~/.ssh/id_rsa").is_err());
-        assert!(read_workspace_file(&base_str, "").is_err());
-        assert!(read_workspace_file("/nonexistent/workspace/dir", "hello.txt").is_err());
-
-        // Deeper listing up to depth 2
         let listed = list_workspace_files(&base);
         assert!(listed.iter().any(|e| e.name == "nested" && e.is_dir));
         assert!(listed.iter().any(|e| e.name == "nested/hello.txt" && !e.is_dir));

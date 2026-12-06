@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use axum::http::StatusCode;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use reqwest::Client;
@@ -11,8 +9,6 @@ pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis
 pub const DEFAULT_GEMINI_TEACH_MODEL: &str = "gemini-2.5-pro";
 pub const INLINE_MEDIA_LIMIT_BYTES: usize = 15 * 1024 * 1024; // 15 MB
 pub const MAX_MEDIA_BYTES: usize = 100 * 1024 * 1024; // 100 MB safety cap
-
-pub const ACCESSIBILITY_FIRST_DIRECTIVE: &str = "Accessibility-First UI Rule: Prefer semantic accessibility tree roles/labels, ARIA attributes, macOS Accessibility API, or Playwright getByRole/getByLabel; avoid raw x/y pixel clicking; pause for approval if a target lacks accessible labels.";
 
 fn default_true() -> bool {
     true
@@ -266,55 +262,6 @@ Guidelines:
     )
 }
 
-/// Format structured extracted steps into plain `Vec<String>` instructions compatible with
-/// `/api/bots/{id}/teach`, preserving approval checkpoints, semantic UI targets, and the
-/// accessibility-first directive.
-pub fn format_steps_for_skill(
-    steps: &[ExtractedTeachStep],
-    enforce_accessibility: bool,
-) -> Vec<String> {
-    let mut formatted: Vec<String> = Vec::with_capacity(steps.len() + 1);
-
-    for step in steps {
-        let instruction = step.instruction.trim();
-        if instruction.is_empty() {
-            continue;
-        }
-
-        let mut line = instruction.to_string();
-
-        if let Some(target) = non_empty_trimmed(step.accessibility_target.as_deref()) {
-            if !line.contains(&target) {
-                line.push_str(&format!(" [Target: {}]", target));
-            }
-        }
-
-        if step.requires_approval {
-            let reason = non_empty_trimmed(step.approval_reason.as_deref());
-            let marker = match reason {
-                Some(r) => format!("[APPROVAL REQUIRED: {}]", r),
-                None => "[APPROVAL REQUIRED]".to_string(),
-            };
-            if !line.contains("[APPROVAL REQUIRED") {
-                line = format!("{} {}", marker, line);
-            }
-        }
-
-        formatted.push(line);
-    }
-
-    if enforce_accessibility {
-        let already_has_rule = formatted
-            .iter()
-            .any(|s| s.to_ascii_lowercase().contains("accessibility-first ui rule"));
-        if !already_has_rule {
-            formatted.push(ACCESSIBILITY_FIRST_DIRECTIVE.to_string());
-        }
-    }
-
-    formatted
-}
-
 /// Analyze a recorded or uploaded video/audio clip with Gemini multimodal models and extract
 /// a structured repeatable workflow.
 pub async fn analyze_teach_media(
@@ -354,6 +301,19 @@ pub async fn analyze_teach_media_with_base_url(
     .await
 }
 
+fn shared_teach_http_client() -> Result<&'static Client, (StatusCode, String)> {
+    static CLIENT: std::sync::OnceLock<Result<Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .timeout(Duration::from_secs(180))
+                .build()
+                .map_err(|e| format!("Failed to initialize HTTP client: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.clone()))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn analyze_teach_media_internal(
     req: AnalyzeTeachMediaReq,
@@ -370,15 +330,7 @@ async fn analyze_teach_media_internal(
     let mime_type = normalize_media_mime(&req.mime_type, &req.filename)?;
     let (decoded_bytes, clean_base64) = decode_media_base64(&req.base64_data)?;
 
-    let client = Client::builder()
-        .timeout(Duration::from_secs(180))
-        .build()
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to initialize HTTP client: {e}"),
-            )
-        })?;
+    let client = shared_teach_http_client()?;
 
     let base = base_url.trim_end_matches('/');
     let prompt = build_teach_prompt(&req, &mime_type);
@@ -925,49 +877,6 @@ mod tests {
         assert!(err.1.contains("Unsupported media format"));
     }
 
-    #[test]
-    fn test_format_steps_for_skill_with_approvals_targets_and_a11y() {
-        let steps = vec![
-            ExtractedTeachStep {
-                instruction: "Open the inbox and filter by unread messages".to_string(),
-                requires_approval: false,
-                approval_reason: None,
-                accessibility_target: Some(r#"role="button" label="Unread""#.to_string()),
-            },
-            ExtractedTeachStep {
-                instruction: "Send the summary email to the team".to_string(),
-                requires_approval: true,
-                approval_reason: Some("External email sent to team members".to_string()),
-                accessibility_target: Some(r#"role="button" label="Send""#.to_string()),
-            },
-            ExtractedTeachStep {
-                instruction: "Archive resolved threads".to_string(),
-                requires_approval: true,
-                approval_reason: None,
-                accessibility_target: None,
-            },
-        ];
-
-        let with_a11y = format_steps_for_skill(&steps, true);
-        assert_eq!(with_a11y.len(), 4);
-        assert_eq!(
-            with_a11y[0],
-            r#"Open the inbox and filter by unread messages [Target: role="button" label="Unread"]"#
-        );
-        assert_eq!(
-            with_a11y[1],
-            r#"[APPROVAL REQUIRED: External email sent to team members] Send the summary email to the team [Target: role="button" label="Send"]"#
-        );
-        assert_eq!(with_a11y[2], "[APPROVAL REQUIRED] Archive resolved threads");
-        assert_eq!(with_a11y[3], ACCESSIBILITY_FIRST_DIRECTIVE);
-
-        let without_a11y = format_steps_for_skill(&steps, false);
-        assert_eq!(without_a11y.len(), 3);
-        assert!(!without_a11y
-            .iter()
-            .any(|s| s.contains("Accessibility-First UI Rule")));
-    }
-
     #[tokio::test]
     async fn test_missing_api_key_returns_actionable_400() {
         let req = AnalyzeTeachMediaReq {
@@ -1159,11 +1068,6 @@ mod tests {
             Some("Weekdays at 9:00 AM")
         );
         assert_eq!(res.suggested_interval_minutes, Some(1440));
-
-        let formatted = format_steps_for_skill(&res.steps, res.enforce_accessibility);
-        assert_eq!(formatted.len(), 3);
-        assert!(formatted[1].starts_with("[APPROVAL REQUIRED: Posts a public GitHub comment]"));
-        assert_eq!(formatted[2], ACCESSIBILITY_FIRST_DIRECTIVE);
     }
 
     #[derive(Default)]

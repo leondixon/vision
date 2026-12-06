@@ -1203,13 +1203,6 @@ mod tests {
     }
 
     #[test]
-    fn test_sanitize_slug() {
-        assert_eq!(sanitize_slug("My Repo / Foo.Bar!", "repo"), "my-repo-foo-bar");
-        assert_eq!(sanitize_slug("  Living_Guide-01  ", "workspace"), "living_guide-01");
-        assert_eq!(sanitize_slug("///", "workspace"), "workspace");
-    }
-
-    #[test]
     fn test_incremental_guide_persistence_noop_review_and_append() {
         let tmp_dir = std::env::temp_dir().join(format!("clankers-guide-store-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp_dir).unwrap();
