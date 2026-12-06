@@ -342,8 +342,13 @@ fn resolve_thread_system_prompt(
 
 #[derive(Debug, Clone)]
 struct LlmTurn {
+    id: String,
     role: String,
     text: String,
+}
+
+fn is_oneshot_helper_bot(bot: &Bot) -> bool {
+    matches!(bot.id.as_str(), "bot-summarizer" | "bot-pr-explainer")
 }
 
 fn build_reply_prefix(reply_to_id: Option<&str>, lookup: &HashMap<&str, &str>) -> String {
@@ -394,6 +399,7 @@ fn build_dm_turns(history: &[Message]) -> Vec<LlmTurn> {
                 format!("{}{}", prefix, m.content)
             };
             LlmTurn {
+                id: m.id.clone(),
                 role: m.role.clone(),
                 text,
             }
@@ -401,8 +407,7 @@ fn build_dm_turns(history: &[Message]) -> Vec<LlmTurn> {
         .collect()
 }
 
-fn format_dm_prompt(history: &[Message]) -> String {
-    let turns = build_dm_turns(history);
+fn format_dm_prompt_from_turns(turns: &[LlmTurn]) -> String {
     if turns.len() == 1 {
         return turns[0].text.clone();
     }
@@ -414,35 +419,70 @@ fn format_dm_prompt(history: &[Message]) -> String {
     lines.join("\n\n")
 }
 
-fn format_thread_prompt(thread: &Thread, history: &[ThreadMessage], bot_name: &str) -> String {
-    let mut lines = Vec::new();
-    lines.push(format!("Thread: #{} — {}", thread.slug, thread.title));
-    if !thread.topic.trim().is_empty() {
-        lines.push(format!("Topic: {}", thread.topic.trim()));
-    }
-    lines.push("Recent messages:".to_string());
-    for m in history
+fn build_dm_history_turns(turns: &[LlmTurn]) -> Vec<integrations::AcpHistoryTurn> {
+    turns
+        .iter()
+        .map(|t| {
+            let is_self_assistant = t.role != "user";
+            let formatted = if is_self_assistant {
+                format!("Assistant: {}", t.text.trim())
+            } else {
+                t.text.trim().to_string()
+            };
+            integrations::AcpHistoryTurn {
+                id: t.id.clone(),
+                formatted,
+                is_self_assistant,
+            }
+        })
+        .collect()
+}
+
+fn build_thread_history_turns(
+    history: &[ThreadMessage],
+    bot_id: &str,
+) -> Vec<integrations::AcpHistoryTurn> {
+    history
         .iter()
         .rev()
         .take(20)
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-    {
-        if m.content.trim().is_empty() && m.attachments.is_empty() {
-            continue;
-        }
-        let body = if m.content.trim().is_empty() {
-            let names: Vec<&str> = m
-                .attachments
-                .iter()
-                .map(|a| a.original_name.as_str())
-                .collect();
-            format!("[Attached: {}]", names.join(", "))
-        } else {
-            m.content.trim().to_string()
-        };
-        lines.push(format!("[{}]: {}", m.sender_name, body));
+        .filter(|m| !m.content.trim().is_empty() || !m.attachments.is_empty())
+        .map(|m| {
+            let body = if m.content.trim().is_empty() {
+                let names: Vec<&str> = m
+                    .attachments
+                    .iter()
+                    .map(|a| a.original_name.as_str())
+                    .collect();
+                format!("[Attached: {}]", names.join(", "))
+            } else {
+                m.content.trim().to_string()
+            };
+            integrations::AcpHistoryTurn {
+                id: m.id.clone(),
+                formatted: format!("[{}]: {}", m.sender_name, body),
+                is_self_assistant: m.sender_bot_id.as_deref() == Some(bot_id),
+            }
+        })
+        .collect()
+}
+
+fn format_thread_prompt_from_turns(
+    thread: &Thread,
+    turns: &[integrations::AcpHistoryTurn],
+    bot_name: &str,
+) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("Thread: #{} — {}", thread.slug, thread.title));
+    if !thread.topic.trim().is_empty() {
+        lines.push(format!("Topic: {}", thread.topic.trim()));
+    }
+    lines.push("Recent messages:".to_string());
+    for t in turns {
+        lines.push(t.formatted.clone());
     }
     lines.push(format!("Respond now as {}.", bot_name));
     lines.join("\n\n")
@@ -504,16 +544,35 @@ pub fn stream_reply_with_context(
     tokio::spawn(async move {
         let (_provider, model) = resolve_effective_provider_model(&bot, &settings);
         let sys = resolve_system_prompt(&bot, &skills, &settings, extra_system_context.as_deref());
-        let prompt = format_dm_prompt(&history);
+        let turns = build_dm_turns(&history);
+        let prompt = format_dm_prompt_from_turns(&turns);
         let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
 
-        let result = integrations::stream_antigravity_acp(
+        let session_req = if is_oneshot_helper_bot(&bot) {
+            None
+        } else {
+            let key = integrations::build_acp_session_key(
+                format!("dm:{}", bot.id),
+                model_opt,
+                &sys,
+                bot.working_dir.as_deref(),
+                &settings,
+            );
+            Some(integrations::AcpSessionRequest {
+                key,
+                history_turns: build_dm_history_turns(&turns),
+                delta_suffix: None,
+            })
+        };
+
+        let result = integrations::stream_antigravity_acp_with_session(
             &sys,
             &prompt,
             model_opt,
             bot.working_dir.as_deref(),
             &[],
             &settings,
+            session_req.as_ref(),
             &tx,
         )
         .await;
@@ -562,7 +621,8 @@ pub fn stream_thread_reply(
             })
             .or_else(|| bot.working_dir.clone());
 
-        let prompt = format_thread_prompt(&thread, &history, &bot.name);
+        let history_turns = build_thread_history_turns(&history, &bot.id);
+        let prompt = format_thread_prompt_from_turns(&thread, &history_turns, &bot.name);
         let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
         let extra_project_dirs: Vec<String> = thread
             .projects
@@ -576,13 +636,31 @@ pub fn stream_thread_reply(
             .map(str::to_string)
             .collect();
 
-        let result = integrations::stream_antigravity_acp(
+        let session_req = if is_oneshot_helper_bot(&bot) {
+            None
+        } else {
+            let key = integrations::build_acp_session_key(
+                format!("thread:{}:{}", thread.id, bot.id),
+                model_opt,
+                &sys,
+                effective_working_dir.as_deref(),
+                &settings,
+            );
+            Some(integrations::AcpSessionRequest {
+                key,
+                history_turns,
+                delta_suffix: Some(format!("Respond now as {}.", bot.name)),
+            })
+        };
+
+        let result = integrations::stream_antigravity_acp_with_session(
             &sys,
             &prompt,
             model_opt,
             effective_working_dir.as_deref(),
             &extra_project_dirs,
             &settings,
+            session_req.as_ref(),
             &tx,
         )
         .await;
@@ -705,5 +783,42 @@ mod tests {
             resolve_effective_provider_model(&tech_lead, &settings),
             ("antigravity".to_string(), "pro".to_string())
         );
+    }
+
+    #[test]
+    fn test_oneshot_helper_bots_skip_session_cache() {
+        let mut bot = Bot {
+            id: "bot-summarizer".into(),
+            name: "Thread Summarizer".into(),
+            shape: "star".into(),
+            color: "#1884fc".into(),
+            description: String::new(),
+            system_prompt: String::new(),
+            is_private: true,
+            pinned: false,
+            section: None,
+            hidden: true,
+            unread_count: 0,
+            voice: String::new(),
+            voice_speed: String::new(),
+            language: String::new(),
+            computer_status: "asleep".into(),
+            last_message_preview: String::new(),
+            last_message_at: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            role: "specialist".into(),
+            provider: None,
+            model: None,
+            working_dir: None,
+            antigravity_model: None,
+        };
+        assert!(is_oneshot_helper_bot(&bot));
+
+        bot.id = "bot-pr-explainer".into();
+        assert!(is_oneshot_helper_bot(&bot));
+
+        bot.id = "bot-tech-lead".into();
+        assert!(!is_oneshot_helper_bot(&bot));
     }
 }

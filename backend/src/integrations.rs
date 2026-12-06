@@ -5,15 +5,15 @@ use crate::models::{
 };
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Mutex, RwLock};
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let trimmed = name.trim();
@@ -345,28 +345,228 @@ async fn send_acp_jsonrpc(
     Ok(())
 }
 
-/// Streams a single-turn response from Antigravity via `agy acp` (JSON-RPC 2.0 over stdio).
-/// Used for 1:1 bot DMs, orchestrated multi-bot threads, side threads, decision sub-chats,
-/// message regeneration, summarization, and scheduled routines — matching Claude Code parity.
-pub async fn stream_antigravity_acp(
-    system_prompt: &str,
-    user_prompt: &str,
-    model_override: Option<&str>,
-    working_dir: Option<&str>,
-    extra_dirs: &[String],
-    settings: &AppSettings,
-    tx: &mpsc::Sender<Result<String, String>>,
-) -> Result<(), String> {
-    let Some(bin) = resolve_antigravity_cli(settings) else {
-        return Err(
-            "Antigravity CLI (`agy`) not found. Install Antigravity CLI and run `agy acp --login`."
-                .to_string(),
+// ============================================================================
+// Warm `agy acp` Process Pool & Reusable Sessions
+// ============================================================================
+
+const MAX_IDLE_ACP_WORKERS: usize = 6;
+const IDLE_ACP_WORKER_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_SESSIONS_PER_WORKER: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AcpPoolKey {
+    bin_path: PathBuf,
+    cwd: PathBuf,
+    perm_mode: String,
+    skip_permissions: bool,
+    sorted_extra_dirs: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AcpSessionKey {
+    pub scope: String,
+    pub model: String,
+    pub system_prompt_hash: String,
+    pub cwd: String,
+    pub perm_mode: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcpHistoryTurn {
+    pub id: String,
+    pub formatted: String,
+    pub is_self_assistant: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AcpSessionRequest {
+    pub key: AcpSessionKey,
+    pub history_turns: Vec<AcpHistoryTurn>,
+    pub delta_suffix: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedAcpSession {
+    session_id: String,
+    last_seen_message_id: String,
+    prefix_fingerprint: String,
+    last_used: Instant,
+}
+
+struct AcpWorker {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    stderr_lines: Arc<std::sync::Mutex<VecDeque<String>>>,
+    supports_sys_append: bool,
+    next_rpc_id: u64,
+    last_used: Instant,
+    sessions: HashMap<AcpSessionKey, CachedAcpSession>,
+}
+
+impl AcpWorker {
+    fn alloc_rpc_id(&mut self) -> u64 {
+        let id = self.next_rpc_id;
+        self.next_rpc_id += 1;
+        id
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn clear_stderr(&self) {
+        if let Ok(mut guard) = self.stderr_lines.lock() {
+            guard.clear();
+        }
+    }
+
+    fn recent_stderr(&self) -> String {
+        self.stderr_lines
+            .lock()
+            .map(|guard| guard.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default()
+    }
+
+    fn record_session(
+        &mut self,
+        key: AcpSessionKey,
+        session_id: String,
+        last_seen_message_id: String,
+        prefix_fingerprint: String,
+    ) {
+        // Evict stale entries for the same scope (e.g., after model/system-prompt switch).
+        self.sessions
+            .retain(|k, _| k == &key || k.scope != key.scope);
+        self.sessions.insert(
+            key,
+            CachedAcpSession {
+                session_id,
+                last_seen_message_id,
+                prefix_fingerprint,
+                last_used: Instant::now(),
+            },
         );
-    };
+        while self.sessions.len() > MAX_SESSIONS_PER_WORKER {
+            if let Some(oldest_key) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.sessions.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+}
 
-    validate_explicit_working_dir(working_dir)?;
+struct IdleAcpWorker {
+    key: AcpPoolKey,
+    worker: AcpWorker,
+}
 
-    let cwd = if let Some(explicit) = working_dir.map(str::trim).filter(|s| !s.is_empty()) {
+#[derive(Default)]
+struct AcpPool {
+    idle: Vec<IdleAcpWorker>,
+}
+
+impl AcpPool {
+    fn prune_expired_and_dead(&mut self) -> Vec<AcpWorker> {
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < self.idle.len() {
+            let expired = self.idle[i].worker.last_used.elapsed() >= IDLE_ACP_WORKER_TTL;
+            let dead = !self.idle[i].worker.is_alive();
+            if expired || dead {
+                evicted.push(self.idle.swap_remove(i).worker);
+            } else {
+                i += 1;
+            }
+        }
+        evicted
+    }
+
+    fn lease(
+        &mut self,
+        pool_key: &AcpPoolKey,
+        session_key: Option<&AcpSessionKey>,
+    ) -> (Option<AcpWorker>, Vec<AcpWorker>) {
+        let evicted = self.prune_expired_and_dead();
+
+        if let Some(sk) = session_key {
+            if let Some(idx) = self
+                .idle
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.key == *pool_key && entry.worker.sessions.contains_key(sk))
+                .max_by_key(|(_, entry)| entry.worker.last_used)
+                .map(|(idx, _)| idx)
+            {
+                return (Some(self.idle.swap_remove(idx).worker), evicted);
+            }
+        }
+
+        if let Some(idx) = self
+            .idle
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.key == *pool_key)
+            .max_by_key(|(_, entry)| entry.worker.last_used)
+            .map(|(idx, _)| idx)
+        {
+            return (Some(self.idle.swap_remove(idx).worker), evicted);
+        }
+
+        (None, evicted)
+    }
+
+    fn release(&mut self, pool_key: AcpPoolKey, mut worker: AcpWorker) -> Vec<AcpWorker> {
+        let mut evicted = self.prune_expired_and_dead();
+        if !worker.is_alive() {
+            evicted.push(worker);
+            return evicted;
+        }
+        worker.last_used = Instant::now();
+        self.idle.push(IdleAcpWorker {
+            key: pool_key,
+            worker,
+        });
+
+        while self.idle.len() > MAX_IDLE_ACP_WORKERS {
+            if let Some((oldest_idx, _)) = self
+                .idle
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.worker.last_used)
+            {
+                evicted.push(self.idle.swap_remove(oldest_idx).worker);
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+}
+
+fn acp_pool() -> &'static Mutex<AcpPool> {
+    static POOL: OnceLock<Mutex<AcpPool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(AcpPool::default()))
+}
+
+pub fn hash_acp_text(input: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, input.as_bytes());
+    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", byte);
+    }
+    hex
+}
+
+pub fn resolve_acp_working_dir(working_dir: Option<&str>, settings: &AppSettings) -> PathBuf {
+    if let Some(explicit) = working_dir.map(str::trim).filter(|s| !s.is_empty()) {
         PathBuf::from(explicit)
     } else if !settings.antigravity_working_dir.trim().is_empty()
         && Path::new(settings.antigravity_working_dir.trim()).is_dir()
@@ -374,38 +574,144 @@ pub async fn stream_antigravity_acp(
         PathBuf::from(settings.antigravity_working_dir.trim())
     } else {
         dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
-    };
-    let cwd_str = cwd.to_string_lossy().to_string();
+    }
+}
 
+pub fn build_acp_session_key(
+    scope: impl Into<String>,
+    model_override: Option<&str>,
+    system_prompt: &str,
+    working_dir: Option<&str>,
+    settings: &AppSettings,
+) -> AcpSessionKey {
+    let cwd = resolve_acp_working_dir(working_dir, settings)
+        .to_string_lossy()
+        .to_string();
     let perm_mode =
         crate::models::normalize_antigravity_permission_mode(&settings.antigravity_permission_mode);
+    let model = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(settings.antigravity_model.trim())
+        .to_string();
+    AcpSessionKey {
+        scope: scope.into(),
+        model,
+        system_prompt_hash: hash_acp_text(system_prompt.trim()),
+        cwd,
+        perm_mode,
+    }
+}
 
-    let mut cmd = Command::new(&bin);
+fn fingerprint_history_turns(turns: &[AcpHistoryTurn]) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    for t in turns {
+        let id_bytes = t.id.as_bytes();
+        ctx.update(&(id_bytes.len() as u64).to_le_bytes());
+        ctx.update(id_bytes);
+        ctx.update(&[u8::from(t.is_self_assistant)]);
+        let fmt_bytes = t.formatted.as_bytes();
+        ctx.update(&(fmt_bytes.len() as u64).to_le_bytes());
+        ctx.update(fmt_bytes);
+    }
+    let digest = ctx.finish();
+    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", byte);
+    }
+    hex
+}
+
+fn compute_delta_prompt(cached: &CachedAcpSession, req: &AcpSessionRequest) -> Option<String> {
+    if cached.last_seen_message_id.is_empty() || req.history_turns.is_empty() {
+        return None;
+    }
+    let idx = req
+        .history_turns
+        .iter()
+        .rposition(|t| t.id == cached.last_seen_message_id)?;
+
+    let prefix_fp = fingerprint_history_turns(&req.history_turns[..=idx]);
+    if prefix_fp != cached.prefix_fingerprint {
+        return None;
+    }
+
+    // Skip leading self-assistant reply produced by the prior turn (already in live session context).
+    // Empty tail (e.g. regenerate) or no non-self delta turns returns None -> fresh session.
+    let tail = &req.history_turns[idx + 1..];
+    let delta_turns: Vec<&AcpHistoryTurn> =
+        tail.iter().skip_while(|t| t.is_self_assistant).collect();
+    if delta_turns.is_empty() {
+        return None;
+    }
+
+    let mut parts: Vec<&str> = delta_turns
+        .iter()
+        .map(|t| t.formatted.as_str().trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    if let Some(suffix) = req
+        .delta_suffix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(suffix);
+    }
+    Some(parts.join("\n\n"))
+}
+
+async fn kill_acp_worker(mut worker: AcpWorker) {
+    drop(worker.stdin);
+    let _ = worker.child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), worker.child.wait()).await;
+}
+
+async fn lease_acp_worker(
+    pool_key: &AcpPoolKey,
+    session_key: Option<&AcpSessionKey>,
+) -> Option<AcpWorker> {
+    let (worker, evicted) = {
+        let mut pool = acp_pool().lock().await;
+        pool.lease(pool_key, session_key)
+    };
+    drop(evicted);
+    worker
+}
+
+async fn release_acp_worker(pool_key: AcpPoolKey, worker: AcpWorker) {
+    let evicted = {
+        let mut pool = acp_pool().lock().await;
+        pool.release(pool_key, worker)
+    };
+    drop(evicted);
+}
+
+async fn spawn_acp_worker(pool_key: &AcpPoolKey) -> Result<AcpWorker, String> {
+    let mut cmd = Command::new(&pool_key.bin_path);
     cmd.arg("acp");
-    if perm_mode == "bypass" && settings.execution_mode != "Off" {
+    if pool_key.skip_permissions {
         cmd.arg("--dangerously-skip-permissions");
     }
-    let mut added_dirs: HashSet<PathBuf> = HashSet::new();
-    added_dirs.insert(cwd.clone());
-    for extra in extra_dirs {
-        let trimmed = extra.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let p = PathBuf::from(trimmed);
-        if p.is_dir() && added_dirs.insert(p.clone()) {
-            cmd.arg("--add-dir").arg(trimmed);
-        }
+    for dir in &pool_key.sorted_extra_dirs {
+        cmd.arg("--add-dir").arg(dir);
     }
-    cmd.current_dir(&cwd)
+    cmd.current_dir(&pool_key.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn `agy acp` ({}): {e}", bin.display()))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "Failed to spawn `agy acp` ({}): {e}",
+            pool_key.bin_path.display()
+        )
+    })?;
 
     let mut stdin = child
         .stdin
@@ -417,23 +723,25 @@ pub async fn stream_antigravity_acp(
         .ok_or_else(|| "Failed to capture `agy acp` stdout".to_string())?;
     let stderr = child.stderr.take();
 
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = String::new();
-        if let Some(se) = stderr {
+    let stderr_lines = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(64)));
+    let stderr_sink = Arc::clone(&stderr_lines);
+    if let Some(se) = stderr {
+        tokio::spawn(async move {
             let mut reader = BufReader::new(se).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                if !buf.is_empty() {
-                    buf.push('\n');
+                if let Ok(mut guard) = stderr_sink.lock() {
+                    if guard.len() >= 64 {
+                        guard.pop_front();
+                    }
+                    guard.push_back(line);
                 }
-                buf.push_str(&line);
             }
-        }
-        buf
-    });
+        });
+    }
 
     let mut lines = BufReader::new(stdout).lines();
 
-    // 1. initialize
+    // 1. initialize (once per warm worker lifetime)
     send_acp_jsonrpc(
         &mut stdin,
         &json!({
@@ -452,7 +760,13 @@ pub async fn stream_antigravity_acp(
     )
     .await?;
 
-    let init_resp = read_acp_response(&mut lines, 1, Duration::from_secs(15)).await?;
+    let init_resp = match read_acp_response(&mut lines, 1, Duration::from_secs(15)).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = child.kill().await;
+            return Err(e);
+        }
+    };
     if let Some(err) = init_resp.get("error") {
         let msg = err
             .get("message")
@@ -466,127 +780,245 @@ pub async fn stream_antigravity_acp(
         .pointer("/result/agentCapabilities/_meta/antigravity/systemPrompt/append")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let sys_trimmed = system_prompt.trim();
 
-    // 2. session/new (with native systemPrompt.append when advertised by agy acp)
-    let mut session_params = json!({
-        "cwd": cwd_str,
-        "mcpServers": []
-    });
-    if supports_sys_append && !sys_trimmed.is_empty() {
-        session_params["_meta"] = json!({
-            "antigravity": {
-                "systemPrompt": {
-                    "append": sys_trimmed
-                }
-            }
+    Ok(AcpWorker {
+        child,
+        stdin,
+        lines,
+        stderr_lines,
+        supports_sys_append,
+        next_rpc_id: 2,
+        last_used: Instant::now(),
+        sessions: HashMap::new(),
+    })
+}
+
+enum AcpTurnOutcome {
+    Completed {
+        worker: AcpWorker,
+        session_id: String,
+    },
+    ClientCancelled,
+    Failed {
+        err: String,
+        emitted_any_chunk: bool,
+        reused_session: bool,
+        retryable: bool,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_acp_turn(
+    mut worker: AcpWorker,
+    pool_key: &AcpPoolKey,
+    system_prompt: &str,
+    full_prompt: &str,
+    desired_model: &str,
+    execution_mode_off: bool,
+    session_request: Option<&AcpSessionRequest>,
+    allow_cached_session: bool,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> AcpTurnOutcome {
+    worker.clear_stderr();
+
+    let mut reused_session = false;
+    let cached_match = if allow_cached_session {
+        session_request.and_then(|req| {
+            worker.sessions.get(&req.key).and_then(|cached| {
+                compute_delta_prompt(cached, req)
+                    .map(|delta| (cached.session_id.clone(), delta))
+            })
+        })
+    } else {
+        None
+    };
+
+    let (session_id, prompt_to_send) = if let Some((sid, delta_prompt)) = cached_match {
+        reused_session = true;
+        (sid, delta_prompt)
+    } else {
+        if let Some(req) = session_request {
+            worker.sessions.retain(|k, _| k.scope != req.key.scope);
+        }
+
+        let sys_trimmed = system_prompt.trim();
+        let cwd_str = pool_key.cwd.to_string_lossy().to_string();
+
+        // 2. session/new (with native systemPrompt.append when advertised by agy acp)
+        let mut session_params = json!({
+            "cwd": cwd_str,
+            "mcpServers": []
         });
-    }
-    send_acp_jsonrpc(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "session/new",
-            "params": session_params
-        }),
-    )
-    .await?;
-
-    let session_resp = read_acp_response(&mut lines, 2, Duration::from_secs(15)).await?;
-    if let Some(err) = session_resp.get("error") {
-        let msg = err
-            .get("message")
-            .and_then(|m| m.as_str())
-            .unwrap_or("ACP session/new failed");
-        let _ = child.kill().await;
-        return Err(format!(
-            "ACP session/new failed: {msg}. Ensure you are signed in via `agy acp --login`."
-        ));
-    }
-
-    let session_id = session_resp
-        .get("result")
-        .and_then(|r| r.get("sessionId"))
-        .and_then(|s| s.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "ACP session/new did not return a sessionId".to_string())?
-        .to_string();
-
-    // 2b. Best-effort session/set_mode (mirrors Claude Code --permission-mode)
-    let mut next_rpc_id: u64 = 3;
-    if matches!(perm_mode.as_str(), "accept-edits" | "auto" | "plan") {
-        let set_mode_id = next_rpc_id;
-        next_rpc_id += 1;
-        if send_acp_jsonrpc(
-            &mut stdin,
+        if worker.supports_sys_append && !sys_trimmed.is_empty() {
+            session_params["_meta"] = json!({
+                "antigravity": {
+                    "systemPrompt": {
+                        "append": sys_trimmed
+                    }
+                }
+            });
+        }
+        let session_new_id = worker.alloc_rpc_id();
+        if let Err(err) = send_acp_jsonrpc(
+            &mut worker.stdin,
             &json!({
                 "jsonrpc": "2.0",
-                "id": set_mode_id,
-                "method": "session/set_mode",
-                "params": {
-                    "sessionId": session_id,
-                    "modeId": perm_mode
-                }
+                "id": session_new_id,
+                "method": "session/new",
+                "params": session_params
             }),
         )
         .await
-        .is_ok()
         {
-            let _ = read_acp_response(&mut lines, set_mode_id, Duration::from_secs(5)).await;
+            kill_acp_worker(worker).await;
+            return AcpTurnOutcome::Failed {
+                err,
+                emitted_any_chunk: false,
+                reused_session: false,
+                retryable: true,
+            };
         }
-    }
 
-    // 2c. Best-effort session/set_model
-    let desired_model = model_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(settings.antigravity_model.trim());
-    if let Some(model_id) = match_acp_available_model(&session_resp, desired_model) {
-        let set_model_id = next_rpc_id;
-        next_rpc_id += 1;
-        if send_acp_jsonrpc(
-            &mut stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": set_model_id,
-                "method": "session/set_model",
-                "params": {
-                    "sessionId": session_id,
-                    "modelId": model_id
+        let session_resp =
+            match read_acp_response(&mut worker.lines, session_new_id, Duration::from_secs(15))
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let stderr_text = worker.recent_stderr();
+                    kill_acp_worker(worker).await;
+                    let detail = stderr_text.trim();
+                    let full_err = if detail.is_empty() {
+                        err
+                    } else {
+                        format!("{err}: {detail}")
+                    };
+                    return AcpTurnOutcome::Failed {
+                        err: full_err,
+                        emitted_any_chunk: false,
+                        reused_session: false,
+                        retryable: true,
+                    };
                 }
-            }),
-        )
-        .await
-        .is_ok()
-        {
-            let _ = read_acp_response(&mut lines, set_model_id, Duration::from_secs(5)).await;
+            };
+
+        if let Some(err) = session_resp.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("ACP session/new failed");
+            kill_acp_worker(worker).await;
+            return AcpTurnOutcome::Failed {
+                err: format!(
+                    "ACP session/new failed: {msg}. Ensure you are signed in via `agy acp --login`."
+                ),
+                emitted_any_chunk: false,
+                reused_session: false,
+                retryable: true,
+            };
         }
-    }
+
+        let Some(session_id) = session_resp
+            .get("result")
+            .and_then(|r| r.get("sessionId"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            kill_acp_worker(worker).await;
+            return AcpTurnOutcome::Failed {
+                err: "ACP session/new did not return a sessionId".to_string(),
+                emitted_any_chunk: false,
+                reused_session: false,
+                retryable: true,
+            };
+        };
+
+        // 2b. Best-effort session/set_mode (mirrors Claude Code --permission-mode)
+        if matches!(pool_key.perm_mode.as_str(), "accept-edits" | "auto" | "plan") {
+            let set_mode_id = worker.alloc_rpc_id();
+            if send_acp_jsonrpc(
+                &mut worker.stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": set_mode_id,
+                    "method": "session/set_mode",
+                    "params": {
+                        "sessionId": session_id,
+                        "modeId": pool_key.perm_mode
+                    }
+                }),
+            )
+            .await
+            .is_ok()
+            {
+                let _ =
+                    read_acp_response(&mut worker.lines, set_mode_id, Duration::from_secs(5)).await;
+            }
+        }
+
+        // 2c. Best-effort session/set_model
+        if let Some(model_id) = match_acp_available_model(&session_resp, desired_model) {
+            let set_model_id = worker.alloc_rpc_id();
+            if send_acp_jsonrpc(
+                &mut worker.stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": set_model_id,
+                    "method": "session/set_model",
+                    "params": {
+                        "sessionId": session_id,
+                        "modelId": model_id
+                    }
+                }),
+            )
+            .await
+            .is_ok()
+            {
+                let _ =
+                    read_acp_response(&mut worker.lines, set_model_id, Duration::from_secs(5))
+                        .await;
+            }
+        }
+
+        let combined_prompt = if worker.supports_sys_append || sys_trimmed.is_empty() {
+            full_prompt.trim().to_string()
+        } else {
+            format!("{}\n\n{}", sys_trimmed, full_prompt.trim())
+        };
+        (session_id, combined_prompt)
+    };
 
     // 3. session/prompt
-    let combined_prompt = if supports_sys_append || sys_trimmed.is_empty() {
-        user_prompt.trim().to_string()
-    } else {
-        format!("{}\n\n{}", sys_trimmed, user_prompt.trim())
-    };
-    let prompt_rpc_id = next_rpc_id;
-    send_acp_jsonrpc(
-        &mut stdin,
+    let prompt_rpc_id = worker.alloc_rpc_id();
+    if let Err(err) = send_acp_jsonrpc(
+        &mut worker.stdin,
         &json!({
             "jsonrpc": "2.0",
             "id": prompt_rpc_id,
             "method": "session/prompt",
             "params": {
                 "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": combined_prompt }]
+                "prompt": [{ "type": "text", "text": prompt_to_send }]
             }
         }),
     )
-    .await?;
+    .await
+    {
+        kill_acp_worker(worker).await;
+        return AcpTurnOutcome::Failed {
+            err,
+            emitted_any_chunk: false,
+            reused_session,
+            retryable: true,
+        };
+    }
 
     let mut prompt_err: Option<String> = None;
+    let mut timed_out = false;
+    let mut got_prompt_response = false;
+    let mut emitted_any_chunk = false;
     let mut in_thinking_block = false;
     let mut seen_tool_calls: HashSet<String> = HashSet::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(STREAM_TIMEOUT_SECS);
@@ -594,11 +1026,10 @@ pub async fn stream_antigravity_acp(
     loop {
         let line_opt = tokio::select! {
             _ = tx.closed() => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Ok(());
+                kill_acp_worker(worker).await;
+                return AcpTurnOutcome::ClientCancelled;
             }
-            res = lines.next_line() => {
+            res = worker.lines.next_line() => {
                 match res {
                     Ok(opt) => opt,
                     Err(e) => {
@@ -608,6 +1039,7 @@ pub async fn stream_antigravity_acp(
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {
+                timed_out = true;
                 prompt_err = Some(format!(
                     "Timed out waiting for Antigravity ACP response ({STREAM_TIMEOUT_SECS}s)"
                 ));
@@ -627,6 +1059,7 @@ pub async fn stream_antigravity_acp(
         };
 
         if jsonrpc_id_matches(&v, prompt_rpc_id) && v.get("method").is_none() {
+            got_prompt_response = true;
             if let Some(err) = v.get("error") {
                 let msg = err
                     .get("message")
@@ -639,6 +1072,15 @@ pub async fn stream_antigravity_acp(
 
         let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("");
         if method == "session/update" {
+            let update_sid = v
+                .get("params")
+                .and_then(|p| p.get("sessionId"))
+                .and_then(|s| s.as_str());
+            if let Some(sid) = update_sid {
+                if sid != session_id {
+                    continue;
+                }
+            }
             if let Some(update) = v.get("params").and_then(|p| p.get("update")) {
                 let kind = update
                     .get("sessionUpdate")
@@ -649,10 +1091,10 @@ pub async fn stream_antigravity_acp(
                         in_thinking_block = false;
                         if let Some(content) = update.get("content") {
                             for text in extract_acp_chunk_texts(content) {
+                                emitted_any_chunk = true;
                                 if tx.send(Ok(text)).await.is_err() {
-                                    let _ = child.kill().await;
-                                    let _ = child.wait().await;
-                                    return Ok(());
+                                    kill_acp_worker(worker).await;
+                                    return AcpTurnOutcome::ClientCancelled;
                                 }
                             }
                         }
@@ -660,10 +1102,10 @@ pub async fn stream_antigravity_acp(
                     "agent_thought_chunk" => {
                         if !in_thinking_block {
                             in_thinking_block = true;
+                            emitted_any_chunk = true;
                             if tx.send(Ok("\n_[Thinking...]_\n".to_string())).await.is_err() {
-                                let _ = child.kill().await;
-                                let _ = child.wait().await;
-                                return Ok(());
+                                kill_acp_worker(worker).await;
+                                return AcpTurnOutcome::ClientCancelled;
                             }
                         }
                     }
@@ -704,14 +1146,14 @@ pub async fn stream_antigravity_acp(
                             .map(str::to_string)
                             .unwrap_or_else(|| format!("title:{title}:{}", seen_tool_calls.len()));
                         if seen_tool_calls.insert(dedup_key) {
+                            emitted_any_chunk = true;
                             if tx
                                 .send(Ok(format!("\n_[Using tool: {}]_\n", title)))
                                 .await
                                 .is_err()
                             {
-                                let _ = child.kill().await;
-                                let _ = child.wait().await;
-                                return Ok(());
+                                kill_acp_worker(worker).await;
+                                return AcpTurnOutcome::ClientCancelled;
                             }
                         }
                     }
@@ -725,7 +1167,7 @@ pub async fn stream_antigravity_acp(
         if let Some(rpc_req_id) = v.get("id") {
             if !method.is_empty() {
                 if method == "session/request_permission" {
-                    let outcome_val = if settings.execution_mode == "Off" {
+                    let outcome_val = if execution_mode_off {
                         json!({ "outcome": "cancelled" })
                     } else {
                         let options = v
@@ -753,7 +1195,7 @@ pub async fn stream_antigravity_acp(
                         }
                     };
                     let _ = send_acp_jsonrpc(
-                        &mut stdin,
+                        &mut worker.stdin,
                         &json!({
                             "jsonrpc": "2.0",
                             "id": rpc_req_id,
@@ -763,7 +1205,7 @@ pub async fn stream_antigravity_acp(
                     .await;
                 } else {
                     let _ = send_acp_jsonrpc(
-                        &mut stdin,
+                        &mut worker.stdin,
                         &json!({
                             "jsonrpc": "2.0",
                             "id": rpc_req_id,
@@ -776,27 +1218,193 @@ pub async fn stream_antigravity_acp(
         }
     }
 
-    drop(stdin);
-    let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
-        .await
-        .ok()
-        .and_then(|r| r.ok());
-    let _ = child.kill().await;
-    let stderr_text = stderr_task.await.unwrap_or_default();
-
     if let Some(err) = prompt_err {
-        return Err(err);
+        kill_acp_worker(worker).await;
+        return AcpTurnOutcome::Failed {
+            err,
+            emitted_any_chunk,
+            reused_session,
+            retryable: !timed_out,
+        };
     }
-    if let Some(st) = status {
-        if !st.success() {
-            let detail = stderr_text.trim();
-            if !detail.is_empty() {
-                return Err(format!("Antigravity ACP failed: {detail}"));
+
+    if !got_prompt_response {
+        let status = tokio::time::timeout(Duration::from_millis(500), worker.child.wait())
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+        let stderr_text = worker.recent_stderr();
+        kill_acp_worker(worker).await;
+        let detail = stderr_text.trim();
+        let err = if let Some(st) = status {
+            if !st.success() {
+                if !detail.is_empty() {
+                    format!("Antigravity ACP failed: {detail}")
+                } else {
+                    format!("Antigravity ACP exited with status {st}")
+                }
+            } else {
+                "Antigravity ACP process ended unexpectedly".to_string()
             }
-            return Err(format!("Antigravity ACP exited with status {st}"));
+        } else if !detail.is_empty() {
+            format!("Antigravity ACP failed: {detail}")
+        } else {
+            "Antigravity ACP process ended unexpectedly".to_string()
+        };
+        return AcpTurnOutcome::Failed {
+            err,
+            emitted_any_chunk,
+            reused_session,
+            retryable: true,
+        };
+    }
+
+    AcpTurnOutcome::Completed { worker, session_id }
+}
+
+/// Streams a response from Antigravity via the warm `agy acp` process pool,
+/// optionally reusing a live cached ACP session and sending only delta turns.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_antigravity_acp_with_session(
+    system_prompt: &str,
+    full_prompt: &str,
+    model_override: Option<&str>,
+    working_dir: Option<&str>,
+    extra_dirs: &[String],
+    settings: &AppSettings,
+    session_request: Option<&AcpSessionRequest>,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> Result<(), String> {
+    let Some(bin) = resolve_antigravity_cli(settings) else {
+        return Err(
+            "Antigravity CLI (`agy`) not found. Install Antigravity CLI and run `agy acp --login`."
+                .to_string(),
+        );
+    };
+
+    validate_explicit_working_dir(working_dir)?;
+
+    let cwd = resolve_acp_working_dir(working_dir, settings);
+    let perm_mode =
+        crate::models::normalize_antigravity_permission_mode(&settings.antigravity_permission_mode);
+    let execution_mode_off = settings.execution_mode == "Off";
+    let skip_permissions = perm_mode == "bypass" && !execution_mode_off;
+
+    let mut added_dirs: HashSet<PathBuf> = HashSet::new();
+    added_dirs.insert(cwd.clone());
+    let mut sorted_extra_dirs: Vec<PathBuf> = Vec::new();
+    for extra in extra_dirs {
+        let trimmed = extra.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_dir() && added_dirs.insert(p.clone()) {
+            sorted_extra_dirs.push(p);
         }
     }
-    Ok(())
+    sorted_extra_dirs.sort();
+
+    let pool_key = AcpPoolKey {
+        bin_path: bin,
+        cwd,
+        perm_mode,
+        skip_permissions,
+        sorted_extra_dirs,
+    };
+
+    let desired_model = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(settings.antigravity_model.trim());
+
+    let (worker, reused_worker) =
+        match lease_acp_worker(&pool_key, session_request.map(|r| &r.key)).await {
+            Some(w) => (w, true),
+            None => (spawn_acp_worker(&pool_key).await?, false),
+        };
+
+    let first_outcome = run_acp_turn(
+        worker,
+        &pool_key,
+        system_prompt,
+        full_prompt,
+        desired_model,
+        execution_mode_off,
+        session_request,
+        true,
+        tx,
+    )
+    .await;
+
+    let final_outcome = match first_outcome {
+        AcpTurnOutcome::Failed {
+            err,
+            emitted_any_chunk: false,
+            reused_session,
+            retryable: true,
+        } if reused_worker || reused_session => {
+            let fresh = spawn_acp_worker(&pool_key).await.map_err(|spawn_err| {
+                format!("{err}; retry spawn failed: {spawn_err}")
+            })?;
+            run_acp_turn(
+                fresh,
+                &pool_key,
+                system_prompt,
+                full_prompt,
+                desired_model,
+                execution_mode_off,
+                session_request,
+                false,
+                tx,
+            )
+            .await
+        }
+        other => other,
+    };
+
+    match final_outcome {
+        AcpTurnOutcome::Completed {
+            mut worker,
+            session_id,
+        } => {
+            if let Some(req) = session_request {
+                if let Some(last_turn) = req.history_turns.last() {
+                    let fp = fingerprint_history_turns(&req.history_turns);
+                    worker.record_session(req.key.clone(), session_id, last_turn.id.clone(), fp);
+                }
+            }
+            release_acp_worker(pool_key, worker).await;
+            Ok(())
+        }
+        AcpTurnOutcome::ClientCancelled => Ok(()),
+        AcpTurnOutcome::Failed { err, .. } => Err(err),
+    }
+}
+
+/// Streams a single-turn response from Antigravity via `agy acp` (JSON-RPC 2.0 over stdio).
+/// Used for 1:1 bot DMs, orchestrated multi-bot threads, side threads, decision sub-chats,
+/// message regeneration, summarization, and scheduled routines — matching Claude Code parity.
+pub async fn stream_antigravity_acp(
+    system_prompt: &str,
+    user_prompt: &str,
+    model_override: Option<&str>,
+    working_dir: Option<&str>,
+    extra_dirs: &[String],
+    settings: &AppSettings,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> Result<(), String> {
+    stream_antigravity_acp_with_session(
+        system_prompt,
+        user_prompt,
+        model_override,
+        working_dir,
+        extra_dirs,
+        settings,
+        None,
+        tx,
+    )
+    .await
 }
 
 // ============================================================================
@@ -1720,5 +2328,653 @@ for raw in sys.stdin:
         let g1 = &parsed.groups[1];
         assert_eq!(g1.name, "Claude and GPT models");
         assert!((g1.buckets[0].used_pct - 50.0).abs() < 0.01);
+    }
+
+    fn pool_test_guard() -> &'static Mutex<()> {
+        static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+        GUARD.get_or_init(|| Mutex::new(()))
+    }
+
+    async fn evict_pool_for_bin(bin: &Path) {
+        let evicted = {
+            let mut pool = acp_pool().lock().await;
+            let mut removed = Vec::new();
+            let mut i = 0;
+            while i < pool.idle.len() {
+                if pool.idle[i].key.bin_path == bin {
+                    removed.push(pool.idle.swap_remove(i).worker);
+                } else {
+                    i += 1;
+                }
+            }
+            removed
+        };
+        drop(evicted);
+    }
+
+    fn write_mock_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    fn warm_mock_script(log_path: &Path) -> String {
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+LOG_PATH = {log_path:?}
+PID = os.getpid()
+session_counter = 0
+
+def log_event(event):
+    event["pid"] = PID
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(event) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        log_event({{"method": "initialize", "id": req_id}})
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{
+                    "_meta": {{"antigravity": {{"systemPrompt": {{"append": True}}}}}}
+                }}
+            }}
+        }})
+    elif method == "session/new":
+        session_counter += 1
+        sid = f"sess-{{PID}}-{{session_counter}}"
+        sys_append = (
+            msg.get("params", {{}})
+            .get("_meta", {{}})
+            .get("antigravity", {{}})
+            .get("systemPrompt", {{}})
+            .get("append")
+        )
+        log_event({{"method": "session/new", "id": req_id, "sessionId": sid, "sysAppend": sys_append}})
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "sessionId": sid,
+                "models": {{
+                    "currentModelId": "flash",
+                    "availableModels": [
+                        {{"modelId": "flash", "name": "Flash"}},
+                        {{"modelId": "pro", "name": "Pro"}}
+                    ]
+                }}
+            }}
+        }})
+    elif method == "session/set_mode":
+        log_event({{"method": "session/set_mode", "id": req_id, "modeId": msg.get("params", {{}}).get("modeId")}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"ok": True}}}})
+    elif method == "session/set_model":
+        log_event({{"method": "session/set_model", "id": req_id, "modelId": msg.get("params", {{}}).get("modelId")}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"ok": True}}}})
+    elif method == "session/prompt":
+        params = msg.get("params", {{}})
+        sid = params.get("sessionId")
+        items = params.get("prompt", [])
+        text = items[0].get("text") if items else ""
+        log_event({{"method": "session/prompt", "id": req_id, "sessionId": sid, "text": text}})
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": f"reply:{{PID}}:{{sid}}:{{text}}"}}
+                }}
+            }}
+        }})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            log_path = log_path.to_string_lossy()
+        )
+    }
+
+    fn read_jsonl_events(path: &Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect()
+    }
+
+    async fn collect_stream(
+        system_prompt: &str,
+        full_prompt: &str,
+        model: Option<&str>,
+        working_dir: Option<&str>,
+        settings: &AppSettings,
+        session_req: Option<&AcpSessionRequest>,
+    ) -> String {
+        let (tx, mut rx) = mpsc::channel(32);
+        stream_antigravity_acp_with_session(
+            system_prompt,
+            full_prompt,
+            model,
+            working_dir,
+            &[],
+            settings,
+            session_req,
+            &tx,
+        )
+        .await
+        .expect("stream_antigravity_acp_with_session should succeed");
+        drop(tx);
+        let mut out = String::new();
+        while let Some(item) = rx.recv().await {
+            out.push_str(&item.unwrap());
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn test_acp_pool_reuses_warm_process_pid_across_sequential_calls() {
+        let _guard = pool_test_guard().lock().await;
+        let dir = std::env::temp_dir().join(format!("clankers-acp-warm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("mock-agy-warm.py");
+        let log_path = dir.join("events.jsonl");
+        write_mock_script(&script_path, &warm_mock_script(&log_path));
+
+        let mut settings = AppSettings::default();
+        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
+        settings.antigravity_permission_mode = "default".to_string();
+        let wd = dir.to_string_lossy().to_string();
+
+        let out1 = collect_stream("Sys", "First turn", None, Some(&wd), &settings, None).await;
+        let out2 = collect_stream("Sys", "Second turn", None, Some(&wd), &settings, None).await;
+
+        assert!(out1.contains("First turn"));
+        assert!(out2.contains("Second turn"));
+
+        let events = read_jsonl_events(&log_path);
+        let inits: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["method"] == "initialize")
+            .collect();
+        let prompts: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["method"] == "session/prompt")
+            .collect();
+        assert_eq!(inits.len(), 1, "expected exactly one initialize across sequential turns");
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(
+            prompts[0]["pid"], prompts[1]["pid"],
+            "expected same warm process PID to be reused"
+        );
+
+        evict_pool_for_bin(&script_path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_acp_pool_reuses_session_and_sends_only_delta_prompt() {
+        let _guard = pool_test_guard().lock().await;
+        let dir = std::env::temp_dir().join(format!("clankers-acp-sess-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("mock-agy-sess.py");
+        let log_path = dir.join("events.jsonl");
+        write_mock_script(&script_path, &warm_mock_script(&log_path));
+
+        let mut settings = AppSettings::default();
+        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
+        settings.antigravity_permission_mode = "accept-edits".to_string();
+        let wd = dir.to_string_lossy().to_string();
+
+        let key = build_acp_session_key("dm:bot-1", Some("pro"), "You are helpful.", Some(&wd), &settings);
+
+        let req1 = AcpSessionRequest {
+            key: key.clone(),
+            history_turns: vec![AcpHistoryTurn {
+                id: "m1".into(),
+                formatted: "Hello bot".into(),
+                is_self_assistant: false,
+            }],
+            delta_suffix: None,
+        };
+        let out1 = collect_stream(
+            "You are helpful.",
+            "Hello bot",
+            Some("pro"),
+            Some(&wd),
+            &settings,
+            Some(&req1),
+        )
+        .await;
+        assert!(out1.contains("Hello bot"));
+
+        // Follow-up turn appends assistant's own reply + new user turn
+        let req2 = AcpSessionRequest {
+            key: key.clone(),
+            history_turns: vec![
+                AcpHistoryTurn {
+                    id: "m1".into(),
+                    formatted: "Hello bot".into(),
+                    is_self_assistant: false,
+                },
+                AcpHistoryTurn {
+                    id: "r1".into(),
+                    formatted: "Assistant: Hi there!".into(),
+                    is_self_assistant: true,
+                },
+                AcpHistoryTurn {
+                    id: "m2".into(),
+                    formatted: "What is 2 + 2?".into(),
+                    is_self_assistant: false,
+                },
+            ],
+            delta_suffix: None,
+        };
+        let out2 = collect_stream(
+            "You are helpful.",
+            "User: Hello bot\n\nAssistant: Hi there!\n\nUser: What is 2 + 2?",
+            Some("pro"),
+            Some(&wd),
+            &settings,
+            Some(&req2),
+        )
+        .await;
+        assert!(out2.contains("What is 2 + 2?"));
+
+        let events = read_jsonl_events(&log_path);
+        let inits: Vec<&Value> = events.iter().filter(|e| e["method"] == "initialize").collect();
+        let session_news: Vec<&Value> = events.iter().filter(|e| e["method"] == "session/new").collect();
+        let set_modes: Vec<&Value> = events.iter().filter(|e| e["method"] == "session/set_mode").collect();
+        let set_models: Vec<&Value> = events.iter().filter(|e| e["method"] == "session/set_model").collect();
+        let prompts: Vec<&Value> = events.iter().filter(|e| e["method"] == "session/prompt").collect();
+
+        assert_eq!(inits.len(), 1);
+        assert_eq!(session_news.len(), 1, "expected session/new to be skipped on follow-up turn");
+        assert_eq!(set_modes.len(), 1, "expected session/set_mode to be skipped on follow-up turn");
+        assert_eq!(set_models.len(), 1, "expected session/set_model to be skipped on follow-up turn");
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0]["pid"], prompts[1]["pid"]);
+        assert_eq!(prompts[0]["sessionId"], prompts[1]["sessionId"]);
+        assert_eq!(prompts[0]["text"], "Hello bot");
+        assert_eq!(
+            prompts[1]["text"], "What is 2 + 2?",
+            "expected only delta turn to be sent to reused session"
+        );
+
+        evict_pool_for_bin(&script_path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_acp_pool_invalidates_session_on_prefix_model_or_system_prompt_change() {
+        let _guard = pool_test_guard().lock().await;
+        let dir = std::env::temp_dir().join(format!("clankers-acp-inval-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("mock-agy-inval.py");
+        let log_path = dir.join("events.jsonl");
+        write_mock_script(&script_path, &warm_mock_script(&log_path));
+
+        let mut settings = AppSettings::default();
+        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
+        let wd = dir.to_string_lossy().to_string();
+
+        // Turn 1: baseline session
+        let key1 = build_acp_session_key("dm:bot-x", Some("flash"), "Sys A", Some(&wd), &settings);
+        let req1 = AcpSessionRequest {
+            key: key1.clone(),
+            history_turns: vec![AcpHistoryTurn {
+                id: "m1".into(),
+                formatted: "Original question".into(),
+                is_self_assistant: false,
+            }],
+            delta_suffix: None,
+        };
+        collect_stream("Sys A", "Original question", Some("flash"), Some(&wd), &settings, Some(&req1)).await;
+
+        // Turn 2: edited prefix (m1 content changed) -> must invalidate & send full prompt
+        let req2 = AcpSessionRequest {
+            key: key1.clone(),
+            history_turns: vec![
+                AcpHistoryTurn {
+                    id: "m1".into(),
+                    formatted: "EDITED question".into(),
+                    is_self_assistant: false,
+                },
+                AcpHistoryTurn {
+                    id: "m2".into(),
+                    formatted: "Follow up".into(),
+                    is_self_assistant: false,
+                },
+            ],
+            delta_suffix: None,
+        };
+        let full2 = "User: EDITED question\n\nUser: Follow up";
+        collect_stream("Sys A", full2, Some("flash"), Some(&wd), &settings, Some(&req2)).await;
+
+        // Turn 3: model changed (flash -> pro) -> must invalidate & send full prompt
+        let key3 = build_acp_session_key("dm:bot-x", Some("pro"), "Sys A", Some(&wd), &settings);
+        let req3 = AcpSessionRequest {
+            key: key3,
+            history_turns: vec![
+                AcpHistoryTurn {
+                    id: "m1".into(),
+                    formatted: "EDITED question".into(),
+                    is_self_assistant: false,
+                },
+                AcpHistoryTurn {
+                    id: "m2".into(),
+                    formatted: "Follow up".into(),
+                    is_self_assistant: false,
+                },
+                AcpHistoryTurn {
+                    id: "m3".into(),
+                    formatted: "Ask pro".into(),
+                    is_self_assistant: false,
+                },
+            ],
+            delta_suffix: None,
+        };
+        let full3 = "User: EDITED question\n\nUser: Follow up\n\nUser: Ask pro";
+        collect_stream("Sys A", full3, Some("pro"), Some(&wd), &settings, Some(&req3)).await;
+
+        // Turn 4: system prompt changed (Sys A -> Sys B) -> must invalidate & send full prompt
+        let key4 = build_acp_session_key("dm:bot-x", Some("pro"), "Sys B", Some(&wd), &settings);
+        let req4 = AcpSessionRequest {
+            key: key4,
+            history_turns: vec![
+                AcpHistoryTurn {
+                    id: "m1".into(),
+                    formatted: "EDITED question".into(),
+                    is_self_assistant: false,
+                },
+                AcpHistoryTurn {
+                    id: "m2".into(),
+                    formatted: "Follow up".into(),
+                    is_self_assistant: false,
+                },
+                AcpHistoryTurn {
+                    id: "m3".into(),
+                    formatted: "Ask pro".into(),
+                    is_self_assistant: false,
+                },
+                AcpHistoryTurn {
+                    id: "m4".into(),
+                    formatted: "New sys prompt".into(),
+                    is_self_assistant: false,
+                },
+            ],
+            delta_suffix: None,
+        };
+        let full4 = "User: EDITED question\n\nUser: Follow up\n\nUser: Ask pro\n\nUser: New sys prompt";
+        collect_stream("Sys B", full4, Some("pro"), Some(&wd), &settings, Some(&req4)).await;
+
+        let events = read_jsonl_events(&log_path);
+        let inits: Vec<&Value> = events.iter().filter(|e| e["method"] == "initialize").collect();
+        let session_news: Vec<&Value> = events.iter().filter(|e| e["method"] == "session/new").collect();
+        let prompts: Vec<&Value> = events.iter().filter(|e| e["method"] == "session/prompt").collect();
+
+        assert_eq!(inits.len(), 1, "warm process should still be reused across session invalidations");
+        assert_eq!(session_news.len(), 4, "each invalidation should trigger a fresh session/new");
+        assert_eq!(prompts.len(), 4);
+        assert_ne!(prompts[0]["sessionId"], prompts[1]["sessionId"]);
+        assert_ne!(prompts[1]["sessionId"], prompts[2]["sessionId"]);
+        assert_ne!(prompts[2]["sessionId"], prompts[3]["sessionId"]);
+        assert_eq!(prompts[1]["text"], full2);
+        assert_eq!(prompts[2]["text"], full3);
+        assert_eq!(prompts[3]["text"], full4);
+        assert_eq!(session_news[3]["sysAppend"], "Sys B");
+
+        evict_pool_for_bin(&script_path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_acp_pool_respawns_crashed_worker_and_retries_with_full_prompt() {
+        let _guard = pool_test_guard().lock().await;
+        let dir = std::env::temp_dir().join(format!("clankers-acp-crash-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("mock-agy-crash.py");
+        let log_path = dir.join("events.jsonl");
+
+        // Crashes on the 2nd prompt received by the same process BEFORE streaming any chunks.
+        // The freshly spawned replacement worker receives prompt #1 (full_prompt) and succeeds.
+        let crash_script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+LOG_PATH = {log_path:?}
+PID = os.getpid()
+prompt_count = 0
+
+def log_event(event):
+    event["pid"] = PID
+    with open(LOG_PATH, "a") as f:
+        f.write(json.dumps(event) + "\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        log_event({{"method": "initialize"}})
+        send({{
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {{
+                "protocolVersion": 1,
+                "agentCapabilities": {{
+                    "_meta": {{"antigravity": {{"systemPrompt": {{"append": True}}}}}}
+                }}
+            }}
+        }})
+    elif method == "session/new":
+        sid = f"sess-{{PID}}"
+        log_event({{"method": "session/new", "sessionId": sid}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": sid}}}})
+    elif method == "session/prompt":
+        prompt_count += 1
+        params = msg.get("params", {{}})
+        sid = params.get("sessionId")
+        items = params.get("prompt", [])
+        text = items[0].get("text") if items else ""
+        log_event({{"method": "session/prompt", "sessionId": sid, "text": text, "attempt": prompt_count}})
+        if prompt_count >= 2:
+            sys.stderr.write("simulated crash on reused worker\n")
+            sys.stderr.flush()
+            sys.exit(1)
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": f"ok:{{PID}}:{{text}}"}}
+                }}
+            }}
+        }})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            log_path = log_path.to_string_lossy()
+        );
+        write_mock_script(&script_path, &crash_script);
+
+        let mut settings = AppSettings::default();
+        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
+        let wd = dir.to_string_lossy().to_string();
+
+        let key = build_acp_session_key("dm:bot-crash", None, "Sys", Some(&wd), &settings);
+        let req1 = AcpSessionRequest {
+            key: key.clone(),
+            history_turns: vec![AcpHistoryTurn {
+                id: "m1".into(),
+                formatted: "Turn 1".into(),
+                is_self_assistant: false,
+            }],
+            delta_suffix: None,
+        };
+        let out1 = collect_stream("Sys", "Turn 1", None, Some(&wd), &settings, Some(&req1)).await;
+        assert!(out1.contains("Turn 1"));
+
+        // Turn 2 hits reused worker (sends delta "Turn 2"), worker crashes before chunks ->
+        // pool transparently spawns fresh worker and retries with FULL prompt!
+        let req2 = AcpSessionRequest {
+            key: key.clone(),
+            history_turns: vec![
+                AcpHistoryTurn {
+                    id: "m1".into(),
+                    formatted: "Turn 1".into(),
+                    is_self_assistant: false,
+                },
+                AcpHistoryTurn {
+                    id: "r1".into(),
+                    formatted: "Assistant: ok".into(),
+                    is_self_assistant: true,
+                },
+                AcpHistoryTurn {
+                    id: "m2".into(),
+                    formatted: "Turn 2".into(),
+                    is_self_assistant: false,
+                },
+            ],
+            delta_suffix: None,
+        };
+        let full_prompt_2 = "User: Turn 1\n\nAssistant: ok\n\nUser: Turn 2";
+        let out2 = collect_stream(
+            "Sys",
+            full_prompt_2,
+            None,
+            Some(&wd),
+            &settings,
+            Some(&req2),
+        )
+        .await;
+        assert!(out2.contains(full_prompt_2));
+
+        let events = read_jsonl_events(&log_path);
+        let inits: Vec<&Value> = events.iter().filter(|e| e["method"] == "initialize").collect();
+        let prompts: Vec<&Value> = events.iter().filter(|e| e["method"] == "session/prompt").collect();
+        assert_eq!(inits.len(), 2, "expected fresh worker to spawn after crash");
+        assert_ne!(inits[0]["pid"], inits[1]["pid"]);
+        assert_eq!(prompts.len(), 3, "turn 1 + crashed delta attempt + fresh full_prompt retry");
+        assert_eq!(prompts[1]["text"], "Turn 2");
+        assert_eq!(prompts[2]["text"], full_prompt_2);
+        assert_eq!(prompts[2]["pid"], inits[1]["pid"]);
+
+        evict_pool_for_bin(&script_path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_acp_pool_runs_concurrent_turns_in_parallel() {
+        let _guard = pool_test_guard().lock().await;
+        let dir = std::env::temp_dir().join(format!("clankers-acp-conc-{}", uuid::Uuid::new_v4()));
+        let barrier_dir = dir.join("barrier");
+        std::fs::create_dir_all(&barrier_dir).unwrap();
+        let script_path = dir.join("mock-agy-conc.py");
+
+        // Each process writes its PID to barrier_dir on session/prompt and waits up to 2s
+        // for a second distinct PID to enter concurrently before replying.
+        let conc_script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+BARRIER_DIR = {barrier_dir:?}
+PID = os.getpid()
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": f"sess-{{PID}}"}}}})
+    elif method == "session/prompt":
+        params = msg.get("params", {{}})
+        sid = params.get("sessionId")
+        items = params.get("prompt", [])
+        text = items[0].get("text") if items else ""
+        marker = os.path.join(BARRIER_DIR, f"pid-{{PID}}")
+        with open(marker, "w") as f:
+            f.write(text)
+        saw_peer = False
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if len(os.listdir(BARRIER_DIR)) >= 2:
+                saw_peer = True
+                break
+            time.sleep(0.02)
+        send({{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {{
+                "sessionId": sid,
+                "update": {{
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {{"type": "text", "text": f"pid={{PID}}|parallel={{saw_peer}}|{{text}}"}}
+                }}
+            }}
+        }})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            barrier_dir = barrier_dir.to_string_lossy()
+        );
+        write_mock_script(&script_path, &conc_script);
+
+        let mut settings = AppSettings::default();
+        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
+        let wd = dir.to_string_lossy().to_string();
+
+        let (out_a, out_b) = tokio::join!(
+            collect_stream("Sys", "Task A", None, Some(&wd), &settings, None),
+            collect_stream("Sys", "Task B", None, Some(&wd), &settings, None),
+        );
+
+        assert!(
+            out_a.contains("parallel=True"),
+            "Turn A did not overlap concurrently with Turn B: {out_a}"
+        );
+        assert!(
+            out_b.contains("parallel=True"),
+            "Turn B did not overlap concurrently with Turn A: {out_b}"
+        );
+        let pid_a = out_a.split('|').next().unwrap();
+        let pid_b = out_b.split('|').next().unwrap();
+        assert_ne!(pid_a, pid_b, "concurrent turns must use distinct worker processes");
+
+        evict_pool_for_bin(&script_path).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
