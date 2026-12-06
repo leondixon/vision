@@ -4,6 +4,8 @@
   --bg-surface: #1f1f1f;
   --bg-surface-hover: #282828;
   --bg-surface-active: #2c2c2c;
+  --user-bubble-bg: #2a2a2d;
+  --user-bubble-border: rgba(255, 255, 255, 0.1);
   --bg-selected: #202020;
   --bg-composer: #1a1a1a;
   --bg-elevated: rgba(29, 29, 31, 0.96);
@@ -73,6 +75,8 @@
   --bg-surface: #f4f4f5;
   --bg-surface-hover: #e4e4e7;
   --bg-surface-active: #d4d4d8;
+  --user-bubble-bg: #eaedf2;
+  --user-bubble-border: rgba(0, 0, 0, 0.09);
   --bg-selected: #e5e7eb;
   --bg-composer: #f4f4f5;
   --bg-elevated: rgba(255, 255, 255, 0.96);

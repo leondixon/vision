@@ -526,7 +526,6 @@
                 class="bubble selectable"
                 class:user-bubble={isUser}
                 class:bot-bubble={!isUser}
-                style:background={isUser ? threadSwatch.bubbleBg : undefined}
                 onclick={handleMarkdownClick}
               >
                 <div class="md-content">
@@ -1011,29 +1010,31 @@
   }
 
   .user-bubble {
-    color: #ffffff;
+    background: var(--user-bubble-bg);
+    border: 1px solid var(--user-bubble-border);
+    color: var(--text-primary);
     border-radius: 20px;
     padding: 9px 15px;
   }
 
   .user-bubble :global(.md-content) {
-    color: #ffffff;
+    color: var(--text-primary);
   }
 
   .user-bubble :global(.md-content a) {
-    color: #ffffff;
+    color: var(--accent-color);
     text-decoration: underline;
   }
 
   .user-bubble :global(.md-content code) {
-    background: rgba(0, 0, 0, 0.22);
-    color: #ffffff;
+    background: var(--bg-surface);
+    color: var(--text-primary);
   }
 
   .user-bubble :global(.md-content .mention-pill) {
-    background: rgba(255, 255, 255, 0.22);
-    border-color: rgba(255, 255, 255, 0.34);
-    color: #ffffff;
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
   }
 
   .live-dots-bubble {

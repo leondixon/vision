@@ -232,7 +232,6 @@
             class="bubble selectable"
             class:user-bubble={isUser}
             class:bot-bubble={!isUser}
-            style:background={isUser ? swatch.bubbleBg : undefined}
             oncontextmenu={handleContextMenu}
             onclick={handleMarkdownClick}
           >
@@ -653,7 +652,9 @@
   }
 
   .user-bubble {
-    color: #ffffff;
+    background: var(--user-bubble-bg);
+    border: 1px solid var(--user-bubble-border);
+    color: var(--text-primary);
     border-radius: 20px;
     padding: 9px 15px;
     white-space: pre-wrap;
