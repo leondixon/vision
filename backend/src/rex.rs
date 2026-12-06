@@ -297,19 +297,20 @@ fn build_block_path_env(cli: &Path, existing_path: Option<&str>) -> String {
     parts.join(":")
 }
 
-fn expand_bot_command(command: &str) -> Vec<String> {
+pub(crate) fn expand_bot_command(command: &str) -> (bool, Vec<String>) {
     let trimmed = command.trim();
-    match trimmed {
-        "" | "claude" => vec!["claude".to_string()],
-        "agy" => vec!["agy".to_string()],
-        other => {
-            let has_shell_meta = other.chars().any(|c| {
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "claude" => (false, vec!["claude".to_string()]),
+        "agy" => (false, vec!["agy".to_string()]),
+        "zsh" | "shell" => (true, vec!["zsh".to_string()]),
+        _ => {
+            let has_shell_meta = trimmed.chars().any(|c| {
                 matches!(c, '|' | '&' | ';' | '<' | '>' | '(' | ')' | '$' | '\'' | '"' | '`')
             });
             if has_shell_meta {
-                vec!["sh".to_string(), "-c".to_string(), other.to_string()]
+                (false, vec!["sh".to_string(), "-c".to_string(), trimmed.to_string()])
             } else {
-                other.split_whitespace().map(|s| s.to_string()).collect()
+                (false, trimmed.split_whitespace().map(|s| s.to_string()).collect())
             }
         }
     }
@@ -786,8 +787,11 @@ pub async fn ensure_block(
         cmd.arg("--env").arg(format!("{k}={v}"));
     }
 
+    let (interactive, cmd_tokens) = expand_bot_command(command);
+    if interactive {
+        cmd.arg("--interactive");
+    }
     cmd.arg("--json").arg("--");
-    let cmd_tokens = expand_bot_command(command);
     cmd.args(&cmd_tokens);
 
     let out = cmd
@@ -1553,5 +1557,37 @@ mod tests {
             .unwrap();
         let reloaded = db.get_thread(&thread.id).unwrap().unwrap();
         assert_eq!(reloaded.rex_session_label.as_deref(), Some("clankers-rex-room"));
+    }
+
+    #[test]
+    fn test_expand_bot_command_presets() {
+        assert_eq!(expand_bot_command("claude"), (false, vec!["claude".to_string()]));
+        assert_eq!(expand_bot_command("agy"), (false, vec!["agy".to_string()]));
+        assert_eq!(expand_bot_command("zsh"), (true, vec!["zsh".to_string()]));
+        assert_eq!(expand_bot_command("shell"), (true, vec!["zsh".to_string()]));
+        assert_eq!(expand_bot_command("ZSH"), (true, vec!["zsh".to_string()]));
+        assert_eq!(
+            expand_bot_command("python3 -m http.server 8080"),
+            (
+                false,
+                vec![
+                    "python3".to_string(),
+                    "-m".to_string(),
+                    "http.server".to_string(),
+                    "8080".to_string(),
+                ]
+            )
+        );
+        assert_eq!(
+            expand_bot_command("echo hi && ls"),
+            (
+                false,
+                vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "echo hi && ls".to_string(),
+                ]
+            )
+        );
     }
 }
