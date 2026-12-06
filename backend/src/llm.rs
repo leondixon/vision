@@ -804,6 +804,7 @@ mod tests {
             voice_speed: String::new(),
             language: String::new(),
             computer_status: "asleep".into(),
+            computer_target: "local".into(),
             last_message_preview: String::new(),
             last_message_at: String::new(),
             created_at: String::new(),
