@@ -1,6 +1,7 @@
 mod artifacts;
 mod computer;
 mod db;
+mod feedback;
 mod integrations;
 mod llm;
 mod macos;
