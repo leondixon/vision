@@ -26,6 +26,9 @@
   let description = $state('');
   let systemPrompt = $state('');
   let isPrivate = $state(true);
+  let provider = $state<'antigravity' | 'rex'>('antigravity');
+  let rexCommand = $state('claude');
+  let customRexCommandMode = $state(false);
   let model = $state('');
   let customModelMode = $state(false);
   let workingDir = $state('');
@@ -61,6 +64,18 @@
     getDefaultAntigravityModelLabel(store.settings, store.providerModels)
   );
   const modelPlaceholder = 'Enter Antigravity ACP model ID';
+  const isRexProvider = $derived(provider === 'rex');
+  const rexCommandIsPreset = $derived(
+    rexCommand.trim() === 'claude' ||
+      rexCommand.trim() === 'agy' ||
+      rexCommand.trim() === 'zsh'
+  );
+  const showCustomRexCommandInput = $derived(
+    customRexCommandMode || (rexCommand.trim().length > 0 && !rexCommandIsPreset)
+  );
+  const rexCommandSelectValue = $derived(
+    showCustomRexCommandInput ? '__custom__' : rexCommandIsPreset ? rexCommand.trim() : 'claude'
+  );
 
   function closeModal() {
     if (creating) return;
@@ -96,6 +111,15 @@
     }
   }
 
+  function handleRexCommandSelectChange(val: string) {
+    if (val === '__custom__') {
+      customRexCommandMode = true;
+    } else {
+      customRexCommandMode = false;
+      rexCommand = val;
+    }
+  }
+
   async function handleCreate() {
     if (!canCreate) return;
     creating = true;
@@ -103,13 +127,15 @@
     errorMsg = null;
     try {
       const trimmedModel = model.trim() || null;
+      const trimmedRexCmd = rexCommand.trim() || 'claude';
       const extras: CreateBotExtras & { is_private?: boolean } = {
         role,
         description: description.trim() || undefined,
         system_prompt: systemPrompt.trim() || undefined,
-        provider: null,
+        provider: isRexProvider ? 'rex' : 'antigravity',
         model: null,
-        antigravity_model: trimmedModel,
+        antigravity_model: isRexProvider ? null : trimmedModel,
+        rex_command: isRexProvider ? trimmedRexCmd : null,
         working_dir: workingDir.trim() || null,
         is_private: isPrivate
       };
@@ -274,63 +300,104 @@
         </label>
       </div>
 
-      <!-- Assigned Model -->
+      <!-- Runtime & Assigned Model -->
       <div class="engine-section">
         <div class="section-head-row">
-          <span class="section-title">Assigned Model</span>
+          <span class="section-title">Runtime &amp; Model</span>
           <div style="display:flex;align-items:center;gap:6px;">
-            {#if assignedBadge}
-              <span class="model-badge kind-{assignedBadge.kind}">{assignedBadge.label}</span>
+            {#if isRexProvider}
+              <span class="model-badge kind-rex">Rex · {rexCommand.trim() || 'claude'}</span>
+            {:else}
+              {#if assignedBadge}
+                <span class="model-badge kind-{assignedBadge.kind}">{assignedBadge.label}</span>
+              {/if}
+              <button
+                type="button"
+                class="close-btn"
+                title="Refresh live models"
+                aria-label="Refresh live models"
+                disabled={store.loadingProviderModels}
+                onclick={() => store.loadProviderModels(true)}
+              >
+                <RefreshCw size={13} />
+              </button>
             {/if}
-            <button
-              type="button"
-              class="close-btn"
-              title="Refresh live models"
-              aria-label="Refresh live models"
-              disabled={store.loadingProviderModels}
-              onclick={() => store.loadProviderModels(true)}
-            >
-              <RefreshCw size={13} />
-            </button>
           </div>
         </div>
 
-        <label class="engine-field">
-          <span class="engine-lbl">Model (Antigravity ACP)</span>
-          <select
-            class="engine-sel"
-            value={modelSelectValue}
-            onchange={(e) => handleModelSelectChange(e.currentTarget.value)}
-          >
-            <option value="">
-              {defaultModelHint ? `Default (${defaultModelHint})` : 'ACP default'}
-            </option>
-            {#if groupedModels}
-              {#each groupedModels as grp (grp.label)}
-                <optgroup label={grp.label}>
-                  {#each grp.models as m (m.id)}
-                    <option value={m.id}>{m.name}</option>
-                  {/each}
-                </optgroup>
-              {/each}
-            {:else}
-              {#each availableModels as m (m.id)}
-                <option value={m.id}>{m.name}</option>
-              {/each}
-            {/if}
-            <option value="__custom__">Custom model ID...</option>
+        <label class="engine-field" for="create-bot-provider">
+          <span class="engine-lbl">Runtime</span>
+          <select id="create-bot-provider" class="engine-sel" bind:value={provider}>
+            <option value="antigravity">Antigravity ACP</option>
+            <option value="rex">Superlogical Rex (Terminal)</option>
           </select>
         </label>
 
-        {#if showCustomModelInput}
-          <label class="engine-field">
-            <span class="engine-lbl">Custom model ID</span>
-            <input
-              class="engine-in selectable"
-              bind:value={model}
-              placeholder={modelPlaceholder}
-            />
+        {#if isRexProvider}
+          <label class="engine-field" for="create-bot-rex-cli">
+            <span class="engine-lbl">Agent CLI</span>
+            <select
+              id="create-bot-rex-cli"
+              class="engine-sel"
+              value={rexCommandSelectValue}
+              onchange={(e) => handleRexCommandSelectChange(e.currentTarget.value)}
+            >
+              <option value="claude">Claude Code (claude)</option>
+              <option value="agy">Antigravity CLI (agy)</option>
+              <option value="zsh">Shell (zsh)</option>
+              <option value="__custom__">Custom command...</option>
+            </select>
           </label>
+
+          {#if showCustomRexCommandInput}
+            <label class="engine-field" for="create-bot-rex-custom-cli">
+              <span class="engine-lbl">Custom command</span>
+              <input
+                id="create-bot-rex-custom-cli"
+                class="engine-in selectable"
+                bind:value={rexCommand}
+                placeholder="Enter CLI command (e.g. codex, aider)"
+              />
+            </label>
+          {/if}
+        {:else}
+          <label class="engine-field">
+            <span class="engine-lbl">Model (Antigravity ACP)</span>
+            <select
+              class="engine-sel"
+              value={modelSelectValue}
+              onchange={(e) => handleModelSelectChange(e.currentTarget.value)}
+            >
+              <option value="">
+                {defaultModelHint ? `Default (${defaultModelHint})` : 'ACP default'}
+              </option>
+              {#if groupedModels}
+                {#each groupedModels as grp (grp.label)}
+                  <optgroup label={grp.label}>
+                    {#each grp.models as m (m.id)}
+                      <option value={m.id}>{m.name}</option>
+                    {/each}
+                  </optgroup>
+                {/each}
+              {:else}
+                {#each availableModels as m (m.id)}
+                  <option value={m.id}>{m.name}</option>
+                {/each}
+              {/if}
+              <option value="__custom__">Custom model ID...</option>
+            </select>
+          </label>
+
+          {#if showCustomModelInput}
+            <label class="engine-field">
+              <span class="engine-lbl">Custom model ID</span>
+              <input
+                class="engine-in selectable"
+                bind:value={model}
+                placeholder={modelPlaceholder}
+              />
+            </label>
+          {/if}
         {/if}
 
         <label class="engine-field">
@@ -607,6 +674,11 @@
   .model-badge.kind-agy {
     background: rgba(24, 132, 252, 0.16);
     color: #60a5fa;
+  }
+
+  .model-badge.kind-rex {
+    background: rgba(16, 185, 129, 0.16);
+    color: #34d399;
   }
 
   .two-col {

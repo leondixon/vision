@@ -23,7 +23,8 @@
     Sparkles,
     ArrowLeft,
     ThumbsUp,
-    ThumbsDown
+    ThumbsDown,
+    Terminal
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import SharePopover from './SharePopover.svelte';
@@ -49,8 +50,11 @@
   let savingAbout = $state(false);
   let antigravityModelDraft = $state('');
   let customAntigravityModelMode = $state(false);
+  let rexCommandDraft = $state('claude');
+  let customRexCommandMode = $state(false);
   let workingDirDraft = $state('');
   let savingModel = $state(false);
+  let savingProvider = $state(false);
   let savingWorkingDir = $state(false);
 
   let addingConnector = $state(false);
@@ -124,6 +128,25 @@
     getDefaultAntigravityModelLabel(store.settings, store.providerModels)
   );
   const botRuntimeCheck = $derived(store.integrationStatus?.antigravity ?? null);
+  const isRexProvider = $derived((bot?.provider || 'antigravity') === 'rex');
+  const effectiveRexCommand = $derived((bot?.rex_command || '').trim());
+  const rexCommandIsPreset = $derived(
+    effectiveRexCommand === 'claude' ||
+      effectiveRexCommand === 'agy' ||
+      effectiveRexCommand === 'zsh'
+  );
+  const showCustomRexCommandInput = $derived(
+    customRexCommandMode || (Boolean(effectiveRexCommand) && !rexCommandIsPreset)
+  );
+  const rexCommandSelectValue = $derived(
+    showCustomRexCommandInput
+      ? '__custom__'
+      : rexCommandIsPreset
+        ? effectiveRexCommand
+        : 'claude'
+  );
+  const rexStatus = $derived(store.rexStatus);
+  const rexConnected = $derived(Boolean(rexStatus?.available && rexStatus?.server_running));
 
   const availableConnectors = $derived.by(() => {
     if (!addingConnector) return [];
@@ -155,6 +178,7 @@
   $effect(() => {
     const currentId = bot?.id ?? '';
     antigravityModelDraft = effectiveBotAntigravityModel;
+    rexCommandDraft = effectiveRexCommand || 'claude';
     workingDirDraft = bot?.working_dir ?? '';
     if (currentId !== lastBotId) {
       lastBotId = currentId;
@@ -171,6 +195,7 @@
       lessonText = '';
       confirmingClear = false;
       customAntigravityModelMode = false;
+      customRexCommandMode = false;
       if (currentId) {
         void store.loadBotLessons(currentId);
       }
@@ -227,6 +252,54 @@
       await store.updateBot(bot.id, { antigravity_model: next });
     } finally {
       savingModel = false;
+    }
+  }
+
+  async function handleProviderChange(nextVal: string) {
+    if (!bot || savingProvider) return;
+    const nextProvider = nextVal === 'rex' ? 'rex' : 'antigravity';
+    const currentProvider = bot.provider === 'rex' ? 'rex' : 'antigravity';
+    if (nextProvider === currentProvider) return;
+    savingProvider = true;
+    try {
+      const patch: { provider: string; rex_command?: string } = { provider: nextProvider };
+      if (nextProvider === 'rex' && !bot.rex_command?.trim()) {
+        patch.rex_command = 'claude';
+        rexCommandDraft = 'claude';
+        customRexCommandMode = false;
+      }
+      await store.updateBot(bot.id, patch);
+    } finally {
+      savingProvider = false;
+    }
+  }
+
+  async function handleRexCommandSelectChange(val: string) {
+    if (!bot || savingProvider) return;
+    if (val === '__custom__') {
+      customRexCommandMode = true;
+      return;
+    }
+    customRexCommandMode = false;
+    rexCommandDraft = val;
+    if (val === (bot.rex_command ?? null)) return;
+    savingProvider = true;
+    try {
+      await store.updateBot(bot.id, { rex_command: val });
+    } finally {
+      savingProvider = false;
+    }
+  }
+
+  async function saveCustomRexCommand() {
+    if (!bot || savingProvider) return;
+    const next = rexCommandDraft.trim() || 'claude';
+    if (next === (bot.rex_command ?? null)) return;
+    savingProvider = true;
+    try {
+      await store.updateBot(bot.id, { rex_command: next });
+    } finally {
+      savingProvider = false;
     }
   }
 
@@ -649,79 +722,158 @@
             </div>
           </div>
 
-          <div class="card-row" class:align-top={showCustomAntigravityModelInput}>
-            <div class="row-left" class:align-top={showCustomAntigravityModelInput}>
-              <span class="ico-box"><Sparkles size={15} /></span>
+          <div class="card-row">
+            <div class="row-left">
+              <span class="ico-box"><Terminal size={15} /></span>
               <div class="row-text">
-                <div class="row-title runtime-title-row">
-                  <span>Model</span>
-                  {#if botRuntimeCheck}
-                    {#if botRuntimeCheck.available}
-                      <span class="rt-pill ok">
-                        {botRuntimeCheck.version
-                          ? `ACP v${botRuntimeCheck.version.replace(/^v/, '')}`
-                          : 'ACP Ready'}
-                      </span>
-                    {:else}
-                      <span class="rt-pill warn" title={botRuntimeCheck.detail}>ACP not detected</span>
-                    {/if}
-                  {/if}
-                </div>
-                <div class="row-sub">Antigravity ACP model for this persona</div>
+                <label class="row-title" for="bot-provider-select">Runtime / Provider</label>
+                <div class="row-sub">Choose between Antigravity ACP or Superlogical Rex terminal blocks</div>
               </div>
             </div>
             <div class="control-col">
-              <div class="dir-input-group">
-                <select
-                  class="dark-sel"
-                  value={antigravityModelSelectValue}
-                  disabled={savingModel}
-                  onchange={(e) => handleAntigravityModelSelectChange(e.currentTarget.value)}
-                >
-                  <option value="">Default ({antigravityDefaultLabel})</option>
-                  {#if antigravityGroupedModels}
-                    {#each antigravityGroupedModels as grp (grp.label)}
-                      <optgroup label={grp.label}>
-                        {#each grp.models as m (m.id)}
-                          <option value={m.id}>{m.name}</option>
-                        {/each}
-                      </optgroup>
-                    {/each}
-                  {:else}
-                    {#each antigravityAvailableModels as m (m.id)}
-                      <option value={m.id}>{m.name}</option>
-                    {/each}
-                  {/if}
-                  <option value="__custom__">
-                    {effectiveBotAntigravityModel && !antigravityModelInList
-                      ? `Custom (${effectiveBotAntigravityModel})`
-                      : 'Custom model ID...'}
-                  </option>
-                </select>
-                <button
-                  class="dir-pick-btn"
-                  type="button"
-                  title="Refresh live model list"
-                  aria-label="Refresh live model list"
-                  disabled={store.loadingProviderModels}
-                  onclick={() => store.loadProviderModels(true)}
-                >
-                  <RefreshCw size={14} class={store.loadingProviderModels ? 'spin' : ''} />
-                </button>
-              </div>
-              {#if showCustomAntigravityModelInput}
-                <input
-                  class="dark-in selectable"
-                  bind:value={antigravityModelDraft}
-                  onblur={saveAntigravityModelOverride}
-                  onkeydown={(e) => {
-                    if (e.key === 'Enter') e.currentTarget.blur();
-                  }}
-                  placeholder="Enter Antigravity ACP model ID"
-                />
-              {/if}
+              <select
+                id="bot-provider-select"
+                class="dark-sel"
+                value={isRexProvider ? 'rex' : 'antigravity'}
+                disabled={savingProvider}
+                onchange={(e) => handleProviderChange(e.currentTarget.value)}
+              >
+                <option value="antigravity">Antigravity ACP</option>
+                <option value="rex">Superlogical Rex (Terminal)</option>
+              </select>
             </div>
           </div>
+
+          {#if isRexProvider}
+            <div class="card-row" class:align-top={showCustomRexCommandInput}>
+              <div class="row-left" class:align-top={showCustomRexCommandInput}>
+                <span class="ico-box"><Terminal size={15} /></span>
+                <div class="row-text">
+                  <div class="row-title runtime-title-row">
+                    <label for="bot-rex-cli-select">Agent CLI</label>
+                    {#if rexStatus}
+                      {#if rexConnected}
+                        <span class="rt-pill ok">
+                          {rexStatus.version
+                            ? `Rex v${rexStatus.version.replace(/^v/, '')}`
+                            : 'Rex Ready'}
+                        </span>
+                      {:else}
+                        <span class="rt-pill warn" title={rexStatus.error || 'Rex server not detected'}>
+                          Rex not detected
+                        </span>
+                      {/if}
+                    {/if}
+                  </div>
+                  <div class="row-sub">CLI agent launched inside Superlogical Rex terminal blocks</div>
+                </div>
+              </div>
+              <div class="control-col">
+                <select
+                  id="bot-rex-cli-select"
+                  class="dark-sel"
+                  value={rexCommandSelectValue}
+                  disabled={savingProvider}
+                  onchange={(e) => handleRexCommandSelectChange(e.currentTarget.value)}
+                >
+                  <option value="claude">Claude Code (claude)</option>
+                  <option value="agy">Antigravity CLI (agy)</option>
+                  <option value="zsh">Shell (zsh)</option>
+                  <option value="__custom__">
+                    {effectiveRexCommand && !rexCommandIsPreset
+                      ? `Custom (${effectiveRexCommand})`
+                      : 'Custom command...'}
+                  </option>
+                </select>
+                {#if showCustomRexCommandInput}
+                  <input
+                    class="dark-in selectable"
+                    aria-label="Custom Rex agent CLI command"
+                    bind:value={rexCommandDraft}
+                    onblur={saveCustomRexCommand}
+                    onkeydown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.blur();
+                    }}
+                    placeholder="Enter CLI command (e.g. codex, aider)"
+                  />
+                {/if}
+              </div>
+            </div>
+          {:else}
+            <div class="card-row" class:align-top={showCustomAntigravityModelInput}>
+              <div class="row-left" class:align-top={showCustomAntigravityModelInput}>
+                <span class="ico-box"><Sparkles size={15} /></span>
+                <div class="row-text">
+                  <div class="row-title runtime-title-row">
+                    <span>Model</span>
+                    {#if botRuntimeCheck}
+                      {#if botRuntimeCheck.available}
+                        <span class="rt-pill ok">
+                          {botRuntimeCheck.version
+                            ? `ACP v${botRuntimeCheck.version.replace(/^v/, '')}`
+                            : 'ACP Ready'}
+                        </span>
+                      {:else}
+                        <span class="rt-pill warn" title={botRuntimeCheck.detail}>ACP not detected</span>
+                      {/if}
+                    {/if}
+                  </div>
+                  <div class="row-sub">Antigravity ACP model for this persona</div>
+                </div>
+              </div>
+              <div class="control-col">
+                <div class="dir-input-group">
+                  <select
+                    class="dark-sel"
+                    value={antigravityModelSelectValue}
+                    disabled={savingModel}
+                    onchange={(e) => handleAntigravityModelSelectChange(e.currentTarget.value)}
+                  >
+                    <option value="">Default ({antigravityDefaultLabel})</option>
+                    {#if antigravityGroupedModels}
+                      {#each antigravityGroupedModels as grp (grp.label)}
+                        <optgroup label={grp.label}>
+                          {#each grp.models as m (m.id)}
+                            <option value={m.id}>{m.name}</option>
+                          {/each}
+                        </optgroup>
+                      {/each}
+                    {:else}
+                      {#each antigravityAvailableModels as m (m.id)}
+                        <option value={m.id}>{m.name}</option>
+                      {/each}
+                    {/if}
+                    <option value="__custom__">
+                      {effectiveBotAntigravityModel && !antigravityModelInList
+                        ? `Custom (${effectiveBotAntigravityModel})`
+                        : 'Custom model ID...'}
+                    </option>
+                  </select>
+                  <button
+                    class="dir-pick-btn"
+                    type="button"
+                    title="Refresh live model list"
+                    aria-label="Refresh live model list"
+                    disabled={store.loadingProviderModels}
+                    onclick={() => store.loadProviderModels(true)}
+                  >
+                    <RefreshCw size={14} class={store.loadingProviderModels ? 'spin' : ''} />
+                  </button>
+                </div>
+                {#if showCustomAntigravityModelInput}
+                  <input
+                    class="dark-in selectable"
+                    bind:value={antigravityModelDraft}
+                    onblur={saveAntigravityModelOverride}
+                    onkeydown={(e) => {
+                      if (e.key === 'Enter') e.currentTarget.blur();
+                    }}
+                    placeholder="Enter Antigravity ACP model ID"
+                  />
+                {/if}
+              </div>
+            </div>
+          {/if}
 
           <div class="card-row">
             <div class="row-left">
