@@ -135,13 +135,6 @@ export interface CreateArtifactRequest {
   pinned?: boolean;
 }
 
-export interface UpdateArtifactRequest {
-  title?: string;
-  content?: string;
-  language?: string | null;
-  pinned?: boolean;
-}
-
 export interface WorkspaceRootInfo {
   label: string;
   path: string;

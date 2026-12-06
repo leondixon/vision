@@ -96,7 +96,7 @@ function checkHealth() {
       res.resume();
     });
     req.on('error', () => resolve(false));
-    req.setTimeout(500, () => {
+    req.setTimeout(250, () => {
       req.destroy();
       resolve(false);
     });
@@ -143,12 +143,15 @@ async function ensureBackend() {
     }
   });
 
-  for (let i = 0; i < 60; i++) {
+  const pollDelays = [20, 30, 40, 50, 75, 100];
+  const deadline = Date.now() + 9000;
+  for (let i = 0; Date.now() < deadline; i++) {
     if (proc.exitCode !== null || proc.signalCode !== null) {
       throw new Error(`Rust backend exited prematurely (code=${proc.exitCode}, signal=${proc.signalCode})`);
     }
     if (await checkHealth()) return;
-    await new Promise((r) => setTimeout(r, 150));
+    const delay = pollDelays[Math.min(i, pollDelays.length - 1)];
+    await new Promise((r) => setTimeout(r, delay));
   }
   throw new Error('Timed out waiting for Rust backend to start');
 }
@@ -192,21 +195,30 @@ function loadWindowState() {
   }
 }
 
-function saveWindowState(win) {
+function buildWindowStatePayload(win) {
+  const isMaximized = win.isMaximized();
+  const bounds = isMaximized ? win.getNormalBounds() : win.getBounds();
+  return JSON.stringify(
+    { width: bounds.width, height: bounds.height, x: bounds.x, y: bounds.y, isMaximized },
+    null,
+    2
+  );
+}
+
+function saveWindowState(win, sync = false) {
   if (!win || win.isDestroyed()) return;
   try {
-    const isMaximized = win.isMaximized();
-    const bounds = isMaximized ? win.getNormalBounds() : win.getBounds();
-    const payload = {
-      width: bounds.width,
-      height: bounds.height,
-      x: bounds.x,
-      y: bounds.y,
-      isMaximized
-    };
     const filePath = getWindowStatePath();
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf8');
+    const json = buildWindowStatePayload(win);
+    if (sync) {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, json, 'utf8');
+    } else {
+      fs.promises
+        .mkdir(path.dirname(filePath), { recursive: true })
+        .then(() => fs.promises.writeFile(filePath, json, 'utf8'))
+        .catch(() => {});
+    }
   } catch {
     // ignore persistence errors
   }
@@ -348,7 +360,7 @@ function createWindow(target = null) {
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {
       saveTimer = null;
-      saveWindowState(win);
+      saveWindowState(win, true);
     }, 250);
   };
   win.on('resize', scheduleSave);
@@ -358,7 +370,7 @@ function createWindow(target = null) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
-    saveWindowState(win);
+    saveWindowState(win, true);
   });
 
   win.on('app-command', (_event, cmd) => {
@@ -546,7 +558,6 @@ if (gotSingleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
-    app.setName(APP_NAME);
     buildApplicationMenu();
     try {
       await ensureBackend();

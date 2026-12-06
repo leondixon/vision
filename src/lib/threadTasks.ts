@@ -62,19 +62,9 @@ function isGenericTaskTitle(text: string): boolean {
   );
 }
 
-function mapHandoffStatus(rawStatus: unknown): ThreadTaskStatus {
+function mapMessageTaskStatus(rawStatus: unknown): ThreadTaskStatus {
   const normalized = String(rawStatus ?? 'completed').trim().toLowerCase();
   if (normalized === 'in_progress' || normalized === 'working') return 'in_progress';
-  if (normalized === 'blocked' || normalized === 'needs_input') return 'needs_input';
-  if (normalized === 'failed' || normalized === 'cancelled' || normalized === 'canceled') {
-    return 'failed';
-  }
-  return 'done';
-}
-
-function mapStatusUpdateStatus(rawStatus: unknown): ThreadTaskStatus {
-  const normalized = String(rawStatus ?? 'completed').trim().toLowerCase();
-  if (normalized === 'working' || normalized === 'in_progress') return 'in_progress';
   if (normalized === 'blocked' || normalized === 'needs_input') return 'needs_input';
   if (normalized === 'failed' || normalized === 'cancelled' || normalized === 'canceled') {
     return 'failed';
@@ -171,25 +161,15 @@ export function deriveThreadTasks(
 ): ThreadTaskItem[] {
   const botById = new Map<string, BotLookupEntry>();
   const botByName = new Map<string, BotLookupEntry>();
+  const registerBot = (entry: BotLookupEntry) => {
+    if (entry.id) botById.set(entry.id, entry);
+    if (entry.name) botByName.set(entry.name.trim().toLowerCase(), entry);
+  };
   for (const b of allBots) {
-    const entry: BotLookupEntry = {
-      id: b.id,
-      name: b.name,
-      shape: b.shape,
-      color: b.color
-    };
-    if (b.id) botById.set(b.id, entry);
-    if (b.name) botByName.set(b.name.trim().toLowerCase(), entry);
+    registerBot({ id: b.id, name: b.name, shape: b.shape, color: b.color });
   }
   for (const p of participants) {
-    const entry: BotLookupEntry = {
-      id: p.bot_id,
-      name: p.name,
-      shape: p.shape,
-      color: p.color
-    };
-    if (p.bot_id) botById.set(p.bot_id, entry);
-    if (p.name) botByName.set(p.name.trim().toLowerCase(), entry);
+    registerBot({ id: p.bot_id, name: p.name, shape: p.shape, color: p.color });
   }
 
   // Primary path: High-level Goal tasks from workflow.tasks in exact logical plan order
@@ -301,9 +281,6 @@ export function deriveThreadTasks(
   }
 
   // Fallback for legacy threads without workflow.tasks
-  const participantById = botById;
-  const participantByName = botByName;
-
   const items: InternalTaskItem[] = [];
   const handoffById = new Map<string, InternalTaskItem>();
   const handoffRequestIds = new Set<string>();
@@ -330,11 +307,11 @@ export function deriveThreadTasks(
         botShape: (meta.to_bot_shape ?? toBotObj?.shape ?? msg.sender_shape) as string | null,
         botColor: (meta.to_bot_color ?? toBotObj?.color ?? msg.sender_color) as string | null
       },
-      participantById,
-      participantByName
+      botById,
+      botByName
     );
 
-    const status = mapHandoffStatus(meta.status);
+    const status = mapMessageTaskStatus(meta.status);
     const taskSummary = cleanSingleLine(meta.task_summary);
     const outcomeSummary = cleanSingleLine(meta.outcome_summary);
     const cleanedContent = cleanText(msg.content);
@@ -392,8 +369,8 @@ export function deriveThreadTasks(
         botShape: (meta.bot_shape ?? msg.sender_shape) as string | null,
         botColor: (meta.bot_color ?? msg.sender_color) as string | null
       },
-      participantById,
-      participantByName
+      botById,
+      botByName
     );
 
     const reqId = getRequestId(msg);
@@ -413,7 +390,7 @@ export function deriveThreadTasks(
     const title = summary || contentLine;
     if (!title) continue;
 
-    const status = mapStatusUpdateStatus(meta.status);
+    const status = mapMessageTaskStatus(meta.status);
     const detail = cleanText(meta.summary) || cleanedContent || title;
 
     const item: InternalTaskItem = {
@@ -463,8 +440,8 @@ export function deriveThreadTasks(
         botShape: wb.shape,
         botColor: wb.color
       },
-      participantById,
-      participantByName
+      botById,
+      botByName
     );
 
     const botKey = identity.botId

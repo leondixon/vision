@@ -110,7 +110,7 @@ const EXT_TO_LANG: Record<string, string> = {
   gql: 'graphql'
 };
 
-export function escapeDiffHtml(text: string): string {
+function escapeDiffHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')

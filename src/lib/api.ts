@@ -43,7 +43,6 @@ import type {
   ThreadParticipant,
   ThreadWorkflow,
   ThreadMessage,
-  UpdateArtifactRequest,
   UpdateLessonReq,
   UpdatesResponse,
   VaultEntry,
@@ -270,8 +269,6 @@ export const api = {
   getSettings: () => jsonFetch<AppSettings>('/api/settings'),
   patchSettings: (body: Partial<AppSettings>) =>
     jsonFetch<AppSettings>('/api/settings', { method: 'PATCH', body: JSON.stringify(body) }),
-  testProvider: () =>
-    jsonFetch<{ ok: boolean; message: string }>('/api/settings/test-provider', { method: 'POST' }),
 
   getIntegrationsStatus: () => jsonFetch<IntegrationsStatusResponse>('/api/integrations/status'),
   getIntegrationModels: (refresh = false) =>
@@ -453,14 +450,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body)
     }),
-  extractThreadDecisions: (
-    threadId: string,
-    body: { message_id?: string | null; side_thread_id?: string | null }
-  ) =>
-    jsonFetch<ThreadDecision[]>(`/api/threads/${threadId}/decisions/extract`, {
-      method: 'POST',
-      body: JSON.stringify(body)
-    }),
   updateDecision: (
     decisionId: string,
     body: {
@@ -625,11 +614,6 @@ export const api = {
       body: JSON.stringify(body)
     }),
   getArtifact: (id: string) => jsonFetch<Artifact>(`/api/artifacts/${encodeURIComponent(id)}`),
-  updateArtifact: (id: string, body: UpdateArtifactRequest) =>
-    jsonFetch<Artifact>(`/api/artifacts/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(body)
-    }),
   deleteArtifact: (id: string) =>
     jsonFetch<{ deleted: boolean }>(`/api/artifacts/${encodeURIComponent(id)}`, {
       method: 'DELETE'

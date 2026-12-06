@@ -16,6 +16,41 @@ export interface MarkdownClickHandlers {
   onAnchor?: (id: string) => void;
 }
 
+const MD_CACHE_MAX = 512;
+const markdownCache = new Map<string, string>();
+let cachedBotNamesKey = '';
+let cachedBotNamesRe: RegExp | null = null;
+
+function getBotNamesRegex(botNames: string[]): RegExp | null {
+  if (!botNames.length) return null;
+  const key = botNames.join('\0');
+  if (key === cachedBotNamesKey) return cachedBotNamesRe;
+  const dynamicNames = Array.from(
+    new Set(botNames.map((n) => escapeHtml(n.trim())).filter((n) => n.length > 0))
+  ).sort((a, b) => b.length - a.length);
+  cachedBotNamesKey = key;
+  cachedBotNamesRe =
+    dynamicNames.length > 0
+      ? new RegExp(
+          `(^|[\\s([{"'])(@(${dynamicNames.map(escapeRegExp).join('|')}))(?=$|[\\s.,!?:;)\\]}"'])`,
+          'gi'
+        )
+      : null;
+  return cachedBotNamesRe;
+}
+
+const clockTimeFormatter = new Intl.DateTimeFormat('en-US', {
+  hour: 'numeric',
+  minute: '2-digit',
+  hour12: true
+});
+
+const shortDateFormatter = new Intl.DateTimeFormat('en-US', {
+  weekday: 'short',
+  month: 'short',
+  day: 'numeric'
+});
+
 function escapeHtml(str: string): string {
   return str
     .replace(/&/g, '&amp;')
@@ -453,20 +488,9 @@ function renderCore(input: string, options?: RenderMarkdownOptions): string {
   // 4. Optional @mention highlighting for threads (using dynamic botNames)
   const mentionPlaceholders: string[] = [];
   if (options?.enableMentions) {
-    const dynamicNames = Array.from(
-      new Set(
-        (options.botNames ?? [])
-          .map((n) => escapeHtml(n.trim()))
-          .filter((n) => n.length > 0)
-      )
-    ).sort((a, b) => b.length - a.length);
-
-    if (dynamicNames.length > 0) {
-      const namePattern = dynamicNames.map(escapeRegExp).join('|');
-      const nameRe = new RegExp(
-        `(^|[\\s([{"'])(@(${namePattern}))(?=$|[\\s.,!?:;)\\]}"'])`,
-        'gi'
-      );
+    const nameRe = options.botNames?.length ? getBotNamesRegex(options.botNames) : null;
+    if (nameRe) {
+      nameRe.lastIndex = 0;
       text = text.replace(nameRe, (_m, prefix: string, mention: string) => {
         const idx = mentionPlaceholders.length;
         mentionPlaceholders.push(`<span class="mention-pill">${mention}</span>`);
@@ -624,33 +648,45 @@ export function isTrivialStatusText(raw: string): boolean {
   );
 }
 
+function cachedRender(cacheKey: string, compute: () => string): string {
+  const hit = markdownCache.get(cacheKey);
+  if (hit !== undefined) return hit;
+  const html = compute();
+  if (markdownCache.size >= MD_CACHE_MAX) {
+    const oldest = markdownCache.keys().next().value;
+    if (oldest !== undefined) markdownCache.delete(oldest);
+  }
+  markdownCache.set(cacheKey, html);
+  return html;
+}
+
 export function renderMarkdown(input: string, options?: { imageBaseUrl?: string }): string {
-  return renderCore(stripAcpActivityMarkers(input), { imageBaseUrl: options?.imageBaseUrl });
+  if (!input) return '';
+  const base = options?.imageBaseUrl ?? '';
+  return cachedRender(`m\0${base}\0${input}`, () =>
+    renderCore(stripAcpActivityMarkers(input), { imageBaseUrl: options?.imageBaseUrl })
+  );
 }
 
 export function renderThreadMarkdown(raw: string, botNames?: string[]): string {
-  return renderCore(stripAcpActivityMarkers(raw), { enableMentions: true, botNames });
+  if (!raw) return '';
+  const namesKey = botNames?.length ? botNames.join('\x01') : '';
+  return cachedRender(`t\0${namesKey}\0${raw}`, () =>
+    renderCore(stripAcpActivityMarkers(raw), { enableMentions: true, botNames })
+  );
 }
 
 export function formatClockTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleTimeString('en-US', {
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true
-  });
+  return clockTimeFormatter.format(d);
 }
 
 export function formatMessageTimestamp(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
   const now = new Date();
-  const timeStr = d.toLocaleTimeString('en-US', {
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true
-  });
+  const timeStr = clockTimeFormatter.format(d);
 
   const sameDay = (a: Date, b: Date) =>
     a.getFullYear() === b.getFullYear() &&
@@ -663,10 +699,5 @@ export function formatMessageTimestamp(iso: string): string {
   if (sameDay(d, now)) return `Today ${timeStr}`;
   if (sameDay(d, yesterday)) return `Yesterday ${timeStr}`;
 
-  const datePart = d.toLocaleDateString('en-US', {
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric'
-  });
-  return `${datePart} ${timeStr}`;
+  return `${shortDateFormatter.format(d)} ${timeStr}`;
 }

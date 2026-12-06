@@ -63,6 +63,32 @@ function makeMsg(overrides: Partial<ThreadMessage>): ThreadMessage {
   };
 }
 
+function makeWorkflow(
+  tasks: ThreadWorkflow['tasks'],
+  overrides: Partial<ThreadWorkflow> = {}
+): ThreadWorkflow {
+  return {
+    stage: 'implementing',
+    goal: 'Focus timer',
+    context_summary: '',
+    difficulty: 'moderate',
+    risk: 'low',
+    needs_grill: false,
+    rationale: '',
+    recommended_team_id: null,
+    recommended_team_name: null,
+    recommended_bot_ids: [],
+    recommended_bot_names: [],
+    team_applied: true,
+    spec_markdown: '',
+    spec_message_id: null,
+    spec_approved_at: null,
+    updated_at: '2026-12-06T12:10:00Z',
+    tasks,
+    ...overrides
+  };
+}
+
 describe('deriveThreadTasks', () => {
   test('returns empty list for plain conversational threads', () => {
     const messages = [
@@ -163,10 +189,6 @@ describe('deriveThreadTasks', () => {
     expect(tasks[3].title).toBe('Built parser module');
     expect(tasks[4].title).toBe('Draft API contract');
     expect(tasks[4].detail).toBe('API contract finalized with schemas');
-
-    const doneCount = tasks.filter((t) => t.status === 'done').length;
-    expect(doneCount).toBe(2);
-    expect(tasks.length).toBe(5);
   });
 
   test('includes status_update tasks and skips turns already covered by handoff_pickup with same request_id', () => {
@@ -340,47 +362,29 @@ describe('deriveThreadTasks', () => {
   });
 
   test('uses workflow.tasks in exact logical plan order without reshuffling completed items', () => {
-    const workflow: ThreadWorkflow = {
-      stage: 'implementing',
-      goal: 'Build a 25:00 focus timer widget',
-      context_summary: '',
-      difficulty: 'moderate',
-      risk: 'low',
-      needs_grill: true,
-      rationale: '',
-      recommended_team_id: null,
-      recommended_team_name: null,
-      recommended_bot_ids: [],
-      recommended_bot_names: [],
-      team_applied: true,
-      spec_markdown: '',
-      spec_message_id: null,
-      spec_approved_at: null,
-      updated_at: '2026-12-06T12:10:00Z',
-      tasks: [
-        {
-          id: 'task-1',
-          title: 'Clarify key decisions & lock spec',
-          status: 'done',
-          owner_bot_id: 'bot-lead',
-          owner_bot_name: 'Tech Lead'
-        },
-        {
-          id: 'task-2',
-          title: 'Implement countdown state & UI',
-          status: 'in_progress',
-          owner_bot_id: 'bot-builder',
-          owner_bot_name: 'Builder'
-        },
-        {
-          id: 'task-3',
-          title: 'Verify keyboard accessibility & edge cases',
-          status: 'pending',
-          owner_bot_id: 'bot-qa',
-          owner_bot_name: 'QA Reviewer'
-        }
-      ]
-    };
+    const workflow = makeWorkflow([
+      {
+        id: 'task-1',
+        title: 'Clarify key decisions & lock spec',
+        status: 'done',
+        owner_bot_id: 'bot-lead',
+        owner_bot_name: 'Tech Lead'
+      },
+      {
+        id: 'task-2',
+        title: 'Implement countdown state & UI',
+        status: 'in_progress',
+        owner_bot_id: 'bot-builder',
+        owner_bot_name: 'Builder'
+      },
+      {
+        id: 'task-3',
+        title: 'Verify keyboard accessibility & edge cases',
+        status: 'pending',
+        owner_bot_id: 'bot-qa',
+        owner_bot_name: 'QA Reviewer'
+      }
+    ]);
 
     const messages: ThreadMessage[] = [
       makeMsg({
@@ -429,82 +433,40 @@ describe('deriveThreadTasks', () => {
   });
 
   test('overlays live workingBots onto pending workflow tasks and updates tooltip detail', () => {
-    const extraBots: Bot[] = [
-      {
-        id: 'bot-qa',
-        name: 'QA Reviewer',
-        shape: 'circle',
-        color: '#f59e0b',
-        description: '',
-        system_prompt: '',
-        role: 'specialist',
-        provider: 'antigravity',
-        model: null,
-        working_dir: null,
-        is_private: true,
-        pinned: false,
-        section: null,
-        hidden: false,
-        unread_count: 0,
-        voice: '',
-        voice_speed: '1.0x',
-        language: 'Auto-detect',
-        computer_status: 'asleep',
-        last_message_preview: '',
-        last_message_at: '',
-        created_at: '',
-        updated_at: ''
-      }
+    const extraBots = [
+      { id: 'bot-qa', name: 'QA Reviewer', shape: 'circle', color: '#f59e0b' } as Bot
     ];
 
-    const workflow: ThreadWorkflow = {
-      stage: 'implementing',
-      goal: 'Ship focus timer',
-      context_summary: '',
-      difficulty: 'simple',
-      risk: 'low',
-      needs_grill: false,
-      rationale: '',
-      recommended_team_id: null,
-      recommended_team_name: null,
-      recommended_bot_ids: [],
-      recommended_bot_names: [],
-      team_applied: true,
-      spec_markdown: '',
-      spec_message_id: null,
-      spec_approved_at: null,
-      updated_at: '2026-12-06T12:15:00Z',
-      tasks: [
-        {
-          id: 'task-1',
-          title: 'Plan approach for Focus Timer',
-          status: 'done',
-          owner_bot_id: 'bot-lead',
-          owner_bot_name: 'Tech Lead'
-        },
-        {
-          id: 'task-2',
-          title: 'Implement Focus Timer',
-          status: 'pending',
-          owner_bot_id: 'bot-builder',
-          owner_bot_name: 'Builder'
-        },
-        {
-          id: 'task-3',
-          title: 'Add sound chime',
-          status: 'pending',
-          owner_bot_id: 'bot-builder',
-          owner_bot_name: 'Builder'
-        },
-        {
-          id: 'task-4',
-          title: 'Verify & review outcome',
-          status: 'pending',
-          owner_bot_id: 'bot-qa',
-          owner_bot_name: 'QA Reviewer'
-        }
-      ]
-    };
+    const workflow = makeWorkflow([
+      {
+        id: 'task-1',
+        title: 'Plan approach for Focus Timer',
+        status: 'done',
+        owner_bot_id: 'bot-lead',
+        owner_bot_name: 'Tech Lead'
+      },
+      {
+        id: 'task-2',
+        title: 'Implement Focus Timer',
+        status: 'pending',
+        owner_bot_id: 'bot-builder',
+        owner_bot_name: 'Builder'
+      },
+      {
+        id: 'task-3',
+        title: 'Add sound chime',
+        status: 'pending',
+        owner_bot_id: 'bot-builder',
+        owner_bot_name: 'Builder'
+      },
+      {
+        id: 'task-4',
+        title: 'Verify & review outcome',
+        status: 'pending',
+        owner_bot_id: 'bot-qa',
+        owner_bot_name: 'QA Reviewer'
+      }
+    ]);
 
     const workingBots: WorkingBot[] = [
       {

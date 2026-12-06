@@ -19,6 +19,9 @@ export interface SplitDiffRow {
 }
 
 const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@(.*)$/;
+const PARSED_DIFF_CACHE_MAX = 200;
+const parsedDiffCache = new Map<string, DiffHunk[]>();
+const splitRowsCache = new WeakMap<DiffHunk, SplitDiffRow[]>();
 
 function isPreambleLine(line: string): boolean {
   return (
@@ -40,6 +43,8 @@ function isPreambleLine(line: string): boolean {
 
 export function parseUnifiedDiff(raw: string): DiffHunk[] {
   if (!raw || !raw.trim()) return [];
+  const cached = parsedDiffCache.get(raw);
+  if (cached) return cached;
   const normalized = raw.replace(/\r\n/g, '\n');
   const rawLines = normalized.split('\n');
   // Drop a single trailing empty element produced by a final newline
@@ -122,10 +127,17 @@ export function parseUnifiedDiff(raw: string): DiffHunk[] {
     }
   }
 
+  if (parsedDiffCache.size >= PARSED_DIFF_CACHE_MAX) {
+    const oldest = parsedDiffCache.keys().next().value;
+    if (oldest !== undefined) parsedDiffCache.delete(oldest);
+  }
+  parsedDiffCache.set(raw, hunks);
   return hunks;
 }
 
 export function toSplitRows(hunk: DiffHunk): SplitDiffRow[] {
+  const cached = splitRowsCache.get(hunk);
+  if (cached) return cached;
   const rows: SplitDiffRow[] = [];
   const lines = hunk.lines;
   let i = 0;
@@ -159,5 +171,6 @@ export function toSplitRows(hunk: DiffHunk): SplitDiffRow[] {
     }
   }
 
+  splitRowsCache.set(hunk, rows);
   return rows;
 }

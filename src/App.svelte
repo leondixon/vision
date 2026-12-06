@@ -3,32 +3,8 @@
   import Sidebar from './lib/components/Sidebar.svelte';
   import ChatPane from './lib/components/ChatPane.svelte';
   import ThreadPane from './lib/components/ThreadPane.svelte';
-  import InspectorDrawer from './lib/components/InspectorDrawer.svelte';
-  import ViewerPane from './lib/components/ViewerPane.svelte';
-  import BotSettingsView from './lib/components/BotSettingsView.svelte';
-  import ActionCardsView from './lib/components/ActionCardsView.svelte';
-  import AllAgentsView from './lib/components/AllAgentsView.svelte';
-  import CreateBotModal from './lib/components/CreateBotModal.svelte';
-  import CreateThreadModal from './lib/components/CreateThreadModal.svelte';
-  import TeamModal from './lib/components/TeamModal.svelte';
-  import ProjectModal from './lib/components/ProjectModal.svelte';
-  import SearchModal from './lib/components/SearchModal.svelte';
-  import ConnectAppsModal from './lib/components/ConnectAppsModal.svelte';
-  import SettingsModal from './lib/components/SettingsModal.svelte';
-  import DeleteModal from './lib/components/DeleteModal.svelte';
-  import VoiceOverlay from './lib/components/VoiceOverlay.svelte';
-  import ShortcutsModal from './lib/components/ShortcutsModal.svelte';
-  import ImageLightbox from './lib/components/ImageLightbox.svelte';
-  import ComputerModal from './lib/components/ComputerModal.svelte';
-  import TeachTaskModal from './lib/components/TeachTaskModal.svelte';
-  import TeamBotsModal from './lib/components/TeamBotsModal.svelte';
-  import ThreadMockup from './lib/components/ThreadMockup.svelte';
   import { store } from './lib/stores/app.svelte';
   import { navHistory, type NavEntry } from './lib/navigation.svelte';
-
-  const isThreadMockup =
-    typeof window !== 'undefined' &&
-    new URLSearchParams(window.location.search).get('mockup') === 'thread';
 
   function getCurrentNavEntry(): NavEntry | null {
     if (!store.ready) return null;
@@ -136,7 +112,6 @@
   }
 
   onMount(() => {
-    if (isThreadMockup) return;
     store.init();
     const pollTimer = setInterval(() => {
       store.pollUpdates();
@@ -260,88 +235,123 @@
 
 <svelte:window onkeydown={handleGlobalKeydown} />
 
-{#if isThreadMockup}
-  <ThreadMockup />
-{:else}
 <main class="shell" class:viewer-max={store.viewerOpen && store.viewerMaximized}>
   <Sidebar onNavBack={handleNavBack} onNavForward={handleNavForward} />
 
   <div class="workspace-main">
     {#if store.botSettingsOpen}
-      <BotSettingsView />
+      {#await import('./lib/components/BotSettingsView.svelte') then { default: BotSettingsView }}
+        <BotSettingsView />
+      {/await}
     {:else if store.activeView === 'action_cards'}
-      <ActionCardsView />
+      {#await import('./lib/components/ActionCardsView.svelte') then { default: ActionCardsView }}
+        <ActionCardsView />
+      {/await}
     {:else if store.activeView === 'all_agents'}
-      <AllAgentsView />
+      {#await import('./lib/components/AllAgentsView.svelte') then { default: AllAgentsView }}
+        <AllAgentsView />
+      {/await}
     {:else if store.activeView === 'thread'}
       <ThreadPane />
     {:else}
       <ChatPane />
       {#if store.inspectorOpen}
-        <InspectorDrawer />
+        {#await import('./lib/components/InspectorDrawer.svelte') then { default: InspectorDrawer }}
+          <InspectorDrawer />
+        {/await}
       {/if}
     {/if}
   </div>
 
   {#if store.viewerOpen && !store.botSettingsOpen}
-    <ViewerPane />
+    {#await import('./lib/components/ViewerPane.svelte') then { default: ViewerPane }}
+      <ViewerPane />
+    {/await}
   {/if}
 </main>
 
 {#if store.createBotOpen}
-  <CreateBotModal />
+  {#await import('./lib/components/CreateBotModal.svelte') then { default: CreateBotModal }}
+    <CreateBotModal />
+  {/await}
 {/if}
 
 {#if store.createThreadOpen}
-  <CreateThreadModal />
+  {#await import('./lib/components/CreateThreadModal.svelte') then { default: CreateThreadModal }}
+    <CreateThreadModal />
+  {/await}
 {/if}
 
 {#if store.teamModalOpen}
-  <TeamModal />
+  {#await import('./lib/components/TeamModal.svelte') then { default: TeamModal }}
+    <TeamModal />
+  {/await}
 {/if}
 
 {#if store.projectModalOpen}
-  <ProjectModal />
+  {#await import('./lib/components/ProjectModal.svelte') then { default: ProjectModal }}
+    <ProjectModal />
+  {/await}
 {/if}
 
 {#if store.searchOpen}
-  <SearchModal />
+  {#await import('./lib/components/SearchModal.svelte') then { default: SearchModal }}
+    <SearchModal />
+  {/await}
 {/if}
 
 {#if store.connectAppsOpen}
-  <ConnectAppsModal />
+  {#await import('./lib/components/ConnectAppsModal.svelte') then { default: ConnectAppsModal }}
+    <ConnectAppsModal />
+  {/await}
 {/if}
 
 {#if store.settingsOpen}
-  <SettingsModal />
+  {#await import('./lib/components/SettingsModal.svelte') then { default: SettingsModal }}
+    <SettingsModal />
+  {/await}
 {/if}
 
 {#if store.deleteTarget || store.deleteThreadTarget}
-  <DeleteModal />
+  {#await import('./lib/components/DeleteModal.svelte') then { default: DeleteModal }}
+    <DeleteModal />
+  {/await}
 {/if}
 
 {#if store.voiceOverlayOpen}
-  <VoiceOverlay />
+  {#await import('./lib/components/VoiceOverlay.svelte') then { default: VoiceOverlay }}
+    <VoiceOverlay />
+  {/await}
 {/if}
 
 {#if store.shortcutsOpen}
-  <ShortcutsModal />
+  {#await import('./lib/components/ShortcutsModal.svelte') then { default: ShortcutsModal }}
+    <ShortcutsModal />
+  {/await}
 {/if}
 
 {#if store.lightboxAttachment}
-  <ImageLightbox />
+  {#await import('./lib/components/ImageLightbox.svelte') then { default: ImageLightbox }}
+    <ImageLightbox />
+  {/await}
 {/if}
 
 {#if store.computerModalOpen}
-  <ComputerModal />
+  {#await import('./lib/components/ComputerModal.svelte') then { default: ComputerModal }}
+    <ComputerModal />
+  {/await}
 {/if}
 
 {#if store.teachTaskOpen}
-  <TeachTaskModal />
+  {#await import('./lib/components/TeachTaskModal.svelte') then { default: TeachTaskModal }}
+    <TeachTaskModal />
+  {/await}
 {/if}
 
 {#if store.teamBotsOpen}
-  <TeamBotsModal />
+  {#await import('./lib/components/TeamBotsModal.svelte') then { default: TeamBotsModal }}
+    <TeamBotsModal />
+  {/await}
 {/if}
 
 {#if store.initError}
@@ -358,7 +368,6 @@
 
 {#if store.toastText}
   <div class="toast">{store.toastText}</div>
-{/if}
 {/if}
 
 <style>
