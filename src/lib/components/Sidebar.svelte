@@ -805,9 +805,6 @@
                     ? `Project: ${tProject.label} and ${tProject.extraCount} more`
                     : `Project: ${tProject.label}`}
                 >
-                  <span class="thread-project-ico" aria-hidden="true">
-                    <Folder size={9.5} strokeWidth={1.9} />
-                  </span>
                   <span class="thread-project-name">{tProject.label}</span>
                   {#if tProject.extraCount > 0}
                     <span class="thread-project-extra">+{tProject.extraCount}</span>
@@ -829,9 +826,6 @@
                       : tTeam.name}
                   aria-label={`Team: ${tTeam.name}`}
                 >
-                  <span class="thread-team-ico" aria-hidden="true">
-                    <Users size={9.5} strokeWidth={1.9} />
-                  </span>
                   <span class="thread-team-name">{tTeam.name}</span>
                   {#if tWorking.length > 0}
                     <span class="thread-team-working-dot" aria-hidden="true"></span>
@@ -2567,15 +2561,6 @@
   .thread-row.selected .thread-project-tag,
   .thread-row.selected .thread-team-tag {
     color: var(--text-muted);
-  }
-
-  .thread-project-ico,
-  .thread-team-ico {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    opacity: 0.6;
   }
 
   .thread-project-name,
