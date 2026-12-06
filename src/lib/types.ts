@@ -34,6 +34,7 @@ export interface Bot {
   voice_speed: string;
   language: string;
   computer_status: 'asleep' | 'awake' | string;
+  computer_target?: 'local' | 'cloud' | string;
   last_message_preview: string;
   last_message_at: string;
   created_at: string;
@@ -250,6 +251,15 @@ export interface AppSettings {
   antigravity_model: string;
   antigravity_working_dir: string;
   antigravity_permission_mode: string;
+  cloud_computer_provider: 'none' | 'gcp_vm' | 'remote_host' | string;
+  cloud_computer_url: string;
+  cloud_computer_token: string;
+  cloud_gcp_project: string;
+  cloud_gcp_zone: string;
+  cloud_gcp_instance: string;
+  cloud_gcp_machine_type: string;
+  cloud_auto_sleep_mins: number;
+  cloud_monthly_budget_usd: number;
   weekly_usage_pct: number;
   messages_sent: number;
 }
@@ -518,6 +528,47 @@ export interface ComputerStateResponse {
   logs: ComputerLog[];
   files: ComputerFileEntry[];
   pending_count: number;
+  target?: 'local' | 'cloud' | string;
+  cloud_provider?: string | null;
+  cloud_error?: string | null;
+}
+
+export interface CloudUsageSummary {
+  month_hours: number;
+  estimated_cost_usd: number;
+  budget_usd: number;
+  remaining_usd: number;
+  hourly_rate_usd: number;
+  active_since: string | null;
+}
+
+export interface CloudHostInfo {
+  host: string;
+  platform: string;
+  uptime_secs: number;
+  idle_secs: number;
+  playwright_available: boolean;
+  auto_sleep_mins: number;
+}
+
+export interface CloudComputerStatusResponse {
+  provider: 'none' | 'gcp_vm' | 'remote_host' | string;
+  state: 'unconfigured' | 'asleep' | 'awake' | 'unreachable' | string;
+  gcloud_installed: boolean;
+  gcloud_account: string | null;
+  vm_status: string | null;
+  vm_external_ip: string | null;
+  host_info: CloudHostInfo | null;
+  provision_command: string;
+  remote_launch_command: string;
+  usage: CloudUsageSummary;
+  detail: string;
+}
+
+export interface CloudTestResponse {
+  ok: boolean;
+  message: string;
+  host_info: CloudHostInfo | null;
 }
 
 export interface BotMember {

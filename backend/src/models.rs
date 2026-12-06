@@ -4,6 +4,49 @@ fn default_bot_role() -> String {
     "specialist".to_string()
 }
 
+pub fn default_computer_target() -> String {
+    "local".to_string()
+}
+
+pub fn normalize_computer_target(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cloud" | "remote" => "cloud".to_string(),
+        _ => "local".to_string(),
+    }
+}
+
+pub fn default_cloud_computer_provider() -> String {
+    "none".to_string()
+}
+
+pub fn normalize_cloud_computer_provider(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gcp_vm" | "gcp" => "gcp_vm".to_string(),
+        "remote_host" | "remote" | "home_mac" => "remote_host".to_string(),
+        _ => "none".to_string(),
+    }
+}
+
+pub fn default_cloud_gcp_zone() -> String {
+    "us-central1-a".to_string()
+}
+
+pub fn default_cloud_gcp_instance() -> String {
+    "clankers-cloud-vm".to_string()
+}
+
+pub fn default_cloud_gcp_machine_type() -> String {
+    "e2-standard-2".to_string()
+}
+
+pub fn default_cloud_auto_sleep_mins() -> i64 {
+    30
+}
+
+pub fn default_cloud_monthly_budget_usd() -> f64 {
+    40.0
+}
+
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
@@ -43,6 +86,8 @@ pub struct Bot {
     pub working_dir: Option<String>,
     #[serde(default)]
     pub antigravity_model: Option<String>,
+    #[serde(default = "default_computer_target")]
+    pub computer_target: String, // "local" | "cloud"
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -92,6 +137,7 @@ pub struct UpdateBotReq {
     pub working_dir: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub antigravity_model: Option<Option<String>>,
+    pub computer_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,6 +421,24 @@ pub struct AppSettings {
     pub antigravity_working_dir: String,
     #[serde(default = "default_antigravity_permission_mode")]
     pub antigravity_permission_mode: String, // "default" | "accept-edits" | "auto" | "plan" | "bypass"
+    #[serde(default = "default_cloud_computer_provider")]
+    pub cloud_computer_provider: String, // "none" | "gcp_vm" | "remote_host"
+    #[serde(default)]
+    pub cloud_computer_url: String,
+    #[serde(default)]
+    pub cloud_computer_token: String,
+    #[serde(default)]
+    pub cloud_gcp_project: String,
+    #[serde(default = "default_cloud_gcp_zone")]
+    pub cloud_gcp_zone: String,
+    #[serde(default = "default_cloud_gcp_instance")]
+    pub cloud_gcp_instance: String,
+    #[serde(default = "default_cloud_gcp_machine_type")]
+    pub cloud_gcp_machine_type: String,
+    #[serde(default = "default_cloud_auto_sleep_mins")]
+    pub cloud_auto_sleep_mins: i64,
+    #[serde(default = "default_cloud_monthly_budget_usd")]
+    pub cloud_monthly_budget_usd: f64,
 }
 
 impl Default for AppSettings {
@@ -400,6 +464,15 @@ impl Default for AppSettings {
             antigravity_model: default_antigravity_model(),
             antigravity_working_dir: String::new(),
             antigravity_permission_mode: default_antigravity_permission_mode(),
+            cloud_computer_provider: default_cloud_computer_provider(),
+            cloud_computer_url: String::new(),
+            cloud_computer_token: String::new(),
+            cloud_gcp_project: String::new(),
+            cloud_gcp_zone: default_cloud_gcp_zone(),
+            cloud_gcp_instance: default_cloud_gcp_instance(),
+            cloud_gcp_machine_type: default_cloud_gcp_machine_type(),
+            cloud_auto_sleep_mins: default_cloud_auto_sleep_mins(),
+            cloud_monthly_budget_usd: default_cloud_monthly_budget_usd(),
         }
     }
 }
@@ -424,6 +497,15 @@ pub struct PatchSettingsReq {
     pub antigravity_model: Option<String>,
     pub antigravity_working_dir: Option<String>,
     pub antigravity_permission_mode: Option<String>,
+    pub cloud_computer_provider: Option<String>,
+    pub cloud_computer_url: Option<String>,
+    pub cloud_computer_token: Option<String>,
+    pub cloud_gcp_project: Option<String>,
+    pub cloud_gcp_zone: Option<String>,
+    pub cloud_gcp_instance: Option<String>,
+    pub cloud_gcp_machine_type: Option<String>,
+    pub cloud_auto_sleep_mins: Option<i64>,
+    pub cloud_monthly_budget_usd: Option<f64>,
 }
 
 // Integration DTOs
@@ -863,6 +945,64 @@ pub struct ComputerStateResponse {
     pub logs: Vec<ComputerLog>,
     pub files: Vec<ComputerFileEntry>,
     pub pending_count: usize,
+    #[serde(default = "default_computer_target")]
+    pub target: String, // "local" | "cloud"
+    #[serde(default)]
+    pub cloud_provider: Option<String>,
+    #[serde(default)]
+    pub cloud_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudUsageSession {
+    pub id: String,
+    pub started_at: String,
+    pub stopped_at: Option<String>,
+    pub provider: String,
+    pub machine_type: String,
+    pub hourly_rate_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudUsageSummary {
+    pub month_hours: f64,
+    pub estimated_cost_usd: f64,
+    pub budget_usd: f64,
+    pub remaining_usd: f64,
+    pub hourly_rate_usd: f64,
+    pub active_since: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudHostInfo {
+    pub host: String,
+    pub platform: String,
+    pub uptime_secs: u64,
+    pub idle_secs: u64,
+    pub playwright_available: bool,
+    pub auto_sleep_mins: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudComputerStatusResponse {
+    pub provider: String, // "none" | "gcp_vm" | "remote_host"
+    pub state: String,    // "unconfigured" | "asleep" | "awake" | "unreachable"
+    pub gcloud_installed: bool,
+    pub gcloud_account: Option<String>,
+    pub vm_status: Option<String>,
+    pub vm_external_ip: Option<String>,
+    pub host_info: Option<CloudHostInfo>,
+    pub provision_command: String,
+    pub remote_launch_command: String,
+    pub usage: CloudUsageSummary,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudTestResponse {
+    pub ok: bool,
+    pub message: String,
+    pub host_info: Option<CloudHostInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

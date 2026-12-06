@@ -22,7 +22,11 @@
     Pin,
     PinOff,
     SlidersHorizontal,
-    Check
+    Check,
+    Cloud,
+    Laptop,
+    Power,
+    Terminal
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { api, getApiBase } from '../api';
@@ -38,11 +42,25 @@
     formatResetCountdown,
     quotaFillColor
   } from '../usage';
-  import type { Bot, VaultEntry } from '../types';
+  import type { Bot, CloudTestResponse, VaultEntry } from '../types';
 
   let refreshingIntegrations = $state(false);
   let testingAntigravity = $state(false);
   let antigravityTestResult = $state<{ ok: boolean; message: string } | null>(null);
+
+  // Cloud / Remote Computer settings state
+  let cloudTestResult = $state<CloudTestResponse | null>(null);
+  let testingCloud = $state(false);
+  let revealCloudToken = $state(false);
+  let cloudUrlDraft = $state('');
+  let cloudTokenDraft = $state('');
+  let cloudProjectDraft = $state('');
+  let cloudZoneDraft = $state('us-central1-a');
+  let cloudInstanceDraft = $state('clankers-cloud-vm');
+  let cloudAutoSleepDraft = $state(30);
+  let cloudBudgetDraft = $state(40);
+  let cloudDraftsSynced = $state(false);
+  let savingCloud = $state(false);
 
   let editingProfile = $state(false);
   let profileName = $state('');
@@ -140,7 +158,118 @@
       store.loadHiddenBots();
     } else if (store.settingsTab === 'permissions') {
       store.loadMacStatus();
+    } else if (store.settingsTab === 'computer') {
+      syncCloudDraftsFromSettings();
+      void store.refreshCloudComputerStatus();
     }
+  });
+
+  function syncCloudDraftsFromSettings() {
+    cloudUrlDraft = store.settings.cloud_computer_url || '';
+    cloudTokenDraft = store.settings.cloud_computer_token || '';
+    cloudProjectDraft = store.settings.cloud_gcp_project || '';
+    cloudZoneDraft = store.settings.cloud_gcp_zone || 'us-central1-a';
+    cloudInstanceDraft = store.settings.cloud_gcp_instance || 'clankers-cloud-vm';
+    cloudAutoSleepDraft = store.settings.cloud_auto_sleep_mins ?? 30;
+    cloudBudgetDraft = store.settings.cloud_monthly_budget_usd ?? 40;
+    cloudDraftsSynced = true;
+  }
+
+  function generateCloudToken() {
+    const bytes = new Uint8Array(24);
+    if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+      crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    const token = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    cloudTokenDraft = token;
+    revealCloudToken = true;
+    void saveCloudSettings();
+  }
+
+  async function saveCloudSettings(silent = false) {
+    if (savingCloud) return;
+    savingCloud = true;
+    try {
+      await store.updateSettings({
+        cloud_computer_url: cloudUrlDraft.trim(),
+        cloud_computer_token: cloudTokenDraft.trim(),
+        cloud_gcp_project: cloudProjectDraft.trim(),
+        cloud_gcp_zone: cloudZoneDraft.trim() || 'us-central1-a',
+        cloud_gcp_instance: cloudInstanceDraft.trim() || 'clankers-cloud-vm',
+        cloud_auto_sleep_mins: Math.max(0, Math.min(1440, Number(cloudAutoSleepDraft) || 0)),
+        cloud_monthly_budget_usd: Math.max(0, Number(cloudBudgetDraft) || 40)
+      });
+      if (!silent) {
+        store.showToast('Cloud computer settings saved');
+      }
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to save cloud computer settings');
+    } finally {
+      savingCloud = false;
+    }
+  }
+
+  async function runCloudConnectionTest() {
+    if (testingCloud) return;
+    testingCloud = true;
+    cloudTestResult = null;
+    try {
+      await saveCloudSettings(true);
+      cloudTestResult = await store.testCloudComputer();
+    } catch (e: any) {
+      cloudTestResult = {
+        ok: false,
+        message: e?.message || 'Connection test failed',
+        host_info: null
+      };
+    } finally {
+      testingCloud = false;
+    }
+  }
+
+  async function handleCloudWake() {
+    try {
+      await saveCloudSettings(true);
+      const status = await store.startCloudComputer();
+      if (status?.vm_external_ip && !cloudUrlDraft.trim()) {
+        cloudUrlDraft = `http://${status.vm_external_ip}:8787`;
+      }
+    } catch {
+      // toast shown by store
+    }
+  }
+
+  async function handleCloudSleep() {
+    try {
+      await store.stopCloudComputer();
+    } catch {
+      // toast shown by store
+    }
+  }
+
+  const cloudStatus = $derived(store.cloudComputerStatus);
+  const cloudProvider = $derived(store.settings.cloud_computer_provider || 'none');
+  const cloudBudgetUsedPct = $derived.by(() => {
+    const u = cloudStatus?.usage;
+    if (!u || !u.budget_usd || u.budget_usd <= 0) return 0;
+    return Math.min(100, Math.max(0, (u.estimated_cost_usd / u.budget_usd) * 100));
+  });
+  const effectiveProvisionCmd = $derived.by(() => {
+    if (cloudStatus?.provision_command && cloudDraftsSynced) {
+      return cloudStatus.provision_command;
+    }
+    const inst = cloudInstanceDraft.trim() || 'clankers-cloud-vm';
+    const zone = cloudZoneDraft.trim() || 'us-central1-a';
+    const machine = store.settings.cloud_gcp_machine_type || 'e2-standard-2';
+    const tok = cloudTokenDraft.trim() || '<YOUR_SECRET_TOKEN>';
+    const proj = cloudProjectDraft.trim() ? ` --project=${cloudProjectDraft.trim()}` : '';
+    return `gcloud compute instances create ${inst}${proj} --zone=${zone} --machine-type=${machine} --image-family=ubuntu-2404-lts-amd64 --image-project=ubuntu-os-cloud --tags=clankers-agent --metadata=clankers-token=${tok},clankers-auto-sleep-mins=${cloudAutoSleepDraft} --metadata-from-file=startup-script=scripts/gcp_vm_startup.sh && gcloud compute firewall-rules create allow-clankers-agent${proj} --allow=tcp:8787 --target-tags=clankers-agent`;
+  });
+  const effectiveLaunchCmd = $derived.by(() => {
+    const tok = cloudTokenDraft.trim() || '<YOUR_SECRET_TOKEN>';
+    return `python3 scripts/clankers_computer_agent.py --port 8787 --auto-sleep-mins 0 --token "${tok}"`;
   });
 
   async function loadMicrophones() {
@@ -965,10 +1094,11 @@
         <div class="card">
           <div class="row">
             <div>
-              <div class="r-title">Execution on this computer</div>
-              <div class="r-sub">Let bots open files and run sandboxed tasks on your computer.</div>
+              <label class="r-title" for="settings-execution-mode">Execution on this computer</label>
+              <div class="r-sub">Let bots open files and run sandboxed tasks on your computer (and remote computer).</div>
             </div>
             <select
+              id="settings-execution-mode"
               class="dark-sel"
               value={store.settings.execution_mode}
               onchange={(e) => store.updateSettings({ execution_mode: e.currentTarget.value })}
@@ -978,6 +1108,430 @@
               <option>Off</option>
             </select>
           </div>
+        </div>
+
+        <div class="sec-head-row">
+          <div class="sec-lbl">Cloud / Remote Computer</div>
+          <button
+            type="button"
+            class="refresh-btn"
+            disabled={store.cloudComputerLoading}
+            aria-label="Refresh cloud computer status"
+            onclick={() => store.refreshCloudComputerStatus()}
+          >
+            <RefreshCw size={12} class={store.cloudComputerLoading ? 'spin' : ''} />
+            <span>{store.cloudComputerLoading ? 'Checking…' : 'Refresh'}</span>
+          </button>
+        </div>
+
+        <div class="card cloud-card">
+          <div class="row">
+            <div>
+              <label class="r-title" for="cloud-provider-select">Remote computer provider</label>
+              <div class="r-sub">
+                Run browser &amp; shell tasks on a shared auto-sleeping GCP VM or your Home MacBook over Tailscale/LAN.
+              </div>
+            </div>
+            <select
+              id="cloud-provider-select"
+              class="dark-sel"
+              value={cloudProvider}
+              onchange={(e) => {
+                cloudTestResult = null;
+                void store.updateSettings({ cloud_computer_provider: e.currentTarget.value });
+              }}
+            >
+              <option value="none">Local Mac only (Off)</option>
+              <option value="gcp_vm">Shared GCP VM ($40/mo credit)</option>
+              <option value="remote_host">Home MacBook / Remote Host ($0)</option>
+            </select>
+          </div>
+
+          {#if cloudProvider === 'gcp_vm'}
+            <div class="row cloud-status-row">
+              <div class="cloud-status-left">
+                <div class="r-title cloud-title-flex">
+                  <Cloud size={15} />
+                  <span>gcloud CLI</span>
+                  {#if cloudStatus?.gcloud_installed}
+                    <span class="cloud-badge ok">Detected</span>
+                  {:else}
+                    <span class="cloud-badge warn">Not installed</span>
+                  {/if}
+                </div>
+                <div class="r-sub">
+                  {#if cloudStatus?.gcloud_installed}
+                    {cloudStatus.gcloud_account
+                      ? `Signed in as ${cloudStatus.gcloud_account}`
+                      : 'Installed — run `gcloud auth login` if VM start/stop fails.'}
+                  {:else}
+                    Install via Homebrew: <code>brew install --cask google-cloud-sdk &amp;&amp; gcloud auth login</code>
+                  {/if}
+                </div>
+              </div>
+              {#if !cloudStatus?.gcloud_installed}
+                <button
+                  type="button"
+                  class="pill-btn"
+                  aria-label="Copy gcloud install command"
+                  onclick={() =>
+                    store.copyText(
+                      'brew install --cask google-cloud-sdk && gcloud auth login',
+                      'gcloud install command copied'
+                    )}
+                >
+                  <Copy size={12} />
+                  <span>Copy setup</span>
+                </button>
+              {/if}
+            </div>
+
+            <div class="cloud-usage-box">
+              <div class="cloud-usage-top">
+                <div class="cloud-state-summary">
+                  <span class="cloud-state-badge state-{cloudStatus?.state || 'asleep'}">
+                    ● {cloudStatus?.state === 'awake'
+                      ? 'Awake'
+                      : cloudStatus?.state === 'unreachable'
+                        ? 'Unreachable'
+                        : cloudStatus?.state === 'unconfigured'
+                          ? 'Not configured'
+                          : 'Asleep'}
+                  </span>
+                  <span class="r-sub">{cloudStatus?.detail || 'Idle VMs stop automatically to preserve credit.'}</span>
+                </div>
+                <div class="cloud-cost-readout">
+                  <strong>
+                    {(cloudStatus?.usage?.month_hours ?? 0).toFixed(1)}h · ${(cloudStatus?.usage?.estimated_cost_usd ?? 0).toFixed(2)}
+                  </strong>
+                  <span>/ ${(cloudStatus?.usage?.budget_usd ?? cloudBudgetDraft).toFixed(0)}</span>
+                </div>
+              </div>
+              <div
+                class="bar-bg cloud-bar-bg"
+                role="progressbar"
+                aria-label="Monthly GCP VM budget usage"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(cloudBudgetUsedPct)}
+              >
+                <div class="bar-fill" style:width="{cloudBudgetUsedPct}%"></div>
+              </div>
+              <div class="cloud-usage-foot">
+                <span>
+                  Est. rate: ~${(cloudStatus?.usage?.hourly_rate_usd ?? 0.067).toFixed(3)}/hr
+                </span>
+                <span>
+                  ${(cloudStatus?.usage?.remaining_usd ?? cloudBudgetDraft).toFixed(2)} remaining this month
+                </span>
+              </div>
+            </div>
+
+            <div class="cloud-form-grid">
+              <label class="cloud-field" for="cloud-gcp-project">
+                <span>GCP Project ID</span>
+                <input
+                  id="cloud-gcp-project"
+                  class="dark-in"
+                  placeholder="my-gcp-project"
+                  bind:value={cloudProjectDraft}
+                  onblur={() => saveCloudSettings(true)}
+                />
+              </label>
+
+              <label class="cloud-field" for="cloud-gcp-zone">
+                <span>Zone</span>
+                <input
+                  id="cloud-gcp-zone"
+                  class="dark-in"
+                  placeholder="us-central1-a"
+                  bind:value={cloudZoneDraft}
+                  onblur={() => saveCloudSettings(true)}
+                />
+              </label>
+
+              <label class="cloud-field" for="cloud-gcp-instance">
+                <span>Instance name</span>
+                <input
+                  id="cloud-gcp-instance"
+                  class="dark-in"
+                  placeholder="clankers-cloud-vm"
+                  bind:value={cloudInstanceDraft}
+                  onblur={() => saveCloudSettings(true)}
+                />
+              </label>
+
+              <label class="cloud-field" for="cloud-gcp-machine">
+                <span>Machine type</span>
+                <select
+                  id="cloud-gcp-machine"
+                  class="dark-sel full-sel"
+                  value={store.settings.cloud_gcp_machine_type}
+                  onchange={(e) =>
+                    store.updateSettings({ cloud_gcp_machine_type: e.currentTarget.value })}
+                >
+                  <option value="e2-medium">e2-medium (~$0.033/hr)</option>
+                  <option value="e2-standard-2">e2-standard-2 (~$0.067/hr)</option>
+                  <option value="e2-standard-4">e2-standard-4 (~$0.134/hr)</option>
+                </select>
+              </label>
+
+              <label class="cloud-field" for="cloud-auto-sleep">
+                <span>Auto-sleep after (mins)</span>
+                <input
+                  id="cloud-auto-sleep"
+                  type="number"
+                  min="0"
+                  max="1440"
+                  class="dark-in"
+                  bind:value={cloudAutoSleepDraft}
+                  onblur={() => saveCloudSettings(true)}
+                />
+              </label>
+
+              <label class="cloud-field" for="cloud-budget-usd">
+                <span>Monthly budget (USD)</span>
+                <input
+                  id="cloud-budget-usd"
+                  type="number"
+                  min="0"
+                  step="1"
+                  class="dark-in"
+                  bind:value={cloudBudgetDraft}
+                  onblur={() => saveCloudSettings(true)}
+                />
+              </label>
+
+              <label class="cloud-field span-2" for="cloud-gcp-url">
+                <span>Agent URL (auto-filled when VM wakes)</span>
+                <input
+                  id="cloud-gcp-url"
+                  class="dark-in"
+                  placeholder="http://34.x.y.z:8787"
+                  bind:value={cloudUrlDraft}
+                  onblur={() => saveCloudSettings(true)}
+                />
+              </label>
+
+              <div class="cloud-field span-2">
+                <label for="cloud-gcp-token">Bearer Token</label>
+                <div class="token-row">
+                  <input
+                    id="cloud-gcp-token"
+                    type={revealCloudToken ? 'text' : 'password'}
+                    class="dark-in"
+                    placeholder="Shared secret token for agent auth"
+                    bind:value={cloudTokenDraft}
+                    onblur={() => saveCloudSettings(true)}
+                  />
+                  <button
+                    type="button"
+                    class="vault-ico-btn"
+                    aria-label={revealCloudToken ? 'Hide bearer token' : 'Show bearer token'}
+                    title={revealCloudToken ? 'Hide token' : 'Show token'}
+                    onclick={() => (revealCloudToken = !revealCloudToken)}
+                  >
+                    {#if revealCloudToken}
+                      <EyeOff size={14} />
+                    {:else}
+                      <Eye size={14} />
+                    {/if}
+                  </button>
+                  <button
+                    type="button"
+                    class="pill-btn"
+                    aria-label="Generate random bearer token"
+                    onclick={generateCloudToken}
+                  >
+                    Generate
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="cloud-cmd-box">
+              <div class="cloud-cmd-head">
+                <span class="cloud-cmd-lbl">
+                  <Terminal size={12} />
+                  <span>One-command GCP VM provision</span>
+                </span>
+                <button
+                  type="button"
+                  class="pill-btn"
+                  aria-label="Copy GCP VM provision command"
+                  onclick={() => store.copyText(effectiveProvisionCmd, 'Provision command copied')}
+                >
+                  <Copy size={12} />
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre class="cloud-cmd-pre selectable">{effectiveProvisionCmd}</pre>
+            </div>
+
+            <div class="row cloud-action-bar">
+              <div class="cloud-diag" role="status" aria-live="polite">
+                {#if cloudTestResult}
+                  <span class={cloudTestResult.ok ? 'test-ok' : 'test-err'}>
+                    {cloudTestResult.ok ? '● ' : '✕ '}{cloudTestResult.message}
+                  </span>
+                {:else}
+                  <span class="r-sub">Save settings, wake the VM, or test `/health`.</span>
+                {/if}
+              </div>
+              <div class="cloud-btns">
+                <button
+                  type="button"
+                  class="pill-btn"
+                  disabled={savingCloud}
+                  onclick={() => saveCloudSettings(false)}
+                >
+                  {savingCloud ? 'Saving…' : 'Save'}
+                </button>
+                <button
+                  type="button"
+                  class="pill-btn"
+                  disabled={testingCloud}
+                  onclick={runCloudConnectionTest}
+                >
+                  {testingCloud ? 'Testing…' : 'Test'}
+                </button>
+                <button
+                  type="button"
+                  class="pill-btn primary"
+                  disabled={store.cloudComputerBusy}
+                  onclick={handleCloudWake}
+                >
+                  <Power size={12} />
+                  <span>{store.cloudComputerBusy ? 'Working…' : 'Wake VM'}</span>
+                </button>
+                <button
+                  type="button"
+                  class="pill-btn"
+                  disabled={store.cloudComputerBusy}
+                  onclick={handleCloudSleep}
+                >
+                  <span>Sleep VM</span>
+                </button>
+              </div>
+            </div>
+          {:else if cloudProvider === 'remote_host'}
+            <div class="row cloud-status-row">
+              <div class="cloud-status-left">
+                <div class="r-title cloud-title-flex">
+                  <Laptop size={15} />
+                  <span>Home MacBook / Remote Host</span>
+                  <span class="cloud-state-badge state-{cloudStatus?.state || 'asleep'}">
+                    ● {cloudStatus?.state === 'awake'
+                      ? 'Online'
+                      : cloudStatus?.state === 'unreachable'
+                        ? 'Offline'
+                        : 'Not set up'}
+                  </span>
+                </div>
+                <div class="r-sub">
+                  {cloudStatus?.detail || 'Zero cloud billing ($0/mo). Runs on your own Mac over Tailscale or LAN.'}
+                </div>
+              </div>
+              <span class="cloud-badge ok">$0 / mo</span>
+            </div>
+
+            <div class="cloud-form-grid">
+              <label class="cloud-field span-2" for="cloud-remote-url">
+                <span>Remote Agent URL (Tailscale or LAN IP)</span>
+                <input
+                  id="cloud-remote-url"
+                  class="dark-in"
+                  placeholder="http://100.x.y.z:8787"
+                  bind:value={cloudUrlDraft}
+                  onblur={() => saveCloudSettings(true)}
+                />
+              </label>
+
+              <div class="cloud-field span-2">
+                <label for="cloud-remote-token">Bearer Token</label>
+                <div class="token-row">
+                  <input
+                    id="cloud-remote-token"
+                    type={revealCloudToken ? 'text' : 'password'}
+                    class="dark-in"
+                    placeholder="Shared secret token for agent auth"
+                    bind:value={cloudTokenDraft}
+                    onblur={() => saveCloudSettings(true)}
+                  />
+                  <button
+                    type="button"
+                    class="vault-ico-btn"
+                    aria-label={revealCloudToken ? 'Hide bearer token' : 'Show bearer token'}
+                    title={revealCloudToken ? 'Hide token' : 'Show token'}
+                    onclick={() => (revealCloudToken = !revealCloudToken)}
+                  >
+                    {#if revealCloudToken}
+                      <EyeOff size={14} />
+                    {:else}
+                      <Eye size={14} />
+                    {/if}
+                  </button>
+                  <button
+                    type="button"
+                    class="pill-btn"
+                    aria-label="Generate random bearer token"
+                    onclick={generateCloudToken}
+                  >
+                    Generate
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="cloud-cmd-box">
+              <div class="cloud-cmd-head">
+                <span class="cloud-cmd-lbl">
+                  <Terminal size={12} />
+                  <span>Run this 1-line command on your Home MacBook</span>
+                </span>
+                <button
+                  type="button"
+                  class="pill-btn"
+                  aria-label="Copy Home MacBook launch command"
+                  onclick={() => store.copyText(effectiveLaunchCmd, 'Launch command copied')}
+                >
+                  <Copy size={12} />
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre class="cloud-cmd-pre selectable">{effectiveLaunchCmd}</pre>
+            </div>
+
+            <div class="row cloud-action-bar">
+              <div class="cloud-diag" role="status" aria-live="polite">
+                {#if cloudTestResult}
+                  <span class={cloudTestResult.ok ? 'test-ok' : 'test-err'}>
+                    {cloudTestResult.ok ? '● ' : '✕ '}{cloudTestResult.message}
+                  </span>
+                {:else}
+                  <span class="r-sub">Test connection after starting the agent on your Home Mac.</span>
+                {/if}
+              </div>
+              <div class="cloud-btns">
+                <button
+                  type="button"
+                  class="pill-btn"
+                  disabled={savingCloud}
+                  onclick={() => saveCloudSettings(false)}
+                >
+                  {savingCloud ? 'Saving…' : 'Save'}
+                </button>
+                <button
+                  type="button"
+                  class="pill-btn primary"
+                  disabled={testingCloud}
+                  onclick={runCloudConnectionTest}
+                >
+                  {testingCloud ? 'Testing…' : 'Test Connection'}
+                </button>
+              </div>
+            </div>
+          {/if}
         </div>
 
         <div class="sec-lbl">Manage devices</div>
@@ -2073,5 +2627,214 @@
     height: 100%;
     background: #4d9bff;
     border-radius: 999px;
+  }
+
+  /* Cloud / Remote Computer settings */
+  .cloud-card {
+    margin-bottom: 14px;
+  }
+
+  .cloud-status-row {
+    gap: 12px;
+  }
+
+  .cloud-status-left {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .cloud-title-flex {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .cloud-badge {
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .cloud-badge.ok {
+    background: rgba(20, 195, 112, 0.16);
+    color: #3be08d;
+  }
+
+  .cloud-badge.warn {
+    background: rgba(245, 158, 11, 0.16);
+    color: #fbbf24;
+  }
+
+  .cloud-state-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+  }
+
+  .cloud-state-badge.state-awake {
+    background: rgba(20, 195, 112, 0.16);
+    color: #3be08d;
+  }
+
+  .cloud-state-badge.state-unreachable {
+    background: rgba(245, 158, 11, 0.16);
+    color: #fbbf24;
+  }
+
+  .cloud-usage-box {
+    padding: 12px 16px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .cloud-usage-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .cloud-state-summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .cloud-cost-readout {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+
+  .cloud-cost-readout strong {
+    color: var(--text-strong);
+  }
+
+  .cloud-bar-bg {
+    height: 6px;
+  }
+
+  .cloud-usage-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .cloud-form-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px 12px;
+    padding: 14px 16px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .cloud-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    min-width: 0;
+  }
+
+  .cloud-field.span-2 {
+    grid-column: span 2;
+  }
+
+  .cloud-field .dark-in,
+  .cloud-field .full-sel {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .token-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .token-row .dark-in {
+    flex: 1;
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+
+  .cloud-cmd-box {
+    padding: 12px 16px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .cloud-cmd-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .cloud-cmd-lbl {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .cloud-cmd-pre {
+    margin: 0;
+    padding: 9px 11px;
+    border-radius: 10px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+
+  .cloud-action-bar {
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .cloud-diag {
+    flex: 1;
+    min-width: 180px;
+    font-size: 12px;
+  }
+
+  .cloud-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .cloud-card button:focus-visible,
+  .cloud-card input:focus-visible,
+  .cloud-card select:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
   }
 </style>

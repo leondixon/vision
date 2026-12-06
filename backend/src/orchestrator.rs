@@ -2212,6 +2212,7 @@ mod tests {
             model: model.map(|s| s.to_string()),
             working_dir: None,
             antigravity_model: None,
+            computer_target: "local".into(),
         };
         vec![
             make(
@@ -2354,6 +2355,7 @@ mod tests {
             model: None,
             working_dir: None,
             antigravity_model: None,
+            computer_target: "local".into(),
         });
 
         let (ids, all) = extract_mentions("İstanbul @data-wizard and @Data Wizard please check 🚀", &bots);

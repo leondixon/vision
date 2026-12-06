@@ -8,6 +8,8 @@ import type {
   Attachment,
   Bot,
   BotMember,
+  CloudComputerStatusResponse,
+  CloudTestResponse,
   ComputerFileResponse,
   ComputerLog,
   ComputerStateResponse,
@@ -506,6 +508,15 @@ export const api = {
       `/api/bots/${botId}/computer/logs/${logId}/reject`,
       { method: 'POST' }
     ),
+
+  getCloudComputerStatus: () =>
+    jsonFetch<CloudComputerStatusResponse>('/api/computer/cloud/status'),
+  startCloudComputer: () =>
+    jsonFetch<CloudComputerStatusResponse>('/api/computer/cloud/start', { method: 'POST' }),
+  stopCloudComputer: () =>
+    jsonFetch<CloudComputerStatusResponse>('/api/computer/cloud/stop', { method: 'POST' }),
+  testCloudComputer: () =>
+    jsonFetch<CloudTestResponse>('/api/computer/cloud/test', { method: 'POST' }),
 
   listBotMembers: (botId: string) => jsonFetch<BotMember[]>(`/api/bots/${botId}/members`),
   addBotMember: (botId: string, body: { name: string; email?: string; role?: string }) =>

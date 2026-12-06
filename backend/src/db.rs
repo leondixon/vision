@@ -1,7 +1,7 @@
 use crate::models::*;
 use crate::orchestrator;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -182,6 +182,76 @@ fn ensure_column(conn: &Connection, table: &str, col: &str, def: &str) -> Result
         .map_err(|e| format!("alter table {table} add {col}: {e}"))?;
     }
     Ok(())
+}
+
+pub fn compute_cloud_usage_summary(
+    sessions: &[CloudUsageSession],
+    now: DateTime<Utc>,
+    budget_usd: f64,
+    current_hourly_rate_usd: f64,
+) -> CloudUsageSummary {
+    let month_start = Utc
+        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+        .single()
+        .unwrap_or(now);
+
+    let mut total_secs: f64 = 0.0;
+    let mut total_cost: f64 = 0.0;
+    let mut active_since: Option<String> = None;
+
+    for sess in sessions {
+        let Ok(start_dt) = DateTime::parse_from_rfc3339(&sess.started_at) else {
+            continue;
+        };
+        let start_utc = start_dt.with_timezone(&Utc);
+        let end_utc = match sess.stopped_at.as_deref() {
+            Some(stopped) => match DateTime::parse_from_rfc3339(stopped) {
+                Ok(dt) => dt.with_timezone(&Utc),
+                Err(_) => continue,
+            },
+            None => {
+                if active_since.is_none() {
+                    active_since = Some(sess.started_at.clone());
+                }
+                now
+            }
+        };
+
+        if end_utc <= month_start || start_utc >= now {
+            continue;
+        }
+        let clamped_start = if start_utc < month_start {
+            month_start
+        } else {
+            start_utc
+        };
+        let clamped_end = if end_utc > now { now } else { end_utc };
+        if clamped_end <= clamped_start {
+            continue;
+        }
+        let secs = (clamped_end - clamped_start).num_milliseconds().max(0) as f64 / 1000.0;
+        let hrs = secs / 3600.0;
+        total_secs += secs;
+        total_cost += hrs * sess.hourly_rate_usd.max(0.0);
+    }
+
+    let month_hours = (total_secs / 3600.0 * 100.0).round() / 100.0;
+    let estimated_cost_usd = (total_cost * 100.0).round() / 100.0;
+    let clean_budget = if budget_usd.is_finite() && budget_usd >= 0.0 {
+        budget_usd
+    } else {
+        40.0
+    };
+    let remaining_usd = ((clean_budget - estimated_cost_usd).max(0.0) * 100.0).round() / 100.0;
+
+    CloudUsageSummary {
+        month_hours,
+        estimated_cost_usd,
+        budget_usd: clean_budget,
+        remaining_usd,
+        hourly_rate_usd: current_hourly_rate_usd.max(0.0),
+        active_since,
+    }
 }
 
 #[derive(Clone)]
@@ -493,6 +563,16 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_agent_runs_status ON agent_runs(status, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_agent_runs_scope ON agent_runs(scope_type, scope_id, status);
+
+            CREATE TABLE IF NOT EXISTS cloud_usage_sessions (
+                id TEXT PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                stopped_at TEXT,
+                provider TEXT NOT NULL,
+                machine_type TEXT NOT NULL DEFAULT '',
+                hourly_rate_usd REAL NOT NULL DEFAULT 0.0
+            );
+            CREATE INDEX IF NOT EXISTS idx_cloud_usage_sessions_started ON cloud_usage_sessions(started_at DESC);
             ",
         )
         .map_err(|e| format!("init schema: {e}"))?;
@@ -502,6 +582,7 @@ impl Database {
         ensure_column(&conn, "bots", "model", "TEXT")?;
         ensure_column(&conn, "bots", "working_dir", "TEXT")?;
         ensure_column(&conn, "bots", "antigravity_model", "TEXT")?;
+        ensure_column(&conn, "bots", "computer_target", "TEXT NOT NULL DEFAULT 'local'")?;
         ensure_column(&conn, "messages", "thread_ref_json", "TEXT")?;
         ensure_column(&conn, "connectors", "credentials", "TEXT")?;
         ensure_column(&conn, "threads", "parent_thread_id", "TEXT")?;
@@ -1421,6 +1502,10 @@ impl Database {
             model: r.get(21)?,
             working_dir: r.get(22)?,
             antigravity_model: r.get(23)?,
+            computer_target: normalize_computer_target(
+                &r.get::<_, Option<String>>(24)?
+                    .unwrap_or_else(default_computer_target),
+            ),
         })
     }
 
@@ -1450,14 +1535,14 @@ impl Database {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, antigravity_model
+                    role, provider, model, working_dir, antigravity_model, computer_target
              FROM bots
              ORDER BY pinned DESC, last_message_at DESC"
         } else {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, antigravity_model
+                    role, provider, model, working_dir, antigravity_model, computer_target
              FROM bots
              WHERE hidden = 0
              ORDER BY pinned DESC, last_message_at DESC"
@@ -1481,7 +1566,7 @@ impl Database {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, antigravity_model
+                    role, provider, model, working_dir, antigravity_model, computer_target
              FROM bots WHERE id = ?1",
             params![id],
             Self::row_to_bot,
@@ -1501,12 +1586,13 @@ impl Database {
             .role
             .filter(|r| !r.trim().is_empty())
             .unwrap_or_else(|| "specialist".to_string());
+        let computer_target = default_computer_target();
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.execute(
-                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir, antigravity_model)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![id, name, req.shape, req.color, req.description, req.system_prompt, now, role, req.provider, req.model, req.working_dir, req.antigravity_model],
+                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir, antigravity_model, computer_target)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![id, name, req.shape, req.color, req.description, req.system_prompt, now, role, req.provider, req.model, req.working_dir, req.antigravity_model, computer_target],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1547,6 +1633,11 @@ impl Database {
         let model = req.model.unwrap_or(existing.model);
         let working_dir = req.working_dir.unwrap_or(existing.working_dir);
         let antigravity_model = req.antigravity_model.unwrap_or(existing.antigravity_model);
+        let computer_target = req
+            .computer_target
+            .as_deref()
+            .map(normalize_computer_target)
+            .unwrap_or(existing.computer_target);
 
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -1554,8 +1645,9 @@ impl Database {
                 "UPDATE bots SET name=?1, shape=?2, color=?3, description=?4, system_prompt=?5,
                  is_private=?6, pinned=?7, section=?8, hidden=?9, unread_count=?10,
                  voice=?11, voice_speed=?12, language=?13, computer_status=?14, updated_at=?15,
-                 role=?16, provider=?17, model=?18, working_dir=?19, antigravity_model=?20
-                 WHERE id=?21",
+                 role=?16, provider=?17, model=?18, working_dir=?19, antigravity_model=?20,
+                 computer_target=?21
+                 WHERE id=?22",
                 params![
                     name,
                     shape,
@@ -1577,6 +1669,7 @@ impl Database {
                     model,
                     working_dir,
                     antigravity_model,
+                    computer_target,
                     id
                 ],
             )
@@ -2642,6 +2735,14 @@ impl Database {
 
         settings.antigravity_permission_mode =
             normalize_antigravity_permission_mode(&settings.antigravity_permission_mode);
+        settings.cloud_computer_provider =
+            normalize_cloud_computer_provider(&settings.cloud_computer_provider);
+        if settings.cloud_auto_sleep_mins < 0 {
+            settings.cloud_auto_sleep_mins = 0;
+        }
+        if !settings.cloud_monthly_budget_usd.is_finite() || settings.cloud_monthly_budget_usd < 0.0 {
+            settings.cloud_monthly_budget_usd = default_cloud_monthly_budget_usd();
+        }
 
         // Compute rolling 7-day messages_sent & weekly_usage_pct from messages + thread_messages
         let cutoff = (Utc::now() - Duration::days(7)).to_rfc3339();
@@ -2736,6 +2837,50 @@ impl Database {
         }
         if let Some(v) = req.antigravity_permission_mode {
             s.antigravity_permission_mode = normalize_antigravity_permission_mode(&v);
+        }
+        if let Some(v) = req.cloud_computer_provider {
+            s.cloud_computer_provider = normalize_cloud_computer_provider(&v);
+        }
+        if let Some(v) = req.cloud_computer_url {
+            s.cloud_computer_url = v.trim().trim_end_matches('/').to_string();
+        }
+        if let Some(v) = req.cloud_computer_token {
+            s.cloud_computer_token = v.trim().to_string();
+        }
+        if let Some(v) = req.cloud_gcp_project {
+            s.cloud_gcp_project = v.trim().to_string();
+        }
+        if let Some(v) = req.cloud_gcp_zone {
+            let trimmed = v.trim();
+            s.cloud_gcp_zone = if trimmed.is_empty() {
+                default_cloud_gcp_zone()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        if let Some(v) = req.cloud_gcp_instance {
+            let trimmed = v.trim();
+            s.cloud_gcp_instance = if trimmed.is_empty() {
+                default_cloud_gcp_instance()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        if let Some(v) = req.cloud_gcp_machine_type {
+            let trimmed = v.trim();
+            s.cloud_gcp_machine_type = if trimmed.is_empty() {
+                default_cloud_gcp_machine_type()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        if let Some(v) = req.cloud_auto_sleep_mins {
+            s.cloud_auto_sleep_mins = v.clamp(0, 1440);
+        }
+        if let Some(v) = req.cloud_monthly_budget_usd {
+            if v.is_finite() && v >= 0.0 {
+                s.cloud_monthly_budget_usd = v;
+            }
         }
         self.save_settings(&s)?;
         Ok(s)
@@ -4786,6 +4931,157 @@ impl Database {
     }
 
     // ========================================================================
+    // Cloud Computer Usage Sessions CRUD
+    // ========================================================================
+
+    pub fn start_cloud_usage_session(
+        &self,
+        provider: &str,
+        machine_type: &str,
+        hourly_rate_usd: f64,
+    ) -> Result<CloudUsageSession, String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+
+        // Check if an open session already exists
+        let existing: Option<CloudUsageSession> = conn
+            .query_row(
+                "SELECT id, started_at, stopped_at, provider, machine_type, hourly_rate_usd
+                 FROM cloud_usage_sessions
+                 WHERE stopped_at IS NULL
+                 ORDER BY started_at DESC
+                 LIMIT 1",
+                [],
+                |r| {
+                    Ok(CloudUsageSession {
+                        id: r.get(0)?,
+                        started_at: r.get(1)?,
+                        stopped_at: r.get(2)?,
+                        provider: r.get(3)?,
+                        machine_type: r.get(4)?,
+                        hourly_rate_usd: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        if let Some(open) = existing {
+            if open.provider == provider
+                && open.machine_type == machine_type
+                && (open.hourly_rate_usd - hourly_rate_usd).abs() < 1e-6
+            {
+                return Ok(open);
+            }
+            // Close prior mismatched open session(s) before opening a new one
+            conn.execute(
+                "UPDATE cloud_usage_sessions SET stopped_at = ?1 WHERE stopped_at IS NULL",
+                params![now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let id = format!("cuse-{}", Uuid::new_v4());
+        conn.execute(
+            "INSERT INTO cloud_usage_sessions (id, started_at, stopped_at, provider, machine_type, hourly_rate_usd)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
+            params![id, now, provider, machine_type, hourly_rate_usd],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(CloudUsageSession {
+            id,
+            started_at: now,
+            stopped_at: None,
+            provider: provider.to_string(),
+            machine_type: machine_type.to_string(),
+            hourly_rate_usd,
+        })
+    }
+
+    pub fn stop_open_cloud_usage_sessions(&self) -> Result<usize, String> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "UPDATE cloud_usage_sessions SET stopped_at = ?1 WHERE stopped_at IS NULL",
+                params![now],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n)
+    }
+
+    #[allow(dead_code)]
+    pub fn insert_cloud_usage_session_raw(
+        &self,
+        started_at: &str,
+        stopped_at: Option<&str>,
+        provider: &str,
+        machine_type: &str,
+        hourly_rate_usd: f64,
+    ) -> Result<CloudUsageSession, String> {
+        let id = format!("cuse-{}", Uuid::new_v4());
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO cloud_usage_sessions (id, started_at, stopped_at, provider, machine_type, hourly_rate_usd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, started_at, stopped_at, provider, machine_type, hourly_rate_usd],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(CloudUsageSession {
+            id,
+            started_at: started_at.to_string(),
+            stopped_at: stopped_at.map(|s| s.to_string()),
+            provider: provider.to_string(),
+            machine_type: machine_type.to_string(),
+            hourly_rate_usd,
+        })
+    }
+
+    pub fn list_cloud_usage_sessions(&self) -> Result<Vec<CloudUsageSession>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, started_at, stopped_at, provider, machine_type, hourly_rate_usd
+                 FROM cloud_usage_sessions
+                 ORDER BY started_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(CloudUsageSession {
+                    id: r.get(0)?,
+                    started_at: r.get(1)?,
+                    stopped_at: r.get(2)?,
+                    provider: r.get(3)?,
+                    machine_type: r.get(4)?,
+                    hourly_rate_usd: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn compute_month_cloud_usage(
+        &self,
+        settings: &AppSettings,
+        hourly_rate_usd: f64,
+        now: DateTime<Utc>,
+    ) -> Result<CloudUsageSummary, String> {
+        let sessions = self.list_cloud_usage_sessions()?;
+        Ok(compute_cloud_usage_summary(
+            &sessions,
+            now,
+            settings.cloud_monthly_budget_usd,
+            hourly_rate_usd,
+        ))
+    }
+
+    // ========================================================================
     // Bot Members CRUD
     // ========================================================================
 
@@ -4994,7 +5290,7 @@ impl Database {
                 "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                         section, hidden, unread_count, voice, voice_speed, language, computer_status,
                         last_message_preview, last_message_at, created_at, updated_at,
-                        role, provider, model, working_dir, antigravity_model
+                        role, provider, model, working_dir, antigravity_model, computer_target
                  FROM bots
                  WHERE updated_at > ?1
                  ORDER BY pinned DESC, last_message_at DESC",

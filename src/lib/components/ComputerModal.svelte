@@ -13,7 +13,10 @@
     Power,
     SlidersHorizontal,
     Copy,
-    FileCode
+    FileCode,
+    Laptop,
+    Cloud,
+    AlertTriangle
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import { store } from '../stores/app.svelte';
@@ -24,6 +27,7 @@
   let runningCmd = $state(false);
   let refreshing = $state(false);
   let togglingPower = $state(false);
+  let switchingTarget = $state(false);
   let busyLogId = $state<string | null>(null);
 
   let selectedFilePath = $state<string | null>(null);
@@ -45,20 +49,43 @@
     (compState?.logs ?? []).filter((l) => l.status !== 'pending_approval')
   );
 
-  const effectiveStatus = $derived(compState?.status || bot?.computer_status || 'sleeping');
+  const computerTarget = $derived<'local' | 'cloud'>(
+    (bot?.computer_target || compState?.target) === 'cloud' ? 'cloud' : 'local'
+  );
+  const isCloudTarget = $derived(computerTarget === 'cloud');
+  const cloudProvider = $derived(store.settings.cloud_computer_provider || 'none');
+  const cloudConfigured = $derived(
+    cloudProvider !== 'none' &&
+      (cloudProvider === 'gcp_vm' || store.settings.cloud_computer_url.trim().length > 0)
+  );
+  const cloudStatus = $derived(store.cloudComputerStatus);
+
+  const effectiveStatus = $derived(
+    isCloudTarget
+      ? compState?.status || (cloudStatus?.state === 'awake' ? 'awake' : 'asleep')
+      : compState?.status || bot?.computer_status || 'sleeping'
+  );
   const isAwake = $derived(effectiveStatus === 'awake');
   const isSleeping = $derived(!isAwake);
   const executionMode = $derived(
     compState?.execution_mode || store.settings.execution_mode || 'Ask every time'
+  );
+  const cloudTargetLabel = $derived(
+    cloudProvider === 'gcp_vm'
+      ? 'Shared GCP VM'
+      : cloudProvider === 'remote_host'
+        ? 'Home MacBook / Remote Host'
+        : 'Cloud / Home Mac'
   );
 
   onMount(() => {
     if (bot) {
       refreshState();
     }
+    void store.refreshCloudComputerStatus();
     const timer = setInterval(() => {
       const currentBot = store.activeBot;
-      if (currentBot && !refreshing && !runningCmd && !togglingPower) {
+      if (currentBot && !refreshing && !runningCmd && !togglingPower && !switchingTarget) {
         store.loadComputerState(currentBot.id);
       }
     }, 3000);
@@ -69,9 +96,29 @@
     if (!bot) return;
     refreshing = true;
     try {
-      await store.loadComputerState(bot.id);
+      await Promise.all([
+        store.loadComputerState(bot.id),
+        store.refreshCloudComputerStatus()
+      ]);
     } finally {
       refreshing = false;
+    }
+  }
+
+  async function switchTarget(nextTarget: 'local' | 'cloud') {
+    if (!bot || switchingTarget || nextTarget === computerTarget) return;
+    switchingTarget = true;
+    closeFilePreview();
+    try {
+      await store.updateBot(bot.id, { computer_target: nextTarget });
+      await Promise.all([
+        store.loadComputerState(bot.id),
+        store.refreshCloudComputerStatus()
+      ]);
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to switch computer target');
+    } finally {
+      switchingTarget = false;
     }
   }
 
@@ -79,8 +126,21 @@
     if (!bot || togglingPower) return;
     togglingPower = true;
     try {
-      const next = isAwake ? 'sleeping' : 'awake';
-      await store.setComputerStatus(bot.id, next);
+      if (isCloudTarget) {
+        if (!cloudConfigured) {
+          openComputerSettings();
+          return;
+        }
+        if (isAwake) {
+          await store.stopCloudComputer();
+        } else {
+          await store.startCloudComputer();
+        }
+        await store.loadComputerState(bot.id);
+      } else {
+        const next = isAwake ? 'sleeping' : 'awake';
+        await store.setComputerStatus(bot.id, next);
+      }
     } catch (e: any) {
       store.showToast(e?.message || 'Failed to update computer status');
     } finally {
@@ -185,8 +245,19 @@
 {#if bot}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="backdrop" onclick={() => (store.computerModalOpen = false)}>
-    <div class="modal" onclick={(e) => e.stopPropagation()}>
+  <div
+    class="backdrop"
+    role="presentation"
+    onclick={() => (store.computerModalOpen = false)}
+  >
+    <div
+      class="modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label="{bot.name}'s Computer"
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+    >
       <!-- Header -->
       <div class="modal-header">
         <div class="header-left">
@@ -198,50 +269,158 @@
           />
           <div class="title-block">
             <h2>{bot.name}'s Computer</h2>
-            <span class="subtitle">Local sandboxed command console &amp; workspace</span>
+            <span class="subtitle">
+              {#if isCloudTarget}
+                {cloudTargetLabel}{cloudStatus?.host_info?.host ? ` · ${cloudStatus.host_info.host}` : ''}
+              {:else}
+                Local sandboxed command console &amp; workspace
+              {/if}
+            </span>
           </div>
         </div>
 
         <div class="header-actions">
+          <div
+            class="target-toggle"
+            role="group"
+            aria-label="Computer target location"
+          >
+            <button
+              type="button"
+              class="target-seg"
+              class:active={!isCloudTarget}
+              aria-pressed={!isCloudTarget}
+              aria-label="Use This Mac (Local)"
+              disabled={switchingTarget}
+              onclick={() => switchTarget('local')}
+            >
+              <Laptop size={12} />
+              <span>This Mac</span>
+            </button>
+            <button
+              type="button"
+              class="target-seg"
+              class:active={isCloudTarget}
+              aria-pressed={isCloudTarget}
+              aria-label="Use Cloud or Home Mac"
+              disabled={switchingTarget}
+              onclick={() => switchTarget('cloud')}
+            >
+              <Cloud size={12} />
+              <span>Cloud / Home Mac</span>
+            </button>
+          </div>
+
           <button
+            type="button"
             class="status-pill"
             class:awake={isAwake}
-            disabled={togglingPower}
+            disabled={togglingPower || store.cloudComputerBusy || (isCloudTarget && !cloudConfigured)}
             onclick={togglePower}
-            title={isAwake ? 'Put computer to sleep' : 'Wake computer'}
+            aria-label={isCloudTarget
+              ? isAwake
+                ? 'Sleep cloud computer'
+                : 'Wake cloud computer'
+              : isAwake
+                ? 'Put computer to sleep'
+                : 'Wake computer'}
+            title={isCloudTarget
+              ? !cloudConfigured
+                ? 'Configure cloud computer in Settings'
+                : isAwake
+                  ? 'Stop / sleep remote computer'
+                  : 'Wake / connect remote computer'
+              : isAwake
+                ? 'Put computer to sleep'
+                : 'Wake computer'}
           >
             <Power size={13} />
-            <span>{isAwake ? 'Awake · Sleep' : 'Sleeping · Wake'}</span>
+            <span>
+              {#if togglingPower || (isCloudTarget && store.cloudComputerBusy)}
+                {isAwake ? 'Stopping…' : 'Waking…'}
+              {:else if isCloudTarget && !cloudConfigured}
+                Not set up
+              {:else if isAwake}
+                Awake · Sleep
+              {:else}
+                Asleep · Wake
+              {/if}
+            </span>
           </button>
 
           <button
+            type="button"
             class="mode-badge"
             onclick={openComputerSettings}
-            title="Configure execution mode in Settings"
+            aria-label="Execution mode: {executionMode}. Open Computer settings."
+            title="Configure execution mode & cloud computer in Settings"
           >
             <SlidersHorizontal size={12} />
             <span>{executionMode}</span>
           </button>
 
           <button
+            type="button"
             class="icon-btn"
             onclick={refreshState}
             disabled={refreshing}
             title="Refresh workspace and logs"
-            aria-label="Refresh"
+            aria-label="Refresh workspace and logs"
           >
             <RefreshCw size={14} class={refreshing ? 'spin' : ''} />
           </button>
 
           <button
+            type="button"
             class="icon-btn"
             onclick={() => (store.computerModalOpen = false)}
-            aria-label="Close"
+            aria-label="Close computer modal"
           >
             <X size={16} />
           </button>
         </div>
       </div>
+
+      {#if isCloudTarget && (!cloudConfigured || compState?.cloud_error)}
+        <div class="cloud-banner" role="status" aria-live="polite">
+          <div class="cloud-banner-left">
+            <AlertTriangle size={15} />
+            <div class="cloud-banner-text">
+              <strong>
+                {!cloudConfigured
+                  ? 'Cloud / Remote Computer not configured'
+                  : `${cloudTargetLabel} is ${cloudStatus?.state === 'unreachable' ? 'offline' : 'asleep'}`}
+              </strong>
+              <span>
+                {compState?.cloud_error ||
+                  cloudStatus?.detail ||
+                  'Connect a shared GCP VM or your Home MacBook in Settings → Computer.'}
+              </span>
+            </div>
+          </div>
+          <div class="cloud-banner-actions">
+            {#if cloudConfigured && cloudProvider === 'gcp_vm'}
+              <button
+                type="button"
+                class="banner-btn primary"
+                disabled={togglingPower || store.cloudComputerBusy}
+                onclick={togglePower}
+              >
+                <Power size={12} />
+                <span>{togglingPower || store.cloudComputerBusy ? 'Waking…' : 'Wake VM'}</span>
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="banner-btn"
+              onclick={openComputerSettings}
+            >
+              <SlidersHorizontal size={12} />
+              <span>Settings → Computer</span>
+            </button>
+          </div>
+        </div>
+      {/if}
 
       <!-- Split Body -->
       <div class="split-body">
@@ -509,6 +688,122 @@
     align-items: center;
     gap: 8px;
     flex-shrink: 0;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .target-toggle {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    gap: 2px;
+  }
+
+  .target-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .target-seg:hover:not(:disabled) {
+    color: var(--text-strong);
+  }
+
+  .target-seg.active {
+    background: var(--text-strong);
+    color: var(--bg-chat);
+  }
+
+  .target-seg:focus-visible,
+  .status-pill:focus-visible,
+  .mode-badge:focus-visible,
+  .banner-btn:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+  }
+
+  .cloud-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 20px;
+    background: rgba(245, 158, 11, 0.1);
+    border-bottom: 1px solid rgba(245, 158, 11, 0.25);
+    color: #fbbf24;
+    flex-shrink: 0;
+  }
+
+  .cloud-banner-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .cloud-banner-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 12px;
+    min-width: 0;
+  }
+
+  .cloud-banner-text strong {
+    color: var(--text-strong);
+    font-weight: 600;
+  }
+
+  .cloud-banner-text span {
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .cloud-banner-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .banner-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
+    color: var(--text-strong);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .banner-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+  }
+
+  .banner-btn.primary {
+    background: #14c370;
+    border-color: transparent;
+    color: #081c11;
+  }
+
+  .banner-btn.primary:hover:not(:disabled) {
+    background: #22d681;
   }
 
   .status-pill {

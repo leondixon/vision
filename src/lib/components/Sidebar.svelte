@@ -35,7 +35,9 @@
     Bot as BotIcon,
     AlertTriangle,
     Circle,
-    ArrowRight
+    ArrowRight,
+    Cloud,
+    Laptop
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import TypingDots from './TypingDots.svelte';
@@ -161,6 +163,45 @@
   const archivedThreads = $derived(topLevelThreads.filter((t) => t.status === 'archived'));
   const visibleThreads = $derived(showArchivedThreads ? archivedThreads : activeThreads);
   const antigravityGroups = $derived(store.antigravityUsage?.groups ?? []);
+
+  const cloudProvider = $derived(store.settings.cloud_computer_provider || 'none');
+  const cloudStatus = $derived(store.cloudComputerStatus);
+  const cloudLabel = $derived(cloudProvider === 'gcp_vm' ? 'GCP VM' : 'Home Mac');
+  const cloudState = $derived(cloudStatus?.state || 'asleep');
+  const cloudStateLabel = $derived(
+    cloudState === 'awake'
+      ? 'Awake'
+      : cloudState === 'unreachable'
+        ? 'Offline'
+        : cloudState === 'unconfigured'
+          ? 'Setup'
+          : 'Asleep'
+  );
+  const cloudMonthHours = $derived(cloudStatus?.usage?.month_hours ?? 0);
+  const cloudEstimatedCost = $derived(cloudStatus?.usage?.estimated_cost_usd ?? 0);
+  const cloudBudget = $derived(
+    cloudStatus?.usage?.budget_usd ?? store.settings.cloud_monthly_budget_usd ?? 40
+  );
+  const cloudBudgetPct = $derived(
+    cloudBudget > 0 ? Math.min(100, Math.max(0, (cloudEstimatedCost / cloudBudget) * 100)) : 0
+  );
+  const cloudBarColor = $derived(
+    cloudProvider === 'remote_host'
+      ? cloudState === 'awake'
+        ? '#3be08d'
+        : 'rgba(255,255,255,0.22)'
+      : cloudBudgetPct >= 85
+        ? '#f04d58'
+        : cloudBudgetPct >= 60
+          ? '#fbbf24'
+          : '#3be08d'
+  );
+
+  function openCloudComputerSettings() {
+    closeMenus();
+    store.settingsTab = 'computer';
+    store.settingsOpen = true;
+  }
 
   function clampMenuPos(rawX: number, rawY: number, menuW = 230, menuH = 340) {
     const maxW = typeof window !== 'undefined' ? window.innerWidth : 1200;
@@ -984,6 +1025,72 @@
         }}
       >
         Antigravity quota unavailable
+      </button>
+    {/if}
+
+    {#if cloudProvider !== 'none'}
+      <button
+        type="button"
+        class="ag-usage-card cloud-usage-card"
+        aria-label="{cloudLabel} computer status: {cloudStateLabel}. {cloudProvider === 'gcp_vm'
+          ? `${cloudMonthHours.toFixed(1)} hours, $${cloudEstimatedCost.toFixed(2)} of $${cloudBudget.toFixed(0)} monthly budget used.`
+          : 'Home Mac remote host, $0.'} Open Computer settings."
+        title="Open Cloud / Remote Computer settings"
+        onclick={openCloudComputerSettings}
+      >
+        <div class="ag-usage-head">
+          <span class="ag-usage-brand">
+            {#if cloudProvider === 'gcp_vm'}
+              <Cloud size={11} />
+            {:else}
+              <Laptop size={11} />
+            {/if}
+            <span>{cloudLabel}</span>
+          </span>
+          <span class="cloud-state-pill state-{cloudState}">
+            <span class="cloud-dot" aria-hidden="true"></span>
+            <span>{cloudStateLabel}</span>
+          </span>
+        </div>
+        <div class="cloud-metric-row">
+          {#if cloudProvider === 'gcp_vm'}
+            <span class="cloud-metric-text">
+              {cloudMonthHours.toFixed(1)}h · ${cloudEstimatedCost.toFixed(2)} / ${cloudBudget.toFixed(0)}
+            </span>
+          {:else}
+            <span class="cloud-metric-text">
+              Home Mac · $0{cloudMonthHours > 0 ? ` · ${cloudMonthHours.toFixed(1)}h` : ''}
+            </span>
+          {/if}
+        </div>
+        <div
+          class="cloud-progress-track"
+          role="progressbar"
+          aria-label={cloudProvider === 'gcp_vm' ? 'Monthly GCP VM credit used' : 'Home Mac status'}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(cloudProvider === 'gcp_vm' ? cloudBudgetPct : cloudState === 'awake' ? 100 : 0)}
+        >
+          <span
+            class="cloud-progress-fill"
+            style:width="{cloudProvider === 'gcp_vm' ? Math.max(cloudEstimatedCost > 0 ? 4 : 0, cloudBudgetPct) : cloudState === 'awake' ? 100 : 12}%"
+            style:background={cloudBarColor}
+          ></span>
+        </div>
+      </button>
+    {:else}
+      <button
+        type="button"
+        class="cloud-setup-pill"
+        aria-label="Set up Cloud or Remote Computer in Settings"
+        title="Configure Shared GCP VM or Home MacBook remote computer"
+        onclick={openCloudComputerSettings}
+      >
+        <span class="cloud-setup-left">
+          <Cloud size={11} />
+          <span>Cloud Computer</span>
+        </span>
+        <span class="cloud-setup-cta">Set up</span>
       </button>
     {/if}
   </div>
@@ -2425,6 +2532,9 @@
     border-top: 1px solid var(--border-sidebar);
     position: relative;
     z-index: 2;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
 
   .ag-usage-strip:empty {
@@ -2536,6 +2646,115 @@
 
   .ag-usage-muted.clickable:hover {
     color: var(--text-secondary);
+  }
+
+  .cloud-usage-card {
+    gap: 5px;
+    padding: 8px 11px;
+  }
+
+  .cloud-usage-card:focus-visible,
+  .cloud-setup-pill:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+  }
+
+  .cloud-state-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+
+  .cloud-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .cloud-state-pill.state-awake {
+    color: #3be08d;
+  }
+
+  .cloud-state-pill.state-awake .cloud-dot {
+    background: #3be08d;
+  }
+
+  .cloud-state-pill.state-unreachable {
+    color: #fbbf24;
+  }
+
+  .cloud-state-pill.state-unreachable .cloud-dot {
+    background: #fbbf24;
+  }
+
+  .cloud-metric-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+  }
+
+  .cloud-metric-text {
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .cloud-progress-track {
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    overflow: hidden;
+    display: flex;
+  }
+
+  .cloud-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.2s ease;
+  }
+
+  .cloud-setup-pill {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: 10px;
+    background: var(--glass-card-bg);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 11px;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+
+  .cloud-setup-pill:hover {
+    background: var(--glass-card-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
+  }
+
+  .cloud-setup-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 500;
+  }
+
+  .cloud-setup-cta {
+    font-size: 10.5px;
+    color: var(--accent-color);
+    font-weight: 500;
   }
 
   .pop-usage-wrap {

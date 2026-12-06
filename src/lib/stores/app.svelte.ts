@@ -10,6 +10,8 @@ import type {
   Attachment,
   Bot,
   BotMember,
+  CloudComputerStatusResponse,
+  CloudTestResponse,
   ComputerFileResponse,
   ComputerStateResponse,
   Connector,
@@ -176,6 +178,9 @@ export class AppStore {
   antigravityUsage = $state<AntigravityUsageResponse | null>(null);
   antigravityUsageLoading = $state(false);
   private lastAntigravityUsageFetchAt = 0;
+  cloudComputerStatus = $state<CloudComputerStatusResponse | null>(null);
+  cloudComputerLoading = $state(false);
+  cloudComputerBusy = $state(false);
   threadReplyTo = $state<ThreadMessage | null>(null);
   threadPendingAttachments = $state<Attachment[]>([]);
   summarizingThread = $state(false);
@@ -199,6 +204,15 @@ export class AppStore {
     antigravity_model: 'flash',
     antigravity_working_dir: '',
     antigravity_permission_mode: 'default',
+    cloud_computer_provider: 'none',
+    cloud_computer_url: '',
+    cloud_computer_token: '',
+    cloud_gcp_project: '',
+    cloud_gcp_zone: 'us-central1-a',
+    cloud_gcp_instance: 'clankers-cloud-vm',
+    cloud_gcp_machine_type: 'e2-standard-2',
+    cloud_auto_sleep_mins: 30,
+    cloud_monthly_budget_usd: 40,
     weekly_usage_pct: 0,
     messages_sent: 0
   });
@@ -1153,6 +1167,7 @@ export class AppStore {
       this.loadMacStatus().catch(() => {});
       this.loadProviderModels().catch(() => {});
       this.refreshAntigravityUsage(false).catch(() => {});
+      this.refreshCloudComputerStatus().catch(() => {});
       void this.refreshGlobalActivity();
 
       const savedUi = loadJsonStorage<PersistedUiState>(UI_STATE_STORAGE_KEY, {});
@@ -3761,6 +3776,65 @@ export class AppStore {
 
   async updateSettings(patch: Partial<AppSettings>) {
     this.settings = await api.patchSettings(patch);
+    const touchesCloud = Object.keys(patch).some((k) => k.startsWith('cloud_'));
+    if (touchesCloud) {
+      void this.refreshCloudComputerStatus();
+    }
+  }
+
+  async refreshCloudComputerStatus() {
+    this.cloudComputerLoading = true;
+    try {
+      this.cloudComputerStatus = await api.getCloudComputerStatus();
+      return this.cloudComputerStatus;
+    } catch {
+      return this.cloudComputerStatus;
+    } finally {
+      this.cloudComputerLoading = false;
+    }
+  }
+
+  async startCloudComputer() {
+    if (this.cloudComputerBusy) return this.cloudComputerStatus;
+    this.cloudComputerBusy = true;
+    try {
+      const status = await api.startCloudComputer();
+      this.cloudComputerStatus = status;
+      this.settings = await api.getSettings().catch(() => this.settings);
+      this.showToast(
+        status.state === 'awake'
+          ? 'Cloud computer awake'
+          : status.detail || 'Wake request sent'
+      );
+      return status;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to wake cloud computer');
+      throw e;
+    } finally {
+      this.cloudComputerBusy = false;
+    }
+  }
+
+  async stopCloudComputer() {
+    if (this.cloudComputerBusy) return this.cloudComputerStatus;
+    this.cloudComputerBusy = true;
+    try {
+      const status = await api.stopCloudComputer();
+      this.cloudComputerStatus = status;
+      this.showToast('Cloud computer stopped');
+      return status;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to stop cloud computer');
+      throw e;
+    } finally {
+      this.cloudComputerBusy = false;
+    }
+  }
+
+  async testCloudComputer(): Promise<CloudTestResponse> {
+    const res = await api.testCloudComputer();
+    void this.refreshCloudComputerStatus();
+    return res;
   }
 
   // ---- Bot Computer Sandbox ----

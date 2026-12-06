@@ -26,7 +26,6 @@ use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
 use std::fs;
-use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
@@ -34,7 +33,6 @@ use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
-const MAX_COMPUTER_FILE_BYTES: usize = 128 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -61,6 +59,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots/{id}/computer/exec", post(exec_bot_computer))
         .route("/api/bots/{id}/computer/logs/{log_id}/approve", post(approve_computer_log))
         .route("/api/bots/{id}/computer/logs/{log_id}/reject", post(reject_computer_log))
+        .route("/api/computer/cloud/status", get(get_cloud_computer_status))
+        .route("/api/computer/cloud/start", post(start_cloud_computer))
+        .route("/api/computer/cloud/stop", post(stop_cloud_computer))
+        .route("/api/computer/cloud/test", post(test_cloud_computer))
         .route("/api/bots/{id}/members", get(list_bot_members).post(create_bot_member))
         .route(
             "/api/bots/{id}/members/{member_id}",
@@ -1877,6 +1879,7 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
             model: None,
             working_dir: None,
             antigravity_model: None,
+            computer_target: "local".into(),
         };
         let prompt_msg = Message {
             id: "summarize-req".into(),
@@ -3179,7 +3182,7 @@ async fn get_bot_computer(State(state): State<AppState>, Path(id): Path<String>)
         Ok(s) => s,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    match computer::get_computer_state(&state.db, &bot, &settings) {
+    match computer::get_computer_state_async(&state.db, &bot, &settings).await {
         Ok(res) => Json(res).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
@@ -3204,67 +3207,10 @@ async fn get_bot_computer_file(
         Ok(s) => s,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    let working_dir = computer::resolve_working_dir(None, &bot, &settings);
-    let canonical_root = match fs::canonicalize(&working_dir) {
-        Ok(p) => p,
-        Err(e) => {
-            return err_resp(
-                StatusCode::BAD_REQUEST,
-                format!("Workspace directory is not accessible: {e}"),
-            )
-        }
-    };
-
-    let req_path = q.path.trim();
-    if req_path.is_empty() {
-        return err_resp(StatusCode::BAD_REQUEST, "Path is required".into());
+    match computer::read_computer_file_for_bot(&bot, &settings, &q.path).await {
+        Ok(res) => Json(res).into_response(),
+        Err((status, msg)) => err_resp(status, msg),
     }
-    let candidate = {
-        let p = PathBuf::from(req_path);
-        if p.is_absolute() {
-            p
-        } else {
-            canonical_root.join(p)
-        }
-    };
-    let canonical_target = match fs::canonicalize(&candidate) {
-        Ok(p) => p,
-        Err(_) => return err_resp(StatusCode::NOT_FOUND, "File not found".into()),
-    };
-    if !canonical_target.starts_with(&canonical_root) {
-        return err_resp(
-            StatusCode::FORBIDDEN,
-            "Access denied: path is outside bot workspace".into(),
-        );
-    }
-    let meta = match fs::metadata(&canonical_target) {
-        Ok(m) => m,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    if meta.is_dir() {
-        return err_resp(StatusCode::BAD_REQUEST, "Path is a directory".into());
-    }
-
-    let file = match fs::File::open(&canonical_target) {
-        Ok(f) => f,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let mut buf = Vec::new();
-    let mut limited = file.take((MAX_COMPUTER_FILE_BYTES + 1) as u64);
-    if let Err(e) = limited.read_to_end(&mut buf) {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    }
-    let truncated = buf.len() > MAX_COMPUTER_FILE_BYTES;
-    if truncated {
-        buf.truncate(MAX_COMPUTER_FILE_BYTES);
-    }
-    let content = String::from_utf8_lossy(&buf).into_owned();
-    Json(ComputerFileResponse {
-        path: canonical_target.to_string_lossy().to_string(),
-        content,
-        truncated,
-    })
-    .into_response()
 }
 
 async fn set_bot_computer_status(
@@ -3294,10 +3240,52 @@ async fn set_bot_computer_status(
         Ok(s) => s,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
-    match computer::get_computer_state(&state.db, &updated_bot, &settings) {
+    match computer::get_computer_state_async(&state.db, &updated_bot, &settings).await {
         Ok(res) => Json(res).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+async fn get_cloud_computer_status(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match computer::get_cloud_status(&state.db, &settings).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn start_cloud_computer(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match computer::start_cloud_computer(&state.db, &settings).await {
+        Ok(res) => Json(res).into_response(),
+        Err((status, msg)) => err_resp(status, msg),
+    }
+}
+
+async fn stop_cloud_computer(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match computer::stop_cloud_computer(&state.db, &settings).await {
+        Ok(res) => Json(res).into_response(),
+        Err((status, msg)) => err_resp(status, msg),
+    }
+}
+
+async fn test_cloud_computer(State(state): State<AppState>) -> Response {
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let res = computer::test_cloud_computer(&settings).await;
+    Json(res).into_response()
 }
 
 async fn exec_bot_computer(
@@ -3943,6 +3931,7 @@ async fn ask_pr_guide_question_route(
         model: None,
         working_dir: active_root,
         antigravity_model: None,
+        computer_target: "local".into(),
     };
 
     let prompt_msg = Message {

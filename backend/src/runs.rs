@@ -4227,6 +4227,7 @@ mod tests {
             model: None,
             working_dir: None,
             antigravity_model: None,
+            computer_target: "local".into(),
         };
 
         let all_bots = vec![
@@ -4335,6 +4336,7 @@ mod tests {
             model: None,
             working_dir: None,
             antigravity_model: None,
+            computer_target: "local".into(),
         };
 
         let chief = make_bot("bot-chief-of-staff", "Chief of Staff", "chief_of_staff");
