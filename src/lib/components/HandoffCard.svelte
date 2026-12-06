@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowRight, CheckCircle2, AlertTriangle, CornerUpLeft, MessageSquare } from 'lucide-svelte';
+  import { ChevronRight } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
 
   interface Props {
@@ -46,8 +46,7 @@
   const status = $derived(String(metadata?.status ?? 'completed').toLowerCase());
   const isInProgress = $derived(status === 'in_progress');
   const isCompleted = $derived(status === 'completed');
-  const isBlocked = $derived(status === 'blocked');
-  const isFailed = $derived(status === 'failed');
+  const isBlocked = $derived(status === 'blocked' || status === 'failed');
 
   const taskSummary = $derived(
     String(metadata?.task_summary ?? '').trim() || fallbackText.trim()
@@ -56,7 +55,7 @@
     String(metadata?.outcome_summary ?? '').trim()
   );
   const displaySummary = $derived(
-    !isInProgress && outcomeSummary ? outcomeSummary : taskSummary
+    (!isInProgress && outcomeSummary ? outcomeSummary : taskSummary).replace(/\s+/g, ' ').trim()
   );
 
   const sourceMessageId = $derived(
@@ -65,81 +64,65 @@
       : null
   );
 
-  const hasFooterActions = $derived(
+  const hasRightActions = $derived(
     Boolean((sourceMessageId && onJumpToSource) || onOpenSideThread)
   );
 </script>
 
-<div class="handoff-card" class:is-active={isInProgress}>
-  <div class="handoff-header">
-    <div class="trail">
-      <span class="bot-chip">
-        <BotAvatar shape={fromBotShape} color={fromBotColor} size={20} />
-        <span class="bot-name">{fromBotName}</span>
-      </span>
+<div class="handoff-card">
+  <div class="handoff-left">
+    <span
+      class="status-dot"
+      class:is-progress={isInProgress}
+      class:is-completed={isCompleted}
+      class:is-blocked={isBlocked}
+      aria-hidden="true"
+    ></span>
 
-      <span class="trail-arrow" aria-hidden="true">
-        <ArrowRight size={14} />
+    <span class="handoff-trail">
+      <span class="avatar-wrap" aria-hidden="true">
+        <BotAvatar shape={fromBotShape} color={fromBotColor} size={16} />
       </span>
+      <span class="bot-name">{fromBotName}</span>
+      <span class="trail-arrow" aria-hidden="true">→</span>
+      <span class="avatar-wrap" aria-hidden="true">
+        <BotAvatar
+          shape={toBotShape}
+          color={toBotColor}
+          size={16}
+          animate={isInProgress ? 'think' : 'none'}
+        />
+      </span>
+      <span class="bot-name">{toBotName}</span>
+    </span>
 
-      <span class="bot-chip">
-        <BotAvatar shape={toBotShape} color={toBotColor} size={20} />
-        <span class="bot-name">{toBotName}</span>
-      </span>
-    </div>
-
-    {#if isInProgress}
-      <span class="status-badge is-progress">
-        <span class="pulse-dot" aria-hidden="true"></span>
-        <span>Working…</span>
-      </span>
-    {:else if isCompleted}
-      <span class="status-badge is-completed">
-        <CheckCircle2 size={13} />
-        <span>Done</span>
-      </span>
-    {:else if isBlocked}
-      <span class="status-badge is-blocked">
-        <AlertTriangle size={12} />
-        <span>Needs input</span>
-      </span>
-    {:else if isFailed}
-      <span class="status-badge is-failed">
-        <AlertTriangle size={12} />
-        <span>Failed</span>
-      </span>
-    {:else}
-      <span class="status-badge is-neutral">
-        <span>{status}</span>
-      </span>
+    {#if displaySummary}
+      <span class="handoff-summary" title={displaySummary}>{displaySummary}</span>
     {/if}
   </div>
 
-  {#if displaySummary}
-    <p class="handoff-summary">{displaySummary}</p>
-  {/if}
-
-  {#if hasFooterActions}
-    <div class="handoff-footer">
+  {#if hasRightActions}
+    <div class="handoff-right">
       {#if sourceMessageId && onJumpToSource}
         <button
           type="button"
-          class="action-btn"
+          class="row-link"
+          aria-label="View source message for handoff from {fromBotName} to {toBotName}"
           onclick={() => onJumpToSource?.(sourceMessageId)}
         >
-          <CornerUpLeft size={12} />
-          <span>View source</span>
+          Source
         </button>
       {/if}
 
       {#if onOpenSideThread}
         <button
           type="button"
-          class="action-btn is-accent"
+          class="row-link"
+          aria-label="Open side thread for handoff from {fromBotName} to {toBotName}"
           onclick={() => onOpenSideThread?.()}
         >
-          <MessageSquare size={12} />
-          <span>Open side thread</span>
+          <span>Open</span>
+          <ChevronRight size={13} />
         </button>
       {/if}
     </div>
@@ -148,106 +131,51 @@
 
 <style>
   .handoff-card {
+    width: 100%;
     display: flex;
-    flex-direction: column;
-    gap: 9px;
-    padding: 11px 13px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
     border-radius: 12px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     color: var(--text-primary);
-    transition: border-color 0.15s ease, background-color 0.15s ease;
+    transition: border-color 0.14s ease, background-color 0.14s ease;
   }
 
-  .handoff-card.is-active {
-    border-color: rgba(245, 158, 11, 0.32);
+  .handoff-card:hover {
+    border-color: var(--border-medium);
+    background: var(--bg-surface-hover);
   }
 
-  .handoff-header {
+  .handoff-left {
+    min-width: 0;
+    flex: 1;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
+    gap: 8px;
   }
 
-  .trail {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    min-width: 0;
-    flex-wrap: wrap;
-  }
-
-  .bot-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .bot-name {
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--text-strong);
-    white-space: nowrap;
-  }
-
-  .trail-arrow {
-    display: inline-flex;
-    align-items: center;
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .status-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 2px 9px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-
-  .status-badge.is-progress {
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.32);
-  }
-
-  .status-badge.is-completed {
-    color: #22c55e;
-    background: rgba(34, 197, 94, 0.14);
-    border: 1px solid rgba(34, 197, 94, 0.3);
-  }
-
-  .status-badge.is-blocked {
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.32);
-  }
-
-  .status-badge.is-failed {
-    color: #ef4444;
-    background: rgba(239, 68, 68, 0.13);
-    border: 1px solid rgba(239, 68, 68, 0.32);
-  }
-
-  .status-badge.is-neutral {
-    color: var(--text-secondary);
-    background: var(--bg-composer);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .pulse-dot {
-    width: 7px;
-    height: 7px;
+  .status-dot {
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
-    background: #f59e0b;
+    background: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .status-dot.is-progress {
+    background: #3b82f6;
     animation: handoff-pulse 1.3s ease-in-out infinite;
+  }
+
+  .status-dot.is-completed {
+    background: var(--text-strong);
+  }
+
+  .status-dot.is-blocked {
+    background: #f59e0b;
   }
 
   @keyframes handoff-pulse {
@@ -258,59 +186,75 @@
     }
     50% {
       opacity: 0.4;
-      transform: scale(0.8);
+      transform: scale(0.82);
     }
   }
 
-  .handoff-summary {
-    margin: 0;
-    font-size: 13px;
-    line-height: 1.46;
-    color: var(--text-primary);
-  }
-
-  .handoff-footer {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
-    flex-wrap: wrap;
-  }
-
-  .action-btn {
+  .handoff-trail {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 5px 10px;
-    border-radius: 8px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-composer);
+    flex-shrink: 0;
+  }
+
+  .avatar-wrap {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .bot-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    white-space: nowrap;
+  }
+
+  .trail-arrow {
+    font-size: 12px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .handoff-summary {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .handoff-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  .row-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 0;
+    border: none;
+    background: transparent;
     color: var(--text-secondary);
     font-size: 12px;
     font-weight: 500;
+    white-space: nowrap;
     cursor: pointer;
-    transition:
-      background-color 0.14s ease,
-      border-color 0.14s ease,
-      color 0.14s ease;
+    transition: color 0.14s ease;
   }
 
-  .action-btn:hover {
-    background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
+  .row-link:hover {
     color: var(--text-strong);
   }
 
-  .action-btn.is-accent {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent-color);
-    font-weight: 600;
-  }
-
-  .action-btn.is-accent:hover {
-    border-color: var(--accent-color);
-    color: var(--accent-color);
+  .row-link:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+    border-radius: 4px;
   }
 </style>

@@ -2423,42 +2423,55 @@
           {/if}
 
           {#if isStreaming || workingBots.length > 0}
-            <div
-              class="live-typing-row"
-              class:is-multi={workingBots.length > 1}
-              role="status"
-              aria-live="polite"
-            >
-              {#if workingBots.length > 1}
-                <span class="ltr-multi-pill">
-                  <span class="working-dot" aria-hidden="true"></span>
-                  <span>{workingBots.length} agents working</span>
-                </span>
-                <div class="ltr-chips">
-                  {#each workingBots as wb (wb.id)}
-                    <div
-                      class="ltr-chip"
-                      title={wb.activity ? `${wb.name}: ${wb.activity}` : `${wb.name} is working`}
-                    >
-                      <BotAvatar shape={wb.shape} color={wb.color} size={18} animate="think" />
-                      <span class="ltr-chip-name">{wb.name}</span>
-                      <TypingDots size={4} color="#f59e0b" />
-                      {#if wb.activity}
-                        <span class="ltr-chip-activity">{wb.activity}</span>
-                      {/if}
+            <div class="system-card-row">
+              <div
+                class="live-typing-row"
+                role="status"
+                aria-live="polite"
+              >
+                <div class="ltr-left">
+                  <span class="ltr-status-dot" aria-hidden="true"></span>
+                  {#if workingBots.length > 1}
+                    <span class="ltr-names">{workingBots.length} agents working</span>
+                    <div class="ltr-bots">
+                      {#each workingBots as wb, i (wb.id)}
+                        {#if i > 0}
+                          <span class="ltr-sep" aria-hidden="true">·</span>
+                        {/if}
+                        <span
+                          class="ltr-bot-item"
+                          title={wb.activity ? `${wb.name}: ${wb.activity}` : `${wb.name} is working`}
+                        >
+                          <span class="ltr-avatar" aria-hidden="true">
+                            <BotAvatar shape={wb.shape} color={wb.color} size={16} animate="think" />
+                          </span>
+                          <span class="ltr-bot-name">{wb.name}</span>
+                          {#if wb.activity}
+                            <span class="ltr-bot-activity">{wb.activity}</span>
+                          {/if}
+                        </span>
+                      {/each}
                     </div>
-                  {/each}
+                  {:else if workingBots.length === 1}
+                    {@const wb = workingBots[0]}
+                    <span class="ltr-avatar" aria-hidden="true">
+                      <BotAvatar shape={wb.shape} color={wb.color} size={16} animate="think" />
+                    </span>
+                    <span class="ltr-names">{wb.name}</span>
+                    <span
+                      class="ltr-activity"
+                      title={wb.activity || `${wb.name} is working`}
+                    >{wb.activity || 'Working…'}</span>
+                  {:else}
+                    <span class="ltr-names">Thinking</span>
+                    <span class="ltr-activity">Preparing response…</span>
+                  {/if}
                 </div>
-              {:else if workingBots.length === 1}
-                {@const wb = workingBots[0]}
-                <BotAvatar shape={wb.shape} color={wb.color} size={20} animate="think" />
-                <span class="ltr-names">{wb.name}</span>
-                <TypingDots size={4.5} color="#f59e0b" />
-                <span class="ltr-activity">{wb.activity || 'working…'}</span>
-              {:else}
-                <TypingDots size={4.5} color="#f59e0b" />
-                <span class="ltr-activity">Thinking…</span>
-              {/if}
+
+                <span class="ltr-right" aria-hidden="true">
+                  <TypingDots size={3.5} color="var(--text-muted)" />
+                </span>
+              </div>
             </div>
           {/if}
         </div>
@@ -4531,73 +4544,74 @@
   }
 
   .live-typing-row {
-    display: inline-flex;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    font-size: 12.5px;
+    color: var(--text-primary);
+  }
+
+  .ltr-left {
+    min-width: 0;
+    flex: 1;
+    display: flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 14px;
-    margin-top: 4px;
-    width: fit-content;
-    max-width: 100%;
-    border-radius: 18px;
-    background: var(--bg-surface);
-    border: 1px solid rgba(255, 255, 255, 0.05);
-    font-size: 13px;
-    color: var(--text-secondary);
   }
 
-  .live-typing-row.is-multi {
-    flex-wrap: wrap;
-    gap: 8px 10px;
-    padding: 9px 12px;
-    border-color: rgba(245, 158, 11, 0.28);
+  .ltr-status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #3b82f6;
+    flex-shrink: 0;
+    animation: working-pulse 1.3s ease-in-out infinite;
   }
 
-  .ltr-multi-pill {
+  .ltr-avatar {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 650;
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.3);
-    white-space: nowrap;
     flex-shrink: 0;
   }
 
-  .ltr-chips {
+  .ltr-bots {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
     gap: 6px;
     min-width: 0;
     flex: 1;
+    overflow: hidden;
   }
 
-  .ltr-chip {
+  .ltr-bot-item {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 3px 8px 3px 6px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.035);
-    border: 1px solid var(--border-subtle);
-    max-width: 260px;
+    gap: 5px;
     min-width: 0;
+    flex-shrink: 1;
   }
 
-  .ltr-chip-name {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-strong);
+  .ltr-sep {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .ltr-bot-name {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-primary);
     white-space: nowrap;
     flex-shrink: 0;
   }
 
-  .ltr-chip-activity {
-    font-size: 11.5px;
+  .ltr-bot-activity {
+    font-size: 12.5px;
     color: var(--text-secondary);
     white-space: nowrap;
     overflow: hidden;
@@ -4606,17 +4620,28 @@
   }
 
   .ltr-names {
+    font-size: 12.5px;
     font-weight: 600;
     color: var(--text-strong);
     white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .ltr-activity {
+    font-size: 12.5px;
     color: var(--text-secondary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     min-width: 0;
+    flex: 1;
+  }
+
+  .ltr-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
   }
 
   .working-dot {
@@ -4978,37 +5003,43 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 9px 10px;
-    border-radius: 10px;
-    background: transparent;
-    border: none;
-    border-top: 1px solid var(--border-subtle);
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     color: var(--text-primary);
     cursor: pointer;
     text-align: left;
-    transition: background-color 0.14s ease;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
   }
 
   .blocker-callout:hover {
     background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+  }
+
+  .blocker-callout:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
   }
 
   .bc-left {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 8px;
     min-width: 0;
-    flex-wrap: wrap;
+    flex: 1;
   }
 
   .bc-badge {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 8px;
     font-size: 12.5px;
     font-weight: 600;
     color: var(--text-strong);
     white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .bc-preview {
@@ -5017,6 +5048,8 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    min-width: 0;
+    flex: 1;
   }
 
   .bc-cta {

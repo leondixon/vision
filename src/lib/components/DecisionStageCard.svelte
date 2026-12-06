@@ -1,12 +1,9 @@
 <script lang="ts">
   import {
-    Layers,
-    Cpu,
     Check,
     MessageSquare,
-    ArrowRight,
+    ChevronRight,
     ChevronDown,
-    ChevronUp,
     SlidersHorizontal,
     X
   } from 'lucide-svelte';
@@ -64,7 +61,9 @@
   const collapsedPreview = $derived.by(() => {
     if (openItems.length > 0) {
       const first = openItems[0].title;
-      return openItems.length > 1 ? `Next: ${first} (+${openItems.length - 1} more)` : `Next: ${first}`;
+      return openItems.length > 1
+        ? `Next: ${first} (+${openItems.length - 1} more)`
+        : `Next: ${first}`;
     }
     if (resolvedItems.length > 0) {
       return resolvedItems
@@ -125,221 +124,221 @@
 
 <div
   class="stage-decision-card"
-  class:is-product={isProduct}
-  class:is-technical={!isProduct}
-  class:is-collapsed={!expanded}
+  class:is-expanded={expanded}
   class:is-absorbing={recentlyAbsorbed}
 >
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="sdc-head" onclick={onToggleExpand}>
-    <div class="sdc-head-left">
-      <span class="sdc-badge" class:is-product={isProduct} class:is-technical={!isProduct}>
-        {#if isProduct}
-          <Layers size={11.5} />
-        {:else}
-          <Cpu size={11.5} />
-        {/if}
-        <span>{titleLabel}</span>
-      </span>
+  <button
+    type="button"
+    class="sdc-row-head"
+    aria-expanded={expanded}
+    aria-label={expanded
+      ? `Collapse ${titleLabel} (${countSummary})`
+      : `Expand ${titleLabel} (${countSummary})`}
+    onclick={onToggleExpand}
+  >
+    <span class="sdc-head-left">
+      <span
+        class="sdc-status-dot"
+        class:is-open={openItems.length > 0}
+        class:is-done={openItems.length === 0}
+        aria-hidden="true"
+      ></span>
 
-      <span class="sdc-count" class:is-done={openItems.length === 0}>
-        {#if openItems.length === 0}
-          <Check size={11} />
-        {/if}
-        <span>{countSummary}</span>
-      </span>
+      <span class="sdc-title">{titleLabel}</span>
+      <span class="sdc-count">· {countSummary}</span>
 
       {#if recentlyAbsorbed}
-        <span class="sdc-updated-pill">Updated</span>
+        <span class="sdc-updated-inline">· Updated</span>
       {/if}
-    </div>
 
-    <div class="sdc-head-right">
-      <button
-        type="button"
-        class="sdc-expand-btn"
-        aria-expanded={expanded}
-        onclick={(e) => {
-          e.stopPropagation();
-          onToggleExpand();
-        }}
-      >
+      {#if !expanded && collapsedPreview}
+        <span class="sdc-preview" title={collapsedPreview}>{collapsedPreview}</span>
+      {/if}
+    </span>
+
+    <span class="sdc-head-right">
+      <span class="sdc-cta">
         <span>{expanded ? 'Collapse' : 'Expand'}</span>
         {#if expanded}
-          <ChevronUp size={12} />
+          <ChevronDown size={13} />
         {:else}
-          <ChevronDown size={12} />
+          <ChevronRight size={13} />
         {/if}
-      </button>
-    </div>
-  </div>
+      </span>
+    </span>
+  </button>
 
-  {#if !expanded}
-    {#if collapsedPreview}
-      <div class="sdc-preview">{collapsedPreview}</div>
-    {/if}
-  {:else}
-    <div class="sdc-list">
-      {#each openItems as dec (dec.id)}
-        <div class="sdc-row is-open" class:is-highlighted={isHighlightedRow(dec)}>
-          <div class="sdc-row-main">
-            <div class="sdc-row-title-line">
-              <span
-                class="sdc-dot"
-                class:is-product={isProduct}
-                class:is-technical={!isProduct}
-                aria-hidden="true"
-              ></span>
-              <span class="sdc-row-title">{dec.title}</span>
-              {#if dec.refines_section}
-                <span class="sdc-sec-tag">{dec.refines_section}</span>
+  {#if expanded}
+    <div class="sdc-body">
+      <div class="sdc-list">
+        {#each openItems as dec (dec.id)}
+          <div class="sdc-row is-open" class:is-highlighted={isHighlightedRow(dec)}>
+            <div class="sdc-row-main">
+              <div class="sdc-row-title-line">
+                <span class="sdc-dot is-open" aria-hidden="true"></span>
+                <span class="sdc-row-title selectable">{dec.title}</span>
+                {#if dec.refines_section}
+                  <span class="sdc-sec-tag">· {dec.refines_section}</span>
+                {/if}
+              </div>
+              {#if dec.summary}
+                <p class="sdc-row-sub selectable">{dec.summary}</p>
               {/if}
             </div>
-            {#if dec.summary}
-              <p class="sdc-row-sub">{dec.summary}</p>
+
+            <div class="sdc-row-actions">
+              {#if resolvingId !== dec.id}
+                <button
+                  type="button"
+                  class="sdc-btn is-decide"
+                  onclick={() => {
+                    resolvingId = dec.id;
+                    resolutionDraft = '';
+                  }}
+                >
+                  <Check size={11} />
+                  <span>Decide</span>
+                </button>
+                <button
+                  type="button"
+                  class="sdc-action-link"
+                  onclick={() => onOpenDecision(dec)}
+                >
+                  <MessageSquare size={11.5} />
+                  <span>{dec.message_count > 0 ? `Discuss (${dec.message_count})` : 'Discuss'}</span>
+                  <ChevronRight size={12} />
+                </button>
+              {/if}
+            </div>
+
+            {#if resolvingId === dec.id}
+              <form class="sdc-resolve-form" onsubmit={(e) => submitResolve(dec.id, e)}>
+                <!-- svelte-ignore a11y_autofocus -->
+                <input
+                  type="text"
+                  class="sdc-resolve-input selectable"
+                  aria-label="Decision resolution"
+                  autofocus
+                  placeholder="Type decision or leave blank to approve…"
+                  bind:value={resolutionDraft}
+                  disabled={resolvingBusy}
+                  onkeydown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.stopPropagation();
+                      resolvingId = null;
+                    }
+                  }}
+                />
+                <button type="submit" class="sdc-confirm-btn" disabled={resolvingBusy}>
+                  <Check size={11.5} />
+                  <span>{resolvingBusy ? 'Saving…' : 'Confirm'}</span>
+                </button>
+                <button
+                  type="button"
+                  class="sdc-icon-cancel"
+                  aria-label="Cancel"
+                  disabled={resolvingBusy}
+                  onclick={() => (resolvingId = null)}
+                >
+                  <X size={12} />
+                </button>
+              </form>
             {/if}
           </div>
+        {/each}
 
-          <div class="sdc-row-actions">
-            {#if resolvingId !== dec.id}
+        {#each resolvedItems as dec (dec.id)}
+          {@const impact = impactLabel(dec)}
+          <div class="sdc-row is-resolved" class:is-highlighted={isHighlightedRow(dec)}>
+            <div class="sdc-row-main">
+              <div class="sdc-row-title-line">
+                <span class="sdc-check-icon" aria-hidden="true">
+                  <Check size={12} />
+                </span>
+                <span class="sdc-row-title selectable">{dec.title}</span>
+                {#if impact}
+                  <span class="sdc-impact-tag">· {impact}</span>
+                {/if}
+              </div>
+              {#if dec.resolution}
+                <p class="sdc-row-sub selectable">{dec.resolution}</p>
+              {/if}
+            </div>
+
+            <div class="sdc-row-actions">
               <button
                 type="button"
-                class="sdc-btn is-decide"
-                onclick={() => {
-                  resolvingId = dec.id;
-                  resolutionDraft = '';
-                }}
-              >
-                <Check size={11} />
-                <span>Decide</span>
-              </button>
-              <button
-                type="button"
-                class="sdc-btn"
+                class="sdc-action-link"
                 onclick={() => onOpenDecision(dec)}
               >
-                <MessageSquare size={11} />
-                <span>{dec.message_count > 0 ? `Discuss (${dec.message_count})` : 'Discuss'}</span>
-                <ArrowRight size={11} />
+                <span>View</span>
+                <ChevronRight size={12} />
               </button>
-            {/if}
+            </div>
           </div>
+        {/each}
+      </div>
 
-          {#if resolvingId === dec.id}
-            <form class="sdc-resolve-form" onsubmit={(e) => submitResolve(dec.id, e)}>
-              <!-- svelte-ignore a11y_autofocus -->
-              <input
-                type="text"
-                class="sdc-resolve-input selectable"
-                autofocus
-                placeholder="Type decision or leave blank to approve…"
-                bind:value={resolutionDraft}
-                disabled={resolvingBusy}
-                onkeydown={(e) => {
-                  if (e.key === 'Escape') {
-                    e.stopPropagation();
-                    resolvingId = null;
-                  }
-                }}
-              />
-              <button type="submit" class="sdc-confirm-btn" disabled={resolvingBusy}>
-                <Check size={11.5} />
-                <span>{resolvingBusy ? 'Saving…' : 'Confirm'}</span>
-              </button>
-              <button
-                type="button"
-                class="sdc-icon-cancel"
-                aria-label="Cancel"
-                disabled={resolvingBusy}
-                onclick={() => (resolvingId = null)}
-              >
-                <X size={12} />
-              </button>
-            </form>
+      {#if proposingOpen && onProposeRefinement}
+        <form class="sdc-propose-form" onsubmit={submitProposal}>
+          <input
+            type="text"
+            class="sdc-propose-input is-sec selectable"
+            aria-label="Decision section"
+            placeholder={isProduct ? 'Section (e.g. UX)' : 'Section (e.g. Storage)'}
+            bind:value={proposeSection}
+            disabled={proposingBusy}
+          />
+          <input
+            type="text"
+            class="sdc-propose-input is-delta selectable"
+            aria-label="Proposed change"
+            placeholder="Proposed change to {isProduct ? 'product' : 'technical'} decision…"
+            bind:value={proposeChange}
+            disabled={proposingBusy}
+          />
+          <button
+            type="submit"
+            class="sdc-confirm-btn"
+            disabled={proposingBusy || !proposeChange.trim()}
+          >
+            {proposingBusy ? 'Adding…' : 'Propose'}
+          </button>
+          <button
+            type="button"
+            class="sdc-icon-cancel"
+            aria-label="Cancel"
+            disabled={proposingBusy}
+            onclick={() => (proposingOpen = false)}
+          >
+            <X size={12} />
+          </button>
+        </form>
+      {/if}
+
+      {#if (onProposeRefinement && !proposingOpen) || onOpenAllDecisions}
+        <div class="sdc-footer">
+          {#if onProposeRefinement && !proposingOpen}
+            <button
+              type="button"
+              class="sdc-footer-link"
+              onclick={() => (proposingOpen = true)}
+            >
+              <SlidersHorizontal size={11.5} />
+              <span>Propose change</span>
+            </button>
+          {/if}
+          {#if onOpenAllDecisions}
+            <button
+              type="button"
+              class="sdc-footer-link is-right"
+              onclick={() => onOpenAllDecisions?.()}
+            >
+              <span>Manage in Decisions</span>
+              <ChevronRight size={13} />
+            </button>
           {/if}
         </div>
-      {/each}
-
-      {#each resolvedItems as dec (dec.id)}
-        {@const impact = impactLabel(dec)}
-        <div class="sdc-row is-resolved" class:is-highlighted={isHighlightedRow(dec)}>
-          <div class="sdc-row-main">
-            <div class="sdc-row-title-line">
-              <span class="sdc-check-icon" aria-hidden="true">
-                <Check size={12} />
-              </span>
-              <span class="sdc-row-title">{dec.title}</span>
-              {#if impact}
-                <span class="sdc-impact-tag">{impact}</span>
-              {/if}
-            </div>
-            {#if dec.resolution}
-              <p class="sdc-row-sub">{dec.resolution}</p>
-            {/if}
-          </div>
-
-          <div class="sdc-row-actions">
-            <button type="button" class="sdc-btn is-quiet" onclick={() => onOpenDecision(dec)}>
-              <span>View</span>
-              <ArrowRight size={11} />
-            </button>
-          </div>
-        </div>
-      {/each}
-    </div>
-
-    {#if proposingOpen && onProposeRefinement}
-      <form class="sdc-propose-form" onsubmit={submitProposal}>
-        <input
-          type="text"
-          class="sdc-propose-input is-sec selectable"
-          placeholder={isProduct ? 'Section (e.g. UX)' : 'Section (e.g. Storage)'}
-          bind:value={proposeSection}
-          disabled={proposingBusy}
-        />
-        <input
-          type="text"
-          class="sdc-propose-input is-delta selectable"
-          placeholder="Proposed change to {isProduct ? 'product' : 'technical'} decision…"
-          bind:value={proposeChange}
-          disabled={proposingBusy}
-        />
-        <button
-          type="submit"
-          class="sdc-confirm-btn"
-          disabled={proposingBusy || !proposeChange.trim()}
-        >
-          {proposingBusy ? 'Adding…' : 'Propose'}
-        </button>
-        <button
-          type="button"
-          class="sdc-icon-cancel"
-          aria-label="Cancel"
-          disabled={proposingBusy}
-          onclick={() => (proposingOpen = false)}
-        >
-          <X size={12} />
-        </button>
-      </form>
-    {/if}
-
-    <div class="sdc-footer">
-      {#if onProposeRefinement && !proposingOpen}
-        <button
-          type="button"
-          class="sdc-footer-btn"
-          onclick={() => (proposingOpen = true)}
-        >
-          <SlidersHorizontal size={11} />
-          <span>Propose change</span>
-        </button>
-      {/if}
-      {#if onOpenAllDecisions}
-        <button type="button" class="sdc-footer-link" onclick={() => onOpenAllDecisions?.()}>
-          <span>Manage in Decisions</span>
-          <ArrowRight size={11} />
-        </button>
       {/if}
     </div>
   {/if}
@@ -349,144 +348,139 @@
   .stage-decision-card {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 15px 18px;
-    border-radius: 18px;
+    border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     color: var(--text-primary);
-    transition: border-color 0.22s ease, box-shadow 0.25s ease;
+    overflow: hidden;
+    transition: border-color 0.16s ease, background-color 0.16s ease;
   }
 
-  .stage-decision-card.is-collapsed {
-    gap: 6px;
-    padding: 13px 18px;
-  }
-
-  .stage-decision-card.is-product {
-    background: linear-gradient(180deg, rgba(245, 158, 11, 0.09), var(--bg-surface) 38%);
-    border: 1px solid rgba(245, 158, 11, 0.28);
-  }
-
-  .stage-decision-card.is-technical {
-    background: linear-gradient(180deg, rgba(139, 92, 246, 0.1), var(--bg-surface) 38%);
-    border: 1px solid rgba(139, 92, 246, 0.28);
-  }
-
-  .stage-decision-card.is-absorbing.is-product {
-    animation: sdc-absorb-in 0.55s cubic-bezier(0.22, 1, 0.36, 1);
-    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.55), 0 8px 24px -12px rgba(245, 158, 11, 0.25);
-  }
-
-  .stage-decision-card.is-absorbing.is-technical {
-    animation: sdc-absorb-in 0.55s cubic-bezier(0.22, 1, 0.36, 1);
-    box-shadow: 0 0 0 1px rgba(139, 92, 246, 0.55), 0 8px 24px -12px rgba(139, 92, 246, 0.25);
+  .stage-decision-card.is-absorbing {
+    animation: sdc-absorb-in 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+    border-color: var(--border-medium);
   }
 
   @keyframes sdc-absorb-in {
     0% {
-      opacity: 0.6;
-      transform: translateY(8px) scale(0.985);
+      opacity: 0.65;
+      transform: translateY(6px);
     }
     100% {
       opacity: 1;
-      transform: translateY(0) scale(1);
+      transform: translateY(0);
     }
   }
 
-  .sdc-head {
+  .sdc-row-head {
+    width: 100%;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
+    gap: 12px;
+    padding: 10px 14px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    text-align: left;
     cursor: pointer;
+    transition: background-color 0.14s ease;
   }
 
-  .sdc-head-left,
-  .sdc-head-right {
+  .sdc-row-head:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .sdc-row-head:focus-visible,
+  .sdc-btn:focus-visible,
+  .sdc-action-link:focus-visible,
+  .sdc-confirm-btn:focus-visible,
+  .sdc-icon-cancel:focus-visible,
+  .sdc-footer-link:focus-visible,
+  .sdc-resolve-input:focus-visible,
+  .sdc-propose-input:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: -2px;
+  }
+
+  .sdc-head-left {
+    min-width: 0;
+    flex: 1;
     display: flex;
     align-items: center;
-    gap: 7px;
-    flex-wrap: wrap;
-    min-width: 0;
+    gap: 8px;
   }
 
-  .sdc-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 2px 9px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
+  .sdc-status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-strong);
+    flex-shrink: 0;
   }
 
-  .sdc-badge.is-product {
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.12);
-    border: 1px solid rgba(245, 158, 11, 0.28);
+  .sdc-status-dot.is-open {
+    background: #f59e0b;
   }
 
-  .sdc-badge.is-technical {
-    color: #a78bfa;
-    background: rgba(139, 92, 246, 0.14);
-    border: 1px solid rgba(139, 92, 246, 0.3);
+  .sdc-status-dot.is-done {
+    background: #22c55e;
   }
 
-  :global(:root[data-theme='light']) .sdc-badge.is-technical {
-    color: #6d28d9;
-  }
-
-  .sdc-count {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 11.5px;
-    color: var(--text-muted);
-  }
-
-  .sdc-count.is-done {
-    color: #22c55e;
-    font-weight: 500;
-  }
-
-  .sdc-updated-pill {
-    padding: 1.5px 7px;
-    border-radius: 999px;
-    font-size: 10.5px;
+  .sdc-title {
+    font-size: 12.5px;
     font-weight: 600;
     color: var(--text-strong);
-    background: var(--bg-composer);
-    border: 1px solid var(--border-medium);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
-  .sdc-expand-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    padding: 3px 9px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-composer);
+  .sdc-count,
+  .sdc-updated-inline {
+    font-size: 12px;
     color: var(--text-secondary);
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
-  }
-
-  .sdc-expand-btn:hover {
-    background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
-    color: var(--text-strong);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .sdc-preview {
     font-size: 12.5px;
-    line-height: 1.45;
     color: var(--text-secondary);
+    white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .sdc-head-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+
+  .sdc-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
     white-space: nowrap;
+    transition: color 0.14s ease;
+  }
+
+  .sdc-row-head:hover .sdc-cta {
+    color: var(--text-strong);
+  }
+
+  .sdc-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 4px 14px 12px;
+    border-top: 1px solid var(--border-subtle);
   }
 
   .sdc-list {
@@ -502,14 +496,18 @@
     flex-wrap: wrap;
     padding: 9px 0;
     border-top: 1px solid var(--border-subtle);
-    transition: background-color 0.2s ease;
+    transition: background-color 0.16s ease;
+  }
+
+  .sdc-row:first-child {
+    border-top: none;
   }
 
   .sdc-row.is-highlighted {
-    background: var(--accent-soft);
+    background: var(--bg-surface-hover);
     margin: 0 -8px;
     padding: 9px 8px;
-    border-radius: 10px;
+    border-radius: 8px;
   }
 
   .sdc-row-main {
@@ -523,7 +521,7 @@
   .sdc-row-title-line {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 7px;
     flex-wrap: wrap;
   }
 
@@ -532,14 +530,11 @@
     height: 6px;
     border-radius: 50%;
     flex-shrink: 0;
+    background: var(--text-muted);
   }
 
-  .sdc-dot.is-product {
+  .sdc-dot.is-open {
     background: #f59e0b;
-  }
-
-  .sdc-dot.is-technical {
-    background: #a78bfa;
   }
 
   .sdc-check-icon {
@@ -563,17 +558,12 @@
 
   .sdc-sec-tag,
   .sdc-impact-tag {
-    padding: 1px 6px;
-    border-radius: 999px;
-    font-size: 10px;
-    font-weight: 600;
-    color: var(--text-secondary);
-    background: var(--bg-composer);
-    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--text-muted);
   }
 
   .sdc-row-sub {
-    margin: 0 0 0 12px;
+    margin: 0 0 0 13px;
     font-size: 12px;
     line-height: 1.44;
     color: var(--text-secondary);
@@ -582,7 +572,7 @@
   .sdc-row-actions {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 10px;
     flex-shrink: 0;
   }
 
@@ -591,21 +581,15 @@
     align-items: center;
     gap: 4px;
     height: 26px;
-    padding: 0 9px;
-    border-radius: 999px;
+    padding: 0 10px;
+    border-radius: 8px;
     border: 1px solid var(--border-subtle);
-    background: var(--bg-composer);
+    background: transparent;
     color: var(--text-primary);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 500;
     cursor: pointer;
-    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-  }
-
-  .sdc-btn:hover {
-    background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
-    color: var(--text-strong);
+    transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
   }
 
   .sdc-btn.is-decide {
@@ -619,9 +603,22 @@
     opacity: 0.88;
   }
 
-  .sdc-btn.is-quiet {
+  .sdc-action-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 0;
+    border: none;
     background: transparent;
     color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: color 0.14s ease;
+  }
+
+  .sdc-action-link:hover {
+    color: var(--text-strong);
   }
 
   .sdc-resolve-form,
@@ -637,13 +634,12 @@
   .sdc-resolve-input,
   .sdc-propose-input {
     height: 30px;
-    padding: 0 11px;
-    border-radius: 999px;
+    padding: 0 10px;
+    border-radius: 8px;
     border: 1px solid var(--border-subtle);
-    background: var(--bg-composer);
+    background: var(--bg-chat);
     color: var(--text-primary);
     font-size: 12px;
-    outline: none;
   }
 
   .sdc-resolve-input {
@@ -669,13 +665,13 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 28px;
+    height: 30px;
     padding: 0 11px;
-    border-radius: 999px;
+    border-radius: 8px;
     border: none;
     background: var(--text-strong);
     color: var(--bg-chat);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
   }
@@ -691,11 +687,12 @@
     justify-content: center;
     width: 28px;
     height: 28px;
-    border-radius: 50%;
+    border-radius: 8px;
     border: 1px solid var(--border-subtle);
     background: transparent;
     color: var(--text-secondary);
     cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease;
   }
 
   .sdc-icon-cancel:hover {
@@ -707,46 +704,31 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
     padding-top: 8px;
     border-top: 1px solid var(--border-subtle);
     flex-wrap: wrap;
   }
 
-  .sdc-footer-btn,
   .sdc-footer-link {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-size: 11.5px;
-    cursor: pointer;
-  }
-
-  .sdc-footer-btn {
-    padding: 3px 9px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-composer);
-    color: var(--text-secondary);
-    font-weight: 500;
-  }
-
-  .sdc-footer-btn:hover {
-    background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
-    color: var(--text-strong);
-  }
-
-  .sdc-footer-link {
-    margin-left: auto;
     padding: 2px 0;
     border: none;
     background: transparent;
     color: var(--text-secondary);
+    font-size: 12px;
     font-weight: 500;
+    cursor: pointer;
+    transition: color 0.14s ease;
   }
 
   .sdc-footer-link:hover {
     color: var(--text-strong);
+  }
+
+  .sdc-footer-link.is-right {
+    margin-left: auto;
   }
 </style>
