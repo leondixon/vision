@@ -170,24 +170,51 @@ pub(crate) fn extract_snippet(content: &str, query: &str, max_chars: usize) -> S
     out
 }
 
-fn ensure_column(conn: &Connection, table: &str, col: &str, def: &str) -> Result<(), String> {
+fn ensure_columns(conn: &Connection, table: &str, cols_to_add: &[(&str, &str)]) -> Result<(), String> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({})", table))
         .map_err(|e| format!("pragma table_info({table}): {e}"))?;
-    let cols: Vec<String> = stmt
+    let existing: std::collections::HashSet<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))
         .map_err(|e| e.to_string())?
         .filter_map(|r| r.ok())
         .collect();
-    if !cols.iter().any(|c| c == col) {
-        conn.execute(
-            &format!("ALTER TABLE {} ADD COLUMN {} {}", table, col, def),
-            [],
-        )
-        .map_err(|e| format!("alter table {table} add {col}: {e}"))?;
+    for &(col, def) in cols_to_add {
+        if !existing.contains(col) {
+            conn.execute(
+                &format!("ALTER TABLE {} ADD COLUMN {} {}", table, col, def),
+                [],
+            )
+            .map_err(|e| format!("alter table {table} add {col}: {e}"))?;
+        }
     }
     Ok(())
 }
+
+#[inline]
+fn parse_json_vec<T: serde::de::DeserializeOwned>(raw: &str) -> Vec<T> {
+    if raw.is_empty() || raw == "[]" {
+        return Vec::new();
+    }
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+const THREAD_SELECT_PREFIX: &str = "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
+        t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
+        t.parent_thread_id, t.parent_message_id,
+        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id AND c.decision_id IS NULL) AS side_thread_count,
+        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count,
+        t.decision_id,
+        CASE WHEN t.parent_thread_id IS NULL
+             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id)
+             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id)
+        END AS decision_count,
+        CASE WHEN t.parent_thread_id IS NULL
+             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
+             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
+        END AS open_decision_count,
+        t.execution_mode, t.acp_working_dir, t.workflow_json
+ FROM threads t";
 
 pub fn compute_cloud_usage_summary(
     sessions: &[CloudUsageSession],
@@ -316,6 +343,10 @@ impl Database {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA temp_store = MEMORY;
+            PRAGMA cache_size = -16000;
+            PRAGMA mmap_size = 67108864;
             PRAGMA busy_timeout = 5000;
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS bots (
@@ -547,7 +578,6 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_artifacts_scope ON artifacts(scope_type, scope_id, pinned DESC, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_artifacts_message ON artifacts(message_id, created_at ASC);
-            CREATE INDEX IF NOT EXISTS idx_artifacts_preview_token ON artifacts(preview_token);
 
             CREATE TABLE IF NOT EXISTS agent_runs (
                 id TEXT PRIMARY KEY,
@@ -582,45 +612,64 @@ impl Database {
         )
         .map_err(|e| format!("init schema: {e}"))?;
 
-        ensure_column(&conn, "bots", "role", "TEXT NOT NULL DEFAULT 'specialist'")?;
-        ensure_column(&conn, "bots", "provider", "TEXT")?;
-        ensure_column(&conn, "bots", "model", "TEXT")?;
-        ensure_column(&conn, "bots", "working_dir", "TEXT")?;
-        ensure_column(&conn, "bots", "antigravity_model", "TEXT")?;
-        ensure_column(&conn, "bots", "computer_target", "TEXT NOT NULL DEFAULT 'local'")?;
-        ensure_column(&conn, "messages", "thread_ref_json", "TEXT")?;
-        ensure_column(&conn, "connectors", "credentials", "TEXT")?;
-        ensure_column(&conn, "threads", "parent_thread_id", "TEXT")?;
-        ensure_column(&conn, "threads", "parent_message_id", "TEXT")?;
-        ensure_column(&conn, "threads", "decision_id", "TEXT")?;
-        ensure_column(
+        ensure_columns(
+            &conn,
+            "bots",
+            &[
+                ("role", "TEXT NOT NULL DEFAULT 'specialist'"),
+                ("provider", "TEXT"),
+                ("model", "TEXT"),
+                ("working_dir", "TEXT"),
+                ("antigravity_model", "TEXT"),
+                ("computer_target", "TEXT NOT NULL DEFAULT 'local'"),
+            ],
+        )?;
+        ensure_columns(&conn, "messages", &[("thread_ref_json", "TEXT")])?;
+        ensure_columns(&conn, "connectors", &[("credentials", "TEXT")])?;
+        ensure_columns(
             &conn,
             "threads",
-            "execution_mode",
-            "TEXT NOT NULL DEFAULT 'orchestrated'",
+            &[
+                ("parent_thread_id", "TEXT"),
+                ("parent_message_id", "TEXT"),
+                ("decision_id", "TEXT"),
+                ("execution_mode", "TEXT NOT NULL DEFAULT 'orchestrated'"),
+                ("acp_working_dir", "TEXT"),
+                ("workflow_json", "TEXT"),
+            ],
         )?;
-        ensure_column(&conn, "threads", "acp_working_dir", "TEXT")?;
-        ensure_column(&conn, "threads", "workflow_json", "TEXT")?;
-        ensure_column(
+        ensure_columns(
             &conn,
             "thread_decisions",
-            "category",
-            "TEXT NOT NULL DEFAULT 'product'",
+            &[
+                ("category", "TEXT NOT NULL DEFAULT 'product'"),
+                ("refines_layer", "TEXT"),
+                ("refines_section", "TEXT"),
+                ("proposed_change", "TEXT"),
+            ],
         )?;
-        ensure_column(&conn, "thread_decisions", "refines_layer", "TEXT")?;
-        ensure_column(&conn, "thread_decisions", "refines_section", "TEXT")?;
-        ensure_column(&conn, "thread_decisions", "proposed_change", "TEXT")?;
         conn.execute_batch(
             "
+            CREATE INDEX IF NOT EXISTS idx_bots_updated_at ON bots(updated_at);
+            CREATE INDEX IF NOT EXISTS idx_threads_updated_at ON threads(updated_at);
+            CREATE INDEX IF NOT EXISTS idx_threads_pinned_last_msg ON threads(pinned DESC, last_message_at DESC);
             CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id, last_message_at DESC);
             CREATE INDEX IF NOT EXISTS idx_threads_parent_msg ON threads(parent_message_id);
             CREATE INDEX IF NOT EXISTS idx_threads_decision ON threads(decision_id);
+            CREATE INDEX IF NOT EXISTS idx_thread_messages_meta_created ON thread_messages(created_at DESC) WHERE metadata_json IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_thread_participants_bot ON thread_participants(bot_id);
+            CREATE INDEX IF NOT EXISTS idx_thread_decisions_sub_thread ON thread_decisions(sub_thread_id);
+            CREATE INDEX IF NOT EXISTS idx_routines_bot ON routines(bot_id);
+            CREATE INDEX IF NOT EXISTS idx_routines_enabled ON routines(enabled);
+            CREATE INDEX IF NOT EXISTS idx_skills_bot_enabled ON skills(bot_id, enabled);
+            CREATE INDEX IF NOT EXISTS idx_connectors_bot ON connectors(bot_id);
+            CREATE INDEX IF NOT EXISTS idx_vault_entries_bot ON vault_entries(bot_id);
             ",
         )
-        .map_err(|e| format!("create side thread indexes: {e}"))?;
+        .map_err(|e| format!("create indexes: {e}"))?;
         conn.execute_batch(BOT_LESSONS_SCHEMA_SQL)
             .map_err(|e| format!("init bot_lessons schema: {e}"))?;
-        ensure_column(&conn, "bot_lessons", "project_id", "TEXT")?;
+        ensure_columns(&conn, "bot_lessons", &[("project_id", "TEXT")])?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_bot_lessons_project ON bot_lessons(project_id, enabled, updated_at DESC);",
         )
@@ -1568,7 +1617,7 @@ impl Database {
              WHERE hidden = 0
              ORDER BY pinned DESC, last_message_at DESC"
         };
-        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
 
         let rows = stmt
             .query_map([], Self::row_to_bot)
@@ -1583,17 +1632,18 @@ impl Database {
 
     pub fn get_bot(&self, id: &str) -> Result<Option<Bot>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.query_row(
-            "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
-                    section, hidden, unread_count, voice, voice_speed, language, computer_status,
-                    last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, antigravity_model, computer_target
-             FROM bots WHERE id = ?1",
-            params![id],
-            Self::row_to_bot,
-        )
-        .optional()
-        .map_err(|e| e.to_string())
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
+                        section, hidden, unread_count, voice, voice_speed, language, computer_status,
+                        last_message_preview, last_message_at, created_at, updated_at,
+                        role, provider, model, working_dir, antigravity_model, computer_target
+                 FROM bots WHERE id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.query_row(params![id], Self::row_to_bot)
+            .optional()
+            .map_err(|e| e.to_string())
     }
 
     pub fn create_bot(&self, req: CreateBotReq) -> Result<Bot, String> {
@@ -1734,9 +1784,9 @@ impl Database {
             role: r.get(2)?,
             content: r.get(3)?,
             reply_to_id: r.get(4)?,
-            attachments: serde_json::from_str(&att_str).unwrap_or_default(),
+            attachments: parse_json_vec(&att_str),
             card: card_str.and_then(|s| serde_json::from_str(&s).ok()),
-            reactions: serde_json::from_str(&react_str).unwrap_or_default(),
+            reactions: parse_json_vec(&react_str),
             request_id: r.get(8)?,
             created_at: r.get(9)?,
             thread_ref: tref_str.and_then(|s| serde_json::from_str(&s).ok()),
@@ -1755,54 +1805,25 @@ impl Database {
         offset: Option<usize>,
     ) -> Result<Vec<Message>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        if let Some(lim) = limit {
-            let off = offset.unwrap_or(0) as i64;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, bot_id, role, content, reply_to_id, attachments_json, card_json, reactions_json, request_id, created_at, thread_ref_json
-                     FROM messages WHERE bot_id = ?1 ORDER BY created_at ASC, rowid ASC LIMIT ?2 OFFSET ?3",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![bot_id, lim as i64, off], Self::row_to_message)
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                out.push(row.map_err(|e| e.to_string())?);
-            }
-        } else if let Some(off) = offset {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, bot_id, role, content, reply_to_id, attachments_json, card_json, reactions_json, request_id, created_at, thread_ref_json
-                     FROM messages WHERE bot_id = ?1 ORDER BY created_at ASC, rowid ASC LIMIT -1 OFFSET ?2",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![bot_id, off as i64], Self::row_to_message)
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                out.push(row.map_err(|e| e.to_string())?);
-            }
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, bot_id, role, content, reply_to_id, attachments_json, card_json, reactions_json, request_id, created_at, thread_ref_json
-                     FROM messages WHERE bot_id = ?1 ORDER BY created_at ASC, rowid ASC",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![bot_id], Self::row_to_message)
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                out.push(row.map_err(|e| e.to_string())?);
-            }
-        }
+        let lim = limit.map(|l| l as i64).unwrap_or(-1);
+        let off = offset.unwrap_or(0) as i64;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, bot_id, role, content, reply_to_id, attachments_json, card_json, reactions_json, request_id, created_at, thread_ref_json
+                 FROM messages WHERE bot_id = ?1 ORDER BY created_at ASC, rowid ASC LIMIT ?2 OFFSET ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut out: Vec<Message> = stmt
+            .query_map(params![bot_id, lim, off], Self::row_to_message)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
         if !out.is_empty() {
             let ids: Vec<String> = out.iter().map(|m| m.id.clone()).collect();
-            let art_map = Self::load_artifacts_by_message_ids_conn(&conn, &ids)?;
+            let mut art_map = Self::load_artifacts_by_message_ids_conn(&conn, &ids)?;
             for msg in &mut out {
-                if let Some(arts) = art_map.get(&msg.id) {
-                    msg.artifacts = arts.clone();
+                if let Some(arts) = art_map.remove(&msg.id) {
+                    msg.artifacts = arts;
                 }
             }
         }
@@ -1811,19 +1832,20 @@ impl Database {
 
     pub fn get_message(&self, id: &str) -> Result<Option<Message>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut msg = conn
-            .query_row(
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT id, bot_id, role, content, reply_to_id, attachments_json, card_json, reactions_json, request_id, created_at, thread_ref_json
                  FROM messages WHERE id = ?1",
-                params![id],
-                Self::row_to_message,
             )
+            .map_err(|e| e.to_string())?;
+        let mut msg = stmt
+            .query_row(params![id], Self::row_to_message)
             .optional()
             .map_err(|e| e.to_string())?;
         if let Some(ref mut m) = msg {
-            let art_map = Self::load_artifacts_by_message_ids_conn(&conn, &[m.id.clone()])?;
-            if let Some(arts) = art_map.get(&m.id) {
-                m.artifacts = arts.clone();
+            let mut art_map = Self::load_artifacts_by_message_ids_conn(&conn, &[m.id.clone()])?;
+            if let Some(arts) = art_map.remove(&m.id) {
+                m.artifacts = arts;
             }
         }
         Ok(msg)
@@ -2999,6 +3021,102 @@ impl Database {
         })
     }
 
+    fn hydrate_threads_conn(conn: &Connection, threads: &mut [Thread]) -> Result<(), String> {
+        if threads.is_empty() {
+            return Ok(());
+        }
+        if threads.len() == 1 {
+            threads[0].participants = Self::list_thread_participants_conn(conn, &threads[0].id)?;
+            threads[0].projects = Self::list_thread_projects_conn(conn, &threads[0].id)?;
+            return Ok(());
+        }
+        let wanted: std::collections::HashSet<&str> =
+            threads.iter().map(|t| t.id.as_str()).collect();
+
+        let mut p_map: std::collections::HashMap<String, Vec<ThreadParticipant>> =
+            std::collections::HashMap::with_capacity(threads.len());
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT tp.thread_id, tp.bot_id, b.name, b.shape, b.color, b.role, b.provider, tp.is_lead, tp.joined_at
+                     FROM thread_participants tp
+                     JOIN bots b ON b.id = tp.bot_id
+                     ORDER BY tp.is_lead DESC, tp.joined_at ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        ThreadParticipant {
+                            bot_id: r.get(1)?,
+                            name: r.get(2)?,
+                            shape: r.get(3)?,
+                            color: r.get(4)?,
+                            role: r
+                                .get::<_, Option<String>>(5)?
+                                .unwrap_or_else(|| "specialist".to_string()),
+                            provider: r.get(6)?,
+                            is_lead: r.get::<_, i64>(7)? != 0,
+                            joined_at: r.get(8)?,
+                        },
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (tid, part) = r.map_err(|e| e.to_string())?;
+                if wanted.contains(tid.as_str()) {
+                    p_map.entry(tid).or_default().push(part);
+                }
+            }
+        }
+
+        let mut proj_map: std::collections::HashMap<String, Vec<Project>> =
+            std::collections::HashMap::with_capacity(threads.len());
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT tp.thread_id, p.id, p.name, p.description, p.path, p.color, p.created_at, p.updated_at
+                     FROM thread_projects tp
+                     INNER JOIN projects p ON p.id = tp.project_id
+                     ORDER BY tp.added_at ASC, p.name ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        Project {
+                            id: r.get(1)?,
+                            name: r.get(2)?,
+                            description: r.get(3)?,
+                            path: r.get(4)?,
+                            color: r.get(5)?,
+                            created_at: r.get(6)?,
+                            updated_at: r.get(7)?,
+                        },
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (tid, proj) = r.map_err(|e| e.to_string())?;
+                if wanted.contains(tid.as_str()) {
+                    proj_map.entry(tid).or_default().push(proj);
+                }
+            }
+        }
+
+        for t in threads.iter_mut() {
+            if let Some(parts) = p_map.remove(&t.id) {
+                t.participants = parts;
+            }
+            if let Some(projs) = proj_map.remove(&t.id) {
+                t.projects = projs;
+            }
+        }
+        Ok(())
+    }
+
     pub fn list_threads(&self) -> Result<Vec<Thread>, String> {
         self.list_threads_filtered(false)
     }
@@ -3006,90 +3124,34 @@ impl Database {
     pub fn list_threads_filtered(&self, include_side_threads: bool) -> Result<Vec<Thread>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let sql = if include_side_threads {
-            "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
-                    t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
-                    t.parent_thread_id, t.parent_message_id,
-                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id AND c.decision_id IS NULL) AS side_thread_count,
-                    (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count,
-                    t.decision_id,
-                    CASE WHEN t.parent_thread_id IS NULL
-                         THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id)
-                         ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id)
-                    END AS decision_count,
-                    CASE WHEN t.parent_thread_id IS NULL
-                         THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
-                         ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
-                    END AS open_decision_count,
-                    t.execution_mode, t.acp_working_dir, t.workflow_json
-             FROM threads t
-             ORDER BY t.pinned DESC, t.last_message_at DESC"
+            format!("{THREAD_SELECT_PREFIX} ORDER BY t.pinned DESC, t.last_message_at DESC")
         } else {
-            "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
-                    t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
-                    t.parent_thread_id, t.parent_message_id,
-                    (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id AND c.decision_id IS NULL) AS side_thread_count,
-                    (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count,
-                    t.decision_id,
-                    CASE WHEN t.parent_thread_id IS NULL
-                         THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id)
-                         ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id)
-                    END AS decision_count,
-                    CASE WHEN t.parent_thread_id IS NULL
-                         THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
-                         ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
-                    END AS open_decision_count,
-                    t.execution_mode, t.acp_working_dir, t.workflow_json
-             FROM threads t
-             WHERE t.parent_thread_id IS NULL
-             ORDER BY t.pinned DESC, t.last_message_at DESC"
+            format!(
+                "{THREAD_SELECT_PREFIX} WHERE t.parent_thread_id IS NULL ORDER BY t.pinned DESC, t.last_message_at DESC"
+            )
         };
-        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-
-        let raw: Vec<Thread> = stmt
+        let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
+        let mut out: Vec<Thread> = stmt
             .query_map([], Self::row_to_thread)
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-
-        let mut out = Vec::with_capacity(raw.len());
-        for mut t in raw {
-            t.participants = Self::list_thread_participants_conn(&conn, &t.id)?;
-            t.projects = Self::list_thread_projects_conn(&conn, &t.id)?;
-            out.push(t);
-        }
+        Self::hydrate_threads_conn(&conn, &mut out)?;
         Ok(out)
     }
 
     pub fn get_thread(&self, id: &str) -> Result<Option<Thread>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let found: Option<Thread> = conn
-            .query_row(
-                "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
-                        t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
-                        t.parent_thread_id, t.parent_message_id,
-                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id AND c.decision_id IS NULL) AS side_thread_count,
-                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count,
-                        t.decision_id,
-                        CASE WHEN t.parent_thread_id IS NULL
-                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id)
-                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id)
-                        END AS decision_count,
-                        CASE WHEN t.parent_thread_id IS NULL
-                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
-                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
-                        END AS open_decision_count,
-                        t.execution_mode, t.acp_working_dir, t.workflow_json
-                 FROM threads t WHERE t.id = ?1",
-                params![id],
-                Self::row_to_thread,
-            )
+        let sql = format!("{THREAD_SELECT_PREFIX} WHERE t.id = ?1");
+        let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
+        let found: Option<Thread> = stmt
+            .query_row(params![id], Self::row_to_thread)
             .optional()
             .map_err(|e| e.to_string())?;
-
         match found {
             Some(mut t) => {
                 t.participants = Self::list_thread_participants_conn(&conn, &t.id)?;
-            t.projects = Self::list_thread_projects_conn(&conn, &t.id)?;
+                t.projects = Self::list_thread_projects_conn(&conn, &t.id)?;
                 Ok(Some(t))
             }
             None => Ok(None),
@@ -3098,41 +3160,16 @@ impl Database {
 
     pub fn list_side_threads(&self, parent_thread_id: &str) -> Result<Vec<Thread>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
-                        t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
-                        t.parent_thread_id, t.parent_message_id,
-                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id AND c.decision_id IS NULL) AS side_thread_count,
-                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count,
-                        t.decision_id,
-                        CASE WHEN t.parent_thread_id IS NULL
-                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id)
-                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id)
-                        END AS decision_count,
-                        CASE WHEN t.parent_thread_id IS NULL
-                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
-                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
-                        END AS open_decision_count,
-                        t.execution_mode, t.acp_working_dir, t.workflow_json
-                 FROM threads t
-                 WHERE t.parent_thread_id = ?1 AND t.decision_id IS NULL
-                 ORDER BY t.last_message_at DESC",
-            )
-            .map_err(|e| e.to_string())?;
-
-        let raw: Vec<Thread> = stmt
+        let sql = format!(
+            "{THREAD_SELECT_PREFIX} WHERE t.parent_thread_id = ?1 AND t.decision_id IS NULL ORDER BY t.last_message_at DESC"
+        );
+        let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
+        let mut out: Vec<Thread> = stmt
             .query_map(params![parent_thread_id], Self::row_to_thread)
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-
-        let mut out = Vec::with_capacity(raw.len());
-        for mut t in raw {
-            t.participants = Self::list_thread_participants_conn(&conn, &t.id)?;
-            t.projects = Self::list_thread_projects_conn(&conn, &t.id)?;
-            out.push(t);
-        }
+        Self::hydrate_threads_conn(&conn, &mut out)?;
         Ok(out)
     }
 
@@ -3142,37 +3179,18 @@ impl Database {
         parent_message_id: &str,
     ) -> Result<Option<Thread>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let found: Option<Thread> = conn
-            .query_row(
-                "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
-                        t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
-                        t.parent_thread_id, t.parent_message_id,
-                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id AND c.decision_id IS NULL) AS side_thread_count,
-                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count,
-                        t.decision_id,
-                        CASE WHEN t.parent_thread_id IS NULL
-                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id)
-                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id)
-                        END AS decision_count,
-                        CASE WHEN t.parent_thread_id IS NULL
-                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
-                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
-                        END AS open_decision_count,
-                        t.execution_mode, t.acp_working_dir, t.workflow_json
-                 FROM threads t
-                 WHERE t.parent_thread_id = ?1 AND t.parent_message_id = ?2 AND t.decision_id IS NULL
-                 ORDER BY t.created_at ASC
-                 LIMIT 1",
-                params![parent_thread_id, parent_message_id],
-                Self::row_to_thread,
-            )
+        let sql = format!(
+            "{THREAD_SELECT_PREFIX} WHERE t.parent_thread_id = ?1 AND t.parent_message_id = ?2 AND t.decision_id IS NULL ORDER BY t.created_at ASC LIMIT 1"
+        );
+        let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
+        let found: Option<Thread> = stmt
+            .query_row(params![parent_thread_id, parent_message_id], Self::row_to_thread)
             .optional()
             .map_err(|e| e.to_string())?;
-
         match found {
             Some(mut t) => {
                 t.participants = Self::list_thread_participants_conn(&conn, &t.id)?;
-            t.projects = Self::list_thread_projects_conn(&conn, &t.id)?;
+                t.projects = Self::list_thread_projects_conn(&conn, &t.id)?;
                 Ok(Some(t))
             }
             None => Ok(None),
@@ -3729,9 +3747,9 @@ impl Database {
             sender_provider: r.get(7)?,
             content: r.get(8)?,
             reply_to_id: r.get(9)?,
-            mentions: serde_json::from_str(&mentions_str).unwrap_or_default(),
-            attachments: serde_json::from_str(&att_str).unwrap_or_default(),
-            reactions: serde_json::from_str(&react_str).unwrap_or_default(),
+            mentions: parse_json_vec(&mentions_str),
+            attachments: parse_json_vec(&att_str),
+            reactions: parse_json_vec(&react_str),
             metadata: meta_str.and_then(|s| serde_json::from_str(&s).ok()),
             request_id: r.get(14)?,
             created_at: r.get(15)?,
@@ -3754,63 +3772,27 @@ impl Database {
         offset: Option<usize>,
     ) -> Result<Vec<ThreadMessage>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut out = Vec::new();
-        if let Some(lim) = limit {
-            let off = offset.unwrap_or(0) as i64;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider,
-                            content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at
-                     FROM thread_messages
-                     WHERE thread_id = ?1
-                     ORDER BY created_at ASC, rowid ASC
-                     LIMIT ?2 OFFSET ?3",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![thread_id, lim as i64, off], Self::row_to_thread_message)
-                .map_err(|e| e.to_string())?;
-            for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
-            }
-        } else if let Some(off) = offset {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider,
-                            content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at
-                     FROM thread_messages
-                     WHERE thread_id = ?1
-                     ORDER BY created_at ASC, rowid ASC
-                     LIMIT -1 OFFSET ?2",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![thread_id, off as i64], Self::row_to_thread_message)
-                .map_err(|e| e.to_string())?;
-            for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
-            }
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider,
-                            content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at
-                     FROM thread_messages
-                     WHERE thread_id = ?1
-                     ORDER BY created_at ASC, rowid ASC",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![thread_id], Self::row_to_thread_message)
-                .map_err(|e| e.to_string())?;
-            for r in rows {
-                out.push(r.map_err(|e| e.to_string())?);
-            }
-        }
+        let lim = limit.map(|l| l as i64).unwrap_or(-1);
+        let off = offset.unwrap_or(0) as i64;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, thread_id, sender_type, sender_bot_id, sender_name, sender_shape, sender_color, sender_provider,
+                        content, reply_to_id, mentions_json, attachments_json, reactions_json, metadata_json, request_id, created_at
+                 FROM thread_messages
+                 WHERE thread_id = ?1
+                 ORDER BY created_at ASC, rowid ASC
+                 LIMIT ?2 OFFSET ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut out: Vec<ThreadMessage> = stmt
+            .query_map(params![thread_id, lim, off], Self::row_to_thread_message)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
 
         if !out.is_empty() {
             let mut side_stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT t.parent_message_id, t.id,
                             (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS reply_count
                      FROM threads t
@@ -3840,47 +3822,76 @@ impl Database {
                 }
             }
 
-            // Hydrate decision_count and open_decision_count on each ThreadMessage
+            // Hydrate decision_count and open_decision_count in O(M + D)
             let mut dec_stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT id, source_message_id, side_thread_id, status
                      FROM thread_decisions
                      WHERE thread_id = ?1 OR side_thread_id = ?1",
                 )
                 .map_err(|e| e.to_string())?;
-            let dec_rows: Vec<(String, Option<String>, Option<String>, String)> = dec_stmt
+            let mut by_source: std::collections::HashMap<String, Vec<(usize, bool)>> =
+                std::collections::HashMap::new();
+            let mut by_side: std::collections::HashMap<String, Vec<(usize, bool)>> =
+                std::collections::HashMap::new();
+            let mut dec_idx = 0usize;
+            let dec_rows = dec_stmt
                 .query_map(params![thread_id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok((
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
                 })
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
+            for r in dec_rows {
+                let (src_mid, side_tid, status) = r.map_err(|e| e.to_string())?;
+                let is_open = status == "open";
+                if let Some(m) = src_mid {
+                    by_source.entry(m).or_default().push((dec_idx, is_open));
+                }
+                if let Some(s) = side_tid {
+                    by_side.entry(s).or_default().push((dec_idx, is_open));
+                }
+                dec_idx += 1;
+            }
 
-            if !dec_rows.is_empty() {
+            if dec_idx > 0 {
+                let mut seen: Vec<usize> = Vec::new();
                 for msg in &mut out {
-                    let mut total = 0i64;
-                    let mut open = 0i64;
-                    for (_did, src_mid, side_tid, status) in &dec_rows {
-                        let matches_source = src_mid.as_deref() == Some(msg.id.as_str());
-                        let matches_side = msg.side_thread_id.is_some()
-                            && side_tid.as_deref() == msg.side_thread_id.as_deref();
-                        if matches_source || matches_side {
-                            total += 1;
-                            if status == "open" {
-                                open += 1;
+                    let src_list = by_source.get(&msg.id);
+                    let side_list = msg.side_thread_id.as_deref().and_then(|s| by_side.get(s));
+                    match (src_list, side_list) {
+                        (None, None) => {}
+                        (Some(list), None) | (None, Some(list)) => {
+                            msg.decision_count = list.len() as i64;
+                            msg.open_decision_count = list.iter().filter(|(_, o)| *o).count() as i64;
+                        }
+                        (Some(s1), Some(s2)) => {
+                            seen.clear();
+                            let mut total = 0i64;
+                            let mut open = 0i64;
+                            for &(idx, is_open) in s1.iter().chain(s2.iter()) {
+                                if !seen.contains(&idx) {
+                                    seen.push(idx);
+                                    total += 1;
+                                    if is_open {
+                                        open += 1;
+                                    }
+                                }
                             }
+                            msg.decision_count = total;
+                            msg.open_decision_count = open;
                         }
                     }
-                    msg.decision_count = total;
-                    msg.open_decision_count = open;
                 }
             }
 
             let ids: Vec<String> = out.iter().map(|m| m.id.clone()).collect();
-            let art_map = Self::load_artifacts_by_message_ids_conn(&conn, &ids)?;
+            let mut art_map = Self::load_artifacts_by_message_ids_conn(&conn, &ids)?;
             for msg in &mut out {
-                if let Some(arts) = art_map.get(&msg.id) {
-                    msg.artifacts = arts.clone();
+                if let Some(arts) = art_map.remove(&msg.id) {
+                    msg.artifacts = arts;
                 }
             }
         }
@@ -4275,7 +4286,7 @@ impl Database {
             )
         };
 
-        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![param_val], Self::row_to_decision)
             .map_err(|e| e.to_string())?;
@@ -4404,145 +4415,13 @@ impl Database {
             .ok_or_else(|| "Decision not found after creation".to_string())
     }
 
-    pub fn ensure_decisions_for_message(
-        &self,
-        thread_id: &str,
-        source_message_id: &str,
-        content: &str,
-        side_thread_id: Option<&str>,
-    ) -> Result<Vec<ThreadDecision>, String> {
-        let extracted = orchestrator::extract_decisions_from_markdown(content);
-        if extracted.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let thread = self
-            .get_thread(thread_id)?
-            .ok_or_else(|| "Thread not found".to_string())?;
-
-        // Do not auto-extract nested decisions inside a decision sub-chat
-        if thread.decision_id.is_some() {
-            return Ok(Vec::new());
-        }
-
-        let (root_thread_id, effective_side_id) =
-            if let Some(ref parent_id) = thread.parent_thread_id {
-                let side_id = side_thread_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .or_else(|| Some(thread.id.clone()));
-                (parent_id.clone(), side_id)
-            } else {
-                let side_id = side_thread_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                (thread.id.clone(), side_id)
-            };
-
-        let mut ensured_ids: Vec<String> = Vec::new();
-        let now = Utc::now().to_rfc3339();
-
-        {
-            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-            let tx = conn.transaction().map_err(|e| e.to_string())?;
-
-            for item in extracted {
-                let norm_title = item.title.trim().to_lowercase();
-                if norm_title.is_empty() {
-                    continue;
-                }
-                let existing: Option<(String, Option<String>)> = tx
-                    .query_row(
-                        "SELECT id, side_thread_id FROM thread_decisions
-                         WHERE thread_id = ?1 AND source_message_id = ?2 AND LOWER(TRIM(title)) = ?3
-                         LIMIT 1",
-                        params![root_thread_id, source_message_id, norm_title],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(|e| e.to_string())?;
-
-                if let Some((existing_id, existing_side)) = existing {
-                    if existing_side.is_none() && effective_side_id.is_some() {
-                        tx.execute(
-                            "UPDATE thread_decisions SET side_thread_id = ?1, updated_at = ?2 WHERE id = ?3",
-                            params![effective_side_id, now, existing_id],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
-                    ensured_ids.push(existing_id);
-                } else {
-                    let dec_id = format!("dec-{}", Uuid::new_v4());
-                    let category = orchestrator::classify_decision_category(
-                        &item.title,
-                        &item.summary,
-                        item.category.as_deref(),
-                    );
-                    let refines_layer =
-                        orchestrator::normalize_refines_layer(item.refines_layer.as_deref());
-                    let refines_section = item
-                        .refines_section
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let proposed_change = item
-                        .proposed_change
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    tx.execute(
-                        "INSERT INTO thread_decisions (id, thread_id, side_thread_id, source_message_id, title, summary, status, resolution, sub_thread_id, category, refines_layer, refines_section, proposed_change, created_at, updated_at, resolved_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', '', NULL, ?7, ?8, ?9, ?10, ?11, ?11, NULL)",
-                        params![
-                            dec_id,
-                            root_thread_id,
-                            effective_side_id,
-                            source_message_id,
-                            item.title,
-                            item.summary,
-                            category,
-                            refines_layer,
-                            refines_section,
-                            proposed_change,
-                            now
-                        ],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    ensured_ids.push(dec_id);
-                }
-            }
-
-            if !ensured_ids.is_empty() {
-                tx.execute(
-                    "UPDATE threads SET updated_at = ?1 WHERE id = ?2",
-                    params![now, root_thread_id],
-                )
-                .map_err(|e| e.to_string())?;
-            }
-            tx.commit().map_err(|e| e.to_string())?;
-        }
-
-        let mut out = Vec::with_capacity(ensured_ids.len());
-        for id in ensured_ids {
-            if let Some(d) = self.get_decision(&id)? {
-                out.push(d);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Deduplicates extracted decisions case-insensitively across the entire root thread
-    /// (`(thread_id, LOWER(TRIM(title)))`) and returns `(all_matched, newly_created)`.
-    pub fn ensure_decisions_from_extracted(
+    fn ensure_decisions_inner(
         &self,
         thread_id: &str,
         source_message_id: Option<&str>,
         extracted: &[orchestrator::ExtractedDecision],
         side_thread_id: Option<&str>,
+        dedupe_by_source_msg: bool,
     ) -> Result<(Vec<ThreadDecision>, Vec<ThreadDecision>), String> {
         if extracted.is_empty() {
             return Ok((Vec::new(), Vec::new()));
@@ -4574,11 +4453,11 @@ impl Database {
             };
 
         let mut ensured_ids: Vec<String> = Vec::new();
-        let mut created_ids: Vec<String> = Vec::new();
+        let mut created_set: std::collections::HashSet<String> = std::collections::HashSet::new();
         let now = Utc::now().to_rfc3339();
 
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
         {
-            let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
 
             for item in extracted {
@@ -4586,16 +4465,25 @@ impl Database {
                 if norm_title.is_empty() {
                     continue;
                 }
-                let existing: Option<(String, Option<String>)> = tx
-                    .query_row(
+                let existing: Option<(String, Option<String>)> = if dedupe_by_source_msg {
+                    tx.query_row(
+                        "SELECT id, side_thread_id FROM thread_decisions
+                         WHERE thread_id = ?1 AND source_message_id = ?2 AND LOWER(TRIM(title)) = ?3
+                         LIMIT 1",
+                        params![root_thread_id, source_message_id, norm_title],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                } else {
+                    tx.query_row(
                         "SELECT id, side_thread_id FROM thread_decisions
                          WHERE thread_id = ?1 AND LOWER(TRIM(title)) = ?2
                          LIMIT 1",
                         params![root_thread_id, norm_title],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
-                    .optional()
-                    .map_err(|e| e.to_string())?;
+                }
+                .optional()
+                .map_err(|e| e.to_string())?;
 
                 if let Some((existing_id, existing_side)) = existing {
                     if existing_side.is_none() && effective_side_id.is_some() {
@@ -4646,7 +4534,7 @@ impl Database {
                     )
                     .map_err(|e| e.to_string())?;
                     ensured_ids.push(dec_id.clone());
-                    created_ids.push(dec_id);
+                    created_set.insert(dec_id);
                 }
             }
 
@@ -4660,19 +4548,78 @@ impl Database {
             tx.commit().map_err(|e| e.to_string())?;
         }
 
-        let mut all_out = Vec::with_capacity(ensured_ids.len());
-        for id in ensured_ids {
-            if let Some(d) = self.get_decision(&id)? {
-                all_out.push(d);
+        if ensured_ids.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        // Single query to hydrate all ensured decisions without re-locking per ID
+        let mut by_id: std::collections::HashMap<String, ThreadDecision> =
+            std::collections::HashMap::with_capacity(ensured_ids.len());
+        {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT d.id, d.thread_id, d.side_thread_id, d.source_message_id, d.title, d.summary,
+                            d.status, d.resolution, d.sub_thread_id,
+                            CASE WHEN d.sub_thread_id IS NOT NULL
+                                 THEN (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = d.sub_thread_id AND m.sender_type != 'system')
+                                 ELSE 0
+                            END AS message_count,
+                            d.created_at, d.updated_at, d.resolved_at,
+                            d.category, d.refines_layer, d.refines_section, d.proposed_change
+                     FROM thread_decisions d
+                     WHERE d.thread_id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![root_thread_id], Self::row_to_decision)
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let d = r.map_err(|e| e.to_string())?;
+                by_id.insert(d.id.clone(), d);
             }
         }
-        let mut created_out = Vec::with_capacity(created_ids.len());
-        for id in created_ids {
-            if let Some(d) = self.get_decision(&id)? {
-                created_out.push(d);
+
+        let mut all_out = Vec::with_capacity(ensured_ids.len());
+        let mut created_out = Vec::with_capacity(created_set.len());
+        for id in &ensured_ids {
+            if let Some(d) = by_id.get(id) {
+                if created_set.contains(id) {
+                    created_out.push(d.clone());
+                }
+                all_out.push(d.clone());
             }
         }
         Ok((all_out, created_out))
+    }
+
+    pub fn ensure_decisions_for_message(
+        &self,
+        thread_id: &str,
+        source_message_id: &str,
+        content: &str,
+        side_thread_id: Option<&str>,
+    ) -> Result<Vec<ThreadDecision>, String> {
+        let extracted = orchestrator::extract_decisions_from_markdown(content);
+        let (all, _) = self.ensure_decisions_inner(
+            thread_id,
+            Some(source_message_id),
+            &extracted,
+            side_thread_id,
+            true,
+        )?;
+        Ok(all)
+    }
+
+    /// Deduplicates extracted decisions case-insensitively across the entire root thread
+    /// (`(thread_id, LOWER(TRIM(title)))`) and returns `(all_matched, newly_created)`.
+    pub fn ensure_decisions_from_extracted(
+        &self,
+        thread_id: &str,
+        source_message_id: Option<&str>,
+        extracted: &[orchestrator::ExtractedDecision],
+        side_thread_id: Option<&str>,
+    ) -> Result<(Vec<ThreadDecision>, Vec<ThreadDecision>), String> {
+        self.ensure_decisions_inner(thread_id, source_message_id, extracted, side_thread_id, false)
     }
 
     pub fn open_decision_sub_chat(
@@ -5216,7 +5163,7 @@ impl Database {
         Ok(n)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn insert_cloud_usage_session_raw(
         &self,
         started_at: &str,
@@ -5308,11 +5255,6 @@ impl Database {
         })
     }
 
-    #[allow(dead_code)]
-    pub fn list_lessons(&self, bot_id: Option<&str>) -> Result<Vec<BotLesson>, String> {
-        self.list_lessons_filtered(bot_id, None)
-    }
-
     pub fn list_lessons_filtered(
         &self,
         bot_id: Option<&str>,
@@ -5358,7 +5300,7 @@ impl Database {
         Ok(out)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn list_active_lessons_for_bot(&self, bot_id: &str) -> Result<Vec<BotLesson>, String> {
         self.list_active_lessons_for_context(bot_id, &[])
     }
@@ -5372,7 +5314,7 @@ impl Database {
     ) -> Result<Vec<BotLesson>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, bot_id, project_id, polarity, lesson, category, source_message_id,
                         source_thread_id, source_excerpt, enabled, applied_count,
                         created_at, updated_at
@@ -6028,7 +5970,7 @@ impl Database {
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut bot_stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                         section, hidden, unread_count, voice, voice_speed, language, computer_status,
                         last_message_preview, last_message_at, created_at, updated_at,
@@ -6044,40 +5986,16 @@ impl Database {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
 
-        let mut thr_stmt = conn
-            .prepare(
-                "SELECT t.id, t.title, t.slug, t.topic, t.status, t.created_by_bot_id, t.origin_message_id,
-                        t.pinned, t.unread_count, t.last_message_preview, t.last_message_at, t.created_at, t.updated_at,
-                        t.parent_thread_id, t.parent_message_id,
-                        (SELECT COUNT(*) FROM threads c WHERE c.parent_thread_id = t.id AND c.decision_id IS NULL) AS side_thread_count,
-                        (SELECT COUNT(*) FROM thread_messages m WHERE m.thread_id = t.id AND m.sender_type != 'system') AS message_count,
-                        t.decision_id,
-                        CASE WHEN t.parent_thread_id IS NULL
-                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id)
-                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id)
-                        END AS decision_count,
-                        CASE WHEN t.parent_thread_id IS NULL
-                             THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
-                             ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
-                        END AS open_decision_count,
-                        t.execution_mode, t.acp_working_dir, t.workflow_json
-                 FROM threads t
-                 WHERE t.updated_at > ?1
-                 ORDER BY t.pinned DESC, t.last_message_at DESC",
-            )
-            .map_err(|e| e.to_string())?;
-        let raw_threads: Vec<Thread> = thr_stmt
+        let thr_sql = format!(
+            "{THREAD_SELECT_PREFIX} WHERE t.updated_at > ?1 ORDER BY t.pinned DESC, t.last_message_at DESC"
+        );
+        let mut thr_stmt = conn.prepare_cached(&thr_sql).map_err(|e| e.to_string())?;
+        let mut updated_threads: Vec<Thread> = thr_stmt
             .query_map(params![since_trimmed], Self::row_to_thread)
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-
-        let mut updated_threads = Vec::with_capacity(raw_threads.len());
-        for mut t in raw_threads {
-            t.participants = Self::list_thread_participants_conn(&conn, &t.id)?;
-            t.projects = Self::list_thread_projects_conn(&conn, &t.id)?;
-            updated_threads.push(t);
-        }
+        Self::hydrate_threads_conn(&conn, &mut updated_threads)?;
 
         Ok(UpdatesResponse {
             server_time,
@@ -6481,13 +6399,13 @@ impl Database {
     pub fn list_teams(&self) -> Result<Vec<Team>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, name, description, color, created_at, updated_at
                  FROM teams
                  ORDER BY created_at ASC, name ASC",
             )
             .map_err(|e| e.to_string())?;
-        let rows = stmt
+        let mut teams: Vec<Team> = stmt
             .query_map([], |r| {
                 Ok(Team {
                     id: r.get(0)?,
@@ -6500,13 +6418,86 @@ impl Database {
                     updated_at: r.get(5)?,
                 })
             })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        let mut teams = Vec::new();
-        for row in rows {
-            let mut team = row.map_err(|e| e.to_string())?;
-            team.members = Self::load_team_members_conn(&conn, &team.id)?;
-            team.projects = Self::load_team_projects_conn(&conn, &team.id)?;
-            teams.push(team);
+        if teams.is_empty() {
+            return Ok(teams);
+        }
+
+        let mut members_map: std::collections::HashMap<String, Vec<TeamMember>> =
+            std::collections::HashMap::with_capacity(teams.len());
+        {
+            let mut m_stmt = conn
+                .prepare_cached(
+                    "SELECT tm.team_id, b.id, b.name, b.shape, b.color, b.role
+                     FROM team_members tm
+                     INNER JOIN bots b ON b.id = tm.bot_id
+                     ORDER BY CASE WHEN b.role = 'chief_of_staff' THEN 0 ELSE 1 END, tm.added_at ASC, b.name ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = m_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        TeamMember {
+                            bot_id: r.get(1)?,
+                            name: r.get(2)?,
+                            shape: r.get(3)?,
+                            color: r.get(4)?,
+                            role: r
+                                .get::<_, Option<String>>(5)?
+                                .unwrap_or_else(|| "specialist".to_string()),
+                        },
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (tid, m) = r.map_err(|e| e.to_string())?;
+                members_map.entry(tid).or_default().push(m);
+            }
+        }
+
+        let mut projs_map: std::collections::HashMap<String, Vec<Project>> =
+            std::collections::HashMap::with_capacity(teams.len());
+        {
+            let mut p_stmt = conn
+                .prepare_cached(
+                    "SELECT tp.team_id, p.id, p.name, p.description, p.path, p.color, p.created_at, p.updated_at
+                     FROM team_projects tp
+                     INNER JOIN projects p ON p.id = tp.project_id
+                     ORDER BY tp.added_at ASC, p.name ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = p_stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        Project {
+                            id: r.get(1)?,
+                            name: r.get(2)?,
+                            description: r.get(3)?,
+                            path: r.get(4)?,
+                            color: r.get(5)?,
+                            created_at: r.get(6)?,
+                            updated_at: r.get(7)?,
+                        },
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let (tid, p) = r.map_err(|e| e.to_string())?;
+                projs_map.entry(tid).or_default().push(p);
+            }
+        }
+
+        for team in &mut teams {
+            if let Some(m) = members_map.remove(&team.id) {
+                team.members = m;
+            }
+            if let Some(p) = projs_map.remove(&team.id) {
+                team.projects = p;
+            }
         }
         Ok(teams)
     }
@@ -7309,28 +7300,43 @@ impl Database {
 
         // 1. Decisions across all non-archived top-level threads (open first, then recent resolved)
         {
+            // Batch-load first/lead participant per thread once instead of 4x correlated subqueries per row
+            let mut lead_map: std::collections::HashMap<
+                String,
+                (String, String, Option<String>, Option<String>),
+            > = std::collections::HashMap::new();
+            {
+                let mut lp_stmt = conn
+                    .prepare_cached(
+                        "SELECT tp.thread_id, tp.bot_id, b.name, b.shape, b.color
+                         FROM thread_participants tp
+                         JOIN bots b ON b.id = tp.bot_id
+                         ORDER BY tp.is_lead DESC, tp.joined_at ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let lp_rows = lp_stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for r in lp_rows {
+                    let (tid, bid, name, shape, color) = r.map_err(|e| e.to_string())?;
+                    lead_map.entry(tid).or_insert((bid, name, shape, color));
+                }
+            }
+
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT d.id, d.thread_id, t.slug, t.title, d.source_message_id, d.sub_thread_id,
                             d.side_thread_id, d.title, d.summary, d.status, d.resolution,
                             d.created_at, d.updated_at,
-                            COALESCE(
-                                src.sender_bot_id,
-                                (SELECT tp.bot_id FROM thread_participants tp WHERE tp.thread_id = t.id ORDER BY tp.is_lead DESC, tp.joined_at ASC LIMIT 1)
-                            ) AS sender_bot_id,
-                            COALESCE(
-                                src.sender_name,
-                                (SELECT b.name FROM thread_participants tp JOIN bots b ON b.id = tp.bot_id WHERE tp.thread_id = t.id ORDER BY tp.is_lead DESC, tp.joined_at ASC LIMIT 1),
-                                'Tech Lead'
-                            ) AS sender_name,
-                            COALESCE(
-                                src.sender_shape,
-                                (SELECT b.shape FROM thread_participants tp JOIN bots b ON b.id = tp.bot_id WHERE tp.thread_id = t.id ORDER BY tp.is_lead DESC, tp.joined_at ASC LIMIT 1)
-                            ) AS sender_shape,
-                            COALESCE(
-                                src.sender_color,
-                                (SELECT b.color FROM thread_participants tp JOIN bots b ON b.id = tp.bot_id WHERE tp.thread_id = t.id ORDER BY tp.is_lead DESC, tp.joined_at ASC LIMIT 1)
-                            ) AS sender_color,
+                            src.sender_bot_id, src.sender_name, src.sender_shape, src.sender_color,
                             CASE
                                 WHEN d.sub_thread_id IS NOT NULL THEN
                                     (SELECT COUNT(*) FROM thread_messages sm WHERE sm.thread_id = d.sub_thread_id AND sm.sender_type != 'system')
@@ -7348,14 +7354,20 @@ impl Database {
             let rows = stmt
                 .query_map(params![cap], |r| {
                     let dec_id: String = r.get(0)?;
+                    let thread_id: String = r.get(1)?;
                     let status: String = r.get(9)?;
                     let raw_title: String = r.get(7)?;
                     let raw_content: String = r.get(8)?;
                     let raw_res: String = r.get(10)?;
+                    let src_bot_id: Option<String> = r.get(13)?;
+                    let src_name: Option<String> = r.get(14)?;
+                    let src_shape: Option<String> = r.get(15)?;
+                    let src_color: Option<String> = r.get(16)?;
+                    let lead = lead_map.get(&thread_id);
                     Ok(ActionCardItem {
                         id: format!("dec:{dec_id}"),
                         kind: "decision".to_string(),
-                        thread_id: r.get(1)?,
+                        thread_id,
                         thread_slug: r.get(2)?,
                         thread_title: r.get(3)?,
                         decision_id: Some(dec_id),
@@ -7369,10 +7381,12 @@ impl Database {
                         resolution: orchestrator::strip_acp_activity_markers(&raw_res),
                         created_at: r.get(11)?,
                         updated_at: r.get(12)?,
-                        sender_bot_id: r.get(13)?,
-                        sender_name: r.get(14)?,
-                        sender_shape: r.get(15)?,
-                        sender_color: r.get(16)?,
+                        sender_bot_id: src_bot_id.or_else(|| lead.map(|l| l.0.clone())),
+                        sender_name: src_name
+                            .or_else(|| lead.map(|l| l.1.clone()))
+                            .unwrap_or_else(|| "Tech Lead".to_string()),
+                        sender_shape: src_shape.or_else(|| lead.and_then(|l| l.2.clone())),
+                        sender_color: src_color.or_else(|| lead.and_then(|l| l.3.clone())),
                         reply_count: r.get(17)?,
                     })
                 })
@@ -7385,7 +7399,7 @@ impl Database {
         // 2. Recent status updates and summaries across non-archived top-level threads
         {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT m.id, m.thread_id, t.slug, t.title, m.sender_bot_id, m.sender_name,
                             m.sender_shape, m.sender_color, m.content, m.metadata_json, m.created_at,
                             (SELECT st.id FROM threads st WHERE st.parent_message_id = m.id AND st.decision_id IS NULL LIMIT 1) AS side_thread_id,
@@ -7522,7 +7536,7 @@ impl Database {
     pub fn list_global_agent_tasks(&self, limit: usize) -> Result<Vec<AgentTaskItem>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT m.id, m.sender_bot_id, m.thread_id, t.slug, t.title, m.content,
                         m.metadata_json, m.created_at
                  FROM thread_messages m

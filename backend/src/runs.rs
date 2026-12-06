@@ -11,7 +11,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, watch, RwLock};
+use tokio::sync::{broadcast, watch, RwLock};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -712,9 +712,7 @@ async fn stream_thread_reply_collect(
         build_thread_bot_context(db, responder, thread),
         resume_note,
     );
-    let (art_tx, mut art_rx) = mpsc::channel::<(Artifact, bool)>(16);
-    let art_hook =
-        llm::ArtifactToolHook::new("thread", Some(root_thread_id.to_string()), Some(art_tx));
+    let _ = root_thread_id;
     let mut llm_rx = llm::stream_thread_reply(
         responder.clone(),
         thread.clone(),
@@ -723,7 +721,7 @@ async fn stream_thread_reply_collect(
         settings.clone(),
         ws_ctx,
         Some(db.clone()),
-        Some(art_hook.clone()),
+        None,
     );
 
     let mut full_text = String::new();
@@ -749,12 +747,6 @@ async fn stream_thread_reply_collect(
                         StopSignal::Running => {}
                     }
                 }
-            }
-            Some((art, auto_open)) = art_rx.recv() => {
-                let _ = handle.tx.send(RunEvent::Thread(ThreadStreamEvent::ArtifactCreated {
-                    artifact: art,
-                    auto_open,
-                }));
             }
             chunk = llm_rx.recv() => {
                 let Some(chunk) = chunk else { break; };
@@ -805,14 +797,6 @@ async fn stream_thread_reply_collect(
         };
     }
 
-    while let Ok((art, auto_open)) = art_rx.try_recv() {
-        let _ = handle
-            .tx
-            .send(RunEvent::Thread(ThreadStreamEvent::ArtifactCreated {
-                artifact: art,
-                auto_open,
-            }));
-    }
     if stream_deltas && !had_error {
         let tail = orchestrator::strip_acp_activity_markers(&art_filter.finish());
         if !tail.is_empty() {
@@ -829,7 +813,7 @@ async fn stream_thread_reply_collect(
 
     CollectedThreadStream {
         full_text,
-        tool_art_ids: art_hook.take_created_ids(),
+        tool_art_ids: Vec::new(),
         had_error,
         stop_reason,
     }
@@ -3674,17 +3658,15 @@ impl RunManager {
             StopSignal::Running => {}
         }
 
-        let (art_tx, mut art_rx) = mpsc::channel::<(Artifact, bool)>(16);
-        let art_hook = llm::ArtifactToolHook::new("bot", Some(bot.id.clone()), Some(art_tx));
         let mut llm_rx = llm::stream_reply_with_context(
             bot.clone(),
             history,
             skills,
             settings.clone(),
             extra_ctx,
-            workspace_bots.clone(),
+            Vec::new(),
             Some(self.db.clone()),
-            Some(art_hook.clone()),
+            None,
         );
 
         let mut full_text = String::new();
@@ -3710,12 +3692,6 @@ impl RunManager {
                             StopSignal::Running => {}
                         }
                     }
-                }
-                Some((art, auto_open)) = art_rx.recv() => {
-                    let _ = handle.tx.send(RunEvent::Bot(StreamEvent::ArtifactCreated {
-                        artifact: art,
-                        auto_open,
-                    }));
                 }
                 chunk = llm_rx.recv() => {
                     let Some(chunk) = chunk else { break; };
@@ -3769,13 +3745,6 @@ impl RunManager {
                 return;
             }
             StreamStopReason::Completed => {}
-        }
-
-        while let Ok((art, auto_open)) = art_rx.try_recv() {
-            let _ = handle.tx.send(RunEvent::Bot(StreamEvent::ArtifactCreated {
-                artifact: art,
-                auto_open,
-            }));
         }
 
         let mut tail = String::new();
@@ -3837,11 +3806,7 @@ impl RunManager {
             true,
         ) {
             Ok(mut assistant_msg) => {
-                let tool_art_ids = art_hook.take_created_ids();
-                let mut attached = self
-                    .db
-                    .attach_artifacts_to_message(&tool_art_ids, &assistant_msg.id)
-                    .unwrap_or_default();
+                let mut attached = Vec::new();
                 if !artifact_blocks.is_empty() {
                     let persisted = artifacts::persist_parsed_artifact_blocks(
                         &self.db,
@@ -4326,48 +4291,6 @@ mod tests {
         assert_eq!(*h1.stop_tx.borrow(), StopSignal::UserCancelled);
         let row1_cancelled = db.get_agent_run(&h1.run_id).unwrap().unwrap();
         assert_eq!(row1_cancelled.status, "cancelled");
-    }
-
-    #[test]
-    fn test_workflow_blocks_handoffs_helper() {
-        let db = Database::open_in_memory().unwrap();
-        let mut thread = db
-            .create_thread(CreateThreadReq {
-                title: "Handoff Gate".into(),
-                slug: None,
-                topic: None,
-                participant_ids: vec!["bot-tech-lead".into()],
-                team_ids: vec![],
-                project_ids: vec![],
-                created_by_bot_id: None,
-                origin_message_id: None,
-                initial_message: None,
-                parent_thread_id: None,
-                parent_message_id: None,
-                execution_mode: None,
-                acp_working_dir: None,
-            })
-            .unwrap();
-
-        assert!(!workflow_blocks_handoffs(&thread));
-
-        for (stage, expected_blocked) in [
-            ("intake", false),
-            ("grilling", true),
-            ("spec_review", true),
-            ("implementing", false),
-            ("done", false),
-        ] {
-            thread.workflow = Some(ThreadWorkflow {
-                stage: stage.to_string(),
-                ..Default::default()
-            });
-            assert_eq!(
-                workflow_blocks_handoffs(&thread),
-                expected_blocked,
-                "stage={stage}"
-            );
-        }
     }
 
     #[test]

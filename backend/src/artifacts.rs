@@ -188,6 +188,33 @@ fn push_unique_root(
     }
 }
 
+fn maybe_push_current_git_workspace(
+    roots: &mut Vec<WorkspaceRootInfo>,
+    seen: &mut HashSet<PathBuf>,
+) {
+    if roots
+        .iter()
+        .all(|r| !crate::pr_guide::is_git_repo_dir(Path::new(&r.path)))
+    {
+        if let Some(toplevel) = crate::pr_guide::current_git_workspace_root() {
+            let label = toplevel
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Workspace")
+                .to_string();
+            push_unique_root(
+                roots,
+                seen,
+                label,
+                &toplevel.to_string_lossy(),
+                "current_workspace",
+            );
+        }
+    }
+}
+
 pub fn resolve_allowed_workspace_roots(
     db: &Database,
     scope_type: &str,
@@ -242,16 +269,25 @@ pub fn resolve_allowed_workspace_roots(
                             }
                         }
                     }
-                    for part in &thread.participants {
-                        if let Ok(Some(bot)) = db.get_bot(&part.bot_id) {
-                            if let Some(ref dir) = bot.working_dir {
-                                push_unique_root(
-                                    &mut roots,
-                                    &mut seen,
-                                    bot.name.clone(),
-                                    dir,
-                                    "bot_working_dir",
-                                );
+                    if !thread.participants.is_empty() {
+                        let part_ids: HashSet<&str> = thread
+                            .participants
+                            .iter()
+                            .map(|p| p.bot_id.as_str())
+                            .collect();
+                        if let Ok(all_bots) = db.list_bots_with_hidden(true) {
+                            for bot in all_bots {
+                                if part_ids.contains(bot.id.as_str()) {
+                                    if let Some(ref dir) = bot.working_dir {
+                                        push_unique_root(
+                                            &mut roots,
+                                            &mut seen,
+                                            bot.name,
+                                            dir,
+                                            "bot_working_dir",
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -266,27 +302,8 @@ pub fn resolve_allowed_workspace_roots(
                     "bot_working_dir",
                 );
             }
-            if !has_explicit_projects
-                && roots
-                    .iter()
-                    .all(|r| !crate::pr_guide::is_git_repo_dir(Path::new(&r.path)))
-            {
-                if let Some(toplevel) = crate::pr_guide::current_git_workspace_root() {
-                    let label = toplevel
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Workspace")
-                        .to_string();
-                    push_unique_root(
-                        &mut roots,
-                        &mut seen,
-                        label,
-                        &toplevel.to_string_lossy(),
-                        "current_workspace",
-                    );
-                }
+            if !has_explicit_projects {
+                maybe_push_current_git_workspace(&mut roots, &mut seen);
             }
         }
         "bot" => {
@@ -331,27 +348,7 @@ pub fn resolve_allowed_workspace_roots(
                     }
                 }
             }
-            if roots
-                .iter()
-                .all(|r| !crate::pr_guide::is_git_repo_dir(Path::new(&r.path)))
-            {
-                if let Some(toplevel) = crate::pr_guide::current_git_workspace_root() {
-                    let label = toplevel
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("Workspace")
-                        .to_string();
-                    push_unique_root(
-                        &mut roots,
-                        &mut seen,
-                        label,
-                        &toplevel.to_string_lossy(),
-                        "current_workspace",
-                    );
-                }
-            }
+            maybe_push_current_git_workspace(&mut roots, &mut seen);
         }
         _ => {}
     }
@@ -782,12 +779,7 @@ pub fn list_scoped_workspace_files(
         });
     }
 
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
     entries.truncate(MAX_WORKSPACE_ENTRIES);
 
     let normalized_sub = target_dir
@@ -1021,8 +1013,19 @@ pub fn persist_parsed_artifact_blocks(
     blocks: &[ParsedArtifactBlock],
 ) -> Vec<(Artifact, bool)> {
     let mut created = Vec::new();
+    let cached_allowed_paths: Option<Vec<PathBuf>> = if blocks.iter().any(|b| b.path.is_some()) {
+        Some(
+            resolve_allowed_workspace_roots(db, scope_type, scope_id)
+                .into_iter()
+                .map(|r| PathBuf::from(r.path))
+                .collect(),
+        )
+    } else {
+        None
+    };
     for block in blocks {
-        let (source_type, kind) = infer_block_source_and_kind(db, scope_type, scope_id, block);
+        let (source_type, kind) =
+            infer_block_source_and_kind(cached_allowed_paths.as_deref(), block);
         let req = CreateArtifactReq {
             scope_type: scope_type.to_string(),
             scope_id: scope_id.map(str::to_string),
@@ -1048,9 +1051,7 @@ pub fn persist_parsed_artifact_blocks(
 }
 
 fn infer_block_source_and_kind(
-    db: &Database,
-    scope_type: &str,
-    scope_id: Option<&str>,
+    allowed_paths: Option<&[PathBuf]>,
     block: &ParsedArtifactBlock,
 ) -> (String, String) {
     if block.url.is_some() {
@@ -1066,32 +1067,30 @@ fn infer_block_source_and_kind(
     }
 
     if let Some(ref raw_path) = block.path {
-        let allowed_paths: Vec<PathBuf> = resolve_allowed_workspace_roots(db, scope_type, scope_id)
-            .into_iter()
-            .map(|r| PathBuf::from(r.path))
-            .collect();
-        if let Ok(canon) = resolve_contained_path(raw_path, &allowed_paths) {
-            if canon.is_dir() {
-                let st = block
-                    .source_type
-                    .clone()
-                    .unwrap_or_else(|| "directory".to_string());
+        if let Some(paths) = allowed_paths {
+            if let Ok(canon) = resolve_contained_path(raw_path, paths) {
+                if canon.is_dir() {
+                    let st = block
+                        .source_type
+                        .clone()
+                        .unwrap_or_else(|| "directory".to_string());
+                    let k = block
+                        .kind
+                        .clone()
+                        .unwrap_or_else(|| "website".to_string());
+                    return (st, k);
+                }
+                let (inferred_kind, _) = infer_kind_and_language(&canon);
                 let k = block
                     .kind
                     .clone()
-                    .unwrap_or_else(|| "website".to_string());
+                    .unwrap_or_else(|| inferred_kind.to_string());
+                let st = block
+                    .source_type
+                    .clone()
+                    .unwrap_or_else(|| "file".to_string());
                 return (st, k);
             }
-            let (inferred_kind, _) = infer_kind_and_language(&canon);
-            let k = block
-                .kind
-                .clone()
-                .unwrap_or_else(|| inferred_kind.to_string());
-            let st = block
-                .source_type
-                .clone()
-                .unwrap_or_else(|| "file".to_string());
-            return (st, k);
         }
         let st = block
             .source_type

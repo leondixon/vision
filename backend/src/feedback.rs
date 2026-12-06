@@ -221,45 +221,49 @@ pub fn format_lessons_for_system_prompt(
 
     let header = "Learned preferences & corrections from past user feedback:";
     let mut out = String::from(header);
+    let mut out_chars = header.chars().count();
     let mut included_any = false;
 
     let append_section = |out: &mut String,
+                          out_chars: &mut usize,
                           title: &str,
                           lines: &[String],
                           included_any: &mut bool| {
         if lines.is_empty() {
             return;
         }
-        let section_header = format!("\n{}", title);
-        // Ensure at least the header and first line fit within budget.
         let Some(first_line) = lines.first() else {
             return;
         };
-        if out.chars().count() + section_header.chars().count() + 1 + first_line.chars().count()
-            > MAX_PROMPT_LESSONS_CHARS
-        {
+        let header_chars = 1 + title.chars().count();
+        if *out_chars + header_chars + 1 + first_line.chars().count() > MAX_PROMPT_LESSONS_CHARS {
             return;
         }
-        out.push_str(&section_header);
+        out.push('\n');
+        out.push_str(title);
+        *out_chars += header_chars;
         for line in lines {
             let needed = 1 + line.chars().count();
-            if out.chars().count() + needed > MAX_PROMPT_LESSONS_CHARS {
+            if *out_chars + needed > MAX_PROMPT_LESSONS_CHARS {
                 break;
             }
             out.push('\n');
             out.push_str(line);
+            *out_chars += needed;
             *included_any = true;
         }
     };
 
     append_section(
         &mut out,
+        &mut out_chars,
         "[DO / Reinforce]",
         &positive_lines,
         &mut included_any,
     );
     append_section(
         &mut out,
+        &mut out_chars,
         "[AVOID / Fix]",
         &negative_lines,
         &mut included_any,
@@ -576,10 +580,27 @@ fn redact_ipv4(input: &str) -> String {
 /// Bearer & common API tokens (`sk-...`, `AIza...`, `ghp_...`, `gho_...`, etc.),
 /// and IPv4 addresses without external regex crates.
 pub fn anonymize_text(input: &str) -> String {
-    let s1 = redact_tokens(input);
-    let s2 = redact_home_paths(&s1);
-    let s3 = redact_emails(&s2);
-    redact_ipv4(&s3)
+    use std::borrow::Cow;
+    let s1: Cow<'_, str> = if input.len() >= 10 {
+        Cow::Owned(redact_tokens(input))
+    } else {
+        Cow::Borrowed(input)
+    };
+    let s2: Cow<'_, str> = if s1.contains("/Users/") || s1.contains("/home/") {
+        Cow::Owned(redact_home_paths(&s1))
+    } else {
+        s1
+    };
+    let s3: Cow<'_, str> = if s2.contains('@') {
+        Cow::Owned(redact_emails(&s2))
+    } else {
+        s2
+    };
+    if s3.contains('.') && s3.as_bytes().iter().any(u8::is_ascii_digit) {
+        redact_ipv4(&s3)
+    } else {
+        s3.into_owned()
+    }
 }
 
 /// Safely parses `threads.workflow_json` (when present) into structured workflow/assessment metrics.

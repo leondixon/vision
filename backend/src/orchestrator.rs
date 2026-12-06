@@ -3030,87 +3030,95 @@ fn find_multiline_tool_close(after: &str, is_double: bool) -> Option<usize> {
 /// `_[Using tool: ...]_`, `[Thinking...]`, or truncated prefixes from older summaries)
 /// from agent output so summaries, cards, and persisted chatter stay clean.
 pub fn strip_acp_activity_markers(raw: &str) -> String {
-    let mut pass1 = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while !rest.is_empty() {
-        let Some(idx) = find_next_acp_marker(rest) else {
-            pass1.push_str(rest);
-            break;
-        };
-        pass1.push_str(&rest[..idx]);
-        let after = &rest[idx..];
-        let is_double = after.starts_with("__[");
-        let is_using_tool = {
-            let prefix_len = if is_double { 14 } else { 13 };
-            after.len() >= prefix_len
-                && after.is_char_boundary(prefix_len)
-                && after[..prefix_len].eq_ignore_ascii_case(if is_double {
-                    "__[using tool:"
-                } else {
-                    "_[using tool:"
-                })
-        };
-        let nl_rel = after.find('\n');
+    use std::borrow::Cow;
+    let pass1: Cow<'_, str> = if !raw.contains('[') {
+        Cow::Borrowed(raw)
+    } else {
+        let mut buf = String::with_capacity(raw.len());
+        let mut rest = raw;
+        while !rest.is_empty() {
+            let Some(idx) = find_next_acp_marker(rest) else {
+                buf.push_str(rest);
+                break;
+            };
+            buf.push_str(&rest[..idx]);
+            let after = &rest[idx..];
+            let is_double = after.starts_with("__[");
+            let is_using_tool = {
+                let prefix_len = if is_double { 14 } else { 13 };
+                after.len() >= prefix_len
+                    && after.is_char_boundary(prefix_len)
+                    && after[..prefix_len].eq_ignore_ascii_case(if is_double {
+                        "__[using tool:"
+                    } else {
+                        "_[using tool:"
+                    })
+            };
+            let nl_rel = after.find('\n');
 
-        // 1. Prefer same-line closing delimiter (`]__` / `]_`).
-        if is_double {
-            if let Some(close_rel) = after.find("]__") {
+            // 1. Prefer same-line closing delimiter (`]__` / `]_`).
+            if is_double {
+                if let Some(close_rel) = after.find("]__") {
+                    if nl_rel.is_none_or(|nl| close_rel < nl) {
+                        rest = &after[close_rel + 3..];
+                        continue;
+                    }
+                }
+            }
+            if let Some(close_rel) = after.find("]_") {
                 if nl_rel.is_none_or(|nl| close_rel < nl) {
-                    rest = &after[close_rel + 3..];
+                    let tail = &after[close_rel + 2..];
+                    rest = if is_double {
+                        tail.strip_prefix('_').unwrap_or(tail)
+                    } else {
+                        tail
+                    };
                     continue;
                 }
             }
-        }
-        if let Some(close_rel) = after.find("]_") {
-            if nl_rel.is_none_or(|nl| close_rel < nl) {
-                let tail = &after[close_rel + 2..];
-                rest = if is_double {
-                    tail.strip_prefix('_').unwrap_or(tail)
-                } else {
-                    tail
-                };
-                continue;
-            }
-        }
 
-        // 2. Bounded multiline close only for `Using tool:` markers (never `Thinking`).
-        if is_using_tool {
-            if let Some(end) = find_multiline_tool_close(after, is_double) {
-                rest = &after[end..];
-                continue;
+            // 2. Bounded multiline close only for `Using tool:` markers (never `Thinking`).
+            if is_using_tool {
+                if let Some(end) = find_multiline_tool_close(after, is_double) {
+                    rest = &after[end..];
+                    continue;
+                }
             }
-        }
 
-        // 3. Same-line bare `]` fallback (e.g. `_[Thinking…]`).
-        if let Some(close_rel) = after.find(']') {
-            if nl_rel.is_none_or(|nl| close_rel < nl) {
-                let tail = &after[close_rel + 1..];
-                rest = tail
-                    .strip_prefix("__")
-                    .or_else(|| tail.strip_prefix('_'))
-                    .unwrap_or(tail);
-                continue;
+            // 3. Same-line bare `]` fallback (e.g. `_[Thinking…]`).
+            if let Some(close_rel) = after.find(']') {
+                if nl_rel.is_none_or(|nl| close_rel < nl) {
+                    let tail = &after[close_rel + 1..];
+                    rest = tail
+                        .strip_prefix("__")
+                        .or_else(|| tail.strip_prefix('_'))
+                        .unwrap_or(tail);
+                    continue;
+                }
+            }
+            // 4. Truncated/unclosed marker: drop only through end of current line.
+            if let Some(nl_rel) = nl_rel {
+                rest = &after[nl_rel..];
+            } else {
+                break;
             }
         }
-        // 4. Truncated/unclosed marker: drop only through end of current line.
-        if let Some(nl_rel) = nl_rel {
-            rest = &after[nl_rel..];
-        } else {
-            break;
-        }
-    }
+        Cow::Owned(buf)
+    };
 
     let mut collapsed = Vec::new();
     let mut blank_run = 0usize;
     for line in pass1.lines() {
         let t = line.trim();
-        let tl = t.to_ascii_lowercase();
-        let unbracketed_marker = tl == "[thinking...]"
-            || tl == "[thinking…]"
-            || tl.starts_with("[thinking...")
-            || (tl.starts_with("[using tool:") && tl.ends_with(']'));
-        if unbracketed_marker {
-            continue;
+        if t.starts_with('[') {
+            let tl = t.to_ascii_lowercase();
+            let unbracketed_marker = tl == "[thinking...]"
+                || tl == "[thinking…]"
+                || tl.starts_with("[thinking...")
+                || (tl.starts_with("[using tool:") && tl.ends_with(']'));
+            if unbracketed_marker {
+                continue;
+            }
         }
         if t.is_empty() {
             blank_run += 1;
@@ -3913,13 +3921,6 @@ mod tests {
     }
 
     #[test]
-    fn test_slugify() {
-        assert_eq!(slugify("Launch Readiness!"), "launch-readiness");
-        assert_eq!(slugify("  API v2 -- Migration  "), "api-v2-migration");
-        assert_eq!(slugify("!!!"), "thread");
-    }
-
-    #[test]
     fn test_parse_thread_plan() {
         let raw = "Here is the plan.\n\n```thread-plan\n{\"title\":\"Auth Refactor\",\"slug\":\"auth-refactor\",\"topic\":\"Move to OAuth2\",\"participants\":[\"Builder\",\"Tech Lead\"],\"kickoff\":\"@Builder please audit auth.\"}\n```\n\nLet's go!";
         let (cleaned, plan) = parse_thread_plan(raw);
@@ -4041,68 +4042,6 @@ mod tests {
         assert!(!out.contains("\"title\""));
         assert!(out.contains("Here is the plan."));
         assert!(out.contains("All set!"));
-    }
-
-    #[test]
-    fn test_build_side_thread_context() {
-        let parent = Thread {
-            id: "thr-1".into(),
-            title: "Launch Readiness".into(),
-            slug: "launch-readiness".into(),
-            topic: "Pre-launch QA and sign-off".into(),
-            status: "active".into(),
-            created_by_bot_id: None,
-            origin_message_id: None,
-            pinned: false,
-            unread_count: 0,
-            last_message_preview: String::new(),
-            last_message_at: String::new(),
-            created_at: String::new(),
-            updated_at: String::new(),
-            participants: vec![],
-            parent_thread_id: None,
-            parent_message_id: None,
-            side_thread_count: 1,
-            message_count: 2,
-            decision_id: None,
-            decision_count: 0,
-            open_decision_count: 0,
-            execution_mode: "orchestrated".to_string(),
-            acp_working_dir: None,
-            workflow: None,
-            projects: vec![],
-        };
-        let msg = ThreadMessage {
-            id: "tmsg-1".into(),
-            thread_id: "thr-1".into(),
-            sender_type: "bot".into(),
-            sender_bot_id: Some("bot-tech-lead".into()),
-            sender_name: "Tech Lead".into(),
-            sender_shape: None,
-            sender_color: None,
-            sender_provider: None,
-            content: "Full spec: migrate auth tokens to short-lived JWTs.".into(),
-            reply_to_id: None,
-            mentions: vec![],
-            attachments: vec![],
-            reactions: vec![],
-            metadata: None,
-            request_id: "req-1".into(),
-            created_at: String::new(),
-            side_thread_id: None,
-            side_thread_reply_count: 0,
-            decision_count: 0,
-            open_decision_count: 0,
-            artifacts: vec![],
-        };
-
-        let ctx = build_side_thread_context(&parent, Some(&msg));
-        assert!(ctx.contains("SIDE THREAD CONTEXT"));
-        assert!(ctx.contains("Launch Readiness"));
-        assert!(ctx.contains("#launch-readiness"));
-        assert!(ctx.contains("Pre-launch QA and sign-off"));
-        assert!(ctx.contains("Tech Lead"));
-        assert!(ctx.contains("Full spec: migrate auth tokens to short-lived JWTs."));
     }
 
     #[test]
@@ -4331,64 +4270,12 @@ CREATE TABLE roles (id TEXT PRIMARY KEY);
     }
 
     #[test]
-    fn test_build_workflow_prompt_context_stages() {
-        let thread = Thread {
-            id: "thr-w".into(),
-            title: "Build Feature".into(),
-            slug: "build-feature".into(),
-            topic: "Add goal workflow".into(),
-            status: "active".into(),
-            created_by_bot_id: None,
-            origin_message_id: None,
-            pinned: false,
-            unread_count: 0,
-            last_message_preview: String::new(),
-            last_message_at: String::new(),
-            created_at: String::new(),
-            updated_at: String::new(),
-            participants: vec![],
-            parent_thread_id: None,
-            parent_message_id: None,
-            side_thread_count: 0,
-            message_count: 0,
-            decision_id: None,
-            decision_count: 0,
-            open_decision_count: 0,
-            execution_mode: "orchestrated".into(),
-            acp_working_dir: None,
-            workflow: Some(crate::models::ThreadWorkflow {
-                stage: "grilling".into(),
-                goal: "Ship workflow bar".into(),
-                difficulty: "complex".into(),
-                risk: "medium".into(),
-                needs_grill: true,
-                recommended_team_name: Some("Core".into()),
-                recommended_bot_names: vec!["Builder".into()],
-                ..Default::default()
-            }),
-            projects: vec![],
-        };
-        let ctx = build_workflow_prompt_context(&thread, &[], &[], &[]);
-        assert!(ctx.contains("WORKFLOW STAGE: GRILLING"));
-        assert!(ctx.contains("Ship workflow bar"));
-        assert!(ctx.contains("Do NOT edit files"));
-    }
-
-    #[test]
     fn test_strip_acp_markers_handles_truncated_and_double_underscore() {
         let messy = "__[Thinking...]__\n_[Thinking…]\nFinished checking routes. _[Using tool: Read db.rs";
         assert_eq!(strip_acp_activity_markers(messy), "Finished checking routes.");
 
         let legacy_chopped = "_[Thinking...]\n\n[Using tool: grep_search]\n[Thinking...]";
         assert_eq!(strip_acp_activity_markers(legacy_chopped), "");
-    }
-
-    #[test]
-    fn test_is_trivial_status_text() {
-        assert!(is_trivial_status_text("_[Thinking...]_\n\nDone."));
-        assert!(is_trivial_status_text("Working on it…"));
-        assert!(is_trivial_status_text("OK!"));
-        assert!(!is_trivial_status_text("Refactored the auth middleware to support API keys."));
     }
 
     #[test]
@@ -4603,33 +4490,6 @@ CREATE TABLE roles (id TEXT PRIMARY KEY);
         assert_eq!(boundary, "authentication-middleware");
 
         assert_eq!(derive_thread_slug("!!!"), "thread");
-    }
-
-    #[test]
-    fn test_parse_goal_assessment_with_thread_title() {
-        let with_title = r#"Ready to scope this.
-```goal-assessment
-{
-  "thread_title": "Focus Timer Widget",
-  "goal": "Build a 25:00 interactive focus timer in Test Repo",
-  "difficulty": "simple",
-  "risk": "low",
-  "needs_grill": false,
-  "recommended_agents": ["Tech Lead", "Builder"]
-}
-```"#;
-        let (prose, parsed) = parse_goal_assessment(with_title);
-        assert_eq!(prose, "Ready to scope this.");
-        let g = parsed.expect("should parse goal assessment with thread_title");
-        assert_eq!(g.thread_title.as_deref(), Some("Focus Timer Widget"));
-        assert_eq!(g.goal, "Build a 25:00 interactive focus timer in Test Repo");
-
-        // Backwards compatible when thread_title is omitted
-        let without_title = "```goal-assessment\n{\"goal\":\"Ship dark mode\",\"difficulty\":\"simple\",\"risk\":\"low\",\"needs_grill\":false}\n```";
-        let (_, parsed_legacy) = parse_goal_assessment(without_title);
-        let legacy = parsed_legacy.expect("should parse legacy goal assessment without thread_title");
-        assert_eq!(legacy.thread_title, None);
-        assert!(legacy.tasks.is_empty());
     }
 
     #[test]

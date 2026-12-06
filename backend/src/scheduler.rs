@@ -213,10 +213,19 @@ pub fn spawn_scheduler(db: Database) {
         interval.tick().await;
         loop {
             interval.tick().await;
-            let routines = match db.list_all_enabled_routines() {
-                Ok(r) => r,
-                Err(e) => {
+            let db_poll = db.clone();
+            let routines = match tokio::task::spawn_blocking(move || {
+                db_poll.list_all_enabled_routines()
+            })
+            .await
+            {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
                     eprintln!("[scheduler] Failed to list enabled routines: {e}");
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("[scheduler] Routine poll join error: {e}");
                     continue;
                 }
             };
@@ -224,8 +233,8 @@ pub fn spawn_scheduler(db: Database) {
             for r in routines {
                 if is_routine_due(&r, now) {
                     let db_clone = db.clone();
-                    let routine_id = r.id.clone();
-                    let routine_title = r.title.clone();
+                    let routine_id = r.id;
+                    let routine_title = r.title;
                     tokio::spawn(async move {
                         if let Err(e) = run_routine_now(&db_clone, &routine_id).await {
                             eprintln!(
