@@ -7,6 +7,7 @@ import type {
   Artifact,
   Attachment,
   Bot,
+  BotLesson,
   BotMember,
   CloudComputerStatusResponse,
   CloudTestResponse,
@@ -15,6 +16,7 @@ import type {
   ComputerStateResponse,
   Connector,
   CreateArtifactRequest,
+  CreateLessonReq,
   IntegrationCheck,
   IntegrationsModelsResponse,
   IntegrationsStatusResponse,
@@ -40,6 +42,7 @@ import type {
   ThreadWorkflow,
   ThreadMessage,
   UpdateArtifactRequest,
+  UpdateLessonReq,
   UpdatesResponse,
   VaultEntry,
   WorkspaceFilesResponse
@@ -627,6 +630,25 @@ export const api = {
     }),
   deleteArtifact: (id: string) =>
     jsonFetch<{ deleted: boolean }>(`/api/artifacts/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    }),
+
+  listLessons: (botId?: string | null) => {
+    const qs = botId ? `?bot_id=${encodeURIComponent(botId)}` : '';
+    return jsonFetch<BotLesson[]>(`/api/lessons${qs}`);
+  },
+  createLesson: (body: CreateLessonReq) =>
+    jsonFetch<BotLesson>('/api/lessons', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  updateLesson: (id: string, body: UpdateLessonReq) =>
+    jsonFetch<BotLesson>(`/api/lessons/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body)
+    }),
+  deleteLesson: (id: string) =>
+    jsonFetch<{ deleted: boolean }>(`/api/lessons/${encodeURIComponent(id)}`, {
       method: 'DELETE'
     }),
   listWorkspaceFiles: (params: {

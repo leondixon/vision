@@ -9,12 +9,14 @@ import type {
   ArtifactKind,
   Attachment,
   Bot,
+  BotLesson,
   BotMember,
   CloudComputerStatusResponse,
   CloudTestResponse,
   ComputerFileResponse,
   ComputerStateResponse,
   Connector,
+  CreateLessonReq,
   IntegrationsModelsResponse,
   IntegrationsStatusResponse,
   LibraryResponse,
@@ -28,6 +30,7 @@ import type {
   Thread,
   ThreadDecision,
   ThreadMessage,
+  UpdateLessonReq,
   VaultEntry,
   ViewerTab,
   WorkingBot
@@ -145,6 +148,8 @@ export class AppStore {
   globalConnectors = $state<Connector[]>([]);
   botVault = $state<VaultEntry[]>([]);
   allVault = $state<VaultEntry[]>([]);
+  botLessons = $state<BotLesson[]>([]);
+  lessonsLoading = $state(false);
   library = $state<LibraryResponse>({ private_files: [], bot_files: [] });
 
   // Threads, Teams & Integrations state
@@ -1829,6 +1834,47 @@ export class AppStore {
   async deleteSkill(id: string) {
     await api.deleteSkill(id);
     this.skills = this.skills.filter((s) => s.id !== id);
+  }
+
+  async loadBotLessons(botId?: string | null) {
+    const targetBotId = botId === undefined ? this.activeBot?.id : botId;
+    this.lessonsLoading = true;
+    try {
+      this.botLessons = await api.listLessons(targetBotId || undefined);
+      return this.botLessons;
+    } catch {
+      return this.botLessons;
+    } finally {
+      this.lessonsLoading = false;
+    }
+  }
+
+  async createLesson(req: CreateLessonReq): Promise<BotLesson> {
+    const created = await api.createLesson(req);
+    const activeId = this.activeBot?.id;
+    if (!activeId || created.bot_id === null || created.bot_id === activeId) {
+      this.botLessons = [created, ...this.botLessons.filter((l) => l.id !== created.id)];
+    }
+    this.showToast('Lesson saved — bot will apply it on the next turn');
+    return created;
+  }
+
+  async toggleLesson(lesson: BotLesson): Promise<BotLesson> {
+    const updated = await api.updateLesson(lesson.id, { enabled: !lesson.enabled });
+    this.botLessons = this.botLessons.map((l) => (l.id === lesson.id ? updated : l));
+    return updated;
+  }
+
+  async updateLesson(id: string, req: UpdateLessonReq): Promise<BotLesson> {
+    const updated = await api.updateLesson(id, req);
+    this.botLessons = this.botLessons.map((l) => (l.id === id ? updated : l));
+    return updated;
+  }
+
+  async deleteLesson(id: string) {
+    await api.deleteLesson(id);
+    this.botLessons = this.botLessons.filter((l) => l.id !== id);
+    this.showToast('Lesson deleted');
   }
 
   async toggleGlobalConnector(id: string) {

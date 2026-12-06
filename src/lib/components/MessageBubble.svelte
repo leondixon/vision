@@ -9,7 +9,9 @@
     ArrowRight,
     RefreshCw,
     Pencil,
-    Trash2
+    Trash2,
+    ThumbsUp,
+    ThumbsDown
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import ArtifactCard from './ArtifactCard.svelte';
@@ -38,6 +40,10 @@
   let menuPos = $state<{ x: number; y: number } | null>(null);
   let editing = $state(false);
   let editDraft = $state('');
+  let feedbackOpen = $state<'positive' | 'negative' | null>(null);
+  let feedbackText = $state('');
+  let feedbackScope = $state<'bot' | 'all'>('bot');
+  let savingFeedback = $state(false);
   const quickEmojis = ['👍', '👎', '❤️', '😂', '🎉'];
 
   const swatch = $derived(getEffectiveSwatch(botColor, store.settings.accent));
@@ -83,6 +89,45 @@
   function cancelEdit() {
     editing = false;
     editDraft = '';
+  }
+
+  function openFeedback(polarity: 'positive' | 'negative') {
+    if (feedbackOpen === polarity) {
+      feedbackOpen = null;
+      return;
+    }
+    feedbackOpen = polarity;
+    feedbackScope = 'bot';
+    feedbackText = '';
+  }
+
+  function cancelFeedback() {
+    feedbackOpen = null;
+    feedbackText = '';
+  }
+
+  async function submitFeedback() {
+    if (!feedbackOpen || savingFeedback) return;
+    const trimmed = feedbackText.trim();
+    if (!trimmed) return;
+    savingFeedback = true;
+    try {
+      await store.createLesson({
+        bot_id: feedbackScope === 'bot' ? message.bot_id : null,
+        polarity: feedbackOpen,
+        lesson: trimmed,
+        category: 'general',
+        source_message_id: message.id,
+        source_excerpt: message.content.slice(0, 280),
+        enabled: true
+      });
+      feedbackOpen = null;
+      feedbackText = '';
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to save lesson');
+    } finally {
+      savingFeedback = false;
+    }
   }
 
   async function saveEdit() {
@@ -221,6 +266,28 @@
             </button>
             {#if !isUser && !message.card}
               <button
+                type="button"
+                class="h-btn"
+                class:fb-active-pos={feedbackOpen === 'positive'}
+                title="Good response — reinforce a lesson"
+                aria-label="Thumbs up — reinforce a lesson from this response"
+                aria-pressed={feedbackOpen === 'positive'}
+                onclick={() => openFeedback('positive')}
+              >
+                <ThumbsUp size={13} />
+              </button>
+              <button
+                type="button"
+                class="h-btn"
+                class:fb-active-neg={feedbackOpen === 'negative'}
+                title="Needs improvement — teach a correction"
+                aria-label="Thumbs down — teach a correction from this response"
+                aria-pressed={feedbackOpen === 'negative'}
+                onclick={() => openFeedback('negative')}
+              >
+                <ThumbsDown size={13} />
+              </button>
+              <button
                 class="h-btn"
                 title="Regenerate"
                 onclick={() => store.regenerateMessage(message.id)}
@@ -242,6 +309,80 @@
           </div>
         {/if}
       </div>
+
+      {#if feedbackOpen && !isUser}
+        <div
+          class="feedback-bar"
+          role="region"
+          aria-label={feedbackOpen === 'positive'
+            ? 'Save positive feedback lesson'
+            : 'Save correction lesson'}
+        >
+          <div class="fb-header">
+            <label class="fb-label" for={`fb-input-${message.id}`}>
+              {feedbackOpen === 'positive'
+                ? 'What should this bot keep doing?'
+                : 'What should this bot do differently next time?'}
+            </label>
+            <div class="fb-scope" role="group" aria-label="Lesson scope">
+              <button
+                type="button"
+                class="fb-scope-btn"
+                class:active={feedbackScope === 'bot'}
+                aria-pressed={feedbackScope === 'bot'}
+                onclick={() => (feedbackScope = 'bot')}
+              >
+                This bot
+              </button>
+              <button
+                type="button"
+                class="fb-scope-btn"
+                class:active={feedbackScope === 'all'}
+                aria-pressed={feedbackScope === 'all'}
+                onclick={() => (feedbackScope = 'all')}
+              >
+                All bots
+              </button>
+            </div>
+          </div>
+          <div class="fb-row">
+            <input
+              id={`fb-input-${message.id}`}
+              type="text"
+              class="fb-input selectable"
+              placeholder={feedbackOpen === 'positive'
+                ? 'e.g., Keep summaries concise with exact file paths'
+                : 'e.g., Avoid dumping raw JSON without explaining it'}
+              bind:value={feedbackText}
+              onkeydown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void submitFeedback();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  cancelFeedback();
+                }
+              }}
+            />
+            <button
+              type="button"
+              class="edit-btn ghost"
+              disabled={savingFeedback}
+              onclick={cancelFeedback}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="edit-btn primary"
+              disabled={!feedbackText.trim() || savingFeedback}
+              onclick={() => void submitFeedback()}
+            >
+              {savingFeedback ? 'Saving…' : 'Save'}
+            </button>
+          </div>
+        </div>
+      {/if}
 
       {#if message.attachments.length > 0}
         <div class="attachments-wrap" class:is-user={isUser}>
@@ -927,5 +1068,93 @@
 
   .artifacts-wrap.is-user {
     align-items: flex-end;
+  }
+
+  .h-btn:focus-visible,
+  .fb-scope-btn:focus-visible,
+  .fb-input:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+  }
+
+  .h-btn.fb-active-pos {
+    color: #34d399;
+    background: rgba(52, 211, 153, 0.14);
+  }
+
+  .h-btn.fb-active-neg {
+    color: #f87171;
+    background: rgba(248, 113, 113, 0.14);
+  }
+
+  .feedback-bar {
+    margin-top: 8px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 560px;
+  }
+
+  .fb-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .fb-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .fb-scope {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 999px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .fb-scope-btn {
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .fb-scope-btn.active {
+    background: var(--bg-surface-active);
+    color: var(--text-strong);
+  }
+
+  .fb-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .fb-input {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 9px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-medium);
+    color: var(--text-strong);
+    font-size: 12.5px;
   }
 </style>

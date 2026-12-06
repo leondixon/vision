@@ -31,7 +31,9 @@
     MessagesSquare,
     AlertTriangle,
     Folder,
-    Globe
+    Globe,
+    ThumbsUp,
+    ThumbsDown
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import TypingDots from './TypingDots.svelte';
@@ -78,6 +80,52 @@
   let cardExpandOverrides = $state<Record<string, boolean>>({});
   let mergingRefinementIds = $state<Record<string, boolean>>({});
   let recentlyAbsorbedLayer = $state<'goal' | 'product' | 'technical' | null>(null);
+  let feedbackMsgId = $state<string | null>(null);
+  let feedbackPolarity = $state<'positive' | 'negative'>('negative');
+  let feedbackText = $state('');
+  let feedbackScope = $state<'bot' | 'all'>('bot');
+  let savingFeedback = $state(false);
+
+  function openThreadFeedback(msg: ThreadMessage, polarity: 'positive' | 'negative') {
+    if (feedbackMsgId === msg.id && feedbackPolarity === polarity) {
+      feedbackMsgId = null;
+      return;
+    }
+    feedbackMsgId = msg.id;
+    feedbackPolarity = polarity;
+    feedbackScope = msg.sender_bot_id ? 'bot' : 'all';
+    feedbackText = '';
+  }
+
+  function cancelThreadFeedback() {
+    feedbackMsgId = null;
+    feedbackText = '';
+  }
+
+  async function submitThreadFeedback(msg: ThreadMessage) {
+    if (!thread || savingFeedback) return;
+    const trimmed = feedbackText.trim();
+    if (!trimmed) return;
+    savingFeedback = true;
+    try {
+      await store.createLesson({
+        bot_id: feedbackScope === 'bot' ? msg.sender_bot_id : null,
+        polarity: feedbackPolarity,
+        lesson: trimmed,
+        category: 'general',
+        source_message_id: msg.id,
+        source_thread_id: thread.id,
+        source_excerpt: msg.content.slice(0, 280),
+        enabled: true
+      });
+      feedbackMsgId = null;
+      feedbackText = '';
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to save lesson');
+    } finally {
+      savingFeedback = false;
+    }
+  }
   let recentlyAbsorbedSection = $state<string | null>(null);
   let absorbClearTimer: ReturnType<typeof setTimeout> | null = null;
   let msgMenu = $state<{ msg: ThreadMessage; x: number; y: number } | null>(null);
@@ -1916,6 +1964,28 @@
                         </button>
                         {#if msg.sender_type === 'bot'}
                           <button
+                            type="button"
+                            class="tb-btn"
+                            class:fb-active-pos={feedbackMsgId === msg.id && feedbackPolarity === 'positive'}
+                            title="Good response — reinforce a lesson"
+                            aria-label="Thumbs up — reinforce a lesson from this bot message"
+                            aria-pressed={feedbackMsgId === msg.id && feedbackPolarity === 'positive'}
+                            onclick={() => openThreadFeedback(msg, 'positive')}
+                          >
+                            <ThumbsUp size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            class="tb-btn"
+                            class:fb-active-neg={feedbackMsgId === msg.id && feedbackPolarity === 'negative'}
+                            title="Needs improvement — teach a correction"
+                            aria-label="Thumbs down — teach a correction from this bot message"
+                            aria-pressed={feedbackMsgId === msg.id && feedbackPolarity === 'negative'}
+                            onclick={() => openThreadFeedback(msg, 'negative')}
+                          >
+                            <ThumbsDown size={13} />
+                          </button>
+                          <button
                             class="tb-btn"
                             title="Regenerate"
                             disabled={isStreaming}
@@ -1994,6 +2064,28 @@
                         </button>
                         {#if msg.sender_type === 'bot'}
                           <button
+                            type="button"
+                            class="tb-btn"
+                            class:fb-active-pos={feedbackMsgId === msg.id && feedbackPolarity === 'positive'}
+                            title="Good response — reinforce a lesson"
+                            aria-label="Thumbs up — reinforce a lesson from this bot message"
+                            aria-pressed={feedbackMsgId === msg.id && feedbackPolarity === 'positive'}
+                            onclick={() => openThreadFeedback(msg, 'positive')}
+                          >
+                            <ThumbsUp size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            class="tb-btn"
+                            class:fb-active-neg={feedbackMsgId === msg.id && feedbackPolarity === 'negative'}
+                            title="Needs improvement — teach a correction"
+                            aria-label="Thumbs down — teach a correction from this bot message"
+                            aria-pressed={feedbackMsgId === msg.id && feedbackPolarity === 'negative'}
+                            onclick={() => openThreadFeedback(msg, 'negative')}
+                          >
+                            <ThumbsDown size={13} />
+                          </button>
+                          <button
                             class="tb-btn"
                             title="Regenerate"
                             disabled={isStreaming}
@@ -2046,6 +2138,81 @@
                         </span>
                       </button>
                     {/if}
+                  {/if}
+
+                  {#if feedbackMsgId === msg.id && msg.sender_type === 'bot'}
+                    <div
+                      class="thread-feedback-bar"
+                      role="region"
+                      aria-label={feedbackPolarity === 'positive'
+                        ? 'Save positive feedback lesson'
+                        : 'Save correction lesson'}
+                    >
+                      <div class="tfb-header">
+                        <label class="tfb-label" for={`tfb-input-${msg.id}`}>
+                          {feedbackPolarity === 'positive'
+                            ? `What should ${msg.sender_name} keep doing?`
+                            : `What should ${msg.sender_name} do differently next time?`}
+                        </label>
+                        <div class="tfb-scope" role="group" aria-label="Lesson scope">
+                          <button
+                            type="button"
+                            class="tfb-scope-btn"
+                            class:active={feedbackScope === 'bot'}
+                            aria-pressed={feedbackScope === 'bot'}
+                            disabled={!msg.sender_bot_id}
+                            onclick={() => (feedbackScope = 'bot')}
+                          >
+                            This bot
+                          </button>
+                          <button
+                            type="button"
+                            class="tfb-scope-btn"
+                            class:active={feedbackScope === 'all'}
+                            aria-pressed={feedbackScope === 'all'}
+                            onclick={() => (feedbackScope = 'all')}
+                          >
+                            All bots
+                          </button>
+                        </div>
+                      </div>
+                      <div class="tfb-row">
+                        <input
+                          id={`tfb-input-${msg.id}`}
+                          type="text"
+                          class="tfb-input selectable"
+                          placeholder={feedbackPolarity === 'positive'
+                            ? 'e.g., Keep handoffs crisp with exact test output'
+                            : 'e.g., Verify file paths before proposing edits'}
+                          bind:value={feedbackText}
+                          onkeydown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void submitThreadFeedback(msg);
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              cancelThreadFeedback();
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          class="tfb-btn ghost"
+                          disabled={savingFeedback}
+                          onclick={cancelThreadFeedback}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          class="tfb-btn primary"
+                          disabled={!feedbackText.trim() || savingFeedback}
+                          onclick={() => void submitThreadFeedback(msg)}
+                        >
+                          {savingFeedback ? 'Saving…' : 'Save'}
+                        </button>
+                      </div>
+                    </div>
                   {/if}
 
                   {#if msg.attachments.length > 0}
@@ -4810,5 +4977,119 @@
     border-radius: 50%;
     background: var(--text-strong);
     flex-shrink: 0;
+  }
+
+  .tb-btn:focus-visible,
+  .tfb-scope-btn:focus-visible,
+  .tfb-input:focus-visible,
+  .tfb-btn:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+  }
+
+  .tb-btn.fb-active-pos {
+    color: #34d399;
+    background: rgba(52, 211, 153, 0.14);
+  }
+
+  .tb-btn.fb-active-neg {
+    color: #f87171;
+    background: rgba(248, 113, 113, 0.14);
+  }
+
+  .thread-feedback-bar {
+    margin-top: 8px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 560px;
+  }
+
+  .tfb-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .tfb-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .tfb-scope {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 999px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .tfb-scope-btn {
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: transparent;
+    border: none;
+    cursor: pointer;
+  }
+
+  .tfb-scope-btn.active {
+    background: var(--bg-surface-active);
+    color: var(--text-strong);
+  }
+
+  .tfb-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .tfb-input {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 9px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-medium);
+    color: var(--text-strong);
+    font-size: 12.5px;
+  }
+
+  .tfb-btn {
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    border: 1px solid transparent;
+  }
+
+  .tfb-btn.ghost {
+    background: transparent;
+    border-color: var(--border-medium);
+    color: var(--text-secondary);
+  }
+
+  .tfb-btn.primary {
+    background: var(--accent-color);
+    color: #fff;
+  }
+
+  .tfb-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 </style>

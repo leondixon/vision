@@ -16,3 +16,13 @@ Items intentionally deferred during product validation so we can stay focused on
 - **What:** Support for OpenAI-compatible HTTP endpoints, including local MLX servers (`~/.omlx`) and remote Colab vLLM instances.
 - **Why deferred:** Warm, reusable `agy acp` process sessions already cover daily work cleanly with low latency.
 - **When to revisit:** When offline/private local inference or open-weights experimentation on Colab vLLM becomes a priority.
+
+## Colab GPU Burst Offload (4A)
+- **What:** On-demand Google Colab Pro GPU runtime bridge for heavy ML, media processing, or GPU-accelerated notebook execution launched from Clankers bots.
+- **Why deferred:** Unified Local Mac + Shared GCP VM / Home MacBook remote computer execution (Track 4B) covers browser, CLI, and always-on remote bot tasks without managing Colab session timeouts or notebook tunnels.
+- **When to revisit:** When bots regularly need burst GPU compute (CUDA workloads, local video/audio batch inference, or scientific notebooks) that exceeds CPU-only GCP VMs or a Home MacBook.
+
+## Colab LoRA Fine-Tuning Pipeline (6B)
+- **What:** Automated export of conversation traces into an Unsloth/QLoRA training notebook on Google Colab Pro to fine-tune and serve custom open-weight model adapters.
+- **Why deferred:** Pure-Rust `clankers_eval` (JSONL trace export + deterministic regression scoring) and the instant Self-Learning Feedback Harness (`bot_lessons` prompt adaptation via 👍/👎 feedback) were shipped instead, giving immediate next-turn adaptation across Antigravity ACP models without weight training or hosting overhead.
+- **When to revisit:** When we run a self-hosted open-weight model (e.g., via `~/.omlx` or vLLM) and accumulate hundreds of curated high-signal traces where weight-level specialization outperforms prompt-level lessons.

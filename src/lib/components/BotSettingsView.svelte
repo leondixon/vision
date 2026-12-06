@@ -21,7 +21,9 @@
     Eraser,
     FileText,
     Sparkles,
-    ArrowLeft
+    ArrowLeft,
+    ThumbsUp,
+    ThumbsDown
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import SharePopover from './SharePopover.svelte';
@@ -81,6 +83,13 @@
   let editSkillInst = $state('');
   let savingSkillEdit = $state(false);
 
+  let addingLesson = $state(false);
+  let lessonText = $state('');
+  let lessonPolarity = $state<'positive' | 'negative'>('negative');
+  let lessonScope = $state<'bot' | 'all'>('bot');
+  let lessonCategory = $state('general');
+  let savingLesson = $state(false);
+
   let confirmingClear = $state(false);
   let clearingHistory = $state(false);
   let duplicating = $state(false);
@@ -138,6 +147,7 @@
   );
   const canSaveSkill = $derived(skillName.trim().length > 0);
   const canSaveSkillEdit = $derived(editSkillName.trim().length > 0);
+  const canSaveLesson = $derived(lessonText.trim().length > 0);
   const canPickDirectory = $derived(
     typeof window !== 'undefined' && !!window.clankers?.pickDirectory
   );
@@ -158,8 +168,13 @@
       editingVaultId = null;
       addingSkill = false;
       editingSkillId = null;
+      addingLesson = false;
+      lessonText = '';
       confirmingClear = false;
       customAntigravityModelMode = false;
+      if (currentId) {
+        void store.loadBotLessons(currentId);
+      }
     }
   });
 
@@ -329,6 +344,27 @@
       store.showToast(e?.message || 'Failed to create skill');
     } finally {
       savingSkill = false;
+    }
+  }
+
+  async function saveLesson() {
+    if (!bot || !canSaveLesson || savingLesson) return;
+    savingLesson = true;
+    try {
+      await store.createLesson({
+        bot_id: lessonScope === 'bot' ? bot.id : null,
+        polarity: lessonPolarity,
+        lesson: lessonText.trim(),
+        category: lessonCategory.trim() || 'general',
+        enabled: true
+      });
+      lessonText = '';
+      lessonCategory = 'general';
+      addingLesson = false;
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to save lesson');
+    } finally {
+      savingLesson = false;
     }
   }
 
@@ -1108,6 +1144,185 @@
             </div>
           {/if}
         </div>
+
+        <div class="sec-label">Learned Lessons</div>
+        <div class="section-card" role="region" aria-label="Learned lessons">
+          {#if store.botLessons.length === 0 && !addingLesson}
+            <div class="card-row">
+              <div class="row-left">
+                <span class="ico-box"><Sparkles size={15} /></span>
+                <div>
+                  <div class="row-title">No learned lessons yet</div>
+                  <div class="row-sub">
+                    Use 👍 / 👎 on any bot message or add a rule here to adapt behavior on the very next turn.
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="pill-btn"
+                onclick={() => (addingLesson = true)}
+              >
+                Add lesson
+              </button>
+            </div>
+          {:else}
+            {#each store.botLessons as ls (ls.id)}
+              <div class="card-row" class:lesson-disabled={!ls.enabled}>
+                <div class="row-left">
+                  <span
+                    class="ico-box"
+                    class:lesson-pos-ico={ls.polarity === 'positive'}
+                    class:lesson-neg-ico={ls.polarity !== 'positive'}
+                    aria-hidden="true"
+                  >
+                    {#if ls.polarity === 'positive'}
+                      <ThumbsUp size={14} />
+                    {:else}
+                      <ThumbsDown size={14} />
+                    {/if}
+                  </span>
+                  <div class="row-text">
+                    <div class="row-title lesson-title-row">
+                      <span
+                        class="lesson-badge"
+                        class:pos={ls.polarity === 'positive'}
+                        class:neg={ls.polarity !== 'positive'}
+                      >
+                        {ls.polarity === 'positive' ? 'Do' : 'Avoid'}
+                      </span>
+                      <span class="lesson-scope-tag">
+                        {ls.bot_id ? 'This bot' : 'All bots'}
+                      </span>
+                      {#if ls.applied_count > 0}
+                        <span class="lesson-meta-tag">Applied {ls.applied_count}×</span>
+                      {/if}
+                    </div>
+                    <div class="row-sub lesson-body selectable">{ls.lesson}</div>
+                  </div>
+                </div>
+                <div class="skill-right">
+                  <button
+                    type="button"
+                    class="pill-btn"
+                    role="switch"
+                    aria-checked={ls.enabled}
+                    aria-label={ls.enabled ? `Pause lesson: ${ls.lesson}` : `Enable lesson: ${ls.lesson}`}
+                    onclick={() => store.toggleLesson(ls)}
+                  >
+                    {ls.enabled ? 'Active' : 'Paused'}
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-del"
+                    title="Delete lesson"
+                    aria-label={`Delete lesson: ${ls.lesson}`}
+                    onclick={() => store.deleteLesson(ls.id)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              </div>
+            {/each}
+            {#if !addingLesson}
+              <div class="card-footer">
+                <button
+                  type="button"
+                  class="pill-btn"
+                  onclick={() => (addingLesson = true)}
+                >
+                  Add lesson
+                </button>
+              </div>
+            {/if}
+          {/if}
+
+          {#if addingLesson}
+            <div class="inline-form">
+              <div class="lesson-form-controls">
+                <div class="lesson-seg" role="group" aria-label="Lesson polarity">
+                  <button
+                    type="button"
+                    class="lesson-seg-btn"
+                    class:active={lessonPolarity === 'negative'}
+                    aria-pressed={lessonPolarity === 'negative'}
+                    onclick={() => (lessonPolarity = 'negative')}
+                  >
+                    Avoid / Fix
+                  </button>
+                  <button
+                    type="button"
+                    class="lesson-seg-btn"
+                    class:active={lessonPolarity === 'positive'}
+                    aria-pressed={lessonPolarity === 'positive'}
+                    onclick={() => (lessonPolarity = 'positive')}
+                  >
+                    Do / Reinforce
+                  </button>
+                </div>
+
+                <div class="lesson-seg" role="group" aria-label="Lesson scope">
+                  <button
+                    type="button"
+                    class="lesson-seg-btn"
+                    class:active={lessonScope === 'bot'}
+                    aria-pressed={lessonScope === 'bot'}
+                    onclick={() => (lessonScope = 'bot')}
+                  >
+                    This bot
+                  </button>
+                  <button
+                    type="button"
+                    class="lesson-seg-btn"
+                    class:active={lessonScope === 'all'}
+                    aria-pressed={lessonScope === 'all'}
+                    onclick={() => (lessonScope = 'all')}
+                  >
+                    All bots
+                  </button>
+                </div>
+              </div>
+
+              <label class="sr-only" for="new-lesson-input">Lesson rule</label>
+              <input
+                id="new-lesson-input"
+                type="text"
+                class="f-in selectable"
+                placeholder={lessonPolarity === 'positive'
+                  ? 'e.g., Always include exact file paths and test commands'
+                  : 'e.g., Never skip running cargo test before declaring done'}
+                bind:value={lessonText}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void saveLesson();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    addingLesson = false;
+                  }
+                }}
+              />
+              <div class="edit-actions">
+                <button
+                  type="button"
+                  class="pill-ghost"
+                  disabled={savingLesson}
+                  onclick={() => (addingLesson = false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  class="pill-white"
+                  disabled={!canSaveLesson || savingLesson}
+                  onclick={() => void saveLesson()}
+                >
+                  {savingLesson ? 'Saving...' : 'Save lesson'}
+                </button>
+              </div>
+            </div>
+          {/if}
+        </div>
       {/if}
     </div>
   </section>
@@ -1786,6 +2001,112 @@
   .dark-sel:focus,
   .dark-in:focus {
     border-color: var(--accent-color);
+  }
+
+  .lesson-disabled {
+    opacity: 0.58;
+  }
+
+  .lesson-pos-ico {
+    color: #34d399;
+    background: rgba(52, 211, 153, 0.14);
+  }
+
+  .lesson-neg-ico {
+    color: #f87171;
+    background: rgba(248, 113, 113, 0.14);
+  }
+
+  .lesson-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 3px;
+  }
+
+  .lesson-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 7px;
+    border-radius: 999px;
+  }
+
+  .lesson-badge.pos {
+    background: rgba(52, 211, 153, 0.15);
+    color: #34d399;
+  }
+
+  .lesson-badge.neg {
+    background: rgba(248, 113, 113, 0.15);
+    color: #f87171;
+  }
+
+  .lesson-scope-tag,
+  .lesson-meta-tag {
+    font-size: 11px;
+    color: var(--text-muted);
+    background: var(--bg-surface-hover);
+    padding: 1px 7px;
+    border-radius: 999px;
+  }
+
+  .lesson-body {
+    color: var(--text-strong);
+    white-space: normal;
+  }
+
+  .lesson-form-controls {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .lesson-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 999px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .lesson-seg-btn {
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    background: transparent;
+    border: none;
+    cursor: pointer;
+  }
+
+  .lesson-seg-btn.active {
+    background: var(--bg-surface-active);
+    color: var(--text-strong);
+  }
+
+  .lesson-seg-btn:focus-visible,
+  .pill-btn:focus-visible,
+  .icon-del:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
 
   @media (max-width: 640px) {

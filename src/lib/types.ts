@@ -210,6 +210,42 @@ export interface Skill {
   created_at: string;
 }
 
+export type LessonPolarity = 'positive' | 'negative';
+
+export interface BotLesson {
+  id: string;
+  bot_id: string | null;
+  polarity: LessonPolarity | string;
+  lesson: string;
+  category: string;
+  source_message_id: string | null;
+  source_thread_id: string | null;
+  source_excerpt: string;
+  enabled: boolean;
+  applied_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateLessonReq {
+  bot_id?: string | null;
+  polarity?: LessonPolarity | string;
+  lesson: string;
+  category?: string;
+  source_message_id?: string | null;
+  source_thread_id?: string | null;
+  source_excerpt?: string;
+  enabled?: boolean;
+}
+
+export interface UpdateLessonReq {
+  bot_id?: string | null;
+  polarity?: LessonPolarity | string;
+  lesson?: string;
+  category?: string;
+  enabled?: boolean;
+}
+
 export interface Connector {
   id: string;
   bot_id: string | null;
