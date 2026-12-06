@@ -855,6 +855,47 @@ export interface PrGuideCommitItem {
   deletions: number;
 }
 
+export interface GuideUpdateFile {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  summary: string;
+  importance: string;
+}
+
+export interface GuideUpdateEntry {
+  id: string;
+  revision: number;
+  title: string;
+  is_initial: boolean;
+  summary: string;
+  created_at: string;
+  head_sha: string | null;
+  commits: PrGuideCommitItem[];
+  files: GuideUpdateFile[];
+  reviewed: boolean;
+}
+
+export interface GuideDocState {
+  doc_id: string;
+  doc_path: string;
+  display_path: string;
+  repo_name: string;
+  branch: string;
+  created_at: string;
+  updated_at: string;
+  update_count: number;
+  unreviewed_update_count: number;
+  newly_appended: boolean;
+  last_head_sha: string | null;
+  covered_commit_count: number;
+  reviewed_paths: string[];
+  reviewed_update_ids: string[];
+  updates: GuideUpdateEntry[];
+  markdown: string;
+}
+
 export interface PrGuideResponse {
   roots: PrGuideRoot[];
   active_root: string | null;
@@ -872,6 +913,7 @@ export interface PrGuideResponse {
   groups: PrGuideFeatureGroup[];
   commits?: PrGuideCommitItem[];
   generated_at: string;
+  guide_doc?: GuideDocState | null;
 }
 
 export interface PrGuideFileCommit {

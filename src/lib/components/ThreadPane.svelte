@@ -1093,10 +1093,10 @@
               type="button"
               class="hdr-btn"
               onclick={() => store.openThreadPrGuide(thread.id)}
-              title="Review functionality added in PR Guide"
+              title="Review functionality added in Guide"
             >
               <GitPullRequest size={13} />
-              <span>PR Guide</span>
+              <span>Guide</span>
             </button>
           {/if}
 
@@ -1276,7 +1276,7 @@
                   }}
                 >
                   <GitPullRequest size={14} />
-                  <span>PR Guide</span>
+                  <span>Guide</span>
                 </button>
 
                 <button
@@ -1498,7 +1498,7 @@
                 disabled={!implementationReady}
                 onclick={() => store.openThreadPrGuide(thread.id)}
               >
-                PR Guide
+                Guide
               </button>
             </div>
           </div>
@@ -1543,7 +1543,7 @@
                 class="wpb-btn"
                 onclick={() => store.openThreadPrGuide(thread.id)}
               >
-                PR Guide
+                Guide
               </button>
               <span class="wpb-auto-tag">
                 {#if isStreaming || workingBots.length > 0}
@@ -1557,7 +1557,7 @@
                 class="wpb-btn"
                 onclick={() => store.openThreadPrGuide(thread.id)}
               >
-                PR Guide
+                Guide
               </button>
               <span class="wpb-auto-tag">
                 <CheckCircle2 size={12} />
@@ -2541,10 +2541,10 @@
                     <span class="pr-ready-dot" aria-hidden="true"></span>
                     <span>Implementation done</span>
                   </span>
-                  <span class="bc-preview">Review functionality added in PR Guide</span>
+                  <span class="bc-preview">Review functionality added in Guide</span>
                 </div>
                 <span class="bc-cta">
-                  <span>Open PR Guide</span>
+                  <span>Open Guide</span>
                   <ChevronRight size={13} />
                 </span>
               </button>
@@ -2745,9 +2745,9 @@
                       thread.id,
                       thread.projects?.[0]?.path ?? thread.acp_working_dir ?? null
                     )}
-                  title="Open PR Guide for this project"
+                  title="Open Guide for this project"
                 >
-                  PR Guide
+                  Guide
                 </button>
                 <button type="button" class="edit-link" onclick={() => store.openCreateProject()}>
                   New

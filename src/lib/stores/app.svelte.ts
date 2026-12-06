@@ -115,7 +115,7 @@ export class AppStore {
   private _viewerOpen = $state(false);
   private _viewerWidth = $state(560);
 
-  // Full-width Thread Card Focus, Decisions, Agents Chat, PR Guide & Global Views
+  // Full-width Thread Card Focus, Decisions, Agents Chat, Guide & Global Views
   threadSubView = $state<'chat' | 'card_focus' | 'agents_chat' | 'decisions' | 'pr_guide'>('chat');
   cardFocus = $state<{
     kind: 'decision' | 'message';

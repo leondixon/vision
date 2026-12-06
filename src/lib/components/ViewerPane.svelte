@@ -425,10 +425,10 @@
                   type="button"
                   class="l-ghost-btn"
                   onclick={() => store.openThreadPrGuide(scopeId, wsData?.active_root ?? null)}
-                  title="Open PR Guide for this thread"
+                  title="Open Guide for this thread"
                 >
                   <GitPullRequest size={12} />
-                  <span>PR Guide</span>
+                  <span>Guide</span>
                 </button>
               {/if}
               <button

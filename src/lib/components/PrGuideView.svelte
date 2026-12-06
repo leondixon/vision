@@ -24,9 +24,10 @@
   import { api } from '../api';
   import { parseUnifiedDiff, toSplitRows, type DiffHunk } from '../diff';
   import { detectLanguageFromPath, highlightDiffLine } from '../highlight';
-  import { renderMarkdown } from '../markdown';
+  import { formatMessageTimestamp, renderMarkdown } from '../markdown';
   import { store } from '../stores/app.svelte';
   import type {
+    GuideUpdateEntry,
     PrGuideDiffResponse,
     PrGuideFeatureGroup,
     PrGuideFileCommit,
@@ -37,7 +38,7 @@
     PrGuideResponse
   } from '../types';
 
-  type ActiveTab = 'guide' | 'diff';
+  type ActiveTab = 'guide' | 'diff' | 'doc';
   type DiffLayout = 'unified' | 'split';
   type ReviewScope = 'focused' | 'all';
   type FileCommitMode = 'key_commits' | 'all_commits' | 'combined';
@@ -104,9 +105,15 @@
   let loading = $state(false);
   let errorMsg = $state<string | null>(null);
   let copiedGuide = $state(false);
+  let copiedDocPath = $state(false);
+  let copiedDocMarkdown = $state(false);
   let guideRenderKey = $state(0);
 
-  // Viewed file paths persisted per thread + repo root + effective mode
+  // Living Guide doc incremental updates expand/busy state
+  let manualUpdateExpand = $state<Record<string, boolean>>({});
+  let reviewBusyIds = $state<Record<string, boolean>>({});
+
+  // Viewed file paths persisted per thread + repo root + effective mode (synced with ~/.clankers/guides/)
   let viewedPaths = $state<Record<string, boolean>>({});
 
   // Review feedback comments persisted per thread + repo root + effective mode
@@ -143,11 +150,22 @@
   let canvasWidth = $state(0);
   let loadSeq = 0;
   let diffLoadEpoch = 0;
+  let reviewSyncSeq = 0;
   let copiedGuideTimer: ReturnType<typeof setTimeout> | null = null;
   let copiedPathTimer: ReturnType<typeof setTimeout> | null = null;
+  let copiedDocPathTimer: ReturnType<typeof setTimeout> | null = null;
+  let copiedDocMarkdownTimer: ReturnType<typeof setTimeout> | null = null;
 
   const isNarrow = $derived(canvasWidth > 0 && canvasWidth < 960);
   const gitRoots = $derived((data?.roots ?? []).filter((r) => r.is_git_repo));
+  const guideDoc = $derived(data?.guide_doc ?? null);
+  const orderedGuideUpdates = $derived.by((): GuideUpdateEntry[] => {
+    const list = guideDoc?.updates ?? [];
+    return [...list].reverse();
+  });
+  const renderedGuideDocHtml = $derived(
+    guideDoc?.markdown ? renderMarkdown(guideDoc.markdown) : ''
+  );
 
   function isTestFile(file: PrGuideFileItem): boolean {
     if (file.is_test === true) return true;
@@ -307,7 +325,7 @@
 
   const threadSlug = $derived(data?.thread_context?.slug || thread?.slug || 'thread');
   const breadcrumbTitle = $derived(
-    data?.thread_context?.title || thread?.title || data?.repo_name || 'PR Guide'
+    data?.thread_context?.title || thread?.title || data?.repo_name || 'Guide'
   );
   const headerTitle = $derived(
     data?.thread_context?.goal ||
@@ -316,7 +334,7 @@
       thread?.topic ||
       thread?.title ||
       data?.repo_name ||
-      'PR Guide'
+      'Guide'
   );
 
   const branchMetaLabel = $derived.by(() => {
@@ -846,6 +864,15 @@
     }
   }
 
+  function applyGuideDocViewedPaths(reviewedPaths: string[]) {
+    const next: Record<string, boolean> = {};
+    for (const p of reviewedPaths) {
+      if (typeof p === 'string' && p) next[p] = true;
+    }
+    viewedPaths = next;
+    persistViewedState(next);
+  }
+
   function setFileViewed(filePath: string, value: boolean) {
     const next = { ...viewedPaths };
     if (value) next[filePath] = true;
@@ -865,6 +892,114 @@
     if (!nextVal) {
       void ensureDiffLoaded(file.path);
     }
+
+    if (data?.is_git_repo) {
+      const seq = ++reviewSyncSeq;
+      const scopeType = store.activeThreadId ? 'thread' : 'global';
+      const scopeId = store.activeThreadId ?? null;
+      const repoRoot = data.active_root ?? store.prGuideRoot;
+      void api
+        .updateGuideReview({
+          scope_type: scopeType,
+          scope_id: scopeId,
+          repo_root: repoRoot,
+          path: file.path,
+          reviewed: nextVal
+        })
+        .then((res) => {
+          if (seq !== reviewSyncSeq || !data || !res.guide_doc) return;
+          data = { ...data, guide_doc: res.guide_doc };
+        })
+        .catch(() => {
+          // Keep optimistic local checkmark if background sync fails
+        });
+    }
+  }
+
+  function isUpdateExpanded(update: GuideUpdateEntry): boolean {
+    if (update.id in manualUpdateExpand) {
+      return manualUpdateExpand[update.id];
+    }
+    return !update.reviewed;
+  }
+
+  function toggleUpdateExpand(update: GuideUpdateEntry) {
+    manualUpdateExpand = {
+      ...manualUpdateExpand,
+      [update.id]: !isUpdateExpanded(update)
+    };
+  }
+
+  async function toggleUpdateReviewed(update: GuideUpdateEntry) {
+    if (!data || reviewBusyIds[update.id]) return;
+    const nextReviewed = !update.reviewed;
+    const seq = ++reviewSyncSeq;
+    reviewBusyIds = { ...reviewBusyIds, [update.id]: true };
+
+    const optimisticViewed = { ...viewedPaths };
+    for (const f of update.files) {
+      if (nextReviewed) optimisticViewed[f.path] = true;
+      else delete optimisticViewed[f.path];
+    }
+    viewedPaths = optimisticViewed;
+    persistViewedState(optimisticViewed);
+
+    if (update.id in manualUpdateExpand) {
+      const nextExp = { ...manualUpdateExpand };
+      delete nextExp[update.id];
+      manualUpdateExpand = nextExp;
+    }
+
+    try {
+      const res = await api.updateGuideReview({
+        scope_type: store.activeThreadId ? 'thread' : 'global',
+        scope_id: store.activeThreadId ?? null,
+        repo_root: data.active_root ?? store.prGuideRoot,
+        update_id: update.id,
+        reviewed: nextReviewed
+      });
+      if (seq === reviewSyncSeq && data && res.guide_doc) {
+        data = { ...data, guide_doc: res.guide_doc };
+        applyGuideDocViewedPaths(res.guide_doc.reviewed_paths);
+      }
+    } catch (e: any) {
+      store.showToast(e?.message || 'Unable to update review state');
+      if (seq === reviewSyncSeq && data?.guide_doc) {
+        applyGuideDocViewedPaths(data.guide_doc.reviewed_paths);
+      }
+    } finally {
+      const nextBusy = { ...reviewBusyIds };
+      delete nextBusy[update.id];
+      reviewBusyIds = nextBusy;
+    }
+  }
+
+  async function jumpToUpdateFile(filePath: string) {
+    if (!data) return;
+    let matched: PrGuideFileItem | null = null;
+    for (const grp of data.groups) {
+      const found = grp.files.find((f) => f.path === filePath);
+      if (found) {
+        matched = found;
+        break;
+      }
+    }
+    if (!matched) {
+      store.showToast(`${filePath} is not in the current diff view`);
+      return;
+    }
+    if (hideGenerated && isGeneratedFile(matched)) {
+      hideGenerated = false;
+    }
+    if (hideReviewed && viewedPaths[matched.path]) {
+      hideReviewed = false;
+    }
+    const chapterVisible = visibleChapters.some((ch) => ch.group.id === matched!.group_id);
+    if (activeTab === 'doc' || (activeTab === 'guide' && reviewScope === 'focused' && !chapterVisible)) {
+      activeTab = 'diff';
+    }
+    await tick();
+    await jumpToFileCard(matched);
   }
 
   function toggleCardExpand(file: PrGuideFileItem) {
@@ -1135,8 +1270,12 @@
       if (seq !== loadSeq) return;
       data = res;
       diffLoadEpoch += 1;
+      reviewSyncSeq += 1;
 
       loadViewedState(threadId, res.active_root, res.effective_mode);
+      if (res.guide_doc) {
+        applyGuideDocViewedPaths(res.guide_doc.reviewed_paths);
+      }
       loadCommentsState(threadId, res.active_root, res.effective_mode);
       activeComposer = null;
       composerDraft = '';
@@ -1146,6 +1285,8 @@
       followUpDraft = '';
       askingIds = {};
       manualExpand = {};
+      manualUpdateExpand = {};
+      reviewBusyIds = {};
       expandedFullDiffs = {};
       expandedChapterSupporting = {};
       expandedAllHunks = {};
@@ -1171,7 +1312,7 @@
       }
     } catch (e: any) {
       if (seq !== loadSeq) return;
-      errorMsg = e?.message || 'Unable to load PR Guide';
+      errorMsg = e?.message || 'Unable to load Guide';
     } finally {
       if (seq === loadSeq) {
         loading = false;
@@ -1199,6 +1340,13 @@
     }
   });
 
+  // Fall back to Guide tab if Doc becomes unavailable
+  $effect(() => {
+    if (activeTab === 'doc' && !guideDoc) {
+      activeTab = 'guide';
+    }
+  });
+
   function selectRoot(nextPath: string) {
     store.prGuideRoot = nextPath || null;
   }
@@ -1217,28 +1365,74 @@
     void store.openWorkspaceFileInViewer(fullPath, title, false);
   }
 
-  async function copyFilePath(filePath: string) {
-    openCardMenuPath = null;
+  async function copyTextToClipboard(text: string): Promise<boolean> {
     try {
       if (window.clankers?.copyText) {
-        await window.clankers.copyText(filePath);
-      } else if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(filePath);
+        await window.clankers.copyText(text);
+        return true;
       }
-      copiedPath = filePath;
-      if (copiedPathTimer) clearTimeout(copiedPathTimer);
-      copiedPathTimer = setTimeout(() => {
-        copiedPath = null;
-      }, 1500);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
     } catch {
       // ignore clipboard errors
+    }
+    return false;
+  }
+
+  async function copyFilePath(filePath: string) {
+    openCardMenuPath = null;
+    if (!(await copyTextToClipboard(filePath))) return;
+    copiedPath = filePath;
+    if (copiedPathTimer) clearTimeout(copiedPathTimer);
+    copiedPathTimer = setTimeout(() => {
+      copiedPath = null;
+    }, 1500);
+  }
+
+  async function copyDocPath() {
+    if (!guideDoc) return;
+    if (!(await copyTextToClipboard(guideDoc.display_path))) return;
+    copiedDocPath = true;
+    if (copiedDocPathTimer) clearTimeout(copiedDocPathTimer);
+    copiedDocPathTimer = setTimeout(() => {
+      copiedDocPath = false;
+    }, 1600);
+  }
+
+  async function copyDocMarkdown() {
+    if (!guideDoc?.markdown) return;
+    if (!(await copyTextToClipboard(guideDoc.markdown))) return;
+    copiedDocMarkdown = true;
+    if (copiedDocMarkdownTimer) clearTimeout(copiedDocMarkdownTimer);
+    copiedDocMarkdownTimer = setTimeout(() => {
+      copiedDocMarkdown = false;
+    }, 1800);
+  }
+
+  function handleTabKeydown(e: KeyboardEvent) {
+    const tabs: ActiveTab[] = guideDoc ? ['guide', 'diff', 'doc'] : ['guide', 'diff'];
+    const idx = tabs.indexOf(activeTab);
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      activeTab = tabs[(idx + 1) % tabs.length];
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      activeTab = tabs[(idx - 1 + tabs.length) % tabs.length];
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      activeTab = tabs[0];
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      activeTab = tabs[tabs.length - 1];
     }
   }
 
   function buildMarkdownGuide(): string {
     if (!data) return '';
     const lines: string[] = [];
-    lines.push(`# PR Guide — #${threadSlug}${data.branch ? ` (${data.branch})` : ''}`);
+    lines.push(`# Guide — #${threadSlug}${data.branch ? ` (${data.branch})` : ''}`);
     if (headerTitle) {
       lines.push(`> ${headerTitle}`);
     }
@@ -1334,6 +1528,7 @@
     }
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (isEditableTarget(e.target)) return;
+    if (activeTab === 'doc') return;
     if (visibleFiles.length === 0) return;
 
     if (e.key === 'j' || e.key === 'k') {
@@ -2693,8 +2888,8 @@
         class="pg-icon-circle"
         onclick={() => loadGuide()}
         disabled={loading}
-        title="Refresh PR Guide"
-        aria-label="Refresh PR Guide"
+        title="Refresh Guide"
+        aria-label="Refresh Guide"
       >
         <span class:spinning={loading} class="pg-spin-wrap">
           <RefreshCw size={13} strokeWidth={2} />
@@ -2703,10 +2898,16 @@
     </div>
   </header>
 
-  <!-- 2. Sub-Bar (Guide | Diff tabs + Display options popover) -->
-  {#if data && data.is_git_repo && data.summary.total_files > 0}
+  <!-- 2. Sub-Bar (Guide | Diff | Doc tabs + Display options popover) -->
+  {#if data && data.is_git_repo && (data.summary.total_files > 0 || !!guideDoc)}
     <div class="pg-subbar">
-      <div class="pg-tab-seg" role="tablist" aria-label="PR Guide views">
+      <div
+        class="pg-tab-seg"
+        role="tablist"
+        aria-label="Guide views"
+        tabindex="-1"
+        onkeydown={handleTabKeydown}
+      >
         <button
           type="button"
           role="tab"
@@ -2727,6 +2928,18 @@
         >
           Diff
         </button>
+        {#if guideDoc}
+          <button
+            type="button"
+            role="tab"
+            class="pg-tab-btn"
+            class:active={activeTab === 'doc'}
+            aria-selected={activeTab === 'doc'}
+            onclick={() => (activeTab = 'doc')}
+          >
+            Doc
+          </button>
+        {/if}
       </div>
 
       <div class="pg-subbar-right">
@@ -2753,7 +2966,8 @@
           </div>
         {/if}
 
-        <div class="pg-display-wrap">
+        {#if activeTab !== 'doc'}
+          <div class="pg-display-wrap">
           <button
             type="button"
             class="pg-pill-btn"
@@ -2853,6 +3067,7 @@
             </div>
           {/if}
         </div>
+        {/if}
       </div>
     </div>
   {/if}
@@ -2868,14 +3083,14 @@
       <div class="pg-empty-wrap">
         <div class="pg-empty-card">
           <span class="pg-spin-wrap spinning"><RefreshCw size={18} strokeWidth={1.8} /></span>
-          <h3>Building PR Guide…</h3>
+          <h3>Building Guide…</h3>
           <p>Analyzing changed files and organizing chapters by functionality added.</p>
         </div>
       </div>
     {:else if errorMsg}
       <div class="pg-empty-wrap">
         <div class="pg-empty-card">
-          <h3>Could not load PR Guide</h3>
+          <h3>Could not load Guide</h3>
           <p>{errorMsg}</p>
           <button type="button" class="pg-primary-btn" onclick={() => loadGuide()}>
             Try again
@@ -2893,7 +3108,7 @@
           </p>
         </div>
       </div>
-    {:else if data.summary.total_files === 0}
+    {:else if data.summary.total_files === 0 && !guideDoc}
       <div class="pg-empty-wrap">
         <div class="pg-empty-card">
           <GitBranch size={22} strokeWidth={1.6} />
@@ -2966,9 +3181,116 @@
                   {reviewedVisibleCount} / {reviewProgressTotal} reviewed
                 </span>
               </div>
+
+              {#if guideDoc}
+                <div class="pg-doc-strip" aria-label="Living Guide document">
+                  <div class="pg-doc-strip-left">
+                    <button
+                      type="button"
+                      class="pg-doc-path-btn"
+                      onclick={copyDocPath}
+                      title="Copy path: {guideDoc.doc_path}"
+                      aria-label="Copy Guide file path {guideDoc.display_path}"
+                    >
+                      {#if copiedDocPath}
+                        <Check size={12} strokeWidth={2.2} />
+                        <span>Copied path</span>
+                      {:else}
+                        <FileText size={12} strokeWidth={1.85} />
+                        <span class="pg-doc-path-text">{guideDoc.display_path}</span>
+                      {/if}
+                    </button>
+                    <span class="pg-meta-dot" aria-hidden="true">·</span>
+                    <span class="pg-doc-strip-count">
+                      {guideDoc.update_count === 1 ? '1 entry' : `${guideDoc.update_count} updates`}
+                    </span>
+                    <span class="pg-meta-dot" aria-hidden="true">·</span>
+                    {#if guideDoc.unreviewed_update_count > 0}
+                      <span class="pg-doc-strip-new">
+                        {guideDoc.unreviewed_update_count} new
+                      </span>
+                    {:else}
+                      <span class="pg-doc-strip-done">All reviewed</span>
+                    {/if}
+                  </div>
+                  <button
+                    type="button"
+                    class="pg-doc-view-link"
+                    onclick={() => (activeTab = activeTab === 'doc' ? 'guide' : 'doc')}
+                  >
+                    {#if activeTab === 'doc'}
+                      Back to Guide
+                    {:else}
+                      View Doc <span aria-hidden="true">›</span>
+                    {/if}
+                  </button>
+                </div>
+              {/if}
             </section>
 
-            {#if visibleFiles.length === 0}
+            {#if activeTab === 'doc' && guideDoc}
+              <!-- Living Guide Markdown Doc Tab -->
+              <div
+                class="pg-doc-card"
+                role="tabpanel"
+                aria-label="Living Guide Markdown document"
+              >
+                <header class="pg-doc-card-head">
+                  <div class="pg-doc-card-meta">
+                    <span class="pg-doc-card-ico" aria-hidden="true">
+                      <FileText size={14} strokeWidth={1.9} />
+                    </span>
+                    <code class="pg-doc-card-path selectable" title={guideDoc.doc_path}>
+                      {guideDoc.display_path}
+                    </code>
+                  </div>
+                  <div class="pg-doc-card-actions">
+                    <button
+                      type="button"
+                      class="pg-pill-btn pg-pill-btn-sm"
+                      onclick={copyDocPath}
+                    >
+                      {#if copiedDocPath}
+                        <Check size={12} strokeWidth={2.2} />
+                        <span>Copied path</span>
+                      {:else}
+                        <Copy size={12} strokeWidth={2} />
+                        <span>Copy path</span>
+                      {/if}
+                    </button>
+                    <button
+                      type="button"
+                      class="pg-pill-btn pg-pill-btn-sm"
+                      onclick={copyDocMarkdown}
+                    >
+                      {#if copiedDocMarkdown}
+                        <Check size={12} strokeWidth={2.2} />
+                        <span>Copied Markdown</span>
+                      {:else}
+                        <Copy size={12} strokeWidth={2} />
+                        <span>Copy Markdown</span>
+                      {/if}
+                    </button>
+                  </div>
+                </header>
+                <div class="pg-doc-body selectable">
+                  {@html renderedGuideDocHtml}
+                </div>
+              </div>
+            {:else if data.summary.total_files === 0}
+              <div class="pg-filtered-empty">
+                <p>No uncommitted or branch changes detected right now.</p>
+                {#if mode !== 'branch'}
+                  <button
+                    type="button"
+                    class="pg-inline-btn"
+                    onclick={() => setMode('branch')}
+                  >
+                    Check branch diff
+                  </button>
+                {/if}
+              </div>
+            {:else if visibleFiles.length === 0}
               <div class="pg-filtered-empty">
                 <p>All files are hidden by your current display filters.</p>
                 <button
@@ -2983,6 +3305,188 @@
                 </button>
               </div>
             {:else if activeTab === 'guide'}
+              {#if guideDoc && orderedGuideUpdates.length > 0}
+                <section class="pg-updates-card" aria-label="Incremental Guide updates">
+                  <div class="pg-updates-head">
+                    <div class="pg-updates-head-left">
+                      <h2 class="pg-updates-title">Updates</h2>
+                      <span class="pg-updates-sub">
+                        {#if guideDoc.unreviewed_update_count > 0}
+                          {guideDoc.unreviewed_update_count}
+                          {guideDoc.unreviewed_update_count === 1 ? 'update' : 'updates'} pending review
+                        {:else}
+                          All updates reviewed
+                        {/if}
+                      </span>
+                      {#if guideDoc.newly_appended}
+                        <span class="pg-updates-new-badge">New update</span>
+                      {/if}
+                    </div>
+                    <button
+                      type="button"
+                      class="pg-doc-view-link"
+                      onclick={() => (activeTab = 'doc')}
+                    >
+                      View Doc <span aria-hidden="true">›</span>
+                    </button>
+                  </div>
+
+                  <div class="pg-updates-list">
+                    {#each orderedGuideUpdates as upd (upd.id)}
+                      {@const expanded = isUpdateExpanded(upd)}
+                      {@const busy = !!reviewBusyIds[upd.id]}
+                      {@const tsLabel = formatMessageTimestamp(upd.created_at)}
+                      {#if upd.reviewed && !expanded}
+                        <div class="pg-update-collapsed-row">
+                          <button
+                            type="button"
+                            class="pg-update-collapsed-btn"
+                            aria-expanded="false"
+                            onclick={() => toggleUpdateExpand(upd)}
+                          >
+                            <span class="pg-upd-bullet" aria-hidden="true">•</span>
+                            <span class="pg-upd-collapsed-title">{upd.title}</span>
+                            <span class="pg-meta-dot" aria-hidden="true">·</span>
+                            <span class="pg-upd-collapsed-status">Reviewed</span>
+                            <span class="pg-meta-dot" aria-hidden="true">·</span>
+                            <span class="pg-upd-collapsed-meta">
+                              {upd.files.length} {upd.files.length === 1 ? 'file' : 'files'}
+                            </span>
+                            <span class="pg-upd-expand-hint">
+                              Expand <span aria-hidden="true">›</span>
+                            </span>
+                          </button>
+                        </div>
+                      {:else}
+                        <article class="pg-update-entry" class:is-reviewed={upd.reviewed}>
+                          <div class="pg-update-entry-head">
+                            <button
+                              type="button"
+                              class="pg-update-toggle-btn"
+                              aria-expanded={expanded}
+                              onclick={() => toggleUpdateExpand(upd)}
+                            >
+                              <span class="pg-upd-chev" aria-hidden="true">
+                                {#if expanded}
+                                  <ChevronDown size={13} strokeWidth={2} />
+                                {:else}
+                                  <ChevronRight size={13} strokeWidth={2} />
+                                {/if}
+                              </span>
+                              <span class="pg-upd-title">{upd.title}</span>
+                              {#if tsLabel}
+                                <span class="pg-meta-dot" aria-hidden="true">·</span>
+                                <span class="pg-upd-time">{tsLabel}</span>
+                              {/if}
+                              <span class="pg-meta-dot" aria-hidden="true">·</span>
+                              <span class="pg-upd-counts">
+                                {#if upd.commits.length > 0}
+                                  +{upd.commits.length}
+                                  {upd.commits.length === 1 ? 'commit' : 'commits'} ·
+                                {/if}
+                                {upd.files.length} {upd.files.length === 1 ? 'file' : 'files'}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              class="pg-upd-review-btn"
+                              class:is-reviewed={upd.reviewed}
+                              aria-pressed={upd.reviewed}
+                              aria-label={upd.reviewed
+                                ? `Mark ${upd.title} as unreviewed`
+                                : `Mark ${upd.title} as reviewed`}
+                              disabled={busy}
+                              onclick={() => void toggleUpdateReviewed(upd)}
+                            >
+                              {#if upd.reviewed}
+                                <Check size={12} strokeWidth={2.4} />
+                                <span>Reviewed</span>
+                              {:else}
+                                <span>Mark reviewed</span>
+                              {/if}
+                            </button>
+                          </div>
+
+                          {#if expanded}
+                            <div class="pg-update-entry-body">
+                              {#if upd.summary}
+                                <p class="pg-upd-summary selectable">{upd.summary}</p>
+                              {/if}
+
+                              {#if upd.files.length > 0}
+                                <ul
+                                  class="pg-upd-files"
+                                  aria-label="Changed files in {upd.title}"
+                                >
+                                  {#each upd.files as uf (uf.path)}
+                                    {@const parts = splitPath(uf.path)}
+                                    {@const fileReviewed = !!viewedPaths[uf.path]}
+                                    <li class="pg-upd-file-item">
+                                      <button
+                                        type="button"
+                                        class="pg-upd-file-row"
+                                        class:is-reviewed={fileReviewed}
+                                        onclick={() => void jumpToUpdateFile(uf.path)}
+                                        title={uf.summary ? `${uf.path} — ${uf.summary}` : uf.path}
+                                      >
+                                        <span class="pg-upd-file-left">
+                                          <span class="pg-fl-icon" aria-hidden="true">
+                                            <FileCode2 size={12} strokeWidth={1.85} />
+                                          </span>
+                                          <span class="pg-upd-file-name">{parts.name}</span>
+                                          {#if parts.dir}
+                                            <span class="pg-upd-file-dir">{parts.dir}</span>
+                                          {/if}
+                                        </span>
+                                        <span class="pg-upd-file-right">
+                                          <span class="pg-stat-pair pg-stat-sm">
+                                            {#if uf.additions > 0}
+                                              <span class="stat-add">+{uf.additions}</span>
+                                            {/if}
+                                            {#if uf.deletions > 0}
+                                              <span class="stat-del">-{uf.deletions}</span>
+                                            {/if}
+                                          </span>
+                                          {#if fileReviewed}
+                                            <span class="pg-fl-check" aria-label="Reviewed">
+                                              <Check size={11} strokeWidth={2.5} />
+                                            </span>
+                                          {/if}
+                                        </span>
+                                      </button>
+                                    </li>
+                                  {/each}
+                                </ul>
+                              {/if}
+
+                              {#if upd.commits.length > 0}
+                                <div class="pg-upd-commits" aria-label="Commits in {upd.title}">
+                                  {#each upd.commits as c (c.sha)}
+                                    <div class="pg-upd-commit-row">
+                                      <code class="pg-upd-commit-sha">{c.short_sha}</code>
+                                      <span class="pg-upd-commit-subj">{c.subject}</span>
+                                      <span class="pg-stat-pair pg-stat-sm">
+                                        {#if c.additions > 0}
+                                          <span class="stat-add">+{c.additions}</span>
+                                        {/if}
+                                        {#if c.deletions > 0}
+                                          <span class="stat-del">-{c.deletions}</span>
+                                        {/if}
+                                      </span>
+                                    </div>
+                                  {/each}
+                                </div>
+                              {/if}
+                            </div>
+                          {/if}
+                        </article>
+                      {/if}
+                    {/each}
+                  </div>
+                </section>
+              {/if}
+
               <!-- 4. Guide Tab: Two-Column Aligned Chapter Bands -->
               <div class="pg-chapters-stack">
                 {#each visibleChapters as ch (ch.group.id)}
@@ -5218,5 +5722,559 @@
     background: var(--accent-soft);
     border-color: var(--accent-border);
     color: var(--accent-color);
+  }
+
+  /* Quiet Living Guide Doc Strip */
+  .pg-doc-strip {
+    margin-top: 12px;
+    padding: 7px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .pg-doc-strip-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .pg-doc-path-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 6px;
+    margin-left: -6px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    cursor: pointer;
+    max-width: 100%;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .pg-doc-path-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .pg-doc-path-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pg-doc-strip-count {
+    color: var(--text-secondary);
+  }
+
+  .pg-doc-strip-new {
+    color: var(--text-strong);
+    font-weight: 600;
+  }
+
+  .pg-doc-strip-done {
+    color: var(--text-muted);
+  }
+
+  .pg-doc-view-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 550;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .pg-doc-view-link:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  /* Incremental Updates Card */
+  .pg-updates-card {
+    margin-bottom: 28px;
+    border-radius: 12px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    overflow: hidden;
+  }
+
+  .pg-updates-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 16px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .pg-updates-head-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .pg-updates-title {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 620;
+    color: var(--text-strong);
+  }
+
+  .pg-updates-sub {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .pg-updates-new-badge {
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-chat);
+    color: var(--text-strong);
+    font-size: 11px;
+    font-weight: 550;
+  }
+
+  .pg-updates-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .pg-update-collapsed-row + .pg-update-collapsed-row,
+  .pg-update-collapsed-row + .pg-update-entry,
+  .pg-update-entry + .pg-update-collapsed-row,
+  .pg-update-entry + .pg-update-entry {
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .pg-update-collapsed-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 9px 16px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .pg-update-collapsed-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .pg-upd-bullet {
+    color: var(--text-muted);
+  }
+
+  .pg-upd-collapsed-title {
+    font-weight: 550;
+    color: var(--text-secondary);
+  }
+
+  .pg-upd-collapsed-status {
+    color: var(--text-muted);
+  }
+
+  .pg-upd-collapsed-meta {
+    color: var(--text-muted);
+  }
+
+  .pg-upd-expand-hint {
+    margin-left: auto;
+    color: var(--text-secondary);
+    font-weight: 500;
+  }
+
+  .pg-update-entry {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .pg-update-entry-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 16px;
+    flex-wrap: wrap;
+  }
+
+  .pg-update-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 2px 4px;
+    margin-left: -4px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12.5px;
+    cursor: pointer;
+    flex-wrap: wrap;
+    text-align: left;
+    transition: background 0.12s ease;
+  }
+
+  .pg-update-toggle-btn:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .pg-upd-chev {
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-muted);
+  }
+
+  .pg-upd-title {
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .pg-upd-time,
+  .pg-upd-counts {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .pg-upd-review-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-chat);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 550;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+  }
+
+  .pg-upd-review-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .pg-upd-review-btn.is-reviewed {
+    border-color: var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+  }
+
+  .pg-upd-review-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .pg-update-entry-body {
+    padding: 0 16px 14px 34px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .pg-upd-summary {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-primary);
+  }
+
+  .pg-upd-files {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chat);
+    overflow: hidden;
+  }
+
+  .pg-upd-file-item + .pg-upd-file-item {
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .pg-upd-file-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 10px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.12s ease;
+  }
+
+  .pg-upd-file-row:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .pg-upd-file-row.is-reviewed .pg-upd-file-name {
+    color: var(--text-secondary);
+  }
+
+  .pg-upd-file-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .pg-upd-file-name {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 550;
+    color: var(--text-primary);
+    white-space: nowrap;
+  }
+
+  .pg-upd-file-dir {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pg-upd-file-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+
+  .pg-upd-commits {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .pg-upd-commit-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    min-width: 0;
+  }
+
+  .pg-upd-commit-sha {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chat);
+    color: var(--text-primary);
+    flex-shrink: 0;
+  }
+
+  .pg-upd-commit-subj {
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+  }
+
+  /* Living Guide Markdown Doc Tab */
+  .pg-doc-card {
+    border-radius: 12px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    overflow: hidden;
+  }
+
+  .pg-doc-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+  }
+
+  .pg-doc-card-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .pg-doc-card-ico {
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .pg-doc-card-path {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pg-doc-card-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .pg-pill-btn-sm {
+    height: 27px;
+    padding: 0 10px;
+    font-size: 11.5px;
+  }
+
+  .pg-doc-body {
+    padding: 24px 28px 32px;
+    color: var(--text-primary);
+    font-size: 14px;
+    line-height: 1.65;
+    max-width: 860px;
+  }
+
+  .pg-doc-body :global(h1) {
+    margin: 0 0 12px;
+    font-size: 20px;
+    font-weight: 650;
+    line-height: 1.3;
+    letter-spacing: -0.015em;
+    color: var(--text-strong);
+  }
+
+  .pg-doc-body :global(h2) {
+    margin: 22px 0 8px;
+    font-size: 16px;
+    font-weight: 620;
+    line-height: 1.35;
+    color: var(--text-strong);
+  }
+
+  .pg-doc-body :global(h3) {
+    margin: 16px 0 6px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .pg-doc-body :global(h4) {
+    margin: 14px 0 4px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .pg-doc-body :global(p) {
+    margin: 0 0 10px;
+    color: var(--text-primary);
+  }
+
+  .pg-doc-body :global(blockquote) {
+    margin: 0 0 14px;
+    padding: 8px 12px;
+    border-left: 2px solid var(--border-medium);
+    background: var(--bg-chat);
+    border-radius: 0 8px 8px 0;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+  }
+
+  .pg-doc-body :global(blockquote p) {
+    margin: 0;
+    color: var(--text-secondary);
+  }
+
+  .pg-doc-body :global(hr) {
+    margin: 22px 0;
+    border: none;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .pg-doc-body :global(ul),
+  .pg-doc-body :global(ol) {
+    margin: 0 0 12px 20px;
+    padding: 0;
+  }
+
+  .pg-doc-body :global(li) {
+    margin: 4px 0;
+    color: var(--text-primary);
+  }
+
+  .pg-doc-body :global(code) {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--bg-chat);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .pg-doc-body :global(pre) {
+    margin: 10px 0 14px;
+    padding: 12px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chat);
+    overflow-x: auto;
+  }
+
+  .pg-doc-body :global(pre code) {
+    padding: 0;
+    border: none;
+    background: transparent;
+  }
+
+  .pg-doc-body :global(em) {
+    color: var(--text-secondary);
   }
 </style>

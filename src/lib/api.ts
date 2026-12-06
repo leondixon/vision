@@ -18,6 +18,7 @@ import type {
   CreateArtifactRequest,
   CreateLessonReq,
   EvalSummaryResponse,
+  GuideDocState,
   IntegrationCheck,
   IntegrationsModelsResponse,
   IntegrationsStatusResponse,
@@ -699,7 +700,7 @@ export const api = {
     if (params?.root) qs.set('root', params.root);
     if (params?.mode) qs.set('mode', params.mode);
     const q = qs.toString();
-    return jsonFetch<PrGuideResponse>(`/api/workspace/pr-guide${q ? `?${q}` : ''}`);
+    return jsonFetch<PrGuideResponse>(`/api/workspace/guide${q ? `?${q}` : ''}`);
   },
 
   getPrGuideDiff: (params: {
@@ -715,13 +716,26 @@ export const api = {
     if (params.root) qs.set('root', params.root);
     if (params.mode) qs.set('mode', params.mode);
     qs.set('path', params.path);
-    return jsonFetch<PrGuideDiffResponse>(`/api/workspace/pr-guide/diff?${qs.toString()}`);
+    return jsonFetch<PrGuideDiffResponse>(`/api/workspace/guide/diff?${qs.toString()}`);
   },
 
   askPrGuideQuestion: (body: PrGuideAskRequest) =>
-    jsonFetch<PrGuideAskResponse>('/api/workspace/pr-guide/ask', {
+    jsonFetch<PrGuideAskResponse>('/api/workspace/guide/ask', {
       method: 'POST',
       body: JSON.stringify(body)
+    }),
+
+  updateGuideReview: (payload: {
+    scope_type: string;
+    scope_id?: string | null;
+    repo_root?: string | null;
+    path?: string | null;
+    update_id?: string | null;
+    reviewed: boolean;
+  }) =>
+    jsonFetch<{ ok: boolean; guide_doc: GuideDocState | null }>('/api/workspace/guide/review', {
+      method: 'POST',
+      body: JSON.stringify(payload)
     }),
 
   async streamSse(
