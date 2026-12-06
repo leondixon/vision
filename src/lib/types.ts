@@ -342,6 +342,10 @@ export interface ThreadDecision {
   resolution: string;
   sub_thread_id: string | null;
   message_count: number;
+  category?: 'product' | 'technical' | string;
+  refines_layer?: 'goal' | 'product' | 'technical' | null;
+  refines_section?: string | null;
+  proposed_change?: string | null;
   created_at: string;
   updated_at: string;
   resolved_at: string | null;
@@ -363,6 +367,12 @@ export interface ThreadWorkflow {
   spec_markdown: string;
   spec_message_id: string | null;
   spec_approved_at: string | null;
+  goal_version?: number;
+  last_refined_note?: string | null;
+  last_refined_section?: string | null;
+  last_refined_at?: string | null;
+  product_promoted_at?: string | null;
+  technical_promoted_at?: string | null;
   updated_at: string;
 }
 
@@ -737,6 +747,8 @@ export interface PrGuideFileItem {
   is_generated?: boolean;
   key_hunk_count?: number;
   total_hunk_count?: number;
+  commit_count?: number;
+  key_commit_count?: number;
   key_changes?: string[];
 }
 
@@ -767,6 +779,18 @@ export interface PrGuideSummary {
   focused_review_minutes?: number;
 }
 
+export interface PrGuideCommitItem {
+  sha: string;
+  short_sha: string;
+  subject: string;
+  committed_at: string;
+  category: string;
+  importance: 'key' | 'supporting' | string;
+  file_count: number;
+  additions: number;
+  deletions: number;
+}
+
 export interface PrGuideResponse {
   roots: PrGuideRoot[];
   active_root: string | null;
@@ -782,7 +806,23 @@ export interface PrGuideResponse {
   summary: PrGuideSummary;
   must_review: PrGuideFileItem[];
   groups: PrGuideFeatureGroup[];
+  commits?: PrGuideCommitItem[];
   generated_at: string;
+}
+
+export interface PrGuideFileCommit {
+  sha: string;
+  short_sha: string;
+  subject: string;
+  committed_at: string;
+  category: string;
+  importance: 'key' | 'supporting' | string;
+  additions: number;
+  deletions: number;
+  diff: string;
+  hunks: PrGuideHunkItem[];
+  key_hunk_count: number;
+  total_hunk_count: number;
 }
 
 export interface PrGuideDiffResponse {
@@ -795,6 +835,9 @@ export interface PrGuideDiffResponse {
   hunks?: PrGuideHunkItem[];
   key_hunk_count?: number;
   total_hunk_count?: number;
+  commits?: PrGuideFileCommit[];
+  key_commit_count?: number;
+  total_commit_count?: number;
 }
 
 export interface PrGuideQaTurn {

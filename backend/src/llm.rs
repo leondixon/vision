@@ -323,11 +323,11 @@ fn resolve_thread_system_prompt(
             );
         } else if is_tech_lead_bot(bot) {
             extra.push_str(
-                "\n\nPlan-Execute Planner & Reviewer role (higher intelligence): Investigate read-only, produce a concrete step-by-step plan naming target files/symbols, exact verification commands, and `Re-plan if:` triggers, then hand off execution by tagging @Builder. When @Builder hands back, review their diff/verification results and either send targeted fixes back to @Builder, hand to @QA Reviewer, or—once verified and complete—hand back to @Chief of Staff (or if Chief of Staff is not in the thread, write a crisp final summary reporting ONLY what landed and how it was verified, without raw code blocks or test scripts).",
+                "\n\nPlan-Execute Planner & Reviewer role (higher intelligence): Investigate read-only, produce a concrete step-by-step plan naming target files/symbols, exact verification commands, and `Re-plan if:` triggers, and organize planned steps along very atomic commit boundaries separating core behavior changes from refactors, styling, and tests, then hand off execution by tagging @Builder. When @Builder hands back, review their diff/verification results and either send targeted fixes back to @Builder, hand to @QA Reviewer, or—once verified and complete—hand back to @Chief of Staff (or if Chief of Staff is not in the thread, write a crisp final summary reporting ONLY what landed and how it was verified, without raw code blocks or test scripts).",
             );
         } else if is_builder_bot(bot) {
             extra.push_str(
-                "\n\nPlan-Execute Executor role (fast execution): Wait for @Tech Lead's plan on non-trivial changes, execute each step faithfully without re-planning, verify with builds/tests, and always hand back to @Tech Lead with concrete results if a `Re-plan if:` trigger hits, when blocked, or when ready for final review.",
+                "\n\nPlan-Execute Executor role (fast execution): Wait for @Tech Lead's plan on non-trivial changes, execute each step faithfully without re-planning, verify with builds/tests, and in git repositories make very atomic commits per verified logical step using conventional subjects (`feat:`, `fix:`, `security:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`) so PR Guide can isolate important changes per file (never push unless explicitly asked). Always hand back to @Tech Lead with concrete results if a `Re-plan if:` trigger hits, when blocked, or when ready for final review.",
             );
         }
     }
@@ -529,6 +529,34 @@ impl ArtifactToolHook {
 // Public Streaming Entrypoints (Antigravity ACP only)
 // ============================================================================
 
+const MAX_PROMPT_LESSONS: usize = 12;
+
+pub(crate) fn append_active_lessons_for_bot(
+    sys: &mut String,
+    bot_id: &str,
+    db: Option<&Database>,
+) {
+    let Some(database) = db else {
+        return;
+    };
+    let Ok(lessons) = database.list_active_lessons_for_bot(bot_id) else {
+        return;
+    };
+    if let Some(block) = crate::feedback::format_lessons_for_system_prompt(&lessons, MAX_PROMPT_LESSONS) {
+        if !sys.is_empty() {
+            sys.push_str("\n\n");
+        }
+        sys.push_str(&block);
+        let applied_ids: Vec<String> = lessons
+            .iter()
+            .filter(|l| l.enabled && !l.lesson.trim().is_empty())
+            .take(MAX_PROMPT_LESSONS)
+            .map(|l| l.id.clone())
+            .collect();
+        let _ = database.increment_lessons_applied(&applied_ids);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn stream_reply_with_context(
     bot: Bot,
@@ -537,13 +565,14 @@ pub fn stream_reply_with_context(
     settings: AppSettings,
     extra_system_context: Option<String>,
     _workspace_bots: Vec<Bot>,
-    _db: Option<Database>,
+    db: Option<Database>,
     _artifact_hook: Option<ArtifactToolHook>,
 ) -> mpsc::Receiver<Result<String, String>> {
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
         let (_provider, model) = resolve_effective_provider_model(&bot, &settings);
-        let sys = resolve_system_prompt(&bot, &skills, &settings, extra_system_context.as_deref());
+        let mut sys = resolve_system_prompt(&bot, &skills, &settings, extra_system_context.as_deref());
+        append_active_lessons_for_bot(&mut sys, &bot.id, db.as_ref());
         let turns = build_dm_turns(&history);
         let prompt = format_dm_prompt_from_turns(&turns);
         let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
@@ -592,19 +621,20 @@ pub fn stream_thread_reply(
     skills: Vec<Skill>,
     settings: AppSettings,
     workspace_context: Option<String>,
-    _db: Option<Database>,
+    db: Option<Database>,
     _artifact_hook: Option<ArtifactToolHook>,
 ) -> mpsc::Receiver<Result<String, String>> {
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
         let (_provider, model) = resolve_effective_provider_model(&bot, &settings);
-        let sys = resolve_thread_system_prompt(
+        let mut sys = resolve_thread_system_prompt(
             &bot,
             &thread,
             &skills,
             &settings,
             workspace_context.as_deref(),
         );
+        append_active_lessons_for_bot(&mut sys, &bot.id, db.as_ref());
         let effective_working_dir: Option<String> = thread
             .acp_working_dir
             .as_deref()

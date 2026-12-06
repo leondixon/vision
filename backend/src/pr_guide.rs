@@ -14,6 +14,9 @@ const MAX_DIFF_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_FILES_TO_SCAN: usize = 60;
 const MAX_FEATURE_GROUPS: usize = 6;
 const MAX_KEY_FILES_GLOBAL: usize = 12;
+const MAX_COMMITS_TO_SCAN: usize = 40;
+const MAX_FILE_COMMITS: usize = 20;
+const MAX_PER_COMMIT_DIFF_BYTES: usize = 64 * 1024;
 const EMPTY_TREE_HASH: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +52,8 @@ pub struct PrGuideFileItem {
     pub is_generated: bool,
     pub key_hunk_count: usize,
     pub total_hunk_count: usize,
+    pub commit_count: usize,
+    pub key_commit_count: usize,
     pub key_changes: Vec<String>,
     pub reason: String,
     pub signals: Vec<String>,
@@ -85,6 +90,19 @@ pub struct PrGuideSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrGuideCommitItem {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub committed_at: String,
+    pub category: String,
+    pub importance: String,
+    pub file_count: usize,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrGuideResponse {
     pub roots: Vec<PrGuideRoot>,
     pub active_root: Option<String>,
@@ -100,6 +118,7 @@ pub struct PrGuideResponse {
     pub summary: PrGuideSummary,
     pub must_review: Vec<PrGuideFileItem>,
     pub groups: Vec<PrGuideFeatureGroup>,
+    pub commits: Vec<PrGuideCommitItem>,
     pub generated_at: String,
 }
 
@@ -121,6 +140,22 @@ pub struct PrGuideHunkItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrGuideFileCommit {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub committed_at: String,
+    pub category: String,
+    pub importance: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub diff: String,
+    pub hunks: Vec<PrGuideHunkItem>,
+    pub key_hunk_count: usize,
+    pub total_hunk_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrGuideDiffResponse {
     pub path: String,
     pub status: String,
@@ -131,6 +166,9 @@ pub struct PrGuideDiffResponse {
     pub hunks: Vec<PrGuideHunkItem>,
     pub key_hunk_count: usize,
     pub total_hunk_count: usize,
+    pub commits: Vec<PrGuideFileCommit>,
+    pub key_commit_count: usize,
+    pub total_commit_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1272,6 +1310,8 @@ pub fn score_and_classify_file(
         is_generated,
         key_hunk_count,
         total_hunk_count,
+        commit_count: 0,
+        key_commit_count: 0,
         key_changes,
         reason,
         signals,
@@ -3287,6 +3327,7 @@ fn is_file_focus_eligible(f: &PrGuideFileItem) -> bool {
         && !lower.ends_with(".scss")
         && f.score >= 60
         && (f.total_hunk_count == 0 || f.key_hunk_count > 0)
+        && (f.commit_count == 0 || f.key_commit_count > 0 || matches!(f.role.as_str(), "security" | "database"))
 }
 
 fn assign_chapter_focus_tiers(groups: &mut [PrGuideFeatureGroup]) {
@@ -3509,6 +3550,442 @@ fn is_priority_role(role: &str) -> bool {
     matches!(role, "api" | "database" | "security" | "integration" | "logic")
 }
 
+fn normalize_numstat_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.find('}')) {
+        if open < close {
+            let inside = &trimmed[open + 1..close];
+            if let Some((_, new_part)) = inside.split_once("=>") {
+                let prefix = &trimmed[..open];
+                let suffix = &trimmed[close + 1..];
+                let joined = format!("{prefix}{}{suffix}", new_part.trim());
+                return joined.replace("//", "/").trim_start_matches('/').to_string();
+            }
+        }
+    }
+    if let Some((_, new_part)) = trimmed.split_once("=>") {
+        return new_part.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+fn conventional_commit_prefix(subject: &str) -> Option<String> {
+    let trimmed = subject.trim();
+    let colon_idx = trimmed.find(':')?;
+    if colon_idx == 0 || colon_idx > 32 {
+        return None;
+    }
+    let head = trimmed[..colon_idx].trim();
+    let base = head
+        .split('(')
+        .next()
+        .unwrap_or(head)
+        .trim()
+        .trim_end_matches('!')
+        .to_ascii_lowercase();
+    if base.is_empty() || base.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
+        return None;
+    }
+    Some(base)
+}
+
+fn classify_commit(subject: &str, touched_paths: &[String]) -> (&'static str, &'static str) {
+    if let Some(prefix) = conventional_commit_prefix(subject) {
+        match prefix.as_str() {
+            "feat" | "feature" => return ("feature", "key"),
+            "fix" | "bugfix" | "hotfix" => return ("fix", "key"),
+            "sec" | "security" => return ("security", "key"),
+            "perf" => return ("perf", "key"),
+            "api" | "schema" | "migration" => return ("api", "key"),
+            "style" | "css" | "ui-polish" => return ("style", "supporting"),
+            "format" | "fmt" | "lint" => return ("format", "supporting"),
+            "refactor" | "rename" | "cleanup" | "clean" | "move" => return ("refactor", "supporting"),
+            "test" | "tests" => return ("test", "supporting"),
+            "docs" | "doc" => return ("docs", "supporting"),
+            "chore" | "build" | "ci" | "deps" | "typo" | "wiring" => return ("chore", "supporting"),
+            _ => {}
+        }
+    }
+
+    if !touched_paths.is_empty() {
+        let all_tests = touched_paths
+            .iter()
+            .all(|p| is_test_path(&p.replace('\\', "/").to_ascii_lowercase()));
+        if all_tests {
+            return ("test", "supporting");
+        }
+        let all_docs = touched_paths
+            .iter()
+            .all(|p| is_docs_path(&p.replace('\\', "/").to_ascii_lowercase()));
+        if all_docs {
+            return ("docs", "supporting");
+        }
+        let all_generated = touched_paths
+            .iter()
+            .all(|p| is_generated_path(&p.replace('\\', "/").to_ascii_lowercase()));
+        if all_generated {
+            return ("chore", "supporting");
+        }
+    }
+
+    let lower = subject.to_ascii_lowercase();
+    if lower.contains("format")
+        || lower.contains("prettier")
+        || lower.contains("eslint")
+        || lower.contains("rustfmt")
+        || lower.contains("whitespace")
+    {
+        return ("format", "supporting");
+    }
+    if lower.contains("styling")
+        || lower.contains("padding")
+        || lower.contains("margin")
+        || lower.contains("border-radius")
+    {
+        return ("style", "supporting");
+    }
+    if lower.contains("rename")
+        || lower.contains("refactor")
+        || lower.contains("cleanup")
+        || lower.contains("unused import")
+    {
+        return ("refactor", "supporting");
+    }
+    if lower.contains("unit test") || lower.contains("add test") {
+        return ("test", "supporting");
+    }
+    if lower.contains("readme") || lower.contains("documentation") {
+        return ("docs", "supporting");
+    }
+    if lower.contains("typo") || lower.contains("chore") {
+        return ("chore", "supporting");
+    }
+
+    ("logic", "key")
+}
+
+fn classify_file_commit(
+    subject: &str,
+    path: &str,
+    _role: &str,
+    hunks: &[PrGuideHunkItem],
+) -> (&'static str, &'static str) {
+    let (mut category, mut importance) = classify_commit(subject, &[path.to_string()]);
+
+    if let Some(sec_or_schema) = hunks
+        .iter()
+        .find(|h| matches!(h.category.as_str(), "security" | "schema"))
+    {
+        let cat = if sec_or_schema.category == "security" {
+            "security"
+        } else {
+            "schema"
+        };
+        return (cat, "key");
+    }
+
+    let has_explicit_key_prefix = conventional_commit_prefix(subject).is_some_and(|p| {
+        matches!(
+            p.as_str(),
+            "feat" | "feature" | "fix" | "bugfix" | "hotfix" | "sec" | "security" | "perf" | "api" | "schema" | "migration"
+        )
+    });
+
+    if importance == "key"
+        && !has_explicit_key_prefix
+        && !hunks.is_empty()
+        && hunks.iter().all(|h| h.importance != "key")
+    {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for h in hunks {
+            *counts.entry(h.category.as_str()).or_insert(0) += 1;
+        }
+        let dominant = counts
+            .into_iter()
+            .max_by_key(|(_, count)| *count)
+            .map(|(cat, _)| cat)
+            .unwrap_or("boilerplate");
+        category = match dominant {
+            "imports" => "imports",
+            "style" => "style",
+            "test" => "test",
+            "docs" => "docs",
+            _ => "chore",
+        };
+        importance = "supporting";
+    }
+
+    (category, importance)
+}
+
+fn collect_branch_commits(
+    repo_path: &Path,
+    effective_mode: &str,
+    has_head: bool,
+    base_ref: Option<&str>,
+) -> (Vec<PrGuideCommitItem>, HashMap<String, (usize, usize)>) {
+    if effective_mode != "branch" || !has_head {
+        return (Vec::new(), HashMap::new());
+    }
+    let Some(base_target) = resolve_diff_base_target(repo_path, effective_mode, has_head, base_ref)
+    else {
+        return (Vec::new(), HashMap::new());
+    };
+    let range = if base_target == EMPTY_TREE_HASH {
+        "HEAD".to_string()
+    } else {
+        format!("{base_target}..HEAD")
+    };
+    let Ok(bytes) = run_git(
+        repo_path,
+        &[
+            "log",
+            "--no-merges",
+            "--reverse",
+            "--max-count=40",
+            "--numstat",
+            "--format====COMMIT===%H%x1f%h%x1f%s%x1f%aI",
+            &range,
+        ],
+    ) else {
+        return (Vec::new(), HashMap::new());
+    };
+
+    struct PendingCommit {
+        sha: String,
+        short_sha: String,
+        subject: String,
+        committed_at: String,
+        touched_paths: Vec<String>,
+        additions: u64,
+        deletions: u64,
+    }
+
+    let mut parsed_commits: Vec<PendingCommit> = Vec::new();
+    let mut current: Option<PendingCommit> = None;
+
+    let raw_text = String::from_utf8_lossy(&bytes);
+    for line in raw_text.lines() {
+        if let Some(rest) = line.strip_prefix("===COMMIT===") {
+            if let Some(prev) = current.take() {
+                parsed_commits.push(prev);
+                if parsed_commits.len() >= MAX_COMMITS_TO_SCAN {
+                    break;
+                }
+            }
+            let mut parts = rest.splitn(4, '\x1f');
+            let sha = parts.next().unwrap_or("").trim().to_string();
+            let short_sha = parts.next().unwrap_or("").trim().to_string();
+            let subject = parts.next().unwrap_or("").trim().to_string();
+            let committed_at = parts.next().unwrap_or("").trim().to_string();
+            if !sha.is_empty() {
+                current = Some(PendingCommit {
+                    sha,
+                    short_sha,
+                    subject,
+                    committed_at,
+                    touched_paths: Vec::new(),
+                    additions: 0,
+                    deletions: 0,
+                });
+            }
+        } else if let Some(ref mut cur) = current {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut cols = trimmed.splitn(3, '\t');
+            let add_s = cols.next().unwrap_or("0");
+            let del_s = cols.next().unwrap_or("0");
+            let Some(raw_path) = cols.next() else {
+                continue;
+            };
+            let norm_path = normalize_numstat_path(raw_path);
+            if norm_path.is_empty() {
+                continue;
+            }
+            cur.additions += add_s.parse::<u64>().unwrap_or(0);
+            cur.deletions += del_s.parse::<u64>().unwrap_or(0);
+            if !cur.touched_paths.contains(&norm_path) {
+                cur.touched_paths.push(norm_path);
+            }
+        }
+    }
+    if let Some(last) = current {
+        if parsed_commits.len() < MAX_COMMITS_TO_SCAN {
+            parsed_commits.push(last);
+        }
+    }
+
+    let mut out_commits: Vec<PrGuideCommitItem> = Vec::with_capacity(parsed_commits.len());
+    let mut file_counts: HashMap<String, (usize, usize)> = HashMap::new();
+
+    for c in parsed_commits {
+        let (category, importance) = classify_commit(&c.subject, &c.touched_paths);
+        let is_key = importance == "key";
+        for p in &c.touched_paths {
+            let entry = file_counts.entry(p.clone()).or_insert((0, 0));
+            entry.0 += 1;
+            if is_key {
+                entry.1 += 1;
+            }
+        }
+        out_commits.push(PrGuideCommitItem {
+            sha: c.sha,
+            short_sha: c.short_sha,
+            subject: c.subject,
+            committed_at: c.committed_at,
+            category: category.to_string(),
+            importance: importance.to_string(),
+            file_count: c.touched_paths.len(),
+            additions: c.additions,
+            deletions: c.deletions,
+        });
+    }
+
+    (out_commits, file_counts)
+}
+
+fn count_diff_add_del(diff_text: &str) -> (u64, u64) {
+    let mut additions = 0u64;
+    let mut deletions = 0u64;
+    for line in diff_text.lines() {
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        if line.starts_with('+') {
+            additions += 1;
+        } else if line.starts_with('-') {
+            deletions += 1;
+        }
+    }
+    (additions, deletions)
+}
+
+fn collect_file_commits(
+    repo_path: &Path,
+    effective_mode: &str,
+    has_head: bool,
+    base_ref: Option<&str>,
+    dirty_count: usize,
+    clean_path: &str,
+    role: &str,
+) -> Vec<PrGuideFileCommit> {
+    if effective_mode != "branch" || !has_head {
+        return Vec::new();
+    }
+    let Some(base_target) = resolve_diff_base_target(repo_path, effective_mode, has_head, base_ref)
+    else {
+        return Vec::new();
+    };
+    let range = if base_target == EMPTY_TREE_HASH {
+        "HEAD".to_string()
+    } else {
+        format!("{base_target}..HEAD")
+    };
+
+    let Ok(log_bytes) = run_git(
+        repo_path,
+        &[
+            "log",
+            "--no-merges",
+            "--reverse",
+            "--max-count=20",
+            "--format=%H%x1f%h%x1f%s%x1f%aI",
+            &range,
+            "--",
+            clean_path,
+        ],
+    ) else {
+        return Vec::new();
+    };
+
+    let mut commits: Vec<PrGuideFileCommit> = Vec::new();
+    let log_str = String::from_utf8_lossy(&log_bytes);
+
+    for line in log_str.lines() {
+        if commits.len() >= MAX_FILE_COMMITS {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(4, '\x1f');
+        let sha = parts.next().unwrap_or("").trim().to_string();
+        let short_sha = parts.next().unwrap_or("").trim().to_string();
+        let subject = parts.next().unwrap_or("").trim().to_string();
+        let committed_at = parts.next().unwrap_or("").trim().to_string();
+        if sha.is_empty() {
+            continue;
+        }
+
+        let Ok(show_bytes) = run_git(
+            repo_path,
+            &["show", "--format=", "-M", "--root", &sha, "--", clean_path],
+        ) else {
+            continue;
+        };
+        let raw_show = String::from_utf8_lossy(&show_bytes);
+        let (commit_diff, _) = truncate_utf8(&raw_show, MAX_PER_COMMIT_DIFF_BYTES);
+        if commit_diff.trim().is_empty() {
+            continue;
+        }
+
+        let (additions, deletions) = count_diff_add_del(&commit_diff);
+        let hunks = parse_and_score_hunks(clean_path, role, &commit_diff);
+        let key_hunk_count = hunks.iter().filter(|h| h.importance == "key").count();
+        let total_hunk_count = hunks.len();
+        let (category, importance) = classify_file_commit(&subject, clean_path, role, &hunks);
+
+        commits.push(PrGuideFileCommit {
+            sha,
+            short_sha,
+            subject,
+            committed_at,
+            category: category.to_string(),
+            importance: importance.to_string(),
+            additions,
+            deletions,
+            diff: commit_diff,
+            hunks,
+            key_hunk_count,
+            total_hunk_count,
+        });
+    }
+
+    if dirty_count > 0 && !commits.is_empty() {
+        if let Ok(wip_bytes) = run_git(repo_path, &["diff", "-M", "HEAD", "--", clean_path]) {
+            let raw_wip = String::from_utf8_lossy(&wip_bytes);
+            let (wip_diff, _) = truncate_utf8(&raw_wip, MAX_PER_COMMIT_DIFF_BYTES);
+            if !wip_diff.trim().is_empty() {
+                let (additions, deletions) = count_diff_add_del(&wip_diff);
+                let hunks = parse_and_score_hunks(clean_path, role, &wip_diff);
+                let key_hunk_count = hunks.iter().filter(|h| h.importance == "key").count();
+                let total_hunk_count = hunks.len();
+                let (category, importance) =
+                    classify_file_commit("Uncommitted working tree changes", clean_path, role, &hunks);
+                commits.push(PrGuideFileCommit {
+                    sha: "working_tree".to_string(),
+                    short_sha: "WIP".to_string(),
+                    subject: "Uncommitted working tree changes".to_string(),
+                    committed_at: Utc::now().to_rfc3339(),
+                    category: category.to_string(),
+                    importance: importance.to_string(),
+                    additions,
+                    deletions,
+                    diff: wip_diff,
+                    hunks,
+                    key_hunk_count,
+                    total_hunk_count,
+                });
+            }
+        }
+    }
+
+    commits
+}
+
 fn build_pr_guide_for_repo(
     roots: Vec<PrGuideRoot>,
     selected_root: Option<&PrGuideRoot>,
@@ -3547,6 +4024,7 @@ fn build_pr_guide_for_repo(
             },
             must_review: Vec::new(),
             groups: Vec::new(),
+            commits: Vec::new(),
             generated_at,
         };
     };
@@ -3589,6 +4067,7 @@ fn build_pr_guide_for_repo(
             },
             must_review: Vec::new(),
             groups: Vec::new(),
+            commits: Vec::new(),
             generated_at,
         };
     }
@@ -3606,6 +4085,8 @@ fn build_pr_guide_for_repo(
         }
     };
 
+    let (commits, file_commit_counts) =
+        collect_branch_commits(&repo_path, effective_mode, has_head, base_ref.as_deref());
     let raw_files = collect_changed_files(&repo_path, effective_mode, has_head, base_ref.as_deref());
 
     let mut scan_indices: Vec<usize> = (0..raw_files.len()).collect();
@@ -3629,13 +4110,17 @@ fn build_pr_guide_for_repo(
         } else {
             String::new()
         };
-        let item = score_and_classify_file(
+        let mut item = score_and_classify_file(
             &rf.path,
             &rf.status,
             rf.additions,
             rf.deletions,
             &diff_text,
         );
+        if let Some(&(commit_count, key_commit_count)) = file_commit_counts.get(&rf.path) {
+            item.commit_count = commit_count;
+            item.key_commit_count = key_commit_count;
+        }
         analyzed.push(analyze_file_tokens(item, &diff_text));
     }
 
@@ -3745,6 +4230,7 @@ fn build_pr_guide_for_repo(
         },
         must_review: must_candidates,
         groups,
+        commits,
         generated_at,
     }
 }
@@ -3816,6 +4302,9 @@ pub fn get_file_diff_for_repo(
                 hunks: Vec::new(),
                 key_hunk_count: 0,
                 total_hunk_count: 0,
+                commits: Vec::new(),
+                key_commit_count: 0,
+                total_commit_count: 0,
             });
         };
         let lines: Vec<&str> = text.lines().collect();
@@ -3845,6 +4334,9 @@ pub fn get_file_diff_for_repo(
             hunks,
             key_hunk_count,
             total_hunk_count,
+            commits: Vec::new(),
+            key_commit_count: 0,
+            total_commit_count: 0,
         });
     }
 
@@ -3914,6 +4406,17 @@ pub fn get_file_diff_for_repo(
     let hunks = parse_and_score_hunks(&clean_path, role, &diff);
     let key_hunk_count = hunks.iter().filter(|h| h.importance == "key").count();
     let total_hunk_count = hunks.len();
+    let commits = collect_file_commits(
+        repo_path,
+        effective_mode,
+        has_head,
+        base_ref.as_deref(),
+        dirty_count,
+        &clean_path,
+        role,
+    );
+    let key_commit_count = commits.iter().filter(|c| c.importance == "key").count();
+    let total_commit_count = commits.len();
 
     Ok(PrGuideDiffResponse {
         path: clean_path,
@@ -3925,6 +4428,9 @@ pub fn get_file_diff_for_repo(
         hunks,
         key_hunk_count,
         total_hunk_count,
+        commits,
+        key_commit_count,
+        total_commit_count,
     })
 }
 
@@ -4231,20 +4737,13 @@ mod tests {
         let wf = ThreadWorkflow {
             stage: "done".into(),
             goal: "Ship outbound webhooks and audit CSV export".into(),
-            context_summary: String::new(),
             difficulty: "moderate".into(),
             risk: "low".into(),
             needs_grill: false,
-            rationale: String::new(),
-            recommended_team_id: None,
-            recommended_team_name: None,
-            recommended_bot_ids: vec![],
-            recommended_bot_names: vec![],
             team_applied: true,
             spec_markdown: "## Overview\nContext only.\n\n## Outbound Webhooks\nDispatch webhook events and configure webhook settings.\n\n## Audit CSV Export\nGenerate CSV export files for audit logs.\n\n## Verification\nRun cargo test.\n".into(),
-            spec_message_id: None,
-            spec_approved_at: None,
             updated_at: Utc::now().to_rfc3339(),
+            ..Default::default()
         };
         db.update_thread_workflow(&thread.id, Some(&wf)).unwrap();
 
@@ -4483,6 +4982,119 @@ mod tests {
         assert_eq!(test_item.focus_tier, "supporting");
         let docs_item = all_files.iter().find(|f| f.path == "PAYMENTS.md").unwrap();
         assert_eq!(docs_item.focus_tier, "supporting");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_atomic_commits_scope_file_diffs_to_key_commits() {
+        let tmp = std::env::temp_dir().join(format!(
+            "clankers-pr-guide-atomic-commits-{}",
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        run_test_git(&tmp, &["init", "-b", "main"]);
+        run_test_git(&tmp, &["config", "user.email", "test@clankers.dev"]);
+        run_test_git(&tmp, &["config", "user.name", "Clankers Test"]);
+
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(
+            tmp.join("src/core.ts"),
+            "export function oldHelper(n: number) {\n  return n + 1;\n}\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("src/theme.ts"), "export const pad = 4;\n").unwrap();
+        fs::write(tmp.join("src/core.test.ts"), "export const ok = true;\n").unwrap();
+        run_test_git(&tmp, &["add", "."]);
+        run_test_git(&tmp, &["commit", "-m", "initial"]);
+
+        run_test_git(&tmp, &["checkout", "-b", "feat/rate-limiter"]);
+
+        // 1. Refactor commit touching src/core.ts
+        fs::write(
+            tmp.join("src/core.ts"),
+            "export function renamedHelper(n: number) {\n  return n + 1;\n}\n",
+        )
+        .unwrap();
+        run_test_git(&tmp, &["add", "src/core.ts"]);
+        run_test_git(&tmp, &["commit", "-m", "refactor: rename helper"]);
+
+        // 2. Feature commit touching src/core.ts
+        fs::write(
+            tmp.join("src/core.ts"),
+            "export function renamedHelper(n: number) {\n  return n + 1;\n}\n\nexport function checkRateLimit(count: number, max: number) {\n  if (count >= max) return false;\n  return true;\n}\n",
+        )
+        .unwrap();
+        run_test_git(&tmp, &["add", "src/core.ts"]);
+        run_test_git(&tmp, &["commit", "-m", "feat: add rate limiter"]);
+
+        // 3. Style commit touching src/core.ts and src/theme.ts
+        fs::write(
+            tmp.join("src/core.ts"),
+            "export function renamedHelper(n: number) {\n  return n + 1;\n}\n\nexport function checkRateLimit(count: number, max: number) {\n  if (count >= max) return false;\n  return true;\n}\n\nexport const panelRadius = 18;\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("src/theme.ts"), "export const pad = 8;\n").unwrap();
+        run_test_git(&tmp, &["add", "src/core.ts", "src/theme.ts"]);
+        run_test_git(&tmp, &["commit", "-m", "style: adjust formatting"]);
+
+        // 4. Test commit touching src/core.test.ts
+        fs::write(
+            tmp.join("src/core.test.ts"),
+            "import { checkRateLimit } from './core';\nexport const ok = checkRateLimit(1, 5);\n",
+        )
+        .unwrap();
+        run_test_git(&tmp, &["add", "src/core.test.ts"]);
+        run_test_git(&tmp, &["commit", "-m", "test: add rate limiter tests"]);
+
+        let db = Database::open_in_memory().unwrap();
+        let proj = db
+            .create_project(CreateProjectReq {
+                name: "Atomic Repo".into(),
+                description: String::new(),
+                path: Some(tmp.to_string_lossy().to_string()),
+                color: "#4d9bff".into(),
+            })
+            .unwrap();
+
+        let guide = build_pr_guide(&db, "global", None, Some(&proj.path), Some("branch")).unwrap();
+        assert_eq!(guide.commits.len(), 4);
+        let key_commits: Vec<&PrGuideCommitItem> = guide
+            .commits
+            .iter()
+            .filter(|c| c.importance == "key")
+            .collect();
+        assert_eq!(key_commits.len(), 1);
+        assert_eq!(key_commits[0].subject, "feat: add rate limiter");
+
+        let all_files: Vec<&PrGuideFileItem> =
+            guide.groups.iter().flat_map(|g| g.files.iter()).collect();
+        let core_item = all_files.iter().find(|f| f.path == "src/core.ts").unwrap();
+        assert_eq!(core_item.commit_count, 3);
+        assert_eq!(core_item.key_commit_count, 1);
+        assert_eq!(core_item.focus_tier, "key");
+
+        let theme_item = all_files.iter().find(|f| f.path == "src/theme.ts").unwrap();
+        assert_eq!(theme_item.commit_count, 1);
+        assert_eq!(theme_item.key_commit_count, 0);
+        assert_eq!(theme_item.focus_tier, "supporting");
+
+        let core_diff = get_file_diff_for_repo(&tmp, "branch", "src/core.ts").unwrap();
+        assert_eq!(core_diff.commits.len(), 3);
+        assert_eq!(core_diff.total_commit_count, 3);
+        assert_eq!(core_diff.key_commit_count, 1);
+        let key_file_commits: Vec<&PrGuideFileCommit> = core_diff
+            .commits
+            .iter()
+            .filter(|c| c.importance == "key")
+            .collect();
+        assert_eq!(key_file_commits.len(), 1);
+        assert_eq!(key_file_commits[0].subject, "feat: add rate limiter");
+        assert!(key_file_commits[0].diff.contains("+export function checkRateLimit"));
+        assert!(!key_file_commits[0].diff.contains("+export function renamedHelper"));
+        assert!(!key_file_commits[0].diff.contains("-export function oldHelper"));
+        assert!(!key_file_commits[0].diff.contains("panelRadius"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

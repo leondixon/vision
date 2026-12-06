@@ -29,6 +29,7 @@
   import type {
     PrGuideDiffResponse,
     PrGuideFeatureGroup,
+    PrGuideFileCommit,
     PrGuideFileItem,
     PrGuideFileRole,
     PrGuideHunkItem,
@@ -39,6 +40,7 @@
   type ActiveTab = 'guide' | 'diff';
   type DiffLayout = 'unified' | 'split';
   type ReviewScope = 'focused' | 'all';
+  type FileCommitMode = 'key_commits' | 'all_commits' | 'combined';
 
   interface VisibleChapter {
     group: PrGuideFeatureGroup;
@@ -95,6 +97,8 @@
   let copiedPath = $state<string | null>(null);
   let expandedChapterSupporting = $state<Record<string, boolean>>({});
   let expandedAllHunks = $state<Record<string, boolean>>({});
+  let fileCommitMode = $state<Record<string, FileCommitMode>>({});
+  let selectedFileCommitSha = $state<Record<string, string | null>>({});
 
   let data = $state<PrGuideResponse | null>(null);
   let loading = $state(false);
@@ -258,6 +262,10 @@
   });
 
   const keyFileCount = $derived(data?.summary.key_files ?? keyScopeFiles.length);
+  const totalCommitCount = $derived(data?.commits?.length ?? 0);
+  const keyCommitCount = $derived(
+    (data?.commits ?? []).filter((c) => c.importance === 'key').length
+  );
 
   const focusedReviewMinutes = $derived(
     data?.summary.focused_review_minutes ?? data?.summary.review_minutes ?? 0
@@ -512,16 +520,39 @@
   }
 
   function findHunkDiffForAnchor(filePath: string, side: 'old' | 'new', line: number): string | undefined {
-    const resp = diffCache[diffCacheKey(filePath)];
+    const cacheKey = diffCacheKey(filePath);
+    const resp = diffCache[cacheKey];
     if (!resp) return undefined;
-    if (resp.hunks && resp.hunks.length > 0 && line > 0) {
-      const matched = resp.hunks.find((h) => {
+
+    const matchInHunks = (hunks: PrGuideHunkItem[] | undefined) => {
+      if (!hunks || hunks.length === 0 || line <= 0) return undefined;
+      const matched = hunks.find((h) => {
         const start = side === 'old' ? h.old_start : h.new_start;
         const end = start + Math.max(h.line_count, 1);
         return line >= start && line <= end;
       });
-      if (matched) return matched.diff;
+      return matched?.diff;
+    };
+
+    if (resp.commits && resp.commits.length > 0) {
+      const selectedSha = selectedFileCommitSha[filePath];
+      if (selectedSha) {
+        const selectedCommit = resp.commits.find((c) => c.sha === selectedSha);
+        if (selectedCommit) {
+          return matchInHunks(selectedCommit.hunks) ?? selectedCommit.diff.slice(0, 8000);
+        }
+      }
+      const commitView = buildFileCommitView(cacheKey, resp, filePath);
+      if (commitView.useCommitView) {
+        for (const sec of commitView.sections) {
+          const matched = matchInHunks(sec.commit.hunks);
+          if (matched) return matched;
+        }
+      }
     }
+
+    const matchedTop = matchInHunks(resp.hunks);
+    if (matchedTop) return matchedTop;
     return resp.diff ? resp.diff.slice(0, 8000) : undefined;
   }
 
@@ -1118,6 +1149,8 @@
       expandedFullDiffs = {};
       expandedChapterSupporting = {};
       expandedAllHunks = {};
+      fileCommitMode = {};
+      selectedFileCommitSha = {};
       diffCache = {};
       diffLoading = {};
       diffError = {};
@@ -1496,6 +1529,123 @@
       showingAllHunks: showAll
     };
   }
+
+  function buildFileCommitView(
+    cacheKey: string,
+    resp: PrGuideDiffResponse | null,
+    filePath: string
+  ): {
+    hasMultipleCommits: boolean;
+    commits: PrGuideFileCommit[];
+    keyCommits: PrGuideFileCommit[];
+    supportingCommits: PrGuideFileCommit[];
+    effectiveMode: FileCommitMode;
+    selectedSha: string | null;
+    useCommitView: boolean;
+    sections: Array<{ commit: PrGuideFileCommit; hunks: DisplayHunk[] }>;
+    hiddenCommits: PrGuideFileCommit[];
+    hiddenCommitSummary: string;
+  } {
+    const commits = resp?.commits ?? [];
+    if (!resp || commits.length <= 1) {
+      return {
+        hasMultipleCommits: false,
+        commits,
+        keyCommits: commits.filter((c) => c.importance === 'key'),
+        supportingCommits: commits.filter((c) => c.importance !== 'key'),
+        effectiveMode: 'combined',
+        selectedSha: null,
+        useCommitView: false,
+        sections: [],
+        hiddenCommits: [],
+        hiddenCommitSummary: ''
+      };
+    }
+
+    const keyCommits = commits.filter((c) => c.importance === 'key');
+    const supportingCommits = commits.filter((c) => c.importance !== 'key');
+    const defaultMode: FileCommitMode =
+      activeTab === 'guide' &&
+      reviewScope === 'focused' &&
+      keyCommits.length > 0 &&
+      supportingCommits.length > 0
+        ? 'key_commits'
+        : 'combined';
+
+    const selectedSha = selectedFileCommitSha[filePath] ?? null;
+    const effectiveMode = selectedSha
+      ? 'all_commits'
+      : (fileCommitMode[filePath] ?? defaultMode);
+    const useCommitView = selectedSha !== null || effectiveMode !== 'combined';
+
+    if (!useCommitView) {
+      return {
+        hasMultipleCommits: true,
+        commits,
+        keyCommits,
+        supportingCommits,
+        effectiveMode,
+        selectedSha: null,
+        useCommitView: false,
+        sections: [],
+        hiddenCommits: [],
+        hiddenCommitSummary: ''
+      };
+    }
+
+    const activeCommits = selectedSha
+      ? commits.filter((c) => c.sha === selectedSha)
+      : effectiveMode === 'key_commits' && keyCommits.length > 0
+        ? keyCommits
+        : commits;
+
+    const visibleShas = new Set(activeCommits.map((c) => c.sha));
+    const hiddenCommits = commits.filter((c) => !visibleShas.has(c.sha));
+    const hiddenCats: string[] = [];
+    for (const c of hiddenCommits) {
+      const lbl = formatHunkCategoryLabel(c.category);
+      if (!hiddenCats.includes(lbl)) hiddenCats.push(lbl);
+    }
+
+    const sections: Array<{ commit: PrGuideFileCommit; hunks: DisplayHunk[] }> = [];
+    for (const commit of activeCommits) {
+      const hunksOut: DisplayHunk[] = [];
+      if (commit.hunks && commit.hunks.length > 0) {
+        for (const item of commit.hunks) {
+          const hunkCacheKey = `${cacheKey}#c:${commit.sha}#h${item.index}`;
+          const parsed = renderParsedHunks(hunkCacheKey, {
+            ...resp,
+            diff: item.diff
+          });
+          for (const ph of parsed) {
+            hunksOut.push({ ...ph, meta: item });
+          }
+        }
+      } else if (commit.diff) {
+        const parsed = renderParsedHunks(`${cacheKey}#c:${commit.sha}`, {
+          ...resp,
+          diff: commit.diff
+        });
+        for (const ph of parsed) {
+          hunksOut.push(ph);
+        }
+      }
+      sections.push({ commit, hunks: hunksOut });
+    }
+
+    return {
+      hasMultipleCommits: true,
+      commits,
+      keyCommits,
+      supportingCommits,
+      effectiveMode,
+      selectedSha,
+      useCommitView: true,
+      sections,
+      hiddenCommits,
+      hiddenCommitSummary: hiddenCats.slice(0, 3).join(', ')
+    };
+  }
 </script>
 
 <svelte:window onkeydown={handleWindowKeydown} onclick={handleWindowClick} />
@@ -1810,6 +1960,211 @@
   {/if}
 {/snippet}
 
+{#snippet renderDiffTable(file: PrGuideFileItem, displayHunks: DisplayHunk[], lang: string | null)}
+  {#if diffLayout === 'unified'}
+    <div class="diff-scroll">
+      <table class="diff-table">
+        <colgroup>
+          <col class="col-ln" />
+          <col class="col-ln" />
+          <col class="col-code" />
+        </colgroup>
+        <tbody>
+          {#each displayHunks as hunk}
+            <tr class="hunk-row">
+              <td class="hunk-icon" colspan="2">
+                <ChevronsUpDown size={11} strokeWidth={2} />
+              </td>
+              <td class="hunk-text">
+                <div class="hunk-text-inner">
+                  <span class="hunk-range">{hunk.header}</span>
+                  {#if hunk.context}
+                    <span class="hunk-ctx">{hunk.context}</span>
+                  {/if}
+                  {#if hunk.meta?.reason}
+                    <span class="hunk-reason">{hunk.meta.reason}</span>
+                  {/if}
+                </div>
+              </td>
+            </tr>
+            {#each hunk.lines as line}
+              {@const targetSide = line.kind === 'del' ? 'old' : 'new'}
+              {@const targetLine =
+                line.kind === 'del' ? (line.oldLine ?? 0) : (line.newLine ?? 0)}
+              {@const hasComments =
+                targetLine > 0 &&
+                (commentsForAnchor(file.path, targetSide, targetLine).length > 0 ||
+                  isComposerAt(file.path, targetSide, targetLine))}
+              <tr class="diff-row is-{line.kind}">
+                <td class="diff-ln">{line.oldLine ?? ''}</td>
+                <td class="diff-ln has-add-btn">
+                  <span class="ln-num">{line.newLine ?? ''}</span>
+                  {#if targetLine > 0}
+                    <button
+                      type="button"
+                      class="diff-add-comment-btn"
+                      aria-label="Comment on line {targetLine}"
+                      title="Comment on line {targetLine}"
+                      onclick={() =>
+                        void openCommentComposer(
+                          file,
+                          targetSide,
+                          targetLine,
+                          line.text.trim().slice(0, 140)
+                        )}
+                    >
+                      <Plus size={11} strokeWidth={2.6} />
+                    </button>
+                  {/if}
+                </td>
+                <td class="diff-code">
+                  <span class="diff-sigil"
+                    >{line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}</span
+                  >{@html highlightDiffLine(line.text, lang)}
+                </td>
+              </tr>
+              {#if hasComments}
+                <tr class="diff-comment-row">
+                  <td colspan="3">
+                    {@render commentThreadBox(file, targetSide, targetLine)}
+                  </td>
+                </tr>
+              {/if}
+            {/each}
+          {/each}
+        </tbody>
+      </table>
+    </div>
+  {:else}
+    <div class="diff-scroll">
+      <table class="diff-table is-split">
+        <colgroup>
+          <col class="col-ln" />
+          <col class="col-split-code" />
+          <col class="col-ln" />
+          <col class="col-split-code" />
+        </colgroup>
+        <tbody>
+          {#each displayHunks as hunk}
+            {@const splitRows = toSplitRows(hunk)}
+            <tr class="hunk-row">
+              <td class="hunk-icon">
+                <ChevronsUpDown size={11} strokeWidth={2} />
+              </td>
+              <td class="hunk-text" colspan="3">
+                <div class="hunk-text-inner">
+                  <span class="hunk-range">{hunk.header}</span>
+                  {#if hunk.context}
+                    <span class="hunk-ctx">{hunk.context}</span>
+                  {/if}
+                  {#if hunk.meta?.reason}
+                    <span class="hunk-reason">{hunk.meta.reason}</span>
+                  {/if}
+                </div>
+              </td>
+            </tr>
+            {#each splitRows as row}
+              {@const leftTargetSide = row.left?.kind === 'del' ? 'old' : 'new'}
+              {@const leftTargetLine =
+                row.left?.kind === 'del'
+                  ? (row.left?.oldLine ?? 0)
+                  : (row.left?.newLine ?? 0)}
+              {@const rightTargetLine = row.right?.newLine ?? 0}
+              {@const hasLeftAnchor =
+                leftTargetSide === 'old' &&
+                leftTargetLine > 0 &&
+                (commentsForAnchor(file.path, 'old', leftTargetLine).length > 0 ||
+                  isComposerAt(file.path, 'old', leftTargetLine))}
+              {@const hasRightAnchor =
+                rightTargetLine > 0 &&
+                (commentsForAnchor(file.path, 'new', rightTargetLine).length > 0 ||
+                  isComposerAt(file.path, 'new', rightTargetLine))}
+              <tr class="diff-split-row">
+                <td
+                  class="diff-ln has-add-btn {row.left ? `is-${row.left.kind}` : 'is-empty'}"
+                >
+                  <span class="ln-num">{row.left?.oldLine ?? ''}</span>
+                  {#if row.left && leftTargetLine > 0}
+                    <button
+                      type="button"
+                      class="diff-add-comment-btn"
+                      aria-label="Comment on line {leftTargetLine}"
+                      title="Comment on line {leftTargetLine}"
+                      onclick={() =>
+                        void openCommentComposer(
+                          file,
+                          leftTargetSide,
+                          leftTargetLine,
+                          row.left?.text.trim().slice(0, 140) ?? ''
+                        )}
+                    >
+                      <Plus size={11} strokeWidth={2.6} />
+                    </button>
+                  {/if}
+                </td>
+                <td
+                  class="diff-code is-split-left {row.left
+                    ? `is-${row.left.kind}`
+                    : 'is-empty'}"
+                >
+                  {#if row.left}
+                    <span class="diff-sigil"
+                      >{row.left.kind === 'del' ? '-' : ' '}</span
+                    >{@html highlightDiffLine(row.left.text, lang)}
+                  {/if}
+                </td>
+                <td
+                  class="diff-ln has-add-btn {row.right ? `is-${row.right.kind}` : 'is-empty'}"
+                >
+                  <span class="ln-num">{row.right?.newLine ?? ''}</span>
+                  {#if row.right && rightTargetLine > 0}
+                    <button
+                      type="button"
+                      class="diff-add-comment-btn"
+                      aria-label="Comment on line {rightTargetLine}"
+                      title="Comment on line {rightTargetLine}"
+                      onclick={() =>
+                        void openCommentComposer(
+                          file,
+                          'new',
+                          rightTargetLine,
+                          row.right?.text.trim().slice(0, 140) ?? ''
+                        )}
+                    >
+                      <Plus size={11} strokeWidth={2.6} />
+                    </button>
+                  {/if}
+                </td>
+                <td
+                  class="diff-code {row.right ? `is-${row.right.kind}` : 'is-empty'}"
+                >
+                  {#if row.right}
+                    <span class="diff-sigil"
+                      >{row.right.kind === 'add' ? '+' : ' '}</span
+                    >{@html highlightDiffLine(row.right.text, lang)}
+                  {/if}
+                </td>
+              </tr>
+              {#if hasLeftAnchor || hasRightAnchor}
+                <tr class="diff-comment-row">
+                  <td colspan="4">
+                    {#if hasLeftAnchor}
+                      {@render commentThreadBox(file, 'old', leftTargetLine)}
+                    {/if}
+                    {#if hasRightAnchor}
+                      {@render commentThreadBox(file, 'new', rightTargetLine)}
+                    {/if}
+                  </td>
+                </tr>
+              {/if}
+            {/each}
+          {/each}
+        </tbody>
+      </table>
+    </div>
+  {/if}
+{/snippet}
+
 {#snippet diffCard(file: PrGuideFileItem)}
   {@const parts = splitPath(file.path)}
   {@const statusTag = statusLetter(file.status)}
@@ -1828,6 +2183,20 @@
         hiddenSummary: '',
         canToggleHunks: false,
         showingAllHunks: false
+      }}
+  {@const commitView = expanded
+    ? buildFileCommitView(cacheKey, resp, file.path)
+    : {
+        hasMultipleCommits: false,
+        commits: [] as PrGuideFileCommit[],
+        keyCommits: [] as PrGuideFileCommit[],
+        supportingCommits: [] as PrGuideFileCommit[],
+        effectiveMode: 'combined' as FileCommitMode,
+        selectedSha: null as string | null,
+        useCommitView: false,
+        sections: [] as Array<{ commit: PrGuideFileCommit; hunks: DisplayHunk[] }>,
+        hiddenCommits: [] as PrGuideFileCommit[],
+        hiddenCommitSummary: ''
       }}
   {@const slicedDiff = sliceHunksForDisplay(
     hunkView.hunks,
@@ -1873,6 +2242,14 @@
         {/if}
         {#if isTest && !expanded}
           <span class="pg-quiet-tag">Test</span>
+        {/if}
+        {#if activeTab === 'guide' && reviewScope === 'focused' && (file.commit_count ?? 0) > 1 && (file.key_commit_count ?? 0) > 0 && (file.key_commit_count ?? 0) < (file.commit_count ?? 0)}
+          <span
+            class="pg-quiet-tag"
+            title="Showing {file.key_commit_count} key of {file.commit_count} atomic commits"
+          >
+            {file.key_commit_count}/{file.commit_count} commits
+          </span>
         {/if}
       </button>
 
@@ -1994,265 +2371,183 @@
               Retry
             </button>
           </div>
-        {:else if resp && displayHunks.length > 0}
-          {#if diffLayout === 'unified'}
-            <div class="diff-scroll">
-              <table class="diff-table">
-                <colgroup>
-                  <col class="col-ln" />
-                  <col class="col-ln" />
-                  <col class="col-code" />
-                </colgroup>
-                <tbody>
-                  {#each displayHunks as hunk}
-                    <tr class="hunk-row">
-                      <td class="hunk-icon" colspan="2">
-                        <ChevronsUpDown size={11} strokeWidth={2} />
-                      </td>
-                      <td class="hunk-text">
-                        <div class="hunk-text-inner">
-                          <span class="hunk-range">{hunk.header}</span>
-                          {#if hunk.context}
-                            <span class="hunk-ctx">{hunk.context}</span>
-                          {/if}
-                          {#if hunk.meta?.reason}
-                            <span class="hunk-reason">{hunk.meta.reason}</span>
-                          {/if}
-                        </div>
-                      </td>
-                    </tr>
-                    {#each hunk.lines as line}
-                      {@const targetSide = line.kind === 'del' ? 'old' : 'new'}
-                      {@const targetLine =
-                        line.kind === 'del' ? (line.oldLine ?? 0) : (line.newLine ?? 0)}
-                      {@const hasComments =
-                        targetLine > 0 &&
-                        (commentsForAnchor(file.path, targetSide, targetLine).length > 0 ||
-                          isComposerAt(file.path, targetSide, targetLine))}
-                      <tr class="diff-row is-{line.kind}">
-                        <td class="diff-ln">{line.oldLine ?? ''}</td>
-                        <td class="diff-ln has-add-btn">
-                          <span class="ln-num">{line.newLine ?? ''}</span>
-                          {#if targetLine > 0}
-                            <button
-                              type="button"
-                              class="diff-add-comment-btn"
-                              aria-label="Comment on line {targetLine}"
-                              title="Comment on line {targetLine}"
-                              onclick={() =>
-                                void openCommentComposer(
-                                  file,
-                                  targetSide,
-                                  targetLine,
-                                  line.text.trim().slice(0, 140)
-                                )}
-                            >
-                              <Plus size={11} strokeWidth={2.6} />
-                            </button>
-                          {/if}
-                        </td>
-                        <td class="diff-code">
-                          <span class="diff-sigil"
-                            >{line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}</span
-                          >{@html highlightDiffLine(line.text, lang)}
-                        </td>
-                      </tr>
-                      {#if hasComments}
-                        <tr class="diff-comment-row">
-                          <td colspan="3">
-                            {@render commentThreadBox(file, targetSide, targetLine)}
-                          </td>
-                        </tr>
-                      {/if}
-                    {/each}
-                  {/each}
-                </tbody>
-              </table>
-            </div>
-          {:else}
-            <div class="diff-scroll">
-              <table class="diff-table is-split">
-                <colgroup>
-                  <col class="col-ln" />
-                  <col class="col-split-code" />
-                  <col class="col-ln" />
-                  <col class="col-split-code" />
-                </colgroup>
-                <tbody>
-                  {#each displayHunks as hunk}
-                    {@const splitRows = toSplitRows(hunk)}
-                    <tr class="hunk-row">
-                      <td class="hunk-icon">
-                        <ChevronsUpDown size={11} strokeWidth={2} />
-                      </td>
-                      <td class="hunk-text" colspan="3">
-                        <div class="hunk-text-inner">
-                          <span class="hunk-range">{hunk.header}</span>
-                          {#if hunk.context}
-                            <span class="hunk-ctx">{hunk.context}</span>
-                          {/if}
-                          {#if hunk.meta?.reason}
-                            <span class="hunk-reason">{hunk.meta.reason}</span>
-                          {/if}
-                        </div>
-                      </td>
-                    </tr>
-                    {#each splitRows as row}
-                      {@const leftTargetSide = row.left?.kind === 'del' ? 'old' : 'new'}
-                      {@const leftTargetLine =
-                        row.left?.kind === 'del'
-                          ? (row.left?.oldLine ?? 0)
-                          : (row.left?.newLine ?? 0)}
-                      {@const rightTargetLine = row.right?.newLine ?? 0}
-                      {@const hasLeftAnchor =
-                        leftTargetSide === 'old' &&
-                        leftTargetLine > 0 &&
-                        (commentsForAnchor(file.path, 'old', leftTargetLine).length > 0 ||
-                          isComposerAt(file.path, 'old', leftTargetLine))}
-                      {@const hasRightAnchor =
-                        rightTargetLine > 0 &&
-                        (commentsForAnchor(file.path, 'new', rightTargetLine).length > 0 ||
-                          isComposerAt(file.path, 'new', rightTargetLine))}
-                      <tr class="diff-split-row">
-                        <td
-                          class="diff-ln has-add-btn {row.left ? `is-${row.left.kind}` : 'is-empty'}"
-                        >
-                          <span class="ln-num">{row.left?.oldLine ?? ''}</span>
-                          {#if row.left && leftTargetLine > 0}
-                            <button
-                              type="button"
-                              class="diff-add-comment-btn"
-                              aria-label="Comment on line {leftTargetLine}"
-                              title="Comment on line {leftTargetLine}"
-                              onclick={() =>
-                                void openCommentComposer(
-                                  file,
-                                  leftTargetSide,
-                                  leftTargetLine,
-                                  row.left?.text.trim().slice(0, 140) ?? ''
-                                )}
-                            >
-                              <Plus size={11} strokeWidth={2.6} />
-                            </button>
-                          {/if}
-                        </td>
-                        <td
-                          class="diff-code is-split-left {row.left
-                            ? `is-${row.left.kind}`
-                            : 'is-empty'}"
-                        >
-                          {#if row.left}
-                            <span class="diff-sigil"
-                              >{row.left.kind === 'del' ? '-' : ' '}</span
-                            >{@html highlightDiffLine(row.left.text, lang)}
-                          {/if}
-                        </td>
-                        <td
-                          class="diff-ln has-add-btn {row.right ? `is-${row.right.kind}` : 'is-empty'}"
-                        >
-                          <span class="ln-num">{row.right?.newLine ?? ''}</span>
-                          {#if row.right && rightTargetLine > 0}
-                            <button
-                              type="button"
-                              class="diff-add-comment-btn"
-                              aria-label="Comment on line {rightTargetLine}"
-                              title="Comment on line {rightTargetLine}"
-                              onclick={() =>
-                                void openCommentComposer(
-                                  file,
-                                  'new',
-                                  rightTargetLine,
-                                  row.right?.text.trim().slice(0, 140) ?? ''
-                                )}
-                            >
-                              <Plus size={11} strokeWidth={2.6} />
-                            </button>
-                          {/if}
-                        </td>
-                        <td
-                          class="diff-code {row.right ? `is-${row.right.kind}` : 'is-empty'}"
-                        >
-                          {#if row.right}
-                            <span class="diff-sigil"
-                              >{row.right.kind === 'add' ? '+' : ' '}</span
-                            >{@html highlightDiffLine(row.right.text, lang)}
-                          {/if}
-                        </td>
-                      </tr>
-                      {#if hasLeftAnchor || hasRightAnchor}
-                        <tr class="diff-comment-row">
-                          <td colspan="4">
-                            {#if hasLeftAnchor}
-                              {@render commentThreadBox(file, 'old', leftTargetLine)}
-                            {/if}
-                            {#if hasRightAnchor}
-                              {@render commentThreadBox(file, 'new', rightTargetLine)}
-                            {/if}
-                          </td>
-                        </tr>
-                      {/if}
-                    {/each}
-                  {/each}
-                </tbody>
-              </table>
-            </div>
-          {/if}
-
-          {#if hunkView.hiddenHunkCount > 0 || (hunkView.canToggleHunks && hunkView.showingAllHunks)}
-            <div class="pg-hunk-skip-bar">
-              <span>
-                {#if hunkView.hiddenHunkCount > 0}
-                  {hunkView.hiddenHunkCount} supporting {hunkView.hiddenHunkCount === 1
-                    ? 'hunk'
-                    : 'hunks'} hidden{hunkView.hiddenSummary ? ` (${hunkView.hiddenSummary})` : ''}
-                {:else}
-                  Showing all {hunkView.totalHunkCount} hunks in this file
-                {/if}
-              </span>
-              <button
-                type="button"
-                class="pg-inline-btn"
-                onclick={() =>
-                  (expandedAllHunks = {
-                    ...expandedAllHunks,
-                    [file.path]: !hunkView.showingAllHunks
-                  })}
-              >
-                {hunkView.showingAllHunks ? 'Focus key hunks' : 'Show all hunks'}
-              </button>
-            </div>
-          {/if}
-
-          {#if slicedDiff.truncatedByCap || resp.truncated}
-            <div class="pg-truncated-bar">
-              <span>
-                {#if slicedDiff.truncatedByCap}
-                  Showing first {slicedDiff.shownLines} of {slicedDiff.totalLines} diff lines.
-                {:else}
-                  Diff truncated for fast preview.
-                {/if}
-              </span>
-              <div class="pg-truncated-actions">
-                {#if slicedDiff.truncatedByCap}
+        {:else if resp && (commitView.useCommitView || displayHunks.length > 0)}
+          {#if commitView.hasMultipleCommits}
+            <div class="pg-commit-strip">
+              <div class="pg-commit-modes">
+                {#if commitView.keyCommits.length > 0 && commitView.keyCommits.length < commitView.commits.length}
                   <button
                     type="button"
-                    class="pg-inline-btn"
-                    onclick={() => (expandedFullDiffs = { ...expandedFullDiffs, [file.path]: true })}
+                    class="pg-commit-pill"
+                    class:is-active={!commitView.selectedSha && commitView.effectiveMode === 'key_commits'}
+                    onclick={() => {
+                      selectedFileCommitSha = { ...selectedFileCommitSha, [file.path]: null };
+                      fileCommitMode = { ...fileCommitMode, [file.path]: 'key_commits' };
+                    }}
                   >
-                    Show all {slicedDiff.totalLines} lines
+                    Key commits ({commitView.keyCommits.length})
                   </button>
                 {/if}
-                {#if file.status !== 'deleted'}
+                <button
+                  type="button"
+                  class="pg-commit-pill"
+                  class:is-active={!commitView.selectedSha && commitView.effectiveMode === 'all_commits'}
+                  onclick={() => {
+                    selectedFileCommitSha = { ...selectedFileCommitSha, [file.path]: null };
+                    fileCommitMode = { ...fileCommitMode, [file.path]: 'all_commits' };
+                  }}
+                >
+                  All commits ({commitView.commits.length})
+                </button>
+                <button
+                  type="button"
+                  class="pg-commit-pill"
+                  class:is-active={!commitView.selectedSha && commitView.effectiveMode === 'combined'}
+                  onclick={() => {
+                    selectedFileCommitSha = { ...selectedFileCommitSha, [file.path]: null };
+                    fileCommitMode = { ...fileCommitMode, [file.path]: 'combined' };
+                  }}
+                >
+                  Combined diff
+                </button>
+              </div>
+              <div class="pg-commit-chips">
+                {#each commitView.commits as c (c.sha)}
                   <button
                     type="button"
-                    class="pg-inline-btn"
-                    onclick={() => openInViewer(file)}
+                    class="pg-commit-pill is-commit"
+                    class:is-supporting={c.importance !== 'key'}
+                    class:is-active={commitView.selectedSha === c.sha}
+                    title={`${c.short_sha} · ${c.subject} (+${c.additions}/-${c.deletions})`}
+                    onclick={() => {
+                      const nextSha = commitView.selectedSha === c.sha ? null : c.sha;
+                      selectedFileCommitSha = { ...selectedFileCommitSha, [file.path]: nextSha };
+                    }}
                   >
-                    Open in Viewer
+                    <span class="pg-commit-sha">{c.short_sha}</span>
+                    <span class="pg-commit-subj">{c.subject}</span>
                   </button>
-                {/if}
+                {/each}
               </div>
             </div>
+          {/if}
+
+          {#if commitView.useCommitView}
+            <div class="pg-commit-sections">
+              {#each commitView.sections as section (section.commit.sha)}
+                <div class="pg-commit-section">
+                  <div class="pg-commit-section-hdr">
+                    <span class="pg-commit-sha">{section.commit.short_sha}</span>
+                    <span class="pg-commit-section-subj">{section.commit.subject}</span>
+                    <span class="pg-commit-cat" class:is-key={section.commit.importance === 'key'}>
+                      {formatHunkCategoryLabel(section.commit.category)}
+                    </span>
+                    <span class="pg-stat-pair pg-stat-sm">
+                      {#if section.commit.additions > 0}
+                        <span class="stat-add">+{section.commit.additions}</span>
+                      {/if}
+                      {#if section.commit.deletions > 0}
+                        <span class="stat-del">-{section.commit.deletions}</span>
+                      {/if}
+                    </span>
+                  </div>
+                  {@render renderDiffTable(file, section.hunks, lang)}
+                </div>
+              {/each}
+            </div>
+
+            {#if commitView.hiddenCommits.length > 0}
+              <div class="pg-hunk-skip-bar">
+                <span>
+                  {commitView.hiddenCommits.length} supporting {commitView.hiddenCommits.length === 1
+                    ? 'commit'
+                    : 'commits'} hidden{commitView.hiddenCommitSummary
+                    ? ` (${commitView.hiddenCommitSummary})`
+                    : ''}
+                </span>
+                <div class="pg-truncated-actions">
+                  <button
+                    type="button"
+                    class="pg-inline-btn"
+                    onclick={() => {
+                      selectedFileCommitSha = { ...selectedFileCommitSha, [file.path]: null };
+                      fileCommitMode = { ...fileCommitMode, [file.path]: 'all_commits' };
+                    }}
+                  >
+                    Show all commits
+                  </button>
+                  <button
+                    type="button"
+                    class="pg-inline-btn"
+                    onclick={() => {
+                      selectedFileCommitSha = { ...selectedFileCommitSha, [file.path]: null };
+                      fileCommitMode = { ...fileCommitMode, [file.path]: 'combined' };
+                    }}
+                  >
+                    Combined diff
+                  </button>
+                </div>
+              </div>
+            {/if}
+          {:else}
+            {@render renderDiffTable(file, displayHunks, lang)}
+
+            {#if hunkView.hiddenHunkCount > 0 || (hunkView.canToggleHunks && hunkView.showingAllHunks)}
+              <div class="pg-hunk-skip-bar">
+                <span>
+                  {#if hunkView.hiddenHunkCount > 0}
+                    {hunkView.hiddenHunkCount} supporting {hunkView.hiddenHunkCount === 1
+                      ? 'hunk'
+                      : 'hunks'} hidden{hunkView.hiddenSummary ? ` (${hunkView.hiddenSummary})` : ''}
+                  {:else}
+                    Showing all {hunkView.totalHunkCount} hunks in this file
+                  {/if}
+                </span>
+                <button
+                  type="button"
+                  class="pg-inline-btn"
+                  onclick={() =>
+                    (expandedAllHunks = {
+                      ...expandedAllHunks,
+                      [file.path]: !hunkView.showingAllHunks
+                    })}
+                >
+                  {hunkView.showingAllHunks ? 'Focus key hunks' : 'Show all hunks'}
+                </button>
+              </div>
+            {/if}
+
+            {#if slicedDiff.truncatedByCap || resp.truncated}
+              <div class="pg-truncated-bar">
+                <span>
+                  {#if slicedDiff.truncatedByCap}
+                    Showing first {slicedDiff.shownLines} of {slicedDiff.totalLines} diff lines.
+                  {:else}
+                    Diff truncated for fast preview.
+                  {/if}
+                </span>
+                <div class="pg-truncated-actions">
+                  {#if slicedDiff.truncatedByCap}
+                    <button
+                      type="button"
+                      class="pg-inline-btn"
+                      onclick={() => (expandedFullDiffs = { ...expandedFullDiffs, [file.path]: true })}
+                    >
+                      Show all {slicedDiff.totalLines} lines
+                    </button>
+                  {/if}
+                  {#if file.status !== 'deleted'}
+                    <button
+                      type="button"
+                      class="pg-inline-btn"
+                      onclick={() => openInViewer(file)}
+                    >
+                      Open in Viewer
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/if}
           {/if}
         {:else if resp}
           <div class="pg-diff-state">
@@ -2657,6 +2952,14 @@
                   <span>{keyFileCount} key of {allUnfilteredFiles.length} files</span>
                   <span class="pg-meta-dot" aria-hidden="true">·</span>
                   <span>~{focusedReviewMinutes} min</span>
+                  <span class="pg-meta-dot" aria-hidden="true">·</span>
+                {/if}
+                {#if totalCommitCount > 0}
+                  <span>
+                    {keyCommitCount > 0 && keyCommitCount < totalCommitCount
+                      ? `${keyCommitCount} key of ${totalCommitCount} commits`
+                      : `${totalCommitCount} atomic ${totalCommitCount === 1 ? 'commit' : 'commits'}`}
+                  </span>
                   <span class="pg-meta-dot" aria-hidden="true">·</span>
                 {/if}
                 <span class="pg-meta-progress">
@@ -4799,5 +5102,121 @@
 
   :global(:root[data-theme='light']) .diff-code :global(.hljs-meta) {
     color: #8250df;
+  }
+
+  /* Atomic Commit Scoping Strip & Sections */
+  .pg-commit-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-composer);
+  }
+
+  .pg-commit-modes,
+  .pg-commit-chips {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .pg-commit-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 280px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .pg-commit-pill:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-primary);
+  }
+
+  .pg-commit-pill.is-supporting {
+    opacity: 0.72;
+  }
+
+  .pg-commit-pill.is-active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
+    opacity: 1;
+    font-weight: 600;
+  }
+
+  .pg-commit-sha {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .pg-commit-pill.is-active .pg-commit-sha {
+    color: var(--accent-color);
+  }
+
+  .pg-commit-subj {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pg-commit-sections {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .pg-commit-section + .pg-commit-section {
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .pg-commit-section-hdr {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 12px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+  }
+
+  .pg-commit-section-subj {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-strong);
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pg-commit-cat {
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+
+  .pg-commit-cat.is-key {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
   }
 </style>
