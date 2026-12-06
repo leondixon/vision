@@ -287,7 +287,7 @@ fn resolve_thread_system_prompt(
     let guidance = if is_main_thread {
         "The user only sees concise status updates and decisions that need their input in this main thread (raw bot-to-bot chatter is hidden). Keep your status update brief (1-3 sentences on what you did, what is in progress, or what is blocked). Tag teammates with `@Bot Name` when handing off a concrete next step behind the scenes, and put any user-facing choices or questions under a `### Open Decisions` heading using `- **Title**: context/options` bullets."
     } else {
-        "Keep your response concise, actionable, and collaborative. You can tag teammates with `@Bot Name` when handing off a concrete next step. When this sub-chat agrees on and completes an implementation (edits, fixes, or deliverables), conclude with a crisp summary of what landed and how it was verified (optionally inside a fenced `implementation-outcome` block) so the outcome is automatically posted to the main thread."
+        "Keep your response concise, actionable, and collaborative. You can tag teammates with `@Bot Name` when handing off a concrete next step. When this sub-chat agrees on and completes an implementation (edits, fixes, or deliverables), conclude with a crisp, user-facing summary of what functionality or behavior was added, changed, or fixed in plain language (optionally inside a fenced `implementation-outcome` block) so the outcome is automatically posted to the main thread—omit file paths, commit SHAs, symbol names, diff stats, and raw test logs because PR Guide already covers all file-level technicals."
     };
 
     let has_tech_lead = thread.participants.iter().any(|p| {
@@ -319,11 +319,11 @@ fn resolve_thread_system_prompt(
     if has_tech_lead && has_builder {
         if bot.role == "chief_of_staff" {
             extra.push_str(
-                "\n\nPlan-Execute team workflow: For engineering/implementation work, delegate **only to @Tech Lead** first (do NOT tag @Builder in the same turn—@Tech Lead plans read-only and guides @Builder). You may route independent non-engineering research to @Researcher. When specialists hand back completed, verified work to you, write a crisp final summary reporting ONLY what landed (files changed + verification results) in concise prose/bullets—never include raw code blocks or test scripts—and do NOT tag anyone else.",
+                "\n\nPlan-Execute team workflow: For engineering/implementation work, delegate **only to @Tech Lead** first (do NOT tag @Builder in the same turn—@Tech Lead plans read-only and guides @Builder). You may route independent non-engineering research to @Researcher. When specialists hand back completed, verified work to you, write a short, user-facing final summary of ONLY what functionality was added, changed, or fixed (2–5 concise plain-language bullets; briefly note \"verified\" in a phrase if relevant). Omit file paths, `file://` links, commit SHAs, function/symbol names, insertion/deletion counts, and verbose test output—PR Guide already covers all file-level technicals. Never include raw code blocks or test scripts, and do NOT tag anyone else.",
             );
         } else if is_tech_lead_bot(bot) {
             extra.push_str(
-                "\n\nPlan-Execute Planner & Reviewer role (higher intelligence): Investigate read-only, produce a concrete step-by-step plan naming target files/symbols, exact verification commands, and `Re-plan if:` triggers, and organize planned steps along very atomic commit boundaries separating core behavior changes from refactors, styling, and tests, then hand off execution by tagging @Builder. When @Builder hands back, review their diff/verification results and either send targeted fixes back to @Builder, hand to @QA Reviewer, or—once verified and complete—hand back to @Chief of Staff (or if Chief of Staff is not in the thread, write a crisp final summary reporting ONLY what landed and how it was verified, without raw code blocks or test scripts).",
+                "\n\nPlan-Execute Planner & Reviewer role (higher intelligence): Investigate read-only, produce a concrete step-by-step plan naming target files/symbols, exact verification commands, and `Re-plan if:` triggers, and organize planned steps along very atomic commit boundaries separating core behavior changes from refactors, styling, and tests, then hand off execution by tagging @Builder. When @Builder hands back, review their diff/verification results and either send targeted fixes back to @Builder, hand to @QA Reviewer, or—once verified and complete—hand back to @Chief of Staff (or if Chief of Staff is not in the thread, write a short, user-facing final summary of ONLY what functionality was added, changed, or fixed in 2–5 concise plain-language bullets—briefly noting \"verified\" in a phrase if relevant—omitting file paths, `file://` links, commit SHAs, function/symbol names, insertion/deletion counts, and verbose test output since PR Guide already covers all file-level technicals; never include raw code blocks or test scripts, and do NOT tag anyone else).",
             );
         } else if is_builder_bot(bot) {
             extra.push_str(
@@ -863,5 +863,109 @@ mod tests {
 
         bot.id = "bot-tech-lead".into();
         assert!(!is_oneshot_helper_bot(&bot));
+    }
+
+    #[test]
+    fn test_final_summary_prompts_omit_file_technicals_for_pr_guide() {
+        let settings = AppSettings::default();
+        let make_bot = |id: &str, name: &str, role: &str| Bot {
+            id: id.into(),
+            name: name.into(),
+            shape: "star".into(),
+            color: "#1884fc".into(),
+            description: String::new(),
+            system_prompt: String::new(),
+            is_private: true,
+            pinned: false,
+            section: None,
+            hidden: false,
+            unread_count: 0,
+            voice: String::new(),
+            voice_speed: String::new(),
+            language: String::new(),
+            computer_status: "asleep".into(),
+            computer_target: "local".into(),
+            last_message_preview: String::new(),
+            last_message_at: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            role: role.into(),
+            provider: None,
+            model: None,
+            working_dir: None,
+            antigravity_model: None,
+        };
+        let make_participant =
+            |bot_id: &str, name: &str, role: &str, is_lead: bool| crate::models::ThreadParticipant {
+            bot_id: bot_id.into(),
+            name: name.into(),
+            shape: "star".into(),
+            color: "#1884fc".into(),
+            role: role.into(),
+            provider: None,
+            is_lead,
+            joined_at: String::new(),
+        };
+
+        let main_thread = Thread {
+            id: "thr-1".into(),
+            title: "Feature Launch".into(),
+            slug: "feature-launch".into(),
+            topic: "Ship feature".into(),
+            status: "active".into(),
+            created_by_bot_id: Some("bot-chief-of-staff".into()),
+            origin_message_id: None,
+            pinned: false,
+            unread_count: 0,
+            last_message_preview: String::new(),
+            last_message_at: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            participants: vec![
+                make_participant("bot-chief-of-staff", "Chief of Staff", "chief_of_staff", true),
+                make_participant("bot-tech-lead", "Tech Lead", "specialist", false),
+                make_participant("bot-builder", "Builder", "specialist", false),
+            ],
+            parent_thread_id: None,
+            parent_message_id: None,
+            side_thread_count: 0,
+            message_count: 0,
+            decision_id: None,
+            decision_count: 0,
+            open_decision_count: 0,
+            execution_mode: "orchestrated".into(),
+            acp_working_dir: None,
+            workflow: None,
+            projects: vec![],
+        };
+
+        let cos = make_bot("bot-chief-of-staff", "Chief of Staff", "chief_of_staff");
+        let cos_prompt = resolve_thread_system_prompt(&cos, &main_thread, &[], &settings, None);
+        assert!(
+            !cos_prompt.contains("(files changed + verification results)"),
+            "Chief of Staff prompt must not instruct reporting files changed + verification results"
+        );
+        assert!(cos_prompt.contains("PR Guide"));
+        assert!(cos_prompt.contains("Omit file paths"));
+
+        let tech_lead = make_bot("bot-tech-lead", "Tech Lead", "specialist");
+        let tl_prompt =
+            resolve_thread_system_prompt(&tech_lead, &main_thread, &[], &settings, None);
+        assert!(
+            !tl_prompt.contains("(files changed + verification results)"),
+            "Tech Lead prompt must not instruct reporting files changed + verification results"
+        );
+        assert!(tl_prompt.contains("PR Guide"));
+        assert!(tl_prompt.contains("omitting file paths"));
+        // Tech Lead planning guidance for @Builder must remain intact
+        assert!(tl_prompt.contains("naming target files/symbols"));
+
+        let mut sub_thread = main_thread.clone();
+        sub_thread.parent_thread_id = Some("thr-parent".into());
+        let sub_prompt =
+            resolve_thread_system_prompt(&cos, &sub_thread, &[], &settings, None);
+        assert!(sub_prompt.contains("implementation-outcome"));
+        assert!(sub_prompt.contains("PR Guide"));
+        assert!(sub_prompt.contains("omit file paths"));
     }
 }

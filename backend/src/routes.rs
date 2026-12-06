@@ -1818,6 +1818,7 @@ const SUMMARIZER_SYSTEM_PROMPT: &str = concat!(
     "Rules:\n",
     "- Use only short bullet sections as needed: `### Status`, `### Key Decisions`, `### Next Steps`.\n",
     "- Omit any section that has no concrete items.\n",
+    "- Summarize user-facing functionality and outcomes in plain language; omit file paths, commit hashes, symbol names, diff stats, and verbose test logs (PR Guide already handles file-level technicals).\n",
     "- Keep each bullet concise (one short sentence) and avoid filler or repetition.\n",
     "- Do NOT repeat thread slug, title, topic, message count, or participant header boilerplate.\n",
     "- Never output internal thinking or tool-activity markers.\n",
