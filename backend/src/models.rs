@@ -385,6 +385,10 @@ fn default_antigravity_permission_mode() -> String {
     "default".to_string()
 }
 
+pub fn default_gemini_teach_model() -> String {
+    "gemini-2.5-pro".to_string()
+}
+
 pub fn normalize_antigravity_permission_mode(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "accept-edits" | "acceptedits" | "accept_edits" => "accept-edits".to_string(),
@@ -439,6 +443,10 @@ pub struct AppSettings {
     pub cloud_auto_sleep_mins: i64,
     #[serde(default = "default_cloud_monthly_budget_usd")]
     pub cloud_monthly_budget_usd: f64,
+    #[serde(default)]
+    pub gemini_api_key: String,
+    #[serde(default = "default_gemini_teach_model")]
+    pub gemini_teach_model: String,
 }
 
 impl Default for AppSettings {
@@ -473,6 +481,8 @@ impl Default for AppSettings {
             cloud_gcp_machine_type: default_cloud_gcp_machine_type(),
             cloud_auto_sleep_mins: default_cloud_auto_sleep_mins(),
             cloud_monthly_budget_usd: default_cloud_monthly_budget_usd(),
+            gemini_api_key: String::new(),
+            gemini_teach_model: default_gemini_teach_model(),
         }
     }
 }
@@ -506,6 +516,8 @@ pub struct PatchSettingsReq {
     pub cloud_gcp_machine_type: Option<String>,
     pub cloud_auto_sleep_mins: Option<i64>,
     pub cloud_monthly_budget_usd: Option<f64>,
+    pub gemini_api_key: Option<String>,
+    pub gemini_teach_model: Option<String>,
 }
 
 // Integration DTOs

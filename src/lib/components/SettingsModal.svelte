@@ -47,6 +47,7 @@
   let refreshingIntegrations = $state(false);
   let testingAntigravity = $state(false);
   let antigravityTestResult = $state<{ ok: boolean; message: string } | null>(null);
+  let revealGeminiKey = $state(false);
 
   // Cloud / Remote Computer settings state
   let cloudTestResult = $state<CloudTestResponse | null>(null);
@@ -1085,6 +1086,62 @@
             <button class="pill-btn" disabled={testingAntigravity} onclick={runAntigravityTest}>
               {testingAntigravity ? 'Testing...' : 'Test Antigravity'}
             </button>
+          </div>
+        </div>
+
+        <div class="sec-lbl">Gemini API (Video/Audio Teach-a-Task)</div>
+        <div class="card">
+          <div class="row">
+            <div>
+              <label class="r-title" for="settings-gemini-api-key">Gemini API key</label>
+              <div class="r-sub">
+                Used by Teach-a-Task to analyze uploaded or recorded video &amp; audio demos. You can also set the
+                <code>GEMINI_API_KEY</code> environment variable as a fallback.
+              </div>
+            </div>
+            <div class="token-row" style="min-width: 240px;">
+              <input
+                id="settings-gemini-api-key"
+                type={revealGeminiKey ? 'text' : 'password'}
+                class="dark-in selectable"
+                autocomplete="off"
+                value={store.settings.gemini_api_key}
+                onchange={(e) => store.updateSettings({ gemini_api_key: e.currentTarget.value.trim() })}
+                placeholder="AIza..."
+              />
+              <button
+                type="button"
+                class="vault-ico-btn"
+                aria-label={revealGeminiKey ? 'Hide Gemini API key' : 'Show Gemini API key'}
+                aria-pressed={revealGeminiKey}
+                title={revealGeminiKey ? 'Hide API key' : 'Show API key'}
+                onclick={() => (revealGeminiKey = !revealGeminiKey)}
+              >
+                {#if revealGeminiKey}
+                  <EyeOff size={14} />
+                {:else}
+                  <Eye size={14} />
+                {/if}
+              </button>
+            </div>
+          </div>
+
+          <div class="row">
+            <div>
+              <label class="r-title" for="settings-gemini-teach-model">Gemini teach model</label>
+              <div class="r-sub">Multimodal Gemini model used for step extraction (default: <code>gemini-2.5-pro</code>).</div>
+            </div>
+            <input
+              id="settings-gemini-teach-model"
+              type="text"
+              class="dark-in selectable"
+              value={store.settings.gemini_teach_model}
+              onchange={(e) =>
+                store.updateSettings({
+                  gemini_teach_model: e.currentTarget.value.trim() || 'gemini-2.5-pro'
+                })}
+              placeholder="gemini-2.5-pro"
+            />
           </div>
         </div>
 

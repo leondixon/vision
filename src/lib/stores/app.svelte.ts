@@ -213,6 +213,8 @@ export class AppStore {
     cloud_gcp_machine_type: 'e2-standard-2',
     cloud_auto_sleep_mins: 30,
     cloud_monthly_budget_usd: 40,
+    gemini_api_key: '',
+    gemini_teach_model: 'gemini-2.5-pro',
     weekly_usage_pct: 0,
     messages_sent: 0
   });

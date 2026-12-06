@@ -69,6 +69,7 @@ pub fn build_router(state: AppState) -> Router {
             patch(update_bot_member).delete(delete_bot_member),
         )
         .route("/api/bots/{id}/teach", post(teach_task))
+        .route("/api/bots/{id}/teach/analyze", post(analyze_teach_media_route))
         .route("/api/macos/status", get(macos_status))
         .route("/api/macos/query", post(macos_query))
         .route("/api/events/updates", get(get_updates))
@@ -3474,6 +3475,30 @@ async fn teach_task(
     }
 }
 
+async fn analyze_teach_media_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<crate::teach::AnalyzeTeachMediaReq>,
+) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    let settings = match state.db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let configured_key = (!settings.gemini_api_key.trim().is_empty())
+        .then_some(settings.gemini_api_key.as_str());
+    let configured_model = (!settings.gemini_teach_model.trim().is_empty())
+        .then_some(settings.gemini_teach_model.as_str());
+    match crate::teach::analyze_teach_media(req, configured_key, configured_model).await {
+        Ok(res) => Json(res).into_response(),
+        Err((status, msg)) => err_resp(status, msg),
+    }
+}
+
 // ============================================================================
 // macOS Native Apps Bridge Endpoints
 // ============================================================================
@@ -4171,6 +4196,50 @@ mod tests {
         let sys_prompt = llm::resolve_system_prompt(&bot, &[taught.skill], &settings, Some(&ws_ctx));
         assert!(sys_prompt.contains("Staging Admin"));
         assert!(!sys_prompt.contains("SUPER_SECRET_PASSWORD_123"));
+    }
+
+    #[tokio::test]
+    async fn test_teach_analyze_route_missing_bot_and_missing_key() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            db: db.clone(),
+            runs: RunManager::new(db.clone()),
+        };
+
+        let sample_req = crate::teach::AnalyzeTeachMediaReq {
+            filename: "demo.mp4".into(),
+            mime_type: "video/mp4".into(),
+            base64_data: STANDARD.encode(b"fake-video-bytes"),
+            hint: Some("Log in and export CSV".into()),
+            api_key: None,
+            model: None,
+            enforce_accessibility: true,
+        };
+
+        // 1. Missing bot -> 404
+        let resp_missing = analyze_teach_media_route(
+            State(state.clone()),
+            Path("bot-does-not-exist".into()),
+            Json(sample_req.clone()),
+        )
+        .await;
+        assert_eq!(resp_missing.status(), StatusCode::NOT_FOUND);
+
+        // 2. Existing bot, no configured key (if GEMINI_API_KEY env is unset) -> 400
+        let bot = db.list_bots().unwrap().remove(0);
+        if std::env::var("GEMINI_API_KEY")
+            .ok()
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
+        {
+            let resp_no_key = analyze_teach_media_route(
+                State(state),
+                Path(bot.id),
+                Json(sample_req),
+            )
+            .await;
+            assert_eq!(resp_no_key.status(), StatusCode::BAD_REQUEST);
+        }
     }
 
     #[tokio::test]

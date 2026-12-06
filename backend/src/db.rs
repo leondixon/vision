@@ -2743,6 +2743,9 @@ impl Database {
         if !settings.cloud_monthly_budget_usd.is_finite() || settings.cloud_monthly_budget_usd < 0.0 {
             settings.cloud_monthly_budget_usd = default_cloud_monthly_budget_usd();
         }
+        if settings.gemini_teach_model.trim().is_empty() {
+            settings.gemini_teach_model = default_gemini_teach_model();
+        }
 
         // Compute rolling 7-day messages_sent & weekly_usage_pct from messages + thread_messages
         let cutoff = (Utc::now() - Duration::days(7)).to_rfc3339();
@@ -2881,6 +2884,17 @@ impl Database {
             if v.is_finite() && v >= 0.0 {
                 s.cloud_monthly_budget_usd = v;
             }
+        }
+        if let Some(v) = req.gemini_api_key {
+            s.gemini_api_key = v.trim().to_string();
+        }
+        if let Some(v) = req.gemini_teach_model {
+            let trimmed = v.trim();
+            s.gemini_teach_model = if trimmed.is_empty() {
+                default_gemini_teach_model()
+            } else {
+                trimmed.to_string()
+            };
         }
         self.save_settings(&s)?;
         Ok(s)

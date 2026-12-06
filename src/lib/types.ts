@@ -260,6 +260,8 @@ export interface AppSettings {
   cloud_gcp_machine_type: string;
   cloud_auto_sleep_mins: number;
   cloud_monthly_budget_usd: number;
+  gemini_api_key: string;
+  gemini_teach_model: string;
   weekly_usage_pct: number;
   messages_sent: number;
 }
