@@ -205,6 +205,33 @@
   const threadTasks = $derived(
     deriveThreadTasks(store.threadMessages, workingBots, thread?.participants ?? [])
   );
+
+  let isWideViewport = $state(
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 1121px)').matches
+      : true
+  );
+
+  $effect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(min-width: 1121px)');
+    isWideViewport = mql.matches;
+    const onChange = (e: MediaQueryListEvent) => {
+      isWideViewport = e.matches;
+    };
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  });
+
+  const hasCompetingRightPane = $derived(
+    (store.threadSubView === 'chat' &&
+      Boolean(store.activeSideThread || store.activeDecisionThread)) ||
+      store.threadInfoOpen
+  );
+  const showTasksInRightRail = $derived(
+    threadTasks.length > 0 && isWideViewport && !hasCompetingRightPane
+  );
+  const showTasksInlineDock = $derived(threadTasks.length > 0 && !showTasksInRightRail);
   const isStreaming = $derived(
     thread !== null &&
       (store.isThreadStreaming(thread.id) ||
@@ -1568,11 +1595,15 @@
         </div>
       {/if}
 
-      {#if threadTasks.length > 0}
+      {#if showTasksInlineDock}
         <div class="thread-tasks-dock">
           <div class="thread-tasks-dock-inner">
             {#key thread.id}
-              <ThreadTasksCard tasks={threadTasks} onSelectTask={handleSelectThreadTask} />
+              <ThreadTasksCard
+                tasks={threadTasks}
+                layout="inline"
+                onSelectTask={handleSelectThreadTask}
+              />
             {/key}
           </div>
         </div>
@@ -2622,6 +2653,19 @@
       <ThreadComposer />
     </div>
 
+    <!-- Right-Hand Thread Tasks Rail (Wide Viewports when no competing right pane is open) -->
+    {#if showTasksInRightRail}
+      <aside class="thread-tasks-rail" aria-label="Thread tasks">
+        {#key thread.id}
+          <ThreadTasksCard
+            tasks={threadTasks}
+            layout="rail"
+            onSelectTask={handleSelectThreadTask}
+          />
+        {/key}
+      </aside>
+    {/if}
+
     <!-- Legacy Side Thread / Decision Sub-Chat Split Pane -->
     {#if store.threadSubView === 'chat' && (store.activeSideThread || store.activeDecisionThread)}
       <SideThreadPane />
@@ -3452,6 +3496,24 @@
     max-width: 780px;
     margin: 0 auto;
     width: 100%;
+  }
+
+  .thread-tasks-rail {
+    width: 320px;
+    flex-shrink: 0;
+    height: 100%;
+    background: var(--bg-chat);
+    border-left: 1px solid var(--border-subtle);
+    padding: 14px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+  }
+
+  @media (max-width: 1120px) {
+    .thread-tasks-rail {
+      display: none;
+    }
   }
 
   .thread-scroll {

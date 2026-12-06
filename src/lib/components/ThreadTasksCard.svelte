@@ -5,10 +5,11 @@
 
   interface Props {
     tasks: ThreadTaskItem[];
+    layout?: 'inline' | 'rail';
     onSelectTask?: (task: ThreadTaskItem) => void;
   }
 
-  let { tasks, onSelectTask }: Props = $props();
+  let { tasks, layout = 'inline', onSelectTask }: Props = $props();
 
   let userExpandedOverride = $state<boolean | null>(null);
 
@@ -19,8 +20,9 @@
   const totalCount = $derived(tasks.length);
 
   const hasActiveOrAttention = $derived(inProgressCount > 0 || needsInputCount > 0);
+  const defaultExpanded = $derived(layout === 'rail' ? true : hasActiveOrAttention);
   const expanded = $derived(
-    userExpandedOverride !== null ? userExpandedOverride : hasActiveOrAttention
+    userExpandedOverride !== null ? userExpandedOverride : defaultExpanded
   );
 
   const overallState = $derived.by((): {
@@ -73,7 +75,12 @@
   }
 </script>
 
-<section class="tasks-card" class:is-expanded={expanded} aria-label="Thread tasks">
+<section
+  class="tasks-card"
+  class:is-expanded={expanded}
+  class:is-rail={layout === 'rail'}
+  aria-label={layout === 'inline' ? 'Thread tasks' : undefined}
+>
   <button
     type="button"
     class="tasks-header"
@@ -144,11 +151,13 @@
               {/if}
             </span>
 
-            <span class="task-text">{task.title}</span>
+            <span class="task-body">
+              <span class="task-text">{task.title}</span>
 
-            <span class="bot-pill">
-              <BotAvatar shape={task.botShape} color={task.botColor} size={16} />
-              <span class="bot-pill-name">{task.botName}</span>
+              <span class="bot-pill">
+                <BotAvatar shape={task.botShape} color={task.botColor} size={16} />
+                <span class="bot-pill-name">{task.botName}</span>
+              </span>
             </span>
           </button>
         </div>
@@ -165,6 +174,12 @@
     box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
     overflow: hidden;
     color: var(--text-primary);
+  }
+
+  .tasks-card.is-rail {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    box-shadow: none;
   }
 
   .tasks-header {
@@ -241,12 +256,16 @@
     font-weight: 650;
     letter-spacing: -0.01em;
     color: var(--text-strong);
+    white-space: nowrap;
   }
 
   .tasks-state {
     font-size: 12.5px;
     font-weight: 500;
     color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .tasks-header-right {
@@ -324,8 +343,18 @@
     padding: 4px 0;
   }
 
+  .tasks-card.is-rail .tasks-list {
+    max-height: none;
+    overflow-y: visible;
+    padding: 4px 0;
+  }
+
   .task-listitem {
     display: block;
+  }
+
+  .tasks-card.is-rail .task-listitem + .task-listitem {
+    border-top: 1px solid var(--border-subtle);
   }
 
   .task-row {
@@ -337,6 +366,30 @@
     text-align: left;
     background: transparent;
     transition: background-color 0.12s ease;
+  }
+
+  .tasks-card.is-rail .task-row {
+    align-items: flex-start;
+    gap: 9px;
+    padding: 8.5px 12px;
+  }
+
+  .tasks-card.is-rail .task-icon {
+    margin-top: 1px;
+  }
+
+  .task-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .tasks-card.is-rail .task-body {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
   }
 
   .task-row:hover {
@@ -412,6 +465,17 @@
     color: var(--text-primary);
   }
 
+  .tasks-card.is-rail .task-text {
+    width: 100%;
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    line-height: 1.38;
+    word-break: break-word;
+  }
+
   .task-row.is-in_progress .task-text,
   .task-row.is-needs_input .task-text {
     color: var(--text-primary);
@@ -439,6 +503,17 @@
     flex-shrink: 0;
   }
 
+  .tasks-card.is-rail .bot-pill {
+    max-width: 100%;
+    padding: 1.5px 7px 1.5px 4px;
+    font-size: 11px;
+    background: var(--bg-chat);
+  }
+
+  .tasks-card.is-rail .progress-track {
+    width: 36px;
+  }
+
   .bot-pill-name {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -450,6 +525,12 @@
     background: #ffffff;
     border-color: rgba(0, 0, 0, 0.11);
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.055);
+  }
+
+  :global(:root[data-theme="light"]) .tasks-card.is-rail {
+    background: #ffffff;
+    border-color: var(--border-subtle);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
   }
 
   :global(:root[data-theme="light"]) .tasks-header:hover {
@@ -487,6 +568,10 @@
     background: #f4f4f5;
     border-color: rgba(0, 0, 0, 0.09);
     color: #3f3f46;
+  }
+
+  :global(:root[data-theme="light"]) .tasks-card.is-rail .bot-pill {
+    background: #f4f4f5;
   }
 
   @media (prefers-reduced-motion: reduce) {
