@@ -265,6 +265,8 @@ pub fn is_frontier_claude_model(model: Option<&str>) -> bool {
     normalized.contains("opus") || normalized == "fable"
 }
 
+const CLAUDE_AUTOCOMPACT_TOKENS: &str = "160000";
+
 pub fn build_claude_code_args(
     system_prompt: &str,
     model: Option<&str>,
@@ -277,6 +279,8 @@ pub fn build_claude_code_args(
         "stream-json",
         "--verbose",
         "--include-partial-messages",
+        "--autocompact",
+        CLAUDE_AUTOCOMPACT_TOKENS,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -767,6 +771,8 @@ async fn send_acp_jsonrpc(
 const MAX_IDLE_ACP_WORKERS: usize = 6;
 const IDLE_ACP_WORKER_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_SESSIONS_PER_WORKER: usize = 32;
+const ACP_SESSION_MAX_TURNS: u32 = 20;
+const ACP_SESSION_MAX_ESTIMATED_TOKENS: usize = 160_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AcpPoolKey {
@@ -806,6 +812,8 @@ struct CachedAcpSession {
     last_seen_message_id: String,
     prefix_fingerprint: String,
     last_used: Instant,
+    turn_count: u32,
+    estimated_tokens: usize,
 }
 
 struct AcpWorker {
@@ -849,7 +857,17 @@ impl AcpWorker {
         session_id: String,
         last_seen_message_id: String,
         prefix_fingerprint: String,
+        prompt_chars: usize,
+        response_chars: usize,
     ) {
+        let turn_tokens = (prompt_chars + response_chars) / 4;
+        let (turn_count, estimated_tokens) = match self.sessions.get(&key) {
+            Some(prev) if prev.session_id == session_id => (
+                prev.turn_count.saturating_add(1),
+                prev.estimated_tokens.saturating_add(turn_tokens),
+            ),
+            _ => (1, turn_tokens),
+        };
         // Evict stale entries for the same scope (e.g., after model/system-prompt switch).
         self.sessions
             .retain(|k, _| k == &key || k.scope != key.scope);
@@ -860,6 +878,8 @@ impl AcpWorker {
                 last_seen_message_id,
                 prefix_fingerprint,
                 last_used: Instant::now(),
+                turn_count,
+                estimated_tokens,
             },
         );
         while self.sessions.len() > MAX_SESSIONS_PER_WORKER {
@@ -970,6 +990,20 @@ fn acp_pool() -> &'static Mutex<AcpPool> {
     POOL.get_or_init(|| Mutex::new(AcpPool::default()))
 }
 
+pub async fn evict_acp_sessions_by_scope_prefix(prefix: &str) -> usize {
+    let mut pool = acp_pool().lock().await;
+    let mut evicted = 0usize;
+    for entry in &mut pool.idle {
+        let before = entry.worker.sessions.len();
+        entry
+            .worker
+            .sessions
+            .retain(|k, _| !(k.scope == prefix || k.scope.starts_with(prefix)));
+        evicted += before - entry.worker.sessions.len();
+    }
+    evicted
+}
+
 pub fn hash_acp_text(input: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, input.as_bytes());
     let mut hex = String::with_capacity(digest.as_ref().len() * 2);
@@ -1039,6 +1073,11 @@ fn fingerprint_history_turns(turns: &[AcpHistoryTurn]) -> String {
 }
 
 fn compute_delta_prompt(cached: &CachedAcpSession, req: &AcpSessionRequest) -> Option<String> {
+    if cached.turn_count >= ACP_SESSION_MAX_TURNS
+        || cached.estimated_tokens >= ACP_SESSION_MAX_ESTIMATED_TOKENS
+    {
+        return None;
+    }
     if cached.last_seen_message_id.is_empty() || req.history_turns.is_empty() {
         return None;
     }
@@ -1212,6 +1251,8 @@ enum AcpTurnOutcome {
     Completed {
         worker: AcpWorker,
         session_id: String,
+        prompt_chars: usize,
+        response_chars: usize,
     },
     ClientCancelled,
     Failed {
@@ -1434,6 +1475,7 @@ async fn run_acp_turn(
     let mut timed_out = false;
     let mut got_prompt_response = false;
     let mut emitted_any_chunk = false;
+    let mut response_chars: usize = 0;
     let mut in_thinking_block = false;
     let mut seen_tool_calls: HashSet<String> = HashSet::new();
     let mut idle_deadline =
@@ -1509,6 +1551,7 @@ async fn run_acp_turn(
                         if let Some(content) = update.get("content") {
                             for text in extract_acp_chunk_texts(content) {
                                 emitted_any_chunk = true;
+                                response_chars = response_chars.saturating_add(text.len());
                                 if tx.send(Ok(text)).await.is_err() {
                                     kill_acp_worker(worker).await;
                                     return AcpTurnOutcome::ClientCancelled;
@@ -1676,7 +1719,12 @@ async fn run_acp_turn(
         };
     }
 
-    AcpTurnOutcome::Completed { worker, session_id }
+    AcpTurnOutcome::Completed {
+        worker,
+        session_id,
+        prompt_chars: prompt_to_send.len(),
+        response_chars,
+    }
 }
 
 /// Streams a response from Antigravity via the warm `agy acp` process pool,
@@ -1784,11 +1832,20 @@ pub async fn stream_antigravity_acp_with_session(
         AcpTurnOutcome::Completed {
             mut worker,
             session_id,
+            prompt_chars,
+            response_chars,
         } => {
             if let Some(req) = session_request {
                 if let Some(last_turn) = req.history_turns.last() {
                     let fp = fingerprint_history_turns(&req.history_turns);
-                    worker.record_session(req.key.clone(), session_id, last_turn.id.clone(), fp);
+                    worker.record_session(
+                        req.key.clone(),
+                        session_id,
+                        last_turn.id.clone(),
+                        fp,
+                        prompt_chars,
+                        response_chars,
+                    );
                 }
             }
             release_acp_worker(pool_key, worker).await;
@@ -2296,12 +2353,23 @@ mod tests {
         let args = build_claude_code_args("", None, &[], &settings);
         assert_eq!(
             args,
-            vec!["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+            vec![
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--autocompact",
+                "160000",
+            ]
         );
+        assert!(!args.iter().any(|a| a == "--bare"));
 
         settings.claude_permission_mode = "acceptEdits".into();
         let args = build_claude_code_args("Be terse", Some("opus"), &["/tmp/a".into()], &settings);
         let joined = args.join(" ");
+        assert!(joined.contains("--autocompact 160000"));
+        assert!(!args.iter().any(|a| a == "--bare"));
         assert!(joined.contains("--append-system-prompt Be terse"));
         assert!(joined.contains("--model opus"));
         assert!(joined.contains("--permission-mode acceptEdits"));
@@ -2310,6 +2378,8 @@ mod tests {
         settings.claude_permission_mode = "bypassPermissions".into();
         settings.execution_mode = "Off".into();
         let args = build_claude_code_args("", None, &[], &settings);
+        assert!(args.windows(2).any(|w| w == ["--autocompact", "160000"]));
+        assert!(!args.iter().any(|a| a == "--bare"));
         assert!(!args.iter().any(|a| a == "--permission-mode"));
     }
 
@@ -3522,6 +3592,158 @@ for raw in sys.stdin:
         let pid_a = out_a.split('|').next().unwrap();
         let pid_b = out_b.split('|').next().unwrap();
         assert_ne!(pid_a, pid_b, "concurrent turns must use distinct worker processes");
+
+        evict_pool_for_bin(&script_path).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_acp_delta_fixture() -> (CachedAcpSession, AcpSessionRequest) {
+        let first_turn = AcpHistoryTurn {
+            id: "m1".into(),
+            formatted: "Hello".into(),
+            is_self_assistant: false,
+        };
+        let fp = fingerprint_history_turns(std::slice::from_ref(&first_turn));
+        let cached = CachedAcpSession {
+            session_id: "sess-1".into(),
+            last_seen_message_id: "m1".into(),
+            prefix_fingerprint: fp,
+            last_used: Instant::now(),
+            turn_count: 1,
+            estimated_tokens: 100,
+        };
+        let req = AcpSessionRequest {
+            key: AcpSessionKey {
+                scope: "dm:bot-1".into(),
+                model: "pro".into(),
+                system_prompt_hash: "h".into(),
+                cwd: "/tmp".into(),
+                perm_mode: "default".into(),
+            },
+            history_turns: vec![
+                first_turn,
+                AcpHistoryTurn {
+                    id: "r1".into(),
+                    formatted: "Assistant: Hi".into(),
+                    is_self_assistant: true,
+                },
+                AcpHistoryTurn {
+                    id: "m2".into(),
+                    formatted: "Next question".into(),
+                    is_self_assistant: false,
+                },
+            ],
+            delta_suffix: None,
+        };
+        (cached, req)
+    }
+
+    #[test]
+    fn test_acp_session_rotates_on_turn_count_threshold() {
+        let (mut cached, req) = make_test_acp_delta_fixture();
+        cached.turn_count = ACP_SESSION_MAX_TURNS - 1;
+        assert_eq!(
+            compute_delta_prompt(&cached, &req).as_deref(),
+            Some("Next question"),
+            "session below turn limit should reuse via delta prompt"
+        );
+
+        cached.turn_count = ACP_SESSION_MAX_TURNS;
+        assert_eq!(
+            compute_delta_prompt(&cached, &req),
+            None,
+            "session at turn limit must rotate to a fresh session"
+        );
+    }
+
+    #[test]
+    fn test_acp_session_rotates_on_estimated_tokens_threshold() {
+        let (mut cached, req) = make_test_acp_delta_fixture();
+        cached.estimated_tokens = ACP_SESSION_MAX_ESTIMATED_TOKENS - 1;
+        assert_eq!(
+            compute_delta_prompt(&cached, &req).as_deref(),
+            Some("Next question"),
+            "session below token limit should reuse via delta prompt"
+        );
+
+        cached.estimated_tokens = ACP_SESSION_MAX_ESTIMATED_TOKENS;
+        assert_eq!(
+            compute_delta_prompt(&cached, &req),
+            None,
+            "session at token limit must rotate to a fresh session"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_evict_acp_sessions_by_scope_prefix() {
+        let _guard = pool_test_guard().lock().await;
+        let dir = std::env::temp_dir().join(format!("clankers-acp-evict-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("mock-agy-evict.py");
+        let log_path = dir.join("events.jsonl");
+        write_mock_script(&script_path, &warm_mock_script(&log_path));
+
+        let mut settings = AppSettings::default();
+        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
+        let wd = dir.to_string_lossy().to_string();
+
+        // Populate warm worker with multiple DM and thread scopes.
+        let scopes = [
+            "dm:bot-1",
+            "dm:bot-2",
+            "thread:t1:bot-a",
+            "thread:t1:bot-b",
+            "thread:t2:bot-a",
+        ];
+        for (i, scope) in scopes.iter().enumerate() {
+            let key = build_acp_session_key(*scope, Some("pro"), "Sys", Some(&wd), &settings);
+            let req = AcpSessionRequest {
+                key,
+                history_turns: vec![AcpHistoryTurn {
+                    id: format!("m{i}"),
+                    formatted: format!("Turn for {scope}"),
+                    is_self_assistant: false,
+                }],
+                delta_suffix: None,
+            };
+            let _ = collect_stream(
+                "Sys",
+                &format!("Turn for {scope}"),
+                Some("pro"),
+                Some(&wd),
+                &settings,
+                Some(&req),
+            )
+            .await;
+        }
+
+        // Exact DM eviction removes only dm:bot-1.
+        let evicted_dm = evict_acp_sessions_by_scope_prefix("dm:bot-1").await;
+        assert_eq!(evicted_dm, 1);
+
+        // Thread prefix eviction removes both bots in thread t1, leaving t2 and dm:bot-2 intact.
+        let evicted_thread = evict_acp_sessions_by_scope_prefix("thread:t1:").await;
+        assert_eq!(evicted_thread, 2);
+
+        // Verify remaining scopes in the idle worker.
+        {
+            let pool = acp_pool().lock().await;
+            let remaining_scopes: HashSet<String> = pool
+                .idle
+                .iter()
+                .filter(|entry| entry.key.bin_path == script_path)
+                .flat_map(|entry| entry.worker.sessions.keys().map(|k| k.scope.clone()))
+                .collect();
+            assert!(!remaining_scopes.contains("dm:bot-1"));
+            assert!(!remaining_scopes.contains("thread:t1:bot-a"));
+            assert!(!remaining_scopes.contains("thread:t1:bot-b"));
+            assert!(remaining_scopes.contains("dm:bot-2"));
+            assert!(remaining_scopes.contains("thread:t2:bot-a"));
+        }
+
+        // Re-evicting already-evicted scopes returns 0.
+        assert_eq!(evict_acp_sessions_by_scope_prefix("dm:bot-1").await, 0);
+        assert_eq!(evict_acp_sessions_by_scope_prefix("thread:t1:").await, 0);
 
         evict_pool_for_bin(&script_path).await;
         let _ = std::fs::remove_dir_all(&dir);

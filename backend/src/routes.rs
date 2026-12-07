@@ -79,6 +79,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/runs/active", get(list_active_runs))
         .route("/api/bots/{id}/run/stream", get(attach_bot_run_stream))
         .route("/api/bots/{id}/stop", post(stop_bot_run))
+        .route("/api/bots/{id}/context/reset", post(reset_bot_context))
         .route("/api/messages/{id}", patch(update_message).delete(delete_message))
         .route("/api/messages/{id}/reactions", post(toggle_reaction))
         .route("/api/messages/{id}/card-answer", post(answer_card))
@@ -146,6 +147,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/threads/{id}/messages/stream", post(stream_thread_message))
         .route("/api/threads/{id}/run/stream", get(attach_thread_run_stream))
         .route("/api/threads/{id}/stop", post(stop_thread_run))
+        .route("/api/threads/{id}/context/reset", post(reset_thread_context))
         .route(
             "/api/threads/{id}/messages/regenerate/stream",
             post(regenerate_thread_message_stream),
@@ -461,6 +463,7 @@ async fn clear_bot_messages(State(state): State<AppState>, Path(id): Path<String
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+    let _ = integrations::evict_acp_sessions_by_scope_prefix(&format!("dm:{id}")).await;
     match state.db.clear_bot_messages(&id) {
         Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -681,6 +684,17 @@ async fn stop_bot_run(State(state): State<AppState>, Path(id): Path<String>) -> 
 async fn stop_thread_run(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let stopped = state.runs.cancel_scope("thread", &id).await;
     Json(json!({ "stopped": stopped })).into_response()
+}
+
+async fn reset_bot_context(Path(id): Path<String>) -> Response {
+    let evicted = integrations::evict_acp_sessions_by_scope_prefix(&format!("dm:{id}")).await;
+    Json(json!({ "ok": true, "evicted_sessions": evicted })).into_response()
+}
+
+async fn reset_thread_context(Path(id): Path<String>) -> Response {
+    let evicted =
+        integrations::evict_acp_sessions_by_scope_prefix(&format!("thread:{id}:")).await;
+    Json(json!({ "ok": true, "evicted_sessions": evicted })).into_response()
 }
 
 async fn attach_bot_run_stream(
@@ -6487,5 +6501,22 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_root);
         let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[tokio::test]
+    async fn test_context_reset_routes_return_ok_json() {
+        let bot_resp = reset_bot_context(Path("bot-reset-test".to_string())).await;
+        assert_eq!(bot_resp.status(), StatusCode::OK);
+        let bot_body = axum::body::to_bytes(bot_resp.into_body(), 4096).await.unwrap();
+        let bot_json: serde_json::Value = serde_json::from_slice(&bot_body).unwrap();
+        assert_eq!(bot_json["ok"], json!(true));
+        assert!(bot_json["evicted_sessions"].is_u64());
+
+        let thread_resp = reset_thread_context(Path("thread-reset-test".to_string())).await;
+        assert_eq!(thread_resp.status(), StatusCode::OK);
+        let thread_body = axum::body::to_bytes(thread_resp.into_body(), 4096).await.unwrap();
+        let thread_json: serde_json::Value = serde_json::from_slice(&thread_body).unwrap();
+        assert_eq!(thread_json["ok"], json!(true));
+        assert!(thread_json["evicted_sessions"].is_u64());
     }
 }

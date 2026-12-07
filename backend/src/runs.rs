@@ -1,5 +1,6 @@
 use crate::artifacts;
 use crate::db::Database;
+use crate::integrations;
 use crate::llm;
 use crate::models::*;
 use crate::orchestrator;
@@ -2605,7 +2606,7 @@ impl RunManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn process_handoff_output(
+    async fn process_handoff_output(
         &self,
         handle: &Arc<ActiveRunHandle>,
         thread: &mut Thread,
@@ -2633,6 +2634,10 @@ impl RunManager {
 
         let (visible_prose, explicit_outcome) =
             orchestrator::parse_implementation_outcome(&clean_prose);
+        if explicit_outcome.is_some() {
+            integrations::evict_acp_sessions_by_scope_prefix(&format!("thread:{}:", thread.id))
+                .await;
+        }
         let (visible_prose, explicit_decision_resolution) =
             orchestrator::parse_decision_resolution(&visible_prose);
         let final_content = if visible_prose.trim().is_empty() {
@@ -3199,6 +3204,13 @@ impl RunManager {
                 let clean_prose = orchestrator::strip_acp_activity_markers(&stripped_content);
                 let (visible_prose, explicit_outcome) =
                     orchestrator::parse_implementation_outcome(&clean_prose);
+                if explicit_outcome.is_some() {
+                    integrations::evict_acp_sessions_by_scope_prefix(&format!(
+                        "thread:{}:",
+                        thread.id
+                    ))
+                    .await;
+                }
                 let (visible_prose, turn_decision_resolution) =
                     orchestrator::parse_decision_resolution(&visible_prose);
                 let final_content = if visible_prose.trim().is_empty() {
@@ -3594,15 +3606,17 @@ impl RunManager {
                         }
                     }
                 } else {
-                    let outcome = self.process_handoff_output(
-                        handle,
-                        &mut thread,
-                        &all_bots,
-                        &root_thread_id,
-                        current_side_thread_id.as_deref(),
-                        &mut state,
-                        out,
-                    );
+                    let outcome = self
+                        .process_handoff_output(
+                            handle,
+                            &mut thread,
+                            &all_bots,
+                            &root_thread_id,
+                            current_side_thread_id.as_deref(),
+                            &mut state,
+                            out,
+                        )
+                        .await;
                     had_handoff_work = true;
                     if outcome.is_blocked {
                         had_blocked_handoff = true;
