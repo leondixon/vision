@@ -168,7 +168,34 @@ pub fn is_rex_bot(bot: &Bot) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case("rex"))
 }
 
+pub fn is_claude_code_bot(bot: &Bot) -> bool {
+    bot.provider
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|p| p.eq_ignore_ascii_case("claude_code"))
+}
+
+// `bot.model` predates per-provider fields and may hold stale non-Claude IDs from older runtimes.
+fn is_claude_model_id(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    ["sonnet", "opus", "haiku"]
+        .iter()
+        .any(|alias| m == *alias || m.starts_with(&format!("{alias}[")))
+        || m.starts_with("claude-")
+}
+
 pub fn resolve_effective_provider_model(bot: &Bot, settings: &AppSettings) -> (String, String) {
+    if is_claude_code_bot(bot) {
+        let model = bot
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| is_claude_model_id(m))
+            .unwrap_or_else(|| settings.claude_model.trim())
+            .to_string();
+        return ("claude_code".to_string(), model);
+    }
+
     if is_rex_bot(bot) {
         let cmd = bot
             .rex_command
@@ -547,7 +574,7 @@ impl ArtifactToolHook {
 }
 
 // ============================================================================
-// Public Streaming Entrypoints (Antigravity ACP only)
+// Public Streaming Entrypoints (Antigravity ACP, Claude Code CLI, Rex)
 // ============================================================================
 
 const MAX_PROMPT_LESSONS: usize = 12;
@@ -754,6 +781,23 @@ pub fn stream_reply_with_context(
 
         let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
 
+        if is_claude_code_bot(&bot) {
+            let result = integrations::stream_claude_code(
+                &sys,
+                &prompt,
+                model_opt,
+                bot.working_dir.as_deref(),
+                &[],
+                &settings,
+                &tx,
+            )
+            .await;
+            if let Err(err) = result {
+                let _ = tx.send(Err(err)).await;
+            }
+            return;
+        }
+
         let session_req = if is_oneshot_helper_bot(&bot) {
             None
         } else {
@@ -910,6 +954,23 @@ pub fn stream_thread_reply(
             .map(str::to_string)
             .collect();
 
+        if is_claude_code_bot(&bot) {
+            let result = integrations::stream_claude_code(
+                &sys,
+                &prompt,
+                model_opt,
+                effective_working_dir.as_deref(),
+                &extra_project_dirs,
+                &settings,
+                &tx,
+            )
+            .await;
+            if let Err(err) = result {
+                let _ = tx.send(Err(err)).await;
+            }
+            return;
+        }
+
         let session_req = if is_oneshot_helper_bot(&bot) {
             None
         } else {
@@ -1002,7 +1063,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             role: "specialist".into(),
-            provider: Some("claude_code".into()),
+            provider: None,
             model: None,
             working_dir: None,
             antigravity_model: None,
@@ -1010,7 +1071,7 @@ mod tests {
             rex_command: None,
         };
 
-        // Inherits global antigravity_model even if legacy provider was set
+        // Inherits global antigravity_model when no provider is set
         assert_eq!(
             resolve_effective_provider_model(&bot, &settings),
             ("antigravity".to_string(), "flash".to_string())
@@ -1060,6 +1121,30 @@ mod tests {
         assert_eq!(
             resolve_effective_provider_model(&rex_bot, &settings),
             ("rex".to_string(), "agy".to_string())
+        );
+
+        let mut claude_bot = bot.clone();
+        claude_bot.provider = Some("claude_code".into());
+        assert!(is_claude_code_bot(&claude_bot));
+        assert_eq!(
+            resolve_effective_provider_model(&claude_bot, &settings),
+            ("claude_code".to_string(), String::new())
+        );
+        settings.claude_model = "opus".into();
+        assert_eq!(
+            resolve_effective_provider_model(&claude_bot, &settings),
+            ("claude_code".to_string(), "opus".to_string())
+        );
+        claude_bot.model = Some("haiku".into());
+        assert_eq!(
+            resolve_effective_provider_model(&claude_bot, &settings),
+            ("claude_code".to_string(), "haiku".to_string())
+        );
+        claude_bot.model = Some("pro".into());
+        assert_eq!(
+            resolve_effective_provider_model(&claude_bot, &settings),
+            ("claude_code".to_string(), "opus".to_string()),
+            "stale non-Claude bot.model falls back to the global Claude model"
         );
     }
 

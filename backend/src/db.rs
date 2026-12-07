@@ -2783,6 +2783,8 @@ impl Database {
 
         settings.antigravity_permission_mode =
             normalize_antigravity_permission_mode(&settings.antigravity_permission_mode);
+        settings.claude_permission_mode =
+            normalize_claude_permission_mode(&settings.claude_permission_mode);
         settings.cloud_computer_provider =
             normalize_cloud_computer_provider(&settings.cloud_computer_provider);
         if settings.cloud_auto_sleep_mins < 0 {
@@ -2888,6 +2890,15 @@ impl Database {
         }
         if let Some(v) = req.antigravity_permission_mode {
             s.antigravity_permission_mode = normalize_antigravity_permission_mode(&v);
+        }
+        if let Some(v) = req.claude_cli_path {
+            s.claude_cli_path = v.trim().to_string();
+        }
+        if let Some(v) = req.claude_model {
+            s.claude_model = v.trim().to_string();
+        }
+        if let Some(v) = req.claude_permission_mode {
+            s.claude_permission_mode = normalize_claude_permission_mode(&v);
         }
         if let Some(v) = req.cloud_computer_provider {
             s.cloud_computer_provider = normalize_cloud_computer_provider(&v);

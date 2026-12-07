@@ -391,6 +391,21 @@ fn default_antigravity_permission_mode() -> String {
     "default".to_string()
 }
 
+pub fn normalize_claude_permission_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "acceptedits" | "accept-edits" | "accept_edits" => "acceptEdits".to_string(),
+        "auto" => "auto".to_string(),
+        "plan" => "plan".to_string(),
+        "dontask" | "dont-ask" | "dont_ask" => "dontAsk".to_string(),
+        "bypasspermissions" | "bypass" | "bypass-permissions" => "bypassPermissions".to_string(),
+        _ => "default".to_string(),
+    }
+}
+
+fn default_claude_permission_mode() -> String {
+    "default".to_string()
+}
+
 pub fn default_gemini_teach_model() -> String {
     "gemini-2.5-pro".to_string()
 }
@@ -431,6 +446,12 @@ pub struct AppSettings {
     pub antigravity_working_dir: String,
     #[serde(default = "default_antigravity_permission_mode")]
     pub antigravity_permission_mode: String, // "default" | "accept-edits" | "auto" | "plan" | "bypass"
+    #[serde(default)]
+    pub claude_cli_path: String,
+    #[serde(default)]
+    pub claude_model: String, // "" (CLI default) | "sonnet" | "opus" | "haiku" | full model ID
+    #[serde(default = "default_claude_permission_mode")]
+    pub claude_permission_mode: String, // "default" | "acceptEdits" | "auto" | "plan" | "dontAsk" | "bypassPermissions"
     #[serde(default = "default_cloud_computer_provider")]
     pub cloud_computer_provider: String, // "none" | "gcp_vm" | "remote_host"
     #[serde(default)]
@@ -484,6 +505,9 @@ impl Default for AppSettings {
             antigravity_model: default_antigravity_model(),
             antigravity_working_dir: String::new(),
             antigravity_permission_mode: default_antigravity_permission_mode(),
+            claude_cli_path: String::new(),
+            claude_model: String::new(),
+            claude_permission_mode: default_claude_permission_mode(),
             cloud_computer_provider: default_cloud_computer_provider(),
             cloud_computer_url: String::new(),
             cloud_computer_token: String::new(),
@@ -522,6 +546,9 @@ pub struct PatchSettingsReq {
     pub antigravity_model: Option<String>,
     pub antigravity_working_dir: Option<String>,
     pub antigravity_permission_mode: Option<String>,
+    pub claude_cli_path: Option<String>,
+    pub claude_model: Option<String>,
+    pub claude_permission_mode: Option<String>,
     pub cloud_computer_provider: Option<String>,
     pub cloud_computer_url: Option<String>,
     pub cloud_computer_token: Option<String>,
@@ -553,11 +580,12 @@ pub struct IntegrationCheck {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntegrationsStatusResponse {
     pub antigravity: IntegrationCheck,
+    pub claude_code: IntegrationCheck,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TestIntegrationReq {
-    pub integration: String, // "antigravity"
+    pub integration: String, // "antigravity" | "claude_code"
 }
 
 // Thread DTOs
@@ -1331,6 +1359,7 @@ pub struct ProviderModelsGroup {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntegrationsModelsResponse {
     pub antigravity: ProviderModelsGroup,
+    pub claude_code: ProviderModelsGroup,
     pub fetched_at: String,
 }
 

@@ -100,6 +100,391 @@ fn validate_explicit_working_dir(working_dir: Option<&str>) -> Result<(), String
 }
 
 // ============================================================================
+// Claude Code Integration (headless `claude -p`, billed to the signed-in Claude subscription)
+// ============================================================================
+
+const CLAUDE_MODEL_ALIASES: [(&str, &str); 3] = [
+    ("sonnet", "Claude Sonnet (latest)"),
+    ("opus", "Claude Opus (latest)"),
+    ("haiku", "Claude Haiku (latest)"),
+];
+
+// The CLI prefers these over the subscription OAuth login, which would silently bill API credit.
+const CLAUDE_API_BILLING_ENV_VARS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
+pub fn resolve_claude_cli(settings: &AppSettings) -> Option<PathBuf> {
+    let custom = settings.claude_cli_path.trim();
+    let bin_name = if custom.is_empty() { "claude" } else { custom };
+    if let Some(p) = find_in_path(bin_name) {
+        return Some(p);
+    }
+    let mut fallbacks = vec![
+        PathBuf::from("/opt/homebrew/bin/claude"),
+        PathBuf::from("/usr/local/bin/claude"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        fallbacks.push(home.join(".local/bin/claude"));
+        fallbacks.push(home.join(".claude/local/claude"));
+    }
+    fallbacks.into_iter().find(|c| c.is_file())
+}
+
+fn claude_command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    for var in CLAUDE_API_BILLING_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+async fn claude_auth_status(bin: &Path) -> Result<Value, String> {
+    let mut cmd = claude_command(bin);
+    cmd.args(["auth", "status"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(8), cmd.output())
+        .await
+        .map_err(|_| "Timed out after 8s running `claude auth status`".to_string())?
+        .map_err(|e| format!("Failed to run `claude auth status`: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str::<Value>(stdout.trim()).map_err(|_| {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.is_empty() {
+            format!("Unexpected `claude auth status` output: {}", stdout.trim())
+        } else {
+            stderr
+        }
+    })
+}
+
+pub async fn check_claude_code(settings: &AppSettings) -> IntegrationCheck {
+    let unavailable = |detail: String, binary_path: Option<String>| IntegrationCheck {
+        id: "claude_code".to_string(),
+        name: "Claude Code".to_string(),
+        available: false,
+        active_transport: "none".to_string(),
+        version: None,
+        detail,
+        binary_path,
+    };
+
+    let Some(bin) = resolve_claude_cli(settings) else {
+        return unavailable(
+            "Claude Code CLI (`claude`) not found. Install it and run `claude auth login` to use your Claude subscription.".to_string(),
+            None,
+        );
+    };
+    let bin_str = bin.to_string_lossy().to_string();
+
+    let version = match run_version_check(&bin).await {
+        Ok(v) => v,
+        Err(e) => {
+            return unavailable(
+                format!("Found `claude` at {} but it failed to run: {e}", bin.display()),
+                Some(bin_str),
+            )
+        }
+    };
+
+    let status = match claude_auth_status(&bin).await {
+        Ok(s) => s,
+        Err(e) => return unavailable(e, Some(bin_str)),
+    };
+    if !status.get("loggedIn").and_then(Value::as_bool).unwrap_or(false) {
+        return unavailable(
+            "Claude Code is not signed in. Run `claude auth login` with your Claude subscription account.".to_string(),
+            Some(bin_str),
+        );
+    }
+
+    let auth_method = status
+        .get("authMethod")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let detail = if auth_method.contains("oauth") {
+        "Signed in with your Claude subscription (claude -p)".to_string()
+    } else {
+        format!("Signed in via {auth_method} — usage may not bill to your Claude subscription")
+    };
+
+    IntegrationCheck {
+        id: "claude_code".to_string(),
+        name: "Claude Code".to_string(),
+        available: true,
+        active_transport: "cli".to_string(),
+        version: Some(version),
+        detail,
+        binary_path: Some(bin_str),
+    }
+}
+
+pub fn list_claude_code_models(settings: &AppSettings) -> ProviderModelsGroup {
+    let configured = settings.claude_model.trim();
+    let mut models: Vec<ProviderModelOption> = CLAUDE_MODEL_ALIASES
+        .iter()
+        .map(|(id, name)| ProviderModelOption {
+            id: id.to_string(),
+            name: name.to_string(),
+            provider: "claude_code".to_string(),
+            is_default: configured.eq_ignore_ascii_case(id),
+        })
+        .collect();
+    if !configured.is_empty() && !models.iter().any(|m| m.is_default) {
+        models.push(ProviderModelOption {
+            id: configured.to_string(),
+            name: configured.to_string(),
+            provider: "claude_code".to_string(),
+            is_default: true,
+        });
+    }
+    ProviderModelsGroup {
+        provider: "claude_code".to_string(),
+        available: resolve_claude_cli(settings).is_some(),
+        source: "static".to_string(),
+        current_model_id: (!configured.is_empty()).then(|| configured.to_string()),
+        models,
+        error: None,
+    }
+}
+
+pub fn build_claude_code_args(
+    system_prompt: &str,
+    model: Option<&str>,
+    extra_dirs: &[String],
+    settings: &AppSettings,
+) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    if !system_prompt.trim().is_empty() {
+        args.push("--append-system-prompt".to_string());
+        args.push(system_prompt.to_string());
+    }
+    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        args.push("--model".to_string());
+        args.push(m.to_string());
+    }
+
+    let mode = crate::models::normalize_claude_permission_mode(&settings.claude_permission_mode);
+    let bypass_blocked = mode == "bypassPermissions" && settings.execution_mode == "Off";
+    if mode != "default" && !bypass_blocked {
+        args.push("--permission-mode".to_string());
+        args.push(mode);
+    }
+
+    for dir in extra_dirs.iter().map(|d| d.trim()).filter(|d| !d.is_empty()) {
+        args.push("--add-dir".to_string());
+        args.push(dir.to_string());
+    }
+    args
+}
+
+/// Maps one `stream-json` line to text for the chat stream. `streamed_partials` tracks whether
+/// partial deltas arrived, so the full `assistant` message that follows is not emitted twice.
+pub fn claude_stream_line_text(
+    v: &Value,
+    streamed_partials: &mut bool,
+    emitted_any: bool,
+) -> Result<Option<String>, String> {
+    match v.get("type").and_then(Value::as_str).unwrap_or("") {
+        "stream_event" => {
+            let Some(event) = v.get("event") else {
+                return Ok(None);
+            };
+            match event.get("type").and_then(Value::as_str) {
+                Some("content_block_start") => {
+                    let block = event.get("content_block");
+                    match block.and_then(|b| b.get("type")).and_then(Value::as_str) {
+                        Some("tool_use") => {
+                            *streamed_partials = true;
+                            let name = block
+                                .and_then(|b| b.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("tool");
+                            Ok(Some(format!("\n_[Using tool: {name}]_\n")))
+                        }
+                        _ => Ok(None),
+                    }
+                }
+                Some("content_block_delta") => {
+                    let text = event
+                        .get("delta")
+                        .filter(|d| d.get("type").and_then(Value::as_str) == Some("text_delta"))
+                        .and_then(|d| d.get("text"))
+                        .and_then(Value::as_str)
+                        .filter(|t| !t.is_empty());
+                    if text.is_some() {
+                        *streamed_partials = true;
+                    }
+                    Ok(text.map(str::to_string))
+                }
+                _ => Ok(None),
+            }
+        }
+        "assistant" if !*streamed_partials => {
+            let mut out = String::new();
+            for block in v
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => out.push_str(block.get("text").and_then(Value::as_str).unwrap_or("")),
+                    Some("tool_use") => {
+                        let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        out.push_str(&format!("\n_[Using tool: {name}]_\n"));
+                    }
+                    _ => {}
+                }
+            }
+            Ok((!out.is_empty()).then_some(out))
+        }
+        "result" => {
+            if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
+                let msg = v
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Claude Code returned an error");
+                return Err(msg.to_string());
+            }
+            if emitted_any {
+                return Ok(None);
+            }
+            Ok(v.get("result")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub async fn stream_claude_code(
+    system_prompt: &str,
+    prompt: &str,
+    model: Option<&str>,
+    working_dir: Option<&str>,
+    extra_dirs: &[String],
+    settings: &AppSettings,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> Result<(), String> {
+    let Some(bin) = resolve_claude_cli(settings) else {
+        return Err(
+            "Claude Code CLI (`claude`) not found. Install it and run `claude auth login`, or set its path in Settings → AI Models."
+                .to_string(),
+        );
+    };
+    validate_explicit_working_dir(working_dir)?;
+    let cwd = resolve_acp_working_dir(working_dir, settings);
+
+    let mut cmd = claude_command(&bin);
+    cmd.args(build_claude_code_args(system_prompt, model, extra_dirs, settings))
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn Claude Code CLI ({}): {e}", bin.display()))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed to capture Claude Code stdin".to_string())?;
+    stdin
+        .write_all(prompt.as_bytes())
+        .await
+        .map_err(|e| format!("Failed writing prompt to Claude Code: {e}"))?;
+    drop(stdin);
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture Claude Code stdout".to_string())?;
+    let stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(se) = stderr {
+            let mut reader = BufReader::new(se).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if !buf.is_empty() {
+                    buf.push('\n');
+                }
+                buf.push_str(&line);
+            }
+        }
+        buf
+    });
+
+    let idle = Duration::from_secs(ACP_IDLE_TIMEOUT_SECS);
+    let mut lines = BufReader::new(stdout).lines();
+    let mut streamed_partials = false;
+    let mut emitted_any = false;
+    let mut turn_error: Option<String> = None;
+
+    loop {
+        let line = match tokio::time::timeout(idle, lines.next_line()).await {
+            Ok(Ok(Some(l))) => l,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => return Err(format!("Failed reading Claude Code output: {e}")),
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(format!(
+                    "Claude Code produced no output for {ACP_IDLE_TIMEOUT_SECS} seconds"
+                ));
+            }
+        };
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        match claude_stream_line_text(&v, &mut streamed_partials, emitted_any) {
+            Ok(Some(text)) => {
+                emitted_any = true;
+                if tx.send(Ok(text)).await.is_err() {
+                    let _ = child.kill().await;
+                    return Ok(());
+                }
+            }
+            Ok(None) => {}
+            Err(e) => turn_error = Some(e),
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| format!("Failed waiting on Claude Code CLI: {e}"))?;
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if let Some(err) = turn_error {
+        return Err(err);
+    }
+    if !status.success() {
+        let stderr_text = stderr_text.trim();
+        return Err(if stderr_text.is_empty() {
+            format!("Claude Code exited with status {status}")
+        } else {
+            format!("Claude Code exited with status {status}: {stderr_text}")
+        });
+    }
+    Ok(())
+}
+
+// ============================================================================
 // Antigravity Integration (4 documented transports: acp, conversation_service, cli, sdk)
 // ============================================================================
 
@@ -1661,6 +2046,7 @@ pub async fn fetch_all_integration_models(
 
     let res = IntegrationsModelsResponse {
         antigravity,
+        claude_code: list_claude_code_models(settings),
         fetched_at: Utc::now().to_rfc3339(),
     };
 
@@ -1670,8 +2056,11 @@ pub async fn fetch_all_integration_models(
 }
 
 pub async fn check_all_integrations(settings: &AppSettings) -> IntegrationsStatusResponse {
+    let (antigravity, claude_code) =
+        tokio::join!(check_antigravity(settings), check_claude_code(settings));
     IntegrationsStatusResponse {
-        antigravity: check_antigravity(settings).await,
+        antigravity,
+        claude_code,
     }
 }
 
@@ -1681,6 +2070,7 @@ pub async fn test_integration(
 ) -> Result<IntegrationCheck, String> {
     match integration.trim() {
         "antigravity" | "agy" | "acp" => Ok(check_antigravity(settings).await),
+        "claude_code" | "claude" => Ok(check_claude_code(settings).await),
         other => Err(format!("Unknown integration: {other}")),
     }
 }
@@ -1869,6 +2259,96 @@ pub async fn fetch_antigravity_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_build_claude_code_args_maps_settings() {
+        let mut settings = AppSettings::default();
+        let args = build_claude_code_args("", None, &[], &settings);
+        assert_eq!(
+            args,
+            vec!["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+        );
+
+        settings.claude_permission_mode = "acceptEdits".into();
+        let args = build_claude_code_args("Be terse", Some("opus"), &["/tmp/a".into()], &settings);
+        let joined = args.join(" ");
+        assert!(joined.contains("--append-system-prompt Be terse"));
+        assert!(joined.contains("--model opus"));
+        assert!(joined.contains("--permission-mode acceptEdits"));
+        assert!(joined.contains("--add-dir /tmp/a"));
+
+        settings.claude_permission_mode = "bypassPermissions".into();
+        settings.execution_mode = "Off".into();
+        let args = build_claude_code_args("", None, &[], &settings);
+        assert!(!args.iter().any(|a| a == "--permission-mode"));
+    }
+
+    #[test]
+    fn test_claude_stream_line_text_dedupes_partials_and_surfaces_errors() {
+        let mut partials = false;
+        let delta = json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}});
+        assert_eq!(claude_stream_line_text(&delta, &mut partials, false).unwrap().as_deref(), Some("Hi"));
+        assert!(partials);
+
+        let thinking = json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}});
+        assert_eq!(claude_stream_line_text(&thinking, &mut partials, true).unwrap(), None);
+
+        let full = json!({"type":"assistant","message":{"content":[{"type":"text","text":"Hi"}]}});
+        assert_eq!(claude_stream_line_text(&full, &mut partials, true).unwrap(), None);
+
+        let result = json!({"type":"result","is_error":false,"result":"Hi"});
+        assert_eq!(claude_stream_line_text(&result, &mut partials, true).unwrap(), None);
+
+        let mut fresh = false;
+        assert_eq!(
+            claude_stream_line_text(&full, &mut fresh, false).unwrap().as_deref(),
+            Some("Hi")
+        );
+        assert_eq!(
+            claude_stream_line_text(&result, &mut fresh, false).unwrap().as_deref(),
+            Some("Hi")
+        );
+
+        let err = json!({"type":"result","is_error":true,"result":"Not logged in"});
+        assert_eq!(claude_stream_line_text(&err, &mut fresh, true).unwrap_err(), "Not logged in");
+    }
+
+    #[tokio::test]
+    async fn test_stream_claude_code_streams_and_strips_api_key_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script_path =
+            std::env::temp_dir().join(format!("mock-claude-{}.py", uuid::Uuid::new_v4()));
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+prompt = sys.stdin.read()
+billing = "api" if os.environ.get("ANTHROPIC_API_KEY") else "subscription"
+for text in ["echo:", prompt, " via ", billing, " model=", sys.argv[sys.argv.index("--model") + 1]]:
+    print(json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}}), flush=True)
+print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "dup"}]}}), flush=True)
+print(json.dumps({"type": "result", "is_error": False, "result": "dup"}), flush=True)
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.claude_cli_path = script_path.to_string_lossy().to_string();
+
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-test-should-be-stripped");
+        let (tx, mut rx) = mpsc::channel(32);
+        let result =
+            stream_claude_code("sys", "hello", Some("sonnet"), None, &[], &settings, &tx).await;
+        std::env::remove_var("ANTHROPIC_API_KEY");
+        drop(tx);
+        let _ = std::fs::remove_file(&script_path);
+
+        result.unwrap();
+        let mut out = String::new();
+        while let Some(chunk) = rx.recv().await {
+            out.push_str(&chunk.unwrap());
+        }
+        assert_eq!(out, "echo:hello via subscription model=sonnet");
+    }
 
     #[tokio::test]
     async fn test_stream_antigravity_acp_streams_chunks_sets_model_and_handles_permissions() {
