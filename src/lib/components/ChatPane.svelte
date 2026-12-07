@@ -15,7 +15,9 @@
     Eraser,
     Users,
     Sparkles,
-    Globe
+    Globe,
+    RotateCcw,
+    Check
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import MessageBubble from './MessageBubble.svelte';
@@ -23,6 +25,13 @@
   import SharePopover from './SharePopover.svelte';
   import SelectionCommentBar from './SelectionCommentBar.svelte';
   import { store } from '../stores/app.svelte';
+  import { api } from '../api';
+  import {
+    estimateActiveContextTokens,
+    formatCompactTokens,
+    getContextHealth,
+    CONTEXT_BUDGET_TOOLTIP
+  } from '../contextBudget';
   import { getEffectiveSwatch } from '../colors';
   import {
     formatMessageTimestamp,
@@ -39,6 +48,9 @@
   let dragOver = $state(false);
   let isNearBottom = $state(true);
   let lastBotId: string | null = null;
+  let resettingContext = $state(false);
+  let contextResetDone = $state(false);
+  let contextResetTimer: ReturnType<typeof setTimeout> | null = null;
 
   function handleSelectionQuote(selectedText: string, anchorEl: HTMLElement | null) {
     const msgId = anchorEl?.closest<HTMLElement>('[data-msg-id]')?.dataset.msgId;
@@ -52,6 +64,33 @@
   const isThinking = $derived(bot !== null && store.thinkingBotId === bot.id);
   const isOnboarding = $derived(bot !== null && store.onboardingBotId === bot.id);
   const messageById = $derived(new Map(store.messages.map((m) => [m.id, m])));
+  const activeContextTokens = $derived(
+    estimateActiveContextTokens(store.messages, { maxTurns: 24 })
+  );
+  const contextHealth = $derived(getContextHealth(activeContextTokens));
+  const contextLabel = $derived(formatCompactTokens(activeContextTokens));
+
+  async function handleResetBotContext() {
+    if (!bot || resettingContext) return;
+    const targetBotId = bot.id;
+    resettingContext = true;
+    try {
+      await api.resetBotContext(targetBotId);
+      if (store.activeBot?.id === targetBotId) {
+        contextResetDone = true;
+        if (contextResetTimer) clearTimeout(contextResetTimer);
+        contextResetTimer = setTimeout(() => {
+          contextResetDone = false;
+          contextResetTimer = null;
+        }, 2500);
+      }
+      store.showToast('Context reset');
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to reset context');
+    } finally {
+      resettingContext = false;
+    }
+  }
 
   let scrollRaf: number | null = null;
   function scheduleScrollToBottom() {
@@ -66,6 +105,7 @@
 
   onDestroy(() => {
     if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
+    if (contextResetTimer) clearTimeout(contextResetTimer);
   });
 
   function handleScroll() {
@@ -91,6 +131,11 @@
       isNearBottom = true;
       headerMenuOpen = false;
       confirmClear = false;
+      contextResetDone = false;
+      if (contextResetTimer) {
+        clearTimeout(contextResetTimer);
+        contextResetTimer = null;
+      }
       if (scrollEl && !store.highlightMessageId) {
         requestAnimationFrame(() => {
           if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -254,6 +299,43 @@
       </div>
 
       <div class="header-right">
+        <div class="context-budget-group" role="group" aria-label="AI context budget">
+          <span
+            class="context-pill health-{contextHealth}"
+            role="status"
+            aria-label={`Estimated active context: ${contextLabel} tokens`}
+            title={CONTEXT_BUDGET_TOOLTIP}
+          >
+            <span class="context-dot" aria-hidden="true"></span>
+            <span class="context-value">{contextLabel}</span>
+          </span>
+          <button
+            type="button"
+            class="context-reset-btn"
+            class:is-reset={contextResetDone}
+            disabled={resettingContext}
+            aria-label="Start fresh AI context"
+            title={contextResetDone
+              ? 'Context reset — next reply starts fresh'
+              : 'Start fresh AI context (clears active AI session, keeps chat history)'}
+            onclick={handleResetBotContext}
+          >
+            {#if contextResetDone}
+              <Check size={12} strokeWidth={2.4} aria-hidden="true" />
+              <span aria-live="polite">Context reset</span>
+            {:else}
+              <RotateCcw
+                size={12}
+                strokeWidth={2}
+                aria-hidden="true"
+                class={resettingContext ? 'ctx-spin' : ''}
+              />
+              {#if !store.inspectorOpen}
+                <span>Fresh Context</span>
+              {/if}
+            {/if}
+          </button>
+        </div>
         <button
           type="button"
           class="viewer-hdr-pill"
@@ -963,5 +1045,142 @@
     font-weight: 500;
     color: var(--text-secondary);
     margin-left: 6px;
+  }
+
+  .context-budget-group {
+    display: inline-flex;
+    align-items: center;
+    height: 32px;
+    padding: 0 3px 0 9px;
+    gap: 5px;
+    border-radius: 999px;
+    background: rgba(31, 31, 33, 0.88);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    flex-shrink: 0;
+  }
+
+  .context-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    cursor: default;
+  }
+
+  .context-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .context-pill.health-ok .context-dot {
+    background: #34d399;
+    box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.18);
+  }
+
+  .context-pill.health-warn {
+    color: #fbbf24;
+  }
+
+  .context-pill.health-warn .context-dot {
+    background: #f59e0b;
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.22);
+  }
+
+  .context-pill.health-high {
+    color: #ff6b75;
+  }
+
+  .context-pill.health-high .context-dot {
+    background: #f04d58;
+    box-shadow: 0 0 0 2px rgba(240, 77, 88, 0.24);
+  }
+
+  .context-reset-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .context-reset-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.16);
+    color: var(--text-strong);
+  }
+
+  .context-reset-btn:focus-visible {
+    outline: 2px solid var(--accent-color, #1884fc);
+    outline-offset: 1px;
+  }
+
+  .context-reset-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .context-reset-btn.is-reset {
+    background: rgba(52, 211, 153, 0.16);
+    border-color: rgba(52, 211, 153, 0.35);
+    color: #34d399;
+  }
+
+  :global(.ctx-spin) {
+    animation: ctx-spin-anim 0.85s linear infinite;
+  }
+
+  @keyframes ctx-spin-anim {
+    from {
+      transform: rotate(0deg);
+    }
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  :global(:root[data-theme='light']) .context-budget-group {
+    background: rgba(255, 255, 255, 0.88);
+    border-color: rgba(15, 23, 42, 0.1);
+  }
+
+  :global(:root[data-theme='light']) .context-reset-btn {
+    background: rgba(15, 23, 42, 0.05);
+    border-color: rgba(15, 23, 42, 0.09);
+    color: var(--text-primary);
+  }
+
+  :global(:root[data-theme='light']) .context-reset-btn:hover:not(:disabled) {
+    background: rgba(15, 23, 42, 0.1);
+    border-color: rgba(15, 23, 42, 0.16);
+    color: var(--text-strong);
+  }
+
+  :global(:root[data-theme='light']) .context-pill.health-warn {
+    color: #b45309;
+  }
+
+  :global(:root[data-theme='light']) .context-pill.health-high {
+    color: #dc2626;
+  }
+
+  :global(:root[data-theme='light']) .context-reset-btn.is-reset {
+    background: rgba(16, 185, 129, 0.14);
+    border-color: rgba(16, 185, 129, 0.35);
+    color: #047857;
   }
 </style>

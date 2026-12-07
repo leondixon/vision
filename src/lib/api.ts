@@ -617,6 +617,15 @@ export const api = {
     jsonFetch<{ stopped: boolean }>(`/api/threads/${threadId}/stop`, { method: 'POST' }),
   stopBotRun: (botId: string) =>
     jsonFetch<{ stopped: boolean }>(`/api/bots/${botId}/stop`, { method: 'POST' }),
+  resetBotContext: (botId: string) =>
+    jsonFetch<{ ok: boolean; evicted_sessions: number }>(`/api/bots/${botId}/context/reset`, {
+      method: 'POST'
+    }),
+  resetThreadContext: (threadId: string) =>
+    jsonFetch<{ ok: boolean; evicted_sessions: number }>(
+      `/api/threads/${threadId}/context/reset`,
+      { method: 'POST' }
+    ),
 
   // ---- Artifacts & Workspace Files ----
 
