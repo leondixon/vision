@@ -25,6 +25,8 @@
   let goalTextareaEl: HTMLTextAreaElement | undefined = $state();
   let projectsTriggerEl: HTMLButtonElement | undefined = $state();
   let teamTriggerEl: HTMLButtonElement | undefined = $state();
+  let projectsPopoverEl: HTMLDivElement | undefined = $state();
+  let teamPopoverEl: HTMLDivElement | undefined = $state();
 
   let knownProjectIds = untrack(() => new Set(store.projects.map((p) => p.id)));
   let knownTeamIds = untrack(() => new Set(store.teams.map((t) => t.id)));
@@ -215,13 +217,117 @@
     teamTriggerEl?.focus();
   }
 
+  const hasGlobalModalOpen = $derived(
+    Boolean(
+      store.projectModalOpen ||
+        store.teamModalOpen ||
+        store.searchOpen ||
+        store.settingsOpen ||
+        store.createBotOpen ||
+        store.connectAppsOpen ||
+        store.teamBotsOpen ||
+        store.shortcutsOpen ||
+        store.computerModalOpen ||
+        store.teachTaskOpen ||
+        store.deleteTarget ||
+        store.deleteThreadTarget ||
+        store.voiceOverlayOpen ||
+        store.lightboxAttachment
+    )
+  );
+
+  $effect(() => {
+    if (hasGlobalModalOpen) {
+      projectsOpen = false;
+      teamOpen = false;
+    }
+  });
+
   function closePopovers() {
     projectsOpen = false;
     teamOpen = false;
   }
 
+  function getPopoverItems(kind: 'projects' | 'team'): HTMLButtonElement[] {
+    const popoverEl = kind === 'projects' ? projectsPopoverEl : teamPopoverEl;
+    if (!popoverEl) return [];
+    return Array.from(popoverEl.querySelectorAll<HTMLButtonElement>('.pop-item:not(:disabled)'));
+  }
+
+  async function focusPopoverOnOpen(kind: 'projects' | 'team', preferEdge: 'first' | 'last' | 'selected' = 'selected') {
+    await tick();
+    const items = getPopoverItems(kind);
+    if (items.length === 0) return;
+    if (preferEdge === 'last') {
+      items[items.length - 1].focus();
+      return;
+    }
+    if (preferEdge === 'selected') {
+      const selected = items.find((el) => el.classList.contains('selected'));
+      if (selected) {
+        selected.focus();
+        return;
+      }
+    }
+    items[0].focus();
+  }
+
+  function togglePopover(kind: 'projects' | 'team') {
+    if (kind === 'projects') {
+      const next = !projectsOpen;
+      teamOpen = false;
+      projectsOpen = next;
+      if (next) void focusPopoverOnOpen('projects', 'selected');
+    } else {
+      const next = !teamOpen;
+      projectsOpen = false;
+      teamOpen = next;
+      if (next) void focusPopoverOnOpen('team', 'selected');
+    }
+  }
+
+  function handleTriggerKeydown(e: KeyboardEvent, kind: 'projects' | 'team') {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    e.preventDefault();
+    const isOpen = kind === 'projects' ? projectsOpen : teamOpen;
+    const edge = e.key === 'ArrowUp' ? 'last' : 'first';
+    if (!isOpen) {
+      if (kind === 'projects') {
+        teamOpen = false;
+        projectsOpen = true;
+      } else {
+        projectsOpen = false;
+        teamOpen = true;
+      }
+      void focusPopoverOnOpen(kind, edge);
+    } else {
+      void focusPopoverOnOpen(kind, edge);
+    }
+  }
+
+  function handlePopoverKeydown(e: KeyboardEvent, kind: 'projects' | 'team') {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const items = getPopoverItems(kind);
+    if (items.length === 0) return;
+
+    e.preventDefault();
+    const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+
+    if (e.key === 'Home') {
+      items[0].focus();
+    } else if (e.key === 'End') {
+      items[items.length - 1].focus();
+    } else if (e.key === 'ArrowDown') {
+      const nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length;
+      items[nextIdx].focus();
+    } else if (e.key === 'ArrowUp') {
+      const prevIdx = currentIdx < 0 ? items.length - 1 : (currentIdx - 1 + items.length) % items.length;
+      items[prevIdx].focus();
+    }
+  }
+
   function handleWindowKeydownCapture(e: KeyboardEvent) {
-    if (e.key !== 'Escape') return;
+    if (e.key !== 'Escape' || hasGlobalModalOpen) return;
     if (projectsOpen || teamOpen) {
       e.preventDefault();
       e.stopPropagation();
@@ -377,9 +483,9 @@
                   aria-haspopup="dialog"
                   onclick={(e) => {
                     e.stopPropagation();
-                    teamOpen = false;
-                    projectsOpen = !projectsOpen;
+                    togglePopover('projects');
                   }}
+                  onkeydown={(e) => handleTriggerKeydown(e, 'projects')}
                 >
                   <Folder size={13} />
                   {#if selectedProjects.length === 0}
@@ -398,14 +504,15 @@
                 </button>
 
                 {#if projectsOpen}
-                  <!-- svelte-ignore a11y_click_events_have_key_events -->
-                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
                   <div
+                    bind:this={projectsPopoverEl}
                     class="picker-popover projects-popover"
                     role="dialog"
                     aria-label="Select projects"
                     tabindex="-1"
                     onclick={(e) => e.stopPropagation()}
+                    onkeydown={(e) => handlePopoverKeydown(e, 'projects')}
                   >
                     <div class="pop-header">
                       <span>Projects (optional)</span>
@@ -478,12 +585,12 @@
                   class="ctx-pill"
                   class:active={selectedTeam !== null}
                   aria-expanded={teamOpen}
-                  aria-haspopup="listbox"
+                  aria-haspopup="dialog"
                   onclick={(e) => {
                     e.stopPropagation();
-                    projectsOpen = false;
-                    teamOpen = !teamOpen;
+                    togglePopover('team');
                   }}
+                  onkeydown={(e) => handleTriggerKeydown(e, 'team')}
                 >
                   {#if selectedTeam}
                     <span
@@ -507,20 +614,21 @@
                 </button>
 
                 {#if teamOpen}
-                  <!-- svelte-ignore a11y_click_events_have_key_events -->
-                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
                   <div
+                    bind:this={teamPopoverEl}
                     class="picker-popover team-popover"
-                    role="listbox"
+                    role="dialog"
                     aria-label="Select team"
                     tabindex="-1"
                     onclick={(e) => e.stopPropagation()}
+                    onkeydown={(e) => handlePopoverKeydown(e, 'team')}
                   >
                     <div class="pop-header">
                       <span>Team</span>
                     </div>
 
-                    <div class="pop-list">
+                    <div class="pop-list" role="listbox" aria-label="Available teams">
                       <button
                         type="button"
                         role="option"
@@ -601,7 +709,7 @@
                   <button
                     type="button"
                     class="team-hint-chip"
-                    onclick={() => (selectedTeamId = suggestedTeamForProjects.team.id)}
+                    onclick={() => selectTeam(suggestedTeamForProjects.team.id)}
                     title={`Use ${suggestedTeamForProjects.team.name} for ${suggestedTeamForProjects.matchedProject.name}`}
                   >
                     <span
