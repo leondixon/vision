@@ -158,7 +158,8 @@
   function autoResize() {
     if (!textareaEl) return;
     textareaEl.style.height = 'auto';
-    textareaEl.style.height = Math.min(textareaEl.scrollHeight, 150) + 'px';
+    const maxH = Math.max(260, Math.floor(window.innerHeight * 0.45));
+    textareaEl.style.height = Math.min(textareaEl.scrollHeight, maxH) + 'px';
   }
 
   function escapeRegExp(str: string): string {
@@ -868,7 +869,7 @@
 
   .composer-pill {
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     gap: 10px;
     background: var(--bg-composer);
     border: 1px solid rgba(255, 255, 255, 0.11);
@@ -902,15 +903,18 @@
 
   .composer-input {
     flex: 1;
+    min-width: 0;
     background: transparent;
     border: none;
     outline: none;
     resize: none;
+    font-family: inherit;
     font-size: 14px;
     line-height: 1.4;
     color: var(--text-strong);
-    padding: 4px 0;
-    max-height: 150px;
+    padding: 6px 0;
+    max-height: 45vh;
+    overflow-y: auto;
   }
 
   .composer-input::placeholder {

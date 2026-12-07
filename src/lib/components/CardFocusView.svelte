@@ -35,6 +35,7 @@
   let replyDraft = $state('');
   let loadedDraftKey: string | null = null;
   let scrollEl: HTMLDivElement | undefined = $state();
+  let replyTextareaEl: HTMLTextAreaElement | undefined = $state();
 
   const focus = $derived(store.cardFocus);
   const draftKey = $derived(focus ? `card-focus:${focus.kind}:${focus.id}` : null);
@@ -390,6 +391,26 @@
     ];
   });
 
+  function autoResizeReply() {
+    if (!replyTextareaEl) return;
+    replyTextareaEl.style.height = 'auto';
+    const maxH = Math.max(260, Math.floor(window.innerHeight * 0.45));
+    replyTextareaEl.style.height = Math.min(replyTextareaEl.scrollHeight, maxH) + 'px';
+  }
+
+  function handleReplyKeydown(e: KeyboardEvent) {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (store.settings.send_with_cmd_enter) {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        void submitReply();
+      }
+    } else if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void submitReply();
+    }
+  }
+
   $effect(() => {
     const key = draftKey;
     if (key !== loadedDraftKey) {
@@ -398,6 +419,7 @@
       }
       loadedDraftKey = key;
       replyDraft = key ? untrack(() => store.getDraft(key)) : '';
+      requestAnimationFrame(autoResizeReply);
     }
   });
 
@@ -448,6 +470,7 @@
     const key = draftKey;
     replyDraft = '';
     if (key) store.setDraft(key, '');
+    if (replyTextareaEl) replyTextareaEl.style.height = 'auto';
     try {
       if (isDecision) {
         await store.sendDecisionMessage(text);
@@ -458,6 +481,7 @@
       if (key) store.setDraft(key, text);
       if (draftKey === key && !replyDraft) {
         replyDraft = text;
+        requestAnimationFrame(autoResizeReply);
       }
       throw err;
     }
@@ -708,15 +732,19 @@
 
   <form class="composer-wrap" onsubmit={submitReply}>
     <div class="composer-pill">
-      <input
-        type="text"
+      <textarea
+        bind:this={replyTextareaEl}
+        rows="1"
         class="composer-input selectable"
         placeholder={isDecision ? 'Reply in this decision chat…' : 'Reply in this card…'}
+        aria-label={isDecision ? 'Reply in this decision chat' : 'Reply in this card'}
         bind:value={replyDraft}
         oninput={() => {
+          autoResizeReply();
           if (draftKey) store.setDraft(draftKey, replyDraft);
         }}
-      />
+        onkeydown={handleReplyKeydown}
+      ></textarea>
       {#if isStreaming && backingThread}
         <button
           type="button"
@@ -1196,7 +1224,7 @@
     max-width: 780px;
     margin: 0 auto;
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     gap: 8px;
     padding: 6px 7px 6px 16px;
     min-height: 46px;
@@ -1216,8 +1244,14 @@
     background: transparent;
     border: none;
     outline: none;
+    resize: none;
+    font-family: inherit;
     color: var(--text-strong);
     font-size: 14px;
+    line-height: 1.4;
+    padding: 6px 0;
+    max-height: 45vh;
+    overflow-y: auto;
   }
 
   .send-btn,
