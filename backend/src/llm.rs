@@ -244,6 +244,20 @@ pub fn build_workspace_context(
     }
 }
 
+const MAX_SKILL_INSTRUCTION_CHARS: usize = 600;
+
+const USER_FACING_SUMMARY_RULE: &str = "Summarize only what functionality was added, changed, or fixed in 2–5 concise plain-language bullets (briefly note if verified). Omit file paths, `file://` links, commit SHAs, symbol names, diff stats, raw code blocks, and test logs (Guide covers file-level technicals).";
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
 pub(crate) fn resolve_system_prompt(
     bot: &Bot,
     skills: &[Skill],
@@ -282,7 +296,17 @@ pub(crate) fn resolve_system_prompt(
     let active_skills: Vec<String> = skills
         .iter()
         .filter(|s| s.enabled)
-        .map(|s| format!("- {}: {} ({})", s.name, s.description, s.instructions))
+        .map(|s| {
+            let name = s.name.trim();
+            let desc = s.description.trim();
+            let instr = truncate_chars(&s.instructions, MAX_SKILL_INSTRUCTION_CHARS);
+            match (desc.is_empty(), instr.is_empty()) {
+                (true, true) => format!("- {}", name),
+                (false, true) => format!("- {}: {}", name, desc),
+                (true, false) => format!("- {}: {}", name, instr),
+                (false, false) => format!("- {}: {} ({})", name, desc, instr),
+            }
+        })
         .collect();
     if !active_skills.is_empty() {
         parts.push(format!("Active skills:\n{}", active_skills.join("\n")));
@@ -312,11 +336,14 @@ fn resolve_thread_system_prompt(
 
     let is_main_thread = thread.parent_thread_id.is_none() && thread.decision_id.is_none();
     let guidance = if is_main_thread {
-        "The user only sees concise status updates and decisions that need their input in this main thread (raw bot-to-bot chatter is hidden). Keep your status update brief (1-3 sentences on what you did, what is in progress, or what is blocked). Tag teammates with `@Bot Name` when handing off a concrete next step behind the scenes, and put any user-facing choices or questions under a `### Open Decisions` heading using `- **Title**: context/options` bullets."
+        "The user sees only concise status updates and decisions here (bot-to-bot chatter is hidden). Keep updates to 1–3 sentences (done, in progress, or blocked). Tag `@Bot Name` for concrete handoffs, and list user-facing choices under `### Open Decisions` as `- **Title**: context/options`.".to_string()
     } else if thread.decision_id.is_some() {
-        "You are in a dedicated side thread to settle a decision. Keep all discussion, trade-offs, and back-and-forth concise and focused inside this side thread—do NOT emit implementation-outcome blocks or repeat chat into the main thread. Once the user clearly selects or confirms an option, conclude your confirmation with a fenced `decision-resolution` block containing only a crisp 1–2 sentence summary of the chosen decision outcome so Clankers automatically resolves the decision and posts only that outcome to the main thread."
+        "Decision side thread: keep discussion concise here and do NOT emit `implementation-outcome` blocks. Once the user confirms a choice, end with a fenced `decision-resolution` block (1–2 sentence summary of the chosen outcome) so Clankers resolves it and posts only that outcome to the main thread.".to_string()
     } else {
-        "Keep your response concise, actionable, and collaborative. You can tag teammates with `@Bot Name` when handing off a concrete next step. When this sub-chat agrees on and completes an implementation (edits, fixes, or deliverables), conclude with a crisp, user-facing summary of what functionality or behavior was added, changed, or fixed in plain language (optionally inside a fenced `implementation-outcome` block) so the outcome is automatically posted to the main thread—omit file paths, commit SHAs, symbol names, diff stats, and raw test logs because Guide already covers all file-level technicals."
+        format!(
+            "Sub-chat: stay concise and tag `@Bot Name` for concrete handoffs. When an implementation is completed, conclude with a plain-language summary (optionally in a fenced `implementation-outcome` block) to post to the main thread. {}",
+            USER_FACING_SUMMARY_RULE
+        )
     };
 
     let has_tech_lead = thread.participants.iter().any(|p| {
@@ -347,16 +374,18 @@ fn resolve_thread_system_prompt(
     );
     if has_tech_lead && has_builder {
         if bot.role == "chief_of_staff" {
-            extra.push_str(
-                "\n\nPlan-Execute team workflow: For engineering/implementation work, delegate **only to @Tech Lead** first (do NOT tag @Builder in the same turn—@Tech Lead plans read-only and guides @Builder). You may route independent non-engineering research to @Researcher. When specialists hand back completed, verified work to you, write a short, user-facing final summary of ONLY what functionality was added, changed, or fixed (2–5 concise plain-language bullets; briefly note \"verified\" in a phrase if relevant). Omit file paths, `file://` links, commit SHAs, function/symbol names, insertion/deletion counts, and verbose test output—Guide already covers all file-level technicals. Never include raw code blocks or test scripts, and do NOT tag anyone else.",
-            );
+            extra.push_str(&format!(
+                "\n\nPlan-Execute (Chief of Staff): Route engineering work only to @Tech Lead first (never tag @Builder in the same turn); route non-engineering research to @Researcher. When specialists return completed, verified work, write the final user-facing reply and do NOT tag anyone else. {}",
+                USER_FACING_SUMMARY_RULE
+            ));
         } else if is_tech_lead_bot(bot) {
-            extra.push_str(
-                "\n\nPlan-Execute Planner & Reviewer role (higher intelligence): Investigate read-only, produce a concrete step-by-step plan naming target files/symbols, exact verification commands, and `Re-plan if:` triggers, and organize planned steps along very atomic commit boundaries separating core behavior changes from refactors, styling, and tests, then hand off execution by tagging @Builder. When producing your plan and handing off to @Builder, break the defined work into concrete logical implementation & verification steps matching the actual atomic units being built (no fixed 3–6 limit) and append a fenced ```task-updates JSON object `{\"replace\": true, \"tasks\": [{\"title\": \"...\", \"status\": \"done | in_progress | pending\", \"owner\": \"Tech Lead | Builder | QA Reviewer\"}]}` (mark completed planning/spec steps `\"done\"`, the active next step `\"in_progress\"`, and remaining steps `\"pending\"`). When @Builder hands back, review their diff/verification results and either send targeted fixes back to @Builder, hand to @QA Reviewer, or—once verified and complete—hand back to @Chief of Staff (or if Chief of Staff is not in the thread, write a short, user-facing final summary of ONLY what functionality was added, changed, or fixed in 2–5 concise plain-language bullets—briefly noting \"verified\" in a phrase if relevant—omitting file paths, `file://` links, commit SHAs, function/symbol names, insertion/deletion counts, and verbose test output since Guide already covers all file-level technicals; never include raw code blocks or test scripts, and do NOT tag anyone else).",
-            );
+            extra.push_str(&format!(
+                "\n\nPlan-Execute (Planner & Reviewer): Investigate read-only, write a step-by-step plan naming target files/symbols, verification commands, `Re-plan if:` triggers, and atomic commit boundaries, then tag @Builder. Include a fenced ```task-updates JSON block `{{\"replace\": true, \"tasks\": [{{\"title\": \"...\", \"status\": \"done | in_progress | pending\", \"owner\": \"Tech Lead | Builder | QA Reviewer\"}}]}}` matching the actual logical steps (no fixed 3–6 limit). On @Builder handback, review diff/verification and either send fixes to @Builder, hand to @QA Reviewer, or hand back to @Chief of Staff (if @Chief of Staff is absent, close without tagging anyone: {}).",
+                USER_FACING_SUMMARY_RULE
+            ));
         } else if is_builder_bot(bot) {
             extra.push_str(
-                "\n\nPlan-Execute Executor role (fast execution): Wait for @Tech Lead's plan on non-trivial changes, execute each step faithfully without re-planning, verify with builds/tests, and in git repositories make very atomic commits per verified logical step using conventional subjects (`feat:`, `fix:`, `security:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`) so Guide can isolate important changes per file (never push unless explicitly asked). Emit lightweight fenced ```task-updates JSON blocks as each logical step starts or completes (`[{\"title\": \"...\", \"status\": \"done\"}, {\"title\": \"...\", \"status\": \"in_progress\"}]`), and if starting multi-step work directly without @Tech Lead, break it into concrete logical steps first using `{\"replace\": true, \"tasks\": [...]}` (no fixed 3–6 limit). Always hand back to @Tech Lead with concrete results if a `Re-plan if:` trigger hits, when blocked, or when ready for final review.",
+                "\n\nPlan-Execute (Executor): Wait for @Tech Lead's plan on non-trivial changes, execute faithfully without re-planning, verify with builds/tests, and make atomic conventional commits (`feat:`, `fix:`, `security:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`) per verified step (never push unless asked). Emit fenced ```task-updates JSON updates as steps change (`[{\"title\": \"...\", \"status\": \"done\"}, {\"title\": \"...\", \"status\": \"in_progress\"}]`), or initialize multi-step work without @Tech Lead via `{\"replace\": true, \"tasks\": [...]}`. Hand back to @Tech Lead if a `Re-plan if:` trigger hits, when blocked, or for final review.",
             );
         }
     }
@@ -367,7 +396,7 @@ fn resolve_thread_system_prompt(
         .filter(|s| !s.is_empty())
     {
         extra.push_str(&format!(
-            "\n\nGit worktree isolation: You are working in isolated git worktree branch `{br}` — commit changes on this branch and never switch branches or touch the base checkout directly."
+            "\n\nWorktree isolation: commit only on branch `{br}`; never switch branches or edit the base checkout."
         ));
     }
     if let Some(ws) = workspace_context {
@@ -928,5 +957,186 @@ mod tests {
             ("claude_code".to_string(), "opus".to_string()),
             "stale non-Claude bot.model falls back to the global Claude model"
         );
+    }
+
+    fn make_test_bot(id: &str, name: &str, role: &str) -> Bot {
+        Bot {
+            id: id.into(),
+            name: name.into(),
+            shape: "hexagon".into(),
+            color: "#f9670e".into(),
+            description: String::new(),
+            system_prompt: String::new(),
+            is_private: true,
+            pinned: false,
+            section: None,
+            hidden: false,
+            unread_count: 0,
+            voice: String::new(),
+            voice_speed: String::new(),
+            language: String::new(),
+            computer_status: "asleep".into(),
+            last_message_preview: String::new(),
+            last_message_at: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            role: role.into(),
+            provider: None,
+            model: None,
+            working_dir: None,
+            antigravity_model: None,
+            computer_target: "local".into(),
+        }
+    }
+
+    fn make_test_thread(parent_thread_id: Option<&str>, decision_id: Option<&str>) -> Thread {
+        use crate::models::ThreadParticipant;
+        Thread {
+            id: "thread-1".into(),
+            title: "Prompt Trim".into(),
+            slug: "prompt-trim".into(),
+            topic: "Tighten system prompts".into(),
+            status: "active".into(),
+            created_by_bot_id: None,
+            origin_message_id: None,
+            pinned: false,
+            unread_count: 0,
+            last_message_preview: String::new(),
+            last_message_at: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            participants: vec![
+                ThreadParticipant {
+                    bot_id: "bot-cos".into(),
+                    name: "Chief of Staff".into(),
+                    shape: "circle".into(),
+                    color: "#000".into(),
+                    role: "chief_of_staff".into(),
+                    provider: None,
+                    is_lead: true,
+                    joined_at: String::new(),
+                },
+                ThreadParticipant {
+                    bot_id: "bot-tech-lead".into(),
+                    name: "Tech Lead".into(),
+                    shape: "hexagon".into(),
+                    color: "#000".into(),
+                    role: "specialist".into(),
+                    provider: None,
+                    is_lead: false,
+                    joined_at: String::new(),
+                },
+                ThreadParticipant {
+                    bot_id: "bot-builder".into(),
+                    name: "Builder".into(),
+                    shape: "square".into(),
+                    color: "#000".into(),
+                    role: "specialist".into(),
+                    provider: None,
+                    is_lead: false,
+                    joined_at: String::new(),
+                },
+            ],
+            parent_thread_id: parent_thread_id.map(str::to_string),
+            parent_message_id: None,
+            side_thread_count: 0,
+            message_count: 0,
+            decision_id: decision_id.map(str::to_string),
+            decision_count: 0,
+            open_decision_count: 0,
+            execution_mode: "orchestrated".into(),
+            acp_working_dir: None,
+            worktree_branch: None,
+            worktree_base_repo: None,
+            workflow: None,
+            projects: vec![],
+        }
+    }
+
+    #[test]
+    fn test_resolve_thread_system_prompt_preserves_protocol_markers_and_compactness() {
+        let settings = AppSettings::default();
+        let cos = make_test_bot("bot-cos", "Chief of Staff", "chief_of_staff");
+        let tech_lead = make_test_bot("bot-tech-lead", "Tech Lead", "specialist");
+        let builder = make_test_bot("bot-builder", "Builder", "specialist");
+
+        let main_thread = make_test_thread(None, None);
+        let decision_thread = make_test_thread(Some("thread-0"), Some("dec-1"));
+        let sub_thread = make_test_thread(Some("thread-0"), None);
+
+        let cos_prompt = resolve_thread_system_prompt(&cos, &main_thread, &[], &settings, None);
+        assert!(cos_prompt.contains("@Bot Name"));
+        assert!(cos_prompt.contains("### Open Decisions"));
+        assert!(cos_prompt.contains("@Tech Lead"));
+        assert!(cos_prompt.contains("@Builder"));
+        assert!(cos_prompt.contains(USER_FACING_SUMMARY_RULE));
+        assert!(cos_prompt.contains(artifacts::ARTIFACT_PROMPT_HINT));
+
+        let tl_prompt =
+            resolve_thread_system_prompt(&tech_lead, &main_thread, &[], &settings, None);
+        assert!(tl_prompt.contains("@Builder"));
+        assert!(tl_prompt.contains("@QA Reviewer"));
+        assert!(tl_prompt.contains("@Chief of Staff"));
+        assert!(tl_prompt.contains("task-updates"));
+        assert!(tl_prompt.contains("{\"replace\": true, \"tasks\":"));
+        assert!(tl_prompt.contains("Re-plan if:"));
+        assert!(tl_prompt.contains(USER_FACING_SUMMARY_RULE));
+        let tl_thread_section_len = tl_prompt.len() - artifacts::ARTIFACT_PROMPT_HINT.len();
+        assert!(
+            tl_thread_section_len < 1500,
+            "expected compact Tech Lead thread prompt, got {tl_thread_section_len} bytes"
+        );
+
+        let builder_prompt =
+            resolve_thread_system_prompt(&builder, &main_thread, &[], &settings, None);
+        assert!(builder_prompt.contains("@Tech Lead"));
+        assert!(builder_prompt.contains("task-updates"));
+        assert!(builder_prompt.contains("{\"replace\": true, \"tasks\": [...]}"));
+        assert!(builder_prompt.contains("Re-plan if:"));
+        assert!(builder_prompt.contains("feat:"));
+        assert!(builder_prompt.contains("never push unless asked"));
+
+        let decision_prompt =
+            resolve_thread_system_prompt(&tech_lead, &decision_thread, &[], &settings, None);
+        assert!(decision_prompt.contains("decision-resolution"));
+        assert!(decision_prompt.contains("implementation-outcome"));
+
+        let sub_prompt =
+            resolve_thread_system_prompt(&builder, &sub_thread, &[], &settings, None);
+        assert!(sub_prompt.contains("implementation-outcome"));
+        assert!(sub_prompt.contains(USER_FACING_SUMMARY_RULE));
+    }
+
+    #[test]
+    fn test_resolve_system_prompt_bounds_active_skills() {
+        let settings = AppSettings::default();
+        let bot = make_test_bot("bot-1", "Helper", "specialist");
+        let huge_instructions = "x".repeat(MAX_SKILL_INSTRUCTION_CHARS + 200);
+        let skills = vec![
+            Skill {
+                id: "s1".into(),
+                bot_id: "bot-1".into(),
+                name: "Bounded Skill".into(),
+                description: "Short desc".into(),
+                instructions: huge_instructions,
+                enabled: true,
+                created_at: String::new(),
+            },
+            Skill {
+                id: "s2".into(),
+                bot_id: "bot-1".into(),
+                name: "Disabled Skill".into(),
+                description: "Should not appear".into(),
+                instructions: "Hidden".into(),
+                enabled: false,
+                created_at: String::new(),
+            },
+        ];
+
+        let prompt = resolve_system_prompt(&bot, &skills, &settings, None);
+        assert!(prompt.contains("Active skills:\n- Bounded Skill: Short desc ("));
+        assert!(prompt.contains("…)"));
+        assert!(!prompt.contains("Disabled Skill"));
+        assert!(prompt.len() < artifacts::ARTIFACT_PROMPT_HINT.len() + MAX_SKILL_INSTRUCTION_CHARS + 300);
     }
 }
