@@ -4,6 +4,7 @@ use crate::db::Database;
 use crate::guide_store;
 use crate::integrations;
 use crate::llm;
+use crate::lsp;
 use crate::macos;
 use crate::models::*;
 use crate::orchestrator;
@@ -158,6 +159,12 @@ pub fn build_router(state: AppState) -> Router {
             get(get_artifact_route).delete(delete_artifact_route),
         )
         .route("/api/workspace/files", get(list_workspace_files_route))
+        .route("/api/workspace/file", get(get_workspace_file_route))
+        .route("/api/lsp/status", get(get_lsp_status_route))
+        .route("/api/lsp/symbols", post(post_lsp_symbols_route))
+        .route("/api/lsp/hover", post(post_lsp_hover_route))
+        .route("/api/lsp/definition", post(post_lsp_definition_route))
+        .route("/api/lsp/diagnostics", post(post_lsp_diagnostics_route))
         .route("/api/workspace/guide", get(get_workspace_pr_guide_route))
         .route(
             "/api/workspace/guide/diff",
@@ -3669,6 +3676,466 @@ async fn list_workspace_files_route(
     }
 }
 
+const MAX_WORKSPACE_FILE_BYTES: usize = 512 * 1024;
+
+#[derive(Deserialize, Default)]
+struct WorkspaceFileQuery {
+    path: String,
+    scope_type: Option<String>,
+    scope_id: Option<String>,
+    root: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct WorkspaceFileContentResponse {
+    path: String,
+    rel_path: String,
+    name: String,
+    root: String,
+    language: String,
+    content: String,
+    line_count: usize,
+    size: u64,
+    truncated: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct LspStatusQuery {
+    path: String,
+    root: Option<String>,
+    scope_type: Option<String>,
+    scope_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LspFileReq {
+    path: String,
+    #[serde(default)]
+    root: Option<String>,
+    #[serde(default)]
+    scope_type: Option<String>,
+    #[serde(default)]
+    scope_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LspPositionReq {
+    path: String,
+    line: u32,
+    character: u32,
+    #[serde(default)]
+    root: Option<String>,
+    #[serde(default)]
+    scope_type: Option<String>,
+    #[serde(default)]
+    scope_id: Option<String>,
+}
+
+fn collect_allowed_workspace_roots_for_viewer(
+    db: &Database,
+    scope_type: Option<&str>,
+    scope_id: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    let mut push_dir = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let p = std::path::Path::new(trimmed);
+        if !p.is_dir() {
+            return;
+        }
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            if seen.insert(canon.clone()) {
+                roots.push(canon);
+            }
+        }
+    };
+
+    // 1. Active scope roots first (highest priority when resolving relative paths)
+    if let Some(st) = scope_type
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "global")
+    {
+        for r in artifacts::resolve_allowed_workspace_roots(db, st, scope_id) {
+            push_dir(&r.path);
+        }
+    }
+
+    // 2. Global roots: projects table, settings.antigravity_working_dir, bots' working_dir
+    for r in artifacts::resolve_allowed_workspace_roots(db, "global", None) {
+        push_dir(&r.path);
+    }
+
+    // 3. Threads' acp_working_dir
+    if let Ok(threads) = db.list_threads() {
+        for t in threads {
+            if let Some(ref dir) = t.acp_working_dir {
+                push_dir(dir);
+            }
+        }
+    }
+
+    // 4. Current git workspace root
+    if let Some(git_root) = pr_guide::current_git_workspace_root() {
+        push_dir(&git_root.to_string_lossy());
+    }
+
+    // 5. ~/.clankers/
+    if let Some(home) = dirs::home_dir() {
+        let clankers_dir = home.join(".clankers");
+        push_dir(&clankers_dir.to_string_lossy());
+    }
+
+    roots
+}
+
+fn lexical_normalize_path(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn is_nonexistent_abs_path_inside_roots(
+    abs_path: &std::path::Path,
+    allowed_roots: &[PathBuf],
+) -> bool {
+    let normalized = lexical_normalize_path(abs_path);
+    let mut cur = normalized.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if cur.exists() {
+            if let Ok(mut canon) = std::fs::canonicalize(cur) {
+                for seg in tail.into_iter().rev() {
+                    canon.push(seg);
+                }
+                return allowed_roots.iter().any(|r| canon.starts_with(r));
+            }
+            return false;
+        }
+        let Some(name) = cur.file_name() else {
+            return false;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return false;
+        };
+        cur = parent;
+    }
+}
+
+fn resolve_workspace_viewer_file(
+    db: &Database,
+    raw_path: &str,
+    scope_type: Option<&str>,
+    scope_id: Option<&str>,
+    explicit_root: Option<&str>,
+) -> Result<(PathBuf, PathBuf), (StatusCode, String)> {
+    use std::path::Component;
+
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "File path cannot be empty".into()));
+    }
+    if trimmed.contains('\0') {
+        return Err((StatusCode::BAD_REQUEST, "Invalid file path".into()));
+    }
+
+    let allowed_roots = collect_allowed_workspace_roots_for_viewer(db, scope_type, scope_id);
+    if allowed_roots.is_empty() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "No allowed workspace roots configured".into(),
+        ));
+    }
+
+    let preferred_root: Option<PathBuf> = match explicit_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_root) => {
+            let Ok(canon_root) = std::fs::canonicalize(raw_root) else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Access denied: requested root is outside allowed workspace roots".into(),
+                ));
+            };
+            if !canon_root.is_dir()
+                || !allowed_roots.iter().any(|r| canon_root.starts_with(r))
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Access denied: requested root is outside allowed workspace roots".into(),
+                ));
+            }
+            Some(canon_root)
+        }
+        None => None,
+    };
+
+    let p = std::path::Path::new(trimmed);
+    let (canon_target, matched_root) = if p.is_absolute() {
+        match std::fs::canonicalize(p) {
+            Ok(canon_target) => {
+                let matched = preferred_root
+                    .as_ref()
+                    .filter(|r| canon_target.starts_with(r))
+                    .cloned()
+                    .or_else(|| {
+                        allowed_roots
+                            .iter()
+                            .filter(|r| canon_target.starts_with(r))
+                            .max_by_key(|r| r.as_os_str().len())
+                            .cloned()
+                    });
+                match matched {
+                    Some(root) => (canon_target, root),
+                    None => {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            "Access denied: path is outside allowed workspace roots".into(),
+                        ));
+                    }
+                }
+            }
+            Err(_) => {
+                if is_nonexistent_abs_path_inside_roots(p, &allowed_roots) {
+                    return Err((StatusCode::NOT_FOUND, "File not found".into()));
+                }
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Access denied: path is outside allowed workspace roots".into(),
+                ));
+            }
+        }
+    } else {
+        let candidate_roots: Vec<PathBuf> = match preferred_root {
+            Some(ref r) => vec![r.clone()],
+            None => allowed_roots.clone(),
+        };
+        let mut found: Option<(PathBuf, PathBuf)> = None;
+        let mut saw_outside = false;
+
+        for root in &candidate_roots {
+            let candidate = root.join(p);
+            if let Ok(canon_target) = std::fs::canonicalize(&candidate) {
+                if canon_target.starts_with(root) {
+                    found = Some((canon_target, root.clone()));
+                    break;
+                } else {
+                    saw_outside = true;
+                }
+            }
+        }
+
+        match found {
+            Some(pair) => pair,
+            None => {
+                if saw_outside
+                    || p.components().any(|c| {
+                        matches!(
+                            c,
+                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "Access denied: path escapes allowed workspace roots".into(),
+                    ));
+                }
+                return Err((StatusCode::NOT_FOUND, "File not found".into()));
+            }
+        }
+    };
+
+    if !canon_target.is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Path is a directory, not a file".into(),
+        ));
+    }
+
+    Ok((canon_target, matched_root))
+}
+
+async fn get_workspace_file_route(
+    State(state): State<AppState>,
+    Query(q): Query<WorkspaceFileQuery>,
+) -> Response {
+    let (canon_target, matched_root) = match resolve_workspace_viewer_file(
+        &state.db,
+        &q.path,
+        q.scope_type.as_deref(),
+        q.scope_id.as_deref(),
+        q.root.as_deref(),
+    ) {
+        Ok(pair) => pair,
+        Err((status, msg)) => return err_resp(status, msg),
+    };
+
+    let meta = match std::fs::metadata(&canon_target) {
+        Ok(m) => m,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let size = meta.len();
+
+    let mut file = match std::fs::File::open(&canon_target) {
+        Ok(f) => f,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let mut buf = Vec::with_capacity((size as usize).min(MAX_WORKSPACE_FILE_BYTES + 1));
+    let mut limited = std::io::Read::take(&mut file, (MAX_WORKSPACE_FILE_BYTES + 1) as u64);
+    if let Err(e) = std::io::Read::read_to_end(&mut limited, &mut buf) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+
+    let truncated = buf.len() > MAX_WORKSPACE_FILE_BYTES || size as usize > MAX_WORKSPACE_FILE_BYTES;
+    if buf.len() > MAX_WORKSPACE_FILE_BYTES {
+        buf.truncate(MAX_WORKSPACE_FILE_BYTES);
+    }
+
+    let content = String::from_utf8_lossy(&buf).into_owned();
+    let line_count = if content.is_empty() {
+        0
+    } else {
+        content.lines().count()
+    };
+    let language = lsp::detect_language(&canon_target).to_string();
+    let rel_path = canon_target
+        .strip_prefix(&matched_root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| canon_target.to_string_lossy().to_string());
+    let name = canon_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+
+    Json(WorkspaceFileContentResponse {
+        path: canon_target.to_string_lossy().to_string(),
+        rel_path,
+        name,
+        root: matched_root.to_string_lossy().to_string(),
+        language,
+        content,
+        line_count,
+        size,
+        truncated,
+    })
+    .into_response()
+}
+
+async fn get_lsp_status_route(
+    State(state): State<AppState>,
+    Query(q): Query<LspStatusQuery>,
+) -> Response {
+    let (canon_target, matched_root) = match resolve_workspace_viewer_file(
+        &state.db,
+        &q.path,
+        q.scope_type.as_deref(),
+        q.scope_id.as_deref(),
+        q.root.as_deref(),
+    ) {
+        Ok(pair) => pair,
+        Err((status, msg)) => return err_resp(status, msg),
+    };
+
+    let status = lsp::get_status(&canon_target, Some(&matched_root));
+    Json(status).into_response()
+}
+
+async fn post_lsp_symbols_route(
+    State(state): State<AppState>,
+    Json(req): Json<LspFileReq>,
+) -> Response {
+    let (canon_target, matched_root) = match resolve_workspace_viewer_file(
+        &state.db,
+        &req.path,
+        req.scope_type.as_deref(),
+        req.scope_id.as_deref(),
+        req.root.as_deref(),
+    ) {
+        Ok(pair) => pair,
+        Err((status, msg)) => return err_resp(status, msg),
+    };
+
+    let resp = lsp::get_symbols(&canon_target, Some(&matched_root)).await;
+    Json(resp).into_response()
+}
+
+async fn post_lsp_hover_route(
+    State(state): State<AppState>,
+    Json(req): Json<LspPositionReq>,
+) -> Response {
+    let (canon_target, matched_root) = match resolve_workspace_viewer_file(
+        &state.db,
+        &req.path,
+        req.scope_type.as_deref(),
+        req.scope_id.as_deref(),
+        req.root.as_deref(),
+    ) {
+        Ok(pair) => pair,
+        Err((status, msg)) => return err_resp(status, msg),
+    };
+
+    let resp = lsp::get_hover(&canon_target, req.line, req.character, Some(&matched_root)).await;
+    Json(resp).into_response()
+}
+
+async fn post_lsp_definition_route(
+    State(state): State<AppState>,
+    Json(req): Json<LspPositionReq>,
+) -> Response {
+    let (canon_target, matched_root) = match resolve_workspace_viewer_file(
+        &state.db,
+        &req.path,
+        req.scope_type.as_deref(),
+        req.scope_id.as_deref(),
+        req.root.as_deref(),
+    ) {
+        Ok(pair) => pair,
+        Err((status, msg)) => return err_resp(status, msg),
+    };
+
+    let resp =
+        lsp::get_definition(&canon_target, req.line, req.character, Some(&matched_root)).await;
+    Json(resp).into_response()
+}
+
+async fn post_lsp_diagnostics_route(
+    State(state): State<AppState>,
+    Json(req): Json<LspFileReq>,
+) -> Response {
+    let (canon_target, matched_root) = match resolve_workspace_viewer_file(
+        &state.db,
+        &req.path,
+        req.scope_type.as_deref(),
+        req.scope_id.as_deref(),
+        req.root.as_deref(),
+    ) {
+        Ok(pair) => pair,
+        Err((status, msg)) => return err_resp(status, msg),
+    };
+
+    let resp = lsp::get_diagnostics(&canon_target, Some(&matched_root)).await;
+    Json(resp).into_response()
+}
+
 #[derive(Deserialize, Default)]
 struct PrGuideQuery {
     scope_type: Option<String>,
@@ -5735,5 +6202,208 @@ mod tests {
         assert_eq!(val["guide_doc"]["updates"][0]["reviewed"], json!(true));
 
         let _ = std::fs::remove_dir_all(&tmp_repo);
+    }
+
+    #[tokio::test]
+    async fn test_workspace_file_and_lsp_routes_containment_and_happy_path() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            db: db.clone(),
+            runs: RunManager::new(db.clone()),
+        };
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "clankers-file-viewer-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let outside_dir = std::env::temp_dir().join(format!(
+            "clankers-file-viewer-outside-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(tmp_root.join("src")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let canon_root = std::fs::canonicalize(&tmp_root).unwrap();
+        let outside_file = outside_dir.join("secret.txt");
+        std::fs::write(&outside_file, "top secret").unwrap();
+
+        let sample_ts = canon_root.join("src").join("demo.ts");
+        std::fs::write(
+            &sample_ts,
+            "export interface Config {\n  port: number;\n}\n\nexport function startServer(cfg: Config) {\n  return cfg.port;\n}\n",
+        )
+        .unwrap();
+
+        let big_file = canon_root.join("large.txt");
+        std::fs::write(&big_file, "a".repeat(MAX_WORKSPACE_FILE_BYTES + 128)).unwrap();
+
+        db.create_project(CreateProjectReq {
+            name: format!("FileViewerProj-{}", uuid::Uuid::new_v4()),
+            path: Some(canon_root.to_string_lossy().to_string()),
+            description: String::new(),
+            color: String::new(),
+        })
+        .unwrap();
+
+        // 1. Happy path: relative path with explicit allowed root
+        let ok_rel = get_workspace_file_route(
+            State(state.clone()),
+            Query(WorkspaceFileQuery {
+                path: "src/demo.ts".into(),
+                scope_type: Some("global".into()),
+                scope_id: None,
+                root: Some(canon_root.to_string_lossy().to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(ok_rel.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ok_rel.into_body(), 131072).await.unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["path"], json!(sample_ts.to_string_lossy()));
+        assert_eq!(val["rel_path"], json!("src/demo.ts"));
+        assert_eq!(val["name"], json!("demo.ts"));
+        assert_eq!(val["root"], json!(canon_root.to_string_lossy()));
+        assert_eq!(val["language"], json!("typescript"));
+        assert_eq!(val["line_count"], json!(7));
+        assert_eq!(val["truncated"], json!(false));
+
+        // 2. Happy path: truncation when file > 512 KB
+        let big_resp = get_workspace_file_route(
+            State(state.clone()),
+            Query(WorkspaceFileQuery {
+                path: big_file.to_string_lossy().to_string(),
+                scope_type: None,
+                scope_id: None,
+                root: None,
+            }),
+        )
+        .await;
+        assert_eq!(big_resp.status(), StatusCode::OK);
+        let big_body = axum::body::to_bytes(big_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let big_val: serde_json::Value = serde_json::from_slice(&big_body).unwrap();
+        assert_eq!(big_val["truncated"], json!(true));
+        assert_eq!(
+            big_val["content"].as_str().unwrap().len(),
+            MAX_WORKSPACE_FILE_BYTES
+        );
+        assert_eq!(big_val["language"], json!("plaintext"));
+
+        // 3. Traversal relative path rejected with 403
+        let trav_resp = get_workspace_file_route(
+            State(state.clone()),
+            Query(WorkspaceFileQuery {
+                path: "../../etc/passwd".into(),
+                scope_type: Some("global".into()),
+                scope_id: None,
+                root: Some(canon_root.to_string_lossy().to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(trav_resp.status(), StatusCode::FORBIDDEN);
+
+        // 4. Absolute path outside allowed roots rejected with 403
+        let outside_resp = get_workspace_file_route(
+            State(state.clone()),
+            Query(WorkspaceFileQuery {
+                path: outside_file.to_string_lossy().to_string(),
+                scope_type: None,
+                scope_id: None,
+                root: None,
+            }),
+        )
+        .await;
+        assert_eq!(outside_resp.status(), StatusCode::FORBIDDEN);
+
+        // 5. Missing file inside allowed root returns 404
+        let missing_resp = get_workspace_file_route(
+            State(state.clone()),
+            Query(WorkspaceFileQuery {
+                path: "src/does_not_exist.ts".into(),
+                scope_type: None,
+                scope_id: None,
+                root: Some(canon_root.to_string_lossy().to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        // 6. Disallowed explicit root returns 403
+        let bad_root = get_workspace_file_route(
+            State(state.clone()),
+            Query(WorkspaceFileQuery {
+                path: "secret.txt".into(),
+                scope_type: None,
+                scope_id: None,
+                root: Some(outside_dir.to_string_lossy().to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(bad_root.status(), StatusCode::FORBIDDEN);
+
+        // 7. LSP routes reject paths outside allowed roots with 403
+        let lsp_bad_status = get_lsp_status_route(
+            State(state.clone()),
+            Query(LspStatusQuery {
+                path: outside_file.to_string_lossy().to_string(),
+                root: None,
+                scope_type: None,
+                scope_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(lsp_bad_status.status(), StatusCode::FORBIDDEN);
+
+        let lsp_bad_sym = post_lsp_symbols_route(
+            State(state.clone()),
+            Json(LspFileReq {
+                path: outside_file.to_string_lossy().to_string(),
+                root: None,
+                scope_type: None,
+                scope_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(lsp_bad_sym.status(), StatusCode::FORBIDDEN);
+
+        // 8. LSP status + symbols work for a valid workspace file (even without TS LSP installed -> fallback)
+        let status_ok = get_lsp_status_route(
+            State(state.clone()),
+            Query(LspStatusQuery {
+                path: sample_ts.to_string_lossy().to_string(),
+                root: Some(canon_root.to_string_lossy().to_string()),
+                scope_type: None,
+                scope_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(status_ok.status(), StatusCode::OK);
+        let status_body = axum::body::to_bytes(status_ok.into_body(), 65536).await.unwrap();
+        let status_val: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(status_val["language"], json!("typescript"));
+
+        // Markdown file guarantees fallback symbols without spawning any external binary
+        let readme = canon_root.join("README.md");
+        std::fs::write(&readme, "# Demo\n\n## Usage\n\nHello.\n").unwrap();
+        let sym_ok = post_lsp_symbols_route(
+            State(state.clone()),
+            Json(LspFileReq {
+                path: readme.to_string_lossy().to_string(),
+                root: Some(canon_root.to_string_lossy().to_string()),
+                scope_type: None,
+                scope_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(sym_ok.status(), StatusCode::OK);
+        let sym_body = axum::body::to_bytes(sym_ok.into_body(), 65536).await.unwrap();
+        let sym_val: serde_json::Value = serde_json::from_slice(&sym_body).unwrap();
+        assert_eq!(sym_val["source"], json!("fallback"));
+        assert_eq!(sym_val["symbols"][0]["name"], json!("Demo"));
+        assert_eq!(sym_val["symbols"][0]["children"][0]["name"], json!("Usage"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 }

@@ -5,6 +5,7 @@ mod feedback;
 mod guide_store;
 mod integrations;
 mod llm;
+mod lsp;
 mod macos;
 mod models;
 mod orchestrator;
