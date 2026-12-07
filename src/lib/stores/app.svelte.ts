@@ -248,6 +248,7 @@ export class AppStore {
     claude_cli_path: '',
     claude_model: '',
     claude_permission_mode: 'default',
+    claude_minimal_mode: false,
     cloud_computer_provider: 'none',
     cloud_computer_url: '',
     cloud_computer_token: '',

@@ -1265,6 +1265,28 @@
           </div>
 
           <div class="row">
+            <div>
+              <div class="r-title">Minimal bash-only mode (Opus)</div>
+              <div class="r-sub" id="claude-minimal-mode-desc">
+                Uses a short prompt and Bash tool only on frontier Opus models (keeps subscription auth; Sonnet/Haiku keep default tools).
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={store.settings.claude_minimal_mode}
+              aria-label="Toggle minimal bash-only mode for Opus"
+              aria-describedby="claude-minimal-mode-desc"
+              class="sw"
+              class:on={store.settings.claude_minimal_mode}
+              onclick={() =>
+                store.updateSettings({ claude_minimal_mode: !store.settings.claude_minimal_mode })}
+            >
+              <span class="kn"></span>
+            </button>
+          </div>
+
+          <div class="row">
             <span
               class="r-sub test-msg"
               class:test-ok={claudeTestResult?.ok === true}

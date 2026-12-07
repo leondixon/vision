@@ -2897,6 +2897,9 @@ impl Database {
         if let Some(v) = req.claude_permission_mode {
             s.claude_permission_mode = normalize_claude_permission_mode(&v);
         }
+        if let Some(v) = req.claude_minimal_mode {
+            s.claude_minimal_mode = v;
+        }
         if let Some(v) = req.cloud_computer_provider {
             s.cloud_computer_provider = normalize_cloud_computer_provider(&v);
         }

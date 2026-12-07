@@ -446,6 +446,8 @@ pub struct AppSettings {
     pub claude_model: String, // "" (CLI default) | "sonnet" | "opus" | "haiku" | full model ID
     #[serde(default = "default_claude_permission_mode")]
     pub claude_permission_mode: String, // "default" | "acceptEdits" | "auto" | "plan" | "dontAsk" | "bypassPermissions"
+    #[serde(default)]
+    pub claude_minimal_mode: bool,
     #[serde(default = "default_cloud_computer_provider")]
     pub cloud_computer_provider: String, // "none" | "gcp_vm" | "remote_host"
     #[serde(default)]
@@ -496,6 +498,7 @@ impl Default for AppSettings {
             claude_cli_path: String::new(),
             claude_model: String::new(),
             claude_permission_mode: default_claude_permission_mode(),
+            claude_minimal_mode: false,
             cloud_computer_provider: default_cloud_computer_provider(),
             cloud_computer_url: String::new(),
             cloud_computer_token: String::new(),
@@ -534,6 +537,7 @@ pub struct PatchSettingsReq {
     pub claude_cli_path: Option<String>,
     pub claude_model: Option<String>,
     pub claude_permission_mode: Option<String>,
+    pub claude_minimal_mode: Option<bool>,
     pub cloud_computer_provider: Option<String>,
     pub cloud_computer_url: Option<String>,
     pub cloud_computer_token: Option<String>,

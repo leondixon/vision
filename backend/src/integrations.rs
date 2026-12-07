@@ -248,6 +248,23 @@ pub fn list_claude_code_models(settings: &AppSettings) -> ProviderModelsGroup {
     }
 }
 
+const CLAUDE_MINIMAL_SYSTEM_PROMPT: &str = "\
+You are a direct, shell-first coding agent working inside the current workspace with only the Bash tool. \
+Decide for yourself how to inspect files, search code, make edits, run builds or tests, and verify your work using standard shell commands. \
+Keep tool calls focused and efficient: read only what you need, prefer clean atomic edits, and verify changes before reporting results. \
+Be concise, accurate, and grounded in actual command output. Never claim a file, command, or test succeeded without checking it.";
+
+pub fn is_frontier_claude_model(model: Option<&str>) -> bool {
+    let Some(raw) = model else {
+        return false;
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    normalized.contains("opus") || normalized == "fable"
+}
+
 pub fn build_claude_code_args(
     system_prompt: &str,
     model: Option<&str>,
@@ -265,7 +282,20 @@ pub fn build_claude_code_args(
     .map(|s| s.to_string())
     .collect();
 
-    if !system_prompt.trim().is_empty() {
+    if settings.claude_minimal_mode && is_frontier_claude_model(model) {
+        let trimmed = system_prompt.trim();
+        let combined = if trimmed.is_empty() {
+            CLAUDE_MINIMAL_SYSTEM_PROMPT.to_string()
+        } else {
+            format!("{CLAUDE_MINIMAL_SYSTEM_PROMPT}\n\n{trimmed}")
+        };
+        args.push("--system-prompt".to_string());
+        args.push(combined);
+        args.push("--tools".to_string());
+        args.push("Bash".to_string());
+        args.push("--safe-mode".to_string());
+        args.push("--strict-mcp-config".to_string());
+    } else if !system_prompt.trim().is_empty() {
         args.push("--append-system-prompt".to_string());
         args.push(system_prompt.to_string());
     }
@@ -2281,6 +2311,70 @@ mod tests {
         settings.execution_mode = "Off".into();
         let args = build_claude_code_args("", None, &[], &settings);
         assert!(!args.iter().any(|a| a == "--permission-mode"));
+    }
+
+    #[test]
+    fn test_is_frontier_claude_model() {
+        assert!(is_frontier_claude_model(Some("opus")));
+        assert!(is_frontier_claude_model(Some("claude-opus-4-6")));
+        assert!(is_frontier_claude_model(Some("  OPUS  ")));
+        assert!(is_frontier_claude_model(Some("fable")));
+        assert!(is_frontier_claude_model(Some("  Fable ")));
+        assert!(!is_frontier_claude_model(Some("sonnet")));
+        assert!(!is_frontier_claude_model(Some("claude-sonnet-4-5")));
+        assert!(!is_frontier_claude_model(Some("haiku")));
+        assert!(!is_frontier_claude_model(Some("")));
+        assert!(!is_frontier_claude_model(Some("   ")));
+        assert!(!is_frontier_claude_model(None));
+    }
+
+    #[test]
+    fn test_build_claude_code_args_minimal_mode_opus() {
+        let mut settings = AppSettings::default();
+        settings.claude_minimal_mode = true;
+
+        let args = build_claude_code_args("Be concise", Some("opus"), &[], &settings);
+        assert!(args.iter().any(|a| a == "--system-prompt"));
+        assert!(!args.iter().any(|a| a == "--append-system-prompt"));
+        assert!(!args.iter().any(|a| a == "--bare"));
+        assert!(args.windows(2).any(|w| w == ["--tools", "Bash"]));
+        assert!(args.iter().any(|a| a == "--safe-mode"));
+        assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+
+        let prompt_idx = args.iter().position(|a| a == "--system-prompt").unwrap();
+        let prompt_val = &args[prompt_idx + 1];
+        assert!(prompt_val.contains("Bash"));
+        assert!(prompt_val.contains("Be concise"));
+    }
+
+    #[test]
+    fn test_build_claude_code_args_minimal_mode_non_frontier_falls_back() {
+        let mut settings = AppSettings::default();
+        settings.claude_minimal_mode = true;
+
+        for model in [Some("sonnet"), Some("haiku"), None] {
+            let args = build_claude_code_args("Be terse", model, &[], &settings);
+            assert!(args.windows(2).any(|w| w == ["--append-system-prompt", "Be terse"]));
+            assert!(!args.iter().any(|a| a == "--system-prompt"));
+            assert!(!args.iter().any(|a| a == "--tools"));
+            assert!(!args.iter().any(|a| a == "--safe-mode"));
+            assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
+            assert!(!args.iter().any(|a| a == "--bare"));
+        }
+    }
+
+    #[test]
+    fn test_build_claude_code_args_minimal_mode_disabled_preserves_opus() {
+        let mut settings = AppSettings::default();
+        settings.claude_minimal_mode = false;
+
+        let args = build_claude_code_args("Be terse", Some("opus"), &[], &settings);
+        assert!(args.windows(2).any(|w| w == ["--append-system-prompt", "Be terse"]));
+        assert!(!args.iter().any(|a| a == "--system-prompt"));
+        assert!(!args.iter().any(|a| a == "--tools"));
+        assert!(!args.iter().any(|a| a == "--safe-mode"));
+        assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(!args.iter().any(|a| a == "--bare"));
     }
 
     #[test]

@@ -429,6 +429,7 @@ export interface AppSettings {
   claude_cli_path: string;
   claude_model: string;
   claude_permission_mode: string;
+  claude_minimal_mode: boolean;
   cloud_computer_provider: 'none' | 'gcp_vm' | 'remote_host' | string;
   cloud_computer_url: string;
   cloud_computer_token: string;
