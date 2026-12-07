@@ -426,6 +426,8 @@ export interface AppSettings {
   antigravity_model: string;
   antigravity_working_dir: string;
   antigravity_permission_mode: string;
+  antigravity_agent: string;
+  antigravity_minimal_customizations: boolean;
   claude_cli_path: string;
   claude_model: string;
   claude_permission_mode: string;

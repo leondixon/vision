@@ -1813,10 +1813,21 @@
                 <button type="button" class="wpb-btn is-warn" onclick={() => store.openThreadDecisions(thread.id)}>
                   Open Decisions ({openDecisionsCount})
                 </button>
+              {:else}
+                <button
+                  type="button"
+                  class="wpb-btn is-ok"
+                  aria-label="Implement now without drafting a spec"
+                  disabled={isStreaming}
+                  onclick={() => store.startImplementing(thread.id)}
+                >
+                  Implement Now
+                </button>
               {/if}
               <button
                 type="button"
                 class="wpb-btn"
+                aria-label="Draft spec before implementing"
                 disabled={isStreaming}
                 onclick={() => store.draftThreadSpec(thread.id)}
               >
@@ -1976,6 +1987,7 @@
                     onStartGrill={openDecisionsCount > 0
                       ? () => store.openThreadDecisions(thread.id)
                       : () => store.draftThreadSpec(thread.id)}
+                    onStartImplement={() => store.startImplementing(thread.id)}
                     onRefineGoal={(sec, delta) => handleProposeLayerRefinement('goal', sec, delta)}
                   />
                 </div>
@@ -2719,6 +2731,7 @@
                   onStartGrill={openDecisionsCount > 0
                     ? () => store.openThreadDecisions(thread.id)
                     : () => store.draftThreadSpec(thread.id)}
+                  onStartImplement={() => store.startImplementing(thread.id)}
                   onRefineGoal={(sec, delta) => handleProposeLayerRefinement('goal', sec, delta)}
                 />
               </div>
@@ -5421,6 +5434,11 @@
   .wpb-btn:hover:not(:disabled) {
     background: var(--bg-surface-hover);
     border-color: var(--border-medium);
+  }
+
+  .wpb-btn:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
   }
 
   .wpb-btn:disabled {

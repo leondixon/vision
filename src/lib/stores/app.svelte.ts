@@ -245,6 +245,8 @@ export class AppStore {
     antigravity_model: 'flash',
     antigravity_working_dir: '',
     antigravity_permission_mode: 'default',
+    antigravity_agent: '',
+    antigravity_minimal_customizations: false,
     claude_cli_path: '',
     claude_model: '',
     claude_permission_mode: 'default',
@@ -948,13 +950,7 @@ export class AppStore {
           const openCount = parentThread.open_decision_count ?? 0;
           const totalCount = parentThread.decision_count ?? 0;
           if (stage === 'grilling' && openCount === 0 && totalCount > 0) {
-            if (this._activeThreadId === parentThread.id) {
-              this.cardFocus = null;
-              this.threadSubView = 'chat';
-              this.persistUiState();
-            }
-            this.showToast('All grill decisions settled — drafting spec…');
-            void this.draftThreadSpec(parentThread.id);
+            this.showToast('All decisions settled — ready to implement or draft spec');
           } else if (stage === 'implementing' && openCount === 0) {
             if (this._activeThreadId === parentThread.id) {
               this.cardFocus = null;
@@ -3349,13 +3345,7 @@ export class AppStore {
       this.showToast(`Resolved "${res.decision.title}"`);
       void this.refreshGlobalActivity();
       if (res.ready_for_spec && !this.isThreadStreaming(res.decision.thread_id)) {
-        if (this._activeThreadId === res.decision.thread_id) {
-          this.cardFocus = null;
-          this.threadSubView = 'chat';
-          this.persistUiState();
-        }
-        this.showToast('All grill decisions settled — drafting spec…');
-        void this.draftThreadSpec(res.decision.thread_id);
+        this.showToast('All decisions settled — ready to implement or draft spec');
       } else if (res.ready_to_resume && !this.isThreadStreaming(res.decision.thread_id)) {
         if (this._activeThreadId === res.decision.thread_id) {
           this.cardFocus = null;
@@ -3453,6 +3443,19 @@ export class AppStore {
         threadId,
         {
           spec_markdown: specMarkdown,
+          apply_recommended_team: true
+        },
+        onEvent,
+        signal
+      )
+    );
+  }
+
+  async startImplementing(threadId: string) {
+    await this.runWorkflowActionStream(threadId, 'start implementing', (onEvent, signal) =>
+      api.startImplementingStream(
+        threadId,
+        {
           apply_recommended_team: true
         },
         onEvent,

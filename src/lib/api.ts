@@ -596,6 +596,18 @@ export const api = {
     onEvent: (ev: any) => void,
     signal?: AbortSignal
   ) => api.streamSse(`/api/threads/${threadId}/workflow/approve-spec`, body, onEvent, signal),
+  startImplementingStream: (
+    threadId: string,
+    body: { apply_recommended_team?: boolean },
+    onEvent: (ev: any) => void,
+    signal?: AbortSignal
+  ) =>
+    api.streamSse(
+      `/api/threads/${threadId}/workflow/start-implementing`,
+      body,
+      onEvent,
+      signal
+    ),
   requestSpecChangesStream: (
     threadId: string,
     feedback: string,

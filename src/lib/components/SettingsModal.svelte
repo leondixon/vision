@@ -1129,7 +1129,7 @@
 
           <div class="row">
             <div>
-              <div class="r-title">Default Antigravity model</div>
+              <label class="r-title" for="antigravity-default-model">Default Antigravity model</label>
               <div class="r-sub">
                 {#if store.loadingProviderModels}
                   Fetching live models from Antigravity ACP...
@@ -1141,6 +1141,7 @@
               </div>
             </div>
             <select
+              id="antigravity-default-model"
               class="dark-sel"
               value={store.settings.antigravity_model}
               onchange={(e) => store.updateSettings({ antigravity_model: e.currentTarget.value })}
@@ -1166,6 +1167,48 @@
                 <option value="">ACP Default</option>
               {/if}
             </select>
+          </div>
+
+          <div class="row">
+            <div>
+              <label class="r-title" for="antigravity-agent">Custom agent</label>
+              <div class="r-sub" id="antigravity-agent-desc">
+                Passes <code>--agent &lt;name&gt;</code> to <code>agy acp</code> for custom
+                <code>~/.gemini/config/agents/&lt;name&gt;/agent.md</code> definitions
+              </div>
+            </div>
+            <input
+              id="antigravity-agent"
+              class="dark-in selectable"
+              aria-describedby="antigravity-agent-desc"
+              value={store.settings.antigravity_agent}
+              onchange={(e) => store.updateSettings({ antigravity_agent: e.currentTarget.value.trim() })}
+              placeholder="e.g. freehand"
+            />
+          </div>
+
+          <div class="row">
+            <div>
+              <div class="r-title">Skip default customizations</div>
+              <div class="r-sub" id="antigravity-minimal-customizations-desc">
+                Passes <code>--include-default-customizations=false</code> to <code>agy acp</code> for a leaner prompt
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={store.settings.antigravity_minimal_customizations}
+              aria-label="Skip default customizations"
+              aria-describedby="antigravity-minimal-customizations-desc"
+              class="sw"
+              class:on={store.settings.antigravity_minimal_customizations}
+              onclick={() =>
+                store.updateSettings({
+                  antigravity_minimal_customizations: !store.settings.antigravity_minimal_customizations
+                })}
+            >
+              <span class="kn"></span>
+            </button>
           </div>
 
           <div class="row">

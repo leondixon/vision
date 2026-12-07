@@ -7,6 +7,7 @@
     FileText,
     ListChecks,
     MessageSquare,
+    Play,
     Plus,
     RotateCcw,
     Sparkles,
@@ -141,6 +142,12 @@
     }
   }
 
+  function handleStartImplementing() {
+    if (!thread || isStreaming) return;
+    store.exitThreadSubView();
+    void store.startImplementing(thread.id);
+  }
+
   function handleDraftSpec() {
     if (!thread || isStreaming) return;
     store.exitThreadSubView();
@@ -181,7 +188,18 @@
       {#if stage === 'grilling' && openDecisions.length === 0}
         <button
           type="button"
-          class="dv-cta-btn"
+          class="dv-cta-btn is-primary"
+          aria-label="Implement now without drafting a spec"
+          disabled={isStreaming}
+          onclick={handleStartImplementing}
+        >
+          <Play size={13} />
+          <span>Implement Now</span>
+        </button>
+        <button
+          type="button"
+          class="dv-cta-btn is-secondary"
+          aria-label="Draft spec before implementing"
           disabled={isStreaming}
           onclick={handleDraftSpec}
         >
@@ -563,6 +581,31 @@
     background: var(--accent-soft);
     backdrop-filter: blur(14px);
     color: var(--accent-color);
+  }
+
+  .dv-cta-btn.is-primary {
+    border-color: rgba(34, 197, 94, 0.36);
+    background: rgba(34, 197, 94, 0.14);
+    color: #22c55e;
+  }
+
+  .dv-cta-btn.is-secondary {
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(31, 31, 33, 0.88);
+    color: var(--text-primary);
+  }
+
+  .dv-cta-btn.is-secondary:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    filter: none;
+  }
+
+  .dv-cta-btn:focus-visible,
+  .dv-add-btn:focus-visible,
+  .back-btn:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
   }
 
   .dv-cta-btn:hover:not(:disabled) {

@@ -22,6 +22,7 @@
     onToggleExpand?: () => void;
     onApplyTeam?: () => Promise<unknown> | void;
     onStartGrill?: () => void;
+    onStartImplement?: () => void;
     onRefineGoal?: (section: string, proposedChange: string) => Promise<unknown> | void;
   }
 
@@ -36,6 +37,7 @@
     onToggleExpand,
     onApplyTeam,
     onStartGrill,
+    onStartImplement,
     onRefineGoal
   }: Props = $props();
 
@@ -393,40 +395,66 @@
               <span>Completed</span>
             </span>
           {:else if workflow.stage === 'grilling'}
-            <button
-              type="button"
-              class="grill-bar"
-              onclick={() => onStartGrill?.()}
-              disabled={!onStartGrill || (openDecisionCount === 0 && streaming)}
-            >
-              <span class="gb-left">
-                <span
-                  class="status-dot"
-                  class:is-working={openDecisionCount === 0 && streaming}
-                  class:is-warn={openDecisionCount > 0}
-                  aria-hidden="true"
-                ></span>
-                <span class="gb-text">
-                  {openDecisionCount > 0
-                    ? `${openDecisionCount} open ${openDecisionCount === 1 ? 'decision' : 'decisions'}`
-                    : streaming
-                      ? 'Drafting spec…'
-                      : 'Decisions settled — ready for Spec'}
-                </span>
-              </span>
-              {#if onStartGrill}
-                <span class="gb-action">
-                  <span>
-                    {openDecisionCount > 0
-                      ? 'Open Decisions'
-                      : streaming
-                        ? 'Working…'
-                        : 'Draft Spec'}
+            {#if openDecisionCount > 0}
+              <button
+                type="button"
+                class="grill-bar"
+                onclick={() => onStartGrill?.()}
+                disabled={!onStartGrill}
+              >
+                <span class="gb-left">
+                  <span class="status-dot is-warn" aria-hidden="true"></span>
+                  <span class="gb-text">
+                    {openDecisionCount} open {openDecisionCount === 1 ? 'decision' : 'decisions'}
                   </span>
-                  <ChevronRight size={13} />
                 </span>
-              {/if}
-            </button>
+                {#if onStartGrill}
+                  <span class="gb-action">
+                    <span>Open Decisions</span>
+                    <ChevronRight size={13} />
+                  </span>
+                {/if}
+              </button>
+            {:else}
+              <div class="goal-settled-row">
+                <span class="gb-left">
+                  <span
+                    class="status-dot"
+                    class:is-working={streaming}
+                    aria-hidden="true"
+                  ></span>
+                  <span class="gb-text">
+                    {streaming ? 'Working…' : 'Decisions settled — ready to implement'}
+                  </span>
+                </span>
+                {#if onStartImplement || onStartGrill}
+                  <div class="goal-settled-actions">
+                    {#if onStartImplement}
+                      <button
+                        type="button"
+                        class="goal-primary-btn"
+                        aria-label="Implement now without drafting a spec"
+                        disabled={streaming}
+                        onclick={() => onStartImplement?.()}
+                      >
+                        Implement Now
+                      </button>
+                    {/if}
+                    {#if onStartGrill}
+                      <button
+                        type="button"
+                        class="goal-secondary-btn"
+                        aria-label="Draft spec before implementing"
+                        disabled={streaming}
+                        onclick={() => onStartGrill?.()}
+                      >
+                        Draft Spec
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {/if}
           {:else if workflow.stage === 'spec_review'}
             <span class="status-inline">
               <span class="status-dot is-warn" aria-hidden="true"></span>
@@ -538,6 +566,8 @@
   .assign-action:focus-visible,
   .goal-cta-btn:focus-visible,
   .grill-bar:focus-visible,
+  .goal-primary-btn:focus-visible,
+  .goal-secondary-btn:focus-visible,
   .refine-trigger-btn:focus-visible,
   .refine-submit-btn:focus-visible,
   .refine-cancel-btn:focus-visible,
@@ -945,6 +975,62 @@
 
   .grill-bar:hover:not(:disabled) .gb-action {
     color: var(--text-strong);
+  }
+
+  .goal-settled-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+
+  .goal-settled-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .goal-primary-btn,
+  .goal-secondary-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 7px;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease, filter 0.14s ease;
+  }
+
+  .goal-primary-btn {
+    border: 1px solid rgba(34, 197, 94, 0.36);
+    background: rgba(34, 197, 94, 0.14);
+    color: #22c55e;
+  }
+
+  .goal-primary-btn:hover:not(:disabled) {
+    filter: brightness(1.1);
+  }
+
+  .goal-secondary-btn {
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-composer);
+    color: var(--text-primary);
+  }
+
+  .goal-secondary-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+  }
+
+  .goal-primary-btn:disabled,
+  .goal-secondary-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   .status-inline {
