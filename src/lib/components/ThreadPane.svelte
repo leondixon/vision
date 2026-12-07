@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import {
     Hash,
     CheckCircle2,
@@ -25,6 +25,7 @@
     Trash2,
     Square,
     GitBranch,
+    GitMerge,
     GitPullRequest,
     ChevronDown,
     ChevronRight,
@@ -56,7 +57,7 @@
   import ArtifactCard from './ArtifactCard.svelte';
   import SelectionCommentBar from './SelectionCommentBar.svelte';
   import { store } from '../stores/app.svelte';
-  import { resolveAttachmentUrl } from '../api';
+  import { api, resolveAttachmentUrl } from '../api';
   import { isLargeMessage } from '../messageSummary';
   import { deriveThreadTasks, type ThreadTaskItem } from '../threadTasks';
   import {
@@ -68,7 +69,7 @@
     isTrivialStatusText
   } from '../markdown';
   import { formatModelBadge, type ModelBadge } from '../models';
-  import type { ThreadDecision, ThreadMessage } from '../types';
+  import type { ThreadDecision, ThreadMessage, ThreadWorktreeStatus } from '../types';
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let streamEl: HTMLDivElement | undefined = $state();
@@ -89,6 +90,12 @@
   let feedbackText = $state('');
   let feedbackScope = $state<'bot' | 'project' | 'all'>('bot');
   let savingFeedback = $state(false);
+  let worktreeStatus = $state<ThreadWorktreeStatus | null>(null);
+  let worktreeLoading = $state(false);
+  let worktreeMerging = $state(false);
+  let worktreeRemoving = $state(false);
+  let worktreeForceConfirm = $state(false);
+  let worktreeLoadSeq = 0;
 
   function handleThreadSelectionQuote(selectedText: string, anchorEl: HTMLElement | null) {
     const msgId =
@@ -211,6 +218,156 @@
         store.activeThreadThinkingBot !== null ||
         workingBots.length > 0)
   );
+
+  const wtActive = $derived(
+    worktreeStatus !== null ? worktreeStatus.active : Boolean(thread?.worktree_branch)
+  );
+  const wtBranch = $derived(
+    wtActive ? (worktreeStatus?.branch || thread?.worktree_branch || null) : null
+  );
+  const wtBaseBranch = $derived(worktreeStatus?.base_branch || 'main');
+  const wtDisplayPath = $derived.by(() => {
+    if (worktreeStatus?.display_path) return worktreeStatus.display_path;
+    const raw = worktreeStatus?.worktree_path;
+    if (!raw) return null;
+    return raw.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~');
+  });
+  const wtCopyPath = $derived(
+    worktreeStatus?.worktree_path || worktreeStatus?.display_path || ''
+  );
+  const wtAhead = $derived(worktreeStatus?.ahead_count ?? 0);
+  const wtDirty = $derived(worktreeStatus?.dirty_count ?? 0);
+  const wtBusy = $derived(worktreeMerging || worktreeRemoving);
+  const wtMergeDisabled = $derived(
+    wtBusy || worktreeLoading || !worktreeStatus?.active || wtAhead === 0 || wtDirty > 0
+  );
+  const wtMergeTooltip = $derived.by(() => {
+    if (worktreeMerging) return `Merging into ${wtBaseBranch}…`;
+    if (worktreeRemoving) return 'Worktree operation in progress';
+    if (worktreeLoading || !worktreeStatus) return 'Checking worktree status…';
+    if (!worktreeStatus.active) return 'No active worktree';
+    if (wtDirty > 0) {
+      return `Cannot merge: ${wtDirty} uncommitted ${wtDirty === 1 ? 'file' : 'files'} in worktree. Commit or discard changes first.`;
+    }
+    if (wtAhead === 0) {
+      return `No commits ahead of ${wtBaseBranch} to merge`;
+    }
+    return `Merge ${wtAhead} ${wtAhead === 1 ? 'commit' : 'commits'} from ${wtBranch ?? 'worktree'} into ${wtBaseBranch}`;
+  });
+  const wtShortBranch = $derived(wtBranch ? wtBranch.replace(/^clankers\//, '') : '');
+
+  async function loadWorktreeStatus(threadId: string) {
+    const seq = ++worktreeLoadSeq;
+    worktreeLoading = true;
+    try {
+      const status = await api.getThreadWorktree(threadId);
+      if (seq !== worktreeLoadSeq || store.activeThreadId !== threadId) return;
+      worktreeStatus = status;
+    } catch {
+      if (seq !== worktreeLoadSeq) return;
+      worktreeStatus = null;
+    } finally {
+      if (seq === worktreeLoadSeq) {
+        worktreeLoading = false;
+      }
+    }
+  }
+
+  let lastWtThreadId: string | null = null;
+  let wasStreamingForWt = false;
+  $effect(() => {
+    const tid = thread?.id ?? null;
+    const branch = thread?.worktree_branch ?? null;
+    const infoOpen = store.threadInfoOpen;
+    const streaming = isStreaming;
+    untrack(() => {
+      if (!tid) {
+        lastWtThreadId = null;
+        wasStreamingForWt = false;
+        worktreeStatus = null;
+        worktreeForceConfirm = false;
+        return;
+      }
+      const threadChanged = tid !== lastWtThreadId;
+      if (threadChanged) {
+        lastWtThreadId = tid;
+        worktreeStatus = null;
+        worktreeForceConfirm = false;
+        worktreeMerging = false;
+        worktreeRemoving = false;
+      }
+      const streamFinished = wasStreamingForWt && !streaming;
+      wasStreamingForWt = streaming;
+      if (infoOpen || (branch && (threadChanged || streamFinished || !worktreeStatus))) {
+        void loadWorktreeStatus(tid);
+      }
+    });
+  });
+
+  async function handleMergeWorktree() {
+    if (!thread || wtMergeDisabled) return;
+    const tid = thread.id;
+    worktreeMerging = true;
+    try {
+      const res = await api.mergeThreadWorktree(tid);
+      if (store.activeThreadId === tid) {
+        worktreeStatus = res.status;
+        worktreeForceConfirm = false;
+      }
+      store.showToast(
+        res.message || `Merged ${res.merged_branch} into ${res.base_branch}`
+      );
+      api
+        .getThread(tid)
+        .then((fresh) => store.patchThreadInList(fresh))
+        .catch(() => {});
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to merge worktree');
+      if (store.activeThreadId === tid) {
+        void loadWorktreeStatus(tid);
+      }
+    } finally {
+      worktreeMerging = false;
+    }
+  }
+
+  async function handleRemoveWorktree(force = false) {
+    if (!thread || wtBusy) return;
+    const tid = thread.id;
+    worktreeRemoving = true;
+    try {
+      const res = await api.removeThreadWorktree(tid, force);
+      if (store.activeThreadId === tid) {
+        worktreeStatus = {
+          active: false,
+          worktree_path: null,
+          display_path: null,
+          branch: null,
+          base_repo: null,
+          base_branch: null,
+          ahead_count: 0,
+          dirty_count: 0
+        };
+        worktreeForceConfirm = false;
+      }
+      store.showToast(res.message || 'Worktree removed');
+      api
+        .getThread(tid)
+        .then((fresh) => store.patchThreadInList(fresh))
+        .catch(() => {});
+    } catch (e: any) {
+      const msg = e?.message || 'Failed to remove worktree';
+      store.showToast(msg);
+      if (!force && /uncommitted|dirty|unmerged|409|force/i.test(msg)) {
+        worktreeForceConfirm = true;
+      }
+      if (store.activeThreadId === tid) {
+        void loadWorktreeStatus(tid);
+      }
+    } finally {
+      worktreeRemoving = false;
+    }
+  }
   const implementationReady = $derived.by(() => {
     if (!thread) return false;
     if (thread.workflow?.stage === 'done') return true;
@@ -1167,12 +1324,30 @@
             {/if}
           </button>
 
+          {#if wtBranch}
+            <button
+              type="button"
+              class="hdr-wt-chip"
+              class:active={store.threadInfoOpen}
+              onclick={() => (store.threadInfoOpen = !store.threadInfoOpen)}
+              title={`Isolated worktree: ${wtBranch}${worktreeStatus?.active ? ` · ${wtAhead} ahead of ${wtBaseBranch}${wtDirty > 0 ? ` · ${wtDirty} uncommitted` : ''}` : ''}`}
+              aria-label={`Worktree branch ${wtBranch}. Toggle thread info`}
+              aria-pressed={store.threadInfoOpen}
+            >
+              <GitBranch size={12} aria-hidden="true" />
+              <span class="hdr-wt-branch">{wtShortBranch}</span>
+              {#if worktreeStatus?.active && wtAhead > 0}
+                <span class="hdr-wt-meta">+{wtAhead}</span>
+              {/if}
+            </button>
+          {/if}
+
           <button
             type="button"
             class="hdr-icon-btn"
             class:active={store.threadInfoOpen}
             onclick={() => (store.threadInfoOpen = !store.threadInfoOpen)}
-            title="Thread info"
+            title={wtBranch ? `Thread info · Worktree ${wtBranch}` : 'Thread info'}
             aria-label="Toggle thread info drawer"
           >
             <PanelRight size={15} />
@@ -2799,6 +2974,116 @@
               </div>
             {/if}
           </div>
+
+          {#if wtBranch}
+            <div class="info-section">
+              <div class="info-label-row">
+                <span class="info-label">Worktree</span>
+                <button
+                  type="button"
+                  class="wt-refresh-btn"
+                  disabled={worktreeLoading || wtBusy}
+                  onclick={() => void loadWorktreeStatus(thread.id)}
+                  title="Refresh worktree status"
+                  aria-label="Refresh worktree status"
+                >
+                  <RefreshCw
+                    size={11.5}
+                    class={worktreeLoading ? 'tp-spin' : ''}
+                    aria-hidden="true"
+                  />
+                </button>
+              </div>
+
+              <div class="wt-card" role="region" aria-label="Isolated git worktree">
+                <div class="wt-branch-row">
+                  <span class="wt-branch-ico" aria-hidden="true">
+                    <GitBranch size={13} />
+                  </span>
+                  <code class="wt-branch-code selectable" title={wtBranch}>{wtBranch}</code>
+                </div>
+
+                {#if wtDisplayPath}
+                  <button
+                    type="button"
+                    class="wt-path-btn"
+                    onclick={() => store.copyText(wtCopyPath, 'Worktree path copied')}
+                    title={`Click to copy worktree path: ${wtCopyPath}`}
+                    aria-label={`Copy worktree path ${wtDisplayPath}`}
+                  >
+                    <code class="wt-path-code">{wtDisplayPath}</code>
+                    <Copy size={11.5} aria-hidden="true" />
+                  </button>
+                {/if}
+
+                <div class="wt-stats" role="status" aria-live="polite">
+                  {#if worktreeLoading && !worktreeStatus}
+                    <span class="wt-stat-muted">Checking worktree status…</span>
+                  {:else}
+                    <span class="wt-stat-item">
+                      {wtAhead} {wtAhead === 1 ? 'commit' : 'commits'} ahead of {wtBaseBranch}
+                    </span>
+                    <span class="wt-stat-sep" aria-hidden="true">·</span>
+                    <span class="wt-stat-item" class:is-dirty={wtDirty > 0}>
+                      {wtDirty} uncommitted {wtDirty === 1 ? 'file' : 'files'}
+                    </span>
+                  {/if}
+                </div>
+
+                <div class="wt-actions">
+                  <button
+                    type="button"
+                    class="wt-merge-btn"
+                    disabled={wtMergeDisabled}
+                    onclick={() => void handleMergeWorktree()}
+                    title={wtMergeTooltip}
+                  >
+                    <GitMerge size={13} aria-hidden="true" />
+                    <span>
+                      {worktreeMerging ? `Merging to ${wtBaseBranch}…` : `Merge to ${wtBaseBranch}`}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="wt-remove-btn"
+                    disabled={wtBusy}
+                    onclick={() => void handleRemoveWorktree(false)}
+                    title="Remove this thread's isolated worktree"
+                  >
+                    <Trash2 size={12.5} aria-hidden="true" />
+                    <span>{worktreeRemoving ? 'Removing…' : 'Remove worktree'}</span>
+                  </button>
+                </div>
+
+                {#if worktreeForceConfirm}
+                  <div class="wt-force-bar" role="alert">
+                    <span class="wt-force-text">
+                      Worktree has uncommitted or unmerged changes. Force remove?
+                    </span>
+                    <div class="wt-force-btns">
+                      <button
+                        type="button"
+                        class="wt-force-cancel"
+                        disabled={wtBusy}
+                        onclick={() => (worktreeForceConfirm = false)}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        class="wt-force-confirm"
+                        disabled={wtBusy}
+                        onclick={() => void handleRemoveWorktree(true)}
+                      >
+                        Force remove
+                      </button>
+                    </div>
+                  </div>
+                {/if}
+              </div>
+            </div>
+          {/if}
 
           <div class="info-section">
             <div class="info-label-row">
@@ -5420,5 +5705,291 @@
   .tfb-btn:disabled {
     opacity: 0.45;
     cursor: not-allowed;
+  }
+
+  /* Quiet Isolated Worktree Header Chip & Drawer Card */
+  .hdr-wt-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    max-width: 148px;
+    padding: 0 9px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .hdr-wt-chip:hover,
+  .hdr-wt-chip.active {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
+  }
+
+  .hdr-wt-chip:focus-visible,
+  .wt-refresh-btn:focus-visible,
+  .wt-path-btn:focus-visible,
+  .wt-merge-btn:focus-visible,
+  .wt-remove-btn:focus-visible,
+  .wt-force-cancel:focus-visible,
+  .wt-force-confirm:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+  }
+
+  .hdr-wt-branch {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .hdr-wt-meta {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .wt-refresh-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .wt-refresh-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .wt-refresh-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .wt-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 11px;
+    border-radius: 10px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .wt-branch-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .wt-branch-ico {
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .wt-branch-code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-strong);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .wt-path-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+    padding: 4px 7px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chat);
+    color: var(--text-secondary);
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+
+  .wt-path-btn:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
+  }
+
+  .wt-path-code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: inherit;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .wt-stats {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    line-height: 1.35;
+  }
+
+  .wt-stat-muted {
+    color: var(--text-muted);
+  }
+
+  .wt-stat-sep {
+    color: var(--text-muted);
+  }
+
+  .wt-stat-item.is-dirty {
+    color: var(--text-strong);
+    font-weight: 500;
+  }
+
+  .wt-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 2px;
+  }
+
+  .wt-merge-btn {
+    width: 100%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 31px;
+    padding: 0 11px;
+    border-radius: 8px;
+    border: 1px solid var(--text-strong);
+    background: var(--text-strong);
+    color: var(--bg-chat);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.14s ease;
+  }
+
+  .wt-merge-btn:hover:not(:disabled) {
+    opacity: 0.88;
+  }
+
+  .wt-merge-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .wt-remove-btn {
+    width: 100%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+
+  .wt-remove-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
+  }
+
+  .wt-remove-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .wt-force-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 9px;
+    border-radius: 8px;
+    background: var(--bg-chat);
+    border: 1px solid var(--border-medium);
+  }
+
+  .wt-force-text {
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--text-primary);
+  }
+
+  .wt-force-btns {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .wt-force-cancel,
+  .wt-force-confirm {
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .wt-force-cancel {
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+  }
+
+  .wt-force-cancel:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .wt-force-confirm {
+    border: 1px solid var(--border-medium);
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+    font-weight: 600;
+  }
+
+  .wt-force-confirm:hover:not(:disabled) {
+    border-color: var(--text-strong);
   }
 </style>

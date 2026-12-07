@@ -12,6 +12,7 @@
     FileText,
     FolderPlus,
     GitBranch,
+    GitMerge,
     GitPullRequest,
     HelpCircle,
     MessageSquare,
@@ -34,7 +35,8 @@
     PrGuideFileRole,
     PrGuideHunkItem,
     PrGuideMode,
-    PrGuideResponse
+    PrGuideResponse,
+    ThreadWorktreeStatus
   } from '../types';
 
   type ActiveTab = 'guide' | 'diff' | 'doc';
@@ -103,6 +105,9 @@
   let data = $state<PrGuideResponse | null>(null);
   let loading = $state(false);
   let errorMsg = $state<string | null>(null);
+  let worktreeStatus = $state<ThreadWorktreeStatus | null>(null);
+  let worktreeMerging = $state(false);
+  let worktreeLoadSeq = 0;
   let copiedGuide = $state(false);
   let copiedDocPath = $state(false);
   let copiedDocMarkdown = $state(false);
@@ -1262,12 +1267,72 @@
     }
   }
 
+  const wtBaseBranch = $derived(worktreeStatus?.base_branch || 'main');
+  const wtMergeTooltip = $derived.by(() => {
+    if (!worktreeStatus?.active) return '';
+    if (worktreeMerging) return `Merging into ${wtBaseBranch}…`;
+    if (worktreeStatus.dirty_count > 0) {
+      return `Cannot merge: ${worktreeStatus.dirty_count} uncommitted ${worktreeStatus.dirty_count === 1 ? 'file' : 'files'} in worktree. Commit or discard changes first.`;
+    }
+    return `Merge ${worktreeStatus.ahead_count} ${worktreeStatus.ahead_count === 1 ? 'commit' : 'commits'} from ${worktreeStatus.branch ?? 'worktree'} into ${wtBaseBranch}`;
+  });
+
+  async function loadWorktreeStatus(threadId: string | null = store.activeThreadId ?? null) {
+    const seq = ++worktreeLoadSeq;
+    if (!threadId) {
+      worktreeStatus = null;
+      return;
+    }
+    try {
+      const status = await api.getThreadWorktree(threadId);
+      if (seq !== worktreeLoadSeq || store.activeThreadId !== threadId) return;
+      worktreeStatus = status;
+    } catch {
+      if (seq !== worktreeLoadSeq) return;
+      worktreeStatus = null;
+    }
+  }
+
+  async function handleMergeWorktree() {
+    const tid = thread?.id ?? store.activeThreadId ?? null;
+    if (
+      !tid ||
+      worktreeMerging ||
+      !worktreeStatus?.active ||
+      worktreeStatus.ahead_count === 0 ||
+      worktreeStatus.dirty_count > 0
+    ) {
+      return;
+    }
+    worktreeMerging = true;
+    try {
+      const res = await api.mergeThreadWorktree(tid);
+      if (store.activeThreadId === tid) {
+        worktreeStatus = res.status;
+      }
+      store.showToast(
+        res.message || `Merged ${res.merged_branch} into ${res.base_branch}`
+      );
+      await Promise.all([loadGuide(tid), loadWorktreeStatus(tid)]);
+      api
+        .getThread(tid)
+        .then((fresh) => store.patchThreadInList(fresh))
+        .catch(() => {});
+    } catch (e: any) {
+      store.showToast(e?.message || 'Failed to merge worktree');
+      await loadWorktreeStatus(tid);
+    } finally {
+      worktreeMerging = false;
+    }
+  }
+
   $effect(() => {
     const targetThreadId = store.activeThreadId;
     const targetRoot = store.prGuideRoot;
     const targetMode = mode;
     untrack(() => {
       void loadGuide(targetThreadId, targetRoot, targetMode);
+      void loadWorktreeStatus(targetThreadId);
     });
   });
 
@@ -2808,6 +2873,37 @@
         </button>
       </div>
 
+      {#if worktreeStatus?.active && worktreeStatus.branch}
+        <span
+          class="pg-wt-branch-chip"
+          title={`Isolated worktree: ${worktreeStatus.branch}${worktreeStatus.display_path ? ` (${worktreeStatus.display_path})` : ''} · ${worktreeStatus.ahead_count} ahead of ${wtBaseBranch}${worktreeStatus.dirty_count > 0 ? ` · ${worktreeStatus.dirty_count} uncommitted` : ''}`}
+        >
+          <GitBranch size={11.5} strokeWidth={2} aria-hidden="true" />
+          <span class="pg-wt-branch-text">{worktreeStatus.branch}</span>
+        </span>
+      {/if}
+
+      {#if worktreeStatus?.active && worktreeStatus.ahead_count > 0}
+        <button
+          type="button"
+          class="pg-merge-wt-btn"
+          disabled={worktreeMerging || worktreeStatus.dirty_count > 0}
+          onclick={() => void handleMergeWorktree()}
+          title={wtMergeTooltip}
+        >
+          <GitMerge size={12.5} strokeWidth={2.1} aria-hidden="true" />
+          <span>
+            {worktreeMerging ? `Merging to ${wtBaseBranch}…` : `Merge to ${wtBaseBranch}`}
+          </span>
+          <span
+            class="pg-merge-wt-count"
+            aria-label={`${worktreeStatus.ahead_count} ${worktreeStatus.ahead_count === 1 ? 'commit' : 'commits'} ahead`}
+          >
+            {worktreeStatus.ahead_count}
+          </span>
+        </button>
+      {/if}
+
       {#if pendingFeedbackComments.length > 0 && thread}
         {@const threadBusy = store.isThreadStreaming(thread.id)}
         <button
@@ -2844,7 +2940,10 @@
       <button
         type="button"
         class="pg-icon-circle"
-        onclick={() => loadGuide()}
+        onclick={() => {
+          void loadGuide();
+          void loadWorktreeStatus();
+        }}
         disabled={loading}
         title="Refresh Guide"
         aria-label="Refresh Guide"
@@ -5612,5 +5711,78 @@
 
   .pg-doc-body :global(em) {
     color: var(--text-secondary);
+  }
+
+  /* Quiet Worktree Indicator & Merge Action in Guide Header */
+  .pg-wt-branch-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    max-width: 164px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .pg-wt-branch-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pg-merge-wt-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 10px 0 11px;
+    border-radius: 999px;
+    border: 1px solid var(--text-strong);
+    background: var(--text-strong);
+    color: var(--bg-chat);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: opacity 0.14s ease;
+  }
+
+  .pg-merge-wt-btn:hover:not(:disabled) {
+    opacity: 0.88;
+  }
+
+  .pg-merge-wt-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .pg-merge-wt-btn:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+  }
+
+  .pg-merge-wt-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg-chat) 18%, transparent);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1;
   }
 </style>

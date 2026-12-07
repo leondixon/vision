@@ -30,6 +30,7 @@ import type {
   LspSymbolsResponse,
   MacAppStatus,
   MacQueryResponse,
+  MergeWorktreeResponse,
   Message,
   PrGuideAskRequest,
   PrGuideAskResponse,
@@ -47,6 +48,7 @@ import type {
   ThreadDecision,
   ThreadParticipant,
   ThreadWorkflow,
+  ThreadWorktreeStatus,
   ThreadMessage,
   UpdateLessonReq,
   UpdatesResponse,
@@ -360,6 +362,17 @@ export const api = {
     jsonFetch<Thread>(`/api/threads/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteThread: (id: string) =>
     jsonFetch<{ deleted: boolean }>(`/api/threads/${id}`, { method: 'DELETE' }),
+  getThreadWorktree: (threadId: string) =>
+    jsonFetch<ThreadWorktreeStatus>(`/api/threads/${threadId}/worktree`),
+  mergeThreadWorktree: (threadId: string) =>
+    jsonFetch<MergeWorktreeResponse>(`/api/threads/${threadId}/worktree/merge`, {
+      method: 'POST'
+    }),
+  removeThreadWorktree: (threadId: string, force = false) =>
+    jsonFetch<{ ok: boolean; message: string }>(
+      `/api/threads/${threadId}/worktree${force ? '?force=true' : ''}`,
+      { method: 'DELETE' }
+    ),
   addThreadParticipant: (threadId: string, bot_id: string, is_lead = false) =>
     jsonFetch<{ thread: Thread; system_message: ThreadMessage }>(
       `/api/threads/${threadId}/participants`,

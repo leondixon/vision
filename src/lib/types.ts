@@ -573,6 +573,8 @@ export interface Thread {
   status: 'active' | 'resolved' | 'archived' | string;
   execution_mode?: 'orchestrated' | string;
   acp_working_dir?: string | null;
+  worktree_branch?: string | null;
+  worktree_base_repo?: string | null;
   workflow?: ThreadWorkflow | null;
   projects?: Project[];
   created_by_bot_id: string | null;
@@ -591,6 +593,25 @@ export interface Thread {
   created_at: string;
   updated_at: string;
   participants: ThreadParticipant[];
+}
+
+export interface ThreadWorktreeStatus {
+  active: boolean;
+  worktree_path: string | null;
+  display_path: string | null;
+  branch: string | null;
+  base_repo: string | null;
+  base_branch: string | null;
+  ahead_count: number;
+  dirty_count: number;
+}
+
+export interface MergeWorktreeResponse {
+  ok: boolean;
+  message: string;
+  merged_branch: string;
+  base_branch: string;
+  status: ThreadWorktreeStatus;
 }
 
 export interface ThreadMessage {
