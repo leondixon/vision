@@ -2124,11 +2124,25 @@ impl RunManager {
                         .iter()
                         .any(|b| b.id == p.bot_id && llm::is_tech_lead_bot(b))
                 });
-                let defer_builder_to_lead = has_thread_tech_lead && !llm::is_tech_lead_bot(responder);
+                let is_simple_low_risk = assessment.difficulty.trim().eq_ignore_ascii_case("simple")
+                    && assessment.risk.trim().eq_ignore_ascii_case("low");
+                let has_rec_builder = rec_bot_ids.iter().any(|bid| {
+                    all_bots
+                        .iter()
+                        .any(|b| b.id == *bid && llm::is_builder_bot(b))
+                });
+                let defer_builder_to_lead =
+                    !is_simple_low_risk && has_thread_tech_lead && !llm::is_tech_lead_bot(responder);
                 for bid in &rec_bot_ids {
                     if bid != &responder.id && !simple_goal_fallback_bot_ids.contains(bid) {
                         if let Some(bot_info) = all_bots.iter().find(|b| b.id == *bid) {
                             if bot_info.role == "chief_of_staff" {
+                                continue;
+                            }
+                            if is_simple_low_risk
+                                && has_rec_builder
+                                && llm::is_tech_lead_bot(bot_info)
+                            {
                                 continue;
                             }
                             if defer_builder_to_lead && llm::is_builder_bot(bot_info) {
@@ -5956,5 +5970,176 @@ Handing off to @Builder."#;
         );
         assert_eq!(thread.title, "Fleeting Thread Creation Flow");
         assert_eq!(thread.slug, "fleeting-thread-creation-flow");
+    }
+
+    #[test]
+    fn test_simple_low_risk_routes_directly_to_builder_while_moderate_defers_to_tech_lead() {
+        let db = Database::open_in_memory().unwrap();
+        let rm = RunManager::new(db.clone());
+        let all_bots = db.list_bots().unwrap();
+        let chief = all_bots
+            .iter()
+            .find(|b| b.id == "bot-chief-of-staff")
+            .unwrap()
+            .clone();
+
+        let make_run_ctx = |thread_id: &str, run_id: &str| {
+            let (tx, _rx) = broadcast::channel(32);
+            let (stop_tx, _) = watch::channel(StopSignal::Running);
+            let handle = Arc::new(ActiveRunHandle {
+                run_id: run_id.into(),
+                scope_type: "thread".into(),
+                scope_id: thread_id.into(),
+                trigger_message_id: None,
+                created_at: Utc::now().to_rfc3339(),
+                tx,
+                stop_tx,
+                snapshot: Arc::new(RwLock::new(LiveRunSnapshot {
+                    working_bots: vec![],
+                    thinking_bot: None,
+                    streaming_text: String::new(),
+                    active_bot_id: None,
+                    active_bot_name: None,
+                    active_activity: None,
+                    attempt_count: 1,
+                    updated_at: Utc::now().to_rfc3339(),
+                })),
+            });
+            let state = ThreadRunState {
+                thread_id: thread_id.into(),
+                user_msg_id: format!("u-{run_id}"),
+                is_main_thread: true,
+                pending_responders: VecDeque::new(),
+                active_responder_bot_id: None,
+                active_responder_bot_ids: vec![],
+                handoff_queue: VecDeque::new(),
+                active_handoff: None,
+                active_handoffs: vec![],
+                reply_counts: HashMap::new(),
+                queued_bot_ids: HashSet::new(),
+                turn_transcript: vec![],
+                resume_note: None,
+                run_started_at: String::new(),
+            };
+            (handle, state)
+        };
+
+        // 1. Simple + low-risk routes directly to Builder in 1 hop (even with Tech Lead in thread)
+        let mut simple_thread = db
+            .create_thread(CreateThreadReq {
+                title: "Fix button label".into(),
+                slug: None,
+                topic: Some("Fix button label typo".into()),
+                participant_ids: vec![
+                    chief.id.clone(),
+                    "bot-tech-lead".into(),
+                    "bot-builder".into(),
+                ],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        let simple_root_id = simple_thread.id.clone();
+        let (simple_handle, mut simple_state) =
+            make_run_ctx(&simple_thread.id, "run-simple-direct");
+
+        let simple_reply = r#"Straightforward typo fix, kicking off directly.
+```goal-assessment
+{
+  "thread_title": "Fix Button Label",
+  "goal": "Fix typo in submit button label",
+  "difficulty": "simple",
+  "risk": "low",
+  "needs_grill": false,
+  "recommended_agents": ["Tech Lead", "Builder"]
+}
+```"#;
+        rm.process_main_thread_responder_output(
+            &simple_handle,
+            &mut simple_thread,
+            &all_bots,
+            &simple_root_id,
+            &mut simple_state,
+            &chief,
+            simple_reply,
+            &[],
+        );
+
+        let simple_targets: Vec<&str> = simple_state
+            .handoff_queue
+            .iter()
+            .map(|h| h.to_bot_id.as_str())
+            .collect();
+        assert_eq!(
+            simple_targets,
+            vec!["bot-builder"],
+            "simple + low-risk should route directly to Builder in 1 hop"
+        );
+
+        // 2. Moderate (non-simple) task with needs_grill=false still defers Builder to Tech Lead
+        let mut moderate_thread = db
+            .create_thread(CreateThreadReq {
+                title: "Refactor auth middleware".into(),
+                slug: None,
+                topic: Some("Refactor auth middleware".into()),
+                participant_ids: vec![
+                    chief.id.clone(),
+                    "bot-tech-lead".into(),
+                    "bot-builder".into(),
+                ],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        let moderate_root_id = moderate_thread.id.clone();
+        let (moderate_handle, mut moderate_state) =
+            make_run_ctx(&moderate_thread.id, "run-moderate-defer");
+
+        let moderate_reply = r#"Moderate refactor ready for planning.
+```goal-assessment
+{
+  "thread_title": "Refactor Auth Middleware",
+  "goal": "Extract token verification into shared middleware",
+  "difficulty": "moderate",
+  "risk": "low",
+  "needs_grill": false,
+  "recommended_agents": ["Builder"]
+}
+```"#;
+        rm.process_main_thread_responder_output(
+            &moderate_handle,
+            &mut moderate_thread,
+            &all_bots,
+            &moderate_root_id,
+            &mut moderate_state,
+            &chief,
+            moderate_reply,
+            &[],
+        );
+
+        let moderate_targets: Vec<&str> = moderate_state
+            .handoff_queue
+            .iter()
+            .map(|h| h.to_bot_id.as_str())
+            .collect();
+        assert_eq!(
+            moderate_targets,
+            vec!["bot-tech-lead"],
+            "moderate task should defer Builder to Tech Lead first"
+        );
     }
 }

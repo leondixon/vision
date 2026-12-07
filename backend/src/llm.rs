@@ -375,7 +375,7 @@ fn resolve_thread_system_prompt(
     if has_tech_lead && has_builder {
         if bot.role == "chief_of_staff" {
             extra.push_str(&format!(
-                "\n\nPlan-Execute (Chief of Staff): Route engineering work only to @Tech Lead first (never tag @Builder in the same turn); route non-engineering research to @Researcher. When specialists return completed, verified work, write the final user-facing reply and do NOT tag anyone else. {}",
+                "\n\nPlan-Execute (Chief of Staff): Route simple, low-risk tweaks directly to @Builder (or the best single specialist) for single-pass free-form execution, verification, and commit. For moderate/complex or medium/high-risk engineering work, route only to @Tech Lead first (never tag @Builder alongside @Tech Lead in the same turn); route non-engineering research to @Researcher. When specialists return completed, verified work, write the final user-facing reply and do NOT tag anyone else. {}",
                 USER_FACING_SUMMARY_RULE
             ));
         } else if is_tech_lead_bot(bot) {
@@ -385,7 +385,7 @@ fn resolve_thread_system_prompt(
             ));
         } else if is_builder_bot(bot) {
             extra.push_str(
-                "\n\nPlan-Execute (Executor): Wait for @Tech Lead's plan on non-trivial changes, execute faithfully without re-planning, verify with builds/tests, and make atomic conventional commits (`feat:`, `fix:`, `security:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`) per verified step (never push unless asked). Emit fenced ```task-updates JSON updates as steps change (`[{\"title\": \"...\", \"status\": \"done\"}, {\"title\": \"...\", \"status\": \"in_progress\"}]`), or initialize multi-step work without @Tech Lead via `{\"replace\": true, \"tasks\": [...]}`. Hand back to @Tech Lead if a `Re-plan if:` trigger hits, when blocked, or for final review.",
+                "\n\nPlan-Execute (Executor): For simple, low-risk tweaks routed directly to you, execute, verify with builds/tests, and commit free-form in a single pass (hand back to @Chief of Staff or close directly if Chief of Staff is absent). For non-trivial changes, wait for @Tech Lead's plan, execute faithfully without re-planning, verify with builds/tests, and make atomic conventional commits (`feat:`, `fix:`, `security:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`) per verified step (never push unless asked). Emit fenced ```task-updates JSON updates as steps change (`[{\"title\": \"...\", \"status\": \"done\"}, {\"title\": \"...\", \"status\": \"in_progress\"}]`), or initialize multi-step work without @Tech Lead via `{\"replace\": true, \"tasks\": [...]}`. Hand back to @Tech Lead if a `Re-plan if:` trigger hits, when blocked, or for review on planned work.",
             );
         }
     }
