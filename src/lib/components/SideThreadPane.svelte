@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte';
+  import { onDestroy } from 'svelte';
   import {
     GitBranch,
     ChevronDown,
@@ -136,11 +136,7 @@
       creatingNew = false;
       decisionOpen = false;
       decisionDraft = '';
-      resolutionDraft = activeDecision
-        ? untrack(() => store.getDraft(`dec-resolve:${activeDecision.id}`)) ||
-          activeDecision.resolution ||
-          ''
-        : '';
+      resolutionDraft = activeDecision?.resolution ?? '';
       anchorCollapsed = false;
       isNearBottom = true;
       if (scrollEl) {
@@ -304,12 +300,9 @@
 
   async function submitResolveDecision() {
     if (!activeDecision || resolvingBusy) return;
-    const targetDecisionId = activeDecision.id;
     resolvingBusy = true;
     try {
-      await store.resolveDecision(targetDecisionId, resolutionDraft.trim() || 'Resolved');
-      store.setDraft(`dec-resolve:${targetDecisionId}`, '');
-      resolutionDraft = '';
+      await store.resolveDecision(activeDecision.id, resolutionDraft.trim() || 'Resolved');
     } finally {
       resolvingBusy = false;
     }
@@ -406,17 +399,6 @@
     switcherOpen = false;
     msgMenu = null;
   }}
-  onkeydowncapture={(e) => {
-    if (e.key !== 'Escape') return;
-    if (msgMenu || switcherOpen || decisionOpen) {
-      e.preventDefault();
-      e.stopPropagation();
-      msgMenu = null;
-      switcherOpen = false;
-      creatingNew = false;
-      decisionOpen = false;
-    }
-  }}
 />
 
 {#if activePaneThread}
@@ -424,9 +406,7 @@
     bind:this={paneEl}
     class="side-pane"
     role="region"
-    aria-label={isDecisionMode && activeDecision
-      ? `Decision thread: ${activeDecision.title}`
-      : 'Side Thread'}
+    aria-label={isDecisionMode ? 'Decision Sub-Chat' : 'Side Thread'}
     ondragover={handleDragOver}
     ondragleave={handleDragLeave}
     ondrop={handleDrop}
@@ -451,28 +431,21 @@
       <!-- Decision Sub-Chat Header -->
       <header class="side-header decision-header">
         <div class="decision-breadcrumb-row">
-          {#if sideThread}
-            <button
-              type="button"
-              class="back-breadcrumb-btn"
-              onclick={() => store.closeDecisionSubChat()}
-            >
-              <ArrowLeft size={13} />
-              <span>Back to Side Thread</span>
-            </button>
-          {:else}
-            <span class="side-badge">
-              <MessageSquare size={12} aria-hidden="true" />
-              <span>Decision Thread</span>
-            </span>
-          {/if}
+          <button
+            type="button"
+            class="back-breadcrumb-btn"
+            onclick={() => store.closeDecisionSubChat()}
+          >
+            <ArrowLeft size={13} />
+            <span>{sideThread ? 'Back to Side Thread' : 'Close'}</span>
+          </button>
 
           <button
             type="button"
             class="side-close-btn"
             onclick={() => store.closeDecisionSubChat()}
-            title="Close decision thread (Esc)"
-            aria-label="Close decision thread"
+            title="Close decision sub-chat"
+            aria-label="Close decision sub-chat"
           >
             <X size={16} />
           </button>
@@ -493,14 +466,7 @@
         </div>
 
         {#if activeDecision.summary}
-          <!-- svelte-ignore a11y_click_events_have_key_events -->
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="decision-summary-line md-content selectable" onclick={handleMarkdownClick}>
-            {@html renderThreadMarkdown(
-              stripAcpActivityMarkers(activeDecision.summary),
-              knownBotNames
-            )}
-          </div>
+          <p class="decision-summary-line selectable">{activeDecision.summary}</p>
         {/if}
 
         {#if isDecResolved}
@@ -534,14 +500,8 @@
             <input
               type="text"
               class="resolve-input selectable"
-              aria-label="Final decision or resolution"
               placeholder="Record final decision / resolution…"
               bind:value={resolutionDraft}
-              oninput={() => {
-                if (activeDecision) {
-                  store.setDraft(`dec-resolve:${activeDecision.id}`, resolutionDraft);
-                }
-              }}
               disabled={resolvingBusy}
             />
             <button
@@ -1591,11 +1551,6 @@
     color: var(--text-strong);
   }
 
-  .side-close-btn:focus-visible {
-    outline: 2px solid var(--accent-color);
-    outline-offset: 2px;
-  }
-
   .side-title-row {
     display: flex;
     align-items: center;
@@ -2410,11 +2365,6 @@
     background: var(--accent-soft);
   }
 
-  .back-breadcrumb-btn:focus-visible {
-    outline: 2px solid var(--accent-color);
-    outline-offset: 2px;
-  }
-
   .decision-title-row {
     display: flex;
     align-items: center;
@@ -2456,19 +2406,9 @@
 
   .decision-summary-line {
     margin: 0;
-    max-height: 140px;
-    overflow-y: auto;
     font-size: 12px;
     line-height: 1.42;
     color: var(--text-secondary);
-  }
-
-  .decision-summary-line :global(p:first-child) {
-    margin-top: 0;
-  }
-
-  .decision-summary-line :global(p:last-child) {
-    margin-bottom: 0;
   }
 
   .resolution-banner {
@@ -2525,11 +2465,6 @@
     color: var(--text-strong);
   }
 
-  .reopen-decision-btn:focus-visible {
-    outline: 2px solid var(--accent-color);
-    outline-offset: 2px;
-  }
-
   .resolve-bar {
     display: flex;
     align-items: center;
@@ -2550,11 +2485,6 @@
 
   .resolve-input:focus {
     border-color: var(--border-medium);
-  }
-
-  .resolve-input:focus-visible {
-    outline: 2px solid var(--accent-color);
-    outline-offset: 1px;
   }
 
   .resolve-input::placeholder {
@@ -2580,11 +2510,6 @@
 
   .mark-resolved-btn:hover:not(:disabled) {
     opacity: 0.88;
-  }
-
-  .mark-resolved-btn:focus-visible {
-    outline: 2px solid var(--accent-color);
-    outline-offset: 2px;
   }
 
   .mark-resolved-btn:disabled {
