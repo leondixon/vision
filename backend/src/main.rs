@@ -175,6 +175,7 @@ async fn main() {
     let db = Database::open(&data_dir).expect("Failed to initialize SQLite database");
     scheduler::spawn_scheduler(db.clone());
     let runs = RunManager::new(db.clone());
+    integrations::spawn_acp_prewarm(db.get_settings().unwrap_or_default());
     let resumed = runs.resume_interrupted_runs().await;
     if resumed > 0 {
         println!("[runs] Resumed {resumed} interrupted agent run(s)");

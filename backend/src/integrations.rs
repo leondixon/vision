@@ -266,26 +266,112 @@ pub fn is_frontier_claude_model(model: Option<&str>) -> bool {
 }
 
 const CLAUDE_AUTOCOMPACT_TOKENS: &str = "160000";
+const CLAUDE_SESSION_MAX_TURNS: u32 = 20;
+const CLAUDE_SESSION_MAX_TOKENS: usize = 160_000;
 
-pub fn build_claude_code_args(
+#[derive(Debug, Clone)]
+pub struct ClaudeSessionRequest {
+    pub scope: String,
+    pub history_turns: Vec<AcpHistoryTurn>,
+    pub delta_suffix: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedClaudeSession {
+    session_id: String,
+    last_seen_message_id: String,
+    prefix_fingerprint: String,
+    model: String,
+    system_prompt_hash: String,
+    cwd: String,
+    minimal_mode: bool,
+    permission_mode: String,
+    turn_count: u32,
+    live_tokens: usize,
+}
+
+static CLAUDE_SESSIONS: OnceLock<Mutex<HashMap<String, CachedClaudeSession>>> = OnceLock::new();
+
+fn claude_sessions() -> &'static Mutex<HashMap<String, CachedClaudeSession>> {
+    CLAUDE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ScopeContextUsage {
+    pub active_tokens: usize,
+    pub source: String,
+    pub turns: u32,
+}
+
+static LIVE_SCOPE_USAGE: OnceLock<Mutex<HashMap<String, ScopeContextUsage>>> = OnceLock::new();
+
+fn live_scope_usage() -> &'static Mutex<HashMap<String, ScopeContextUsage>> {
+    LIVE_SCOPE_USAGE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+async fn record_live_scope_usage(scope: &str, active_tokens: usize, source: &str, turns: u32) {
+    let mut map = live_scope_usage().lock().await;
+    map.insert(
+        scope.to_string(),
+        ScopeContextUsage {
+            active_tokens,
+            source: source.to_string(),
+            turns,
+        },
+    );
+}
+
+pub async fn get_scope_context_usage(prefix: &str) -> ScopeContextUsage {
+    let map = live_scope_usage().lock().await;
+    map.iter()
+        .filter(|(k, _)| k.as_str() == prefix || k.starts_with(prefix))
+        .max_by_key(|(_, v)| v.active_tokens)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| ScopeContextUsage {
+            active_tokens: 0,
+            source: "none".to_string(),
+            turns: 0,
+        })
+}
+
+pub fn extract_claude_session_id(v: &Value) -> Option<String> {
+    v.get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub fn build_claude_code_args_with_resume(
     system_prompt: &str,
     model: Option<&str>,
     extra_dirs: &[String],
     settings: &AppSettings,
+    resume_session_id: Option<&str>,
+    stateless: bool,
 ) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "-p",
-        "--no-session-persistence",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--include-partial-messages",
-        "--autocompact",
-        CLAUDE_AUTOCOMPACT_TOKENS,
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    let mut args: Vec<String> = vec!["-p".to_string()];
+    if stateless {
+        args.push("--no-session-persistence".to_string());
+    } else if let Some(sid) = resume_session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--resume".to_string());
+        args.push(sid.to_string());
+    }
+    args.extend(
+        [
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--autocompact",
+            CLAUDE_AUTOCOMPACT_TOKENS,
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    );
 
     if settings.claude_minimal_mode && is_frontier_claude_model(model) {
         let trimmed = system_prompt.trim();
@@ -326,6 +412,15 @@ pub fn build_claude_code_args(
         args.push(dir.to_string());
     }
     args
+}
+
+pub fn build_claude_code_args(
+    system_prompt: &str,
+    model: Option<&str>,
+    extra_dirs: &[String],
+    settings: &AppSettings,
+) -> Vec<String> {
+    build_claude_code_args_with_resume(system_prompt, model, extra_dirs, settings, None, true)
 }
 
 /// Extracts total input token count (`input_tokens + cache_read_input_tokens +
@@ -438,50 +533,84 @@ pub fn claude_stream_line_text(
     }
 }
 
-pub async fn stream_claude_code(
+fn compute_claude_delta_prompt(
+    cached: &CachedClaudeSession,
+    req: &ClaudeSessionRequest,
+) -> Option<String> {
+    if cached.turn_count >= CLAUDE_SESSION_MAX_TURNS
+        || cached.live_tokens >= CLAUDE_SESSION_MAX_TOKENS
+    {
+        return None;
+    }
+    compute_delta_from_history(
+        &cached.last_seen_message_id,
+        &cached.prefix_fingerprint,
+        &req.history_turns,
+        req.delta_suffix.as_deref(),
+    )
+}
+
+struct ClaudeRunResult {
+    session_id: Option<String>,
+    live_tokens: Option<usize>,
+    client_cancelled: bool,
+}
+
+struct ClaudeRunError {
+    err: String,
+    emitted_any: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_claude_code_once(
+    bin: &Path,
+    cwd: &Path,
     system_prompt: &str,
     prompt: &str,
     model: Option<&str>,
-    working_dir: Option<&str>,
     extra_dirs: &[String],
     settings: &AppSettings,
+    resume_session_id: Option<&str>,
+    stateless: bool,
     tx: &mpsc::Sender<Result<String, String>>,
-) -> Result<(), String> {
-    let Some(bin) = resolve_claude_cli(settings) else {
-        return Err(
-            "Claude Code CLI (`claude`) not found. Install it and run `claude auth login`, or set its path in Settings → AI Models."
-                .to_string(),
-        );
-    };
-    validate_explicit_working_dir(working_dir)?;
-    let cwd = resolve_acp_working_dir(working_dir, settings);
+) -> Result<ClaudeRunResult, ClaudeRunError> {
+    let mut cmd = claude_command(bin);
+    cmd.args(build_claude_code_args_with_resume(
+        system_prompt,
+        model,
+        extra_dirs,
+        settings,
+        resume_session_id,
+        stateless,
+    ))
+    .current_dir(cwd)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
 
-    let mut cmd = claude_command(&bin);
-    cmd.args(build_claude_code_args(system_prompt, model, extra_dirs, settings))
-        .current_dir(&cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| ClaudeRunError {
+        err: format!("Failed to spawn Claude Code CLI ({}): {e}", bin.display()),
+        emitted_any: false,
+    })?;
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn Claude Code CLI ({}): {e}", bin.display()))?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "Failed to capture Claude Code stdin".to_string())?;
+    let mut stdin = child.stdin.take().ok_or_else(|| ClaudeRunError {
+        err: "Failed to capture Claude Code stdin".to_string(),
+        emitted_any: false,
+    })?;
     stdin
         .write_all(prompt.as_bytes())
         .await
-        .map_err(|e| format!("Failed writing prompt to Claude Code: {e}"))?;
+        .map_err(|e| ClaudeRunError {
+            err: format!("Failed writing prompt to Claude Code: {e}"),
+            emitted_any: false,
+        })?;
     drop(stdin);
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to capture Claude Code stdout".to_string())?;
+    let stdout = child.stdout.take().ok_or_else(|| ClaudeRunError {
+        err: "Failed to capture Claude Code stdout".to_string(),
+        emitted_any: false,
+    })?;
     let stderr = child.stderr.take();
     let stderr_task = tokio::spawn(async move {
         let mut buf = String::new();
@@ -502,28 +631,48 @@ pub async fn stream_claude_code(
     let mut streamed_partials = false;
     let mut emitted_any = false;
     let mut turn_error: Option<String> = None;
+    let mut captured_session_id: Option<String> = None;
+    let mut captured_live_tokens: Option<usize> = None;
 
     loop {
         let line = match tokio::time::timeout(idle, lines.next_line()).await {
             Ok(Ok(Some(l))) => l,
             Ok(Ok(None)) => break,
-            Ok(Err(e)) => return Err(format!("Failed reading Claude Code output: {e}")),
+            Ok(Err(e)) => {
+                return Err(ClaudeRunError {
+                    err: format!("Failed reading Claude Code output: {e}"),
+                    emitted_any,
+                });
+            }
             Err(_) => {
                 let _ = child.kill().await;
-                return Err(format!(
-                    "Claude Code produced no output for {ACP_IDLE_TIMEOUT_SECS} seconds"
-                ));
+                return Err(ClaudeRunError {
+                    err: format!(
+                        "Claude Code produced no output for {ACP_IDLE_TIMEOUT_SECS} seconds"
+                    ),
+                    emitted_any,
+                });
             }
         };
         let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
+        if let Some(sid) = extract_claude_session_id(&v) {
+            captured_session_id = Some(sid);
+        }
+        if let Some(tokens) = extract_claude_result_input_tokens(&v) {
+            captured_live_tokens = Some(tokens);
+        }
         match claude_stream_line_text(&v, &mut streamed_partials, emitted_any) {
             Ok(Some(text)) => {
                 emitted_any = true;
                 if tx.send(Ok(text)).await.is_err() {
                     let _ = child.kill().await;
-                    return Ok(());
+                    return Ok(ClaudeRunResult {
+                        session_id: captured_session_id,
+                        live_tokens: captured_live_tokens,
+                        client_cancelled: true,
+                    });
                 }
             }
             Ok(None) => {}
@@ -531,24 +680,216 @@ pub async fn stream_claude_code(
         }
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("Failed waiting on Claude Code CLI: {e}"))?;
+    let status = child.wait().await.map_err(|e| ClaudeRunError {
+        err: format!("Failed waiting on Claude Code CLI: {e}"),
+        emitted_any,
+    })?;
     let stderr_text = stderr_task.await.unwrap_or_default();
 
     if let Some(err) = turn_error {
-        return Err(err);
+        return Err(ClaudeRunError { err, emitted_any });
     }
     if !status.success() {
         let stderr_text = stderr_text.trim();
-        return Err(if stderr_text.is_empty() {
+        let err = if stderr_text.is_empty() {
             format!("Claude Code exited with status {status}")
         } else {
             format!("Claude Code exited with status {status}: {stderr_text}")
-        });
+        };
+        return Err(ClaudeRunError { err, emitted_any });
     }
+    Ok(ClaudeRunResult {
+        session_id: captured_session_id,
+        live_tokens: captured_live_tokens,
+        client_cancelled: false,
+    })
+}
+
+fn effective_claude_permission_mode(settings: &AppSettings) -> String {
+    let mode = crate::models::normalize_claude_permission_mode(&settings.claude_permission_mode);
+    let bypass_blocked = mode == "bypassPermissions" && settings.execution_mode == "Off";
+    if mode != "default" && !bypass_blocked {
+        mode
+    } else {
+        "default".to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_claude_code_with_session(
+    system_prompt: &str,
+    full_prompt: &str,
+    model: Option<&str>,
+    working_dir: Option<&str>,
+    extra_dirs: &[String],
+    settings: &AppSettings,
+    session_req: Option<&ClaudeSessionRequest>,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> Result<(), String> {
+    let Some(bin) = resolve_claude_cli(settings) else {
+        return Err(
+            "Claude Code CLI (`claude`) not found. Install it and run `claude auth login`, or set its path in Settings → AI Models."
+                .to_string(),
+        );
+    };
+    validate_explicit_working_dir(working_dir)?;
+    let cwd = resolve_acp_working_dir(working_dir, settings);
+
+    let Some(req) = session_req else {
+        return run_claude_code_once(
+            &bin,
+            &cwd,
+            system_prompt,
+            full_prompt,
+            model,
+            extra_dirs,
+            settings,
+            None,
+            true,
+            tx,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| e.err);
+    };
+
+    let model_key = model.map(str::trim).unwrap_or("").to_string();
+    let system_prompt_hash = hash_acp_text(system_prompt.trim());
+    let cwd_str = cwd.to_string_lossy().to_string();
+    let minimal_mode = settings.claude_minimal_mode;
+    let permission_mode = effective_claude_permission_mode(settings);
+
+    let resume_match: Option<(String, String)> = {
+        let sessions = claude_sessions().lock().await;
+        sessions.get(&req.scope).and_then(|cached| {
+            if cached.model == model_key
+                && cached.system_prompt_hash == system_prompt_hash
+                && cached.cwd == cwd_str
+                && cached.minimal_mode == minimal_mode
+                && cached.permission_mode == permission_mode
+            {
+                compute_claude_delta_prompt(cached, req)
+                    .map(|delta| (cached.session_id.clone(), delta))
+            } else {
+                None
+            }
+        })
+    };
+
+    let run_res = if let Some((sid, delta_prompt)) = resume_match {
+        match run_claude_code_once(
+            &bin,
+            &cwd,
+            system_prompt,
+            &delta_prompt,
+            model,
+            extra_dirs,
+            settings,
+            Some(&sid),
+            false,
+            tx,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(first_err) if !first_err.emitted_any => {
+                claude_sessions().lock().await.remove(&req.scope);
+                run_claude_code_once(
+                    &bin,
+                    &cwd,
+                    system_prompt,
+                    full_prompt,
+                    model,
+                    extra_dirs,
+                    settings,
+                    None,
+                    false,
+                    tx,
+                )
+                .await
+                .map_err(|e| e.err)?
+            }
+            Err(first_err) => return Err(first_err.err),
+        }
+    } else {
+        run_claude_code_once(
+            &bin,
+            &cwd,
+            system_prompt,
+            full_prompt,
+            model,
+            extra_dirs,
+            settings,
+            None,
+            false,
+            tx,
+        )
+        .await
+        .map_err(|e| e.err)?
+    };
+
+    if run_res.client_cancelled {
+        return Ok(());
+    }
+
+    let mut recorded_turns: u32 = 1;
+    if let Some(sid) = run_res.session_id {
+        if let Some(last_turn) = req.history_turns.last() {
+            let fp = fingerprint_history_turns(&req.history_turns);
+            let mut sessions = claude_sessions().lock().await;
+            let (turn_count, live_tokens) = match sessions.get(&req.scope) {
+                Some(prev) if prev.session_id == sid => (
+                    prev.turn_count.saturating_add(1),
+                    run_res.live_tokens.unwrap_or(prev.live_tokens),
+                ),
+                _ => (1, run_res.live_tokens.unwrap_or(0)),
+            };
+            sessions.insert(
+                req.scope.clone(),
+                CachedClaudeSession {
+                    session_id: sid,
+                    last_seen_message_id: last_turn.id.clone(),
+                    prefix_fingerprint: fp,
+                    model: model_key,
+                    system_prompt_hash,
+                    cwd: cwd_str,
+                    minimal_mode,
+                    permission_mode,
+                    turn_count,
+                    live_tokens,
+                },
+            );
+            recorded_turns = turn_count;
+        }
+    }
+
+    if let Some(tokens) = run_res.live_tokens {
+        record_live_scope_usage(&req.scope, tokens, "claude_live", recorded_turns).await;
+    }
+
     Ok(())
+}
+
+pub async fn stream_claude_code(
+    system_prompt: &str,
+    prompt: &str,
+    model: Option<&str>,
+    working_dir: Option<&str>,
+    extra_dirs: &[String],
+    settings: &AppSettings,
+    tx: &mpsc::Sender<Result<String, String>>,
+) -> Result<(), String> {
+    stream_claude_code_with_session(
+        system_prompt,
+        prompt,
+        model,
+        working_dir,
+        extra_dirs,
+        settings,
+        None,
+        tx,
+    )
+    .await
 }
 
 // ============================================================================
@@ -888,7 +1229,7 @@ impl AcpWorker {
             .unwrap_or_default()
     }
 
-    fn record_session(
+    async fn record_session(
         &mut self,
         key: AcpSessionKey,
         session_id: String,
@@ -897,6 +1238,7 @@ impl AcpWorker {
         prompt_chars: usize,
         response_chars: usize,
     ) {
+        let scope = key.scope.clone();
         let turn_tokens = (prompt_chars + response_chars) / 4;
         let (turn_count, estimated_tokens) = match self.sessions.get(&key) {
             Some(prev) if prev.session_id == session_id => (
@@ -931,6 +1273,7 @@ impl AcpWorker {
                 break;
             }
         }
+        record_live_scope_usage(&scope, estimated_tokens, "acp_estimated", turn_count).await;
     }
 }
 
@@ -1028,15 +1371,27 @@ fn acp_pool() -> &'static Mutex<AcpPool> {
 }
 
 pub async fn evict_acp_sessions_by_scope_prefix(prefix: &str) -> usize {
-    let mut pool = acp_pool().lock().await;
     let mut evicted = 0usize;
-    for entry in &mut pool.idle {
-        let before = entry.worker.sessions.len();
-        entry
-            .worker
-            .sessions
-            .retain(|k, _| !(k.scope == prefix || k.scope.starts_with(prefix)));
-        evicted += before - entry.worker.sessions.len();
+    {
+        let mut pool = acp_pool().lock().await;
+        for entry in &mut pool.idle {
+            let before = entry.worker.sessions.len();
+            entry
+                .worker
+                .sessions
+                .retain(|k, _| !(k.scope == prefix || k.scope.starts_with(prefix)));
+            evicted += before - entry.worker.sessions.len();
+        }
+    }
+    {
+        let mut sessions = claude_sessions().lock().await;
+        let before = sessions.len();
+        sessions.retain(|k, _| !(k == prefix || k.starts_with(prefix)));
+        evicted += before - sessions.len();
+    }
+    {
+        let mut usage = live_scope_usage().lock().await;
+        usage.retain(|k, _| !(k == prefix || k.starts_with(prefix)));
     }
     evicted
 }
@@ -1111,28 +1466,27 @@ fn fingerprint_history_turns(turns: &[AcpHistoryTurn]) -> String {
     hex
 }
 
-fn compute_delta_prompt(cached: &CachedAcpSession, req: &AcpSessionRequest) -> Option<String> {
-    if cached.turn_count >= ACP_SESSION_MAX_TURNS
-        || cached.estimated_tokens >= ACP_SESSION_MAX_ESTIMATED_TOKENS
-    {
+fn compute_delta_from_history(
+    last_seen_message_id: &str,
+    prefix_fingerprint: &str,
+    history_turns: &[AcpHistoryTurn],
+    delta_suffix: Option<&str>,
+) -> Option<String> {
+    if last_seen_message_id.is_empty() || history_turns.is_empty() {
         return None;
     }
-    if cached.last_seen_message_id.is_empty() || req.history_turns.is_empty() {
-        return None;
-    }
-    let idx = req
-        .history_turns
+    let idx = history_turns
         .iter()
-        .rposition(|t| t.id == cached.last_seen_message_id)?;
+        .rposition(|t| t.id == last_seen_message_id)?;
 
-    let prefix_fp = fingerprint_history_turns(&req.history_turns[..=idx]);
-    if prefix_fp != cached.prefix_fingerprint {
+    let prefix_fp = fingerprint_history_turns(&history_turns[..=idx]);
+    if prefix_fp != prefix_fingerprint {
         return None;
     }
 
     // Skip leading self-assistant reply produced by the prior turn (already in live session context).
     // Empty tail (e.g. regenerate) or no non-self delta turns returns None -> fresh session.
-    let tail = &req.history_turns[idx + 1..];
+    let tail = &history_turns[idx + 1..];
     let delta_turns: Vec<&AcpHistoryTurn> =
         tail.iter().skip_while(|t| t.is_self_assistant).collect();
     if delta_turns.is_empty() {
@@ -1147,15 +1501,24 @@ fn compute_delta_prompt(cached: &CachedAcpSession, req: &AcpSessionRequest) -> O
     if parts.is_empty() {
         return None;
     }
-    if let Some(suffix) = req
-        .delta_suffix
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(suffix) = delta_suffix.map(str::trim).filter(|s| !s.is_empty()) {
         parts.push(suffix);
     }
     Some(parts.join("\n\n"))
+}
+
+fn compute_delta_prompt(cached: &CachedAcpSession, req: &AcpSessionRequest) -> Option<String> {
+    if cached.turn_count >= ACP_SESSION_MAX_TURNS
+        || cached.estimated_tokens >= ACP_SESSION_MAX_ESTIMATED_TOKENS
+    {
+        return None;
+    }
+    compute_delta_from_history(
+        &cached.last_seen_message_id,
+        &cached.prefix_fingerprint,
+        &req.history_turns,
+        req.delta_suffix.as_deref(),
+    )
 }
 
 async fn kill_acp_worker(mut worker: AcpWorker) {
@@ -1894,14 +2257,16 @@ pub async fn stream_antigravity_acp_with_session(
             if let Some(req) = session_request {
                 if let Some(last_turn) = req.history_turns.last() {
                     let fp = fingerprint_history_turns(&req.history_turns);
-                    worker.record_session(
-                        req.key.clone(),
-                        session_id,
-                        last_turn.id.clone(),
-                        fp,
-                        prompt_chars,
-                        response_chars,
-                    );
+                    worker
+                        .record_session(
+                            req.key.clone(),
+                            session_id,
+                            last_turn.id.clone(),
+                            fp,
+                            prompt_chars,
+                            response_chars,
+                        )
+                        .await;
                 }
             }
             release_acp_worker(pool_key, worker).await;
@@ -1910,6 +2275,47 @@ pub async fn stream_antigravity_acp_with_session(
         AcpTurnOutcome::ClientCancelled => Ok(()),
         AcpTurnOutcome::Failed { err, .. } => Err(err),
     }
+}
+
+/// Spawns a background task to pre-warm 1 idle `agy acp` worker for the default pool key.
+/// No-op if `CLANKERS_DISABLE_PREWARM=1` or if `agy` cannot be resolved.
+pub fn spawn_acp_prewarm(settings: AppSettings) {
+    if std::env::var("CLANKERS_DISABLE_PREWARM").ok().as_deref() == Some("1") {
+        return;
+    }
+    let Some(bin) = resolve_antigravity_cli(&settings) else {
+        return;
+    };
+
+    let cwd = resolve_acp_working_dir(None, &settings);
+    let perm_mode =
+        crate::models::normalize_antigravity_permission_mode(&settings.antigravity_permission_mode);
+    let execution_mode_off = settings.execution_mode == "Off";
+    let skip_permissions = perm_mode == "bypass" && !execution_mode_off;
+
+    let pool_key = AcpPoolKey {
+        bin_path: bin,
+        cwd,
+        perm_mode,
+        skip_permissions,
+        agent: settings.antigravity_agent.trim().to_string(),
+        minimal_customizations: settings.antigravity_minimal_customizations,
+        sorted_extra_dirs: Vec::new(),
+    };
+
+    tokio::spawn(async move {
+        let already_warm = {
+            let mut pool = acp_pool().lock().await;
+            let _evicted = pool.prune_expired_and_dead();
+            pool.idle.iter().any(|entry| entry.key == pool_key)
+        };
+        if already_warm {
+            return;
+        }
+        if let Ok(worker) = spawn_acp_worker(&pool_key).await {
+            release_acp_worker(pool_key, worker).await;
+        }
+    });
 }
 
 // ============================================================================
@@ -3940,5 +4346,381 @@ for raw in sys.stdin:
         let k_both = build_acp_session_key("dm:bot-1", Some("pro"), "Sys", Some("/tmp"), &s_default);
         assert_ne!(k_agent, k_both);
         assert!(k_both.minimal_customizations);
+    }
+
+    #[test]
+    fn test_build_claude_code_args_with_resume_modes() {
+        let settings = AppSettings::default();
+
+        // Stateless mode emits --no-session-persistence and never --resume
+        let stateless = build_claude_code_args_with_resume(
+            "Be brief",
+            Some("sonnet"),
+            &[],
+            &settings,
+            Some("sess-ignored"),
+            true,
+        );
+        assert!(stateless.iter().any(|a| a == "--no-session-persistence"));
+        assert!(!stateless.iter().any(|a| a == "--resume"));
+
+        // Persistent fresh session omits --no-session-persistence and --resume
+        let persistent_fresh = build_claude_code_args_with_resume(
+            "Be brief",
+            Some("sonnet"),
+            &[],
+            &settings,
+            None,
+            false,
+        );
+        assert!(!persistent_fresh.iter().any(|a| a == "--no-session-persistence"));
+        assert!(!persistent_fresh.iter().any(|a| a == "--resume"));
+
+        // Persistent resumed session omits --no-session-persistence and emits --resume <sid>
+        let resumed = build_claude_code_args_with_resume(
+            "Be brief",
+            Some("sonnet"),
+            &[],
+            &settings,
+            Some("  sess-abc-123  "),
+            false,
+        );
+        assert!(!resumed.iter().any(|a| a == "--no-session-persistence"));
+        assert!(resumed.windows(2).any(|w| w == ["--resume", "sess-abc-123"]));
+
+        // Blank resume id is treated as fresh persistent session
+        let blank_resume = build_claude_code_args_with_resume(
+            "Be brief",
+            Some("sonnet"),
+            &[],
+            &settings,
+            Some("   "),
+            false,
+        );
+        assert!(!blank_resume.iter().any(|a| a == "--no-session-persistence"));
+        assert!(!blank_resume.iter().any(|a| a == "--resume"));
+    }
+
+    #[test]
+    fn test_extract_claude_session_id() {
+        assert_eq!(
+            extract_claude_session_id(&json!({"type": "result", "session_id": "sess-42"})),
+            Some("sess-42".to_string())
+        );
+        assert_eq!(
+            extract_claude_session_id(&json!({"type": "system", "session_id": "  sess-trim  "})),
+            Some("sess-trim".to_string())
+        );
+        assert_eq!(
+            extract_claude_session_id(&json!({"type": "result", "session_id": "   "})),
+            None
+        );
+        assert_eq!(
+            extract_claude_session_id(&json!({"type": "result"})),
+            None
+        );
+    }
+
+    #[test]
+    fn test_claude_session_rotates_on_turn_and_token_thresholds() {
+        let first_turn = AcpHistoryTurn {
+            id: "c1".into(),
+            formatted: "Hello Claude".into(),
+            is_self_assistant: false,
+        };
+        let fp = fingerprint_history_turns(std::slice::from_ref(&first_turn));
+        let mut cached = CachedClaudeSession {
+            session_id: "claude-sess-1".into(),
+            last_seen_message_id: "c1".into(),
+            prefix_fingerprint: fp,
+            model: "sonnet".into(),
+            system_prompt_hash: hash_acp_text("Sys"),
+            cwd: "/tmp".into(),
+            minimal_mode: false,
+            permission_mode: "default".into(),
+            turn_count: CLAUDE_SESSION_MAX_TURNS - 1,
+            live_tokens: CLAUDE_SESSION_MAX_TOKENS - 1,
+        };
+        let req = ClaudeSessionRequest {
+            scope: "dm:claude-rot".into(),
+            history_turns: vec![
+                first_turn,
+                AcpHistoryTurn {
+                    id: "r1".into(),
+                    formatted: "Assistant: Hi".into(),
+                    is_self_assistant: true,
+                },
+                AcpHistoryTurn {
+                    id: "c2".into(),
+                    formatted: "Next question".into(),
+                    is_self_assistant: false,
+                },
+            ],
+            delta_suffix: None,
+        };
+
+        assert_eq!(
+            compute_claude_delta_prompt(&cached, &req).as_deref(),
+            Some("Next question")
+        );
+
+        cached.turn_count = CLAUDE_SESSION_MAX_TURNS;
+        assert_eq!(compute_claude_delta_prompt(&cached, &req), None);
+
+        cached.turn_count = 1;
+        cached.live_tokens = CLAUDE_SESSION_MAX_TOKENS;
+        assert_eq!(compute_claude_delta_prompt(&cached, &req), None);
+    }
+
+    #[tokio::test]
+    async fn test_claude_session_resume_retry_telemetry_and_eviction() {
+        let dir = std::env::temp_dir().join(format!(
+            "clankers-claude-sess-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_path = dir.join("mock-claude-sess.py");
+        let log_path = dir.join("claude-events.jsonl");
+        let fail_flag_path = dir.join("fail-next-resume");
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+LOG_PATH = {log_path:?}
+FAIL_FLAG = {fail_flag:?}
+prompt = sys.stdin.read()
+args = sys.argv[1:]
+resume_sid = None
+if "--resume" in args:
+    idx = args.index("--resume")
+    if idx + 1 < len(args):
+        resume_sid = args[idx + 1]
+no_persist = "--no-session-persistence" in args
+
+with open(LOG_PATH, "a") as f:
+    f.write(json.dumps({{
+        "resume": resume_sid,
+        "no_persist": no_persist,
+        "prompt": prompt,
+    }}) + "\n")
+
+if resume_sid and os.path.exists(FAIL_FLAG):
+    os.remove(FAIL_FLAG)
+    sys.stderr.write("session expired\n")
+    sys.exit(1)
+
+sid = resume_sid if resume_sid else f"csess-{{os.getpid()}}"
+tokens = 2400 if resume_sid else 1200
+print(json.dumps({{"type": "system", "session_id": sid}}), flush=True)
+print(json.dumps({{
+    "type": "stream_event",
+    "event": {{"type": "content_block_delta", "delta": {{"type": "text_delta", "text": f"reply:{{sid}}:{{prompt}}"}}}}
+}}), flush=True)
+print(json.dumps({{
+    "type": "result",
+    "is_error": False,
+    "session_id": sid,
+    "usage": {{"input_tokens": tokens, "cache_read_input_tokens": 300}}
+}}), flush=True)
+"#,
+            log_path = log_path.to_string_lossy(),
+            fail_flag = fail_flag_path.to_string_lossy(),
+        );
+        write_mock_script(&script_path, &script);
+
+        let mut settings = AppSettings::default();
+        settings.claude_cli_path = script_path.to_string_lossy().to_string();
+        let wd = dir.to_string_lossy().to_string();
+        let scope = format!("dm:claude-test-{}", uuid::Uuid::new_v4());
+
+        // Turn 1: fresh persistent session
+        let req1 = ClaudeSessionRequest {
+            scope: scope.clone(),
+            history_turns: vec![AcpHistoryTurn {
+                id: "m1".into(),
+                formatted: "Hello".into(),
+                is_self_assistant: false,
+            }],
+            delta_suffix: None,
+        };
+        let (tx1, mut rx1) = mpsc::channel(16);
+        stream_claude_code_with_session(
+            "Sys",
+            "Hello",
+            Some("sonnet"),
+            Some(&wd),
+            &[],
+            &settings,
+            Some(&req1),
+            &tx1,
+        )
+        .await
+        .unwrap();
+        drop(tx1);
+        let mut out1 = String::new();
+        while let Some(item) = rx1.recv().await {
+            out1.push_str(&item.unwrap());
+        }
+        assert!(out1.contains("Hello"));
+
+        let usage1 = get_scope_context_usage(&scope).await;
+        assert_eq!(usage1.active_tokens, 1500);
+        assert_eq!(usage1.source, "claude_live");
+        assert_eq!(usage1.turns, 1);
+
+        // Turn 2: cache hit -> --resume with delta prompt only
+        let req2 = ClaudeSessionRequest {
+            scope: scope.clone(),
+            history_turns: vec![
+                AcpHistoryTurn {
+                    id: "m1".into(),
+                    formatted: "Hello".into(),
+                    is_self_assistant: false,
+                },
+                AcpHistoryTurn {
+                    id: "r1".into(),
+                    formatted: "Assistant: Hi".into(),
+                    is_self_assistant: true,
+                },
+                AcpHistoryTurn {
+                    id: "m2".into(),
+                    formatted: "Follow up".into(),
+                    is_self_assistant: false,
+                },
+            ],
+            delta_suffix: None,
+        };
+        let (tx2, mut rx2) = mpsc::channel(16);
+        stream_claude_code_with_session(
+            "Sys",
+            "User: Hello\n\nAssistant: Hi\n\nUser: Follow up",
+            Some("sonnet"),
+            Some(&wd),
+            &[],
+            &settings,
+            Some(&req2),
+            &tx2,
+        )
+        .await
+        .unwrap();
+        drop(tx2);
+        let mut out2 = String::new();
+        while let Some(item) = rx2.recv().await {
+            out2.push_str(&item.unwrap());
+        }
+        assert!(out2.contains("Follow up"));
+
+        let usage2 = get_scope_context_usage(&scope).await;
+        assert_eq!(usage2.active_tokens, 2700);
+        assert_eq!(usage2.source, "claude_live");
+        assert_eq!(usage2.turns, 2);
+
+        // Turn 3: resumed call fails with zero emitted chunks -> evicts & retries fresh with full_prompt
+        std::fs::write(&fail_flag_path, "1").unwrap();
+        let req3 = ClaudeSessionRequest {
+            scope: scope.clone(),
+            history_turns: vec![
+                AcpHistoryTurn {
+                    id: "m1".into(),
+                    formatted: "Hello".into(),
+                    is_self_assistant: false,
+                },
+                AcpHistoryTurn {
+                    id: "r1".into(),
+                    formatted: "Assistant: Hi".into(),
+                    is_self_assistant: true,
+                },
+                AcpHistoryTurn {
+                    id: "m2".into(),
+                    formatted: "Follow up".into(),
+                    is_self_assistant: false,
+                },
+                AcpHistoryTurn {
+                    id: "r2".into(),
+                    formatted: "Assistant: Sure".into(),
+                    is_self_assistant: true,
+                },
+                AcpHistoryTurn {
+                    id: "m3".into(),
+                    formatted: "Third turn".into(),
+                    is_self_assistant: false,
+                },
+            ],
+            delta_suffix: None,
+        };
+        let full3 = "User: Hello\n\nUser: Follow up\n\nUser: Third turn";
+        let (tx3, mut rx3) = mpsc::channel(16);
+        stream_claude_code_with_session(
+            "Sys",
+            full3,
+            Some("sonnet"),
+            Some(&wd),
+            &[],
+            &settings,
+            Some(&req3),
+            &tx3,
+        )
+        .await
+        .unwrap();
+        drop(tx3);
+        let mut out3 = String::new();
+        while let Some(item) = rx3.recv().await {
+            out3.push_str(&item.unwrap());
+        }
+        assert!(out3.contains(full3));
+
+        let events = read_jsonl_events(&log_path);
+        assert_eq!(events.len(), 4, "turn1 + turn2 resume + turn3 failed resume + turn3 fresh retry");
+        assert_eq!(events[0]["no_persist"], false);
+        assert!(events[0]["resume"].is_null());
+        assert_eq!(events[0]["prompt"], "Hello");
+        assert!(events[1]["resume"].as_str().unwrap().starts_with("csess-"));
+        assert_eq!(events[1]["prompt"], "Follow up");
+        assert_eq!(events[2]["resume"], events[1]["resume"]);
+        assert_eq!(events[2]["prompt"], "Third turn");
+        assert!(events[3]["resume"].is_null());
+        assert_eq!(events[3]["prompt"], full3);
+
+        // Eviction clears both CLAUDE_SESSIONS and LIVE_SCOPE_USAGE
+        let evicted = evict_acp_sessions_by_scope_prefix(&scope).await;
+        assert_eq!(evicted, 1);
+        let usage_after = get_scope_context_usage(&scope).await;
+        assert_eq!(usage_after.active_tokens, 0);
+        assert_eq!(usage_after.source, "none");
+        assert_eq!(usage_after.turns, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_scope_context_usage_prefix_max_and_eviction() {
+        let prefix = format!("thread:usage-{}:", uuid::Uuid::new_v4());
+        let bot_a = format!("{prefix}bot-a");
+        let bot_b = format!("{prefix}bot-b");
+
+        let empty = get_scope_context_usage(&prefix).await;
+        assert_eq!(empty.active_tokens, 0);
+        assert_eq!(empty.source, "none");
+        assert_eq!(empty.turns, 0);
+
+        record_live_scope_usage(&bot_a, 1800, "acp_estimated", 2).await;
+        record_live_scope_usage(&bot_b, 9200, "claude_live", 4).await;
+
+        let best = get_scope_context_usage(&prefix).await;
+        assert_eq!(best.active_tokens, 9200);
+        assert_eq!(best.source, "claude_live");
+        assert_eq!(best.turns, 4);
+
+        let exact_a = get_scope_context_usage(&bot_a).await;
+        assert_eq!(exact_a.active_tokens, 1800);
+        assert_eq!(exact_a.source, "acp_estimated");
+        assert_eq!(exact_a.turns, 2);
+
+        let _ = evict_acp_sessions_by_scope_prefix(&prefix).await;
+        let cleared = get_scope_context_usage(&prefix).await;
+        assert_eq!(cleared.active_tokens, 0);
+        assert_eq!(cleared.source, "none");
+        assert_eq!(cleared.turns, 0);
     }
 }
