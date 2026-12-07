@@ -275,6 +275,7 @@ pub fn build_claude_code_args(
 ) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
+        "--no-session-persistence",
         "--output-format",
         "stream-json",
         "--verbose",
@@ -299,9 +300,14 @@ pub fn build_claude_code_args(
         args.push("Bash".to_string());
         args.push("--safe-mode".to_string());
         args.push("--strict-mcp-config".to_string());
-    } else if !system_prompt.trim().is_empty() {
-        args.push("--append-system-prompt".to_string());
-        args.push(system_prompt.to_string());
+        args.push("--effort".to_string());
+        args.push("high".to_string());
+    } else {
+        args.push("--exclude-dynamic-system-prompt-sections".to_string());
+        if !system_prompt.trim().is_empty() {
+            args.push("--append-system-prompt".to_string());
+            args.push(system_prompt.to_string());
+        }
     }
     if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
         args.push("--model".to_string());
@@ -320,6 +326,33 @@ pub fn build_claude_code_args(
         args.push(dir.to_string());
     }
     args
+}
+
+/// Extracts total input token count (`input_tokens + cache_read_input_tokens +
+/// cache_creation_input_tokens`) from a Claude Code `stream-json` `type == "result"` event.
+/// Returns `None` if the event is not a result, lacks usage data, or totals zero.
+pub fn extract_claude_result_input_tokens(v: &Value) -> Option<usize> {
+    if v.get("type").and_then(Value::as_str) != Some("result") {
+        return None;
+    }
+    let usage = v.get("usage")?.as_object()?;
+    let input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_creation = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = input
+        .saturating_add(cache_read)
+        .saturating_add(cache_creation);
+    if total == 0 {
+        None
+    } else {
+        usize::try_from(total).ok()
+    }
 }
 
 /// Maps one `stream-json` line to text for the chat stream. `streamed_partials` tracks whether
@@ -780,6 +813,8 @@ struct AcpPoolKey {
     cwd: PathBuf,
     perm_mode: String,
     skip_permissions: bool,
+    agent: String,
+    minimal_customizations: bool,
     sorted_extra_dirs: Vec<PathBuf>,
 }
 
@@ -790,6 +825,8 @@ pub struct AcpSessionKey {
     pub system_prompt_hash: String,
     pub cwd: String,
     pub perm_mode: String,
+    pub agent: String,
+    pub minimal_customizations: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1049,6 +1086,8 @@ pub fn build_acp_session_key(
         system_prompt_hash: hash_acp_text(system_prompt.trim()),
         cwd,
         perm_mode,
+        agent: settings.antigravity_agent.trim().to_string(),
+        minimal_customizations: settings.antigravity_minimal_customizations,
     }
 }
 
@@ -1145,15 +1184,30 @@ async fn release_acp_worker(pool_key: AcpPoolKey, worker: AcpWorker) {
     drop(evicted);
 }
 
-async fn spawn_acp_worker(pool_key: &AcpPoolKey) -> Result<AcpWorker, String> {
-    let mut cmd = Command::new(&pool_key.bin_path);
-    cmd.arg("acp");
+fn build_acp_spawn_args(pool_key: &AcpPoolKey) -> Vec<std::ffi::OsString> {
+    let mut args = vec![std::ffi::OsString::from("acp")];
     if pool_key.skip_permissions {
-        cmd.arg("--dangerously-skip-permissions");
+        args.push(std::ffi::OsString::from("--dangerously-skip-permissions"));
+    }
+    if !pool_key.agent.is_empty() {
+        args.push(std::ffi::OsString::from("--agent"));
+        args.push(std::ffi::OsString::from(&pool_key.agent));
+    }
+    if pool_key.minimal_customizations {
+        args.push(std::ffi::OsString::from(
+            "--include-default-customizations=false",
+        ));
     }
     for dir in &pool_key.sorted_extra_dirs {
-        cmd.arg("--add-dir").arg(dir);
+        args.push(std::ffi::OsString::from("--add-dir"));
+        args.push(dir.as_os_str().to_os_string());
     }
+    args
+}
+
+async fn spawn_acp_worker(pool_key: &AcpPoolKey) -> Result<AcpWorker, String> {
+    let mut cmd = Command::new(&pool_key.bin_path);
+    cmd.args(build_acp_spawn_args(pool_key));
     cmd.current_dir(&pool_key.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1775,6 +1829,8 @@ pub async fn stream_antigravity_acp_with_session(
         cwd,
         perm_mode,
         skip_permissions,
+        agent: settings.antigravity_agent.trim().to_string(),
+        minimal_customizations: settings.antigravity_minimal_customizations,
         sorted_extra_dirs,
     };
 
@@ -2355,21 +2411,27 @@ mod tests {
             args,
             vec![
                 "-p",
+                "--no-session-persistence",
                 "--output-format",
                 "stream-json",
                 "--verbose",
                 "--include-partial-messages",
                 "--autocompact",
                 "160000",
+                "--exclude-dynamic-system-prompt-sections",
             ]
         );
         assert!(!args.iter().any(|a| a == "--bare"));
+        assert!(!args.iter().any(|a| a == "--effort"));
 
         settings.claude_permission_mode = "acceptEdits".into();
         let args = build_claude_code_args("Be terse", Some("opus"), &["/tmp/a".into()], &settings);
         let joined = args.join(" ");
+        assert!(args.iter().any(|a| a == "--no-session-persistence"));
+        assert!(args.iter().any(|a| a == "--exclude-dynamic-system-prompt-sections"));
         assert!(joined.contains("--autocompact 160000"));
         assert!(!args.iter().any(|a| a == "--bare"));
+        assert!(!args.iter().any(|a| a == "--effort"));
         assert!(joined.contains("--append-system-prompt Be terse"));
         assert!(joined.contains("--model opus"));
         assert!(joined.contains("--permission-mode acceptEdits"));
@@ -2378,6 +2440,8 @@ mod tests {
         settings.claude_permission_mode = "bypassPermissions".into();
         settings.execution_mode = "Off".into();
         let args = build_claude_code_args("", None, &[], &settings);
+        assert!(args.iter().any(|a| a == "--no-session-persistence"));
+        assert!(args.iter().any(|a| a == "--exclude-dynamic-system-prompt-sections"));
         assert!(args.windows(2).any(|w| w == ["--autocompact", "160000"]));
         assert!(!args.iter().any(|a| a == "--bare"));
         assert!(!args.iter().any(|a| a == "--permission-mode"));
@@ -2404,12 +2468,15 @@ mod tests {
         settings.claude_minimal_mode = true;
 
         let args = build_claude_code_args("Be concise", Some("opus"), &[], &settings);
+        assert!(args.iter().any(|a| a == "--no-session-persistence"));
         assert!(args.iter().any(|a| a == "--system-prompt"));
         assert!(!args.iter().any(|a| a == "--append-system-prompt"));
+        assert!(!args.iter().any(|a| a == "--exclude-dynamic-system-prompt-sections"));
         assert!(!args.iter().any(|a| a == "--bare"));
         assert!(args.windows(2).any(|w| w == ["--tools", "Bash"]));
         assert!(args.iter().any(|a| a == "--safe-mode"));
         assert!(args.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(args.windows(2).any(|w| w == ["--effort", "high"]));
 
         let prompt_idx = args.iter().position(|a| a == "--system-prompt").unwrap();
         let prompt_val = &args[prompt_idx + 1];
@@ -2424,11 +2491,14 @@ mod tests {
 
         for model in [Some("sonnet"), Some("haiku"), None] {
             let args = build_claude_code_args("Be terse", model, &[], &settings);
+            assert!(args.iter().any(|a| a == "--no-session-persistence"));
+            assert!(args.iter().any(|a| a == "--exclude-dynamic-system-prompt-sections"));
             assert!(args.windows(2).any(|w| w == ["--append-system-prompt", "Be terse"]));
             assert!(!args.iter().any(|a| a == "--system-prompt"));
             assert!(!args.iter().any(|a| a == "--tools"));
             assert!(!args.iter().any(|a| a == "--safe-mode"));
             assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
+            assert!(!args.iter().any(|a| a == "--effort"));
             assert!(!args.iter().any(|a| a == "--bare"));
         }
     }
@@ -2439,12 +2509,56 @@ mod tests {
         settings.claude_minimal_mode = false;
 
         let args = build_claude_code_args("Be terse", Some("opus"), &[], &settings);
+        assert!(args.iter().any(|a| a == "--no-session-persistence"));
+        assert!(args.iter().any(|a| a == "--exclude-dynamic-system-prompt-sections"));
         assert!(args.windows(2).any(|w| w == ["--append-system-prompt", "Be terse"]));
         assert!(!args.iter().any(|a| a == "--system-prompt"));
         assert!(!args.iter().any(|a| a == "--tools"));
         assert!(!args.iter().any(|a| a == "--safe-mode"));
         assert!(!args.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(!args.iter().any(|a| a == "--effort"));
         assert!(!args.iter().any(|a| a == "--bare"));
+    }
+
+    #[test]
+    fn test_extract_claude_result_input_tokens() {
+        let full = json!({
+            "type": "result",
+            "usage": {
+                "input_tokens": 120,
+                "cache_read_input_tokens": 4500,
+                "cache_creation_input_tokens": 380,
+                "output_tokens": 99
+            }
+        });
+        assert_eq!(extract_claude_result_input_tokens(&full), Some(5000));
+
+        let partial = json!({
+            "type": "result",
+            "usage": {
+                "cache_read_input_tokens": 250
+            }
+        });
+        assert_eq!(extract_claude_result_input_tokens(&partial), Some(250));
+
+        let zero = json!({
+            "type": "result",
+            "usage": {
+                "input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0
+            }
+        });
+        assert_eq!(extract_claude_result_input_tokens(&zero), None);
+
+        let no_usage = json!({ "type": "result", "result": "ok" });
+        assert_eq!(extract_claude_result_input_tokens(&no_usage), None);
+
+        let non_result = json!({
+            "type": "assistant",
+            "usage": { "input_tokens": 500 }
+        });
+        assert_eq!(extract_claude_result_input_tokens(&non_result), None);
     }
 
     #[test]
@@ -3619,6 +3733,8 @@ for raw in sys.stdin:
                 system_prompt_hash: "h".into(),
                 cwd: "/tmp".into(),
                 perm_mode: "default".into(),
+                agent: String::new(),
+                minimal_customizations: false,
             },
             history_turns: vec![
                 first_turn,
@@ -3747,5 +3863,82 @@ for raw in sys.stdin:
 
         evict_pool_for_bin(&script_path).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_acp_agent_and_minimal_customizations_args_and_key_isolation() {
+        let base_pool = AcpPoolKey {
+            bin_path: PathBuf::from("agy"),
+            cwd: PathBuf::from("/tmp"),
+            perm_mode: "default".into(),
+            skip_permissions: false,
+            agent: String::new(),
+            minimal_customizations: false,
+            sorted_extra_dirs: vec![],
+        };
+        let base_args: Vec<String> = build_acp_spawn_args(&base_pool)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(base_args, vec!["acp"]);
+
+        let agent_pool = AcpPoolKey {
+            agent: "lean-coder".into(),
+            ..base_pool.clone()
+        };
+        let agent_args: Vec<String> = build_acp_spawn_args(&agent_pool)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(agent_args, vec!["acp", "--agent", "lean-coder"]);
+        assert_ne!(base_pool, agent_pool);
+
+        let minimal_pool = AcpPoolKey {
+            minimal_customizations: true,
+            ..base_pool.clone()
+        };
+        let minimal_args: Vec<String> = build_acp_spawn_args(&minimal_pool)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            minimal_args,
+            vec!["acp", "--include-default-customizations=false"]
+        );
+        assert_ne!(base_pool, minimal_pool);
+        assert_ne!(agent_pool, minimal_pool);
+
+        let both_pool = AcpPoolKey {
+            agent: "lean-coder".into(),
+            minimal_customizations: true,
+            ..base_pool.clone()
+        };
+        let both_args: Vec<String> = build_acp_spawn_args(&both_pool)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            both_args,
+            vec![
+                "acp",
+                "--agent",
+                "lean-coder",
+                "--include-default-customizations=false",
+            ]
+        );
+
+        // Session keys must also isolate when agent or minimal_customizations change.
+        let mut s_default = AppSettings::default();
+        let k_default = build_acp_session_key("dm:bot-1", Some("pro"), "Sys", Some("/tmp"), &s_default);
+
+        s_default.antigravity_agent = "  lean-coder  ".into();
+        let k_agent = build_acp_session_key("dm:bot-1", Some("pro"), "Sys", Some("/tmp"), &s_default);
+        assert_ne!(k_default, k_agent);
+        assert_eq!(k_agent.agent, "lean-coder");
+
+        s_default.antigravity_minimal_customizations = true;
+        let k_both = build_acp_session_key("dm:bot-1", Some("pro"), "Sys", Some("/tmp"), &s_default);
+        assert_ne!(k_agent, k_both);
+        assert!(k_both.minimal_customizations);
     }
 }

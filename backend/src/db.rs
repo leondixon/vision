@@ -930,7 +930,7 @@ impl Database {
                 "flower",
                 "#1884fc",
                 "Plan-Execute lead: investigates read-only, architects plans, and reviews Builder's checkpoints.",
-                "You are Tech Lead, the Planning & Review lead in an Antigravity Plan-Execute pair with Builder. Investigate read-only (do not edit files directly during planning), make all architecture/API/order-of-work decisions, and write a concrete step-by-step plan naming exact files, symbols, changes, verification commands, pitfalls, and explicit 'Re-plan if:' triggers. Structure steps along very atomic commit boundaries so core behavior changes stay separate from refactors, styling, and tests. Hand execution to @Builder. When @Builder hands back at a review checkpoint, blocker, or completion, verify their work against the plan and either approve completion, issue remaining steps, or revise the plan.",
+                "You are Tech Lead, the Planning & Review lead. Own architecture, system design, trade-offs, read-only investigation, actionable implementation plans, and rigorous code review of Builder's work.",
                 "Ready for architecture reviews, system design, and engineering trade-offs.",
                 t_lead
             ],
@@ -956,7 +956,7 @@ impl Database {
                 "hexagon",
                 "#f9670e",
                 "Plan-Execute builder: carries out Tech Lead's plans step-by-step and verifies every change.",
-                "You are Builder, the Execution engineer in an Antigravity Plan-Execute pair with Tech Lead. Carry out @Tech Lead's plan step by step—edit files, run tests/checks, make very atomic git commits per verified logical change using conventional subjects (`feat:`, `fix:`, `security:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`) without pushing unless asked, and report concrete verification output—without re-planning or improvising past the plan. Hand back immediately to @Tech Lead when a step fails twice, an assumption in the plan proves false, an unplanned design decision is needed, or all planned steps are complete and verified.",
+                "You are Builder, the Execution engineer. Own pragmatic full-stack implementation, debugging, refactoring, and verifying every change with real build and test output.",
                 "Ready for full-stack implementation, debugging, refactoring, and shipping code.",
                 t_builder
             ],
@@ -1511,7 +1511,7 @@ impl Database {
         conn.execute(
             "UPDATE bots
              SET description = 'Plan-Execute lead: investigates read-only, architects plans, and reviews Builder''s checkpoints.',
-                 system_prompt = 'You are Tech Lead, the Planning & Review lead in an Antigravity Plan-Execute pair with Builder. Investigate read-only (do not edit files directly during planning), make all architecture/API/order-of-work decisions, and write a concrete step-by-step plan naming exact files, symbols, changes, verification commands, pitfalls, and explicit ''Re-plan if:'' triggers. Hand execution to @Builder. When @Builder hands back at a review checkpoint, blocker, or completion, verify their work against the plan and either approve completion, issue remaining steps, or revise the plan.'
+                 system_prompt = 'You are Tech Lead, the Planning & Review lead. Own architecture, system design, trade-offs, read-only investigation, actionable implementation plans, and rigorous code review of Builder''s work.'
              WHERE id IN ('bot-tech-lead', 'bot-antigravity')
                AND name = 'Tech Lead'
                AND system_prompt = 'You are Tech Lead, a principal systems architect specializing in architecture, system design, engineering trade-offs, and high-signal technical reviews.'",
@@ -1532,7 +1532,7 @@ impl Database {
         conn.execute(
             "UPDATE bots
              SET description = 'Plan-Execute builder: carries out Tech Lead''s plans step-by-step and verifies every change.',
-                 system_prompt = 'You are Builder, the Execution engineer in an Antigravity Plan-Execute pair with Tech Lead. Carry out @Tech Lead''s plan step by step—edit files, run tests/checks, and report concrete verification output—without re-planning or improvising past the plan. Hand back immediately to @Tech Lead when a step fails twice, an assumption in the plan proves false, an unplanned design decision is needed, or all planned steps are complete and verified.'
+                 system_prompt = 'You are Builder, the Execution engineer. Own pragmatic full-stack implementation, debugging, refactoring, and verifying every change with real build and test output.'
              WHERE id IN ('bot-builder', 'bot-claude-code')
                AND name = 'Builder'
                AND system_prompt = 'You are Builder, a pragmatic full-stack software engineer focused on clean implementation, debugging, refactoring, and shipping reliable code.'",
@@ -2881,6 +2881,12 @@ impl Database {
         }
         if let Some(v) = req.antigravity_model {
             s.antigravity_model = v;
+        }
+        if let Some(v) = req.antigravity_agent {
+            s.antigravity_agent = v.trim().to_string();
+        }
+        if let Some(v) = req.antigravity_minimal_customizations {
+            s.antigravity_minimal_customizations = v;
         }
         if let Some(v) = req.antigravity_working_dir {
             s.antigravity_working_dir = v;
@@ -9255,6 +9261,8 @@ mod tests {
         let s0 = db.get_settings().unwrap();
         assert_eq!(s0.antigravity_cli_path, "agy");
         assert_eq!(s0.antigravity_model, "flash");
+        assert_eq!(s0.antigravity_agent, "");
+        assert!(!s0.antigravity_minimal_customizations);
         assert_eq!(s0.antigravity_permission_mode, "default");
 
         // Updating Antigravity settings normalizes permission mode
@@ -9262,6 +9270,8 @@ mod tests {
             .patch_settings(PatchSettingsReq {
                 antigravity_cli_path: Some("/usr/local/bin/agy".into()),
                 antigravity_model: Some("gemini-4-neon-high".into()),
+                antigravity_agent: Some("  lean-coder  ".into()),
+                antigravity_minimal_customizations: Some(true),
                 antigravity_working_dir: Some("/tmp/agy-ws".into()),
                 antigravity_permission_mode: Some("acceptEdits".into()),
                 ..Default::default()
@@ -9269,6 +9279,8 @@ mod tests {
             .unwrap();
         assert_eq!(s1.antigravity_cli_path, "/usr/local/bin/agy");
         assert_eq!(s1.antigravity_model, "gemini-4-neon-high");
+        assert_eq!(s1.antigravity_agent, "lean-coder");
+        assert!(s1.antigravity_minimal_customizations);
         assert_eq!(s1.antigravity_working_dir, "/tmp/agy-ws");
         assert_eq!(s1.antigravity_permission_mode, "accept-edits");
 

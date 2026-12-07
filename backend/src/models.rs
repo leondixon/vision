@@ -437,6 +437,10 @@ pub struct AppSettings {
     #[serde(default = "default_antigravity_model")]
     pub antigravity_model: String, // "flash" | "pro" | "flash_lite" | live ACP model ID
     #[serde(default)]
+    pub antigravity_agent: String,
+    #[serde(default)]
+    pub antigravity_minimal_customizations: bool,
+    #[serde(default)]
     pub antigravity_working_dir: String,
     #[serde(default = "default_antigravity_permission_mode")]
     pub antigravity_permission_mode: String, // "default" | "accept-edits" | "auto" | "plan" | "bypass"
@@ -493,6 +497,8 @@ impl Default for AppSettings {
             messages_sent: 0,
             antigravity_cli_path: default_antigravity_cli_path(),
             antigravity_model: default_antigravity_model(),
+            antigravity_agent: String::new(),
+            antigravity_minimal_customizations: false,
             antigravity_working_dir: String::new(),
             antigravity_permission_mode: default_antigravity_permission_mode(),
             claude_cli_path: String::new(),
@@ -532,6 +538,8 @@ pub struct PatchSettingsReq {
     pub send_texts: Option<bool>,
     pub antigravity_cli_path: Option<String>,
     pub antigravity_model: Option<String>,
+    pub antigravity_agent: Option<String>,
+    pub antigravity_minimal_customizations: Option<bool>,
     pub antigravity_working_dir: Option<String>,
     pub antigravity_permission_mode: Option<String>,
     pub claude_cli_path: Option<String>,
