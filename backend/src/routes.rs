@@ -116,6 +116,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/threads/{id}/workflow/draft-spec", post(draft_thread_spec_stream))
         .route("/api/threads/{id}/workflow/approve-spec", post(approve_thread_spec_stream))
         .route(
+            "/api/threads/{id}/workflow/start-implementing",
+            post(start_implementing_stream),
+        )
+        .route(
             "/api/threads/{id}/workflow/request-changes",
             post(request_spec_changes_stream),
         )
@@ -2429,6 +2433,143 @@ async fn approve_thread_spec_stream(
     let (run_rx, mut initial_events) = state
         .runs
         .start_thread_run(&id, approved_msg, vec![], false, target_ids)
+        .await
+        .map_err(|(status, msg)| err_resp(status, msg))?;
+
+    let latest_thread = state.db.get_thread(&id).ok().flatten().unwrap_or(updated_thread);
+    for p in added_participants {
+        initial_events.push(ThreadStreamEvent::ParticipantAdded {
+            participant: p,
+            thread: latest_thread.clone(),
+        });
+    }
+    initial_events.push(ThreadStreamEvent::WorkflowUpdated {
+        thread: latest_thread,
+    });
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+    forward_thread_events_to_sse(tx, initial_events, run_rx);
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
+async fn start_implementing_stream(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<ApproveSpecReq>>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let thread = state
+        .db
+        .get_thread(&id)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
+    let settings = state
+        .db
+        .get_settings()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let now = Utc::now().to_rfc3339();
+    let mut wf = thread.workflow.clone().ok_or_else(|| {
+        err_resp(
+            StatusCode::BAD_REQUEST,
+            "Thread does not have a workflow to start implementing.".into(),
+        )
+    })?;
+    if wf.stage == "implementing" || wf.stage == "done" {
+        return Err(err_resp(
+            StatusCode::CONFLICT,
+            format!(
+                "Cannot start implementing from workflow stage '{}'.",
+                wf.stage
+            ),
+        ));
+    }
+
+    wf.stage = "implementing".to_string();
+    if !wf.tasks.is_empty() {
+        let all_bots = state.db.list_bots().unwrap_or_default();
+        let lead_ids = technical_lead_target_for_thread(&state.db, &thread);
+        if let Some(lead_bot) = lead_ids
+            .first()
+            .and_then(|tid| all_bots.iter().find(|b| &b.id == tid))
+            .or_else(|| all_bots.first())
+        {
+            orchestrator::advance_workflow_tasks_for_turn(
+                &mut wf.tasks,
+                lead_bot,
+                "implementing",
+                "start",
+            );
+        }
+    }
+    wf.updated_at = now;
+
+    let (updated_thread, added_participants) = if req.apply_recommended_team.unwrap_or(true) {
+        apply_recommended_participants(&state.db, &thread, &mut wf)
+    } else {
+        let updated = state
+            .db
+            .update_thread_workflow(&id, Some(&wf))
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .unwrap_or(thread);
+        (updated, Vec::new())
+    };
+
+    // Evict prior ACP sessions so implementation begins in a fresh context seeded with
+    // Clankers' structured goal and settled ThreadDecisions.
+    let _ = integrations::evict_acp_sessions_by_scope_prefix(&format!("thread:{id}:")).await;
+
+    let settled_decisions_count = state
+        .db
+        .list_thread_decisions(&id, None)
+        .unwrap_or_default()
+        .iter()
+        .filter(|d| d.status == "resolved")
+        .count();
+
+    let trigger_content = if settled_decisions_count > 0 {
+        let noun = if settled_decisions_count == 1 {
+            "decision"
+        } else {
+            "decisions"
+        };
+        format!(
+            "Start implementing directly using the {settled_decisions_count} settled {noun} (no formal spec required) — proceed with autonomous implementation and report blockers as Action Cards if needed."
+        )
+    } else {
+        "Start implementing directly (no formal spec required) — proceed with autonomous implementation and report blockers as Action Cards if needed.".to_string()
+    };
+
+    let trigger_msg = state
+        .db
+        .insert_thread_message(
+            &id,
+            "user",
+            None,
+            &settings.user_name,
+            None,
+            None,
+            None,
+            &trigger_content,
+            None,
+            vec![],
+            vec![],
+            Some(json!({
+                "kind": "implementation_started",
+                "goal": wf.goal,
+                "settled_decisions_count": settled_decisions_count,
+                "skipped_spec_review": true,
+                "recommended_team_name": wf.recommended_team_name,
+                "recommended_bot_names": wf.recommended_bot_names,
+            })),
+            false,
+        )
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let target_ids = technical_lead_target_for_thread(&state.db, &updated_thread);
+    let (run_rx, mut initial_events) = state
+        .runs
+        .start_thread_run(&id, trigger_msg, vec![], false, target_ids)
         .await
         .map_err(|(status, msg)| err_resp(status, msg))?;
 
@@ -6518,5 +6659,133 @@ mod tests {
         let thread_json: serde_json::Value = serde_json::from_slice(&thread_body).unwrap();
         assert_eq!(thread_json["ok"], json!(true));
         assert!(thread_json["evicted_sessions"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn test_start_implementing_bypasses_spec_review_and_enforces_stage_guards() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            runs: RunManager::new(db.clone()),
+            db: db.clone(),
+        };
+        let thread = db
+            .create_thread(CreateThreadReq {
+                title: "Skip Spec Review Test".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec!["bot-tech-lead".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        // 1. No workflow -> 400 Bad Request
+        let no_wf_err = start_implementing_stream(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            None,
+        )
+        .await
+        .err()
+        .expect("start-implementing without workflow should fail");
+        assert_eq!(no_wf_err.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Grilling -> Implementing (bypasses spec_review)
+        let _ = update_thread_workflow(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Json(UpdateThreadWorkflowReq {
+                stage: Some("grilling".into()),
+                goal: Some("Ship feature without formal spec".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let dec = db
+            .create_decision(
+                &thread.id,
+                CreateDecisionReq {
+                    title: "Auth Strategy".into(),
+                    summary: "Use session cookies".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let _ = db
+            .update_decision(
+                &dec.id,
+                UpdateDecisionReq {
+                    status: Some("resolved".into()),
+                    resolution: Some("Use HTTP-only session cookies".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let started = start_implementing_stream(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Some(Json(ApproveSpecReq {
+                spec_markdown: None,
+                apply_recommended_team: Some(false),
+            })),
+        )
+        .await;
+        assert!(started.is_ok(), "start-implementing from grilling should succeed");
+
+        let updated = db.get_thread(&thread.id).unwrap().unwrap();
+        let wf = updated.workflow.expect("workflow should exist");
+        assert_eq!(wf.stage, "implementing");
+        let msgs = db.list_thread_messages(&thread.id).unwrap();
+        let trigger = msgs
+            .iter()
+            .find(|m| {
+                m.metadata
+                    .as_ref()
+                    .and_then(|meta| meta.get("kind"))
+                    .and_then(|k| k.as_str())
+                    == Some("implementation_started")
+            })
+            .expect("implementation_started trigger message should be inserted");
+        assert!(trigger.content.contains("1 settled decision"));
+        assert!(trigger.content.contains("no formal spec required"));
+
+        // 3. Already implementing -> 409 Conflict
+        let already_impl_err = start_implementing_stream(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            None,
+        )
+        .await
+        .err()
+        .expect("start-implementing from implementing should fail");
+        assert_eq!(already_impl_err.status(), StatusCode::CONFLICT);
+
+        // 4. Done stage -> 409 Conflict
+        let _ = update_thread_workflow(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Json(UpdateThreadWorkflowReq {
+                stage: Some("done".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let done_err = start_implementing_stream(
+            State(state),
+            Path(thread.id.clone()),
+            None,
+        )
+        .await
+        .err()
+        .expect("start-implementing from done should fail");
+        assert_eq!(done_err.status(), StatusCode::CONFLICT);
     }
 }
