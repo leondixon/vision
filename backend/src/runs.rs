@@ -5735,4 +5735,206 @@ Handing off to @Builder."#;
             "expected WorkflowUpdated SSE with expanded logical steps"
         );
     }
+
+    #[test]
+    fn test_goal_assessment_marks_team_applied_when_recommended_bots_pre_assigned() {
+        let db = Database::open_in_memory().unwrap();
+        let rm = RunManager::new(db.clone());
+        let all_bots = db.list_bots().unwrap();
+        let chief = all_bots
+            .iter()
+            .find(|b| b.id == "bot-chief-of-staff")
+            .unwrap()
+            .clone();
+
+        let mut thread = db
+            .create_thread(CreateThreadReq {
+                title: "Build fleeting thread creation flow".into(),
+                slug: None,
+                topic: Some("Build fleeting thread creation flow".into()),
+                participant_ids: vec![
+                    chief.id.clone(),
+                    "bot-tech-lead".into(),
+                    "bot-builder".into(),
+                ],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        let (tx, _rx) = broadcast::channel(32);
+        let (stop_tx, _) = watch::channel(StopSignal::Running);
+        let handle = Arc::new(ActiveRunHandle {
+            run_id: "run-preassigned-team".into(),
+            scope_type: "thread".into(),
+            scope_id: thread.id.clone(),
+            trigger_message_id: None,
+            created_at: Utc::now().to_rfc3339(),
+            tx,
+            stop_tx,
+            snapshot: Arc::new(RwLock::new(LiveRunSnapshot {
+                working_bots: vec![],
+                thinking_bot: None,
+                streaming_text: String::new(),
+                active_bot_id: None,
+                active_bot_name: None,
+                active_activity: None,
+                attempt_count: 1,
+                updated_at: Utc::now().to_rfc3339(),
+            })),
+        });
+        let mut state = ThreadRunState {
+            thread_id: thread.id.clone(),
+            user_msg_id: "u-preassigned".into(),
+            is_main_thread: true,
+            pending_responders: VecDeque::new(),
+            active_responder_bot_id: None,
+            active_responder_bot_ids: vec![],
+            handoff_queue: VecDeque::new(),
+            active_handoff: None,
+            active_handoffs: vec![],
+            reply_counts: HashMap::new(),
+            queued_bot_ids: HashSet::new(),
+            turn_transcript: vec![],
+            resume_note: None,
+            run_started_at: String::new(),
+        };
+        let root_id = thread.id.clone();
+
+        let intake_reply = r#"Let's align on one quick product choice before building.
+```goal-assessment
+{
+  "thread_title": "Fleeting Thread Creation Flow",
+  "goal": "Replace modal thread creation with a fleeting in-pane composer",
+  "difficulty": "moderate",
+  "risk": "low",
+  "needs_grill": true,
+  "recommended_agents": ["Tech Lead", "Builder"]
+}
+```"#;
+        rm.process_main_thread_responder_output(
+            &handle,
+            &mut thread,
+            &all_bots,
+            &root_id,
+            &mut state,
+            &chief,
+            intake_reply,
+            &[],
+        );
+
+        let wf = thread.workflow.as_ref().expect("workflow should exist");
+        assert!(
+            wf.team_applied,
+            "team_applied should be true when all recommended bots are already participants"
+        );
+        assert_eq!(thread.title, "Fleeting Thread Creation Flow");
+        assert_eq!(thread.slug, "fleeting-thread-creation-flow");
+    }
+
+    #[test]
+    fn test_goal_assessment_leaves_team_unapplied_when_recommended_bots_missing() {
+        let db = Database::open_in_memory().unwrap();
+        let rm = RunManager::new(db.clone());
+        let all_bots = db.list_bots().unwrap();
+        let chief = all_bots
+            .iter()
+            .find(|b| b.id == "bot-chief-of-staff")
+            .unwrap()
+            .clone();
+
+        let mut thread = db
+            .create_thread(CreateThreadReq {
+                title: "Build fleeting thread creation flow".into(),
+                slug: None,
+                topic: Some("Build fleeting thread creation flow".into()),
+                participant_ids: vec![chief.id.clone()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        let (tx, _rx) = broadcast::channel(32);
+        let (stop_tx, _) = watch::channel(StopSignal::Running);
+        let handle = Arc::new(ActiveRunHandle {
+            run_id: "run-auto-team".into(),
+            scope_type: "thread".into(),
+            scope_id: thread.id.clone(),
+            trigger_message_id: None,
+            created_at: Utc::now().to_rfc3339(),
+            tx,
+            stop_tx,
+            snapshot: Arc::new(RwLock::new(LiveRunSnapshot {
+                working_bots: vec![],
+                thinking_bot: None,
+                streaming_text: String::new(),
+                active_bot_id: None,
+                active_bot_name: None,
+                active_activity: None,
+                attempt_count: 1,
+                updated_at: Utc::now().to_rfc3339(),
+            })),
+        });
+        let mut state = ThreadRunState {
+            thread_id: thread.id.clone(),
+            user_msg_id: "u-auto".into(),
+            is_main_thread: true,
+            pending_responders: VecDeque::new(),
+            active_responder_bot_id: None,
+            active_responder_bot_ids: vec![],
+            handoff_queue: VecDeque::new(),
+            active_handoff: None,
+            active_handoffs: vec![],
+            reply_counts: HashMap::new(),
+            queued_bot_ids: HashSet::new(),
+            turn_transcript: vec![],
+            resume_note: None,
+            run_started_at: String::new(),
+        };
+        let root_id = thread.id.clone();
+
+        let intake_reply = r#"Let's align on one quick product choice before building.
+```goal-assessment
+{
+  "thread_title": "Fleeting Thread Creation Flow",
+  "goal": "Replace modal thread creation with a fleeting in-pane composer",
+  "difficulty": "moderate",
+  "risk": "low",
+  "needs_grill": true,
+  "recommended_agents": ["Tech Lead", "Builder"]
+}
+```"#;
+        rm.process_main_thread_responder_output(
+            &handle,
+            &mut thread,
+            &all_bots,
+            &root_id,
+            &mut state,
+            &chief,
+            intake_reply,
+            &[],
+        );
+
+        let wf = thread.workflow.as_ref().expect("workflow should exist");
+        assert!(
+            !wf.team_applied,
+            "team_applied should remain false in Auto mode when recommended bots are not yet participants"
+        );
+        assert_eq!(thread.title, "Fleeting Thread Creation Flow");
+        assert_eq!(thread.slug, "fleeting-thread-creation-flow");
+    }
 }
