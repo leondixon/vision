@@ -13,7 +13,6 @@
     type PersonaPresetId
   } from '../models';
   import { store, type CreateBotExtras } from '../stores/app.svelte';
-  import { REX_EFFORT_LEVELS } from '../types';
 
   const MODAL_PRESETS = PERSONA_PRESETS.filter((p) =>
     ['custom', 'tech_lead', 'builder', 'qa_reviewer', 'researcher'].includes(p.id)
@@ -27,12 +26,8 @@
   let description = $state('');
   let systemPrompt = $state('');
   let isPrivate = $state(true);
-  let provider = $state<'antigravity' | 'claude_code' | 'rex'>('rex');
+  let provider = $state<'antigravity' | 'claude_code'>('antigravity');
   let claudeModel = $state('');
-  let rexCommand = $state('claude');
-  let rexModel = $state('');
-  let rexEffort = $state('');
-  let customRexCommandMode = $state(false);
   let model = $state('');
   let customModelMode = $state(false);
   let workingDir = $state('');
@@ -68,23 +63,8 @@
     getDefaultAntigravityModelLabel(store.settings, store.providerModels)
   );
   const modelPlaceholder = 'Enter Antigravity ACP model ID';
-  const isRexProvider = $derived(provider === 'rex');
   const isClaudeProvider = $derived(provider === 'claude_code');
   const claudeModels = $derived(store.providerModels?.claude_code?.models ?? []);
-  const rexCommandIsPreset = $derived(
-    rexCommand.trim() === 'claude' ||
-      rexCommand.trim() === 'agy' ||
-      rexCommand.trim() === 'zsh'
-  );
-  const rexUsesClaude = $derived(
-    rexCommand.trim() === '' || rexCommand.trim().toLowerCase() === 'claude'
-  );
-  const showCustomRexCommandInput = $derived(
-    customRexCommandMode || (rexCommand.trim().length > 0 && !rexCommandIsPreset)
-  );
-  const rexCommandSelectValue = $derived(
-    showCustomRexCommandInput ? '__custom__' : rexCommandIsPreset ? rexCommand.trim() : 'claude'
-  );
 
   function closeModal() {
     if (creating) return;
@@ -120,15 +100,6 @@
     }
   }
 
-  function handleRexCommandSelectChange(val: string) {
-    if (val === '__custom__') {
-      customRexCommandMode = true;
-    } else {
-      customRexCommandMode = false;
-      rexCommand = val;
-    }
-  }
-
   async function handleCreate() {
     if (!canCreate) return;
     creating = true;
@@ -136,7 +107,6 @@
     errorMsg = null;
     try {
       const trimmedModel = model.trim() || null;
-      const trimmedRexCmd = rexCommand.trim() || 'claude';
       const extras: CreateBotExtras & { is_private?: boolean } = {
         role,
         description: description.trim() || undefined,
@@ -144,9 +114,6 @@
         provider,
         model: isClaudeProvider ? claudeModel.trim() || null : null,
         antigravity_model: provider === 'antigravity' ? trimmedModel : null,
-        rex_command: isRexProvider ? trimmedRexCmd : null,
-        rex_model: isRexProvider && rexUsesClaude ? rexModel.trim() || null : null,
-        rex_effort: isRexProvider && rexUsesClaude ? rexEffort || null : null,
         working_dir: workingDir.trim() || null,
         is_private: isPrivate
       };
@@ -316,23 +283,19 @@
         <div class="section-head-row">
           <span class="section-title">Runtime &amp; Model</span>
           <div style="display:flex;align-items:center;gap:6px;">
-            {#if isRexProvider}
-              <span class="model-badge kind-rex">Rex · {rexCommand.trim() || 'claude'}</span>
-            {:else}
-              {#if assignedBadge}
-                <span class="model-badge kind-{assignedBadge.kind}">{assignedBadge.label}</span>
-              {/if}
-              <button
-                type="button"
-                class="close-btn"
-                title="Refresh live models"
-                aria-label="Refresh live models"
-                disabled={store.loadingProviderModels}
-                onclick={() => store.loadProviderModels(true)}
-              >
-                <RefreshCw size={13} />
-              </button>
+            {#if assignedBadge}
+              <span class="model-badge kind-{assignedBadge.kind}">{assignedBadge.label}</span>
             {/if}
+            <button
+              type="button"
+              class="close-btn"
+              title="Refresh live models"
+              aria-label="Refresh live models"
+              disabled={store.loadingProviderModels}
+              onclick={() => store.loadProviderModels(true)}
+            >
+              <RefreshCw size={13} />
+            </button>
           </div>
         </div>
 
@@ -341,7 +304,6 @@
           <select id="create-bot-provider" class="engine-sel" bind:value={provider}>
             <option value="antigravity">Antigravity ACP</option>
             <option value="claude_code">Claude Code (subscription)</option>
-            <option value="rex">Superlogical Rex (Terminal)</option>
           </select>
         </label>
 
@@ -357,56 +319,6 @@
               {/each}
             </select>
           </label>
-        {:else if isRexProvider}
-          <label class="engine-field" for="create-bot-rex-cli">
-            <span class="engine-lbl">Agent CLI</span>
-            <select
-              id="create-bot-rex-cli"
-              class="engine-sel"
-              value={rexCommandSelectValue}
-              onchange={(e) => handleRexCommandSelectChange(e.currentTarget.value)}
-            >
-              <option value="claude">Claude Code (claude)</option>
-              <option value="agy">Antigravity CLI (agy)</option>
-              <option value="zsh">Shell (zsh)</option>
-              <option value="__custom__">Custom command...</option>
-            </select>
-          </label>
-
-          {#if showCustomRexCommandInput}
-            <label class="engine-field" for="create-bot-rex-custom-cli">
-              <span class="engine-lbl">Custom command</span>
-              <input
-                id="create-bot-rex-custom-cli"
-                class="engine-in selectable"
-                bind:value={rexCommand}
-                placeholder="Enter CLI command (e.g. codex, aider)"
-              />
-            </label>
-          {/if}
-
-          {#if isRexProvider && rexUsesClaude}
-            <label class="engine-field" for="create-bot-rex-model">
-              <span class="engine-lbl">Model (Claude Code)</span>
-              <select id="create-bot-rex-model" class="engine-sel" bind:value={rexModel}>
-                <option value="">
-                  {store.settings.claude_model ? `Default (${store.settings.claude_model})` : 'Claude Code default'}
-                </option>
-                {#each claudeModels as m (m.id)}
-                  <option value={m.id}>{m.name}</option>
-                {/each}
-              </select>
-            </label>
-            <label class="engine-field" for="create-bot-rex-effort">
-              <span class="engine-lbl">Effort</span>
-              <select id="create-bot-rex-effort" class="engine-sel" bind:value={rexEffort}>
-                <option value="">Claude Code default</option>
-                {#each REX_EFFORT_LEVELS as level (level)}
-                  <option value={level}>{level}</option>
-                {/each}
-              </select>
-            </label>
-          {/if}
         {:else}
           <label class="engine-field">
             <span class="engine-lbl">Model (Antigravity ACP)</span>
@@ -721,11 +633,6 @@
   .model-badge.kind-agy {
     background: rgba(24, 132, 252, 0.16);
     color: #60a5fa;
-  }
-
-  .model-badge.kind-rex {
-    background: rgba(16, 185, 129, 0.16);
-    color: #34d399;
   }
 
   .two-col {

@@ -853,15 +853,9 @@ async fn stream_thread_reply_collect(
         resume_note,
     );
     let _ = root_thread_id;
-    let mut thread_for_turn = thread.clone();
-    if llm::is_rex_bot(responder) {
-        let session_label = crate::rex::thread_session_label(thread);
-        let _ = db.set_thread_rex_session_label(&thread.id, &session_label);
-        thread_for_turn.rex_session_label = Some(session_label);
-    }
     let mut llm_rx = llm::stream_thread_reply(
         responder.clone(),
-        thread_for_turn,
+        thread.clone(),
         history,
         skills,
         settings.clone(),
@@ -4677,9 +4671,6 @@ mod tests {
             working_dir: None,
             antigravity_model: None,
             computer_target: "local".into(),
-            rex_command: None,
-            rex_model: None,
-            rex_effort: None,
         };
 
         let all_bots = vec![
@@ -4789,9 +4780,6 @@ mod tests {
             working_dir: None,
             antigravity_model: None,
             computer_target: "local".into(),
-            rex_command: None,
-            rex_model: None,
-            rex_effort: None,
         };
 
         let chief = make_bot("bot-chief-of-staff", "Chief of Staff", "chief_of_staff");

@@ -385,9 +385,6 @@ for raw in sys.stdin:
                 model: None,
                 working_dir: None,
                 antigravity_model: None,
-                rex_command: None,
-                rex_model: None,
-                rex_effort: None,
             })
             .unwrap();
         let routine = db

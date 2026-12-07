@@ -50,9 +50,6 @@
   let antigravityTestResult = $state<{ ok: boolean; message: string } | null>(null);
   let testingClaude = $state(false);
   let claudeTestResult = $state<{ ok: boolean; message: string } | null>(null);
-  let testingRex = $state(false);
-  let installingRexSkill = $state(false);
-  let rexActionResult = $state<{ ok: boolean; message: string } | null>(null);
   let revealGeminiKey = $state(false);
 
   // Cloud / Remote Computer settings state
@@ -165,8 +162,6 @@
       }
     } else if (tab === 'bots') {
       store.loadHiddenBots();
-    } else if (tab === 'models') {
-      void store.loadRexStatus();
     } else if (tab === 'permissions') {
       store.loadMacStatus();
       if (!loadedDevice) {
@@ -389,98 +384,14 @@
   const antigravityCheck = $derived(store.integrationStatus?.antigravity ?? null);
   const claudeCheck = $derived(store.integrationStatus?.claude_code ?? null);
   const claudeModels = $derived(store.providerModels?.claude_code?.models ?? []);
-  const rexStatus = $derived(store.rexStatus);
-  const rexConnected = $derived(Boolean(rexStatus?.available && rexStatus?.server_running));
-  const rexDetailsSummary = $derived.by(() => {
-    if (!rexStatus) return 'Checking Superlogical Rex connectivity...';
-    if (rexConnected) {
-      const parts: string[] = [];
-      if (rexStatus.api_revision !== null && rexStatus.api_revision !== undefined) {
-        parts.push(`API rev ${rexStatus.api_revision}`);
-      }
-      parts.push(`${rexStatus.session_count} ${rexStatus.session_count === 1 ? 'session' : 'sessions'}`);
-      if (rexStatus.tailscale_state) {
-        parts.push(`Tailscale: ${rexStatus.tailscale_state}`);
-      }
-      if (rexStatus.server_target) {
-        parts.push(`Target: ${rexStatus.server_target}`);
-      }
-      return parts.join(' · ');
-    }
-    if (rexStatus.error) return rexStatus.error;
-    if (rexStatus.available) {
-      return 'Rex CLI detected. The Rex server starts headless when a Rex bot runs.';
-    }
-    return 'Superlogical Rex CLI not detected. Set CLI path or install Rex.app.';
-  });
 
   async function refreshIntegrations() {
     refreshingIntegrations = true;
     try {
-      await Promise.all([store.refreshIntegrationStatus(), store.loadRexStatus()]);
+      await store.refreshIntegrationStatus();
     } finally {
       refreshingIntegrations = false;
     }
-  }
-
-  async function runRexTest() {
-    if (testingRex) return;
-    testingRex = true;
-    rexActionResult = null;
-    try {
-      const status = await store.testRex();
-      if (status?.available && status.server_running) {
-        const ver = status.version ? ` ${formatVersion(status.version)}` : '';
-        rexActionResult = {
-          ok: true,
-          message: `Connected to Rex${ver} (${status.session_count} ${status.session_count === 1 ? 'session' : 'sessions'})`
-        };
-      } else {
-        rexActionResult = {
-          ok: false,
-          message: status?.error || 'Rex server not detected'
-        };
-      }
-    } catch (e: any) {
-      rexActionResult = {
-        ok: false,
-        message: e?.message || 'Rex connection test failed'
-      };
-    } finally {
-      testingRex = false;
-    }
-  }
-
-  async function runRexSkillSetup() {
-    if (installingRexSkill) return;
-    installingRexSkill = true;
-    rexActionResult = null;
-    try {
-      const res = await store.setupRexSkill();
-      if (res) {
-        rexActionResult = {
-          ok: res.ok,
-          message: res.output?.trim() || (res.ok ? 'Rex agent skills installed' : 'Rex skill setup failed')
-        };
-      } else {
-        rexActionResult = {
-          ok: false,
-          message: 'Failed to install Rex agent skills'
-        };
-      }
-    } catch (e: any) {
-      rexActionResult = {
-        ok: false,
-        message: e?.message || 'Failed to install Rex agent skills'
-      };
-    } finally {
-      installingRexSkill = false;
-    }
-  }
-
-  async function saveRexSettings(patch: { rex_cli_path?: string; rex_server?: string }) {
-    await store.updateSettings(patch);
-    await store.loadRexStatus();
   }
 
   async function refreshPermissions() {
@@ -1365,109 +1276,6 @@
             <button class="pill-btn" disabled={testingClaude} onclick={runClaudeTest}>
               {testingClaude ? 'Testing...' : 'Test Claude Code'}
             </button>
-          </div>
-        </div>
-
-        <div class="sec-lbl">Superlogical Rex (Terminal Orchestration)</div>
-        <div class="card runtime-card" aria-label="Superlogical Rex integration">
-          <div class="row runtime-header">
-            <div class="runtime-id">
-              <span class="rt-icon rt-rex" aria-hidden="true">
-                <Terminal size={16} />
-              </span>
-              <div>
-                <div class="r-title runtime-title-flex">
-                  <span>Superlogical Rex</span>
-                  {#if rexConnected}
-                    <span class="badge-active rex">Connected</span>
-                  {/if}
-                </div>
-                <div class="r-sub">{rexDetailsSummary}</div>
-              </div>
-            </div>
-            {#if rexStatus}
-              {#if rexConnected}
-                <span class="badge-ok">
-                  Connected{rexStatus.version ? ` · ${formatVersion(rexStatus.version)}` : ''}
-                </span>
-              {:else}
-                <span class="badge-warn">Not detected</span>
-              {/if}
-            {:else}
-              <span class="badge-muted">Checking...</span>
-            {/if}
-          </div>
-
-          <div class="row">
-            <div>
-              <label class="r-title" for="settings-rex-cli-path">Rex CLI Path</label>
-              <div class="r-sub">Leave blank to auto-detect from Rex.app or PATH</div>
-            </div>
-            <input
-              id="settings-rex-cli-path"
-              type="text"
-              class="dark-in selectable"
-              value={store.settings.rex_cli_path}
-              onchange={(e) => saveRexSettings({ rex_cli_path: e.currentTarget.value.trim() })}
-              placeholder={rexStatus?.cli_path || '/Applications/Rex.app/Contents/MacOS/rex'}
-            />
-          </div>
-
-          <div class="row">
-            <div>
-              <label class="r-title" for="settings-rex-server">Remote Rex Server (-S)</label>
-              <div class="r-sub">Optional SSH or Tailscale host label for remote Rex sessions</div>
-            </div>
-            <input
-              id="settings-rex-server"
-              type="text"
-              class="dark-in selectable"
-              value={store.settings.rex_server}
-              onchange={(e) => saveRexSettings({ rex_server: e.currentTarget.value.trim() })}
-              placeholder="Local server (or SSH/Tailscale host label)"
-            />
-          </div>
-
-          <div class="row rex-action-row">
-            <span
-              class="r-sub test-msg"
-              class:test-ok={rexActionResult?.ok === true}
-              class:test-err={rexActionResult?.ok === false}
-              role="status"
-              aria-live="polite"
-            >
-              {rexActionResult?.message ||
-                (rexStatus?.skill_status
-                  ? `Skills: ${rexStatus.skill_status}`
-                  : 'Test Rex connectivity, install agent skills, or open Rex.app')}
-            </span>
-            <div class="rex-actions">
-              <button
-                type="button"
-                class="pill-btn"
-                disabled={testingRex}
-                onclick={runRexTest}
-              >
-                {testingRex ? 'Testing...' : 'Test Connection'}
-              </button>
-              <button
-                type="button"
-                class="pill-btn"
-                disabled={installingRexSkill}
-                onclick={runRexSkillSetup}
-              >
-                {installingRexSkill ? 'Installing...' : 'Install Rex Agent Skills'}
-              </button>
-              <button
-                type="button"
-                class="pill-btn"
-                onclick={() => store.openRexApp()}
-                aria-label="Open Superlogical Rex app"
-              >
-                <ExternalLink size={12} />
-                <span>Open Rex</span>
-              </button>
-            </div>
           </div>
         </div>
 
@@ -2773,29 +2581,6 @@
   .rt-claude {
     background: #d97757;
     color: #ffffff;
-  }
-
-  .rt-rex {
-    background: #10b981;
-    color: #052e1c;
-  }
-
-  .badge-active.rex {
-    background: rgba(16, 185, 129, 0.16);
-    color: #34d399;
-  }
-
-  .rex-action-row {
-    flex-wrap: wrap;
-    gap: 10px;
-  }
-
-  .rex-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    flex-shrink: 0;
   }
 
   .test-msg {

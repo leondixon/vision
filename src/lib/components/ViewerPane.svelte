@@ -17,12 +17,10 @@
     RefreshCw,
     ExternalLink,
     Search,
-    GitPullRequest,
-    Terminal
+    GitPullRequest
   } from 'lucide-svelte';
   import WebViewer from './WebViewer.svelte';
   import ArtifactRenderer from './ArtifactRenderer.svelte';
-  import RexTerminalPane from './RexTerminalPane.svelte';
   import { store } from '../stores/app.svelte';
   import { api } from '../api';
   import type { WorkspaceFilesResponse, ViewerTab } from '../types';
@@ -177,7 +175,6 @@
 
   function tabIconKind(tab: ViewerTab): string {
     if (tab.type === 'url') return 'website';
-    if (tab.type === 'rex') return 'rex';
     if (tab.type === 'artifact') return tab.artifact?.kind || 'file';
     return 'file';
   }
@@ -217,8 +214,6 @@
           >
             {#if kind === 'website'}
               <Globe size={12} />
-            {:else if kind === 'rex'}
-              <Terminal size={12} />
             {:else if kind === 'markdown'}
               <FileText size={12} />
             {:else if kind === 'html' || kind === 'svg'}
@@ -291,18 +286,6 @@
         <section class="l-section">
           <div class="l-head">
             <h3>Open Website</h3>
-            {#if scopeType === 'thread' && scopeId}
-              <button
-                type="button"
-                class="l-ghost-btn"
-                onclick={() => store.openRexViewer()}
-                title="Open live Superlogical Rex terminal for this thread"
-                aria-label="Open Rex Terminal"
-              >
-                <Terminal size={12} />
-                <span>Open Rex Terminal</span>
-              </button>
-            {/if}
           </div>
           <form
             class="open-url-form"
@@ -613,8 +596,6 @@
       <ArtifactRenderer artifact={activeTab.artifact} {dragging} />
     {:else if activeTab?.type === 'attachment' && activeTab.attachment}
       <ArtifactRenderer attachment={activeTab.attachment} {dragging} />
-    {:else if activeTab?.type === 'rex'}
-      <RexTerminalPane />
     {/if}
   </div>
 </aside>

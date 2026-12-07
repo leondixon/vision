@@ -33,7 +33,6 @@
     AlertTriangle,
     Folder,
     Globe,
-    Terminal,
     ThumbsUp,
     ThumbsDown
   } from 'lucide-svelte';
@@ -192,18 +191,6 @@
   const quickEmojis = ['👍', '🔥', '✅', '👀', '🎉'];
 
   const thread = $derived(store.activeThread);
-  const threadRexBlocks = $derived(
-    thread && store.threadRexState ? store.threadRexState.blocks : []
-  );
-  const rexBlockedCount = $derived(
-    threadRexBlocks.filter((b) => b.status?.state === 'blocked').length
-  );
-  const rexWorkingCount = $derived(
-    threadRexBlocks.filter((b) => b.status?.state === 'working').length
-  );
-  const isRexViewerActive = $derived(
-    store.viewerOpen && store.activeViewerTab?.type === 'rex'
-  );
   const isChatSubView = $derived(thread !== null && store.threadSubView === 'chat');
   const botById = $derived(new Map(store.bots.map((b) => [b.id, b])));
   const knownBotNames = $derived(store.bots.map((b) => b.name));
@@ -461,21 +448,6 @@
       assigningWorkflowTeam = false;
     }
   }
-
-  // Load thread Rex state when switching to an active thread if Rex is available
-  let lastRexThreadId: string | null = null;
-  $effect(() => {
-    const id = thread?.id ?? null;
-    const rexAvailable = Boolean(store.rexStatus?.available);
-    if (!id || !rexAvailable) {
-      if (!id) lastRexThreadId = null;
-      return;
-    }
-    if (id !== lastRexThreadId) {
-      lastRexThreadId = id;
-      void store.loadThreadRexState(id);
-    }
-  });
 
   // Sync drafts & scroll state when active thread changes
   $effect(() => {
@@ -1210,39 +1182,6 @@
               <span>Stop</span>
             </button>
           {/if}
-
-          <button
-            type="button"
-            class="hdr-btn rex-hdr-btn"
-            class:active={isRexViewerActive}
-            class:has-blocked={rexBlockedCount > 0}
-            onclick={() => store.openRexViewer()}
-            title={rexBlockedCount > 0
-              ? `Open Rex Terminal (${rexBlockedCount} blocked)`
-              : rexWorkingCount > 0
-                ? `Open Rex Terminal (${rexWorkingCount} working)`
-                : 'Open Rex Terminal'}
-            aria-label={rexBlockedCount > 0
-              ? `Open Rex Terminal, ${rexBlockedCount} block blocked`
-              : rexWorkingCount > 0
-                ? `Open Rex Terminal, ${rexWorkingCount} block working`
-                : 'Open Rex Terminal'}
-            aria-pressed={isRexViewerActive}
-          >
-            <Terminal size={14} />
-            {#if !store.threadInfoOpen && !store.activeSideThread && !store.activeDecisionThread}
-              <span>Rex</span>
-            {/if}
-            {#if rexBlockedCount > 0}
-              <span class="rex-hdr-dot blocked" aria-hidden="true"></span>
-              <span class="viewer-hdr-badge rex-badge-blocked">{rexBlockedCount}</span>
-            {:else if rexWorkingCount > 0}
-              <span class="rex-hdr-dot working" aria-hidden="true"></span>
-              <span class="viewer-hdr-badge">{rexWorkingCount}</span>
-            {:else if threadRexBlocks.length > 0}
-              <span class="viewer-hdr-badge">{threadRexBlocks.length}</span>
-            {/if}
-          </button>
 
           <button
             type="button"
@@ -5010,31 +4949,6 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-  }
-
-  .rex-hdr-btn.has-blocked {
-    border-color: rgba(245, 158, 11, 0.45);
-  }
-
-  .rex-hdr-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    flex-shrink: 0;
-  }
-
-  .rex-hdr-dot.working {
-    background: #3b82f6;
-  }
-
-  .rex-hdr-dot.blocked {
-    background: #f59e0b;
-    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25);
-  }
-
-  .rex-badge-blocked {
-    background: rgba(245, 158, 11, 0.22);
-    color: #fbbf24;
   }
 
   .artifacts-wrap {

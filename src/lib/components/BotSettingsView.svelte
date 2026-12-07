@@ -38,7 +38,6 @@
     groupAntigravityModels
   } from '../models';
   import type { Skill, VaultEntry } from '../types';
-  import { REX_EFFORT_LEVELS } from '../types';
 
   let shareOpen = $state(false);
   let editingAvatar = $state(false);
@@ -52,9 +51,6 @@
   let savingAbout = $state(false);
   let antigravityModelDraft = $state('');
   let customAntigravityModelMode = $state(false);
-  let rexCommandDraft = $state('claude');
-  let savingRexOverride = $state(false);
-  let customRexCommandMode = $state(false);
   let workingDirDraft = $state('');
   let savingModel = $state(false);
   let savingProvider = $state(false);
@@ -132,34 +128,12 @@
   );
   const botRuntimeCheck = $derived(store.integrationStatus?.antigravity ?? null);
   const botProvider = $derived(
-    bot?.provider === 'rex' || bot?.provider === 'claude_code' ? bot.provider : 'antigravity'
+    bot?.provider === 'claude_code' ? 'claude_code' : 'antigravity'
   );
-  const isRexProvider = $derived(botProvider === 'rex');
-  const rexUsesClaude = $derived(['', 'claude'].includes((bot?.rex_command || '').trim().toLowerCase()));
-  const botRexModel = $derived(bot?.rex_model ?? '');
-  const botRexEffort = $derived(bot?.rex_effort ?? '');
   const isClaudeProvider = $derived(botProvider === 'claude_code');
   const claudeRuntimeCheck = $derived(store.integrationStatus?.claude_code ?? null);
   const claudeModels = $derived(store.providerModels?.claude_code?.models ?? []);
   const botClaudeModel = $derived(bot ? getBotClaudeModel(bot, store.providerModels) : '');
-  const effectiveRexCommand = $derived((bot?.rex_command || '').trim());
-  const rexCommandIsPreset = $derived(
-    effectiveRexCommand === 'claude' ||
-      effectiveRexCommand === 'agy' ||
-      effectiveRexCommand === 'zsh'
-  );
-  const showCustomRexCommandInput = $derived(
-    customRexCommandMode || (Boolean(effectiveRexCommand) && !rexCommandIsPreset)
-  );
-  const rexCommandSelectValue = $derived(
-    showCustomRexCommandInput
-      ? '__custom__'
-      : rexCommandIsPreset
-        ? effectiveRexCommand
-        : 'claude'
-  );
-  const rexStatus = $derived(store.rexStatus);
-  const rexConnected = $derived(Boolean(rexStatus?.available && rexStatus?.server_running));
 
   const availableConnectors = $derived.by(() => {
     if (!addingConnector) return [];
@@ -191,7 +165,6 @@
   $effect(() => {
     const currentId = bot?.id ?? '';
     antigravityModelDraft = effectiveBotAntigravityModel;
-    rexCommandDraft = effectiveRexCommand || 'claude';
     workingDirDraft = bot?.working_dir ?? '';
     if (currentId !== lastBotId) {
       lastBotId = currentId;
@@ -208,7 +181,6 @@
       lessonText = '';
       confirmingClear = false;
       customAntigravityModelMode = false;
-      customRexCommandMode = false;
       if (currentId) {
         void store.loadBotLessons(currentId);
       }
@@ -270,17 +242,11 @@
 
   async function handleProviderChange(nextVal: string) {
     if (!bot || savingProvider) return;
-    const nextProvider = nextVal === 'rex' || nextVal === 'claude_code' ? nextVal : 'antigravity';
+    const nextProvider = nextVal === 'claude_code' ? 'claude_code' : 'antigravity';
     if (nextProvider === botProvider) return;
     savingProvider = true;
     try {
-      const patch: { provider: string; rex_command?: string } = { provider: nextProvider };
-      if (nextProvider === 'rex' && !bot.rex_command?.trim()) {
-        patch.rex_command = 'claude';
-        rexCommandDraft = 'claude';
-        customRexCommandMode = false;
-      }
-      await store.updateBot(bot.id, patch);
+      await store.updateBot(bot.id, { provider: nextProvider });
     } finally {
       savingProvider = false;
     }
@@ -295,47 +261,6 @@
       await store.updateBot(bot.id, { model: next });
     } finally {
       savingModel = false;
-    }
-  }
-
-  async function handleRexCommandSelectChange(val: string) {
-    if (!bot || savingProvider) return;
-    if (val === '__custom__') {
-      customRexCommandMode = true;
-      return;
-    }
-    customRexCommandMode = false;
-    rexCommandDraft = val;
-    if (val === (bot.rex_command ?? null)) return;
-    savingProvider = true;
-    try {
-      await store.updateBot(bot.id, { rex_command: val });
-    } finally {
-      savingProvider = false;
-    }
-  }
-
-  async function saveRexOverride(field: 'rex_model' | 'rex_effort', raw: string) {
-    if (!bot || savingRexOverride) return;
-    const next = raw.trim() || null;
-    if (next === (bot[field] ?? null)) return;
-    savingRexOverride = true;
-    try {
-      await store.updateBot(bot.id, { [field]: next });
-    } finally {
-      savingRexOverride = false;
-    }
-  }
-
-  async function saveCustomRexCommand() {
-    if (!bot || savingProvider) return;
-    const next = rexCommandDraft.trim() || 'claude';
-    if (next === (bot.rex_command ?? null)) return;
-    savingProvider = true;
-    try {
-      await store.updateBot(bot.id, { rex_command: next });
-    } finally {
-      savingProvider = false;
     }
   }
 
@@ -763,7 +688,7 @@
               <span class="ico-box"><Terminal size={15} /></span>
               <div class="row-text">
                 <label class="row-title" for="bot-provider-select">Runtime / Provider</label>
-                <div class="row-sub">Choose Antigravity ACP, Claude Code (your Claude subscription) or Superlogical Rex terminal blocks</div>
+                <div class="row-sub">Choose Antigravity ACP or Claude Code (your Claude subscription)</div>
               </div>
             </div>
             <div class="control-col">
@@ -776,7 +701,6 @@
               >
                 <option value="antigravity">Antigravity ACP</option>
                 <option value="claude_code">Claude Code (subscription)</option>
-                <option value="rex">Superlogical Rex (Terminal)</option>
               </select>
             </div>
           </div>
@@ -820,111 +744,6 @@
                 </select>
               </div>
             </div>
-          {:else if isRexProvider}
-            <div class="card-row" class:align-top={showCustomRexCommandInput}>
-              <div class="row-left" class:align-top={showCustomRexCommandInput}>
-                <span class="ico-box"><Terminal size={15} /></span>
-                <div class="row-text">
-                  <div class="row-title runtime-title-row">
-                    <label for="bot-rex-cli-select">Agent CLI</label>
-                    {#if rexStatus}
-                      {#if rexConnected}
-                        <span class="rt-pill ok">
-                          {rexStatus.version
-                            ? `Rex v${rexStatus.version.replace(/^v/, '')}`
-                            : 'Rex Ready'}
-                        </span>
-                      {:else}
-                        <span class="rt-pill warn" title={rexStatus.error || 'Rex server not detected'}>
-                          Rex not detected
-                        </span>
-                      {/if}
-                    {/if}
-                  </div>
-                  <div class="row-sub">CLI agent launched inside Superlogical Rex terminal blocks</div>
-                </div>
-              </div>
-              <div class="control-col">
-                <select
-                  id="bot-rex-cli-select"
-                  class="dark-sel"
-                  value={rexCommandSelectValue}
-                  disabled={savingProvider}
-                  onchange={(e) => handleRexCommandSelectChange(e.currentTarget.value)}
-                >
-                  <option value="claude">Claude Code (claude)</option>
-                  <option value="agy">Antigravity CLI (agy)</option>
-                  <option value="zsh">Shell (zsh)</option>
-                  <option value="__custom__">
-                    {effectiveRexCommand && !rexCommandIsPreset
-                      ? `Custom (${effectiveRexCommand})`
-                      : 'Custom command...'}
-                  </option>
-                </select>
-                {#if showCustomRexCommandInput}
-                  <input
-                    class="dark-in selectable"
-                    aria-label="Custom Rex agent CLI command"
-                    bind:value={rexCommandDraft}
-                    onblur={saveCustomRexCommand}
-                    onkeydown={(e) => {
-                      if (e.key === 'Enter') e.currentTarget.blur();
-                    }}
-                    placeholder="Enter CLI command (e.g. codex, aider)"
-                  />
-                {/if}
-              </div>
-            </div>
-          {#if rexUsesClaude}
-            <div class="card-row">
-              <div class="row-left">
-                <span class="ico-box"><Sparkles size={15} /></span>
-                <div class="row-text">
-                  <div class="row-title"><label for="bot-rex-model-select">Model (Claude Code)</label></div>
-                  <div class="row-sub">Passed to claude --model when this bot's Rex block starts</div>
-                </div>
-              </div>
-              <div class="control-col">
-                <select
-                  id="bot-rex-model-select"
-                  class="dark-sel"
-                  value={botRexModel}
-                  disabled={savingRexOverride}
-                  onchange={(e) => saveRexOverride('rex_model', e.currentTarget.value)}
-                >
-                  <option value="">
-                    Default ({store.settings.claude_model || 'Claude Code default'})
-                  </option>
-                  {#each claudeModels as m (m.id)}
-                    <option value={m.id}>{m.name}</option>
-                  {/each}
-                </select>
-              </div>
-            </div>
-            <div class="card-row">
-              <div class="row-left">
-                <span class="ico-box"><Sparkles size={15} /></span>
-                <div class="row-text">
-                  <div class="row-title"><label for="bot-rex-effort-select">Effort</label></div>
-                  <div class="row-sub">Passed to claude --effort when this bot's Rex block starts</div>
-                </div>
-              </div>
-              <div class="control-col">
-                <select
-                  id="bot-rex-effort-select"
-                  class="dark-sel"
-                  value={botRexEffort}
-                  disabled={savingRexOverride}
-                  onchange={(e) => saveRexOverride('rex_effort', e.currentTarget.value)}
-                >
-                  <option value="">Claude Code default</option>
-                  {#each REX_EFFORT_LEVELS as level (level)}
-                    <option value={level}>{level}</option>
-                  {/each}
-                </select>
-              </div>
-            </div>
-          {/if}
           {:else}
             <div class="card-row" class:align-top={showCustomAntigravityModelInput}>
               <div class="row-left" class:align-top={showCustomAntigravityModelInput}>

@@ -449,26 +449,6 @@ ipcMain.handle('open-external', (_event, url) => {
   return true;
 });
 
-ipcMain.handle('open-rex-app', async () => {
-  try {
-    if (process.platform === 'darwin') {
-      const rexAppPath = '/Applications/Rex.app';
-      if (fs.existsSync(rexAppPath)) {
-        const errMsg = await shell.openPath(rexAppPath);
-        if (!errMsg) return true;
-      }
-      return await new Promise((resolve) => {
-        const child = spawn('open', ['-a', 'Rex'], { stdio: 'ignore' });
-        child.on('error', () => resolve(false));
-        child.on('exit', (code) => resolve(code === 0));
-      });
-    }
-    return false;
-  } catch {
-    return false;
-  }
-});
-
 ipcMain.handle('open-new-window', (_event, target) => {
   createWindow(target || null);
   return true;

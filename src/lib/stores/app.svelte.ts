@@ -23,14 +23,6 @@ import type {
   MacAppStatus,
   Message,
   Project,
-  RexBlockInfo,
-  RexProgramStatus,
-  RexSendReq,
-  RexSendResponse,
-  RexSkillSetupResponse,
-  RexSpawnBlockReq,
-  RexStatusResponse,
-  RexThreadState,
   Routine,
   Skill,
   TeachTaskReq,
@@ -52,9 +44,6 @@ export interface CreateBotExtras {
   model?: string | null;
   working_dir?: string | null;
   antigravity_model?: string | null;
-  rex_command?: string | null;
-  rex_model?: string | null;
-  rex_effort?: string | null;
 }
 
 export interface ThreadThinkingBot {
@@ -195,12 +184,6 @@ export class AppStore {
   createThreadSessionId = $state(0);
   deleteThreadTarget = $state<Thread | null>(null);
   integrationStatus = $state<IntegrationsStatusResponse | null>(null);
-  rexStatus = $state<RexStatusResponse | null>(null);
-  threadRexState = $state<RexThreadState | null>(null);
-  threadRexLoading = $state(false);
-  activeRexBlockLabel = $state<string | null>(null);
-  private rexEventsAbort: AbortController | null = null;
-  private rexEventsThreadId: string | null = null;
   providerModels = $state<IntegrationsModelsResponse | null>(null);
   loadingProviderModels = $state(false);
   antigravityUsage = $state<AntigravityUsageResponse | null>(null);
@@ -235,9 +218,6 @@ export class AppStore {
     claude_cli_path: '',
     claude_model: '',
     claude_permission_mode: 'default',
-    rex_cli_path: '',
-    rex_server: '',
-    rex_enabled: true,
     cloud_computer_provider: 'none',
     cloud_computer_url: '',
     cloud_computer_token: '',
@@ -1268,7 +1248,6 @@ export class AppStore {
       api.listConnectors().then((c) => (this.globalConnectors = c)).catch(() => {});
       api.listVault().then((v) => (this.allVault = v)).catch(() => {});
       api.getIntegrationsStatus().then((s) => (this.integrationStatus = s)).catch(() => {});
-      this.loadRexStatus().catch(() => {});
       this.loadHiddenBots().catch(() => {});
       this.loadMacStatus().catch(() => {});
       this.loadProviderModels().catch(() => {});
@@ -1374,7 +1353,6 @@ export class AppStore {
   }
 
   async selectBot(id: string) {
-    this.stopThreadRexEvents();
     this.clearCreateThreadTransient();
     this._activeView = 'bot';
     this._activeBotId = id;
@@ -1747,9 +1725,6 @@ export class AppStore {
       model: bot.model,
       working_dir: bot.working_dir,
       antigravity_model: bot.antigravity_model ?? null,
-      rex_command: bot.rex_command ?? null,
-      rex_model: bot.rex_model ?? null,
-      rex_effort: bot.rex_effort ?? null,
       is_private: bot.is_private,
       section: bot.section
     });
@@ -2274,14 +2249,6 @@ export class AppStore {
   }
 
   async selectThread(id: string, opts?: { preserveSubView?: boolean }) {
-    if (this.rexEventsThreadId && this.rexEventsThreadId !== id) {
-      this.stopThreadRexEvents();
-      this.threadRexState = null;
-      this.activeRexBlockLabel = null;
-    } else if (this._activeThreadId && this._activeThreadId !== id) {
-      this.threadRexState = null;
-      this.activeRexBlockLabel = null;
-    }
     this.clearCreateThreadTransient();
     this._activeView = 'thread';
     this._activeThreadId = id;
@@ -4431,351 +4398,6 @@ export class AppStore {
 
   closeViewer() {
     this.viewerOpen = false;
-  }
-
-  // ---- Superlogical Rex ----
-
-  async loadRexStatus(): Promise<RexStatusResponse | null> {
-    try {
-      const status = await api.getRexStatus();
-      this.rexStatus = status;
-      return status;
-    } catch (e: any) {
-      this.rexStatus = {
-        available: false,
-        cli_path: null,
-        version: null,
-        server_running: false,
-        api_revision: null,
-        session_count: 0,
-        tailscale_state: null,
-        server_target: null,
-        skill_status: null,
-        error: e?.message || 'Unable to reach Rex status endpoint'
-      };
-      return this.rexStatus;
-    }
-  }
-
-  async testRex(): Promise<RexStatusResponse | null> {
-    try {
-      const status = await api.testRex();
-      this.rexStatus = status;
-      if (status.available && status.server_running) {
-        this.showToast(`Rex connected (${status.version || 'ready'})`);
-      } else {
-        this.showToast(status.error || 'Rex server not detected');
-      }
-      return status;
-    } catch (e: any) {
-      const msg = e?.message || 'Failed to test Rex connection';
-      this.showToast(msg);
-      return null;
-    }
-  }
-
-  async setupRexSkill(): Promise<RexSkillSetupResponse | null> {
-    try {
-      const res = await api.setupRexSkill();
-      if (res.ok) {
-        this.showToast('Rex agent skills installed');
-        void this.loadRexStatus();
-      } else {
-        this.showToast(res.output || 'Rex skill setup failed');
-      }
-      return res;
-    } catch (e: any) {
-      this.showToast(e?.message || 'Failed to install Rex skills');
-      return null;
-    }
-  }
-
-  stopThreadRexEvents() {
-    if (this.rexEventsAbort) {
-      this.rexEventsAbort.abort();
-      this.rexEventsAbort = null;
-    }
-    this.rexEventsThreadId = null;
-  }
-
-  private startThreadRexEvents(threadId: string) {
-    if (
-      this.rexEventsThreadId === threadId &&
-      this.rexEventsAbort &&
-      !this.rexEventsAbort.signal.aborted
-    ) {
-      return;
-    }
-    this.stopThreadRexEvents();
-    const controller = new AbortController();
-    this.rexEventsAbort = controller;
-    this.rexEventsThreadId = threadId;
-
-    void api
-      .streamThreadRexEvents(
-        threadId,
-        (ev: any) => {
-          if (controller.signal.aborted || this._activeThreadId !== threadId) return;
-          if (!ev || typeof ev !== 'object') return;
-
-          const evType = typeof ev.type === 'string' ? ev.type : '';
-
-          // Patch live OSC 7501 program_status updates on matching block
-          const statusPayload: RexProgramStatus | null =
-            ev.status && typeof ev.status === 'object'
-              ? ev.status
-              : ev.program_status && typeof ev.program_status === 'object'
-                ? ev.program_status
-                : evType === 'program_status' && typeof ev.state === 'string'
-                  ? {
-                      state: ev.state,
-                      kind: ev.kind ?? null,
-                      title: ev.title ?? null,
-                      msg: ev.msg ?? null,
-                      app: ev.app ?? null,
-                      progress: typeof ev.progress === 'number' ? ev.progress : null,
-                      updated_at: ev.updated_at ?? null
-                    }
-                  : null;
-
-          if (statusPayload && this.threadRexState) {
-            const targetLabel =
-              typeof ev.block_label === 'string'
-                ? ev.block_label
-                : typeof ev.label === 'string'
-                  ? ev.label
-                  : null;
-            const targetId = typeof ev.block_id === 'string' ? ev.block_id : null;
-            if (targetLabel || targetId) {
-              let matched = false;
-              const nextBlocks = this.threadRexState.blocks.map((b) => {
-                if (
-                  (targetLabel && b.label === targetLabel) ||
-                  (targetId && b.block_id === targetId)
-                ) {
-                  matched = true;
-                  return {
-                    ...b,
-                    status: { ...b.status, ...statusPayload },
-                    ports: Array.isArray(ev.ports) ? ev.ports : b.ports
-                  };
-                }
-                return b;
-              });
-              if (matched) {
-                this.threadRexState = { ...this.threadRexState, blocks: nextBlocks };
-              }
-            }
-          }
-
-          // Refresh block list on structural changes
-          if (
-            evType === 'block_created' ||
-            evType === 'block_closed' ||
-            evType === 'block_removed' ||
-            evType === 'blocks_changed'
-          ) {
-            void api
-              .getThreadRexState(threadId)
-              .then((fresh) => {
-                if (this._activeThreadId === threadId) {
-                  this.threadRexState = fresh;
-                  if (
-                    !this.activeRexBlockLabel ||
-                    !fresh.blocks.some((b) => b.label === this.activeRexBlockLabel)
-                  ) {
-                    this.activeRexBlockLabel = fresh.blocks[0]?.label ?? null;
-                  }
-                }
-              })
-              .catch(() => {});
-          }
-
-          // Refresh thread messages when a mediated handoff arrives
-          if (
-            evType === 'rex_handoff' ||
-            evType === 'handoff' ||
-            evType === 'message' ||
-            ev.kind === 'rex_handoff'
-          ) {
-            void api
-              .listThreadMessages(threadId)
-              .then((msgs) => {
-                if (this._activeThreadId === threadId) {
-                  this.threadMessages = msgs;
-                }
-              })
-              .catch(() => {});
-          }
-        },
-        controller.signal
-      )
-      .catch(() => {
-        // Ignore abort / transient stream disconnects
-      })
-      .finally(() => {
-        if (this.rexEventsAbort === controller) {
-          this.rexEventsAbort = null;
-          this.rexEventsThreadId = null;
-        }
-      });
-  }
-
-  async loadThreadRexState(threadId: string): Promise<RexThreadState | null> {
-    if (!threadId) return null;
-    this.threadRexLoading = true;
-    try {
-      const state = await api.getThreadRexState(threadId);
-      if (this._activeThreadId && this._activeThreadId !== threadId) {
-        return state;
-      }
-      this.threadRexState = state;
-      if (
-        !this.activeRexBlockLabel ||
-        !state.blocks.some((b) => b.label === this.activeRexBlockLabel)
-      ) {
-        this.activeRexBlockLabel = state.blocks[0]?.label ?? null;
-      }
-      if (state.available) {
-        this.startThreadRexEvents(threadId);
-      } else {
-        this.stopThreadRexEvents();
-      }
-      return state;
-    } catch (e: any) {
-      if (!this._activeThreadId || this._activeThreadId === threadId) {
-        this.threadRexState = {
-          available: false,
-          session_label: '',
-          session_id: null,
-          blocks: [],
-          error: e?.message || 'Failed to load Rex session state'
-        };
-      }
-      return this.threadRexState;
-    } finally {
-      this.threadRexLoading = false;
-    }
-  }
-
-  async spawnThreadRexBlock(
-    threadId: string,
-    req: RexSpawnBlockReq
-  ): Promise<RexBlockInfo | null> {
-    try {
-      const block = await api.spawnThreadRexBlock(threadId, req);
-      this.activeRexBlockLabel = block.label;
-      await this.loadThreadRexState(threadId);
-      this.showToast(`Started Rex block "${block.label}"`);
-      return block;
-    } catch (e: any) {
-      this.showToast(e?.message || 'Failed to start Rex block');
-      return null;
-    }
-  }
-
-  async sendRexMessage(threadId: string, req: RexSendReq): Promise<RexSendResponse | null> {
-    try {
-      const res = await api.sendRexMessage(threadId, req);
-      if (res.message && this._activeThreadId === threadId) {
-        const exists = this.threadMessages.some((m) => m.id === res.message!.id);
-        if (!exists) {
-          this.threadMessages = [...this.threadMessages, res.message];
-        } else {
-          void api
-            .listThreadMessages(threadId)
-            .then((msgs) => {
-              if (this._activeThreadId === threadId) {
-                this.threadMessages = msgs;
-              }
-            })
-            .catch(() => {});
-        }
-      }
-      if (!res.ok && res.error) {
-        this.showToast(res.error);
-      }
-      return res;
-    } catch (e: any) {
-      this.showToast(e?.message || 'Failed to send input to Rex block');
-      return null;
-    }
-  }
-
-  async sendRexKey(threadId: string, label: string, key: string): Promise<boolean> {
-    try {
-      await api.sendRexKey(threadId, label, key);
-      return true;
-    } catch (e: any) {
-      this.showToast(e?.message || `Failed to send key "${key}" to Rex block`);
-      return false;
-    }
-  }
-
-  async closeRexBlock(threadId: string, label: string): Promise<boolean> {
-    try {
-      await api.closeRexBlock(threadId, label);
-      if (this.threadRexState) {
-        const remaining = this.threadRexState.blocks.filter((b) => b.label !== label);
-        this.threadRexState = { ...this.threadRexState, blocks: remaining };
-        if (this.activeRexBlockLabel === label) {
-          this.activeRexBlockLabel = remaining[0]?.label ?? null;
-        }
-      }
-      void this.loadThreadRexState(threadId);
-      this.showToast(`Closed Rex block "${label}"`);
-      return true;
-    } catch (e: any) {
-      this.showToast(e?.message || `Failed to close Rex block "${label}"`);
-      return false;
-    }
-  }
-
-  openRexViewer(blockLabel?: string) {
-    const threadId = this._activeThreadId ?? undefined;
-    if (blockLabel) {
-      this.activeRexBlockLabel = blockLabel;
-    }
-    const existing = this.viewerTabs.find((t) => t.type === 'rex');
-    if (existing) {
-      this.updateViewerTab(existing.id, {
-        rexThreadId: threadId ?? existing.rexThreadId,
-        rexBlockLabel: blockLabel ?? existing.rexBlockLabel
-      });
-      this.activeViewerTabId = existing.id;
-    } else {
-      const tab: ViewerTab = {
-        id: threadId ? `rex:${threadId}` : 'rex:terminal',
-        type: 'rex',
-        title: 'Rex Terminal',
-        rexThreadId: threadId,
-        rexBlockLabel: blockLabel
-      };
-      this.viewerTabs = [...this.viewerTabs, tab];
-      this.activeViewerTabId = tab.id;
-    }
-    this.viewerLauncherOpen = false;
-    this.viewerOpen = true;
-    if (threadId) {
-      void this.loadThreadRexState(threadId);
-    }
-  }
-
-  async openRexApp(): Promise<boolean> {
-    if (typeof window !== 'undefined' && window.clankers?.openRexApp) {
-      try {
-        const ok = await window.clankers.openRexApp();
-        if (!ok) {
-          this.showToast('Unable to open Rex app');
-        }
-        return ok;
-      } catch (e: any) {
-        this.showToast(e?.message || 'Unable to open Rex app');
-        return false;
-      }
-    }
-    this.showToast('Open in Rex is only available in the Clankers desktop app');
-    return false;
   }
 }
 

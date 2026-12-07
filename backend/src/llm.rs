@@ -4,9 +4,8 @@ use crate::integrations;
 use crate::models::{
     AppSettings, Artifact, Bot, CardOption, InteractiveCard, Message, Skill, Thread, ThreadMessage,
 };
-use crate::rex;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -161,13 +160,6 @@ pub fn is_builder_bot(bot: &Bot) -> bool {
         || bot.name.trim().eq_ignore_ascii_case("builder")
 }
 
-pub fn is_rex_bot(bot: &Bot) -> bool {
-    bot.provider
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|p| p.eq_ignore_ascii_case("rex"))
-}
-
 pub fn is_claude_code_bot(bot: &Bot) -> bool {
     bot.provider
         .as_deref()
@@ -194,10 +186,6 @@ pub fn resolve_effective_provider_model(bot: &Bot, settings: &AppSettings) -> (S
             .unwrap_or_else(|| settings.claude_model.trim())
             .to_string();
         return ("claude_code".to_string(), model);
-    }
-
-    if is_rex_bot(bot) {
-        return ("rex".to_string(), rex::bot_agent_command(bot));
     }
 
     let model = bot
@@ -567,7 +555,7 @@ impl ArtifactToolHook {
 }
 
 // ============================================================================
-// Public Streaming Entrypoints (Antigravity ACP, Claude Code CLI, Rex)
+// Public Streaming Entrypoints (Antigravity ACP, Claude Code CLI)
 // ============================================================================
 
 const MAX_PROMPT_LESSONS: usize = 12;
@@ -607,116 +595,6 @@ pub(crate) fn append_active_lessons_for_context(
     }
 }
 
-fn clankers_local_api_url() -> String {
-    let port: u16 = std::env::var("CLANKERS_PORT")
-        .or_else(|_| std::env::var("PORT"))
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(47821);
-    format!("http://127.0.0.1:{port}")
-}
-
-fn build_rex_runtime_env(
-    thread_id: Option<&str>,
-    session_label: &str,
-    bot: &Bot,
-    block_label: &str,
-) -> Vec<(String, String)> {
-    let mut env = vec![
-        ("CLANKERS_API_URL".to_string(), clankers_local_api_url()),
-        ("CLANKERS_BOT_ID".to_string(), bot.id.clone()),
-        ("CLANKERS_BOT_LABEL".to_string(), block_label.to_string()),
-        (
-            "CLANKERS_REX_SESSION".to_string(),
-            session_label.to_string(),
-        ),
-    ];
-    if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
-        env.push(("CLANKERS_THREAD_ID".to_string(), tid.to_string()));
-    }
-    if let Ok(token) = std::env::var("CLANKERS_AUTH_TOKEN") {
-        let trimmed = token.trim();
-        if !trimmed.is_empty() {
-            env.push(("CLANKERS_AUTH_TOKEN".to_string(), trimmed.to_string()));
-        }
-    }
-    env
-}
-
-fn build_rex_peer_instructions(peer_labels: &[String]) -> Option<String> {
-    if peer_labels.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "[Rex Multi-Bot Coordination]\n\
-         Peers in this Rex session: {}.\n\
-         - Send a mediated message to a peer (also recorded in the thread): clankers-rex-msg <peer-label> \"<msg>\"\n\
-         - Inspect a peer's terminal output: rex capture -b <peer-label>",
-        peer_labels.join(", ")
-    ))
-}
-
-fn resolve_rex_working_dir(preferred: Option<&str>) -> PathBuf {
-    preferred
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_rex_turn(
-    settings: &AppSettings,
-    session_label: &str,
-    block_label: &str,
-    bot_command: &str,
-    cwd: &Path,
-    extra_env: &[(String, String)],
-    prompt: &str,
-    tx: &mpsc::Sender<Result<String, String>>,
-) {
-    let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
-    let forward_tx = tx.clone();
-    let forwarder = tokio::spawn(async move {
-        let mut streamed_any = false;
-        while let Some(chunk) = delta_rx.recv().await {
-            if !chunk.is_empty() {
-                streamed_any = true;
-                if forward_tx.send(Ok(chunk)).await.is_err() {
-                    break;
-                }
-            }
-        }
-        streamed_any
-    });
-
-    let result = rex::run_rex_bot_turn(
-        settings,
-        session_label,
-        block_label,
-        bot_command,
-        cwd,
-        extra_env,
-        prompt,
-        Some(delta_tx),
-    )
-    .await;
-
-    let streamed_any = forwarder.await.unwrap_or(false);
-    match result {
-        Ok(final_text) => {
-            if !streamed_any && !final_text.trim().is_empty() {
-                let _ = tx.send(Ok(final_text)).await;
-            }
-        }
-        Err(err) => {
-            let _ = tx.send(Err(err)).await;
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn stream_reply_with_context(
     bot: Bot,
@@ -735,36 +613,6 @@ pub fn stream_reply_with_context(
         append_active_lessons_for_bot(&mut sys, &bot.id, db.as_ref());
         let turns = build_dm_turns(&history);
         let prompt = format_dm_prompt_from_turns(&turns);
-
-        if is_rex_bot(&bot) {
-            let block_label = rex::bot_block_label(&bot);
-            let session_label = format!("clankers-dm-{block_label}");
-            let bot_command = rex::bot_agent_command(&bot);
-            let cwd = resolve_rex_working_dir(bot.working_dir.as_deref());
-            let extra_env = build_rex_runtime_env(None, &session_label, &bot, &block_label);
-            let rex_prompt = if !bot.description.trim().is_empty() {
-                format!(
-                    "[Role: {} — {}]\n\n{}",
-                    bot.name,
-                    bot.description.trim(),
-                    prompt
-                )
-            } else {
-                prompt
-            };
-            dispatch_rex_turn(
-                &settings,
-                &session_label,
-                &block_label,
-                &bot_command,
-                &cwd,
-                &extra_env,
-                &rex_prompt,
-                &tx,
-            )
-            .await;
-            return;
-        }
 
         let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
 
@@ -863,64 +711,6 @@ pub fn stream_thread_reply(
 
         let history_turns = build_thread_history_turns(&history, &bot.id);
         let prompt = format_thread_prompt_from_turns(&thread, &history_turns, &bot.name);
-
-        if is_rex_bot(&bot) {
-            let session_label = rex::thread_session_label(&thread);
-            let block_label = rex::bot_block_label(&bot);
-            if let Some(database) = db.as_ref() {
-                let _ = database.set_thread_rex_session_label(&thread.id, &session_label);
-            }
-            let bot_command = rex::bot_agent_command(&bot);
-            let cwd = resolve_rex_working_dir(effective_working_dir.as_deref());
-            let extra_env =
-                build_rex_runtime_env(Some(&thread.id), &session_label, &bot, &block_label);
-
-            let mut peer_labels: Vec<String> = Vec::new();
-            for p in &thread.participants {
-                if p.bot_id == bot.id {
-                    continue;
-                }
-                let label = db
-                    .as_ref()
-                    .and_then(|d| d.get_bot(&p.bot_id).ok().flatten())
-                    .map(|b| rex::bot_block_label(&b))
-                    .unwrap_or_else(|| {
-                        let mut slug = String::new();
-                        let mut prev_dash = false;
-                        for ch in p.name.trim().chars() {
-                            if ch.is_ascii_alphanumeric() {
-                                slug.push(ch.to_ascii_lowercase());
-                                prev_dash = false;
-                            } else if !prev_dash && !slug.is_empty() {
-                                slug.push('-');
-                                prev_dash = true;
-                            }
-                        }
-                        slug.trim_matches('-').to_string()
-                    });
-                if !label.is_empty() && !peer_labels.contains(&label) {
-                    peer_labels.push(label);
-                }
-            }
-
-            let rex_prompt = match build_rex_peer_instructions(&peer_labels) {
-                Some(instr) => format!("{instr}\n\n{prompt}"),
-                None => prompt,
-            };
-
-            dispatch_rex_turn(
-                &settings,
-                &session_label,
-                &block_label,
-                &bot_command,
-                &cwd,
-                &extra_env,
-                &rex_prompt,
-                &tx,
-            )
-            .await;
-            return;
-        }
 
         let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
         let extra_project_dirs: Vec<String> = thread
@@ -1049,9 +839,6 @@ mod tests {
             working_dir: None,
             antigravity_model: None,
             computer_target: "local".into(),
-            rex_command: None,
-            rex_model: None,
-            rex_effort: None,
         };
 
         // Inherits global antigravity_model when no provider is set
@@ -1091,21 +878,6 @@ mod tests {
             ("antigravity".to_string(), "pro".to_string())
         );
 
-        // Rex provider returns ("rex", rex_command or default "claude")
-        let mut rex_bot = bot.clone();
-        rex_bot.provider = Some("rex".into());
-        rex_bot.rex_command = None;
-        assert!(is_rex_bot(&rex_bot));
-        assert_eq!(
-            resolve_effective_provider_model(&rex_bot, &settings),
-            ("rex".to_string(), "claude".to_string())
-        );
-        rex_bot.rex_command = Some("agy".into());
-        assert_eq!(
-            resolve_effective_provider_model(&rex_bot, &settings),
-            ("rex".to_string(), "agy".to_string())
-        );
-
         let mut claude_bot = bot.clone();
         claude_bot.provider = Some("claude_code".into());
         assert!(is_claude_code_bot(&claude_bot));
@@ -1129,14 +901,5 @@ mod tests {
             ("claude_code".to_string(), "opus".to_string()),
             "stale non-Claude bot.model falls back to the global Claude model"
         );
-    }
-
-    #[test]
-    fn test_build_rex_peer_instructions() {
-        assert!(build_rex_peer_instructions(&[]).is_none());
-        let instr = build_rex_peer_instructions(&["tech-lead".into(), "qa".into()]).unwrap();
-        assert!(instr.contains("clankers-rex-msg <peer-label>"));
-        assert!(instr.contains("rex capture -b <peer-label>"));
-        assert!(instr.contains("tech-lead, qa"));
     }
 }

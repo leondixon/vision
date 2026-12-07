@@ -4012,9 +4012,6 @@ mod tests {
             working_dir: None,
             antigravity_model: None,
             computer_target: "local".into(),
-            rex_command: None,
-            rex_model: None,
-            rex_effort: None,
         };
         vec![
             make(
@@ -4151,9 +4148,6 @@ mod tests {
             working_dir: None,
             antigravity_model: None,
             computer_target: "local".into(),
-            rex_command: None,
-            rex_model: None,
-            rex_effort: None,
         });
 
         let (ids, all) = extract_mentions("İstanbul @data-wizard and @Data Wizard please check 🚀", &bots);

@@ -16,7 +16,6 @@ import type {
   ComputerStateResponse,
   Connector,
   CreateArtifactRequest,
-  CreateBotReq,
   CreateLessonReq,
   EvalSummaryResponse,
   GuideDocState,
@@ -33,15 +32,6 @@ import type {
   PrGuideMode,
   PrGuideResponse,
   Project,
-  RexBlockInfo,
-  RexCaptureResponse,
-  RexKeyReq,
-  RexSendReq,
-  RexSendResponse,
-  RexSkillSetupResponse,
-  RexSpawnBlockReq,
-  RexStatusResponse,
-  RexThreadState,
   Routine,
   SearchResults,
   Skill,
@@ -53,7 +43,6 @@ import type {
   ThreadParticipant,
   ThreadWorkflow,
   ThreadMessage,
-  UpdateBotReq,
   UpdateLessonReq,
   UpdatesResponse,
   VaultEntry,
@@ -185,9 +174,21 @@ function dispatchSsePart(part: string, onEvent: (ev: any) => void) {
 export const api = {
   listBots: (includeHidden = false) =>
     jsonFetch<Bot[]>(includeHidden ? '/api/bots?include_hidden=true' : '/api/bots'),
-  createBot: (body: CreateBotReq) =>
-    jsonFetch<Bot>('/api/bots', { method: 'POST', body: JSON.stringify(body) }),
-  updateBot: (id: string, body: UpdateBotReq) =>
+  createBot: (body: {
+    name: string;
+    shape: string;
+    color: string;
+    description?: string;
+    system_prompt?: string;
+    role?: string;
+    provider?: string | null;
+    model?: string | null;
+    working_dir?: string | null;
+    antigravity_model?: string | null;
+    is_private?: boolean;
+    section?: string | null;
+  }) => jsonFetch<Bot>('/api/bots', { method: 'POST', body: JSON.stringify(body) }),
+  updateBot: (id: string, body: Record<string, unknown>) =>
     jsonFetch<Bot>(`/api/bots/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteBot: (id: string) =>
     jsonFetch<{ deleted: boolean }>(`/api/bots/${id}`, { method: 'DELETE' }),
@@ -285,49 +286,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ integration })
     }),
-
-  // ---- Superlogical Rex ----
-  getRexStatus: () => jsonFetch<RexStatusResponse>('/api/rex/status'),
-  testRex: () => jsonFetch<RexStatusResponse>('/api/rex/test', { method: 'POST' }),
-  setupRexSkill: () => jsonFetch<RexSkillSetupResponse>('/api/rex/skill/setup', { method: 'POST' }),
-  getThreadRexState: (threadId: string) =>
-    jsonFetch<RexThreadState>(`/api/threads/${encodeURIComponent(threadId)}/rex`),
-  spawnThreadRexBlock: (threadId: string, req: RexSpawnBlockReq) =>
-    jsonFetch<RexBlockInfo>(`/api/threads/${encodeURIComponent(threadId)}/rex/blocks`, {
-      method: 'POST',
-      body: JSON.stringify(req)
-    }),
-  captureRexBlock: (threadId: string, label: string, format: 'text' | 'html' = 'text') =>
-    jsonFetch<RexCaptureResponse>(
-      `/api/threads/${encodeURIComponent(threadId)}/rex/blocks/${encodeURIComponent(label)}/capture?format=${encodeURIComponent(format)}`
-    ),
-  sendRexMessage: (threadId: string, req: RexSendReq) =>
-    jsonFetch<RexSendResponse>(`/api/threads/${encodeURIComponent(threadId)}/rex/send`, {
-      method: 'POST',
-      body: JSON.stringify(req)
-    }),
-  sendRexKey: (threadId: string, label: string, key: string) =>
-    jsonFetch<{ ok: boolean }>(
-      `/api/threads/${encodeURIComponent(threadId)}/rex/blocks/${encodeURIComponent(label)}/key`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ key } satisfies RexKeyReq)
-      }
-    ),
-  closeRexBlock: (threadId: string, label: string) =>
-    jsonFetch<{ ok?: boolean; closed?: boolean }>(
-      `/api/threads/${encodeURIComponent(threadId)}/rex/blocks/${encodeURIComponent(label)}`,
-      { method: 'DELETE' }
-    ),
-  getThreadRexEventsUrl: (threadId: string) => {
-    const url = `${baseUrl}/api/threads/${encodeURIComponent(threadId)}/rex/events`;
-    return authToken ? `${url}?token=${encodeURIComponent(authToken)}` : url;
-  },
-  streamThreadRexEvents: (
-    threadId: string,
-    onEvent: (ev: any) => void,
-    signal?: AbortSignal
-  ) => api.subscribeSse(`/api/threads/${encodeURIComponent(threadId)}/rex/events`, onEvent, signal),
 
   listThreads: () => jsonFetch<Thread[]>('/api/threads'),
   getThread: (id: string) => jsonFetch<Thread>(`/api/threads/${id}`),
