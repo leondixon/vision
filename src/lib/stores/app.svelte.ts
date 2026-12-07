@@ -63,10 +63,11 @@ export interface ThreadThinkingBot {
   bot_provider: string | null;
 }
 
-export type WorkspaceViewKind = 'bot' | 'thread' | 'action_cards' | 'all_agents';
+export type WorkspaceViewKind = 'bot' | 'thread' | 'action_cards' | 'all_agents' | 'new_thread';
+type PersistentWorkspaceViewKind = Exclude<WorkspaceViewKind, 'new_thread'>;
 
 interface PersistedUiState {
-  activeView?: WorkspaceViewKind;
+  activeView?: PersistentWorkspaceViewKind;
   activeBotId?: string | null;
   activeThreadId?: string | null;
   inspectorOpen?: boolean;
@@ -184,7 +185,12 @@ export class AppStore {
   decisionReplyTo = $state<ThreadMessage | null>(null);
   decisionPendingAttachments = $state<Attachment[]>([]);
   postingDecision = $state(false);
-  createThreadOpen = $state(false);
+  createThreadReturnView = $state<{
+    view: PersistentWorkspaceViewKind;
+    botId: string | null;
+    threadId: string | null;
+  } | null>(null);
+  createThreadSessionId = $state(0);
   deleteThreadTarget = $state<Thread | null>(null);
   integrationStatus = $state<IntegrationsStatusResponse | null>(null);
   rexStatus = $state<RexStatusResponse | null>(null);
@@ -324,8 +330,12 @@ export class AppStore {
   }
 
   private persistUiState() {
+    const persistedView: PersistentWorkspaceViewKind =
+      this._activeView === 'new_thread'
+        ? (this.createThreadReturnView?.view ?? (this._activeThreadId ? 'thread' : 'bot'))
+        : this._activeView;
     saveJsonStorage(UI_STATE_STORAGE_KEY, {
-      activeView: this._activeView,
+      activeView: persistedView,
       activeBotId: this._activeBotId,
       activeThreadId: this._activeThreadId,
       inspectorOpen: this._inspectorOpen,
@@ -335,11 +345,20 @@ export class AppStore {
     } satisfies PersistedUiState);
   }
 
+  private clearCreateThreadTransient() {
+    this.createThreadPresetTeamId = null;
+    this.createThreadPresetProjectId = null;
+    this.createThreadReturnView = null;
+  }
+
   // Persisted UI state getters/setters
   get activeView(): WorkspaceViewKind {
     return this._activeView;
   }
   set activeView(val: WorkspaceViewKind) {
+    if (val !== 'new_thread') {
+      this.clearCreateThreadTransient();
+    }
     this._activeView = val;
     this.persistUiState();
   }
@@ -1351,6 +1370,7 @@ export class AppStore {
 
   async selectBot(id: string) {
     this.stopThreadRexEvents();
+    this.clearCreateThreadTransient();
     this._activeView = 'bot';
     this._activeBotId = id;
     this.botSettingsOpen = false;
@@ -1441,6 +1461,7 @@ export class AppStore {
     const bot = await api.createBot({ name, shape, color, ...(extra || {}) });
     this.bots = [bot, ...this.bots];
     this.createBotOpen = false;
+    this.clearCreateThreadTransient();
     this._activeView = 'bot';
     this._activeBotId = bot.id;
     this.botSettingsOpen = false;
@@ -2071,6 +2092,7 @@ export class AppStore {
   }
 
   openActionCards() {
+    this.clearCreateThreadTransient();
     this._activeView = 'action_cards';
     this.botSettingsOpen = false;
     this._inspectorOpen = false;
@@ -2082,6 +2104,7 @@ export class AppStore {
   }
 
   openAllAgents(filterBotId: string | null = null) {
+    this.clearCreateThreadTransient();
     this._activeView = 'all_agents';
     this.allAgentsFilterBotId = filterBotId;
     this.botSettingsOpen = false;
@@ -2099,6 +2122,7 @@ export class AppStore {
   ) {
     const prevView = this._activeView;
     const prevThreadId = this._activeThreadId;
+    this.clearCreateThreadTransient();
     if (this._activeBotId !== botId || this._activeView !== 'bot') {
       await this.selectBot(botId);
     }
@@ -2251,6 +2275,7 @@ export class AppStore {
       this.threadRexState = null;
       this.activeRexBlockLabel = null;
     }
+    this.clearCreateThreadTransient();
     this._activeView = 'thread';
     this._activeThreadId = id;
     this.botSettingsOpen = false;
@@ -2300,15 +2325,59 @@ export class AppStore {
   }
 
   openCreateThread(presetTeamId: string | null = null, presetProjectId: string | null = null) {
+    if (this._activeView !== 'new_thread') {
+      this.createThreadReturnView = {
+        view: this._activeView,
+        botId: this._activeBotId,
+        threadId: this._activeThreadId
+      };
+    }
+    this.botSettingsOpen = false;
     this.createThreadPresetTeamId = presetTeamId;
     this.createThreadPresetProjectId = presetProjectId;
-    this.createThreadOpen = true;
+    this.createThreadSessionId += 1;
+    this._activeView = 'new_thread';
   }
 
   closeCreateThread() {
-    this.createThreadOpen = false;
-    this.createThreadPresetTeamId = null;
-    this.createThreadPresetProjectId = null;
+    const ret = this.createThreadReturnView;
+    this.clearCreateThreadTransient();
+    if (this._activeView !== 'new_thread') return;
+    if (ret) {
+      if (ret.view === 'thread' && ret.threadId && this.threads.some((t) => t.id === ret.threadId)) {
+        this._activeView = 'thread';
+        this._activeThreadId = ret.threadId;
+        this.persistUiState();
+        return;
+      }
+      if (ret.view === 'bot' && ret.botId && this.bots.some((b) => b.id === ret.botId)) {
+        this._activeView = 'bot';
+        this._activeBotId = ret.botId;
+        this.persistUiState();
+        return;
+      }
+      if (ret.view === 'action_cards' || ret.view === 'all_agents') {
+        this._activeView = ret.view;
+        this.persistUiState();
+        return;
+      }
+    }
+    if (this._activeThreadId && this.threads.some((t) => t.id === this._activeThreadId)) {
+      this._activeView = 'thread';
+    } else if (this._activeBotId && this.bots.some((b) => b.id === this._activeBotId)) {
+      this._activeView = 'bot';
+    } else {
+      const firstThread = this.threads.find((t) => !t.parent_thread_id);
+      if (firstThread) {
+        this._activeView = 'thread';
+        this._activeThreadId = firstThread.id;
+      } else {
+        const fallbackBot = this.chiefOfStaffBot ?? this.bots[0] ?? null;
+        this._activeView = 'bot';
+        this._activeBotId = fallbackBot?.id ?? null;
+      }
+    }
+    this.persistUiState();
   }
 
   openCreateTeam() {
@@ -2501,7 +2570,7 @@ export class AppStore {
       initial_message?.trim() || body.topic?.trim() || body.title.trim();
     const created = await api.createThread(createPayload);
     this.patchThreadInList(created);
-    this.closeCreateThread();
+    this.clearCreateThreadTransient();
     await this.selectThread(created.id);
     this.showToast(`Created #${created.slug}`);
     if (kickoffPrompt) {
