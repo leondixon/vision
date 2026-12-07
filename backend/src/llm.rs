@@ -197,14 +197,7 @@ pub fn resolve_effective_provider_model(bot: &Bot, settings: &AppSettings) -> (S
     }
 
     if is_rex_bot(bot) {
-        let cmd = bot
-            .rex_command
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("claude")
-            .to_string();
-        return ("rex".to_string(), cmd);
+        return ("rex".to_string(), rex::bot_agent_command(bot));
     }
 
     let model = bot
@@ -746,13 +739,7 @@ pub fn stream_reply_with_context(
         if is_rex_bot(&bot) {
             let block_label = rex::bot_block_label(&bot);
             let session_label = format!("clankers-dm-{block_label}");
-            let bot_command = bot
-                .rex_command
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("claude")
-                .to_string();
+            let bot_command = rex::bot_agent_command(&bot);
             let cwd = resolve_rex_working_dir(bot.working_dir.as_deref());
             let extra_env = build_rex_runtime_env(None, &session_label, &bot, &block_label);
             let rex_prompt = if !bot.description.trim().is_empty() {
@@ -883,13 +870,7 @@ pub fn stream_thread_reply(
             if let Some(database) = db.as_ref() {
                 let _ = database.set_thread_rex_session_label(&thread.id, &session_label);
             }
-            let bot_command = bot
-                .rex_command
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("claude")
-                .to_string();
+            let bot_command = rex::bot_agent_command(&bot);
             let cwd = resolve_rex_working_dir(effective_working_dir.as_deref());
             let extra_env =
                 build_rex_runtime_env(Some(&thread.id), &session_label, &bot, &block_label);
@@ -1069,6 +1050,8 @@ mod tests {
             antigravity_model: None,
             computer_target: "local".into(),
             rex_command: None,
+            rex_model: None,
+            rex_effort: None,
         };
 
         // Inherits global antigravity_model when no provider is set

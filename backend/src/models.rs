@@ -1,5 +1,35 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub const REX_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+pub fn normalize_rex_model(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(value) = raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let safe = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '[' | ']'));
+    if safe {
+        Ok(Some(value))
+    } else {
+        Err(format!("Invalid model id '{value}': only letters, digits, '-', '.', '_', '[' and ']' are allowed"))
+    }
+}
+
+pub fn normalize_rex_effort(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(value) = raw.map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if REX_EFFORT_LEVELS.contains(&value.as_str()) {
+        Ok(Some(value))
+    } else {
+        Err(format!(
+            "Unknown effort level '{value}'; expected one of {}",
+            REX_EFFORT_LEVELS.join(", ")
+        ))
+    }
+}
+
 fn default_bot_role() -> String {
     "specialist".to_string()
 }
@@ -90,6 +120,10 @@ pub struct Bot {
     pub computer_target: String, // "local" | "cloud"
     #[serde(default)]
     pub rex_command: Option<String>,
+    #[serde(default)]
+    pub rex_model: Option<String>,
+    #[serde(default)]
+    pub rex_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,6 +147,10 @@ pub struct CreateBotReq {
     pub antigravity_model: Option<String>,
     #[serde(default)]
     pub rex_command: Option<String>,
+    #[serde(default)]
+    pub rex_model: Option<String>,
+    #[serde(default)]
+    pub rex_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -144,6 +182,10 @@ pub struct UpdateBotReq {
     pub computer_target: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub rex_command: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub rex_model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub rex_effort: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1707,4 +1749,31 @@ pub struct RexKeyReq {
 pub struct RexSkillSetupResponse {
     pub ok: bool,
     pub output: String,
+}
+
+#[cfg(test)]
+mod rex_bot_override_tests {
+    use super::*;
+
+    #[test]
+    fn effort_accepts_known_levels_case_insensitively() {
+        assert_eq!(normalize_rex_effort(Some(" High ".into())).unwrap(), Some("high".into()));
+        assert_eq!(normalize_rex_effort(Some("".into())).unwrap(), None);
+        assert_eq!(normalize_rex_effort(None).unwrap(), None);
+    }
+
+    #[test]
+    fn effort_rejects_unknown_levels() {
+        let err = normalize_rex_effort(Some("turbo".into())).unwrap_err();
+        assert!(err.contains("low, medium, high, xhigh, max"));
+    }
+
+    #[test]
+    fn model_rejects_shell_metacharacters() {
+        assert_eq!(
+            normalize_rex_model(Some(" claude-opus-4-1[1m] ".into())).unwrap(),
+            Some("claude-opus-4-1[1m]".into())
+        );
+        assert!(normalize_rex_model(Some("opus; rm -rf ~".into())).is_err());
+    }
 }

@@ -623,6 +623,8 @@ impl Database {
                 ("antigravity_model", "TEXT"),
                 ("computer_target", "TEXT NOT NULL DEFAULT 'local'"),
                 ("rex_command", "TEXT"),
+                ("rex_model", "TEXT"),
+                ("rex_effort", "TEXT"),
             ],
         )?;
         ensure_columns(&conn, "messages", &[("thread_ref_json", "TEXT")])?;
@@ -1579,6 +1581,8 @@ impl Database {
                     .unwrap_or_else(default_computer_target),
             ),
             rex_command: r.get(25)?,
+            rex_model: r.get(26)?,
+            rex_effort: r.get(27)?,
         })
     }
 
@@ -1608,14 +1612,14 @@ impl Database {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, antigravity_model, computer_target, rex_command
+                    role, provider, model, working_dir, antigravity_model, computer_target, rex_command, rex_model, rex_effort
              FROM bots
              ORDER BY pinned DESC, last_message_at DESC"
         } else {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, antigravity_model, computer_target, rex_command
+                    role, provider, model, working_dir, antigravity_model, computer_target, rex_command, rex_model, rex_effort
              FROM bots
              WHERE hidden = 0
              ORDER BY pinned DESC, last_message_at DESC"
@@ -1640,7 +1644,7 @@ impl Database {
                 "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                         section, hidden, unread_count, voice, voice_speed, language, computer_status,
                         last_message_preview, last_message_at, created_at, updated_at,
-                        role, provider, model, working_dir, antigravity_model, computer_target, rex_command
+                        role, provider, model, working_dir, antigravity_model, computer_target, rex_command, rex_model, rex_effort
                  FROM bots WHERE id = ?1",
             )
             .map_err(|e| e.to_string())?;
@@ -1661,12 +1665,14 @@ impl Database {
             .filter(|r| !r.trim().is_empty())
             .unwrap_or_else(|| "specialist".to_string());
         let computer_target = default_computer_target();
+        let rex_model = normalize_rex_model(req.rex_model)?;
+        let rex_effort = normalize_rex_effort(req.rex_effort)?;
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.execute(
-                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir, antigravity_model, computer_target, rex_command)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-                params![id, name, req.shape, req.color, req.description, req.system_prompt, now, role, req.provider, req.model, req.working_dir, req.antigravity_model, computer_target, req.rex_command],
+                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir, antigravity_model, computer_target, rex_command, rex_model, rex_effort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, '', ?7, ?7, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                params![id, name, req.shape, req.color, req.description, req.system_prompt, now, role, req.provider, req.model, req.working_dir, req.antigravity_model, computer_target, req.rex_command, rex_model, rex_effort],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1713,6 +1719,14 @@ impl Database {
             .map(normalize_computer_target)
             .unwrap_or(existing.computer_target);
         let rex_command = req.rex_command.unwrap_or(existing.rex_command);
+        let rex_model = match req.rex_model {
+            Some(v) => normalize_rex_model(v)?,
+            None => existing.rex_model,
+        };
+        let rex_effort = match req.rex_effort {
+            Some(v) => normalize_rex_effort(v)?,
+            None => existing.rex_effort,
+        };
 
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
@@ -1721,8 +1735,8 @@ impl Database {
                  is_private=?6, pinned=?7, section=?8, hidden=?9, unread_count=?10,
                  voice=?11, voice_speed=?12, language=?13, computer_status=?14, updated_at=?15,
                  role=?16, provider=?17, model=?18, working_dir=?19, antigravity_model=?20,
-                 computer_target=?21, rex_command=?22
-                 WHERE id=?23",
+                 computer_target=?21, rex_command=?22, rex_model=?23, rex_effort=?24
+                 WHERE id=?25",
                 params![
                     name,
                     shape,
@@ -1746,6 +1760,8 @@ impl Database {
                     antigravity_model,
                     computer_target,
                     rex_command,
+                    rex_model,
+                    rex_effort,
                     id
                 ],
             )
@@ -6008,7 +6024,7 @@ impl Database {
                 "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                         section, hidden, unread_count, voice, voice_speed, language, computer_status,
                         last_message_preview, last_message_at, created_at, updated_at,
-                        role, provider, model, working_dir, antigravity_model, computer_target, rex_command
+                        role, provider, model, working_dir, antigravity_model, computer_target, rex_command, rex_model, rex_effort
                  FROM bots
                  WHERE updated_at > ?1
                  ORDER BY pinned DESC, last_message_at DESC",
@@ -7780,6 +7796,8 @@ mod tests {
                 working_dir: Some("/tmp".into()),
                 antigravity_model: None,
                 rex_command: None,
+                rex_model: None,
+                rex_effort: None,
             })
             .unwrap();
         assert_eq!(created.name, "Test Bot");
@@ -8118,6 +8136,8 @@ mod tests {
                 working_dir: None,
                 antigravity_model: None,
                 rex_command: None,
+                rex_model: None,
+                rex_effort: None,
             })
             .unwrap();
 
@@ -9189,6 +9209,8 @@ mod tests {
                 working_dir: None,
                 antigravity_model: None,
                 rex_command: None,
+                rex_model: None,
+                rex_effort: None,
             })
             .unwrap();
 
@@ -9359,6 +9381,8 @@ mod tests {
                 working_dir: None,
                 antigravity_model: Some("gemini-4-neon-high".into()),
                 rex_command: None,
+                rex_model: None,
+                rex_effort: None,
             })
             .unwrap();
         assert_eq!(bot.antigravity_model.as_deref(), Some("gemini-4-neon-high"));

@@ -316,6 +316,45 @@ pub(crate) fn expand_bot_command(command: &str) -> (bool, Vec<String>) {
     }
 }
 
+pub fn bot_agent_command(bot: &Bot) -> String {
+    let base = bot
+        .rex_command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("claude");
+    if !base.eq_ignore_ascii_case("claude") {
+        return base.to_string();
+    }
+    let mut parts = vec!["claude".to_string()];
+    if let Some(model) = bot.rex_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push("--model".to_string());
+        parts.push(model.to_string());
+    }
+    if let Some(effort) = bot.rex_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push("--effort".to_string());
+        parts.push(effort.to_string());
+    }
+    parts.join(" ")
+}
+
+pub async fn ensure_local_rex_server(settings: &AppSettings) -> Result<(), String> {
+    if !settings.rex_server.trim().is_empty() {
+        return Ok(());
+    }
+    let cli = resolve_rex_cli(settings)
+        .ok_or_else(|| "Rex CLI not found. Set its path in Settings.".to_string())?;
+    let output = run_rex_args(&cli, settings, &["server", "start"]).await?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "rex server start failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
 pub async fn check_rex_status(settings: &AppSettings) -> RexStatusResponse {
     let server_target = {
         let s = settings.rex_server.trim();
@@ -1143,6 +1182,7 @@ pub async fn run_rex_bot_turn(
     prompt: &str,
     delta_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> Result<String, String> {
+    ensure_local_rex_server(settings).await?;
     let block = ensure_block(
         settings,
         session_label,
@@ -1483,6 +1523,8 @@ mod tests {
             antigravity_model: None,
             computer_target: "local".into(),
             rex_command: Some("claude".into()),
+            rex_model: None,
+            rex_effort: None,
         };
         assert_eq!(bot_block_label(&bot), "qa-reviewer");
     }
@@ -1519,6 +1561,8 @@ mod tests {
                 working_dir: None,
                 antigravity_model: None,
                 rex_command: Some("claude".into()),
+                rex_model: None,
+                rex_effort: None,
             })
             .unwrap();
         assert_eq!(bot.rex_command.as_deref(), Some("claude"));
@@ -1589,5 +1633,62 @@ mod tests {
                 ]
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod bot_agent_command_tests {
+    use super::*;
+    use crate::models::Bot;
+
+    fn rex_bot(command: Option<&str>, model: Option<&str>, effort: Option<&str>) -> Bot {
+        Bot {
+            id: "bot-x".into(),
+            name: "Reviewer".into(),
+            shape: "square".into(),
+            color: "blue".into(),
+            description: String::new(),
+            system_prompt: String::new(),
+            is_private: false,
+            pinned: false,
+            section: None,
+            hidden: false,
+            unread_count: 0,
+            voice: String::new(),
+            voice_speed: String::new(),
+            language: String::new(),
+            computer_status: String::new(),
+            last_message_preview: String::new(),
+            last_message_at: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            role: "specialist".into(),
+            provider: Some("rex".into()),
+            model: None,
+            working_dir: None,
+            antigravity_model: None,
+            computer_target: "local".into(),
+            rex_command: command.map(str::to_string),
+            rex_model: model.map(str::to_string),
+            rex_effort: effort.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn claude_command_carries_model_and_effort() {
+        let bot = rex_bot(None, Some("opus"), Some("high"));
+        assert_eq!(bot_agent_command(&bot), "claude --model opus --effort high");
+    }
+
+    #[test]
+    fn claude_command_without_overrides_uses_cli_defaults() {
+        let bot = rex_bot(Some("claude"), None, None);
+        assert_eq!(bot_agent_command(&bot), "claude");
+    }
+
+    #[test]
+    fn non_claude_command_ignores_model_and_effort() {
+        let bot = rex_bot(Some("agy"), Some("opus"), Some("high"));
+        assert_eq!(bot_agent_command(&bot), "agy");
     }
 }

@@ -1770,6 +1770,8 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
             antigravity_model: None,
             computer_target: "local".into(),
             rex_command: None,
+            rex_model: None,
+            rex_effort: None,
         };
         let prompt_msg = Message {
             id: "summarize-req".into(),
@@ -4108,6 +4110,8 @@ async fn ask_pr_guide_question_route(
         antigravity_model: None,
         computer_target: "local".into(),
         rex_command: None,
+        rex_model: None,
+        rex_effort: None,
     };
 
     let prompt_msg = Message {
