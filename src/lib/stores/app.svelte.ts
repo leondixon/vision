@@ -202,6 +202,7 @@ export class AppStore {
   decisionReplyTo = $state<ThreadMessage | null>(null);
   decisionPendingAttachments = $state<Attachment[]>([]);
   postingDecision = $state(false);
+  private decisionOpenSeq = 0;
   createThreadReturnView = $state<{
     view: PersistentWorkspaceViewKind;
     botId: string | null;
@@ -435,11 +436,7 @@ export class AppStore {
       this.activeSideThreadId = null;
       this.sideThreadReplyTo = null;
       this.sideThreadPendingAttachments = [];
-      this.activeDecisionId = null;
-      this.activeDecisionThread = null;
-      this.decisionMessages = [];
-      this.decisionReplyTo = null;
-      this.decisionPendingAttachments = [];
+      this.closeDecisionSubChat();
     }
     this.persistUiState();
   }
@@ -455,11 +452,7 @@ export class AppStore {
       this.activeSideThreadId = null;
       this.sideThreadReplyTo = null;
       this.sideThreadPendingAttachments = [];
-      this.activeDecisionId = null;
-      this.activeDecisionThread = null;
-      this.decisionMessages = [];
-      this.decisionReplyTo = null;
-      this.decisionPendingAttachments = [];
+      this.closeDecisionSubChat();
       this.persistUiState();
     } else {
       this.viewerMaximized = false;
@@ -2276,7 +2269,10 @@ export class AppStore {
     }
   }
 
-  async selectThread(id: string, opts?: { preserveSubView?: boolean }) {
+  async selectThread(
+    id: string,
+    opts?: { preserveSubView?: boolean; pendingDecisionId?: string | null }
+  ) {
     this.clearCreateThreadTransient();
     this._activeView = 'thread';
     this._activeThreadId = id;
@@ -2294,7 +2290,8 @@ export class AppStore {
     this.sideThreadReplyTo = null;
     this.sideThreadPendingAttachments = [];
     this.threadDecisions = [];
-    this.activeDecisionId = null;
+    this.decisionOpenSeq += 1;
+    this.activeDecisionId = opts?.pendingDecisionId ?? null;
     this.activeDecisionThread = null;
     this.decisionMessages = [];
     this.decisionReplyTo = null;
@@ -3042,11 +3039,7 @@ export class AppStore {
     this.activeSideThreadId = sideThreadId;
     this.sideThreadReplyTo = null;
     this.sideThreadPendingAttachments = [];
-    this.activeDecisionId = null;
-    this.activeDecisionThread = null;
-    this.decisionMessages = [];
-    this.decisionReplyTo = null;
-    this.decisionPendingAttachments = [];
+    this.closeDecisionSubChat();
     this.persistUiState();
 
     const [sideThread, messages] = await Promise.all([
@@ -3296,9 +3289,45 @@ export class AppStore {
     }
   }
 
+  async openDecisionSideThread(
+    decisionId: string,
+    opts?: { threadId?: string; preserveSideThread?: boolean }
+  ) {
+    const targetThreadId = opts?.threadId ?? this._activeThreadId;
+    if (
+      targetThreadId &&
+      (this._activeThreadId !== targetThreadId || this._activeView !== 'thread')
+    ) {
+      await this.selectThread(targetThreadId, { pendingDecisionId: decisionId });
+      if (
+        this._activeThreadId !== targetThreadId ||
+        this._activeView !== 'thread' ||
+        this.activeDecisionId !== decisionId
+      ) {
+        return;
+      }
+    } else {
+      this._activeView = 'thread';
+      this.botSettingsOpen = false;
+      this.cardFocus = null;
+      this.threadSubView = 'chat';
+      if (!opts?.preserveSideThread) {
+        this.closeSideThread();
+      }
+      this.activeDecisionId = decisionId;
+      this.persistUiState();
+    }
+    return await this.openDecisionSubChat(decisionId);
+  }
+
   async openDecisionSubChat(decisionId: string) {
+    const seq = ++this.decisionOpenSeq;
+    this.activeDecisionId = decisionId;
     try {
       const res = await api.openDecisionSubChat(decisionId);
+      if (seq !== this.decisionOpenSeq) {
+        return;
+      }
       this._threadInfoOpen = false;
       this._viewerOpen = false;
       this.viewerMaximized = false;
@@ -3311,12 +3340,20 @@ export class AppStore {
       this.upsertDecision(res.decision);
       return res;
     } catch (e: any) {
+      if (
+        seq === this.decisionOpenSeq &&
+        this.activeDecisionId === decisionId &&
+        !this.activeDecisionThread
+      ) {
+        this.activeDecisionId = null;
+      }
       this.showToast(e?.message || 'Failed to open decision sub-chat');
       throw e;
     }
   }
 
   closeDecisionSubChat() {
+    this.decisionOpenSeq += 1;
     this.activeDecisionId = null;
     this.activeDecisionThread = null;
     this.decisionMessages = [];
@@ -3492,6 +3529,9 @@ export class AppStore {
     const target = this.threadDecisions.find((d) => d.id === decisionId);
     try {
       await api.deleteDecision(decisionId);
+      if (this.activeDecisionId === decisionId) {
+        this.closeDecisionSubChat();
+      }
       const next = this.threadDecisions.filter((d) => d.id !== decisionId);
       this.threadDecisions = next;
       if (target?.thread_id) {
