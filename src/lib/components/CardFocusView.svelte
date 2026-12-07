@@ -296,18 +296,89 @@
     thread?.slug ?? liveGlobalCard?.thread_slug ?? 'thread'
   );
 
-  // Extract concise suggested replies above composer for unresolved decision cards
-  const suggestedChoices = $derived.by((): string[] => {
-    if (!isDecision || cardResolved) return [];
-    const summary = cardBody.trim();
-    const vsMatch = summary.match(/\b([A-Za-z0-9][^.,;:\n]{2,36})\s+vs\.?\s+([A-Za-z0-9][^.,;:\n]{2,36})/i);
-    const extracted: string[] = [];
-    if (vsMatch) {
-      extracted.push(vsMatch[1].trim(), vsMatch[2].trim());
-    } else {
-      extracted.push('Approve recommended approach', 'Hold — let’s discuss trade-offs first');
+  interface SuggestedOption {
+    label: string;
+    resolution: string;
+  }
+
+  function extractOptionsFromText(raw: string): SuggestedOption[] {
+    const text = raw.trim();
+    if (!text) return [];
+    const options: SuggestedOption[] = [];
+    const seen = new Set<string>();
+    const pushOption = (rawLabel: string, rawResolution: string) => {
+      const label = rawLabel
+        .replace(/[*_`~]/g, '')
+        .replace(/^(?:option\s+[a-z0-9]+|choice\s+[a-z0-9]+)\s*[:–—-]\s*/i, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const resolution = rawResolution.replace(/[*_`~]/g, '').replace(/\s+/g, ' ').trim();
+      if (label.length < 2 || label.length > 64) return;
+      const key = label.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      options.push({
+        label: label.length > 48 ? `${label.slice(0, 47).trimEnd()}…` : label,
+        resolution: resolution.length > 0 ? resolution : label
+      });
+    };
+
+    // 1. Structured option lines (bullets, numbered, or lettered items)
+    for (const line of text.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      // e.g. "- **Option A: SQLite** — fast local store" or "1. **SQLite**: fast local store"
+      const boldMatch = trimmed.match(
+        /^(?:[-*•]|\d+[.)]|[A-Da-d][.)])\s+\*\*([^*]{2,64})\*\*(?:\s*[:–—-]\s*(.+))?$/
+      );
+      if (boldMatch) {
+        const heading = boldMatch[1].trim();
+        const detail = (boldMatch[2] ?? '').trim();
+        pushOption(heading, detail ? `${heading}: ${detail}` : heading);
+        continue;
+      }
+      // e.g. "Option A: Use SQLite" or "A) Use SQLite"
+      const labeledMatch = trimmed.match(
+        /^(?:[-*•]\s+)?(?:option\s+[a-d1-4]|choice\s+[a-d1-4]|[A-D][.)])\s*[:–—-]?\s+(.{3,90})$/i
+      );
+      if (labeledMatch) {
+        const body = labeledMatch[1].trim();
+        const short = body.split(/\s+[—–-]\s+|\s*:\s*/)[0]?.trim() || body;
+        pushOption(short, body);
+      }
     }
-    return extracted;
+    if (options.length >= 2) return options.slice(0, 4);
+
+    // 2. Inline "X vs Y" comparison
+    const vsMatch = text.match(
+      /\b([A-Za-z0-9][^.,;:\n]{2,36})\s+vs\.?\s+([A-Za-z0-9][^.,;:\n]{2,36})/i
+    );
+    if (vsMatch) {
+      pushOption(vsMatch[1], vsMatch[1]);
+      pushOption(vsMatch[2], vsMatch[2]);
+    }
+    return options.slice(0, 4);
+  }
+
+  // Extract concrete selectable options from the latest bot reply (falling back to decision summary)
+  const suggestedChoices = $derived.by((): SuggestedOption[] => {
+    if (!isDecision || cardResolved) return [];
+    for (let i = replies.length - 1; i >= 0; i--) {
+      const rep = replies[i];
+      if (rep.sender_type === 'bot' && rep.content.trim()) {
+        const fromBot = extractOptionsFromText(rep.content);
+        if (fromBot.length > 0) return fromBot;
+        break;
+      }
+    }
+    const fromCard = extractOptionsFromText(cardBody);
+    if (fromCard.length > 0) return fromCard;
+    return [
+      {
+        label: 'Approve recommended approach',
+        resolution: 'Approve recommended approach'
+      }
+    ];
   });
 
   let scrollRaf: number | null = null;
@@ -539,16 +610,6 @@
                   {@html renderThreadMarkdown(rep.content, knownBotNames)}
                 </div>
               </div>
-              {#if isUser && isDecision && !cardResolved && liveDecision}
-                <button
-                  type="button"
-                  class="use-answer-btn"
-                  onclick={() => store.resolveDecision(liveDecision.id, rep.content)}
-                >
-                  <Check size={11} />
-                  <span>Use as answer & resolve</span>
-                </button>
-              {/if}
             </div>
           </div>
         {/each}
@@ -564,7 +625,7 @@
         {#if isStreaming}
           <div class="msg-row live">
             <div class="msg-col">
-              <div class="speaker-line">
+              <div class="speaker-line" aria-label="Agent is working">
                 <BotAvatar
                   shape={thinkingBot?.bot_shape || cardAuthor.shape || 'hexagon'}
                   color={thinkingBot?.bot_color || cardAuthor.color || '#4d9bff'}
@@ -580,10 +641,6 @@
                     {@html renderThreadMarkdown(cleanStreamingText, knownBotNames)}
                   </div>
                 </div>
-              {:else}
-                <div class="live-dots-bubble" aria-label="Agent is working">
-                  <TypingDots size={5.5} color="var(--text-muted)" />
-                </div>
               {/if}
             </div>
           </div>
@@ -595,21 +652,18 @@
   {#if isDecision && !cardResolved && suggestedChoices.length > 0 && liveDecision}
     <div class="focus-suggestions">
       <div class="focus-suggestions-inner">
-        <span class="ts-label">Suggested replies</span>
+        <span class="ts-label">Choose option to resolve</span>
         <div class="ts-chips">
-          {#each suggestedChoices as choice (choice)}
+          {#each suggestedChoices as choice (choice.label)}
             <button
               type="button"
               class="choice-chip"
-              onclick={() => {
-                if (choice.startsWith('Hold')) {
-                  replyDraft = "Let's discuss the trade-offs before locking this in.";
-                } else {
-                  void store.resolveDecision(liveDecision.id, choice);
-                }
-              }}
+              title="Click to select and resolve with this option"
+              aria-label={`Resolve with option: ${choice.label}`}
+              onclick={() => void store.resolveDecision(liveDecision.id, choice.resolution)}
             >
-              {choice}
+              <Check size={11} aria-hidden="true" />
+              <span>{choice.label}</span>
             </button>
           {/each}
         </div>
@@ -1044,38 +1098,6 @@
     color: var(--accent-color);
   }
 
-  .live-dots-bubble {
-    display: inline-flex;
-    align-items: center;
-    padding: 8px 14px;
-    border-radius: 18px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    width: fit-content;
-    margin-top: 2px;
-  }
-
-  .use-answer-btn {
-    align-self: flex-end;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    margin-top: 3px;
-    padding: 4px 11px;
-    border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    font-weight: 500;
-    transition: background 0.14s ease, color 0.14s ease;
-  }
-
-  .use-answer-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-strong);
-  }
-
   .tp-empty {
     font-size: 13px;
     color: var(--text-muted);
@@ -1109,6 +1131,9 @@
   }
 
   .choice-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     padding: 6px 12px;
     border-radius: 999px;
     background: var(--bg-surface);

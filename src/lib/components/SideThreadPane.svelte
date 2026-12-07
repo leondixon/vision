@@ -1092,10 +1092,6 @@
                     {@html renderThreadMarkdown(cleanActiveStreamingText, knownBotNames)}
                   </div>
                 </div>
-              {:else}
-                <div class="live-dots-bubble" aria-label="Agent is working">
-                  <TypingDots size={5.5} color="#f59e0b" />
-                </div>
               {/if}
             </div>
           </div>
@@ -2110,17 +2106,6 @@
     align-items: center;
     gap: 8px;
     padding: 6px 14px;
-  }
-
-  .live-dots-bubble {
-    display: inline-flex;
-    align-items: center;
-    padding: 7px 11px;
-    border-radius: 11px;
-    background: var(--bg-surface);
-    border: 1px solid rgba(245, 158, 11, 0.25);
-    width: fit-content;
-    margin-top: 4px;
   }
 
   .scroll-bottom-btn {

@@ -1400,124 +1400,24 @@ async fn update_decision(
         Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
     };
 
-    let mut main_message: Option<ThreadMessage> = None;
-    if prev.status != "resolved" && updated.status == "resolved" && post_to_main {
-        let settings = state.db.get_settings().unwrap_or_default();
-        let content = if !updated.resolution.trim().is_empty() {
-            format!(
-                "**Decision resolved: {}**\n\n{}",
-                updated.title,
-                updated.resolution.trim()
+    let (main_message, parent_thread, ready_for_spec, ready_to_resume) =
+        if prev.status != "resolved" && updated.status == "resolved" {
+            let effects =
+                crate::runs::apply_decision_resolved_side_effects(&state.db, &updated, post_to_main);
+            (
+                effects.main_message,
+                effects.parent_thread,
+                effects.ready_for_spec,
+                effects.ready_to_resume,
             )
         } else {
-            format!("**Decision resolved: {}**", updated.title)
+            (
+                None,
+                state.db.get_thread(&updated.thread_id).ok().flatten(),
+                false,
+                false,
+            )
         };
-        let metadata = json!({
-            "kind": "decision_resolved",
-            "decision_id": updated.id,
-            "decision_title": updated.title,
-            "resolution": updated.resolution,
-            "sub_thread_id": updated.sub_thread_id,
-            "side_thread_id": updated.side_thread_id,
-        });
-        if let Ok(msg) = state.db.insert_thread_message(
-            &updated.thread_id,
-            "user",
-            None,
-            &settings.user_name,
-            None,
-            None,
-            None,
-            &content,
-            updated.source_message_id.clone(),
-            vec![],
-            vec![],
-            Some(metadata),
-            false,
-        ) {
-            main_message = Some(msg);
-        }
-    }
-
-    if prev.status != "resolved" && updated.status == "resolved" {
-        if let Some(ref target_layer) = updated.refines_layer {
-            if let Ok(Some(parent)) = state.db.get_thread(&updated.thread_id) {
-                if let Some(mut wf) = parent.workflow.clone() {
-                    let now = Utc::now().to_rfc3339();
-                    let res_trimmed = updated.resolution.trim();
-                    let note = if !res_trimmed.is_empty()
-                        && !res_trimmed.eq_ignore_ascii_case("approved")
-                        && !res_trimmed.eq_ignore_ascii_case("resolved")
-                    {
-                        res_trimmed.to_string()
-                    } else if let Some(ref prop) = updated.proposed_change {
-                        if !prop.trim().is_empty() {
-                            prop.trim().to_string()
-                        } else {
-                            updated.title.clone()
-                        }
-                    } else {
-                        updated.title.clone()
-                    };
-                    let section = updated
-                        .refines_section
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| updated.title.clone());
-
-                    match target_layer.as_str() {
-                        "goal" => {
-                            let prev_auto_title = wf.auto_thread_title.clone();
-                            wf.goal_version = wf.goal_version.max(1) + 1;
-                            wf.last_refined_note = Some(if note == updated.title {
-                                note
-                            } else {
-                                format!("{}: {}", updated.title, note)
-                            });
-                            wf.last_refined_section = Some(section);
-                            wf.last_refined_at = Some(now.clone());
-                            wf.updated_at = now;
-                            let prev_goal = wf.goal.clone();
-                            let _ = state.db.sync_thread_title_from_goal(
-                                &parent,
-                                &mut wf,
-                                Some(prev_goal.as_str()),
-                                prev_auto_title.as_deref(),
-                                None,
-                            );
-                        }
-                        "product" => {
-                            wf.product_promoted_at = Some(now.clone());
-                            wf.last_refined_section = Some(section);
-                            wf.updated_at = now;
-                        }
-                        "technical" => {
-                            wf.technical_promoted_at = Some(now.clone());
-                            wf.last_refined_section = Some(section);
-                            wf.updated_at = now;
-                        }
-                        _ => {}
-                    }
-                    let _ = state.db.update_thread_workflow(&updated.thread_id, Some(&wf));
-                }
-            }
-        }
-    }
-
-    let parent_thread = state.db.get_thread(&updated.thread_id).ok().flatten();
-    let ready_for_spec = prev.status != "resolved"
-        && updated.status == "resolved"
-        && parent_thread.as_ref().is_some_and(|t| {
-            t.workflow.as_ref().is_some_and(|w| w.stage == "grilling")
-                && t.open_decision_count == 0
-                && t.decision_count > 0
-        });
-    let ready_to_resume = prev.status != "resolved"
-        && updated.status == "resolved"
-        && parent_thread.as_ref().is_some_and(|t| {
-            t.workflow.as_ref().is_some_and(|w| w.stage == "implementing")
-                && t.open_decision_count == 0
-        });
     Json(json!({
         "decision": updated,
         "main_message": main_message,

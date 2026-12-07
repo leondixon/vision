@@ -403,7 +403,13 @@
         chatterCount++;
         continue;
       }
-      if (kind === 'decision_needed' || kind === 'decision_resolved' || kind === 'workflow_resume') {
+      if (kind === 'decision_needed' || kind === 'workflow_resume') {
+        continue;
+      }
+      if (
+        kind === 'outcome_card' &&
+        (msg.metadata?.source_kind === 'decision' || Boolean(msg.metadata?.decision_id))
+      ) {
         continue;
       }
       if (kind === 'status_update') {

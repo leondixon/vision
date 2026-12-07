@@ -130,6 +130,145 @@ fn trigger_background_guide_sync(db: Database, thread_id: String) {
     }
 }
 
+pub struct DecisionResolutionEffects {
+    pub main_message: Option<ThreadMessage>,
+    pub parent_thread: Option<Thread>,
+    pub ready_for_spec: bool,
+    pub ready_to_resume: bool,
+}
+
+/// Applies side effects when a decision transitions from open -> resolved:
+/// posts a single concise `decision_resolved` outcome card to the parent main thread,
+/// applies any `refines_layer` workflow promotion, reloads parent thread, and triggers Guide sync.
+pub fn apply_decision_resolved_side_effects(
+    db: &Database,
+    updated: &ThreadDecision,
+    post_to_main: bool,
+) -> DecisionResolutionEffects {
+    let mut main_message: Option<ThreadMessage> = None;
+    if post_to_main {
+        let settings = db.get_settings().unwrap_or_default();
+        let content = if !updated.resolution.trim().is_empty() {
+            format!(
+                "**Decision resolved: {}**\n\n{}",
+                updated.title,
+                updated.resolution.trim()
+            )
+        } else {
+            format!("**Decision resolved: {}**", updated.title)
+        };
+        let metadata = json!({
+            "kind": "decision_resolved",
+            "decision_id": updated.id,
+            "decision_title": updated.title,
+            "resolution": updated.resolution,
+            "sub_thread_id": updated.sub_thread_id,
+            "side_thread_id": updated.side_thread_id,
+        });
+        if let Ok(msg) = db.insert_thread_message(
+            &updated.thread_id,
+            "user",
+            None,
+            &settings.user_name,
+            None,
+            None,
+            None,
+            &content,
+            updated.source_message_id.clone(),
+            vec![],
+            vec![],
+            Some(metadata),
+            false,
+        ) {
+            main_message = Some(msg);
+        }
+    }
+
+    if let Some(ref target_layer) = updated.refines_layer {
+        if let Ok(Some(parent)) = db.get_thread(&updated.thread_id) {
+            if let Some(mut wf) = parent.workflow.clone() {
+                let now = Utc::now().to_rfc3339();
+                let res_trimmed = updated.resolution.trim();
+                let note = if !res_trimmed.is_empty()
+                    && !res_trimmed.eq_ignore_ascii_case("approved")
+                    && !res_trimmed.eq_ignore_ascii_case("resolved")
+                {
+                    res_trimmed.to_string()
+                } else if let Some(ref prop) = updated.proposed_change {
+                    if !prop.trim().is_empty() {
+                        prop.trim().to_string()
+                    } else {
+                        updated.title.clone()
+                    }
+                } else {
+                    updated.title.clone()
+                };
+                let section = updated
+                    .refines_section
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| updated.title.clone());
+
+                match target_layer.as_str() {
+                    "goal" => {
+                        let prev_auto_title = wf.auto_thread_title.clone();
+                        wf.goal_version = wf.goal_version.max(1) + 1;
+                        wf.last_refined_note = Some(if note == updated.title {
+                            note
+                        } else {
+                            format!("{}: {}", updated.title, note)
+                        });
+                        wf.last_refined_section = Some(section);
+                        wf.last_refined_at = Some(now.clone());
+                        wf.updated_at = now;
+                        let prev_goal = wf.goal.clone();
+                        let _ = db.sync_thread_title_from_goal(
+                            &parent,
+                            &mut wf,
+                            Some(prev_goal.as_str()),
+                            prev_auto_title.as_deref(),
+                            None,
+                        );
+                    }
+                    "product" => {
+                        wf.product_promoted_at = Some(now.clone());
+                        wf.last_refined_section = Some(section);
+                        wf.updated_at = now;
+                    }
+                    "technical" => {
+                        wf.technical_promoted_at = Some(now.clone());
+                        wf.last_refined_section = Some(section);
+                        wf.updated_at = now;
+                    }
+                    _ => {}
+                }
+                let _ = db.update_thread_workflow(&updated.thread_id, Some(&wf));
+            }
+        }
+    }
+
+    let parent_thread = db.get_thread(&updated.thread_id).ok().flatten();
+    let ready_for_spec = parent_thread.as_ref().is_some_and(|t| {
+        t.workflow.as_ref().is_some_and(|w| w.stage == "grilling")
+            && t.open_decision_count == 0
+            && t.decision_count > 0
+    });
+    let ready_to_resume = parent_thread.as_ref().is_some_and(|t| {
+        t.workflow
+            .as_ref()
+            .is_some_and(|w| w.stage == "implementing")
+            && t.open_decision_count == 0
+    });
+    trigger_background_guide_sync(db.clone(), updated.thread_id.clone());
+
+    DecisionResolutionEffects {
+        main_message,
+        parent_thread,
+        ready_for_spec,
+        ready_to_resume,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotRunState {
     pub bot_id: String,
@@ -671,6 +810,7 @@ struct HandoffOutcomeInfo {
     raw_full_text: String,
     final_content: String,
     explicit_outcome: Option<String>,
+    explicit_decision_resolution: Option<String>,
     all_art_ids: Vec<String>,
     is_blocked: bool,
 }
@@ -1691,6 +1831,11 @@ impl RunManager {
         summary: &str,
         art_ids: &[String],
     ) -> Option<ThreadMessage> {
+        // Decision-settling side threads never auto-post raw chat as `outcome_card`;
+        // only the settled `decision_resolved` outcome goes to the main chat.
+        if sub_thread.decision_id.is_some() {
+            return None;
+        }
         let mut meta = json!({
             "kind": "outcome_card",
             "status": "completed",
@@ -2483,8 +2628,12 @@ impl RunManager {
 
         let (visible_prose, explicit_outcome) =
             orchestrator::parse_implementation_outcome(&clean_prose);
+        let (visible_prose, explicit_decision_resolution) =
+            orchestrator::parse_decision_resolution(&visible_prose);
         let final_content = if visible_prose.trim().is_empty() {
-            if let Some(ref outcome_text) = explicit_outcome {
+            if let Some(ref res_text) = explicit_decision_resolution {
+                res_text.clone()
+            } else if let Some(ref outcome_text) = explicit_outcome {
                 outcome_text.clone()
             } else if !artifact_blocks.is_empty() {
                 "Opened in Viewer.".to_string()
@@ -2718,6 +2867,7 @@ impl RunManager {
             raw_full_text: full_text,
             final_content,
             explicit_outcome,
+            explicit_decision_resolution,
             all_art_ids,
             is_blocked,
         }
@@ -2761,6 +2911,8 @@ impl RunManager {
             .map(|m| m.content)
             .unwrap_or_default();
         let mut subchat_candidates: Vec<SubchatOutcomeCandidate> = Vec::new();
+        let mut explicit_decision_resolution: Option<String> = None;
+        let mut latest_decision_bot_reply: Option<String> = None;
         let mut stop_rx = handle.stop_tx.subscribe();
 
         // Phase 1: Initial responders (skipped while resuming an in-flight handoff)
@@ -3035,8 +3187,12 @@ impl RunManager {
                 let clean_prose = orchestrator::strip_acp_activity_markers(&stripped_content);
                 let (visible_prose, explicit_outcome) =
                     orchestrator::parse_implementation_outcome(&clean_prose);
+                let (visible_prose, turn_decision_resolution) =
+                    orchestrator::parse_decision_resolution(&visible_prose);
                 let final_content = if visible_prose.trim().is_empty() {
-                    if let Some(ref outcome_text) = explicit_outcome {
+                    if let Some(ref res_text) = turn_decision_resolution {
+                        res_text.clone()
+                    } else if let Some(ref outcome_text) = explicit_outcome {
                         outcome_text.clone()
                     } else if !artifact_blocks.is_empty() {
                         "Opened in Viewer.".to_string()
@@ -3134,16 +3290,25 @@ impl RunManager {
                     );
                 }
 
-                subchat_candidates.push(SubchatOutcomeCandidate {
-                    responder: responder.clone(),
-                    raw_full_text: collected.full_text,
-                    final_content,
-                    explicit_outcome,
-                    all_art_ids,
-                    is_blocked: sig.status == "blocked"
-                        || sig.status == "failed"
-                        || created_open_decision,
-                });
+                if thread.decision_id.is_some() {
+                    if let Some(res) = turn_decision_resolution {
+                        explicit_decision_resolution = Some(res);
+                    }
+                    if !final_content.trim().is_empty() {
+                        latest_decision_bot_reply = Some(final_content.clone());
+                    }
+                } else if !state.is_main_thread {
+                    subchat_candidates.push(SubchatOutcomeCandidate {
+                        responder: responder.clone(),
+                        raw_full_text: collected.full_text,
+                        final_content,
+                        explicit_outcome,
+                        all_art_ids,
+                        is_blocked: sig.status == "blocked"
+                            || sig.status == "failed"
+                            || created_open_decision,
+                    });
+                }
             }
 
             state.pending_responders.pop_front();
@@ -3430,7 +3595,14 @@ impl RunManager {
                     if outcome.is_blocked {
                         had_blocked_handoff = true;
                     }
-                    if !state.is_main_thread {
+                    if thread.decision_id.is_some() {
+                        if let Some(res) = outcome.explicit_decision_resolution.clone() {
+                            explicit_decision_resolution = Some(res);
+                        }
+                        if !outcome.final_content.trim().is_empty() {
+                            latest_decision_bot_reply = Some(outcome.final_content.clone());
+                        }
+                    } else if !state.is_main_thread {
                         subchat_candidates.push(SubchatOutcomeCandidate {
                             responder: outcome.responder.clone(),
                             raw_full_text: outcome.raw_full_text.clone(),
@@ -3591,7 +3763,10 @@ impl RunManager {
                     trigger_background_guide_sync(self.db.clone(), thread.id.clone());
                 }
             }
-        } else if !state.is_main_thread && root_thread_id != thread.id {
+        } else if !state.is_main_thread
+            && thread.decision_id.is_none()
+            && root_thread_id != thread.id
+        {
             if !had_blocked_handoff {
                 if let Some(cand) =
                     select_promotable_subchat_outcome(&trigger_user_text, &subchat_candidates)
@@ -3611,6 +3786,59 @@ impl RunManager {
                         &summary,
                         &cand.all_art_ids,
                     );
+                }
+            }
+        } else if let Some(ref dec_id) = thread.decision_id {
+            if !had_blocked_handoff {
+                let detected_resolution = explicit_decision_resolution.or_else(|| {
+                    latest_decision_bot_reply
+                        .as_deref()
+                        .and_then(|reply| {
+                            orchestrator::detect_selected_decision_outcome(
+                                &trigger_user_text,
+                                reply,
+                            )
+                        })
+                });
+                if let Some(resolution) = detected_resolution {
+                    if let Ok(Some(existing)) = self.db.get_decision(dec_id) {
+                        if existing.status != "resolved" {
+                            if let Ok(Some(updated_dec)) = self.db.update_decision(
+                                dec_id,
+                                UpdateDecisionReq {
+                                    status: Some("resolved".to_string()),
+                                    resolution: Some(resolution),
+                                    ..Default::default()
+                                },
+                            ) {
+                                let effects = apply_decision_resolved_side_effects(
+                                    &self.db,
+                                    &updated_dec,
+                                    true,
+                                );
+                                if let Ok(all_decisions) =
+                                    self.db.list_thread_decisions(&root_thread_id, None)
+                                {
+                                    let _ = handle.tx.send(RunEvent::Thread(
+                                        ThreadStreamEvent::DecisionsUpdated {
+                                            thread_id: root_thread_id.clone(),
+                                            decisions: all_decisions,
+                                        },
+                                    ));
+                                }
+                                if let (Some(main_msg), Some(parent_thread)) =
+                                    (effects.main_message, effects.parent_thread)
+                                {
+                                    let _ = handle.tx.send(RunEvent::Thread(
+                                        ThreadStreamEvent::ParentOutcomePosted {
+                                            message: main_msg,
+                                            thread: parent_thread,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4866,35 +5094,49 @@ mod tests {
         assert_eq!(side_meta["side_thread_id"], side_thread.id);
         assert_eq!(side_meta["source_thread_title"], "Side Implementation");
 
-        let dec_posted = rm
-            .post_subchat_outcome_to_parent(
-                &handle,
-                &dec_thread,
-                &main_thread.id,
-                &bot,
-                "Implemented JWT auth mode.",
-                "Implemented JWT auth mode",
-                &[],
-            )
-            .expect("Expected decision sub-chat outcome message");
-        let dec_meta = dec_posted.metadata.as_ref().unwrap();
-        assert_eq!(dec_meta["kind"], "outcome_card");
-        assert_eq!(dec_meta["source_kind"], "decision");
-        assert_eq!(dec_meta["decision_id"], decision.id);
+        let dec_posted = rm.post_subchat_outcome_to_parent(
+            &handle,
+            &dec_thread,
+            &main_thread.id,
+            &bot,
+            "Implemented JWT auth mode.",
+            "Implemented JWT auth mode",
+            &[],
+        );
+        assert!(
+            dec_posted.is_none(),
+            "Decision sub-threads must not auto-post raw chat as outcome_card into main thread"
+        );
 
         let main_msgs = db.list_thread_messages(&main_thread.id).unwrap();
-        assert_eq!(main_msgs.len(), 2);
+        assert_eq!(main_msgs.len(), 1);
 
         let ev1 = rx.try_recv().unwrap();
         assert!(matches!(
             ev1,
             RunEvent::Thread(ThreadStreamEvent::ParentOutcomePosted { .. })
         ));
-        let ev2 = rx.try_recv().unwrap();
-        assert!(matches!(
-            ev2,
-            RunEvent::Thread(ThreadStreamEvent::ParentOutcomePosted { .. })
-        ));
+        assert!(rx.try_recv().is_err());
+
+        // Resolving the decision posts ONLY the concise `decision_resolved` outcome to main thread.
+        let resolved = db
+            .update_decision(
+                &decision.id,
+                UpdateDecisionReq {
+                    status: Some("resolved".into()),
+                    resolution: Some("Use JWT with PKCE.".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let effects = apply_decision_resolved_side_effects(&db, &resolved, true);
+        let outcome_msg = effects.main_message.expect("Expected decision_resolved message");
+        assert_eq!(outcome_msg.thread_id, main_thread.id);
+        let meta = outcome_msg.metadata.as_ref().unwrap();
+        assert_eq!(meta["kind"], "decision_resolved");
+        assert_eq!(meta["decision_id"], decision.id);
+        assert_eq!(meta["resolution"], "Use JWT with PKCE.");
     }
 
     #[test]

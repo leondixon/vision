@@ -1962,6 +1962,138 @@ pub fn parse_implementation_outcome(raw: &str) -> (String, Option<String>) {
     (remove_span(raw, start, end), Some(trimmed_body.to_string()))
 }
 
+/// Extracts a fenced ```decision-resolution ... ``` block from a decision sub-chat bot response.
+pub fn parse_decision_resolution(raw: &str) -> (String, Option<String>) {
+    let Some((start, end, body)) =
+        extract_fenced_block_ci(raw, b"```decision-resolution", true)
+    else {
+        return (raw.trim().to_string(), None);
+    };
+    let trimmed_body = body.trim();
+    if trimmed_body.is_empty() {
+        return (raw.trim().to_string(), None);
+    }
+    (remove_span(raw, start, end), Some(trimmed_body.to_string()))
+}
+
+/// Detects when the user has selected/confirmed an outcome in a decision side chat and the bot
+/// confirmed it (not still asking/waiting on the user), returning a concise resolution summary.
+pub fn detect_selected_decision_outcome(user_text: &str, bot_reply: &str) -> Option<String> {
+    let user_trimmed = user_text.trim();
+    let bot_trimmed = bot_reply.trim();
+    if user_trimmed.is_empty() || bot_trimmed.is_empty() {
+        return None;
+    }
+    if user_trimmed.ends_with('?') {
+        return None;
+    }
+    if looks_like_waiting_on_user(bot_trimmed) || bot_trimmed.ends_with('?') {
+        return None;
+    }
+
+    let user_lower = user_trimmed.to_ascii_lowercase();
+    let normalized = user_lower.trim_matches(|c: char| matches!(c, '.' | '!' | ',' | ':' | ';'));
+    let exact_short = [
+        "a",
+        "b",
+        "c",
+        "d",
+        "1",
+        "2",
+        "3",
+        "4",
+        "#1",
+        "#2",
+        "#3",
+        "option a",
+        "option b",
+        "option c",
+        "option 1",
+        "option 2",
+        "option 3",
+        "yes",
+        "yep",
+        "confirmed",
+        "approved",
+        "agreed",
+        "lgtm",
+        "locked in",
+        "sounds good",
+    ];
+    let selection_phrases = [
+        "let's go with",
+        "lets go with",
+        "go with",
+        "i'll go with",
+        "ill go with",
+        "i choose",
+        "i pick",
+        "we'll use",
+        "well use",
+        "let's use",
+        "lets use",
+        "use option",
+        "pick option",
+        "choose option",
+        "do option",
+        "option a",
+        "option b",
+        "option c",
+        "option 1",
+        "option 2",
+        "option 3",
+        "lock it in",
+        "locked in",
+        "sounds good",
+        "that works",
+        "agreed",
+        "approved",
+        "confirmed",
+        "settled",
+        "decided on",
+        "final answer",
+        "go ahead",
+        "let's do",
+        "lets do",
+        "ship it",
+    ];
+
+    let user_selected = exact_short.contains(&normalized)
+        || selection_phrases.iter().any(|p| user_lower.contains(p));
+    if !user_selected {
+        return None;
+    }
+
+    let cleaned = strip_code_fences(&strip_decision_sections(bot_trimmed));
+    let candidate_para = cleaned
+        .split("\n\n")
+        .map(str::trim)
+        .find(|p| !p.is_empty() && !p.starts_with('#'))
+        .unwrap_or(cleaned.trim());
+    let summary_raw = if !candidate_para.is_empty() && !is_trivial_status_text(candidate_para) {
+        strip_markdown_inline(candidate_para)
+    } else {
+        let sig = extract_status_summary(&cleaned, "");
+        if !sig.summary.trim().is_empty() && !is_trivial_status_text(&sig.summary) {
+            sig.summary
+        } else {
+            user_trimmed.to_string()
+        }
+    };
+    let collapsed: String = summary_raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return Some(user_trimmed.to_string());
+    }
+    let capped: String = if collapsed.chars().count() > 240 {
+        let mut s: String = collapsed.chars().take(239).collect();
+        s.push('…');
+        s
+    } else {
+        collapsed
+    };
+    Some(capped)
+}
+
 /// Returns true when the user's sub-chat message agrees to or instructs implementation.
 pub fn user_agreed_implementation(text: &str) -> bool {
     let trimmed = text.trim();
@@ -4893,5 +5025,46 @@ Handing off to @Builder."#;
         assert_eq!(steps[3].owner.as_deref(), Some("Builder"));
         assert_eq!(steps[4].title, "Verify end-to-end tests & SSE events");
         assert_eq!(steps[4].owner.as_deref(), Some("QA Reviewer"));
+    }
+
+    #[test]
+    fn test_parse_decision_resolution_extracts_and_strips_fence() {
+        let raw = "Locked in! We'll use PKCE.\n\n```decision-resolution\nUse OAuth2 PKCE with 15-minute access tokens.\n```";
+        let (visible, res) = parse_decision_resolution(raw);
+        assert_eq!(visible, "Locked in! We'll use PKCE.");
+        assert_eq!(
+            res.as_deref(),
+            Some("Use OAuth2 PKCE with 15-minute access tokens.")
+        );
+
+        let (plain_vis, plain_res) = parse_decision_resolution("Just weighing trade-offs here.");
+        assert_eq!(plain_vis, "Just weighing trade-offs here.");
+        assert!(plain_res.is_none());
+    }
+
+    #[test]
+    fn test_detect_selected_decision_outcome_positive_and_negative() {
+        // User selects option and bot confirms -> auto-resolve
+        let picked = detect_selected_decision_outcome(
+            "Let's go with Option B (SQLite)",
+            "Sounds good — we'll store thread state in SQLite with WAL mode enabled.",
+        );
+        assert!(picked
+            .as_deref()
+            .is_some_and(|s| s.contains("SQLite")));
+
+        // User asks a question -> do NOT auto-resolve
+        assert!(detect_selected_decision_outcome(
+            "Can you explain the difference between A and B?",
+            "Option A is simpler while Option B scales better."
+        )
+        .is_none());
+
+        // Bot is still waiting on user -> do NOT auto-resolve
+        assert!(detect_selected_decision_outcome(
+            "Sounds good",
+            "Before we lock this in, would you prefer JWT or session cookies?"
+        )
+        .is_none());
     }
 }

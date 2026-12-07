@@ -896,7 +896,35 @@ export class AppStore {
       ) {
         this.threadMessages = this.upsertById(this.threadMessages, ev.message);
       }
-      this.showToast('Outcome posted to main thread');
+      if (ev.message?.metadata?.kind === 'decision_resolved') {
+        const title = ev.message.metadata.decision_title || 'Decision';
+        this.showToast(`Decision resolved: "${title}"`);
+        const parentThread = ev.thread;
+        if (parentThread && !this.isThreadStreaming(parentThread.id)) {
+          const stage = parentThread.workflow?.stage;
+          const openCount = parentThread.open_decision_count ?? 0;
+          const totalCount = parentThread.decision_count ?? 0;
+          if (stage === 'grilling' && openCount === 0 && totalCount > 0) {
+            if (this._activeThreadId === parentThread.id) {
+              this.cardFocus = null;
+              this.threadSubView = 'chat';
+              this.persistUiState();
+            }
+            this.showToast('All grill decisions settled — drafting spec…');
+            void this.draftThreadSpec(parentThread.id);
+          } else if (stage === 'implementing' && openCount === 0) {
+            if (this._activeThreadId === parentThread.id) {
+              this.cardFocus = null;
+              this.threadSubView = 'chat';
+              this.persistUiState();
+            }
+            this.showToast('Decisions resolved — resuming execution…');
+            void this.resumeThreadWorkflow(parentThread.id);
+          }
+        }
+      } else {
+        this.showToast('Outcome posted to main thread');
+      }
       void this.refreshGlobalActivity();
     } else if (ev.type === 'stream_complete') {
       this.clearThreadStreamState(threadId);
