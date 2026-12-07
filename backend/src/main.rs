@@ -14,6 +14,7 @@ mod routes;
 mod runs;
 mod scheduler;
 mod teach;
+mod worktrees;
 
 use crate::db::Database;
 use crate::routes::{build_router, AppState};

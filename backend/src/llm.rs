@@ -360,6 +360,16 @@ fn resolve_thread_system_prompt(
             );
         }
     }
+    if let Some(br) = thread
+        .worktree_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        extra.push_str(&format!(
+            "\n\nGit worktree isolation: You are working in isolated git worktree branch `{br}` — commit changes on this branch and never switch branches or touch the base checkout directly."
+        ));
+    }
     if let Some(ws) = workspace_context {
         if !ws.trim().is_empty() {
             extra.push_str("\n\n");
@@ -713,14 +723,31 @@ pub fn stream_thread_reply(
         let prompt = format_thread_prompt_from_turns(&thread, &history_turns, &bot.name);
 
         let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
+        let worktree_base_canon = thread
+            .worktree_base_repo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| std::path::PathBuf::from(s)));
         let extra_project_dirs: Vec<String> = thread
             .projects
             .iter()
             .map(|p| p.path.trim())
             .filter(|s| {
-                !s.is_empty()
-                    && Path::new(s).is_dir()
-                    && effective_working_dir.as_deref() != Some(*s)
+                if s.is_empty()
+                    || !Path::new(s).is_dir()
+                    || effective_working_dir.as_deref() == Some(*s)
+                {
+                    return false;
+                }
+                if let Some(ref base_canon) = worktree_base_canon {
+                    let p_canon =
+                        std::fs::canonicalize(s).unwrap_or_else(|_| std::path::PathBuf::from(s));
+                    if &p_canon == base_canon {
+                        return false;
+                    }
+                }
+                true
             })
             .map(str::to_string)
             .collect();

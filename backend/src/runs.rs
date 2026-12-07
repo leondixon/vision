@@ -1093,6 +1093,13 @@ impl RunManager {
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
             .ok_or_else(|| (StatusCode::NOT_FOUND, "Thread not found".to_string()))?;
 
+        // Best-effort ensure this thread has an isolated git worktree before bots run.
+        if crate::worktrees::ensure_thread_worktree(&self.db, &thread).is_ok() {
+            if let Ok(Some(refreshed)) = self.db.get_thread(&thread.id) {
+                thread = refreshed;
+            }
+        }
+
         let all_bots = self
             .db
             .list_bots()
@@ -2888,6 +2895,13 @@ impl RunManager {
                 .finish_agent_run(&handle.run_id, "cancelled", Some("Thread not found"));
             return;
         };
+
+        // Best-effort ensure isolated git worktree before executing bot turns.
+        if crate::worktrees::ensure_thread_worktree(&self.db, &thread).is_ok() {
+            if let Ok(Some(refreshed)) = self.db.get_thread(&thread.id) {
+                thread = refreshed;
+            }
+        }
 
         let all_bots = self.db.list_bots().unwrap_or_default();
         let settings = self.db.get_settings().unwrap_or_default();

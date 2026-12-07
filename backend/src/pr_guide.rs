@@ -262,7 +262,12 @@ pub fn resolve_pr_guide_roots(
     scope_type: &str,
     scope_id: Option<&str>,
 ) -> Vec<PrGuideRoot> {
-    let allowed = artifacts::resolve_allowed_workspace_roots(db, scope_type, scope_id);
+    let mut allowed = artifacts::resolve_allowed_workspace_roots(db, scope_type, scope_id);
+    if scope_type == "thread" {
+        // Put thread.acp_working_dir (e.g. isolated git worktree) first before thread.projects
+        // so Guide diffs the thread's isolated worktree branch by default.
+        allowed.sort_by_key(|r| if r.source == "acp_working_dir" { 0 } else { 1 });
+    }
     let mut roots: Vec<PrGuideRoot> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
@@ -273,6 +278,7 @@ pub fn resolve_pr_guide_roots(
                 let label = if r.label.trim().is_empty()
                     || r.label == "Default Workspace"
                     || r.label == "Thread Workspace"
+                    || r.label == "Parent Workspace"
                 {
                     dir_display_name(&toplevel)
                 } else {

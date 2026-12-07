@@ -697,9 +697,34 @@ pub struct Thread {
     #[serde(default)]
     pub acp_working_dir: Option<String>,
     #[serde(default)]
+    pub worktree_branch: Option<String>,
+    #[serde(default)]
+    pub worktree_base_repo: Option<String>,
+    #[serde(default)]
     pub workflow: Option<ThreadWorkflow>,
     #[serde(default)]
     pub projects: Vec<Project>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThreadWorktreeStatus {
+    pub active: bool,
+    pub worktree_path: Option<String>,
+    pub display_path: Option<String>,
+    pub branch: Option<String>,
+    pub base_repo: Option<String>,
+    pub base_branch: Option<String>,
+    pub ahead_count: usize,
+    pub dirty_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeWorktreeResponse {
+    pub ok: bool,
+    pub message: String,
+    pub merged_branch: String,
+    pub base_branch: String,
+    pub status: ThreadWorktreeStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

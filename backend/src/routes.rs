@@ -137,6 +137,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/threads/{id}/participants/{bot_id}", delete(remove_thread_participant))
         .route("/api/threads/{id}/projects", post(add_thread_project))
         .route("/api/threads/{id}/projects/{project_id}", delete(remove_thread_project))
+        .route(
+            "/api/threads/{id}/worktree",
+            get(get_thread_worktree).delete(delete_thread_worktree),
+        )
+        .route("/api/threads/{id}/worktree/merge", post(merge_thread_worktree))
         .route("/api/threads/{id}/messages", get(list_thread_messages))
         .route("/api/threads/{id}/messages/stream", post(stream_thread_message))
         .route("/api/threads/{id}/run/stream", get(attach_thread_run_stream))
@@ -352,13 +357,68 @@ async fn add_thread_project(
     Json(req): Json<AddThreadProjectReq>,
 ) -> Response {
     match state.db.add_thread_project(&id, &req.project_id) {
-        Ok(Some((project, thread))) => Json(json!({
-            "project": project,
-            "thread": thread
-        }))
-        .into_response(),
+        Ok(Some((project, mut thread))) => {
+            if crate::worktrees::ensure_thread_worktree(&state.db, &thread).is_ok() {
+                if let Ok(Some(refreshed)) = state.db.get_thread(&thread.id) {
+                    thread = refreshed;
+                }
+            }
+            Json(json!({
+                "project": project,
+                "thread": thread
+            }))
+            .into_response()
+        }
         Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RemoveWorktreeQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn get_thread_worktree(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.get_thread(&id) {
+        Ok(Some(thread)) => Json(crate::worktrees::get_worktree_status(&thread)).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn merge_thread_worktree(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let thread = match state.db.get_thread(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match crate::worktrees::merge_thread_worktree(&state.db, &thread) {
+        Ok(resp) => Json(resp).into_response(),
+        Err((status, msg)) => err_resp(status, msg),
+    }
+}
+
+async fn delete_thread_worktree(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<RemoveWorktreeQuery>,
+) -> Response {
+    let thread = match state.db.get_thread(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match crate::worktrees::remove_thread_worktree(&state.db, &thread, q.force) {
+        Ok(message) => Json(json!({ "ok": true, "message": message })).into_response(),
+        Err((status, msg)) => err_resp(status, msg),
     }
 }
 
@@ -1216,7 +1276,12 @@ async fn create_side_thread(
 ) -> Response {
     let req = body.map(|Json(r)| r).unwrap_or_default();
     match state.db.create_or_get_side_thread(&id, req) {
-        Ok((thread, created)) => {
+        Ok((mut thread, created)) => {
+            if crate::worktrees::ensure_thread_worktree(&state.db, &thread).is_ok() {
+                if let Ok(Some(refreshed)) = state.db.get_thread(&thread.id) {
+                    thread = refreshed;
+                }
+            }
             let status = if created {
                 StatusCode::CREATED
             } else {
@@ -1443,7 +1508,19 @@ async fn create_thread(
     Json(req): Json<CreateThreadReq>,
 ) -> Response {
     match state.db.create_thread(req) {
-        Ok(thread) => (StatusCode::CREATED, Json(thread)).into_response(),
+        Ok(mut thread) => {
+            if thread.parent_thread_id.is_some()
+                || !thread.projects.is_empty()
+                || thread.acp_working_dir.is_some()
+            {
+                if crate::worktrees::ensure_thread_worktree(&state.db, &thread).is_ok() {
+                    if let Ok(Some(refreshed)) = state.db.get_thread(&thread.id) {
+                        thread = refreshed;
+                    }
+                }
+            }
+            (StatusCode::CREATED, Json(thread)).into_response()
+        }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -1478,6 +1555,11 @@ async fn update_thread(
 async fn delete_thread(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let _ = state.runs.cancel_scope("thread", &id).await;
     let _ = state.db.delete_agent_runs_for_scope("thread", &id);
+    if let Ok(Some(thread)) = state.db.get_thread(&id) {
+        if thread.parent_thread_id.is_none() && thread.worktree_branch.is_some() {
+            let _ = crate::worktrees::remove_thread_worktree(&state.db, &thread, false);
+        }
+    }
     match state.db.delete_thread(&id) {
         Ok(true) => Json(json!({ "deleted": true })).into_response(),
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),

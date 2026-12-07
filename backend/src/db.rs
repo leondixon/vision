@@ -213,7 +213,7 @@ const THREAD_SELECT_PREFIX: &str = "SELECT t.id, t.title, t.slug, t.topic, t.sta
              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
         END AS open_decision_count,
-        t.execution_mode, t.acp_working_dir, t.workflow_json
+        t.execution_mode, t.acp_working_dir, t.workflow_json, t.worktree_branch, t.worktree_base_repo
  FROM threads t";
 
 pub fn compute_cloud_usage_summary(
@@ -636,6 +636,8 @@ impl Database {
                 ("execution_mode", "TEXT NOT NULL DEFAULT 'orchestrated'"),
                 ("acp_working_dir", "TEXT"),
                 ("workflow_json", "TEXT"),
+                ("worktree_branch", "TEXT"),
+                ("worktree_base_repo", "TEXT"),
             ],
         )?;
         ensure_columns(
@@ -3027,6 +3029,8 @@ impl Database {
             open_decision_count: r.get(19)?,
             execution_mode,
             acp_working_dir: r.get(21)?,
+            worktree_branch: r.get(23)?,
+            worktree_base_repo: r.get(24)?,
             workflow,
             projects: Vec::new(),
         })
@@ -3608,6 +3612,38 @@ impl Database {
             conn.execute(
                 "UPDATE threads SET workflow_json = ?1, updated_at = ?2 WHERE id = ?3",
                 params![workflow_json, now, thread_id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        self.get_thread(thread_id)
+    }
+
+    pub fn set_thread_worktree(
+        &self,
+        thread_id: &str,
+        wt_path: Option<&str>,
+        branch: Option<&str>,
+        base_repo: Option<&str>,
+    ) -> Result<Option<Thread>, String> {
+        if self.get_thread(thread_id)?.is_none() {
+            return Ok(None);
+        }
+        let now = Utc::now().to_rfc3339();
+        let normalize = |val: Option<&str>| -> Option<String> {
+            val.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let wt_path_val = normalize(wt_path);
+        let branch_val = normalize(branch);
+        let base_repo_val = normalize(base_repo);
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE threads
+                 SET acp_working_dir = ?1, worktree_branch = ?2, worktree_base_repo = ?3, updated_at = ?4
+                 WHERE id = ?5",
+                params![wt_path_val, branch_val, base_repo_val, now, thread_id],
             )
             .map_err(|e| e.to_string())?;
         }
