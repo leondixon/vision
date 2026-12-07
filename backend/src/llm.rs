@@ -440,13 +440,54 @@ fn build_reply_prefix(reply_to_id: Option<&str>, lookup: &HashMap<&str, &str>) -
     }
 }
 
+pub const MAX_HISTORY_MESSAGE_CHARS: usize = 6_000;
+
+pub fn truncate_middle_chars(text: &str, max_chars: usize) -> String {
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        return text.to_string();
+    }
+    let head_chars = (max_chars * 60) / 100;
+    let tail_chars = max_chars.saturating_sub(head_chars);
+    let omitted = total_chars.saturating_sub(head_chars + tail_chars);
+
+    let head = if head_chars == 0 {
+        ""
+    } else {
+        text.char_indices()
+            .nth(head_chars)
+            .map(|(idx, _)| &text[..idx])
+            .unwrap_or(text)
+    };
+    let tail = if tail_chars == 0 {
+        ""
+    } else {
+        let tail_start_char = total_chars - tail_chars;
+        text.char_indices()
+            .nth(tail_start_char)
+            .map(|(idx, _)| &text[idx..])
+            .unwrap_or("")
+    };
+
+    format!("{head}\n... [{omitted} chars omitted] ...\n{tail}")
+}
+
+pub fn estimate_active_tokens(
+    system_prompt: &str,
+    turns: &[integrations::AcpHistoryTurn],
+) -> usize {
+    let total_bytes =
+        system_prompt.len() + turns.iter().map(|t| t.formatted.len()).sum::<usize>();
+    total_bytes / 4
+}
+
 fn build_dm_turns(history: &[Message]) -> Vec<LlmTurn> {
     let lookup: HashMap<&str, &str> = history
         .iter()
         .map(|m| (m.id.as_str(), m.content.as_str()))
         .collect();
 
-    history
+    let window: Vec<&Message> = history
         .iter()
         .rev()
         .take(24)
@@ -454,9 +495,15 @@ fn build_dm_turns(history: &[Message]) -> Vec<LlmTurn> {
         .into_iter()
         .rev()
         .filter(|m| !m.content.trim().is_empty() || !m.attachments.is_empty())
-        .map(|m| {
+        .collect();
+    let last_idx = window.len().saturating_sub(1);
+
+    window
+        .into_iter()
+        .enumerate()
+        .map(|(idx, m)| {
             let prefix = build_reply_prefix(m.reply_to_id.as_deref(), &lookup);
-            let text = if m.content.trim().is_empty() && !m.attachments.is_empty() {
+            let raw_text = if m.content.trim().is_empty() && !m.attachments.is_empty() {
                 let names: Vec<&str> = m
                     .attachments
                     .iter()
@@ -465,6 +512,11 @@ fn build_dm_turns(history: &[Message]) -> Vec<LlmTurn> {
                 format!("{}[Attached: {}]", prefix, names.join(", "))
             } else {
                 format!("{}{}", prefix, m.content)
+            };
+            let text = if idx < last_idx {
+                truncate_middle_chars(&raw_text, MAX_HISTORY_MESSAGE_CHARS)
+            } else {
+                raw_text
             };
             LlmTurn {
                 id: m.id.clone(),
@@ -510,7 +562,7 @@ fn build_thread_history_turns(
     history: &[ThreadMessage],
     bot_id: &str,
 ) -> Vec<integrations::AcpHistoryTurn> {
-    history
+    let window: Vec<&ThreadMessage> = history
         .iter()
         .rev()
         .take(20)
@@ -518,8 +570,14 @@ fn build_thread_history_turns(
         .into_iter()
         .rev()
         .filter(|m| !m.content.trim().is_empty() || !m.attachments.is_empty())
-        .map(|m| {
-            let body = if m.content.trim().is_empty() {
+        .collect();
+    let last_idx = window.len().saturating_sub(1);
+
+    window
+        .into_iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let raw_body = if m.content.trim().is_empty() {
                 let names: Vec<&str> = m
                     .attachments
                     .iter()
@@ -528,6 +586,11 @@ fn build_thread_history_turns(
                 format!("[Attached: {}]", names.join(", "))
             } else {
                 m.content.trim().to_string()
+            };
+            let body = if idx < last_idx {
+                truncate_middle_chars(&raw_body, MAX_HISTORY_MESSAGE_CHARS)
+            } else {
+                raw_body
             };
             integrations::AcpHistoryTurn {
                 id: m.id.clone(),
@@ -1138,5 +1201,135 @@ mod tests {
         assert!(prompt.contains("…)"));
         assert!(!prompt.contains("Disabled Skill"));
         assert!(prompt.len() < artifacts::ARTIFACT_PROMPT_HINT.len() + MAX_SKILL_INSTRUCTION_CHARS + 300);
+    }
+
+    #[test]
+    fn test_truncate_middle_chars() {
+        // Short text is returned unchanged
+        assert_eq!(truncate_middle_chars("hello", 10), "hello");
+        assert_eq!(truncate_middle_chars("hello", 5), "hello");
+
+        // Multi-byte UTF-8 safety (4-byte emoji and 3-byte CJK)
+        let multibyte = "🦀".repeat(60) + &"中".repeat(40);
+        let truncated_utf8 = truncate_middle_chars(&multibyte, 20);
+        assert!(truncated_utf8.starts_with(&"🦀".repeat(12)));
+        assert!(truncated_utf8.ends_with(&"中".repeat(8)));
+        assert!(truncated_utf8.contains("\n... [80 chars omitted] ...\n"));
+
+        // Long ASCII text with distinct head, middle, and tail
+        let long = format!("HEAD-{}-TAIL", "x".repeat(1000));
+        let truncated = truncate_middle_chars(&long, 100);
+        assert!(truncated.starts_with("HEAD-"));
+        assert!(truncated.ends_with("-TAIL"));
+        let expected_omitted = long.chars().count() - 100;
+        assert!(truncated.contains(&format!("\n... [{expected_omitted} chars omitted] ...\n")));
+    }
+
+    fn make_test_dm_message(id: &str, role: &str, content: String) -> Message {
+        Message {
+            id: id.into(),
+            bot_id: "bot-1".into(),
+            role: role.into(),
+            content,
+            reply_to_id: None,
+            attachments: vec![],
+            card: None,
+            reactions: vec![],
+            request_id: String::new(),
+            created_at: String::new(),
+            thread_ref: None,
+            artifacts: vec![],
+        }
+    }
+
+    fn make_test_thread_message(
+        id: &str,
+        sender_name: &str,
+        sender_bot_id: Option<&str>,
+        content: String,
+    ) -> ThreadMessage {
+        ThreadMessage {
+            id: id.into(),
+            thread_id: "thread-1".into(),
+            sender_type: if sender_bot_id.is_some() { "bot" } else { "user" }.into(),
+            sender_bot_id: sender_bot_id.map(str::to_string),
+            sender_name: sender_name.into(),
+            sender_shape: None,
+            sender_color: None,
+            sender_provider: None,
+            content,
+            reply_to_id: None,
+            mentions: vec![],
+            attachments: vec![],
+            reactions: vec![],
+            metadata: None,
+            request_id: String::new(),
+            created_at: String::new(),
+            side_thread_id: None,
+            side_thread_reply_count: 0,
+            decision_count: 0,
+            open_decision_count: 0,
+            artifacts: vec![],
+        }
+    }
+
+    #[test]
+    fn test_build_dm_turns_truncates_older_and_preserves_latest() {
+        let older_content = format!("OLD_START_{}_OLD_END", "a".repeat(20_000 - 18));
+        let latest_content = format!("NEW_START_{}_NEW_END", "b".repeat(20_000 - 18));
+        assert_eq!(older_content.chars().count(), 20_000);
+        assert_eq!(latest_content.chars().count(), 20_000);
+
+        let history = vec![
+            make_test_dm_message("m1", "user", older_content),
+            make_test_dm_message("m2", "user", latest_content.clone()),
+        ];
+
+        let turns = build_dm_turns(&history);
+        assert_eq!(turns.len(), 2);
+        assert!(turns[0].text.starts_with("OLD_START_"));
+        assert!(turns[0].text.ends_with("_OLD_END"));
+        assert!(turns[0].text.contains("chars omitted] ..."));
+        assert!(turns[0].text.chars().count() < 6_100);
+        assert_eq!(turns[1].text, latest_content);
+    }
+
+    #[test]
+    fn test_build_thread_history_turns_truncates_older_and_preserves_latest() {
+        let older_content = format!("OLD_START_{}_OLD_END", "c".repeat(20_000 - 18));
+        let latest_content = format!("NEW_START_{}_NEW_END", "d".repeat(20_000 - 18));
+        assert_eq!(older_content.chars().count(), 20_000);
+        assert_eq!(latest_content.chars().count(), 20_000);
+
+        let history = vec![
+            make_test_thread_message("tm1", "Alice", None, older_content),
+            make_test_thread_message("tm2", "Bob", Some("bot-1"), latest_content.clone()),
+        ];
+
+        let turns = build_thread_history_turns(&history, "bot-1");
+        assert_eq!(turns.len(), 2);
+        assert!(turns[0].formatted.starts_with("[Alice]: OLD_START_"));
+        assert!(turns[0].formatted.ends_with("_OLD_END"));
+        assert!(turns[0].formatted.contains("chars omitted] ..."));
+        assert!(turns[0].formatted.chars().count() < 6_150);
+        assert_eq!(turns[1].formatted, format!("[Bob]: {latest_content}"));
+    }
+
+    #[test]
+    fn test_estimate_active_tokens() {
+        let turns = vec![
+            integrations::AcpHistoryTurn {
+                id: "1".into(),
+                formatted: "a".repeat(40),
+                is_self_assistant: false,
+            },
+            integrations::AcpHistoryTurn {
+                id: "2".into(),
+                formatted: "b".repeat(60),
+                is_self_assistant: true,
+            },
+        ];
+        // (20 + 40 + 60) / 4 = 30
+        assert_eq!(estimate_active_tokens(&"s".repeat(20), &turns), 30);
     }
 }
