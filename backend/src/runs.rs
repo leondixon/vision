@@ -2095,7 +2095,11 @@ impl RunManager {
             } else {
                 "implementing".to_string()
             };
-            let mut team_applied = false;
+            let all_recommended_present = !rec_bot_ids.is_empty()
+                && rec_bot_ids
+                    .iter()
+                    .all(|bid| thread.participants.iter().any(|p| p.bot_id == *bid));
+            let mut team_applied = all_recommended_present;
 
             if !needs_grill && !rec_bot_ids.is_empty() {
                 for bid in &rec_bot_ids {
