@@ -15,6 +15,7 @@ export type NavEntry =
       threadId: string;
       subView: 'chat' | 'card_focus' | 'agents_chat' | 'decisions' | 'pr_guide';
       sideThreadId: string | null;
+      decisionId?: string | null;
       cardFocusKind?: 'decision' | 'message' | null;
       cardFocusId?: string | null;
       cardFocusScope?: 'thread' | 'global';
@@ -46,6 +47,7 @@ function entriesEqual(a: NavEntry | undefined, b: NavEntry): boolean {
       a.threadId === b.threadId &&
       a.subView === b.subView &&
       a.sideThreadId === b.sideThreadId &&
+      (a.decisionId ?? null) === (b.decisionId ?? null) &&
       (a.cardFocusKind ?? null) === (b.cardFocusKind ?? null) &&
       (a.cardFocusId ?? null) === (b.cardFocusId ?? null) &&
       (a.cardFocusScope ?? 'thread') === (b.cardFocusScope ?? 'thread') &&
