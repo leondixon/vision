@@ -53,6 +53,8 @@ export interface CreateBotExtras {
   working_dir?: string | null;
   antigravity_model?: string | null;
   rex_command?: string | null;
+  rex_model?: string | null;
+  rex_effort?: string | null;
 }
 
 export interface ThreadThinkingBot {
@@ -1746,6 +1748,8 @@ export class AppStore {
       working_dir: bot.working_dir,
       antigravity_model: bot.antigravity_model ?? null,
       rex_command: bot.rex_command ?? null,
+      rex_model: bot.rex_model ?? null,
+      rex_effort: bot.rex_effort ?? null,
       is_private: bot.is_private,
       section: bot.section
     });

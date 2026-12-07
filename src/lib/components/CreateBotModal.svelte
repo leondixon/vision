@@ -13,6 +13,7 @@
     type PersonaPresetId
   } from '../models';
   import { store, type CreateBotExtras } from '../stores/app.svelte';
+  import { REX_EFFORT_LEVELS } from '../types';
 
   const MODAL_PRESETS = PERSONA_PRESETS.filter((p) =>
     ['custom', 'tech_lead', 'builder', 'qa_reviewer', 'researcher'].includes(p.id)
@@ -26,9 +27,11 @@
   let description = $state('');
   let systemPrompt = $state('');
   let isPrivate = $state(true);
-  let provider = $state<'antigravity' | 'claude_code' | 'rex'>('antigravity');
+  let provider = $state<'antigravity' | 'claude_code' | 'rex'>('rex');
   let claudeModel = $state('');
   let rexCommand = $state('claude');
+  let rexModel = $state('');
+  let rexEffort = $state('');
   let customRexCommandMode = $state(false);
   let model = $state('');
   let customModelMode = $state(false);
@@ -72,6 +75,9 @@
     rexCommand.trim() === 'claude' ||
       rexCommand.trim() === 'agy' ||
       rexCommand.trim() === 'zsh'
+  );
+  const rexUsesClaude = $derived(
+    rexCommand.trim() === '' || rexCommand.trim().toLowerCase() === 'claude'
   );
   const showCustomRexCommandInput = $derived(
     customRexCommandMode || (rexCommand.trim().length > 0 && !rexCommandIsPreset)
@@ -139,6 +145,8 @@
         model: isClaudeProvider ? claudeModel.trim() || null : null,
         antigravity_model: provider === 'antigravity' ? trimmedModel : null,
         rex_command: isRexProvider ? trimmedRexCmd : null,
+        rex_model: isRexProvider && rexUsesClaude ? rexModel.trim() || null : null,
+        rex_effort: isRexProvider && rexUsesClaude ? rexEffort || null : null,
         working_dir: workingDir.trim() || null,
         is_private: isPrivate
       };
@@ -374,6 +382,29 @@
                 bind:value={rexCommand}
                 placeholder="Enter CLI command (e.g. codex, aider)"
               />
+            </label>
+          {/if}
+
+          {#if isRexProvider && rexUsesClaude}
+            <label class="engine-field" for="create-bot-rex-model">
+              <span class="engine-lbl">Model (Claude Code)</span>
+              <select id="create-bot-rex-model" class="engine-sel" bind:value={rexModel}>
+                <option value="">
+                  {store.settings.claude_model ? `Default (${store.settings.claude_model})` : 'Claude Code default'}
+                </option>
+                {#each claudeModels as m (m.id)}
+                  <option value={m.id}>{m.name}</option>
+                {/each}
+              </select>
+            </label>
+            <label class="engine-field" for="create-bot-rex-effort">
+              <span class="engine-lbl">Effort</span>
+              <select id="create-bot-rex-effort" class="engine-sel" bind:value={rexEffort}>
+                <option value="">Claude Code default</option>
+                {#each REX_EFFORT_LEVELS as level (level)}
+                  <option value={level}>{level}</option>
+                {/each}
+              </select>
             </label>
           {/if}
         {:else}

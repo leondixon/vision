@@ -409,7 +409,7 @@
     }
     if (rexStatus.error) return rexStatus.error;
     if (rexStatus.available) {
-      return 'Rex CLI detected, but the Rex server is not running. Open Rex to connect.';
+      return 'Rex CLI detected. The Rex server starts headless when a Rex bot runs.';
     }
     return 'Superlogical Rex CLI not detected. Set CLI path or install Rex.app.';
   });

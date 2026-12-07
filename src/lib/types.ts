@@ -26,6 +26,8 @@ export interface Bot {
   working_dir: string | null;
   antigravity_model?: string | null;
   rex_command?: string | null;
+  rex_model?: string | null;
+  rex_effort?: string | null;
   is_private: boolean;
   pinned: boolean;
   section: string | null;
@@ -54,6 +56,8 @@ export interface CreateBotReq {
   working_dir?: string | null;
   antigravity_model?: string | null;
   rex_command?: string | null;
+  rex_model?: string | null;
+  rex_effort?: string | null;
   is_private?: boolean;
   section?: string | null;
 }
@@ -70,6 +74,8 @@ export interface UpdateBotReq {
   working_dir?: string | null;
   antigravity_model?: string | null;
   rex_command?: string | null;
+  rex_model?: string | null;
+  rex_effort?: string | null;
   is_private?: boolean;
   pinned?: boolean;
   section?: string | null;
@@ -1157,3 +1163,5 @@ declare global {
     };
   }
 }
+
+export const REX_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;

@@ -38,6 +38,7 @@
     groupAntigravityModels
   } from '../models';
   import type { Skill, VaultEntry } from '../types';
+  import { REX_EFFORT_LEVELS } from '../types';
 
   let shareOpen = $state(false);
   let editingAvatar = $state(false);
@@ -52,6 +53,7 @@
   let antigravityModelDraft = $state('');
   let customAntigravityModelMode = $state(false);
   let rexCommandDraft = $state('claude');
+  let savingRexOverride = $state(false);
   let customRexCommandMode = $state(false);
   let workingDirDraft = $state('');
   let savingModel = $state(false);
@@ -133,6 +135,9 @@
     bot?.provider === 'rex' || bot?.provider === 'claude_code' ? bot.provider : 'antigravity'
   );
   const isRexProvider = $derived(botProvider === 'rex');
+  const rexUsesClaude = $derived(['', 'claude'].includes((bot?.rex_command || '').trim().toLowerCase()));
+  const botRexModel = $derived(bot?.rex_model ?? '');
+  const botRexEffort = $derived(bot?.rex_effort ?? '');
   const isClaudeProvider = $derived(botProvider === 'claude_code');
   const claudeRuntimeCheck = $derived(store.integrationStatus?.claude_code ?? null);
   const claudeModels = $derived(store.providerModels?.claude_code?.models ?? []);
@@ -307,6 +312,18 @@
       await store.updateBot(bot.id, { rex_command: val });
     } finally {
       savingProvider = false;
+    }
+  }
+
+  async function saveRexOverride(field: 'rex_model' | 'rex_effort', raw: string) {
+    if (!bot || savingRexOverride) return;
+    const next = raw.trim() || null;
+    if (next === (bot[field] ?? null)) return;
+    savingRexOverride = true;
+    try {
+      await store.updateBot(bot.id, { [field]: next });
+    } finally {
+      savingRexOverride = false;
     }
   }
 
@@ -858,6 +875,56 @@
                 {/if}
               </div>
             </div>
+          {#if rexUsesClaude}
+            <div class="card-row">
+              <div class="row-left">
+                <span class="ico-box"><Sparkles size={15} /></span>
+                <div class="row-text">
+                  <div class="row-title"><label for="bot-rex-model-select">Model (Claude Code)</label></div>
+                  <div class="row-sub">Passed to claude --model when this bot's Rex block starts</div>
+                </div>
+              </div>
+              <div class="control-col">
+                <select
+                  id="bot-rex-model-select"
+                  class="dark-sel"
+                  value={botRexModel}
+                  disabled={savingRexOverride}
+                  onchange={(e) => saveRexOverride('rex_model', e.currentTarget.value)}
+                >
+                  <option value="">
+                    Default ({store.settings.claude_model || 'Claude Code default'})
+                  </option>
+                  {#each claudeModels as m (m.id)}
+                    <option value={m.id}>{m.name}</option>
+                  {/each}
+                </select>
+              </div>
+            </div>
+            <div class="card-row">
+              <div class="row-left">
+                <span class="ico-box"><Sparkles size={15} /></span>
+                <div class="row-text">
+                  <div class="row-title"><label for="bot-rex-effort-select">Effort</label></div>
+                  <div class="row-sub">Passed to claude --effort when this bot's Rex block starts</div>
+                </div>
+              </div>
+              <div class="control-col">
+                <select
+                  id="bot-rex-effort-select"
+                  class="dark-sel"
+                  value={botRexEffort}
+                  disabled={savingRexOverride}
+                  onchange={(e) => saveRexOverride('rex_effort', e.currentTarget.value)}
+                >
+                  <option value="">Claude Code default</option>
+                  {#each REX_EFFORT_LEVELS as level (level)}
+                    <option value={level}>{level}</option>
+                  {/each}
+                </select>
+              </div>
+            </div>
+          {/if}
           {:else}
             <div class="card-row" class:align-top={showCustomAntigravityModelInput}>
               <div class="row-left" class:align-top={showCustomAntigravityModelInput}>
