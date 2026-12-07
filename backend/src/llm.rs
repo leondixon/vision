@@ -730,13 +730,23 @@ pub fn stream_reply_with_context(
         let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
 
         if is_claude_code_bot(&bot) {
-            let result = integrations::stream_claude_code(
+            let claude_session_req = if is_oneshot_helper_bot(&bot) {
+                None
+            } else {
+                Some(integrations::ClaudeSessionRequest {
+                    scope: format!("dm:{}", bot.id),
+                    history_turns: build_dm_history_turns(&turns),
+                    delta_suffix: None,
+                })
+            };
+            let result = integrations::stream_claude_code_with_session(
                 &sys,
                 &prompt,
                 model_opt,
                 bot.working_dir.as_deref(),
                 &[],
                 &settings,
+                claude_session_req.as_ref(),
                 &tx,
             )
             .await;
@@ -861,14 +871,29 @@ pub fn stream_thread_reply(
             .map(str::to_string)
             .collect();
 
+        let delta_suffix = Some(build_thread_delta_suffix(
+            &bot.name,
+            volatile_context.as_deref(),
+        ));
+
         if is_claude_code_bot(&bot) {
-            let result = integrations::stream_claude_code(
+            let claude_session_req = if is_oneshot_helper_bot(&bot) {
+                None
+            } else {
+                Some(integrations::ClaudeSessionRequest {
+                    scope: format!("thread:{}:{}", thread.id, bot.id),
+                    history_turns: history_turns.clone(),
+                    delta_suffix: delta_suffix.clone(),
+                })
+            };
+            let result = integrations::stream_claude_code_with_session(
                 &sys,
                 &prompt,
                 model_opt,
                 effective_working_dir.as_deref(),
                 &extra_project_dirs,
                 &settings,
+                claude_session_req.as_ref(),
                 &tx,
             )
             .await;
@@ -891,10 +916,7 @@ pub fn stream_thread_reply(
             Some(integrations::AcpSessionRequest {
                 key,
                 history_turns,
-                delta_suffix: Some(build_thread_delta_suffix(
-                    &bot.name,
-                    volatile_context.as_deref(),
-                )),
+                delta_suffix,
             })
         };
 

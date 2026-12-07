@@ -692,14 +692,12 @@ async fn stop_thread_run(State(state): State<AppState>, Path(id): Path<String>) 
     Json(json!({ "stopped": stopped })).into_response()
 }
 
-async fn get_bot_context_usage(Path(_id): Path<String>) -> Response {
-    // TODO(wire-live): wire integrations::get_scope_context_usage
-    Json(json!({ "active_tokens": 0, "source": "none", "turns": 0 })).into_response()
+async fn get_bot_context_usage(Path(id): Path<String>) -> Response {
+    Json(integrations::get_scope_context_usage(&format!("dm:{id}")).await).into_response()
 }
 
-async fn get_thread_context_usage(Path(_id): Path<String>) -> Response {
-    // TODO(wire-live): wire integrations::get_scope_context_usage
-    Json(json!({ "active_tokens": 0, "source": "none", "turns": 0 })).into_response()
+async fn get_thread_context_usage(Path(id): Path<String>) -> Response {
+    Json(integrations::get_scope_context_usage(&format!("thread:{id}:")).await).into_response()
 }
 
 async fn reset_bot_context(Path(id): Path<String>) -> Response {
