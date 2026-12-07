@@ -40,7 +40,7 @@ MAX_READ_FILE_BYTES = 128 * 1024
 MAX_FILE_ENTRIES = 150
 MAX_LIST_DEPTH = 2
 DEFAULT_TIMEOUT_SECS = 120
-MAX_TIMEOUT_SECS = 600
+MAX_TIMEOUT_SECS = 1800
 SKIP_NAMES = {".git", "node_modules", "target", ".DS_Store", ".svelte-kit", "dist"}
 BOT_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 

@@ -17,10 +17,17 @@ use tokio::process::Command;
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_READ_FILE_BYTES: usize = 128 * 1024;
-const COMMAND_TIMEOUT_SECS: u64 = 15;
+const COMMAND_TIMEOUT_SECS: u64 = 120;
 const REMOTE_EXEC_TIMEOUT_SECS: u64 = 120;
+const MAX_COMMAND_TIMEOUT_SECS: u64 = 1800;
 const MAX_FILE_ENTRIES: usize = 150;
 const MAX_LIST_DEPTH: usize = 2;
+
+pub fn clamp_timeout_secs(requested: Option<u64>, default_secs: u64) -> u64 {
+    requested
+        .unwrap_or(default_secs)
+        .clamp(1, MAX_COMMAND_TIMEOUT_SECS)
+}
 
 pub fn hourly_rate_for_machine(provider: &str, machine_type: &str) -> f64 {
     if provider != "gcp_vm" {
@@ -223,7 +230,7 @@ pub async fn remote_exec(
     timeout_secs: u64,
 ) -> Result<(bool, Option<i32>, String, String, String), String> {
     let base = normalize_agent_base_url(url)?;
-    let clamped_timeout = timeout_secs.clamp(1, 600);
+    let clamped_timeout = timeout_secs.clamp(1, MAX_COMMAND_TIMEOUT_SECS);
     let mut req = shared_http_client()
         .post(format!("{base}/exec"))
         .timeout(Duration::from_secs(clamped_timeout + 15))
@@ -1045,7 +1052,12 @@ fn truncate_output(bytes: &[u8]) -> String {
     s
 }
 
-pub async fn execute_command(cmd: &str, cwd: &Path) -> (bool, Option<i32>, String, String) {
+pub async fn execute_command(
+    cmd: &str,
+    cwd: &Path,
+    timeout_secs: u64,
+) -> (bool, Option<i32>, String, String) {
+    let timeout_secs = clamp_timeout_secs(Some(timeout_secs), COMMAND_TIMEOUT_SECS);
     let mut command = Command::new("sh");
     command
         .arg("-c")
@@ -1067,7 +1079,7 @@ pub async fn execute_command(cmd: &str, cwd: &Path) -> (bool, Option<i32>, Strin
         }
     };
 
-    match tokio::time::timeout(Duration::from_secs(COMMAND_TIMEOUT_SECS), child.wait_with_output())
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
         .await
     {
         Ok(Ok(output)) => {
@@ -1086,7 +1098,7 @@ pub async fn execute_command(cmd: &str, cwd: &Path) -> (bool, Option<i32>, Strin
             false,
             None,
             String::new(),
-            format!("Command timed out after {} seconds", COMMAND_TIMEOUT_SECS),
+            format!("Command timed out after {} seconds", timeout_secs),
         ),
     }
 }
@@ -1327,12 +1339,13 @@ pub async fn exec_or_queue(
                 },
             );
 
+            let timeout_secs = clamp_timeout_secs(req.timeout_secs, REMOTE_EXEC_TIMEOUT_SECS);
             let (ok, exit_code, stdout, stderr) = match remote_exec(
                 &settings.cloud_computer_url,
                 &settings.cloud_computer_token,
                 &bot.id,
                 cmd,
-                REMOTE_EXEC_TIMEOUT_SECS,
+                timeout_secs,
             )
             .await
             {
@@ -1403,7 +1416,8 @@ pub async fn exec_or_queue(
             },
         );
 
-        let (ok, exit_code, stdout, stderr) = execute_command(cmd, &cwd).await;
+        let timeout_secs = clamp_timeout_secs(req.timeout_secs, COMMAND_TIMEOUT_SECS);
+        let (ok, exit_code, stdout, stderr) = execute_command(cmd, &cwd, timeout_secs).await;
         let final_status = if ok { "completed" } else { "failed" };
 
         let updated_log = db
@@ -1500,7 +1514,7 @@ pub async fn approve_log(
             }
         }
     } else {
-        execute_command(&log.command, Path::new(&log.working_dir)).await
+        execute_command(&log.command, Path::new(&log.working_dir), COMMAND_TIMEOUT_SECS).await
     };
     let final_status = if ok { "completed" } else { "failed" };
 
@@ -1668,6 +1682,7 @@ mod tests {
             ExecComputerReq {
                 command: "pwd".to_string(),
                 working_dir: None,
+                timeout_secs: None,
             },
             &settings,
         )
@@ -1683,6 +1698,7 @@ mod tests {
             ExecComputerReq {
                 command: "pwd".to_string(),
                 working_dir: None,
+                timeout_secs: None,
             },
             &settings,
         )
@@ -1707,6 +1723,7 @@ mod tests {
             ExecComputerReq {
                 command: "pwd".to_string(),
                 working_dir: None,
+                timeout_secs: None,
             },
             &settings,
         )
@@ -1723,6 +1740,7 @@ mod tests {
             ExecComputerReq {
                 command: "echo hi && pwd".to_string(),
                 working_dir: None,
+                timeout_secs: None,
             },
             &settings,
         )
@@ -1915,6 +1933,7 @@ mod tests {
             ExecComputerReq {
                 command: "pwd".to_string(),
                 working_dir: None,
+                timeout_secs: None,
             },
             &settings,
         )
@@ -2105,6 +2124,7 @@ mod tests {
             ExecComputerReq {
                 command: "pwd".to_string(),
                 working_dir: None,
+                timeout_secs: None,
             },
             &settings,
         )
@@ -2122,6 +2142,7 @@ mod tests {
             ExecComputerReq {
                 command: "echo deploy && pwd".to_string(),
                 working_dir: None,
+                timeout_secs: None,
             },
             &settings,
         )
@@ -2136,5 +2157,23 @@ mod tests {
         assert!(approved.stdout.contains("ran `echo deploy && pwd`"));
 
         server_handle.abort();
+    }
+
+    #[test]
+    fn test_clamp_timeout_secs() {
+        assert_eq!(clamp_timeout_secs(None, COMMAND_TIMEOUT_SECS), 120);
+        assert_eq!(clamp_timeout_secs(Some(45), COMMAND_TIMEOUT_SECS), 45);
+        assert_eq!(clamp_timeout_secs(Some(0), COMMAND_TIMEOUT_SECS), 1);
+        assert_eq!(clamp_timeout_secs(Some(9999), COMMAND_TIMEOUT_SECS), 1800);
+        assert_eq!(clamp_timeout_secs(Some(1800), COMMAND_TIMEOUT_SECS), 1800);
+    }
+
+    #[tokio::test]
+    async fn test_execute_command_custom_timeout() {
+        let cwd = env::temp_dir();
+        let (ok, exit_code, _stdout, stderr) = execute_command("sleep 5", &cwd, 1).await;
+        assert!(!ok);
+        assert_eq!(exit_code, None);
+        assert_eq!(stderr, "Command timed out after 1 seconds");
     }
 }

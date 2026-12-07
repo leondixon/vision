@@ -1130,6 +1130,8 @@ pub struct ExecComputerReq {
     pub command: String,
     #[serde(default)]
     pub working_dir: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 // ============================================================================
