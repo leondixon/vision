@@ -336,7 +336,7 @@ fn resolve_thread_system_prompt(
 
     let is_main_thread = thread.parent_thread_id.is_none() && thread.decision_id.is_none();
     let guidance = if is_main_thread {
-        "The user sees only concise status updates and decisions here (bot-to-bot chatter is hidden). Keep updates to 1–3 sentences (done, in progress, or blocked). Tag `@Bot Name` for concrete handoffs, and list user-facing choices under `### Open Decisions` as `- **Title**: context/options`.".to_string()
+        "The user sees only concise status updates and decisions here (bot-to-bot chatter is hidden). Keep updates to 1–3 sentences. Tag `@Bot Name` for handoffs (multiple tags run in parallel), and list user choices under `### Open Decisions` as `- **Title**: context/options`.".to_string()
     } else if thread.decision_id.is_some() {
         "Decision side thread: keep discussion concise here and do NOT emit `implementation-outcome` blocks. Once the user confirms a choice, end with a fenced `decision-resolution` block (1–2 sentence summary of the chosen outcome) so Clankers resolves it and posts only that outcome to the main thread.".to_string()
     } else {
@@ -605,6 +605,7 @@ fn format_thread_prompt_from_turns(
     thread: &Thread,
     turns: &[integrations::AcpHistoryTurn],
     bot_name: &str,
+    volatile_context: Option<&str>,
 ) -> String {
     let mut lines = Vec::new();
     lines.push(format!("Thread: #{} — {}", thread.slug, thread.title));
@@ -615,8 +616,18 @@ fn format_thread_prompt_from_turns(
     for t in turns {
         lines.push(t.formatted.clone());
     }
+    if let Some(vc) = volatile_context.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(vc.to_string());
+    }
     lines.push(format!("Respond now as {}.", bot_name));
     lines.join("\n\n")
+}
+
+fn build_thread_delta_suffix(bot_name: &str, volatile_context: Option<&str>) -> String {
+    match volatile_context.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(vc) => format!("{vc}\n\nRespond now as {bot_name}."),
+        None => format!("Respond now as {bot_name}."),
+    }
 }
 
 // ============================================================================
@@ -779,6 +790,7 @@ pub fn stream_thread_reply(
     skills: Vec<Skill>,
     settings: AppSettings,
     workspace_context: Option<String>,
+    volatile_context: Option<String>,
     db: Option<Database>,
     _artifact_hook: Option<ArtifactToolHook>,
 ) -> mpsc::Receiver<Result<String, String>> {
@@ -812,7 +824,12 @@ pub fn stream_thread_reply(
             .or_else(|| bot.working_dir.clone());
 
         let history_turns = build_thread_history_turns(&history, &bot.id);
-        let prompt = format_thread_prompt_from_turns(&thread, &history_turns, &bot.name);
+        let prompt = format_thread_prompt_from_turns(
+            &thread,
+            &history_turns,
+            &bot.name,
+            volatile_context.as_deref(),
+        );
 
         let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
         let worktree_base_canon = thread
@@ -874,7 +891,10 @@ pub fn stream_thread_reply(
             Some(integrations::AcpSessionRequest {
                 key,
                 history_turns,
-                delta_suffix: Some(format!("Respond now as {}.", bot.name)),
+                delta_suffix: Some(build_thread_delta_suffix(
+                    &bot.name,
+                    volatile_context.as_deref(),
+                )),
             })
         };
 
@@ -1331,5 +1351,86 @@ mod tests {
         ];
         // (20 + 40 + 60) / 4 = 30
         assert_eq!(estimate_active_tokens(&"s".repeat(20), &turns), 30);
+    }
+
+    #[test]
+    fn test_acp_session_key_hash_stable_across_workflow_updates() {
+        use crate::models::{ThreadWorkflow, WorkflowTask};
+
+        let settings = AppSettings::default();
+        let tech_lead = make_test_bot("bot-tech-lead", "Tech Lead", "specialist");
+
+        let mut thread_before = make_test_thread(None, None);
+        thread_before.workflow = Some(ThreadWorkflow {
+            stage: "grilling".into(),
+            goal: "Initial goal".into(),
+            difficulty: "moderate".into(),
+            risk: "medium".into(),
+            tasks: vec![WorkflowTask {
+                id: "t1".into(),
+                title: "Investigate".into(),
+                status: "in_progress".into(),
+                owner_bot_id: Some("bot-tech-lead".into()),
+                owner_bot_name: Some("Tech Lead".into()),
+            }],
+            ..Default::default()
+        });
+
+        let mut thread_after = thread_before.clone();
+        if let Some(ref mut wf) = thread_after.workflow {
+            wf.stage = "implementing".into();
+            wf.tasks[0].status = "done".into();
+            wf.tasks.push(WorkflowTask {
+                id: "t2".into(),
+                title: "Implement feature".into(),
+                status: "in_progress".into(),
+                owner_bot_id: Some("bot-builder".into()),
+                owner_bot_name: Some("Builder".into()),
+            });
+        }
+
+        let sys_before =
+            resolve_thread_system_prompt(&tech_lead, &thread_before, &[], &settings, None);
+        let sys_after =
+            resolve_thread_system_prompt(&tech_lead, &thread_after, &[], &settings, None);
+        assert_eq!(sys_before, sys_after);
+        assert!(sys_before.contains("in parallel"));
+
+        let key_before = integrations::build_acp_session_key(
+            format!("thread:{}:{}", thread_before.id, tech_lead.id),
+            None,
+            &sys_before,
+            None,
+            &settings,
+        );
+        let key_after = integrations::build_acp_session_key(
+            format!("thread:{}:{}", thread_after.id, tech_lead.id),
+            None,
+            &sys_after,
+            None,
+            &settings,
+        );
+        assert_eq!(key_before.system_prompt_hash, key_after.system_prompt_hash);
+
+        let turns = build_thread_history_turns(
+            &[make_test_thread_message("tm1", "User", None, "Status?".into())],
+            &tech_lead.id,
+        );
+        let volatile_after = "WORKFLOW STAGE: IMPLEMENTING\n- [done] Investigate\n- [in_progress] Implement feature";
+        let prompt = format_thread_prompt_from_turns(
+            &thread_after,
+            &turns,
+            &tech_lead.name,
+            Some(volatile_after),
+        );
+        let vc_pos = prompt.find(volatile_after).expect("volatile context in prompt");
+        let respond_pos = prompt
+            .find("Respond now as Tech Lead.")
+            .expect("respond suffix in prompt");
+        assert!(vc_pos < respond_pos);
+
+        let delta = build_thread_delta_suffix(&tech_lead.name, Some(volatile_after));
+        assert!(delta.starts_with(volatile_after));
+        assert!(delta.ends_with("Respond now as Tech Lead."));
     }
 }

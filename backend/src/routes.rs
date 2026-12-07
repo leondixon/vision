@@ -79,6 +79,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/runs/active", get(list_active_runs))
         .route("/api/bots/{id}/run/stream", get(attach_bot_run_stream))
         .route("/api/bots/{id}/stop", post(stop_bot_run))
+        .route("/api/bots/{id}/context", get(get_bot_context_usage))
         .route("/api/bots/{id}/context/reset", post(reset_bot_context))
         .route("/api/messages/{id}", patch(update_message).delete(delete_message))
         .route("/api/messages/{id}/reactions", post(toggle_reaction))
@@ -151,6 +152,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/threads/{id}/messages/stream", post(stream_thread_message))
         .route("/api/threads/{id}/run/stream", get(attach_thread_run_stream))
         .route("/api/threads/{id}/stop", post(stop_thread_run))
+        .route("/api/threads/{id}/context", get(get_thread_context_usage))
         .route("/api/threads/{id}/context/reset", post(reset_thread_context))
         .route(
             "/api/threads/{id}/messages/regenerate/stream",
@@ -688,6 +690,16 @@ async fn stop_bot_run(State(state): State<AppState>, Path(id): Path<String>) -> 
 async fn stop_thread_run(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let stopped = state.runs.cancel_scope("thread", &id).await;
     Json(json!({ "stopped": stopped })).into_response()
+}
+
+async fn get_bot_context_usage(Path(_id): Path<String>) -> Response {
+    // TODO(wire-live): wire integrations::get_scope_context_usage
+    Json(json!({ "active_tokens": 0, "source": "none", "turns": 0 })).into_response()
+}
+
+async fn get_thread_context_usage(Path(_id): Path<String>) -> Response {
+    // TODO(wire-live): wire integrations::get_scope_context_usage
+    Json(json!({ "active_tokens": 0, "source": "none", "turns": 0 })).into_response()
 }
 
 async fn reset_bot_context(Path(id): Path<String>) -> Response {
@@ -2806,6 +2818,7 @@ async fn regenerate_thread_message_stream(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let all_bots = state.db.list_bots().unwrap_or_default();
     let ws_ctx = build_thread_bot_context(&state.db, &responder, &thread);
+    let volatile_ctx = build_thread_volatile_context(&state.db, &thread);
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let db = state.db.clone();
@@ -2845,6 +2858,7 @@ async fn regenerate_thread_message_stream(
             skills,
             settings,
             ws_ctx,
+            volatile_ctx,
             Some(db.clone()),
             Some(art_hook.clone()),
         );
@@ -3084,35 +3098,26 @@ pub(crate) fn build_thread_bot_context(
                 }
             }
         }
-        if thread.parent_thread_id.is_none() {
-            let teams = db.list_teams().unwrap_or_default();
-            let bots = db.list_bots().unwrap_or_default();
-            let decisions = db.list_thread_decisions(&thread.id, None).unwrap_or_default();
-            let wf_ctx = orchestrator::build_workflow_prompt_context(thread, &teams, &bots, &decisions);
-            if !wf_ctx.trim().is_empty() {
-                parts.push(wf_ctx);
-            }
-            parts.push(
-                "MAIN THREAD FEED RULES:\n\
-                 - The user only sees concise status updates and decisions needing their input in this main thread (raw bot-to-bot chatter is hidden).\n\
-                 - Keep your update brief (1-3 sentences on what you completed, what is in progress, or what is blocked).\n\
-                 - When handing off concrete work to participant bots, tag them directly with `@BotName` and state each specific action clearly. Tagging multiple specialists (`@Builder`, `@Researcher`, `@QA Reviewer`, etc.) runs them **in parallel** in this thread, so assign clear, non-overlapping subtasks simultaneously whenever work can be parallelized.\n\
-                 - Put any question, trade-off, or choice requiring user input under a `### Open Decisions` heading using concise `- **Title**: summary` bullets — each one becomes an interactive decision thread where the user can discuss it with you."
-                    .to_string(),
-            );
-        } else {
-            parts.push(
-                "THREAD COLLABORATION:\n\
-                 - When handing off concrete work to another participant bot in this thread, tag them directly with `@BotName` and state the specific action clearly.\n\
-                 - When surfacing open trade-offs or decisions that need user sign-off, list them under a `### Open Decisions` heading using concise `- **Title**: summary` bullets."
-                    .to_string(),
-            );
-        }
     }
     if parts.is_empty() {
         None
     } else {
         Some(parts.join("\n\n"))
+    }
+}
+
+pub(crate) fn build_thread_volatile_context(db: &Database, thread: &Thread) -> Option<String> {
+    if thread.parent_thread_id.is_some() || thread.decision_id.is_some() {
+        return None;
+    }
+    let teams = db.list_teams().unwrap_or_default();
+    let bots = db.list_bots().unwrap_or_default();
+    let decisions = db.list_thread_decisions(&thread.id, None).unwrap_or_default();
+    let wf_ctx = orchestrator::build_workflow_prompt_context(thread, &teams, &bots, &decisions);
+    if wf_ctx.trim().is_empty() {
+        None
+    } else {
+        Some(wf_ctx)
     }
 }
 
@@ -5397,9 +5402,14 @@ mod tests {
 
         let (_, sub_thread, _) = db.open_decision_sub_chat(&dec.id).unwrap().unwrap();
         let bot = db.get_bot("bot-tech-lead").unwrap().unwrap();
-        let main_ctx = build_thread_bot_context(&db, &bot, &thread).unwrap();
-        assert!(main_ctx.contains("MAIN THREAD FEED RULES"));
-        assert!(main_ctx.contains("status updates and decisions"));
+        let main_ctx = build_thread_bot_context(&db, &bot, &thread).unwrap_or_default();
+        assert!(!main_ctx.contains("MAIN THREAD FEED RULES"));
+        assert!(!main_ctx.contains("WORKFLOW STAGE"));
+
+        let volatile_ctx = build_thread_volatile_context(&db, &thread)
+            .expect("main thread should produce volatile workflow context");
+        assert!(volatile_ctx.contains("WORKFLOW STAGE"));
+        assert!(build_thread_volatile_context(&db, &sub_thread).is_none());
 
         let ctx = build_thread_bot_context(&db, &bot, &sub_thread).unwrap();
         assert!(ctx.contains("DECISION SUB-CHAT CONTEXT"));
@@ -6642,6 +6652,25 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_root);
         let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[tokio::test]
+    async fn test_context_usage_routes_return_ok_json() {
+        let bot_resp = get_bot_context_usage(Path("bot-usage-test".to_string())).await;
+        assert_eq!(bot_resp.status(), StatusCode::OK);
+        let bot_body = axum::body::to_bytes(bot_resp.into_body(), 4096).await.unwrap();
+        let bot_json: serde_json::Value = serde_json::from_slice(&bot_body).unwrap();
+        assert_eq!(bot_json["active_tokens"], json!(0));
+        assert_eq!(bot_json["source"], json!("none"));
+        assert_eq!(bot_json["turns"], json!(0));
+
+        let thread_resp = get_thread_context_usage(Path("thread-usage-test".to_string())).await;
+        assert_eq!(thread_resp.status(), StatusCode::OK);
+        let thread_body = axum::body::to_bytes(thread_resp.into_body(), 4096).await.unwrap();
+        let thread_json: serde_json::Value = serde_json::from_slice(&thread_body).unwrap();
+        assert_eq!(thread_json["active_tokens"], json!(0));
+        assert_eq!(thread_json["source"], json!("none"));
+        assert_eq!(thread_json["turns"], json!(0));
     }
 
     #[tokio::test]

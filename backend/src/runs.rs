@@ -4,7 +4,10 @@ use crate::integrations;
 use crate::llm;
 use crate::models::*;
 use crate::orchestrator;
-use crate::routes::{build_bot_workspace_context, build_thread_bot_context, working_bot_from_bot};
+use crate::routes::{
+    build_bot_workspace_context, build_thread_bot_context, build_thread_volatile_context,
+    working_bot_from_bot,
+};
 use axum::http::StatusCode;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -853,6 +856,7 @@ async fn stream_thread_reply_collect(
         build_thread_bot_context(db, responder, thread),
         resume_note,
     );
+    let volatile_ctx = build_thread_volatile_context(db, thread);
     let _ = root_thread_id;
     let mut llm_rx = llm::stream_thread_reply(
         responder.clone(),
@@ -861,6 +865,7 @@ async fn stream_thread_reply_collect(
         skills,
         settings.clone(),
         ws_ctx,
+        volatile_ctx,
         Some(db.clone()),
         None,
     );
