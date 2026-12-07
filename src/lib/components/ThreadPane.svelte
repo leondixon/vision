@@ -59,7 +59,7 @@
   import ArtifactCard from './ArtifactCard.svelte';
   import SelectionCommentBar from './SelectionCommentBar.svelte';
   import { store } from '../stores/app.svelte';
-  import { api, resolveAttachmentUrl } from '../api';
+  import { api, resolveAttachmentUrl, type ContextUsageResponse } from '../api';
   import {
     estimateActiveContextTokens,
     formatCompactTokens,
@@ -107,6 +107,10 @@
   let resettingContext = $state(false);
   let contextResetDone = $state(false);
   let contextResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let liveContextUsage = $state<ContextUsageResponse | null>(null);
+  let contextLoadSeq = 0;
+  let lastContextThreadId: string | null = null;
+  let wasStreamingForContext = false;
 
   function handleThreadSelectionQuote(selectedText: string, anchorEl: HTMLElement | null) {
     const msgId =
@@ -178,16 +182,49 @@
   const quickEmojis = ['👍', '🔥', '✅', '👀', '🎉'];
 
   const thread = $derived(store.activeThread);
-  const activeContextTokens = $derived(
+  const estimatedContextTokens = $derived(
     estimateActiveContextTokens(store.threadMessages, { maxTurns: 20 })
+  );
+  const hasLiveContextTokens = $derived(
+    liveContextUsage !== null && liveContextUsage.active_tokens > 0
+  );
+  const activeContextTokens = $derived(
+    hasLiveContextTokens ? liveContextUsage!.active_tokens : estimatedContextTokens
   );
   const contextHealth = $derived(getContextHealth(activeContextTokens));
   const contextLabel = $derived(formatCompactTokens(activeContextTokens));
+  const contextSourceLabel = $derived.by(() => {
+    if (hasLiveContextTokens && liveContextUsage?.source === 'claude_live') {
+      return 'Measured';
+    }
+    if (hasLiveContextTokens && liveContextUsage?.source === 'acp_estimated') {
+      return 'Session est.';
+    }
+    return 'Est.';
+  });
+  const contextTooltip = $derived(`${contextSourceLabel} · ${CONTEXT_BUDGET_TOOLTIP}`);
+  const contextAriaLabel = $derived(
+    `${contextSourceLabel} active context: ${contextLabel} tokens`
+  );
+
+  async function loadThreadContext(threadId: string) {
+    const seq = ++contextLoadSeq;
+    try {
+      const usage = await api.getThreadContext(threadId);
+      if (seq !== contextLoadSeq || store.activeThreadId !== threadId) return;
+      liveContextUsage = usage;
+    } catch {
+      if (seq !== contextLoadSeq || store.activeThreadId !== threadId) return;
+      liveContextUsage = null;
+    }
+  }
 
   async function handleResetThreadContext() {
     if (!thread || resettingContext) return;
     const targetThreadId = thread.id;
     resettingContext = true;
+    contextLoadSeq++;
+    liveContextUsage = null;
     try {
       await api.resetThreadContext(targetThreadId);
       if (store.activeThreadId === targetThreadId) {
@@ -338,6 +375,30 @@
       wasStreamingForWt = streaming;
       if (infoOpen || (branch && (threadChanged || streamFinished || !worktreeStatus))) {
         void loadWorktreeStatus(tid);
+      }
+    });
+  });
+
+  $effect(() => {
+    const tid = thread?.id ?? null;
+    const streaming = isStreaming;
+    untrack(() => {
+      if (!tid) {
+        lastContextThreadId = null;
+        wasStreamingForContext = false;
+        contextLoadSeq++;
+        liveContextUsage = null;
+        return;
+      }
+      const threadChanged = tid !== lastContextThreadId;
+      const streamFinished = !threadChanged && wasStreamingForContext && !streaming;
+      if (threadChanged) {
+        lastContextThreadId = tid;
+        liveContextUsage = null;
+      }
+      wasStreamingForContext = streaming;
+      if (threadChanged || streamFinished) {
+        void loadThreadContext(tid);
       }
     });
   });
@@ -1352,8 +1413,8 @@
             <span
               class="context-pill health-{contextHealth}"
               role="status"
-              aria-label={`Estimated active context: ${contextLabel} tokens`}
-              title={CONTEXT_BUDGET_TOOLTIP}
+              aria-label={contextAriaLabel}
+              title={contextTooltip}
             >
               <span class="context-dot" aria-hidden="true"></span>
               <span class="context-value">{contextLabel}</span>

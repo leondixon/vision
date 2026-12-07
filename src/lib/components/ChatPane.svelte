@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import {
     Lock,
     ArrowUp,
@@ -25,7 +25,7 @@
   import SharePopover from './SharePopover.svelte';
   import SelectionCommentBar from './SelectionCommentBar.svelte';
   import { store } from '../stores/app.svelte';
-  import { api } from '../api';
+  import { api, type ContextUsageResponse } from '../api';
   import {
     estimateActiveContextTokens,
     formatCompactTokens,
@@ -51,6 +51,10 @@
   let resettingContext = $state(false);
   let contextResetDone = $state(false);
   let contextResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let liveContextUsage = $state<ContextUsageResponse | null>(null);
+  let contextLoadSeq = 0;
+  let lastContextBotId: string | null = null;
+  let wasThinkingForContext = false;
 
   function handleSelectionQuote(selectedText: string, anchorEl: HTMLElement | null) {
     const msgId = anchorEl?.closest<HTMLElement>('[data-msg-id]')?.dataset.msgId;
@@ -64,16 +68,73 @@
   const isThinking = $derived(bot !== null && store.thinkingBotId === bot.id);
   const isOnboarding = $derived(bot !== null && store.onboardingBotId === bot.id);
   const messageById = $derived(new Map(store.messages.map((m) => [m.id, m])));
-  const activeContextTokens = $derived(
+  const estimatedContextTokens = $derived(
     estimateActiveContextTokens(store.messages, { maxTurns: 24 })
+  );
+  const hasLiveContextTokens = $derived(
+    liveContextUsage !== null && liveContextUsage.active_tokens > 0
+  );
+  const activeContextTokens = $derived(
+    hasLiveContextTokens ? liveContextUsage!.active_tokens : estimatedContextTokens
   );
   const contextHealth = $derived(getContextHealth(activeContextTokens));
   const contextLabel = $derived(formatCompactTokens(activeContextTokens));
+  const contextSourceLabel = $derived.by(() => {
+    if (hasLiveContextTokens && liveContextUsage?.source === 'claude_live') {
+      return 'Measured';
+    }
+    if (hasLiveContextTokens && liveContextUsage?.source === 'acp_estimated') {
+      return 'Session est.';
+    }
+    return 'Est.';
+  });
+  const contextTooltip = $derived(`${contextSourceLabel} · ${CONTEXT_BUDGET_TOOLTIP}`);
+  const contextAriaLabel = $derived(
+    `${contextSourceLabel} active context: ${contextLabel} tokens`
+  );
+
+  async function loadBotContext(botId: string) {
+    const seq = ++contextLoadSeq;
+    try {
+      const usage = await api.getBotContext(botId);
+      if (seq !== contextLoadSeq || store.activeBot?.id !== botId) return;
+      liveContextUsage = usage;
+    } catch {
+      if (seq !== contextLoadSeq || store.activeBot?.id !== botId) return;
+      liveContextUsage = null;
+    }
+  }
+
+  $effect(() => {
+    const id = bot?.id ?? null;
+    const thinking = isThinking;
+    untrack(() => {
+      if (!id) {
+        lastContextBotId = null;
+        wasThinkingForContext = false;
+        contextLoadSeq++;
+        liveContextUsage = null;
+        return;
+      }
+      const botChanged = id !== lastContextBotId;
+      const streamFinished = !botChanged && wasThinkingForContext && !thinking;
+      if (botChanged) {
+        lastContextBotId = id;
+        liveContextUsage = null;
+      }
+      wasThinkingForContext = thinking;
+      if (botChanged || streamFinished) {
+        void loadBotContext(id);
+      }
+    });
+  });
 
   async function handleResetBotContext() {
     if (!bot || resettingContext) return;
     const targetBotId = bot.id;
     resettingContext = true;
+    contextLoadSeq++;
+    liveContextUsage = null;
     try {
       await api.resetBotContext(targetBotId);
       if (store.activeBot?.id === targetBotId) {
@@ -303,8 +364,8 @@
           <span
             class="context-pill health-{contextHealth}"
             role="status"
-            aria-label={`Estimated active context: ${contextLabel} tokens`}
-            title={CONTEXT_BUDGET_TOOLTIP}
+            aria-label={contextAriaLabel}
+            title={contextTooltip}
           >
             <span class="context-dot" aria-hidden="true"></span>
             <span class="context-value">{contextLabel}</span>

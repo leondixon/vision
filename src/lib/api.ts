@@ -179,6 +179,12 @@ function dispatchSsePart(part: string, onEvent: (ev: any) => void) {
   }
 }
 
+export interface ContextUsageResponse {
+  active_tokens: number;
+  source: 'claude_live' | 'acp_estimated' | 'none';
+  turns: number;
+}
+
 export const api = {
   listBots: (includeHidden = false) =>
     jsonFetch<Bot[]>(includeHidden ? '/api/bots?include_hidden=true' : '/api/bots'),
@@ -629,6 +635,10 @@ export const api = {
     jsonFetch<{ stopped: boolean }>(`/api/threads/${threadId}/stop`, { method: 'POST' }),
   stopBotRun: (botId: string) =>
     jsonFetch<{ stopped: boolean }>(`/api/bots/${botId}/stop`, { method: 'POST' }),
+  getBotContext: (botId: string) =>
+    jsonFetch<ContextUsageResponse>(`/api/bots/${botId}/context`),
+  getThreadContext: (threadId: string) =>
+    jsonFetch<ContextUsageResponse>(`/api/threads/${threadId}/context`),
   resetBotContext: (botId: string) =>
     jsonFetch<{ ok: boolean; evicted_sessions: number }>(`/api/bots/${botId}/context/reset`, {
       method: 'POST'
