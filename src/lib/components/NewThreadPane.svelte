@@ -822,7 +822,7 @@
     width: 22px;
     height: 22px;
     border-radius: 50%;
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--bg-surface);
     color: var(--text-primary);
     display: inline-flex;
     align-items: center;
@@ -915,18 +915,18 @@
 
   .composer-card {
     background: var(--bg-composer);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    border: 1px solid var(--border-medium);
     border-radius: 20px;
     padding: 14px 14px 12px;
     display: flex;
     flex-direction: column;
     gap: 10px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.16);
     transition: border-color 0.15s ease;
   }
 
   .composer-card:focus-within {
-    border-color: rgba(255, 255, 255, 0.24);
+    border-color: var(--accent-border);
   }
 
   .goal-wrap {
@@ -998,8 +998,8 @@
   }
 
   .ctx-pill.active {
-    background: rgba(255, 255, 255, 0.08);
-    border-color: rgba(255, 255, 255, 0.18);
+    background: var(--bg-surface-active);
+    border-color: var(--border-medium);
     color: var(--text-strong);
   }
 
@@ -1042,10 +1042,10 @@
     bottom: calc(100% + 8px);
     width: 290px;
     max-width: calc(100vw - 48px);
-    background: #1d1d21;
-    border: 1px solid rgba(255, 255, 255, 0.13);
+    background: var(--bg-elevated, #1d1d21);
+    border: 1px solid var(--border-medium);
     border-radius: 14px;
-    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.28);
     z-index: 40;
     overflow: hidden;
     display: flex;
@@ -1105,11 +1105,17 @@
   }
 
   .pop-item:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--bg-surface-hover);
   }
 
   .pop-item.selected {
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--bg-surface-active);
+  }
+
+  .pop-item:focus-visible,
+  .pop-action:focus-visible {
+    outline: 2px solid var(--accent-color, #4d9bff);
+    outline-offset: -2px;
   }
 
   .pop-item:disabled {
@@ -1128,7 +1134,7 @@
     width: 20px;
     height: 20px;
     border-radius: 50%;
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--accent-soft);
     color: var(--accent-color, #4d9bff);
     display: inline-flex;
     align-items: center;
@@ -1185,7 +1191,7 @@
   }
 
   .pop-action:hover {
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--bg-surface-hover);
     color: var(--text-strong);
   }
 
@@ -1202,7 +1208,7 @@
     padding: 3px 10px;
     border-radius: 999px;
     background: var(--accent-soft, rgba(77, 155, 255, 0.14));
-    border: 1px solid rgba(77, 155, 255, 0.3);
+    border: 1px solid var(--accent-border, rgba(77, 155, 255, 0.3));
     color: var(--text-strong);
     font-size: 12px;
     transition: background 0.12s ease, border-color 0.12s ease;
@@ -1220,7 +1226,7 @@
     height: 34px;
     padding: 0 12px 0 14px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--bg-surface-hover);
     color: var(--text-muted);
     font-size: 13px;
     font-weight: 600;
@@ -1258,7 +1264,7 @@
     gap: 5px;
     padding: 3px 6px 3px 8px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     color: var(--text-primary);
     font-size: 12px;
@@ -1282,7 +1288,7 @@
   }
 
   .proj-chip-remove:hover {
-    background: rgba(255, 255, 255, 0.12);
+    background: var(--bg-surface-hover);
     color: var(--text-strong);
   }
 
@@ -1298,7 +1304,7 @@
     font-size: 11px;
     padding: 1px 5px;
     border-radius: 5px;
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
   }
@@ -1320,7 +1326,7 @@
     width: 44px;
     height: 44px;
     border-radius: 12px;
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--bg-surface-hover);
     color: var(--text-secondary);
     display: inline-flex;
     align-items: center;
@@ -1358,12 +1364,12 @@
   }
 
   .btn-secondary {
-    background: rgba(255, 255, 255, 0.07);
+    background: var(--bg-surface-hover);
     color: var(--text-primary);
   }
 
   .btn-secondary:hover {
-    background: rgba(255, 255, 255, 0.12);
+    background: var(--bg-surface-active);
   }
 
   .btn-primary {
@@ -1373,5 +1379,17 @@
 
   .btn-primary:hover {
     filter: brightness(1.08);
+  }
+
+  .dismiss-btn:focus-visible,
+  .ctx-pill:focus-visible,
+  .pop-clear:focus-visible,
+  .team-hint-chip:focus-visible,
+  .start-btn:focus-visible,
+  .proj-chip-remove:focus-visible,
+  .btn-secondary:focus-visible,
+  .btn-primary:focus-visible {
+    outline: 2px solid var(--accent-color, #4d9bff);
+    outline-offset: 2px;
   }
 </style>
