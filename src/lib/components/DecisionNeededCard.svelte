@@ -208,15 +208,23 @@
   .decision-card {
     display: flex;
     flex-direction: column;
-    gap: 7px;
-    padding: 12px 14px;
+    gap: 6px;
+    padding: 11px 14px;
     border-radius: 10px;
+    background: var(--glass-card-bg);
+    border: 1px solid var(--border-subtle);
+    border-left: 2.5px solid #f59e0b;
+    color: var(--text-primary);
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .decision-card.is-resolved {
+    gap: 4px;
+    padding: 6px 2px 6px 12px;
+    border-radius: 0;
     background: transparent;
     border: none;
-    border-top: 1px solid var(--border-subtle);
-    border-bottom: 1px solid var(--border-subtle);
-    color: var(--text-primary);
-    transition: background-color 0.14s ease;
+    border-left: 2px solid var(--border-medium);
   }
 
   .decision-card.is-clickable {
@@ -224,12 +232,17 @@
     text-align: left;
     font: inherit;
     cursor: pointer;
-    border-top: none;
-    padding: 11px 12px;
   }
 
   .decision-card.is-clickable:hover {
-    background: var(--bg-surface-hover);
+    background: var(--glass-card-hover);
+    border-color: var(--border-medium);
+    border-left-color: #f59e0b;
+  }
+
+  .decision-card.is-resolved.is-clickable:hover {
+    background: transparent;
+    border-left-color: var(--text-secondary);
   }
 
   .decision-card-bar {

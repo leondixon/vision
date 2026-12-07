@@ -221,6 +221,7 @@
             <div class="sdc-row-main">
               <div class="sdc-row-title-line">
                 <span class="sdc-dot is-open" aria-hidden="true"></span>
+                <span class="sdc-status-label">Open</span>
                 <span class="sdc-row-title selectable">{dec.title}</span>
                 {#if dec.refines_section}
                   <span class="sdc-sec-tag">· {dec.refines_section}</span>
@@ -231,8 +232,17 @@
               {/if}
             </div>
 
-            <div class="sdc-row-actions">
-              {#if resolvingId !== dec.id}
+            {#if resolvingId !== dec.id}
+              <div class="sdc-row-actions">
+                <button
+                  type="button"
+                  class="sdc-action-link"
+                  onclick={() => onOpenDecision(dec)}
+                >
+                  <MessageSquare size={11.5} />
+                  <span>{dec.message_count > 0 ? `Discuss (${dec.message_count})` : 'Discuss'}</span>
+                  <ChevronRight size={12} />
+                </button>
                 <button
                   type="button"
                   class="sdc-btn is-decide"
@@ -244,17 +254,8 @@
                   <Check size={11} />
                   <span>Decide</span>
                 </button>
-                <button
-                  type="button"
-                  class="sdc-action-link"
-                  onclick={() => onOpenDecision(dec)}
-                >
-                  <MessageSquare size={11.5} />
-                  <span>{dec.message_count > 0 ? `Discuss (${dec.message_count})` : 'Discuss'}</span>
-                  <ChevronRight size={12} />
-                </button>
-              {/if}
-            </div>
+              </div>
+            {/if}
 
             {#if resolvingId === dec.id}
               <form class="sdc-resolve-form" onsubmit={(e) => submitResolve(dec.id, e)}>
@@ -300,6 +301,7 @@
                 <span class="sdc-check-icon" aria-hidden="true">
                   <Check size={12} />
                 </span>
+                <span class="sdc-status-label">Resolved</span>
                 <span class="sdc-row-title selectable">{dec.title}</span>
                 {#if impact}
                   <span class="sdc-impact-tag">· {impact}</span>
@@ -316,7 +318,7 @@
                 class="sdc-action-link"
                 onclick={() => onOpenDecision(dec)}
               >
-                <span>View</span>
+                <span>View decision</span>
                 <ChevronRight size={12} />
               </button>
             </div>
@@ -426,17 +428,16 @@
   .stage-decision-card {
     display: flex;
     flex-direction: column;
-    border-radius: 12px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    gap: 6px;
+    border-radius: 0;
+    background: transparent;
+    border: none;
     color: var(--text-primary);
-    overflow: hidden;
-    transition: border-color 0.16s ease, background-color 0.16s ease;
+    overflow: visible;
   }
 
   .stage-decision-card.is-absorbing {
     animation: sdc-absorb-in 0.45s cubic-bezier(0.22, 1, 0.36, 1);
-    border-color: var(--border-medium);
   }
 
   @keyframes sdc-absorb-in {
@@ -456,17 +457,18 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 10px 14px;
+    padding: 4px 2px;
     border: none;
+    border-radius: 6px;
     background: transparent;
     color: inherit;
     text-align: left;
     cursor: pointer;
-    transition: background-color 0.14s ease;
+    transition: color 0.14s ease;
   }
 
   .sdc-row-head:hover {
-    background: var(--bg-surface-hover);
+    background: transparent;
   }
 
   .sdc-row-head:focus-visible,
@@ -557,52 +559,73 @@
   .sdc-body {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding: 4px 14px 12px;
-    border-top: 1px solid var(--border-subtle);
+    gap: 10px;
+    padding: 2px 0 4px;
+    border-top: none;
     user-select: text;
   }
 
   .sdc-list {
     display: flex;
     flex-direction: column;
+    gap: 10px;
   }
 
   .sdc-row {
     display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding: 9px 0;
-    border-top: 1px solid var(--border-subtle);
-    transition: background-color 0.16s ease;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    border-top: none;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
   }
 
-  .sdc-row:first-child {
-    border-top: none;
+  .sdc-row.is-open {
+    padding: 11px 14px;
+    border-radius: 10px;
+    background: var(--glass-card-bg);
+    border: 1px solid var(--border-subtle);
+    border-left: 2.5px solid #f59e0b;
+  }
+
+  .sdc-row.is-open:hover {
+    background: var(--glass-card-hover);
+    border-color: var(--border-medium);
+    border-left-color: #f59e0b;
+  }
+
+  .sdc-row.is-resolved {
+    gap: 4px;
+    padding: 6px 2px 6px 12px;
+    border-radius: 0;
+    background: transparent;
+    border: none;
+    border-left: 2px solid var(--border-medium);
   }
 
   .sdc-row.is-highlighted {
     background: var(--bg-surface-hover);
-    margin: 0 -8px;
-    padding: 9px 8px;
-    border-radius: 8px;
+    box-shadow: 0 0 0 1px var(--border-medium);
   }
 
   .sdc-row-main {
-    flex: 1;
-    min-width: 200px;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
+    min-width: 0;
   }
 
   .sdc-row-title-line {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     flex-wrap: wrap;
+  }
+
+  .sdc-status-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-muted);
   }
 
   .sdc-dot {
@@ -620,7 +643,7 @@
   .sdc-check-icon {
     display: inline-flex;
     align-items: center;
-    color: #22c55e;
+    color: var(--text-muted);
     flex-shrink: 0;
   }
 
@@ -632,8 +655,8 @@
   }
 
   .sdc-row.is-resolved .sdc-row-title {
-    font-weight: 500;
-    color: var(--text-primary);
+    font-weight: 600;
+    color: var(--text-strong);
   }
 
   .sdc-sec-tag,
@@ -643,8 +666,8 @@
   }
 
   .sdc-row-sub {
-    margin: 0 0 0 13px;
-    font-size: 12.5px;
+    margin: 0;
+    font-size: 13px;
     line-height: 1.48;
     color: var(--text-primary);
   }
@@ -652,7 +675,8 @@
   .sdc-row-actions {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 12px;
+    padding-top: 2px;
     flex-shrink: 0;
   }
 
@@ -660,12 +684,12 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 26px;
+    height: 24px;
     padding: 0 10px;
-    border-radius: 8px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-primary);
+    border-radius: 999px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-surface);
+    color: var(--text-strong);
     font-size: 11.5px;
     font-weight: 500;
     cursor: pointer;
@@ -673,14 +697,15 @@
   }
 
   .sdc-btn.is-decide {
-    background: var(--text-strong);
-    border-color: transparent;
-    color: var(--bg-chat);
-    font-weight: 600;
+    background: var(--bg-surface);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
+    font-weight: 500;
   }
 
   .sdc-btn.is-decide:hover {
-    opacity: 0.88;
+    background: var(--bg-surface-hover);
+    opacity: 1;
   }
 
   .sdc-action-link {
@@ -851,8 +876,8 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
+    padding-top: 2px;
+    border-top: none;
     flex-wrap: wrap;
   }
 
