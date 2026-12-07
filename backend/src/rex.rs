@@ -1118,6 +1118,110 @@ pub fn normalize_rex_event(line: &str, session_label: &str) -> Option<Value> {
     }))
 }
 
+fn is_claude_chrome_line(trimmed: &str) -> bool {
+    let t = trimmed.trim_start();
+    t.starts_with('─')
+        || t.starts_with('❯')
+        || t.starts_with('⏵')
+        || t.starts_with("ctx:")
+        || t.starts_with("5h:")
+        || t.starts_with("✻")
+        || t.starts_with("✽")
+        || t.starts_with("✶")
+        || t.starts_with("·")
+        || t.starts_with("ldixon@")
+        || t.contains("⏵⏵")
+}
+
+fn is_claude_tool_header(text: &str) -> bool {
+    let first = text.trim();
+    match first.find('(') {
+        Some(idx) => {
+            let name = &first[..idx];
+            first.ends_with(')')
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        }
+        None => false,
+    }
+}
+
+/// Claude Code marks assistant text with "⏺ ", tool calls with "⏺ Name(args)",
+/// and tool output with "⎿". Only the text blocks after the latest echoed prompt
+/// are the reply; banner, separators, status footer and tool output are dropped.
+pub(crate) fn extract_claude_reply(screen: &str, prompt: &str) -> String {
+    let lines: Vec<&str> = screen.lines().collect();
+    let probe: String = prompt
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
+    let start = if probe.is_empty() {
+        0
+    } else {
+        lines
+            .iter()
+            .rposition(|l| l.contains(probe.as_str()))
+            .map(|i| i + 1)
+            .unwrap_or(0)
+    };
+
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    let mut current: Option<Vec<String>> = None;
+    for raw in &lines[start..] {
+        let trimmed = raw.trim_end();
+        if trimmed.trim_start().starts_with('⎿') {
+            if let Some(b) = current.take() {
+                blocks.push(b);
+            }
+            continue;
+        }
+        if is_claude_chrome_line(trimmed) {
+            if let Some(b) = current.take() {
+                blocks.push(b);
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("⏺ ") {
+            if let Some(b) = current.take() {
+                blocks.push(b);
+            }
+            current = Some(vec![rest.to_string()]);
+        } else if let Some(block) = current.as_mut() {
+            let continued = trimmed.strip_prefix("  ").unwrap_or(trimmed);
+            block.push(continued.to_string());
+        }
+    }
+    if let Some(b) = current.take() {
+        blocks.push(b);
+    }
+
+    blocks
+        .into_iter()
+        .filter(|b| !b.first().is_some_and(|f| is_claude_tool_header(f)))
+        .map(|b| b.join("\n").trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+async fn wait_for_claude_prompt(settings: &AppSettings, session_label: &str, block_label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok(cap) = capture_block(settings, session_label, block_label, "text").await {
+            if cap.content.lines().any(|l| l.trim_start().starts_with('❯')) {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
 pub(crate) fn extract_capture_delta(before: &str, after: &str, prompt: &str) -> String {
     let before_lines: Vec<&str> = before.lines().collect();
     let after_lines: Vec<&str> = after.lines().collect();
@@ -1193,10 +1297,21 @@ pub async fn run_rex_bot_turn(
     )
     .await?;
 
+    let is_claude = bot_command.trim().to_ascii_lowercase().starts_with("claude");
+    if is_claude {
+        wait_for_claude_prompt(settings, session_label, block_label).await;
+    }
     let before_text = capture_block(settings, session_label, block_label, "text")
         .await
         .map(|c| c.content)
         .unwrap_or_default();
+    let reply_of = |screen: &str| {
+        if is_claude {
+            extract_claude_reply(screen, prompt)
+        } else {
+            extract_capture_delta(&before_text, screen, prompt)
+        }
+    };
 
     send_input(settings, session_label, block_label, prompt, true, true).await?;
 
@@ -1271,7 +1386,7 @@ pub async fn run_rex_bot_turn(
             ),
         };
 
-        let delta = extract_capture_delta(&before_text, &current_text, prompt);
+        let delta = reply_of(&current_text);
         if delta != last_delta {
             if delta.starts_with(&last_delta) && delta.len() > emitted_len {
                 emit_chunk(&delta_tx, &delta[emitted_len..]);
@@ -1336,7 +1451,7 @@ pub async fn run_rex_bot_turn(
 
     // Final capture to ensure we return the freshest text
     if let Ok(final_cap) = capture_block(settings, session_label, block_label, "text").await {
-        let final_delta = extract_capture_delta(&before_text, &final_cap.content, prompt);
+        let final_delta = reply_of(&final_cap.content);
         if !final_delta.is_empty() {
             if final_delta.starts_with(&last_delta) && final_delta.len() > emitted_len {
                 emit_chunk(&delta_tx, &final_delta[emitted_len..]);
@@ -1690,5 +1805,77 @@ mod bot_agent_command_tests {
     fn non_claude_command_ignores_model_and_effort() {
         let bot = rex_bot(Some("agy"), Some("opus"), Some("high"));
         assert_eq!(bot_agent_command(&bot), "agy");
+    }
+}
+
+#[cfg(test)]
+mod claude_reply_extraction_tests {
+    use super::*;
+
+    const BANNER_AND_ANSWER: &str = "\
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Haiku 5.5 with low effort · Claude API
+ ▝▝   ▝▝   ~/…/clankers/.claude/worktrees/rex-default-headless/backend
+────────────────────────────────────────────────────────────────────────
+❯ Reply with exactly the word PONG and nothing else.
+────────────────────────────────────────────────────────────────────────
+⏺ PONG
+────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────
+   ldixon@K4H6KJ6VHD  backend   Haiku 5.5 (high) • ⎇ claude/rex-default-headl…
+  ctx: 53k (13%) • $0.0108
+  ⏵⏵ auto mode on (shift+tab to cycle)";
+
+    #[test]
+    fn extracts_only_the_assistant_text_from_a_real_capture() {
+        let prompt = "Reply with exactly the word PONG and nothing else.";
+        assert_eq!(extract_claude_reply(BANNER_AND_ANSWER, prompt), "PONG");
+    }
+
+    #[test]
+    fn returns_empty_while_only_the_banner_and_echoed_prompt_are_on_screen() {
+        let screen = "\
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Haiku 5.5 with low effort · Claude API
+────────────────────────────────────────
+❯ Summarize the repo
+────────────────────────────────────────
+✻ Thinking…";
+        assert_eq!(extract_claude_reply(screen, "Summarize the repo"), "");
+    }
+
+    #[test]
+    fn keeps_multi_line_answers_and_drops_tool_calls_and_output() {
+        let screen = "\
+❯ List the files
+────────────────────────────────────────
+⏺ Bash(ls -la)
+  ⎿  total 8
+     drwxr-xr-x  2 ldixon
+⏺ Here are the files:
+  - rex.rs
+  - models.rs
+────────────────────────────────────────
+❯ ";
+        assert_eq!(
+            extract_claude_reply(screen, "List the files"),
+            "Here are the files:\n- rex.rs\n- models.rs"
+        );
+    }
+
+    #[test]
+    fn uses_the_latest_turn_when_earlier_answers_are_still_visible() {
+        let screen = "\
+❯ Reply with exactly the word PONG and nothing else.
+⏺ PONG
+❯ Reply with exactly the word PONG2 and nothing else.
+────────────────────────────────────────
+⏺ PONG2
+❯ ";
+        assert_eq!(
+            extract_claude_reply(screen, "Reply with exactly the word PONG2 and nothing else."),
+            "PONG2"
+        );
     }
 }
