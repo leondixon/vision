@@ -292,7 +292,7 @@
 
 <svelte:window onclick={closePopovers} onkeydowncapture={handleWindowKeydownCapture} />
 
-<section class="new-thread-shell" role="region" aria-label="New fleeting thread">
+<section class="new-thread-shell" aria-label="New fleeting thread">
   <header class="thread-header">
     <div class="header-left">
       <span class="hash-badge" aria-hidden="true"><Hash size={14} strokeWidth={2.2} /></span>
@@ -527,7 +527,6 @@
                         class="pop-item"
                         class:selected={selectedTeamId === null}
                         aria-selected={selectedTeamId === null}
-                        aria-pressed={selectedTeamId === null}
                         onclick={() => selectTeam(null)}
                       >
                         <span class="auto-badge" aria-hidden="true"><Sparkles size={13} /></span>
@@ -549,7 +548,6 @@
                           class="pop-item"
                           class:selected={active}
                           aria-selected={active}
-                          aria-pressed={active}
                           disabled={validCount === 0}
                           onclick={() => selectTeam(team.id)}
                         >

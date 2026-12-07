@@ -686,6 +686,8 @@
         {/if}
         <button
           class="section-plus"
+          class:active={store.activeView === 'new_thread' && !store.botSettingsOpen}
+          aria-pressed={store.activeView === 'new_thread' && !store.botSettingsOpen}
           title="New Thread"
           onclick={() => store.openCreateThread()}
           aria-label="Create new thread"
@@ -2380,6 +2382,11 @@
   .section-plus:hover {
     background: rgba(255, 255, 255, 0.08);
     color: #ffffff;
+  }
+
+  .section-plus.active {
+    background: var(--accent-soft, rgba(77, 155, 255, 0.16));
+    color: var(--accent-color, #4d9bff);
   }
 
   .team-row {

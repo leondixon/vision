@@ -3,11 +3,13 @@
   import Sidebar from './lib/components/Sidebar.svelte';
   import ChatPane from './lib/components/ChatPane.svelte';
   import ThreadPane from './lib/components/ThreadPane.svelte';
+  import NewThreadPane from './lib/components/NewThreadPane.svelte';
   import { store } from './lib/stores/app.svelte';
   import { navHistory, type NavEntry } from './lib/navigation.svelte';
 
   function getCurrentNavEntry(): NavEntry | null {
     if (!store.ready) return null;
+    if (store.activeView === 'new_thread') return null;
     if (store.botSettingsOpen && store.activeBotId) {
       return {
         view: 'bot',
@@ -190,7 +192,7 @@
         e.preventDefault();
         if (store.activeView === 'thread') {
           store.threadInfoOpen = !store.threadInfoOpen;
-        } else {
+        } else if (store.activeView === 'bot') {
           store.inspectorOpen = !store.inspectorOpen;
         }
       } else if (k === 'e') {
@@ -213,8 +215,6 @@
       } else if (store.teamModalOpen) {
         store.teamModalOpen = false;
         store.editingTeam = null;
-      } else if (store.createThreadOpen) {
-        if (!store.createThreadSubmitting) store.closeCreateThread();
       } else if (store.createBotOpen) {
         if (!store.createBotSubmitting) store.createBotOpen = false;
       }
@@ -222,6 +222,9 @@
       else if (store.connectAppsOpen) store.connectAppsOpen = false;
       else if (store.settingsOpen) store.settingsOpen = false;
       else if (store.botSettingsOpen) store.closeBotSettings();
+      else if (store.activeView === 'new_thread') {
+        if (!store.createThreadSubmitting) store.closeCreateThread();
+      }
       else if (store.activeView === 'thread' && store.threadSubView !== 'chat') store.exitThreadSubView();
       else if (store.activeView === 'thread' && store.activeDecisionThread) store.closeDecisionSubChat();
       else if (store.activeView === 'thread' && store.activeSideThread) store.closeSideThread();
@@ -253,6 +256,8 @@
       {/await}
     {:else if store.activeView === 'thread'}
       <ThreadPane />
+    {:else if store.activeView === 'new_thread'}
+      <NewThreadPane />
     {:else}
       <ChatPane />
       {#if store.inspectorOpen}
@@ -273,12 +278,6 @@
 {#if store.createBotOpen}
   {#await import('./lib/components/CreateBotModal.svelte') then { default: CreateBotModal }}
     <CreateBotModal />
-  {/await}
-{/if}
-
-{#if store.createThreadOpen}
-  {#await import('./lib/components/CreateThreadModal.svelte') then { default: CreateThreadModal }}
-    <CreateThreadModal />
   {/await}
 {/if}
 

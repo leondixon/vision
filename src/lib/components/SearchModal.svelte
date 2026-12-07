@@ -138,8 +138,8 @@
   const actions = [
     {
       id: 'new-thread',
-      title: 'New group chat',
-      sub: 'Start a multi-bot collaboration Thread',
+      title: 'New Thread',
+      sub: 'Open a fleeting thread composer (group chat)',
       icon: 'hash',
       run: () => {
         store.searchOpen = false;
