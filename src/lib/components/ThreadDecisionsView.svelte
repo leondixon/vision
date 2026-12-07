@@ -77,16 +77,9 @@
     });
   });
 
-  function openFocus(dec: ThreadDecision, navMode: 'actions' | 'all') {
+  function openFocus(dec: ThreadDecision) {
     if (!thread) return;
-    void store.openCardFocus({
-      kind: 'decision',
-      id: dec.id,
-      threadId: thread.id,
-      scope: 'thread',
-      returnView: 'decisions',
-      navMode
-    });
+    void store.openDecisionSideThread(dec.id, { threadId: thread.id });
   }
 
   async function submitNewDecision(e?: SubmitEvent) {
@@ -378,7 +371,7 @@
               <button
                 type="button"
                 class="dv-discuss-btn"
-                onclick={() => openFocus(dec, 'actions')}
+                onclick={() => openFocus(dec)}
               >
                 <MessageSquare size={12} />
                 <span>
@@ -447,7 +440,7 @@
               <button
                 type="button"
                 class="dv-discuss-btn"
-                onclick={() => openFocus(dec, 'all')}
+                onclick={() => openFocus(dec)}
               >
                 <MessageSquare size={12} />
                 <span>View chat{dec.message_count > 0 ? ` (${dec.message_count})` : ''}</span>

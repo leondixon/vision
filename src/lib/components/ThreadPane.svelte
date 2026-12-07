@@ -573,14 +573,7 @@
 
   function openDecisionFocus(dec: ThreadDecision) {
     if (!thread) return;
-    void store.openCardFocus({
-      kind: 'decision',
-      id: dec.id,
-      threadId: thread.id,
-      scope: 'thread',
-      returnView: 'thread',
-      navMode: 'actions'
-    });
+    void store.openDecisionSideThread(dec.id, { threadId: thread.id });
   }
 
   async function handleProposeLayerRefinement(
@@ -759,14 +752,7 @@
     if (!thread) return;
     const decId = msg.metadata?.decision_id;
     if (decId) {
-      store.openCardFocus({
-        kind: 'decision',
-        id: decId,
-        threadId: thread.id,
-        scope: 'thread',
-        returnView: 'thread',
-        navMode: 'all'
-      });
+      void store.openDecisionSideThread(decId, { threadId: thread.id });
     } else {
       store.openCardFocus({
         kind: 'message',
@@ -1847,14 +1833,8 @@
                           onclick={() => {
                             const meta = msg.metadata;
                             if (meta?.decision_id) {
-                              void store.openCardFocus({
-                                kind: 'decision',
-                                id: meta.decision_id,
-                                threadId: thread.id,
-                                scope: 'thread',
-                                returnView: 'thread',
-                                navMode: 'actions',
-                                sideThreadId: meta.source_thread_id ?? null
+                              void store.openDecisionSideThread(meta.decision_id, {
+                                threadId: thread.id
                               });
                             } else if (meta?.side_thread_id || meta?.source_thread_id) {
                               void store.openSideThread(meta.side_thread_id || meta.source_thread_id);
@@ -2613,7 +2593,7 @@
       </aside>
     {/if}
 
-    <!-- Legacy Side Thread / Decision Sub-Chat Split Pane -->
+    <!-- Side Thread / Decision Sub-Chat Split Pane -->
     {#if store.threadSubView === 'chat' && (store.activeSideThread || store.activeDecisionThread)}
       <SideThreadPane />
     {/if}
