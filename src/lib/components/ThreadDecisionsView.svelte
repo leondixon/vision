@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     ArrowLeft,
     Check,
@@ -40,6 +41,41 @@
   let creating = $state(false);
   let resolutionDrafts = $state<Record<string, string>>({});
   let busyDecisionId = $state<string | null>(null);
+  let loadedThreadDraftId: string | null = null;
+
+  $effect(() => {
+    const tid = thread?.id ?? null;
+    if (tid !== loadedThreadDraftId) {
+      loadedThreadDraftId = tid;
+      if (tid) {
+        newTitle = untrack(() => store.getDraft(`dec-new-title:${tid}`));
+        newSummary = untrack(() => store.getDraft(`dec-new-summary:${tid}`));
+      } else {
+        newTitle = '';
+        newSummary = '';
+      }
+    }
+  });
+
+  $effect(() => {
+    const open = openDecisions;
+    untrack(() => {
+      let changed = false;
+      const next = { ...resolutionDrafts };
+      for (const dec of open) {
+        if (!(dec.id in next)) {
+          const saved = store.getDraft(`dec-resolve:${dec.id}`);
+          if (saved) {
+            next[dec.id] = saved;
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        resolutionDrafts = next;
+      }
+    });
+  });
 
   function openFocus(dec: ThreadDecision, navMode: 'actions' | 'all') {
     if (!thread) return;
@@ -66,6 +102,10 @@
       });
       newTitle = '';
       newSummary = '';
+      if (thread?.id) {
+        store.setDraft(`dec-new-title:${thread.id}`, '');
+        store.setDraft(`dec-new-summary:${thread.id}`, '');
+      }
       newCategory = 'product';
       newRefinesLayer = '';
       newRefinesSection = '';
@@ -82,6 +122,7 @@
     busyDecisionId = dec.id;
     try {
       await store.resolveDecision(dec.id, text || 'Approved');
+      store.setDraft(`dec-resolve:${dec.id}`, '');
       const next = { ...resolutionDrafts };
       delete next[dec.id];
       resolutionDrafts = next;
@@ -182,6 +223,9 @@
             class="dv-input selectable"
             placeholder="Decision or question title…"
             bind:value={newTitle}
+            oninput={(e) => {
+              if (thread?.id) store.setDraft(`dec-new-title:${thread.id}`, e.currentTarget.value);
+            }}
             disabled={creating}
           />
           <textarea
@@ -189,6 +233,9 @@
             rows={2}
             placeholder="Context or options (optional)…"
             bind:value={newSummary}
+            oninput={(e) => {
+              if (thread?.id) store.setDraft(`dec-new-summary:${thread.id}`, e.currentTarget.value);
+            }}
             disabled={creating}
           ></textarea>
           <div class="dv-form-meta">
@@ -239,6 +286,10 @@
                 showAddForm = false;
                 newTitle = '';
                 newSummary = '';
+                if (thread?.id) {
+                  store.setDraft(`dec-new-title:${thread.id}`, '');
+                  store.setDraft(`dec-new-summary:${thread.id}`, '');
+                }
                 newCategory = 'product';
                 newRefinesLayer = '';
                 newRefinesSection = '';
@@ -310,7 +361,9 @@
                 placeholder="Type your decision or leave blank to approve…"
                 value={resolutionDrafts[dec.id] ?? ''}
                 oninput={(e) => {
-                  resolutionDrafts = { ...resolutionDrafts, [dec.id]: e.currentTarget.value };
+                  const val = e.currentTarget.value;
+                  resolutionDrafts = { ...resolutionDrafts, [dec.id]: val };
+                  store.setDraft(`dec-resolve:${dec.id}`, val);
                 }}
                 disabled={busyDecisionId === dec.id}
               />

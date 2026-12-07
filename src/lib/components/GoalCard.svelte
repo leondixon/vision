@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import {
     ChevronRight,
     ChevronDown,
@@ -49,6 +49,17 @@
   let refineInputEl: HTMLInputElement | undefined = $state();
 
   const isExpanded = $derived(expanded ?? localExpanded);
+  const refineSecDraftKey = $derived(`goal-refine-sec:${store.activeThreadId ?? 't'}`);
+  const refineDeltaDraftKey = $derived(`goal-refine:${store.activeThreadId ?? 't'}`);
+  let loadedRefineKey: string | null = null;
+  $effect(() => {
+    const key = refineDeltaDraftKey;
+    if (key !== loadedRefineKey) {
+      loadedRefineKey = key;
+      refineSection = untrack(() => store.getDraft(refineSecDraftKey));
+      refineDelta = untrack(() => store.getDraft(key));
+    }
+  });
 
   function toggleExpand() {
     if (onToggleExpand) {
@@ -142,8 +153,6 @@
   function closeRefineForm() {
     refiningOpen = false;
     quotedExcerpt = '';
-    refineSection = '';
-    refineDelta = '';
   }
 
   async function submitRefineGoal(e?: SubmitEvent) {
@@ -161,6 +170,8 @@
     refiningBusy = true;
     try {
       await onRefineGoal(sec, finalDelta);
+      store.setDraft(refineSecDraftKey, '');
+      store.setDraft(refineDeltaDraftKey, '');
       refineSection = '';
       refineDelta = '';
       quotedExcerpt = '';
@@ -326,6 +337,7 @@
                 aria-label="Goal section"
                 placeholder="Section (e.g. Scope)"
                 bind:value={refineSection}
+                oninput={() => store.setDraft(refineSecDraftKey, refineSection)}
                 disabled={refiningBusy}
                 onkeydown={(e) => {
                   if (e.key === 'Escape') {
@@ -342,6 +354,7 @@
               aria-label={quotedExcerpt ? 'Comment on highlighted text' : 'Proposed change to goal'}
               placeholder={quotedExcerpt ? 'Add your comment on this passage…' : 'Proposed change to goal…'}
               bind:value={refineDelta}
+              oninput={() => store.setDraft(refineDeltaDraftKey, refineDelta)}
               disabled={refiningBusy}
               onkeydown={(e) => {
                 if (e.key === 'Escape') {

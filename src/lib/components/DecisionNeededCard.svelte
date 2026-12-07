@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { MessageSquare, ArrowRight, Check, X } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
+  import { store } from '../stores/app.svelte';
   import type { ThreadDecision } from '../types';
 
   interface Props {
@@ -59,6 +61,7 @@
     resolvingBusy = true;
     try {
       await onResolve(decisionId, resolutionDraft.trim() || 'Resolved');
+      store.setDraft(`dec-resolve:${decisionId}`, '');
       resolvingOpen = false;
       resolutionDraft = '';
     } finally {
@@ -131,6 +134,9 @@
         autofocus
         placeholder="Record your decision (optional)…"
         bind:value={resolutionDraft}
+        oninput={() => {
+          if (decisionId) store.setDraft(`dec-resolve:${decisionId}`, resolutionDraft);
+        }}
         disabled={resolvingBusy}
         onkeydown={(e) => {
           if (e.key === 'Escape') {
@@ -179,7 +185,12 @@
         <button
           type="button"
           class="resolve-toggle-btn"
-          onclick={() => (resolvingOpen = true)}
+          onclick={() => {
+            resolvingOpen = true;
+            if (decisionId) {
+              resolutionDraft = untrack(() => store.getDraft(`dec-resolve:${decisionId}`));
+            }
+          }}
         >
           <Check size={12} />
           <span>Resolve</span>
@@ -210,10 +221,10 @@
     flex-direction: column;
     gap: 6px;
     padding: 11px 14px;
-    border-radius: 10px;
+    border-radius: 0;
     background: var(--glass-card-bg);
     border: 1px solid var(--border-subtle);
-    border-left: 2.5px solid #f59e0b;
+    border-left: 2px solid var(--text-strong);
     color: var(--text-primary);
     transition: background-color 0.14s ease, border-color 0.14s ease;
   }
@@ -237,7 +248,7 @@
   .decision-card.is-clickable:hover {
     background: var(--glass-card-hover);
     border-color: var(--border-medium);
-    border-left-color: #f59e0b;
+    border-left-color: var(--text-strong);
   }
 
   .decision-card.is-resolved.is-clickable:hover {

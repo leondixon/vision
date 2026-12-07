@@ -577,6 +577,14 @@ export class AppStore {
     return this.drafts[key] ?? '';
   }
 
+  flushDrafts() {
+    if (this.draftsSaveTimer) {
+      clearTimeout(this.draftsSaveTimer);
+      this.draftsSaveTimer = null;
+      saveJsonStorage(DRAFTS_STORAGE_KEY, this.drafts);
+    }
+  }
+
   private scheduleDraftsSave() {
     if (this.draftsSaveTimer) clearTimeout(this.draftsSaveTimer);
     this.draftsSaveTimer = setTimeout(() => {
@@ -1207,7 +1215,15 @@ export class AppStore {
     }, 3200);
   }
 
+  private unloadHookRegistered = false;
+
   async init() {
+    if (!this.unloadHookRegistered && typeof window !== 'undefined') {
+      this.unloadHookRegistered = true;
+      const flush = () => this.flushDrafts();
+      window.addEventListener('beforeunload', flush);
+      window.addEventListener('pagehide', flush);
+    }
     this.initError = null;
     try {
       await initApiBase();

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import {
     ArrowLeft,
     ArrowRight,
@@ -33,9 +33,11 @@
   }
 
   let replyDraft = $state('');
+  let loadedDraftKey: string | null = null;
   let scrollEl: HTMLDivElement | undefined = $state();
 
   const focus = $derived(store.cardFocus);
+  const draftKey = $derived(focus ? `card-focus:${focus.kind}:${focus.id}` : null);
   const thread = $derived(store.activeThread);
   const threadSwatch = $derived.by(() => {
     const participants = thread?.participants ?? [];
@@ -388,9 +390,23 @@
     ];
   });
 
+  $effect(() => {
+    const key = draftKey;
+    if (key !== loadedDraftKey) {
+      if (loadedDraftKey) {
+        store.setDraft(loadedDraftKey, untrack(() => replyDraft));
+      }
+      loadedDraftKey = key;
+      replyDraft = key ? untrack(() => store.getDraft(key)) : '';
+    }
+  });
+
   let scrollRaf: number | null = null;
   onDestroy(() => {
     if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
+    if (loadedDraftKey) {
+      store.setDraft(loadedDraftKey, replyDraft);
+    }
   });
 
   $effect(() => {
@@ -411,7 +427,9 @@
 
   function stepTo(target: CardNavItem | null) {
     if (!target || !focus) return;
-    replyDraft = '';
+    if (draftKey) {
+      store.setDraft(draftKey, replyDraft);
+    }
     void store.openCardFocus({
       kind: target.kind,
       id: target.id,
@@ -427,11 +445,21 @@
     e?.preventDefault();
     const text = replyDraft.trim();
     if (!text || isStreaming) return;
+    const key = draftKey;
     replyDraft = '';
-    if (isDecision) {
-      await store.sendDecisionMessage(text);
-    } else {
-      await store.sendSideThreadMessage(text);
+    if (key) store.setDraft(key, '');
+    try {
+      if (isDecision) {
+        await store.sendDecisionMessage(text);
+      } else {
+        await store.sendSideThreadMessage(text);
+      }
+    } catch (err) {
+      if (key) store.setDraft(key, text);
+      if (draftKey === key && !replyDraft) {
+        replyDraft = text;
+      }
+      throw err;
     }
   }
 
@@ -685,6 +713,9 @@
         class="composer-input selectable"
         placeholder={isDecision ? 'Reply in this decision chat…' : 'Reply in this card…'}
         bind:value={replyDraft}
+        oninput={() => {
+          if (draftKey) store.setDraft(draftKey, replyDraft);
+        }}
       />
       {#if isStreaming && backingThread}
         <button

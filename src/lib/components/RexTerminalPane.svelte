@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import {
     Terminal,
     RefreshCw,
@@ -65,8 +65,24 @@
 
   // Input bar state
   let inputDraft = $state('');
+  let loadedInputDraftKey: string | null = null;
   let recordInThread = $state(false);
   let sendingInput = $state(false);
+
+  const rexInputDraftKey = $derived(
+    threadId && selectedLabel ? `rex-input:${threadId}:${selectedLabel}` : null
+  );
+
+  $effect(() => {
+    const key = rexInputDraftKey;
+    if (key !== loadedInputDraftKey) {
+      if (loadedInputDraftKey) {
+        store.setDraft(loadedInputDraftKey, untrack(() => inputDraft));
+      }
+      loadedInputDraftKey = key;
+      inputDraft = key ? untrack(() => store.getDraft(key)) : '';
+    }
+  });
 
   // Tablist refs for arrow-key navigation
   let tabRefs: Record<string, HTMLButtonElement | undefined> = {};
@@ -341,8 +357,10 @@
     if (!threadId || !selectedLabel || sendingInput) return;
     const text = inputDraft;
     if (!text.trim()) return;
+    const key = rexInputDraftKey;
     sendingInput = true;
     inputDraft = '';
+    if (key) store.setDraft(key, '');
     try {
       await store.sendRexMessage(threadId, {
         target_label: selectedLabel,
@@ -785,6 +803,9 @@
           class="rex-input selectable"
           placeholder={`Send input to ${selectedLabel ?? 'block'}… (Enter to submit)`}
           bind:value={inputDraft}
+          oninput={() => {
+            if (rexInputDraftKey) store.setDraft(rexInputDraftKey, inputDraft);
+          }}
           disabled={!selectedLabel || sendingInput}
         />
         <button

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import {
     Check,
     MessageSquare,
@@ -9,6 +9,7 @@
     X
   } from 'lucide-svelte';
   import SelectionCommentBar from './SelectionCommentBar.svelte';
+  import { store } from '../stores/app.svelte';
   import type { ThreadDecision } from '../types';
 
   interface Props {
@@ -106,12 +107,16 @@
     return null;
   }
 
+  const proposeSecDraftKey = $derived(`stage-propose-sec:${store.activeThreadId ?? 't'}:${category}`);
+  const proposeChangeDraftKey = $derived(`stage-propose:${store.activeThreadId ?? 't'}:${category}`);
+
   async function submitResolve(decId: string, e?: SubmitEvent) {
     e?.preventDefault();
     if (resolvingBusy) return;
     resolvingBusy = true;
     try {
       await onResolveDecision(decId, resolutionDraft.trim() || 'Approved');
+      store.setDraft(`dec-resolve:${decId}`, '');
       resolvingId = null;
       resolutionDraft = '';
     } finally {
@@ -151,6 +156,8 @@
     proposingBusy = true;
     try {
       await onProposeRefinement(sec, finalDelta);
+      store.setDraft(proposeSecDraftKey, '');
+      store.setDraft(proposeChangeDraftKey, '');
       proposeSection = '';
       proposeChange = '';
       quotedExcerpt = '';
@@ -248,7 +255,7 @@
                   class="sdc-btn is-decide"
                   onclick={() => {
                     resolvingId = dec.id;
-                    resolutionDraft = '';
+                    resolutionDraft = untrack(() => store.getDraft(`dec-resolve:${dec.id}`));
                   }}
                 >
                   <Check size={11} />
@@ -267,6 +274,7 @@
                   autofocus
                   placeholder="Type decision or leave blank to approve…"
                   bind:value={resolutionDraft}
+                  oninput={() => store.setDraft(`dec-resolve:${dec.id}`, resolutionDraft)}
                   disabled={resolvingBusy}
                   onkeydown={(e) => {
                     if (e.key === 'Escape') {
@@ -350,6 +358,7 @@
                 aria-label="Decision section"
                 placeholder={isProduct ? 'Section (e.g. UX)' : 'Section (e.g. Storage)'}
                 bind:value={proposeSection}
+                oninput={() => store.setDraft(proposeSecDraftKey, proposeSection)}
                 disabled={proposingBusy}
                 onkeydown={(e) => {
                   if (e.key === 'Escape') {
@@ -368,6 +377,7 @@
                 ? 'Add your comment on this passage…'
                 : `Proposed change to ${isProduct ? 'product' : 'technical'} decision…`}
               bind:value={proposeChange}
+              oninput={() => store.setDraft(proposeChangeDraftKey, proposeChange)}
               disabled={proposingBusy}
               onkeydown={(e) => {
                 if (e.key === 'Escape') {
@@ -402,7 +412,11 @@
             <button
               type="button"
               class="sdc-footer-link"
-              onclick={() => (proposingOpen = true)}
+              onclick={() => {
+                proposingOpen = true;
+                proposeSection = untrack(() => store.getDraft(proposeSecDraftKey));
+                proposeChange = untrack(() => store.getDraft(proposeChangeDraftKey));
+              }}
             >
               <SlidersHorizontal size={11.5} />
               <span>Propose change</span>
@@ -582,16 +596,16 @@
 
   .sdc-row.is-open {
     padding: 11px 14px;
-    border-radius: 10px;
+    border-radius: 0;
     background: var(--glass-card-bg);
     border: 1px solid var(--border-subtle);
-    border-left: 2.5px solid #f59e0b;
+    border-left: 2px solid var(--text-strong);
   }
 
   .sdc-row.is-open:hover {
     background: var(--glass-card-hover);
     border-color: var(--border-medium);
-    border-left-color: #f59e0b;
+    border-left-color: var(--text-strong);
   }
 
   .sdc-row.is-resolved {

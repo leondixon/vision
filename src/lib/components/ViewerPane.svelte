@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     X,
     Plus,
@@ -96,6 +97,16 @@
   }
 
   let lastScopeKey = $state<string | null>(null);
+  let loadedUrlDraftKey: string | null = null;
+  const urlDraftKey = $derived(`viewer-url:${scopeType}:${scopeId ?? 'global'}`);
+  $effect(() => {
+    const key = urlDraftKey;
+    if (key !== loadedUrlDraftKey) {
+      loadedUrlDraftKey = key;
+      urlDraft = untrack(() => store.getDraft(key));
+    }
+  });
+
   $effect(() => {
     const key = `${scopeType}:${scopeId ?? ''}`;
     if (showLauncher && key !== lastScopeKey) {
@@ -110,6 +121,7 @@
     const raw = urlDraft.trim();
     if (!raw) return;
     store.openUrlInViewer(raw);
+    store.setDraft(urlDraftKey, '');
     urlDraft = '';
   }
 
@@ -304,6 +316,7 @@
               type="text"
               class="l-input selectable"
               bind:value={urlDraft}
+              oninput={() => store.setDraft(urlDraftKey, urlDraft)}
               placeholder="https://example.com or localhost:3000"
             />
             <button type="submit" class="l-primary-btn" disabled={!urlDraft.trim()}>

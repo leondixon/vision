@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { CheckCircle2, Pencil, MessageSquare, Send, X } from 'lucide-svelte';
   import SelectionCommentBar from './SelectionCommentBar.svelte';
   import { renderThreadMarkdown, handleMarkdownClickEvent } from '../markdown';
@@ -37,6 +37,15 @@
   let feedbackInputEl: HTMLInputElement | undefined = $state();
 
   const knownBotNames = $derived(store.bots.map((b) => b.name));
+  const feedbackDraftKey = $derived(`spec-feedback:${store.activeThreadId ?? 't'}`);
+  let loadedFeedbackKey: string | null = null;
+  $effect(() => {
+    const key = feedbackDraftKey;
+    if (key !== loadedFeedbackKey) {
+      loadedFeedbackKey = key;
+      feedbackDraft = untrack(() => store.getDraft(key));
+    }
+  });
   const isApproved = $derived(
     Boolean(workflow?.spec_approved_at) ||
       workflow?.stage === 'implementing' ||
@@ -78,7 +87,6 @@
   function closeFeedbackForm() {
     changesOpen = false;
     quotedExcerpt = '';
-    feedbackDraft = '';
   }
 
   async function submitFeedback(e?: SubmitEvent) {
@@ -90,6 +98,7 @@
       quote.length > 220 ? `${quote.slice(0, 220).trimEnd()}…` : quote;
     const payload = quote ? `Regarding "${formattedQuote}": ${trimmed}` : trimmed;
     await onRequestChanges?.(payload);
+    store.setDraft(feedbackDraftKey, '');
     feedbackDraft = '';
     quotedExcerpt = '';
     changesOpen = false;
@@ -216,6 +225,7 @@
               aria-label={quotedExcerpt ? 'Comment on highlighted spec text' : 'Describe changes to request'}
               placeholder={quotedExcerpt ? 'Add your comment on this passage…' : 'Describe changes to request…'}
               bind:value={feedbackDraft}
+              oninput={() => store.setDraft(feedbackDraftKey, feedbackDraft)}
               disabled={busy}
               onkeydown={(e) => {
                 if (e.key === 'Escape') {

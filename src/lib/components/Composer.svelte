@@ -166,6 +166,9 @@
 
   onDestroy(() => {
     stopDictation();
+    if (loadedDraftKey) {
+      store.setDraft(loadedDraftKey, text);
+    }
   });
 
   async function submit() {

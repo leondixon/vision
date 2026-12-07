@@ -520,6 +520,14 @@
     );
   }
 
+  function composerDraftKey(anchor: CommentAnchor): string {
+    return `guide-comment:${store.activeThreadId ?? 'global'}:${anchor.path}:${anchor.side}:${anchor.line ?? 'file'}`;
+  }
+
+  function followUpDraftKey(commentId: string): string {
+    return `guide-followup:${commentId}`;
+  }
+
   async function openCommentComposer(
     file: PrGuideFileItem,
     side: 'old' | 'new',
@@ -531,8 +539,9 @@
       manualExpand = { ...manualExpand, [file.path]: true };
       void ensureDiffLoaded(file.path);
     }
-    activeComposer = { path: file.path, side, line, codeSnippet };
-    composerDraft = '';
+    const anchor: CommentAnchor = { path: file.path, side, line, codeSnippet };
+    activeComposer = anchor;
+    composerDraft = store.getDraft(composerDraftKey(anchor));
     editingCommentId = null;
     await tick();
   }
@@ -560,6 +569,7 @@
     const next = [...comments, nextItem];
     comments = next;
     persistCommentsState(next);
+    store.setDraft(composerDraftKey(activeComposer), '');
     activeComposer = null;
     composerDraft = '';
   }
@@ -694,6 +704,7 @@
     const next = [...comments, nextItem];
     comments = next;
     persistCommentsState(next);
+    store.setDraft(composerDraftKey(anchor), '');
     activeComposer = null;
     composerDraft = '';
 
@@ -752,6 +763,7 @@
     );
     comments = next;
     persistCommentsState(next);
+    store.setDraft(followUpDraftKey(commentId), '');
     followUpTargetId = null;
     followUpDraft = '';
 
@@ -1939,8 +1951,9 @@
                     type="button"
                     class="pg-cm-btn"
                     onclick={() => {
-                      followUpTargetId = followUpTargetId === c.id ? null : c.id;
-                      followUpDraft = '';
+                      const nextId = followUpTargetId === c.id ? null : c.id;
+                      followUpTargetId = nextId;
+                      followUpDraft = nextId ? store.getDraft(followUpDraftKey(nextId)) : '';
                     }}
                   >
                     Follow up
@@ -2077,10 +2090,16 @@
                     autofocus
                     placeholder="Ask a follow-up question… (⌘↵ to ask)"
                     bind:value={followUpDraft}
+                    oninput={(e) => {
+                      if (followUpTargetId) {
+                        store.setDraft(followUpDraftKey(followUpTargetId), e.currentTarget.value);
+                      }
+                    }}
                     onkeydown={(e) => {
                       if (e.key === 'Escape') {
                         e.preventDefault();
                         e.stopPropagation();
+                        if (followUpTargetId) store.setDraft(followUpDraftKey(followUpTargetId), '');
                         followUpTargetId = null;
                         followUpDraft = '';
                       } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
@@ -2095,6 +2114,7 @@
                         type="button"
                         class="pg-cm-cancel"
                         onclick={() => {
+                          if (followUpTargetId) store.setDraft(followUpDraftKey(followUpTargetId), '');
                           followUpTargetId = null;
                           followUpDraft = '';
                         }}
@@ -2130,10 +2150,16 @@
               ? `Comment or ask a question about line ${line}…`
               : `Comment or ask a question about ${file.path}…`}
             bind:value={composerDraft}
+            oninput={(e) => {
+              if (activeComposer) {
+                store.setDraft(composerDraftKey(activeComposer), e.currentTarget.value);
+              }
+            }}
             onkeydown={(e) => {
               if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
+                if (activeComposer) store.setDraft(composerDraftKey(activeComposer), '');
                 activeComposer = null;
                 composerDraft = '';
               } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
@@ -2151,6 +2177,7 @@
                 type="button"
                 class="pg-cm-cancel"
                 onclick={() => {
+                  if (activeComposer) store.setDraft(composerDraftKey(activeComposer), '');
                   activeComposer = null;
                   composerDraft = '';
                 }}
