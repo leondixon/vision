@@ -66,6 +66,9 @@
   let msgMenu = $state<{ msg: ThreadMessage; x: number; y: number } | null>(null);
   let dragOver = $state(false);
   let isNearBottom = $state(true);
+  let isScrolling = $state(false);
+  let scrollHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let suppressScrollIndicatorUntil = 0;
   let lastPaneId: string | null = null;
 
   const quickEmojis = ['👍', '🔥', '✅', '👀', '🎉'];
@@ -136,7 +139,10 @@
       isNearBottom = true;
       if (scrollEl) {
         requestAnimationFrame(() => {
-          if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+          if (scrollEl) {
+            suppressScrollIndicatorUntil = performance.now() + 120;
+            scrollEl.scrollTop = scrollEl.scrollHeight;
+          }
         });
       }
     }
@@ -146,6 +152,14 @@
     if (!scrollEl) return;
     const distance = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
     isNearBottom = distance < 80;
+    if (performance.now() >= suppressScrollIndicatorUntil) {
+      isScrolling = true;
+      if (scrollHideTimer !== null) clearTimeout(scrollHideTimer);
+      scrollHideTimer = setTimeout(() => {
+        isScrolling = false;
+        scrollHideTimer = null;
+      }, 900);
+    }
   }
 
   function scrollToBottom(smooth = true) {
@@ -163,6 +177,7 @@
     scrollRaf = requestAnimationFrame(() => {
       scrollRaf = null;
       if (scrollEl && isNearBottom) {
+        suppressScrollIndicatorUntil = performance.now() + 120;
         scrollEl.scrollTop = scrollEl.scrollHeight;
       }
     });
@@ -170,6 +185,7 @@
 
   onDestroy(() => {
     if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
+    if (scrollHideTimer !== null) clearTimeout(scrollHideTimer);
   });
 
   $effect(() => {
@@ -785,7 +801,12 @@
     {/if}
 
     <!-- Side Thread / Decision Sub-Chat Message Stream -->
-    <div class="side-scroll" bind:this={scrollEl} onscroll={handleScroll}>
+    <div
+      class="side-scroll"
+      class:is-scrolling={isScrolling}
+      bind:this={scrollEl}
+      onscroll={handleScroll}
+    >
       <div class="side-stream">
         {#if activeMessages.length === 0 && !isStreaming}
           <div class="empty-side">
@@ -1234,6 +1255,7 @@
     background: var(--bg-chat);
     position: relative;
     min-width: 0;
+    overflow-x: hidden;
   }
 
   .drop-overlay {
@@ -1402,6 +1424,7 @@
     gap: 2px;
     max-height: 240px;
     overflow-y: auto;
+    overflow-x: hidden;
   }
 
   .sp-row {
@@ -1733,6 +1756,7 @@
   .anchor-body {
     padding: 10px 12px;
     overflow-y: auto;
+    overflow-x: hidden;
     min-height: 0;
     font-size: 13px;
     line-height: 1.5;
@@ -1744,12 +1768,55 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    overflow-x: hidden;
     padding: 10px 14px 12px;
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+
+  .side-scroll.is-scrolling {
+    scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+  }
+
+  .side-scroll::-webkit-scrollbar {
+    width: 6px;
+    height: 0;
+  }
+
+  .side-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .side-scroll::-webkit-scrollbar-thumb {
+    background: transparent;
+    border-radius: 999px;
+  }
+
+  .side-scroll.is-scrolling::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.22);
+  }
+
+  .side-scroll.is-scrolling::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.34);
+  }
+
+  :global(:root[data-theme="light"]) .side-scroll.is-scrolling {
+    scrollbar-color: rgba(0, 0, 0, 0.24) transparent;
+  }
+
+  :global(:root[data-theme="light"]) .side-scroll.is-scrolling::-webkit-scrollbar-thumb {
+    background: rgba(0, 0, 0, 0.24);
+  }
+
+  :global(:root[data-theme="light"]) .side-scroll.is-scrolling::-webkit-scrollbar-thumb:hover {
+    background: rgba(0, 0, 0, 0.36);
   }
 
   .side-stream {
     display: flex;
     flex-direction: column;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .empty-side {
@@ -1809,6 +1876,8 @@
     display: flex;
     justify-content: flex-start;
     margin-bottom: 9px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .msg-row.compact {
@@ -1870,6 +1939,7 @@
     position: relative;
     display: flex;
     align-items: center;
+    min-width: 0;
     max-width: 100%;
   }
 
@@ -1882,8 +1952,9 @@
     border-radius: 18px;
     font-size: 13.5px;
     line-height: 1.48;
-    overflow-wrap: break-word;
+    overflow-wrap: anywhere;
     word-break: normal;
+    min-width: 0;
     max-width: 100%;
   }
 
