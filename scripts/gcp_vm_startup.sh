@@ -83,7 +83,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-MAX_OUTPUT_BYTES = 64 * 1024
+MAX_OUTPUT_BYTES = 32 * 1024
 MAX_READ_FILE_BYTES = 128 * 1024
 MAX_FILE_ENTRIES = 150
 MAX_LIST_DEPTH = 2
@@ -105,7 +105,12 @@ def detect_playwright() -> bool:
 def truncate_bytes(data: bytes, limit: int = MAX_OUTPUT_BYTES) -> str:
     if len(data) <= limit:
         return data.decode("utf-8", errors="replace")
-    return data[:limit].decode("utf-8", errors="replace") + "\n... [output truncated at 64KB]"
+    head_len = (limit * 3) // 8
+    tail_len = limit - head_len
+    omitted = len(data) - head_len - tail_len
+    head = data[:head_len].decode("utf-8", errors="replace")
+    tail = data[-tail_len:].decode("utf-8", errors="replace") if tail_len > 0 else ""
+    return f"{head}\n... [{omitted} bytes omitted from middle] ...\n{tail}"
 
 
 def validate_bot_id(raw: Optional[str]) -> str:

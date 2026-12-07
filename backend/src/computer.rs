@@ -15,7 +15,9 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
 
-const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_OUTPUT_BYTES: usize = 32 * 1024;
+const TRUNCATE_HEAD_BYTES: usize = 12 * 1024;
+const TRUNCATE_TAIL_BYTES: usize = 20 * 1024;
 const MAX_READ_FILE_BYTES: usize = 128 * 1024;
 const COMMAND_TIMEOUT_SECS: u64 = 120;
 const REMOTE_EXEC_TIMEOUT_SECS: u64 = 120;
@@ -1047,9 +1049,10 @@ fn truncate_output(bytes: &[u8]) -> String {
     if bytes.len() <= MAX_OUTPUT_BYTES {
         return String::from_utf8_lossy(bytes).to_string();
     }
-    let mut s = String::from_utf8_lossy(&bytes[..MAX_OUTPUT_BYTES]).to_string();
-    s.push_str("\n... [output truncated at 64KB]");
-    s
+    let head = String::from_utf8_lossy(&bytes[..TRUNCATE_HEAD_BYTES]);
+    let tail = String::from_utf8_lossy(&bytes[bytes.len() - TRUNCATE_TAIL_BYTES..]);
+    let omitted = bytes.len() - TRUNCATE_HEAD_BYTES - TRUNCATE_TAIL_BYTES;
+    format!("{head}\n... [{omitted} bytes omitted from middle] ...\n{tail}")
 }
 
 pub async fn execute_command(
@@ -2175,5 +2178,32 @@ mod tests {
         assert!(!ok);
         assert_eq!(exit_code, None);
         assert_eq!(stderr, "Command timed out after 1 seconds");
+    }
+
+    #[test]
+    fn test_truncate_output_preserves_head_and_tail() {
+        let small = b"hello world\nall tests passed\n";
+        assert_eq!(truncate_output(small), "hello world\nall tests passed\n");
+
+        let exact = vec![b'x'; MAX_OUTPUT_BYTES];
+        assert_eq!(truncate_output(&exact).len(), MAX_OUTPUT_BYTES);
+
+        let head_marker = "START_MARKER_HEADER\n";
+        let tail_marker = "\nERROR: test_checkout_flow FAILED (1 failed, 42 passed)\n";
+        let middle_len = 50 * 1024;
+        let mut oversized = Vec::with_capacity(head_marker.len() + middle_len + tail_marker.len());
+        oversized.extend_from_slice(head_marker.as_bytes());
+        oversized.extend(std::iter::repeat_n(b'm', middle_len));
+        oversized.extend_from_slice(tail_marker.as_bytes());
+
+        let expected_omitted = oversized.len() - TRUNCATE_HEAD_BYTES - TRUNCATE_TAIL_BYTES;
+        let out = truncate_output(&oversized);
+
+        assert!(out.starts_with(head_marker), "expected head to be preserved");
+        assert!(
+            out.contains(&format!("\n... [{expected_omitted} bytes omitted from middle] ...\n")),
+            "expected omission notice with exact omitted byte count"
+        );
+        assert!(out.ends_with(tail_marker), "expected tail error summary to be preserved");
     }
 }
