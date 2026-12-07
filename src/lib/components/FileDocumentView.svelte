@@ -231,9 +231,24 @@
       const resolvedRoot = resp.root || targetRoot || null;
 
       void Promise.allSettled([
-        api.getLspStatus({ path: resolvedPath, root: resolvedRoot }),
-        api.getLspSymbols({ path: resolvedPath, root: resolvedRoot }),
-        api.getLspDiagnostics({ path: resolvedPath, root: resolvedRoot })
+        api.getLspStatus({
+          path: resolvedPath,
+          root: resolvedRoot,
+          scope_type: scopeType,
+          scope_id: scopeId
+        }),
+        api.getLspSymbols({
+          path: resolvedPath,
+          root: resolvedRoot,
+          scope_type: scopeType,
+          scope_id: scopeId
+        }),
+        api.getLspDiagnostics({
+          path: resolvedPath,
+          root: resolvedRoot,
+          scope_type: scopeType,
+          scope_id: scopeId
+        })
       ]).then(([statusRes, symbolsRes, diagsRes]) => {
         if (seq !== loadSeq) return;
         if (statusRes.status === 'fulfilled') {
@@ -444,13 +459,17 @@
         path: resolvedPath,
         line: lineNum,
         character: charIndex,
-        root: resolvedRoot
+        root: resolvedRoot,
+        scope_type: scopeType,
+        scope_id: scopeId
       }),
       api.getLspDefinition({
         path: resolvedPath,
         line: lineNum,
         character: charIndex,
-        root: resolvedRoot
+        root: resolvedRoot,
+        scope_type: scopeType,
+        scope_id: scopeId
       })
     ]);
 

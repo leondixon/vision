@@ -679,18 +679,37 @@ export const api = {
     if (params.root) qs.set('root', params.root);
     return jsonFetch<WorkspaceFileContentResponse>(`/api/workspace/file?${qs.toString()}`);
   },
-  getLspStatus: (params: { path: string; root?: string | null }) => {
+  getLspStatus: (params: {
+    path: string;
+    root?: string | null;
+    scope_type?: string;
+    scope_id?: string | null;
+  }) => {
     const qs = new URLSearchParams();
     qs.set('path', params.path);
     if (params.root) qs.set('root', params.root);
+    if (params.scope_type) qs.set('scope_type', params.scope_type);
+    if (params.scope_id) qs.set('scope_id', params.scope_id);
     return jsonFetch<LspStatusResponse>(`/api/lsp/status?${qs.toString()}`);
   },
-  getLspSymbols: (body: { path: string; root?: string | null }) =>
+  getLspSymbols: (body: {
+    path: string;
+    root?: string | null;
+    scope_type?: string;
+    scope_id?: string | null;
+  }) =>
     jsonFetch<LspSymbolsResponse>('/api/lsp/symbols', {
       method: 'POST',
       body: JSON.stringify(body)
     }),
-  getLspHover: (body: { path: string; line: number; character: number; root?: string | null }) =>
+  getLspHover: (body: {
+    path: string;
+    line: number;
+    character: number;
+    root?: string | null;
+    scope_type?: string;
+    scope_id?: string | null;
+  }) =>
     jsonFetch<LspHoverResponse>('/api/lsp/hover', {
       method: 'POST',
       body: JSON.stringify(body)
@@ -700,12 +719,19 @@ export const api = {
     line: number;
     character: number;
     root?: string | null;
+    scope_type?: string;
+    scope_id?: string | null;
   }) =>
     jsonFetch<LspDefinitionResponse>('/api/lsp/definition', {
       method: 'POST',
       body: JSON.stringify(body)
     }),
-  getLspDiagnostics: (body: { path: string; root?: string | null }) =>
+  getLspDiagnostics: (body: {
+    path: string;
+    root?: string | null;
+    scope_type?: string;
+    scope_id?: string | null;
+  }) =>
     jsonFetch<LspDiagnosticsResponse>('/api/lsp/diagnostics', {
       method: 'POST',
       body: JSON.stringify(body)
