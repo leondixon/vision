@@ -280,7 +280,7 @@ export const api = {
         ? '/api/integrations/antigravity/usage?refresh=true'
         : '/api/integrations/antigravity/usage'
     ),
-  testIntegration: (integration: 'antigravity' = 'antigravity') =>
+  testIntegration: (integration: 'antigravity' | 'claude_code' = 'antigravity') =>
     jsonFetch<{ ok: boolean; message: string; check: IntegrationCheck }>('/api/integrations/test', {
       method: 'POST',
       body: JSON.stringify({ integration })

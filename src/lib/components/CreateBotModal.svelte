@@ -26,7 +26,8 @@
   let description = $state('');
   let systemPrompt = $state('');
   let isPrivate = $state(true);
-  let provider = $state<'antigravity' | 'rex'>('antigravity');
+  let provider = $state<'antigravity' | 'claude_code' | 'rex'>('antigravity');
+  let claudeModel = $state('');
   let rexCommand = $state('claude');
   let customRexCommandMode = $state(false);
   let model = $state('');
@@ -65,6 +66,8 @@
   );
   const modelPlaceholder = 'Enter Antigravity ACP model ID';
   const isRexProvider = $derived(provider === 'rex');
+  const isClaudeProvider = $derived(provider === 'claude_code');
+  const claudeModels = $derived(store.providerModels?.claude_code?.models ?? []);
   const rexCommandIsPreset = $derived(
     rexCommand.trim() === 'claude' ||
       rexCommand.trim() === 'agy' ||
@@ -132,9 +135,9 @@
         role,
         description: description.trim() || undefined,
         system_prompt: systemPrompt.trim() || undefined,
-        provider: isRexProvider ? 'rex' : 'antigravity',
-        model: null,
-        antigravity_model: isRexProvider ? null : trimmedModel,
+        provider,
+        model: isClaudeProvider ? claudeModel.trim() || null : null,
+        antigravity_model: provider === 'antigravity' ? trimmedModel : null,
         rex_command: isRexProvider ? trimmedRexCmd : null,
         working_dir: workingDir.trim() || null,
         is_private: isPrivate
@@ -329,11 +332,24 @@
           <span class="engine-lbl">Runtime</span>
           <select id="create-bot-provider" class="engine-sel" bind:value={provider}>
             <option value="antigravity">Antigravity ACP</option>
+            <option value="claude_code">Claude Code (subscription)</option>
             <option value="rex">Superlogical Rex (Terminal)</option>
           </select>
         </label>
 
-        {#if isRexProvider}
+        {#if isClaudeProvider}
+          <label class="engine-field" for="create-bot-claude-model">
+            <span class="engine-lbl">Model (Claude Code)</span>
+            <select id="create-bot-claude-model" class="engine-sel" bind:value={claudeModel}>
+              <option value="">
+                {store.settings.claude_model ? `Default (${store.settings.claude_model})` : 'Claude Code default'}
+              </option>
+              {#each claudeModels as m (m.id)}
+                <option value={m.id}>{m.name}</option>
+              {/each}
+            </select>
+          </label>
+        {:else if isRexProvider}
           <label class="engine-field" for="create-bot-rex-cli">
             <span class="engine-lbl">Agent CLI</span>
             <select

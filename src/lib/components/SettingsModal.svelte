@@ -47,6 +47,8 @@
   let refreshingIntegrations = $state(false);
   let testingAntigravity = $state(false);
   let antigravityTestResult = $state<{ ok: boolean; message: string } | null>(null);
+  let testingClaude = $state(false);
+  let claudeTestResult = $state<{ ok: boolean; message: string } | null>(null);
   let testingRex = $state(false);
   let installingRexSkill = $state(false);
   let rexActionResult = $state<{ ok: boolean; message: string } | null>(null);
@@ -384,6 +386,8 @@
   ];
 
   const antigravityCheck = $derived(store.integrationStatus?.antigravity ?? null);
+  const claudeCheck = $derived(store.integrationStatus?.claude_code ?? null);
+  const claudeModels = $derived(store.providerModels?.claude_code?.models ?? []);
   const rexStatus = $derived(store.rexStatus);
   const rexConnected = $derived(Boolean(rexStatus?.available && rexStatus?.server_running));
   const rexDetailsSummary = $derived.by(() => {
@@ -499,6 +503,20 @@
       antigravityTestResult = { ok: false, message: e?.message || 'Antigravity test failed' };
     } finally {
       testingAntigravity = false;
+    }
+  }
+
+  async function runClaudeTest() {
+    testingClaude = true;
+    claudeTestResult = null;
+    try {
+      const res = await api.testIntegration('claude_code');
+      claudeTestResult = { ok: res.ok, message: res.message };
+      await store.refreshIntegrationStatus();
+    } catch (e: any) {
+      claudeTestResult = { ok: false, message: e?.message || 'Claude Code test failed' };
+    } finally {
+      testingClaude = false;
     }
   }
 
@@ -1234,6 +1252,100 @@
             </span>
             <button class="pill-btn" disabled={testingAntigravity} onclick={runAntigravityTest}>
               {testingAntigravity ? 'Testing...' : 'Test Antigravity'}
+            </button>
+          </div>
+        </div>
+
+        <div class="sec-lbl">Claude Code (Claude Subscription)</div>
+        <div class="card runtime-card" aria-label="Claude Code integration">
+          <div class="row runtime-header">
+            <div class="runtime-id">
+              <span class="rt-icon rt-claude" aria-hidden="true">✳</span>
+              <div>
+                <div class="r-title runtime-title-flex">
+                  <span>Claude Code</span>
+                  {#if claudeCheck?.available}
+                    <span class="badge-active claude">Signed in</span>
+                  {/if}
+                </div>
+                <div class="r-sub">
+                  {claudeCheck?.detail || 'Runs bots on your Claude subscription via the claude CLI (run claude auth login)'}
+                </div>
+              </div>
+            </div>
+            {#if claudeCheck}
+              {#if claudeCheck.available}
+                <span class="badge-ok">Detected · CLI</span>
+              {:else}
+                <span class="badge-warn">Not ready</span>
+              {/if}
+            {:else}
+              <span class="badge-muted">Checking...</span>
+            {/if}
+          </div>
+
+          <div class="row">
+            <span class="r-title">Transport mode</span>
+            <span class="r-sub">CLI — Subscription (<code>claude -p</code>)</span>
+          </div>
+
+          <div class="row">
+            <label class="r-title" for="claude-cli-path">CLI binary path</label>
+            <input
+              id="claude-cli-path"
+              class="dark-in selectable"
+              value={store.settings.claude_cli_path}
+              onchange={(e) => store.updateSettings({ claude_cli_path: e.currentTarget.value })}
+              placeholder={claudeCheck?.binary_path || 'claude'}
+            />
+          </div>
+
+          <div class="row">
+            <label class="r-title" for="claude-permission-mode">Permission mode</label>
+            <select
+              id="claude-permission-mode"
+              class="dark-sel"
+              value={store.settings.claude_permission_mode}
+              onchange={(e) => store.updateSettings({ claude_permission_mode: e.currentTarget.value })}
+            >
+              <option value="default">Default</option>
+              <option value="acceptEdits">Accept Edits</option>
+              <option value="auto">Auto</option>
+              <option value="plan">Plan</option>
+              <option value="dontAsk">Don't Ask</option>
+              <option value="bypassPermissions">Bypass All Permissions</option>
+            </select>
+          </div>
+
+          <div class="row">
+            <div>
+              <label class="r-title" for="claude-default-model">Default Claude model</label>
+              <div class="r-sub">Used by Claude Code bots without their own model</div>
+            </div>
+            <select
+              id="claude-default-model"
+              class="dark-sel"
+              value={store.settings.claude_model}
+              onchange={(e) => store.updateSettings({ claude_model: e.currentTarget.value })}
+            >
+              <option value="">Claude Code default</option>
+              {#each claudeModels as m (m.id)}
+                <option value={m.id}>{m.name}</option>
+              {/each}
+            </select>
+          </div>
+
+          <div class="row">
+            <span
+              class="r-sub test-msg"
+              class:test-ok={claudeTestResult?.ok === true}
+              class:test-err={claudeTestResult?.ok === false}
+              aria-live="polite"
+            >
+              {claudeTestResult?.message || 'Verify the claude CLI is installed and signed in'}
+            </span>
+            <button class="pill-btn" disabled={testingClaude} onclick={runClaudeTest}>
+              {testingClaude ? 'Testing...' : 'Test Claude Code'}
             </button>
           </div>
         </div>
@@ -2367,6 +2479,12 @@
     letter-spacing: 0.01em;
   }
 
+  .badge-active.claude {
+    background: rgba(217, 119, 87, 0.18);
+    color: #f4b9a3;
+    border: 1px solid rgba(217, 119, 87, 0.4);
+  }
+
   .badge-active.antigravity {
     background: rgba(99, 102, 241, 0.2);
     color: #c7d2fe;
@@ -2626,6 +2744,11 @@
 
   .rt-ag {
     background: #4285f4;
+    color: #ffffff;
+  }
+
+  .rt-claude {
+    background: #d97757;
     color: #ffffff;
   }
 

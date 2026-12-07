@@ -351,6 +351,9 @@ export interface AppSettings {
   antigravity_model: string;
   antigravity_working_dir: string;
   antigravity_permission_mode: string;
+  claude_cli_path: string;
+  claude_model: string;
+  claude_permission_mode: string;
   rex_cli_path: string;
   rex_server: string;
   rex_enabled: boolean;
@@ -381,6 +384,7 @@ export interface IntegrationCheck {
 
 export interface IntegrationsStatusResponse {
   antigravity: IntegrationCheck;
+  claude_code: IntegrationCheck;
 }
 
 export interface ThreadParticipant {
@@ -618,6 +622,7 @@ export interface ProviderModelsGroup {
 
 export interface IntegrationsModelsResponse {
   antigravity: ProviderModelsGroup;
+  claude_code: ProviderModelsGroup;
   fetched_at: string;
 }
 

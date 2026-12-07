@@ -128,7 +128,16 @@
     getDefaultAntigravityModelLabel(store.settings, store.providerModels)
   );
   const botRuntimeCheck = $derived(store.integrationStatus?.antigravity ?? null);
-  const isRexProvider = $derived((bot?.provider || 'antigravity') === 'rex');
+  const botProvider = $derived(
+    bot?.provider === 'rex' || bot?.provider === 'claude_code' ? bot.provider : 'antigravity'
+  );
+  const isRexProvider = $derived(botProvider === 'rex');
+  const isClaudeProvider = $derived(botProvider === 'claude_code');
+  const claudeRuntimeCheck = $derived(store.integrationStatus?.claude_code ?? null);
+  const claudeModels = $derived(store.providerModels?.claude_code?.models ?? []);
+  const botClaudeModel = $derived(
+    claudeModels.some((m) => m.id === (bot?.model || '').trim()) ? (bot?.model || '').trim() : ''
+  );
   const effectiveRexCommand = $derived((bot?.rex_command || '').trim());
   const rexCommandIsPreset = $derived(
     effectiveRexCommand === 'claude' ||
@@ -257,9 +266,8 @@
 
   async function handleProviderChange(nextVal: string) {
     if (!bot || savingProvider) return;
-    const nextProvider = nextVal === 'rex' ? 'rex' : 'antigravity';
-    const currentProvider = bot.provider === 'rex' ? 'rex' : 'antigravity';
-    if (nextProvider === currentProvider) return;
+    const nextProvider = nextVal === 'rex' || nextVal === 'claude_code' ? nextVal : 'antigravity';
+    if (nextProvider === botProvider) return;
     savingProvider = true;
     try {
       const patch: { provider: string; rex_command?: string } = { provider: nextProvider };
@@ -271,6 +279,18 @@
       await store.updateBot(bot.id, patch);
     } finally {
       savingProvider = false;
+    }
+  }
+
+  async function handleClaudeModelChange(val: string) {
+    if (!bot || savingModel) return;
+    const next = val.trim() || null;
+    if (next === (bot.model ?? null)) return;
+    savingModel = true;
+    try {
+      await store.updateBot(bot.id, { model: next });
+    } finally {
+      savingModel = false;
     }
   }
 
@@ -727,24 +747,64 @@
               <span class="ico-box"><Terminal size={15} /></span>
               <div class="row-text">
                 <label class="row-title" for="bot-provider-select">Runtime / Provider</label>
-                <div class="row-sub">Choose between Antigravity ACP or Superlogical Rex terminal blocks</div>
+                <div class="row-sub">Choose Antigravity ACP, Claude Code (your Claude subscription) or Superlogical Rex terminal blocks</div>
               </div>
             </div>
             <div class="control-col">
               <select
                 id="bot-provider-select"
                 class="dark-sel"
-                value={isRexProvider ? 'rex' : 'antigravity'}
+                value={botProvider}
                 disabled={savingProvider}
                 onchange={(e) => handleProviderChange(e.currentTarget.value)}
               >
                 <option value="antigravity">Antigravity ACP</option>
+                <option value="claude_code">Claude Code (subscription)</option>
                 <option value="rex">Superlogical Rex (Terminal)</option>
               </select>
             </div>
           </div>
 
-          {#if isRexProvider}
+          {#if isClaudeProvider}
+            <div class="card-row">
+              <div class="row-left">
+                <span class="ico-box"><Sparkles size={15} /></span>
+                <div class="row-text">
+                  <div class="row-title runtime-title-row">
+                    <label for="bot-claude-model-select">Model</label>
+                    {#if claudeRuntimeCheck}
+                      {#if claudeRuntimeCheck.available}
+                        <span class="rt-pill ok">
+                          {claudeRuntimeCheck.version
+                            ? `Claude Code v${claudeRuntimeCheck.version.replace(/^v/, '').split(' ')[0]}`
+                            : 'Claude Code Ready'}
+                        </span>
+                      {:else}
+                        <span class="rt-pill warn" title={claudeRuntimeCheck.detail}>Claude Code not ready</span>
+                      {/if}
+                    {/if}
+                  </div>
+                  <div class="row-sub">Claude Code model for this persona, billed to your Claude subscription</div>
+                </div>
+              </div>
+              <div class="control-col">
+                <select
+                  id="bot-claude-model-select"
+                  class="dark-sel"
+                  value={botClaudeModel}
+                  disabled={savingModel}
+                  onchange={(e) => handleClaudeModelChange(e.currentTarget.value)}
+                >
+                  <option value="">
+                    Default ({store.settings.claude_model || 'Claude Code default'})
+                  </option>
+                  {#each claudeModels as m (m.id)}
+                    <option value={m.id}>{m.name}</option>
+                  {/each}
+                </select>
+              </div>
+            </div>
+          {:else if isRexProvider}
             <div class="card-row" class:align-top={showCustomRexCommandInput}>
               <div class="row-left" class:align-top={showCustomRexCommandInput}>
                 <span class="ico-box"><Terminal size={15} /></span>
