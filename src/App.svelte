@@ -33,8 +33,7 @@
         view: 'thread',
         threadId: store.activeThreadId,
         subView: store.threadSubView,
-        sideThreadId: store.activeSideThreadId ?? null,
-        decisionId: store.activeDecisionId ?? null,
+        sideThreadId: (store as any).activeSideThreadId ?? null,
         cardFocusKind: store.cardFocus?.kind ?? null,
         cardFocusId: store.cardFocus?.id ?? null,
         cardFocusScope: store.cardFocus?.scope ?? 'thread',
@@ -97,11 +96,10 @@
         await store.openThreadPrGuide(entry.threadId);
       } else {
         store.resetThreadToChat();
-        if (entry.sideThreadId) {
-          await store.openSideThread(entry.sideThreadId);
-        }
-        if (entry.decisionId) {
-          await store.openDecisionSubChat(entry.decisionId);
+        if (entry.sideThreadId && typeof (store as any).openSideThread === 'function') {
+          await (store as any).openSideThread(entry.sideThreadId);
+        } else if (!entry.sideThreadId && typeof (store as any).closeSideThread === 'function') {
+          (store as any).closeSideThread();
         }
       }
     }
@@ -228,7 +226,7 @@
         if (!store.createThreadSubmitting) store.closeCreateThread();
       }
       else if (store.activeView === 'thread' && store.threadSubView !== 'chat') store.exitThreadSubView();
-      else if (store.activeView === 'thread' && (store.activeDecisionThread || store.activeDecisionId)) store.closeDecisionSubChat();
+      else if (store.activeView === 'thread' && store.activeDecisionThread) store.closeDecisionSubChat();
       else if (store.activeView === 'thread' && store.activeSideThread) store.closeSideThread();
       else if (store.viewerMaximized) store.viewerMaximized = false;
       else if (store.viewerOpen) store.closeViewer();
