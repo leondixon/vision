@@ -27,7 +27,14 @@
 
   function openCard(item: ActionCardItem, navMode: 'actions' | 'all') {
     if (item.kind === 'decision' && item.decision_id) {
-      void store.openDecisionSideThread(item.decision_id, { threadId: item.thread_id });
+      void store.openCardFocus({
+        kind: 'decision',
+        id: item.decision_id,
+        threadId: item.thread_id,
+        scope: 'global',
+        returnView: 'action_cards',
+        navMode
+      });
     } else if (item.message_id) {
       void store.openCardFocus({
         kind: 'message',
