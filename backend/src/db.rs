@@ -4694,16 +4694,6 @@ impl Database {
             format!("Decision: {}", decision.title)
         };
 
-        let initial_sys = if !decision.summary.trim().is_empty() {
-            format!(
-                "Decision sub-chat opened for: **{}**\n\n{}",
-                decision.title,
-                decision.summary.trim()
-            )
-        } else {
-            format!("Decision sub-chat opened for: **{}**", decision.title)
-        };
-
         let sub_thread = self.create_thread(CreateThreadReq {
             title: decision.title.clone(),
             slug: None,
@@ -4713,7 +4703,7 @@ impl Database {
             project_ids: parent_project_ids,
             created_by_bot_id: None,
             origin_message_id: None,
-            initial_message: Some(initial_sys),
+            initial_message: None,
             parent_thread_id: Some(decision.thread_id.clone()),
             parent_message_id: decision.source_message_id.clone(),
             execution_mode: None,
@@ -8846,7 +8836,7 @@ mod tests {
         assert_eq!(dec_after_open.sub_thread_id.as_deref(), Some(sub1.id.as_str()));
         assert_eq!(sub1.decision_id.as_deref(), Some(dec0_id.as_str()));
         assert_eq!(sub1.participants.len(), 2);
-        assert_eq!(sub1_msgs.len(), 1); // initial system message
+        assert_eq!(sub1_msgs.len(), 0); // no redundant system opener message
 
         // Calling open_decision_sub_chat again returns the same sub-thread
         let (_, sub1_again, _) = db.open_decision_sub_chat(&dec0_id).unwrap().unwrap();
@@ -8905,7 +8895,7 @@ mod tests {
         // Reopening sub-chat after resolution still returns the same sub-thread
         let (_, sub1_reopened, reopened_msgs) = db.open_decision_sub_chat(&dec0_id).unwrap().unwrap();
         assert_eq!(sub1_reopened.id, sub1.id);
-        assert_eq!(reopened_msgs.len(), 2);
+        assert_eq!(reopened_msgs.len(), 1);
 
         // Handoff pickup metadata update
         let pickup = db

@@ -70,9 +70,16 @@
   const backingThread = $derived(
     isDecision ? store.activeDecisionThread : store.activeSideThread
   );
-  const replies = $derived(
-    isDecision ? store.decisionMessages : store.sideThreadMessages
-  );
+  const replies = $derived.by(() => {
+    const raw = isDecision ? store.decisionMessages : store.sideThreadMessages;
+    return raw.filter((m) => {
+      if (m.sender_type === 'system') {
+        const kind = m.metadata?.kind;
+        if (!kind || kind === 'handoff_pickup') return false;
+      }
+      return true;
+    });
+  });
   const thinkingBot = $derived(
     isDecision ? store.activeDecisionThinkingBot : store.activeSideThreadThinkingBot
   );

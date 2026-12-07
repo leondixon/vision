@@ -75,7 +75,17 @@
   const activeDecision = $derived(store.activeDecision);
   const isDecisionMode = $derived(decisionThread !== null && activeDecision !== null);
   const activePaneThread = $derived(isDecisionMode ? decisionThread : sideThread);
-  const activeMessages = $derived(isDecisionMode ? store.decisionMessages : store.sideThreadMessages);
+  const activeMessages = $derived(
+    isDecisionMode
+      ? store.decisionMessages.filter(
+          (m) =>
+            !(
+              m.sender_type === 'system' &&
+              m.content.trim().startsWith('Decision sub-chat opened for:')
+            )
+        )
+      : store.sideThreadMessages
+  );
   const activeThinkingBot = $derived(
     isDecisionMode ? store.activeDecisionThinkingBot : store.activeSideThreadThinkingBot
   );
