@@ -195,11 +195,91 @@ export interface WorkspaceFilesResponse {
   entries: WorkspaceFileEntry[];
 }
 
+export interface WorkspaceFileContentResponse {
+  path: string;
+  rel_path: string;
+  name: string;
+  root: string;
+  language: string;
+  content: string;
+  line_count: number;
+  size: number;
+  truncated: boolean;
+}
+
+export interface LspStatusResponse {
+  available: boolean;
+  server_name: string | null;
+  binary_path: string | null;
+  language: string;
+  root: string | null;
+  detail: string;
+}
+
+export interface LspSymbolItem {
+  name: string;
+  kind: string;
+  detail?: string | null;
+  line: number;
+  end_line: number;
+  children: LspSymbolItem[];
+}
+
+export interface LspSymbolsResponse {
+  symbols: LspSymbolItem[];
+  source: 'lsp' | 'fallback';
+  server_name: string | null;
+}
+
+export interface LspHoverRange {
+  start_line: number;
+  start_char: number;
+  end_line: number;
+  end_char: number;
+}
+
+export interface LspHoverResponse {
+  contents: string | null;
+  range?: LspHoverRange | null;
+  server_name: string | null;
+}
+
+export interface LspDefinitionLocation {
+  path: string;
+  line: number;
+  character: number;
+  end_line: number;
+}
+
+export interface LspDefinitionResponse {
+  locations: LspDefinitionLocation[];
+  server_name: string | null;
+}
+
+export interface LspDiagnosticItem {
+  line: number;
+  character: number;
+  end_line: number;
+  severity: 'error' | 'warning' | 'info' | 'hint';
+  message: string;
+  source?: string | null;
+}
+
+export interface LspDiagnosticsResponse {
+  diagnostics: LspDiagnosticItem[];
+  server_name: string | null;
+}
+
 export interface ViewerTab {
   id: string;
-  type: 'url' | 'artifact' | 'attachment';
+  type: 'url' | 'file' | 'artifact' | 'attachment';
   title: string;
   url?: string;
+  filePath?: string;
+  fileRoot?: string | null;
+  lineStart?: number | null;
+  lineEnd?: number | null;
+  jumpSeq?: number;
   artifact?: Artifact;
   attachment?: Attachment;
 }

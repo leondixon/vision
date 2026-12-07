@@ -11,16 +11,21 @@
     Layout,
     File,
     Folder,
+    FolderTree,
+    FileCode2,
+    PanelLeft,
     ChevronRight,
     ArrowUp,
     Trash2,
     RefreshCw,
     ExternalLink,
     Search,
-    GitPullRequest
+    GitPullRequest,
+    Layers
   } from 'lucide-svelte';
   import WebViewer from './WebViewer.svelte';
   import ArtifactRenderer from './ArtifactRenderer.svelte';
+  import FileDocumentView from './FileDocumentView.svelte';
   import { store } from '../stores/app.svelte';
   import { api } from '../api';
   import type { WorkspaceFilesResponse, ViewerTab } from '../types';
@@ -34,6 +39,9 @@
   let newSpecContent = $state('');
   let savingSpec = $state(false);
 
+  // Files mode: collapsible left file explorer
+  let explorerOpen = $state(true);
+
   // Workspace files browser state
   let wsData = $state<WorkspaceFilesResponse | null>(null);
   let wsLoading = $state(false);
@@ -42,11 +50,30 @@
   let currentSubpath = $state('');
 
   const activeTab = $derived(store.activeViewerTab);
-  const showLauncher = $derived(
-    store.viewerLauncherOpen || store.viewerTabs.length === 0 || !activeTab
+
+  const browserTabs = $derived(
+    store.viewerTabs.filter((t) => t.type !== 'file')
+  );
+  const fileTabs = $derived(
+    store.viewerTabs.filter((t) => t.type === 'file')
   );
 
-  const scopeType = $derived(
+  const activeBrowserTab = $derived.by(() => {
+    if (activeTab && activeTab.type !== 'file') return activeTab;
+    return browserTabs[browserTabs.length - 1] ?? null;
+  });
+
+  const activeFileTab = $derived.by(() => {
+    if (activeTab && activeTab.type === 'file') return activeTab;
+    return fileTabs[fileTabs.length - 1] ?? null;
+  });
+
+  const showBrowserLauncher = $derived(
+    store.viewerMode === 'browser' &&
+      (store.viewerLauncherOpen || browserTabs.length === 0 || !activeBrowserTab)
+  );
+
+  const scopeType = $derived<'thread' | 'bot'>(
     store.activeView === 'thread' && store.activeThreadId ? 'thread' : 'bot'
   );
   const scopeId = $derived(
@@ -105,9 +132,11 @@
     }
   });
 
+  // Load workspace files whenever scope changes while in Files mode or launcher is visible
   $effect(() => {
     const key = `${scopeType}:${scopeId ?? ''}`;
-    if (showLauncher && key !== lastScopeKey) {
+    const needsFiles = store.viewerMode === 'files' || showBrowserLauncher;
+    if (needsFiles && key !== lastScopeKey) {
       lastScopeKey = key;
       selectedRoot = null;
       currentSubpath = '';
@@ -121,6 +150,19 @@
     store.openUrlInViewer(raw);
     store.setDraft(urlDraftKey, '');
     urlDraft = '';
+  }
+
+  function handleModeKeydown(e: KeyboardEvent) {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      store.setViewerMode(store.viewerMode === 'browser' ? 'files' : 'browser');
+    }
+  }
+
+  function openArtifactsLauncher() {
+    store.viewerMode = 'browser';
+    store.viewerLauncherOpen = true;
+    void loadWorkspaceFiles();
   }
 
   async function submitNewSpec() {
@@ -159,8 +201,8 @@
 
     const onMove = (ev: PointerEvent) => {
       const delta = startX - ev.clientX;
-      const maxW = Math.max(320, window.innerWidth - 620);
-      store.viewerWidth = Math.max(300, Math.min(maxW, startWidth + delta));
+      const maxW = Math.max(360, window.innerWidth - 520);
+      store.viewerWidth = Math.max(320, Math.min(maxW, startWidth + delta));
     };
 
     const onUp = () => {
@@ -175,6 +217,7 @@
 
   function tabIconKind(tab: ViewerTab): string {
     if (tab.type === 'url') return 'website';
+    if (tab.type === 'file') return 'file-code';
     if (tab.type === 'artifact') return tab.artifact?.kind || 'file';
     return 'file';
   }
@@ -184,7 +227,7 @@
   class="viewer-pane"
   class:maximized={store.viewerMaximized}
   style:width={store.viewerMaximized ? undefined : `${store.viewerWidth}px`}
-  aria-label="Website and Artifact Viewer"
+  aria-label="Browser and Files Viewer"
 >
   {#if !store.viewerMaximized}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -198,63 +241,77 @@
     ></div>
   {/if}
 
-  <header class="viewer-tabbar">
-    <div class="tabs-scroll">
-      {#each store.viewerTabs as tab (tab.id)}
-        {@const kind = tabIconKind(tab)}
-        <div
-          class="v-tab"
-          class:active={!showLauncher && activeTab?.id === tab.id}
+  <!-- Top Mode Header: Browser | Files + Artifacts + Window Controls -->
+  <header class="viewer-header">
+    <div class="viewer-header-left">
+      {#if store.viewerMode === 'files'}
+        <button
+          type="button"
+          class="vc-btn"
+          class:active={explorerOpen}
+          onclick={() => (explorerOpen = !explorerOpen)}
+          aria-expanded={explorerOpen}
+          aria-label={explorerOpen ? 'Hide file explorer' : 'Show file explorer'}
+          title={explorerOpen ? 'Hide file explorer' : 'Show file explorer'}
         >
-          <button
-            type="button"
-            class="v-tab-main"
-            onclick={() => store.selectViewerTab(tab.id)}
-            title={tab.title}
-          >
-            {#if kind === 'website'}
-              <Globe size={12} />
-            {:else if kind === 'markdown'}
-              <FileText size={12} />
-            {:else if kind === 'html' || kind === 'svg'}
-              <Layout size={12} />
-            {:else if kind === 'code' || kind === 'json'}
-              <Code2 size={12} />
-            {:else}
-              <File size={12} />
-            {/if}
-            <span class="v-tab-title">{tab.title}</span>
-          </button>
-          <button
-            type="button"
-            class="v-tab-close"
-            onclick={(e) => {
-              e.stopPropagation();
-              store.closeViewerTab(tab.id);
-            }}
-            aria-label="Close tab"
-          >
-            <X size={11} />
-          </button>
-        </div>
-      {/each}
+          <PanelLeft size={14} aria-hidden="true" />
+        </button>
+      {/if}
 
-      <button
-        type="button"
-        class="tab-add-btn"
-        class:active={showLauncher}
-        onclick={() => {
-          store.viewerLauncherOpen = true;
-          void loadWorkspaceFiles();
-        }}
-        title="Open URL, artifact, or workspace file"
-        aria-label="New viewer tab"
+      <div
+        class="mode-switcher"
+        role="tablist"
+        aria-label="Viewer mode"
+        tabindex="-1"
+        onkeydown={handleModeKeydown}
       >
-        <Plus size={14} />
-      </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={store.viewerMode === 'browser'}
+          class="mode-tab"
+          class:active={store.viewerMode === 'browser'}
+          onclick={() => store.setViewerMode('browser')}
+        >
+          <Globe size={13} aria-hidden="true" />
+          <span>Browser</span>
+          {#if browserTabs.length > 0}
+            <span class="mode-count">{browserTabs.length}</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={store.viewerMode === 'files'}
+          class="mode-tab"
+          class:active={store.viewerMode === 'files'}
+          onclick={() => store.setViewerMode('files')}
+        >
+          <FolderTree size={13} aria-hidden="true" />
+          <span>Files</span>
+          {#if fileTabs.length > 0}
+            <span class="mode-count">{fileTabs.length}</span>
+          {/if}
+        </button>
+      </div>
     </div>
 
     <div class="viewer-controls">
+      <button
+        type="button"
+        class="artifacts-pill"
+        class:active={showBrowserLauncher && store.artifacts.length > 0}
+        onclick={openArtifactsLauncher}
+        title="Open URL & Artifacts launcher"
+        aria-label={`Artifacts (${store.artifacts.length})`}
+      >
+        <Layers size={12.5} aria-hidden="true" />
+        <span>Artifacts</span>
+        {#if store.artifacts.length > 0}
+          <span class="artifacts-count">{store.artifacts.length}</span>
+        {/if}
+      </button>
+
       <button
         type="button"
         class="vc-btn"
@@ -263,9 +320,9 @@
         aria-label={store.viewerMaximized ? 'Restore split view' : 'Maximize viewer'}
       >
         {#if store.viewerMaximized}
-          <Minimize2 size={14} />
+          <Minimize2 size={14} aria-hidden="true" />
         {:else}
-          <Maximize2 size={14} />
+          <Maximize2 size={14} aria-hidden="true" />
         {/if}
       </button>
       <button
@@ -275,194 +332,285 @@
         title="Close viewer"
         aria-label="Close viewer"
       >
-        <X size={15} />
+        <X size={15} aria-hidden="true" />
       </button>
     </div>
   </header>
 
-  <div class="viewer-content">
-    {#if showLauncher}
-      <div class="launcher">
-        <section class="l-section">
-          <div class="l-head">
-            <h3>Open Website</h3>
-          </div>
-          <form
-            class="open-url-form"
-            onsubmit={(e) => {
-              e.preventDefault();
-              handleOpenUrl();
-            }}
-          >
-            <Globe size={14} class="l-ico" />
-            <input
-              type="text"
-              class="l-input selectable"
-              bind:value={urlDraft}
-              oninput={() => store.setDraft(urlDraftKey, urlDraft)}
-              placeholder="https://example.com or localhost:3000"
-            />
-            <button type="submit" class="l-primary-btn" disabled={!urlDraft.trim()}>
-              Open
-            </button>
-          </form>
-        </section>
-
-        <section class="l-section">
-          <div class="l-head">
-            <h3>Artifacts ({store.artifacts.length})</h3>
-            <div class="l-head-actions">
+  {#if store.viewerMode === 'browser'}
+    <!-- Browser Mode: Tabs Strip (when tabs exist) -->
+    {#if browserTabs.length > 0}
+      <div class="sub-tabbar" role="tablist" aria-label="Browser and artifact tabs">
+        <div class="tabs-scroll">
+          {#each browserTabs as tab (tab.id)}
+            {@const kind = tabIconKind(tab)}
+            <div
+              class="v-tab"
+              class:active={!showBrowserLauncher && activeBrowserTab?.id === tab.id}
+            >
               <button
                 type="button"
-                class="l-ghost-btn"
-                onclick={() => (creatingSpec = !creatingSpec)}
+                role="tab"
+                aria-selected={!showBrowserLauncher && activeBrowserTab?.id === tab.id}
+                class="v-tab-main"
+                onclick={() => store.selectViewerTab(tab.id)}
+                title={tab.title}
               >
-                <Plus size={12} />
-                <span>New Spec / Doc</span>
+                {#if kind === 'website'}
+                  <Globe size={12} aria-hidden="true" />
+                {:else if kind === 'markdown'}
+                  <FileText size={12} aria-hidden="true" />
+                {:else if kind === 'html' || kind === 'svg'}
+                  <Layout size={12} aria-hidden="true" />
+                {:else if kind === 'code' || kind === 'json'}
+                  <Code2 size={12} aria-hidden="true" />
+                {:else}
+                  <File size={12} aria-hidden="true" />
+                {/if}
+                <span class="v-tab-title">{tab.title}</span>
+              </button>
+              <button
+                type="button"
+                class="v-tab-close"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  store.closeViewerTab(tab.id);
+                }}
+                aria-label={`Close ${tab.title}`}
+              >
+                <X size={11} aria-hidden="true" />
               </button>
             </div>
-          </div>
+          {/each}
 
-          {#if creatingSpec}
-            <div class="new-spec-card">
-              <div class="ns-row">
-                <input
-                  type="text"
-                  class="l-input selectable"
-                  placeholder="Title (e.g. Architecture Spec)"
-                  bind:value={newSpecTitle}
-                />
-                <select class="ns-select" bind:value={newSpecKind}>
-                  <option value="markdown">Markdown</option>
-                  <option value="html">HTML</option>
-                  <option value="code">Code</option>
-                </select>
-              </div>
-              <textarea
-                class="ns-textarea selectable"
-                rows="5"
-                placeholder="Write or paste markdown, HTML, or code..."
-                bind:value={newSpecContent}
-              ></textarea>
-              <div class="ns-actions">
+          <button
+            type="button"
+            class="tab-add-btn"
+            class:active={showBrowserLauncher}
+            onclick={openArtifactsLauncher}
+            title="New URL or Artifact"
+            aria-label="New browser or artifact tab"
+          >
+            <Plus size={13} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    {/if}
+
+    <div class="viewer-content" role="tabpanel" aria-label="Browser view">
+      {#if showBrowserLauncher}
+        <div class="launcher">
+          <section class="l-section">
+            <div class="l-head">
+              <h3>Open Website</h3>
+            </div>
+            <form
+              class="open-url-form"
+              onsubmit={(e) => {
+                e.preventDefault();
+                handleOpenUrl();
+              }}
+            >
+              <Globe size={14} class="l-ico" aria-hidden="true" />
+              <input
+                type="text"
+                class="l-input selectable"
+                aria-label="Website URL"
+                bind:value={urlDraft}
+                oninput={() => store.setDraft(urlDraftKey, urlDraft)}
+                placeholder="https://example.com or localhost:3000"
+              />
+              <button type="submit" class="l-primary-btn" disabled={!urlDraft.trim()}>
+                Open
+              </button>
+            </form>
+          </section>
+
+          <section class="l-section">
+            <div class="l-head">
+              <h3>Artifacts ({store.artifacts.length})</h3>
+              <div class="l-head-actions">
                 <button
                   type="button"
                   class="l-ghost-btn"
-                  onclick={() => (creatingSpec = false)}
+                  onclick={() => (creatingSpec = !creatingSpec)}
                 >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  class="l-primary-btn"
-                  disabled={!newSpecTitle.trim() || !newSpecContent.trim() || savingSpec}
-                  onclick={submitNewSpec}
-                >
-                  {savingSpec ? 'Saving…' : 'Create & Open'}
+                  <Plus size={12} aria-hidden="true" />
+                  <span>New Spec / Doc</span>
                 </button>
               </div>
             </div>
-          {/if}
 
-          {#if store.artifacts.length > 4}
-            <div class="filter-bar">
-              <Search size={13} />
-              <input
-                type="text"
-                class="filter-input selectable"
-                placeholder="Filter artifacts..."
-                bind:value={artifactFilter}
-              />
-            </div>
-          {/if}
-
-          {#if filteredArtifacts.length === 0}
-            <p class="l-empty">
-              No artifacts in this conversation yet. Ask a bot to open a website, preview a local site, or write a spec — or browse workspace files below.
-            </p>
-          {:else}
-            <div class="item-list">
-              {#each filteredArtifacts as art (art.id)}
-                <div class="item-row">
+            {#if creatingSpec}
+              <div class="new-spec-card">
+                <div class="ns-row">
+                  <input
+                    type="text"
+                    class="l-input selectable"
+                    aria-label="Artifact title"
+                    placeholder="Title (e.g. Architecture Spec)"
+                    bind:value={newSpecTitle}
+                  />
+                  <select
+                    class="ns-select"
+                    aria-label="Artifact kind"
+                    bind:value={newSpecKind}
+                  >
+                    <option value="markdown">Markdown</option>
+                    <option value="html">HTML</option>
+                    <option value="code">Code</option>
+                  </select>
+                </div>
+                <textarea
+                  class="ns-textarea selectable"
+                  aria-label="Artifact content"
+                  rows="5"
+                  placeholder="Write or paste markdown, HTML, or code..."
+                  bind:value={newSpecContent}
+                ></textarea>
+                <div class="ns-actions">
                   <button
                     type="button"
-                    class="item-main"
-                    onclick={() => store.openArtifactInViewer(art)}
+                    class="l-ghost-btn"
+                    onclick={() => (creatingSpec = false)}
                   >
-                    <span class="item-ico">
-                      {#if art.kind === 'website'}
-                        <Globe size={14} />
-                      {:else if art.kind === 'markdown'}
-                        <FileText size={14} />
-                      {:else if art.kind === 'html' || art.kind === 'svg'}
-                        <Layout size={14} />
-                      {:else if art.kind === 'code' || art.kind === 'json'}
-                        <Code2 size={14} />
-                      {:else}
-                        <File size={14} />
-                      {/if}
-                    </span>
-                    <span class="item-text">
-                      <span class="item-title">{art.title}</span>
-                      <span class="item-sub">
-                        {art.kind}
-                        {#if art.url}
-                          · {art.url}
-                        {:else if art.file_path}
-                          · {art.file_path.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~')}
-                        {/if}
-                      </span>
-                    </span>
+                    Cancel
                   </button>
                   <button
                     type="button"
-                    class="item-del"
-                    onclick={() => store.deleteArtifact(art.id)}
-                    title="Delete artifact"
-                    aria-label="Delete artifact"
+                    class="l-primary-btn"
+                    disabled={!newSpecTitle.trim() || !newSpecContent.trim() || savingSpec}
+                    onclick={submitNewSpec}
                   >
-                    <Trash2 size={13} />
+                    {savingSpec ? 'Saving…' : 'Create & Open'}
                   </button>
                 </div>
-              {/each}
-            </div>
-          {/if}
-        </section>
+              </div>
+            {/if}
 
-        <section class="l-section">
-          <div class="l-head">
-            <h3>Workspace Files</h3>
-            <div class="l-head-actions">
+            {#if store.artifacts.length > 4}
+              <div class="filter-bar">
+                <Search size={13} aria-hidden="true" />
+                <input
+                  type="text"
+                  class="filter-input selectable"
+                  aria-label="Filter artifacts"
+                  placeholder="Filter artifacts..."
+                  bind:value={artifactFilter}
+                />
+              </div>
+            {/if}
+
+            {#if filteredArtifacts.length === 0}
+              <p class="l-empty">
+                No artifacts in this conversation yet. Open a website above, create a spec, or switch to Files to browse the workspace.
+              </p>
+            {:else}
+              <div class="item-list">
+                {#each filteredArtifacts as art (art.id)}
+                  <div class="item-row">
+                    <button
+                      type="button"
+                      class="item-main"
+                      onclick={() => store.openArtifactInViewer(art)}
+                    >
+                      <span class="item-ico" aria-hidden="true">
+                        {#if art.kind === 'website'}
+                          <Globe size={14} />
+                        {:else if art.kind === 'markdown'}
+                          <FileText size={14} />
+                        {:else if art.kind === 'html' || art.kind === 'svg'}
+                          <Layout size={14} />
+                        {:else if art.kind === 'code' || art.kind === 'json'}
+                          <Code2 size={14} />
+                        {:else}
+                          <File size={14} />
+                        {/if}
+                      </span>
+                      <span class="item-text">
+                        <span class="item-title">{art.title}</span>
+                        <span class="item-sub">
+                          {art.kind}
+                          {#if art.url}
+                            · {art.url}
+                          {:else if art.file_path}
+                            · {art.file_path.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~')}
+                          {/if}
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      class="item-del"
+                      onclick={() => store.deleteArtifact(art.id)}
+                      title="Delete artifact"
+                      aria-label={`Delete artifact ${art.title}`}
+                    >
+                      <Trash2 size={13} aria-hidden="true" />
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </section>
+        </div>
+      {:else if activeBrowserTab?.type === 'url' && activeBrowserTab.url}
+        {#key activeBrowserTab.id}
+          <WebViewer
+            url={activeBrowserTab.url}
+            title={activeBrowserTab.title}
+            {dragging}
+            onNavigate={(nextUrl) => store.updateViewerTab(activeBrowserTab.id, { url: nextUrl })}
+            onTitleChange={(nextTitle) =>
+              store.updateViewerTab(activeBrowserTab.id, { title: nextTitle })}
+          />
+        {/key}
+      {:else if activeBrowserTab?.type === 'artifact' && activeBrowserTab.artifact}
+        <ArtifactRenderer artifact={activeBrowserTab.artifact} {dragging} />
+      {:else if activeBrowserTab?.type === 'attachment' && activeBrowserTab.attachment}
+        <ArtifactRenderer attachment={activeBrowserTab.attachment} {dragging} />
+      {/if}
+    </div>
+  {:else}
+    <!-- Files Mode: Split Left File Explorer + Right File Document Viewer -->
+    <div class="files-split" role="tabpanel" aria-label="Files view">
+      {#if explorerOpen}
+        <nav class="file-explorer" aria-label="Workspace file explorer">
+          <div class="fe-header">
+            <span class="fe-title">Explorer</span>
+            <div class="fe-actions">
               {#if scopeType === 'thread' && scopeId}
                 <button
                   type="button"
-                  class="l-ghost-btn"
+                  class="fe-icon-btn"
                   onclick={() => store.openThreadPrGuide(scopeId, wsData?.active_root ?? null)}
-                  title="Open Guide for this thread"
+                  title="Open PR Guide"
+                  aria-label="Open PR Guide"
                 >
-                  <GitPullRequest size={12} />
-                  <span>Guide</span>
+                  <GitPullRequest size={12.5} aria-hidden="true" />
                 </button>
               {/if}
               <button
                 type="button"
-                class="l-ghost-btn"
+                class="fe-icon-btn"
                 onclick={() => void loadWorkspaceFiles()}
                 disabled={wsLoading}
+                title="Refresh files"
+                aria-label="Refresh workspace files"
               >
-                <RefreshCw size={12} class={wsLoading ? 'spin' : ''} />
-                <span>Refresh</span>
+                <RefreshCw size={12.5} class={wsLoading ? 'spin' : ''} aria-hidden="true" />
               </button>
             </div>
           </div>
 
           {#if wsData && wsData.roots.length > 1}
-            <div class="root-chips">
+            <div class="fe-roots" role="group" aria-label="Workspace roots">
               {#each wsData.roots as r (r.path)}
                 <button
                   type="button"
-                  class="root-chip"
+                  class="fe-root-chip"
                   class:active={wsData.active_root === r.path}
+                  aria-pressed={wsData.active_root === r.path}
                   onclick={() => {
                     selectedRoot = r.path;
                     currentSubpath = '';
@@ -470,7 +618,7 @@
                   }}
                   title={r.path}
                 >
-                  <Folder size={12} />
+                  <Folder size={11} aria-hidden="true" />
                   <span>{r.label}</span>
                 </button>
               {/each}
@@ -478,10 +626,10 @@
           {/if}
 
           {#if wsData && wsData.active_root}
-            <div class="breadcrumbs">
+            <div class="fe-breadcrumbs" aria-label="Current folder path">
               <button
                 type="button"
-                class="bc-btn"
+                class="fe-bc-btn"
                 onclick={() => {
                   currentSubpath = '';
                   void loadWorkspaceFiles(wsData?.active_root, '');
@@ -490,10 +638,10 @@
                 root
               </button>
               {#each breadcrumbs as bc (bc.subpath)}
-                <ChevronRight size={12} />
+                <ChevronRight size={11} aria-hidden="true" />
                 <button
                   type="button"
-                  class="bc-btn"
+                  class="fe-bc-btn"
                   onclick={() => {
                     currentSubpath = bc.subpath;
                     void loadWorkspaceFiles(wsData?.active_root, bc.subpath);
@@ -505,99 +653,151 @@
               {#if currentSubpath}
                 <button
                   type="button"
-                  class="bc-up"
+                  class="fe-up-btn"
                   onclick={() => {
                     const parent = currentSubpath.split('/').slice(0, -1).join('/');
                     currentSubpath = parent;
                     void loadWorkspaceFiles(wsData?.active_root, parent);
                   }}
                   title="Up one folder"
+                  aria-label="Up one folder"
                 >
-                  <ArrowUp size={12} />
-                  <span>Up</span>
+                  <ArrowUp size={11} aria-hidden="true" />
                 </button>
               {/if}
             </div>
           {/if}
 
-          {#if wsError}
-            <p class="l-empty">{wsError}</p>
-          {:else if wsLoading && !wsData}
-            <p class="l-empty">Loading workspace files…</p>
-          {:else if !wsData || wsData.entries.length === 0}
-            <p class="l-empty">
-              No workspace files found. Attach a Project folder to this thread or configure a working directory.
-            </p>
-          {:else}
-            <div class="item-list">
+          <div class="fe-tree" role="tree" aria-label="Workspace files">
+            {#if wsError}
+              <p class="fe-empty">{wsError}</p>
+            {:else if wsLoading && !wsData}
+              <p class="fe-empty">Loading workspace…</p>
+            {:else if !wsData || wsData.entries.length === 0}
+              <p class="fe-empty">
+                No workspace files found. Attach a Project folder to this thread or configure a working directory.
+              </p>
+            {:else}
               {#each wsData.entries as entry (entry.path)}
-                <div class="item-row">
+                {@const isSelected = !entry.is_dir && activeFileTab?.filePath === entry.path}
+                <div class="fe-row" class:selected={isSelected} role="treeitem" aria-selected={isSelected}>
                   <button
                     type="button"
-                    class="item-main"
+                    class="fe-row-btn"
                     onclick={() => {
                       if (entry.is_dir) {
                         currentSubpath = entry.rel_path;
                         void loadWorkspaceFiles(wsData?.active_root, entry.rel_path);
                       } else {
-                        void store.openWorkspaceFileInViewer(entry.path, entry.name, false);
+                        store.openFileInViewer(entry.path, {
+                          root: wsData?.active_root ?? null,
+                          title: entry.name
+                        });
                       }
                     }}
+                    title={entry.path}
                   >
-                    <span class="item-ico">
+                    <span class="fe-row-ico" aria-hidden="true">
                       {#if entry.is_dir}
-                        <Folder size={14} />
+                        <Folder size={13} />
                       {:else if /\.(md|markdown|mdx)$/i.test(entry.name)}
-                        <FileText size={14} />
+                        <FileText size={13} />
                       {:else if /\.(html|htm|svg)$/i.test(entry.name)}
-                        <Layout size={14} />
+                        <Layout size={13} />
                       {:else}
-                        <File size={14} />
+                        <FileCode2 size={13} />
                       {/if}
                     </span>
-                    <span class="item-text">
-                      <span class="item-title">{entry.name}</span>
-                      {#if !entry.is_dir}
-                        <span class="item-sub">{(entry.size / 1024).toFixed(1)} KB</span>
-                      {/if}
-                    </span>
+                    <span class="fe-row-name">{entry.name}</span>
                   </button>
 
                   {#if entry.is_dir && entry.has_index_html}
                     <button
                       type="button"
-                      class="preview-site-btn"
+                      class="fe-preview-btn"
                       onclick={() =>
                         void store.openWorkspaceFileInViewer(entry.path, entry.name, true)
                       }
-                      title="Preview static website in Viewer"
+                      title="Preview static website in Browser"
+                      aria-label={`Preview ${entry.name} in Browser`}
                     >
-                      <ExternalLink size={12} />
-                      <span>Preview Site</span>
+                      <ExternalLink size={11} aria-hidden="true" />
                     </button>
                   {/if}
                 </div>
               {/each}
+            {/if}
+          </div>
+        </nav>
+      {/if}
+
+      <!-- Right Side: Open File Tabs + Active FileDocumentView -->
+      <div class="files-main">
+        {#if fileTabs.length > 0}
+          <div class="sub-tabbar" role="tablist" aria-label="Open files">
+            <div class="tabs-scroll">
+              {#each fileTabs as tab (tab.id)}
+                <div class="v-tab" class:active={activeFileTab?.id === tab.id}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeFileTab?.id === tab.id}
+                    class="v-tab-main"
+                    onclick={() => store.selectViewerTab(tab.id)}
+                    title={tab.filePath || tab.title}
+                  >
+                    <FileCode2 size={12} aria-hidden="true" />
+                    <span class="v-tab-title">{tab.title}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="v-tab-close"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      store.closeViewerTab(tab.id);
+                    }}
+                    aria-label={`Close ${tab.title}`}
+                  >
+                    <X size={11} aria-hidden="true" />
+                  </button>
+                </div>
+              {/each}
             </div>
-          {/if}
-        </section>
+          </div>
+        {/if}
+
+        {#if activeFileTab && activeFileTab.filePath}
+          <FileDocumentView
+            filePath={activeFileTab.filePath}
+            fileRoot={activeFileTab.fileRoot ?? wsData?.active_root ?? null}
+            lineStart={activeFileTab.lineStart ?? null}
+            lineEnd={activeFileTab.lineEnd ?? null}
+            jumpSeq={activeFileTab.jumpSeq ?? 0}
+            {scopeType}
+            {scopeId}
+          />
+        {:else}
+          <div class="files-empty">
+            <FileCode2 size={24} aria-hidden="true" />
+            <p class="files-empty-title">No file open</p>
+            <p class="files-empty-sub">
+              Pick a file from the workspace explorer or click any file link in chat to inspect code with syntax highlighting, outline symbols, diagnostics, and go-to-definition.
+            </p>
+            {#if !explorerOpen}
+              <button
+                type="button"
+                class="l-ghost-btn"
+                onclick={() => (explorerOpen = true)}
+              >
+                <PanelLeft size={13} aria-hidden="true" />
+                <span>Show Explorer</span>
+              </button>
+            {/if}
+          </div>
+        {/if}
       </div>
-    {:else if activeTab?.type === 'url' && activeTab.url}
-      {#key activeTab.id}
-        <WebViewer
-          url={activeTab.url}
-          title={activeTab.title}
-          {dragging}
-          onNavigate={(nextUrl) => store.updateViewerTab(activeTab.id, { url: nextUrl })}
-          onTitleChange={(nextTitle) => store.updateViewerTab(activeTab.id, { title: nextTitle })}
-        />
-      {/key}
-    {:else if activeTab?.type === 'artifact' && activeTab.artifact}
-      <ArtifactRenderer artifact={activeTab.artifact} {dragging} />
-    {:else if activeTab?.type === 'attachment' && activeTab.attachment}
-      <ArtifactRenderer attachment={activeTab.attachment} {dragging} />
-    {/if}
-  </div>
+    </div>
+  {/if}
 </aside>
 
 <style>
@@ -606,8 +806,8 @@
     display: flex;
     flex-direction: column;
     height: 100%;
-    min-width: 300px;
-    max-width: max(300px, calc(100vw - 620px));
+    min-width: 320px;
+    max-width: max(320px, calc(100vw - 520px));
     flex-shrink: 0;
     background: var(--bg-chat);
     border-left: 1px solid var(--border-subtle);
@@ -627,7 +827,7 @@
       top: 0;
       right: 0;
       bottom: 0;
-      width: min(520px, calc(100vw - 290px)) !important;
+      width: min(560px, calc(100vw - 260px)) !important;
       max-width: calc(100vw - 24px);
       z-index: 45;
       box-shadow: -12px 0 36px rgba(0, 0, 0, 0.5);
@@ -649,13 +849,106 @@
     background: var(--accent-border);
   }
 
-  .viewer-tabbar {
+  /* Primary Viewer Header with Browser | Files Switcher */
+  .viewer-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    height: 56px;
+    height: 52px;
     padding: 0 12px;
+    background: var(--bg-chat);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .viewer-header-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .mode-switcher {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    gap: 2px;
+  }
+
+  .mode-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .mode-tab:hover {
+    color: var(--text-primary);
+  }
+
+  .mode-tab.active {
+    background: var(--bg-surface-active);
+    color: var(--text-strong);
+    font-weight: 600;
+  }
+
+  .mode-count {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--bg-chat);
+    color: var(--text-secondary);
+    line-height: 16px;
+  }
+
+  .artifacts-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .artifacts-pill:hover,
+  .artifacts-pill.active {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .artifacts-count {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--bg-chat);
+    color: var(--text-secondary);
+    line-height: 16px;
+  }
+
+  /* Secondary Tabs Strip (for open Browser tabs or open File tabs) */
+  .sub-tabbar {
+    display: flex;
+    align-items: center;
+    height: 38px;
+    padding: 0 10px;
     background: var(--bg-chat);
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
@@ -664,7 +957,7 @@
   .tabs-scroll {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     min-width: 0;
     flex: 1;
     overflow-x: auto;
@@ -678,8 +971,8 @@
   .v-tab {
     display: inline-flex;
     align-items: center;
-    max-width: 180px;
-    height: 32px;
+    max-width: 185px;
+    height: 27px;
     border-radius: 999px;
     background: transparent;
     border: 1px solid transparent;
@@ -702,12 +995,12 @@
   .v-tab-main {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 0 4px 0 11px;
+    gap: 5px;
+    padding: 0 4px 0 10px;
     height: 100%;
     min-width: 0;
     color: inherit;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 500;
   }
 
@@ -718,9 +1011,9 @@
   }
 
   .v-tab-close {
-    width: 20px;
-    height: 20px;
-    margin-right: 5px;
+    width: 18px;
+    height: 18px;
+    margin-right: 4px;
     border-radius: 50%;
     display: flex;
     align-items: center;
@@ -734,10 +1027,22 @@
     color: var(--text-strong);
   }
 
-  .tab-add-btn,
+  .tab-add-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
   .vc-btn {
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
     border-radius: 50%;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
@@ -751,9 +1056,24 @@
 
   .tab-add-btn:hover,
   .tab-add-btn.active,
-  .vc-btn:hover {
+  .vc-btn:hover,
+  .vc-btn.active {
     background: var(--bg-surface-hover);
     color: var(--text-strong);
+  }
+
+  .mode-tab:focus-visible,
+  .artifacts-pill:focus-visible,
+  .vc-btn:focus-visible,
+  .tab-add-btn:focus-visible,
+  .v-tab-main:focus-visible,
+  .v-tab-close:focus-visible,
+  .fe-row-btn:focus-visible,
+  .fe-bc-btn:focus-visible,
+  .fe-root-chip:focus-visible,
+  .fe-icon-btn:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
   }
 
   .viewer-controls {
@@ -771,6 +1091,253 @@
     overflow: hidden;
   }
 
+  /* Files Mode Split Layout */
+  .files-split {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .file-explorer {
+    width: 210px;
+    min-width: 170px;
+    max-width: 42%;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    border-right: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    overflow: hidden;
+  }
+
+  .fe-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .fe-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-secondary);
+  }
+
+  .fe-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .fe-icon-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+  }
+
+  .fe-icon-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .fe-roots {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .fe-root-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .fe-root-chip.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
+    font-weight: 600;
+  }
+
+  .fe-breadcrumbs {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 2px;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .fe-bc-btn {
+    padding: 1px 4px;
+    border-radius: 4px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .fe-bc-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .fe-up-btn {
+    margin-left: auto;
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .fe-up-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .fe-tree {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .fe-empty {
+    margin: 0;
+    padding: 10px 6px;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-muted);
+  }
+
+  .fe-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    border-radius: 7px;
+    transition: background 0.1s ease;
+  }
+
+  .fe-row:hover {
+    background: var(--sidebar-row-hover);
+  }
+
+  .fe-row.selected {
+    background: var(--bg-surface-active);
+  }
+
+  .fe-row-btn {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 6px;
+    text-align: left;
+    color: var(--text-primary);
+    font-size: 12px;
+  }
+
+  .fe-row-ico {
+    display: inline-flex;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .fe-row.selected .fe-row-ico {
+    color: var(--accent-color);
+  }
+
+  .fe-row-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .fe-preview-btn {
+    width: 22px;
+    height: 22px;
+    margin-right: 4px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #22c55e;
+    flex-shrink: 0;
+  }
+
+  .fe-preview-btn:hover {
+    background: rgba(34, 197, 94, 0.16);
+  }
+
+  .files-main {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .files-empty {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 28px;
+    text-align: center;
+    color: var(--text-muted);
+  }
+
+  .files-empty-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .files-empty-sub {
+    margin: 0;
+    max-width: 300px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
+
+  /* Browser & Artifacts Launcher Styles */
   .launcher {
     flex: 1;
     overflow-y: auto;
@@ -943,66 +1510,6 @@
     color: var(--text-muted);
   }
 
-  .root-chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .root-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 5px 11px;
-    border-radius: 999px;
-    font-size: 12px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-  }
-
-  .root-chip.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent-color);
-    font-weight: 600;
-  }
-
-  .breadcrumbs {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 4px;
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
-  .bc-btn {
-    padding: 2px 6px;
-    border-radius: 5px;
-    color: var(--text-secondary);
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-  }
-
-  .bc-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-strong);
-  }
-
-  .bc-up {
-    margin-left: auto;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 7px;
-    border-radius: 6px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-  }
-
   .item-list {
     display: flex;
     flex-direction: column;
@@ -1081,23 +1588,5 @@
   .item-del:hover {
     background: rgba(229, 57, 69, 0.14);
     color: var(--danger);
-  }
-
-  .preview-site-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    background: rgba(34, 197, 94, 0.15);
-    border: 1px solid rgba(34, 197, 94, 0.32);
-    color: #22c55e;
-    font-size: 11.5px;
-    font-weight: 600;
-    flex-shrink: 0;
-  }
-
-  .preview-site-btn:hover {
-    background: rgba(34, 197, 94, 0.24);
   }
 </style>

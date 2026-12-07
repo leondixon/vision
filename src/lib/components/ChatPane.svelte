@@ -141,6 +141,9 @@
   function handleMarkdownClick(e: MouseEvent) {
     handleMarkdownClickEvent(e, {
       onCopyCode: (code) => store.copyText(code, 'Code copied'),
+      onOpenFile: (path, lineStart, lineEnd) => {
+        store.openFileInViewer(path, { lineStart, lineEnd });
+      },
       onOpenUrl: (href, openExternal) => {
         if (openExternal) {
           void store.openExternalUrl(href);
@@ -256,14 +259,16 @@
           class="viewer-hdr-pill"
           class:active={store.viewerOpen}
           onclick={() => store.toggleViewer()}
-          title="Toggle Website & Artifact Viewer (⌘E)"
+          title="Toggle Browser & Files Viewer (⌘E)"
+          aria-label="Toggle Browser and Files Viewer"
+          aria-pressed={store.viewerOpen}
         >
-          <Globe size={13} strokeWidth={2} />
+          <Globe size={13} strokeWidth={2} aria-hidden="true" />
           {#if !store.inspectorOpen}
             <span>Viewer</span>
           {/if}
-          {#if store.artifacts.length > 0}
-            <span class="viewer-hdr-count">{store.artifacts.length}</span>
+          {#if store.viewerTabs.length > 0 || store.artifacts.length > 0}
+            <span class="viewer-hdr-count">{store.viewerTabs.length || store.artifacts.length}</span>
           {/if}
         </button>
         {#if isChief}

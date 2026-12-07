@@ -638,6 +638,9 @@
   function handleMarkdownClick(e: MouseEvent) {
     handleMarkdownClickEvent(e, {
       onCopyCode: (code) => store.copyText(code, 'Code copied'),
+      onOpenFile: (path, lineStart, lineEnd) => {
+        store.openFileInViewer(path, { lineStart, lineEnd });
+      },
       onOpenUrl: (href, openExternal) => {
         if (openExternal) {
           void store.openExternalUrl(href);
@@ -1149,15 +1152,17 @@
             class="hdr-btn viewer-hdr-btn"
             class:active={store.viewerOpen}
             onclick={() => store.toggleViewer()}
-            title="Toggle Website & Artifact Viewer (⌘E)"
+            title="Toggle Browser & Files Viewer (⌘E)"
+            aria-label="Toggle Browser and Files Viewer"
+            aria-pressed={store.viewerOpen}
           >
-            <Globe size={14} />
+            <Globe size={14} aria-hidden="true" />
             {#if !store.threadInfoOpen && !store.activeSideThread && !store.activeDecisionThread}
               <span>Viewer</span>
             {/if}
             {#if store.artifacts.length > 0 || store.viewerTabs.length > 0}
               <span class="viewer-hdr-badge">
-                {store.artifacts.length || store.viewerTabs.length}
+                {store.viewerTabs.length || store.artifacts.length}
               </span>
             {/if}
           </button>
@@ -2802,7 +2807,7 @@
                 type="button"
                 class="edit-link"
                 onclick={() => {
-                  store.viewerLauncherOpen = true;
+                  store.setViewerMode('files');
                   store.viewerOpen = true;
                 }}
               >
@@ -3652,6 +3657,57 @@
   .user-bubble :global(.md-content a) {
     color: var(--accent-color);
     text-decoration: underline;
+  }
+
+  .user-bubble :global(.md-content a.md-file-link) {
+    text-decoration: none;
+  }
+
+  .user-bubble :global(.md-content a.md-file-link:hover) {
+    text-decoration: underline;
+  }
+
+  :global(.md-content a.md-file-link) {
+    display: inline;
+    font-family: var(--font-mono);
+    font-size: 0.89em;
+    font-weight: 500;
+    color: var(--accent-color);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    padding: 1px 6px;
+    border-radius: 5px;
+    text-decoration: none;
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease;
+  }
+
+  :global(.md-content a.md-file-link:hover) {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    background: rgba(77, 155, 255, 0.24);
+  }
+
+  :global(.md-content a.md-file-link:focus-visible) {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+  }
+
+  :global(.md-content a.md-file-link code) {
+    background: transparent;
+    padding: 0;
+    color: inherit;
+    font-size: inherit;
+  }
+
+  :global(:root[data-theme='light'] .md-content a.md-file-link) {
+    color: #1676e3;
+    background: rgba(22, 118, 227, 0.09);
+    border-color: rgba(22, 118, 227, 0.24);
+  }
+
+  :global(:root[data-theme='light'] .md-content a.md-file-link:hover) {
+    background: rgba(22, 118, 227, 0.16);
   }
 
   .user-bubble :global(.md-content code) {

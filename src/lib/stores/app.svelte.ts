@@ -164,8 +164,10 @@ export class AppStore {
   artifacts = $state<Artifact[]>([]);
   viewerTabs = $state<ViewerTab[]>([]);
   activeViewerTabId = $state<string | null>(null);
+  viewerMode = $state<'browser' | 'files'>('browser');
   viewerMaximized = $state(false);
   viewerLauncherOpen = $state(false);
+  private nextFileJumpSeq = 1;
 
   bots = $state<Bot[]>([]);
   messages = $state<Message[]>([]);
@@ -4228,6 +4230,7 @@ export class AppStore {
     const existing = this.viewerTabs.find((t) => t.type === 'url' && t.url === normalized);
     if (existing) {
       this.activeViewerTabId = existing.id;
+      this.viewerMode = 'browser';
       this.viewerLauncherOpen = false;
       this.viewerOpen = true;
       return;
@@ -4251,8 +4254,98 @@ export class AppStore {
     };
     this.viewerTabs = [...this.viewerTabs, tab];
     this.activeViewerTabId = tab.id;
+    this.viewerMode = 'browser';
     this.viewerLauncherOpen = false;
     this.viewerOpen = true;
+  }
+
+  openFileInViewer(
+    filePath: string,
+    opts?: {
+      lineStart?: number;
+      lineEnd?: number;
+      root?: string | null;
+      title?: string;
+    }
+  ) {
+    const normalizedPath = filePath.trim();
+    if (!normalizedPath) return;
+
+    const lineStart =
+      typeof opts?.lineStart === 'number' && Number.isFinite(opts.lineStart) && opts.lineStart > 0
+        ? Math.floor(opts.lineStart)
+        : null;
+    const rawEnd =
+      typeof opts?.lineEnd === 'number' && Number.isFinite(opts.lineEnd) && opts.lineEnd > 0
+        ? Math.floor(opts.lineEnd)
+        : null;
+    const lineEnd = lineStart !== null && rawEnd !== null ? Math.max(lineStart, rawEnd) : rawEnd;
+    const jumpSeq = this.nextFileJumpSeq++;
+
+    const baseName = normalizedPath.split(/[\\/]/).filter(Boolean).pop() || normalizedPath;
+    const derivedTitle = opts?.title?.trim() || baseName;
+
+    const existing = this.viewerTabs.find(
+      (t) => t.type === 'file' && t.filePath === normalizedPath
+    );
+    if (existing) {
+      this.viewerTabs = this.viewerTabs.map((t) =>
+        t.id === existing.id
+          ? {
+              ...t,
+              title: opts?.title?.trim() || t.title || derivedTitle,
+              fileRoot: opts?.root !== undefined ? opts.root : t.fileRoot,
+              lineStart,
+              lineEnd,
+              jumpSeq
+            }
+          : t
+      );
+      this.activeViewerTabId = existing.id;
+      this.viewerMode = 'files';
+      this.viewerLauncherOpen = false;
+      this.viewerOpen = true;
+      return;
+    }
+
+    const tab: ViewerTab = {
+      id: `file:${Date.now()}:${Math.random().toString(36).slice(2, 7)}`,
+      type: 'file',
+      title: derivedTitle,
+      filePath: normalizedPath,
+      fileRoot: opts?.root ?? null,
+      lineStart,
+      lineEnd,
+      jumpSeq
+    };
+    this.viewerTabs = [...this.viewerTabs, tab];
+    this.activeViewerTabId = tab.id;
+    this.viewerMode = 'files';
+    this.viewerLauncherOpen = false;
+    this.viewerOpen = true;
+  }
+
+  setViewerMode(mode: 'browser' | 'files') {
+    this.viewerMode = mode;
+    this.viewerLauncherOpen = false;
+    const current = this.activeViewerTab;
+    if (mode === 'files') {
+      if (!current || current.type !== 'file') {
+        const lastFileTab = [...this.viewerTabs].reverse().find((t) => t.type === 'file');
+        if (lastFileTab) {
+          this.activeViewerTabId = lastFileTab.id;
+        }
+      }
+    } else {
+      if (!current || current.type === 'file') {
+        const lastBrowserTab = [...this.viewerTabs]
+          .reverse()
+          .find((t) => t.type === 'url' || t.type === 'artifact' || t.type === 'attachment');
+        if (lastBrowserTab) {
+          this.activeViewerTabId = lastBrowserTab.id;
+        }
+      }
+    }
   }
 
   openArtifactInViewer(artifact: Artifact) {
@@ -4269,6 +4362,7 @@ export class AppStore {
     );
     if (existing) {
       this.activeViewerTabId = existing.id;
+      this.viewerMode = 'browser';
       this.viewerLauncherOpen = false;
       this.viewerOpen = true;
       return;
@@ -4281,6 +4375,7 @@ export class AppStore {
     };
     this.viewerTabs = [...this.viewerTabs, tab];
     this.activeViewerTabId = tab.id;
+    this.viewerMode = 'browser';
     this.viewerLauncherOpen = false;
     this.viewerOpen = true;
   }
@@ -4295,6 +4390,7 @@ export class AppStore {
     );
     if (existing) {
       this.activeViewerTabId = existing.id;
+      this.viewerMode = 'browser';
       this.viewerLauncherOpen = false;
       this.viewerOpen = true;
       return;
@@ -4307,6 +4403,7 @@ export class AppStore {
     };
     this.viewerTabs = [...this.viewerTabs, tab];
     this.activeViewerTabId = tab.id;
+    this.viewerMode = 'browser';
     this.viewerLauncherOpen = false;
     this.viewerOpen = true;
   }
@@ -4384,8 +4481,10 @@ export class AppStore {
   }
 
   selectViewerTab(tabId: string) {
-    if (this.viewerTabs.some((t) => t.id === tabId)) {
+    const found = this.viewerTabs.find((t) => t.id === tabId);
+    if (found) {
       this.activeViewerTabId = tabId;
+      this.viewerMode = found.type === 'file' ? 'files' : 'browser';
       this.viewerLauncherOpen = false;
       this.viewerOpen = true;
     }
@@ -4394,15 +4493,23 @@ export class AppStore {
   closeViewerTab(tabId: string) {
     const idx = this.viewerTabs.findIndex((t) => t.id === tabId);
     if (idx < 0) return;
+    const closedTab = this.viewerTabs[idx];
     const nextTabs = this.viewerTabs.filter((t) => t.id !== tabId);
     this.viewerTabs = nextTabs;
     if (this.activeViewerTabId === tabId) {
-      if (nextTabs.length === 0) {
+      const sameModeTabs =
+        closedTab.type === 'file'
+          ? nextTabs.filter((t) => t.type === 'file')
+          : nextTabs.filter((t) => t.type !== 'file');
+      if (sameModeTabs.length > 0) {
+        this.activeViewerTabId = sameModeTabs[sameModeTabs.length - 1].id;
+      } else if (nextTabs.length === 0) {
         this.activeViewerTabId = null;
-        this.viewerLauncherOpen = true;
+        if (this.viewerMode === 'browser') {
+          this.viewerLauncherOpen = true;
+        }
       } else {
-        const nextIdx = Math.min(idx, nextTabs.length - 1);
-        this.activeViewerTabId = nextTabs[nextIdx].id;
+        this.activeViewerTabId = null;
       }
     }
   }
@@ -4411,14 +4518,17 @@ export class AppStore {
     this.viewerTabs = this.viewerTabs.map((t) => (t.id === tabId ? { ...t, ...patch } : t));
   }
 
-  toggleViewer() {
-    if (this.viewerOpen) {
+  toggleViewer(preferredMode?: 'browser' | 'files') {
+    if (this.viewerOpen && (!preferredMode || this.viewerMode === preferredMode)) {
       this.viewerOpen = false;
     } else {
-      if (this.viewerTabs.length === 0) {
+      if (preferredMode) {
+        this.setViewerMode(preferredMode);
+      } else if (this.viewerTabs.length === 0 && this.viewerMode === 'browser') {
         this.viewerLauncherOpen = true;
-      } else if (!this.activeViewerTabId) {
+      } else if (!this.activeViewerTabId && this.viewerTabs.length > 0) {
         this.activeViewerTabId = this.viewerTabs[0].id;
+        this.viewerMode = this.viewerTabs[0].type === 'file' ? 'files' : 'browser';
       }
       this.viewerOpen = true;
     }

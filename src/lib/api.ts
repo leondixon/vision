@@ -23,6 +23,11 @@ import type {
   IntegrationsModelsResponse,
   IntegrationsStatusResponse,
   LibraryResponse,
+  LspDefinitionResponse,
+  LspDiagnosticsResponse,
+  LspHoverResponse,
+  LspStatusResponse,
+  LspSymbolsResponse,
   MacAppStatus,
   MacQueryResponse,
   Message,
@@ -46,6 +51,7 @@ import type {
   UpdateLessonReq,
   UpdatesResponse,
   VaultEntry,
+  WorkspaceFileContentResponse,
   WorkspaceFilesResponse
 } from './types';
 
@@ -660,6 +666,50 @@ export const api = {
       q ? `/api/workspace/files?${q}` : '/api/workspace/files'
     );
   },
+  readWorkspaceFile: (params: {
+    path: string;
+    scope_type?: string;
+    scope_id?: string | null;
+    root?: string | null;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set('path', params.path);
+    if (params.scope_type) qs.set('scope_type', params.scope_type);
+    if (params.scope_id) qs.set('scope_id', params.scope_id);
+    if (params.root) qs.set('root', params.root);
+    return jsonFetch<WorkspaceFileContentResponse>(`/api/workspace/file?${qs.toString()}`);
+  },
+  getLspStatus: (params: { path: string; root?: string | null }) => {
+    const qs = new URLSearchParams();
+    qs.set('path', params.path);
+    if (params.root) qs.set('root', params.root);
+    return jsonFetch<LspStatusResponse>(`/api/lsp/status?${qs.toString()}`);
+  },
+  getLspSymbols: (body: { path: string; root?: string | null }) =>
+    jsonFetch<LspSymbolsResponse>('/api/lsp/symbols', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  getLspHover: (body: { path: string; line: number; character: number; root?: string | null }) =>
+    jsonFetch<LspHoverResponse>('/api/lsp/hover', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  getLspDefinition: (body: {
+    path: string;
+    line: number;
+    character: number;
+    root?: string | null;
+  }) =>
+    jsonFetch<LspDefinitionResponse>('/api/lsp/definition', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+  getLspDiagnostics: (body: { path: string; root?: string | null }) =>
+    jsonFetch<LspDiagnosticsResponse>('/api/lsp/diagnostics', {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
   async fetchAttachmentText(url: string): Promise<string> {
     const full =
       url.startsWith('http://') || url.startsWith('https://') ? url : `${baseUrl}${url}`;

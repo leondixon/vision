@@ -13,7 +13,111 @@ export interface RenderMarkdownOptions {
 export interface MarkdownClickHandlers {
   onCopyCode?: (code: string) => void;
   onOpenUrl?: (url: string, external: boolean) => void;
+  onOpenFile?: (path: string, lineStart?: number, lineEnd?: number) => void;
   onAnchor?: (id: string) => void;
+}
+
+export interface ParsedFileLink {
+  href: string;
+  filePath: string;
+  lineStart?: number;
+  lineEnd?: number;
+  basename: string;
+  title: string;
+}
+
+export function parseFileLinkHref(rawHref: string): ParsedFileLink | null {
+  const cleanHref = unescapeBasicEntities(rawHref).trim();
+  if (!/^file:\/\//i.test(cleanHref)) return null;
+
+  const hashIdx = cleanHref.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? cleanHref.slice(0, hashIdx) : cleanHref;
+  const fragment = hashIdx >= 0 ? cleanHref.slice(hashIdx + 1) : '';
+
+  const queryIdx = beforeHash.indexOf('?');
+  const withoutQuery = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash;
+
+  let pathPart = withoutQuery.replace(/^file:\/\//i, '');
+  if (/^localhost\//i.test(pathPart)) {
+    pathPart = pathPart.slice('localhost'.length);
+  }
+  if (!pathPart || !pathPart.startsWith('/')) return null;
+
+  let decodedPath = pathPart;
+  try {
+    decodedPath = decodeURIComponent(pathPart);
+  } catch {
+    decodedPath = pathPart;
+  }
+
+  let lineStart: number | undefined;
+  let lineEnd: number | undefined;
+  if (fragment) {
+    const lineMatch = fragment.match(/^L?(\d+)(?:-L?(\d+))?$/i);
+    if (lineMatch) {
+      const start = Number.parseInt(lineMatch[1], 10);
+      const end = lineMatch[2] ? Number.parseInt(lineMatch[2], 10) : undefined;
+      if (Number.isFinite(start) && start > 0) {
+        if (end !== undefined && Number.isFinite(end) && end > 0) {
+          lineStart = Math.min(start, end);
+          lineEnd = Math.max(start, end);
+        } else {
+          lineStart = start;
+        }
+      }
+    }
+  }
+
+  const segments = decodedPath.split(/[\\/]/).filter(Boolean);
+  const basename = segments[segments.length - 1] || decodedPath;
+  const title =
+    lineStart !== undefined && lineEnd !== undefined
+      ? `${decodedPath}:${lineStart}-${lineEnd}`
+      : lineStart !== undefined
+        ? `${decodedPath}:${lineStart}`
+        : decodedPath;
+
+  return {
+    href: cleanHref,
+    filePath: decodedPath,
+    lineStart,
+    lineEnd,
+    basename,
+    title
+  };
+}
+
+function formatFileLinkLabel(
+  rawLabel: string,
+  parsed: ParsedFileLink,
+  inlineCodeRaw?: string[]
+): string {
+  const inlineOnlyMatch = rawLabel.trim().match(/^@@INLINECODE_(\d+)@@$/);
+  const plainCandidate = inlineOnlyMatch
+    ? (inlineCodeRaw?.[Number(inlineOnlyMatch[1])] ?? '').trim()
+    : unescapeBasicEntities(rawLabel).trim();
+
+  if (
+    !plainCandidate ||
+    /^file:\/\//i.test(plainCandidate) ||
+    plainCandidate.startsWith('/') ||
+    plainCandidate.startsWith('~/') ||
+    /^[A-Za-z]:[\\/]/.test(plainCandidate)
+  ) {
+    return escapeHtml(parsed.basename);
+  }
+  return rawLabel;
+}
+
+function buildFileLinkHtml(
+  parsed: ParsedFileLink,
+  displayHtml: string
+): string {
+  const lineStartAttr =
+    parsed.lineStart !== undefined ? ` data-line-start="${parsed.lineStart}"` : '';
+  const lineEndAttr =
+    parsed.lineEnd !== undefined ? ` data-line-end="${parsed.lineEnd}"` : '';
+  return `<a href="${escapeAttr(parsed.href)}" class="md-file-link" data-md-file="true" data-file-path="${escapeAttr(parsed.filePath)}"${lineStartAttr}${lineEndAttr} title="${escapeAttr(parsed.title)}">${displayHtml}</a>`;
 }
 
 const MD_CACHE_MAX = 512;
@@ -138,7 +242,7 @@ function sanitizeImageSrc(raw: string, imageBaseUrl?: string): string | null {
   return null;
 }
 
-function formatInline(text: string, imageBaseUrl?: string): string {
+function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: string[]): string {
   let out = text;
   const linkPlaceholders: string[] = [];
 
@@ -153,20 +257,41 @@ function formatInline(text: string, imageBaseUrl?: string): string {
     return `@@MDLINK_${idx}@@`;
   });
 
-  // Markdown links: http(s):// or same-doc #anchor
+  // Markdown links: file://, http(s)://, or same-doc #anchor
   out = out.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+|#[A-Za-z0-9_-]+)\)/g,
-    (_m, label: string, href: string) => {
-      const idx = linkPlaceholders.length;
+    /\[([^\]]+)\]\(((?:https?|file):\/\/[^\s)]+|#[A-Za-z0-9_-]+)\)/gi,
+    (full, label: string, href: string) => {
       if (href.startsWith('#')) {
+        const idx = linkPlaceholders.length;
         linkPlaceholders.push(`<a href="${escapeAttr(href)}" data-md-anchor="true">${label}</a>`);
-      } else {
-        const cleanHref = unescapeBasicEntities(href);
-        linkPlaceholders.push(
-          `<a href="${escapeAttr(cleanHref)}" target="_blank" rel="noopener noreferrer" data-md-link="true">${label}</a>`
-        );
+        return `@@MDLINK_${idx}@@`;
       }
+      if (/^file:\/\//i.test(href)) {
+        const parsed = parseFileLinkHref(href);
+        if (!parsed) return full;
+        const idx = linkPlaceholders.length;
+        const displayHtml = formatFileLinkLabel(label, parsed, inlineCodeRaw);
+        linkPlaceholders.push(buildFileLinkHtml(parsed, displayHtml));
+        return `@@MDLINK_${idx}@@`;
+      }
+      const idx = linkPlaceholders.length;
+      const cleanHref = unescapeBasicEntities(href);
+      linkPlaceholders.push(
+        `<a href="${escapeAttr(cleanHref)}" target="_blank" rel="noopener noreferrer" data-md-link="true">${label}</a>`
+      );
       return `@@MDLINK_${idx}@@`;
+    }
+  );
+
+  // Bare file:/// URLs outside existing links
+  out = out.replace(
+    /(^|[\s(>])((?:file:\/\/\/)[^\s<>"'()]*[^\s<>"'().,;:!?])/gi,
+    (full, prefix: string, rawUrl: string) => {
+      const parsed = parseFileLinkHref(rawUrl);
+      if (!parsed) return full;
+      const idx = linkPlaceholders.length;
+      linkPlaceholders.push(buildFileLinkHtml(parsed, escapeHtml(parsed.basename)));
+      return `${prefix}@@MDLINK_${idx}@@`;
     }
   );
 
@@ -241,7 +366,8 @@ function getIndentWidth(ws: string): number {
 function renderListBlock(
   lines: string[],
   startIndex: number,
-  imageBaseUrl?: string
+  imageBaseUrl?: string,
+  inlineCodeRaw?: string[]
 ): { html: string; nextIndex: number } {
   interface ListFrame {
     indent: number;
@@ -266,9 +392,9 @@ function renderListBlock(
     const liHtml = taskMatch
       ? (() => {
           const checked = taskMatch[1].toLowerCase() === 'x';
-          return `<li class="task-list-item"><input type="checkbox" class="task-checkbox" disabled${checked ? ' checked' : ''}><span>${formatInline(taskMatch[2], imageBaseUrl)}</span>`;
+          return `<li class="task-list-item"><input type="checkbox" class="task-checkbox" disabled${checked ? ' checked' : ''}><span>${formatInline(taskMatch[2], imageBaseUrl, inlineCodeRaw)}</span>`;
         })()
-      : `<li>${formatInline(body, imageBaseUrl)}`;
+      : `<li>${formatInline(body, imageBaseUrl, inlineCodeRaw)}`;
 
     if (stack.length === 0) {
       const cls = taskMatch ? ' class="task-list"' : '';
@@ -365,7 +491,7 @@ function renderBlocks(
       );
       const id = slugifyHeading(plainHeading, usedHeadingIds);
       htmlParts.push(
-        `<h${level} id="${escapeAttr(id)}">${formatInline(rawContent, imageBaseUrl)}</h${level}>`
+        `<h${level} id="${escapeAttr(id)}">${formatInline(rawContent, imageBaseUrl, inlineCodeRaw)}</h${level}>`
       );
       i += 1;
       continue;
@@ -387,7 +513,7 @@ function renderBlocks(
         .map((cell, idx) => {
           const align = alignments[idx] || 'left';
           const style = align !== 'left' ? ` style="text-align:${align}"` : '';
-          return `<th${style}>${formatInline(cell, imageBaseUrl)}</th>`;
+          return `<th${style}>${formatInline(cell, imageBaseUrl, inlineCodeRaw)}</th>`;
         })
         .join('');
       const tbodyHtml = rows
@@ -396,7 +522,7 @@ function renderBlocks(
             .map((_, idx) => {
               const align = alignments[idx] || 'left';
               const style = align !== 'left' ? ` style="text-align:${align}"` : '';
-              return `<td${style}>${formatInline(row[idx] ?? '', imageBaseUrl)}</td>`;
+              return `<td${style}>${formatInline(row[idx] ?? '', imageBaseUrl, inlineCodeRaw)}</td>`;
             })
             .join('');
           return `<tr>${tds}</tr>`;
@@ -412,7 +538,7 @@ function renderBlocks(
       while (i < lines.length) {
         const m = lines[i].match(BLOCKQUOTE_RE);
         if (!m) break;
-        quoteLines.push(formatInline(m[1], imageBaseUrl));
+        quoteLines.push(formatInline(m[1], imageBaseUrl, inlineCodeRaw));
         i += 1;
       }
       htmlParts.push(`<blockquote>${quoteLines.join('<br>')}</blockquote>`);
@@ -421,7 +547,7 @@ function renderBlocks(
 
     // Lists (nested ul/ol + task lists)
     if (LIST_ITEM_RE.test(line)) {
-      const { html, nextIndex } = renderListBlock(lines, i, imageBaseUrl);
+      const { html, nextIndex } = renderListBlock(lines, i, imageBaseUrl, inlineCodeRaw);
       htmlParts.push(html);
       i = nextIndex;
       continue;
@@ -443,7 +569,7 @@ function renderBlocks(
       ) {
         break;
       }
-      paraLines.push(formatInline(cur, imageBaseUrl));
+      paraLines.push(formatInline(cur, imageBaseUrl, inlineCodeRaw));
       i += 1;
     }
     if (paraLines.length > 0) {
@@ -563,6 +689,23 @@ export function handleMarkdownClickEvent(
   if (copyBtn) {
     e.stopPropagation();
     handlers.onCopyCode?.(copyBtn.dataset.code ?? '');
+    return true;
+  }
+
+  const fileLink = target.closest<HTMLAnchorElement>('a[data-md-file="true"]');
+  if (fileLink) {
+    e.preventDefault();
+    e.stopPropagation();
+    const filePath = fileLink.dataset.filePath || '';
+    const rawStart = fileLink.dataset.lineStart;
+    const rawEnd = fileLink.dataset.lineEnd;
+    const parsedStart = rawStart ? Number.parseInt(rawStart, 10) : NaN;
+    const parsedEnd = rawEnd ? Number.parseInt(rawEnd, 10) : NaN;
+    const lineStart = Number.isFinite(parsedStart) && parsedStart > 0 ? parsedStart : undefined;
+    const lineEnd = Number.isFinite(parsedEnd) && parsedEnd > 0 ? parsedEnd : undefined;
+    if (filePath) {
+      handlers.onOpenFile?.(filePath, lineStart, lineEnd);
+    }
     return true;
   }
 

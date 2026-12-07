@@ -24,6 +24,9 @@
   function handleMdClick(e: MouseEvent) {
     handleMarkdownClickEvent(e, {
       onCopyCode: (code) => store.copyText(code, 'Code copied'),
+      onOpenFile: (path, lineStart, lineEnd) => {
+        store.openFileInViewer(path, { lineStart, lineEnd });
+      },
       onOpenUrl: (href, openExternal) => {
         if (openExternal) void store.openExternalUrl(href);
         else store.openUrlInViewer(href);
