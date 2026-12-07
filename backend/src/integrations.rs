@@ -87,7 +87,8 @@ async fn run_version_check(bin: &Path) -> Result<String, String> {
     }
 }
 
-const STREAM_TIMEOUT_SECS: u64 = 180;
+const ACP_IDLE_TIMEOUT_SECS: u64 = 300;
+const ACP_MAX_TURN_SECS: u64 = 1800;
 
 fn validate_explicit_working_dir(working_dir: Option<&str>) -> Result<(), String> {
     if let Some(d) = working_dir {
@@ -1021,7 +1022,9 @@ async fn run_acp_turn(
     let mut emitted_any_chunk = false;
     let mut in_thinking_block = false;
     let mut seen_tool_calls: HashSet<String> = HashSet::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(STREAM_TIMEOUT_SECS);
+    let max_deadline = tokio::time::Instant::now() + Duration::from_secs(ACP_MAX_TURN_SECS);
+    let mut idle_deadline =
+        tokio::time::Instant::now() + Duration::from_secs(ACP_IDLE_TIMEOUT_SECS);
 
     loop {
         let line_opt = tokio::select! {
@@ -1038,10 +1041,17 @@ async fn run_acp_turn(
                     }
                 }
             }
-            _ = tokio::time::sleep_until(deadline) => {
+            _ = tokio::time::sleep_until(idle_deadline) => {
                 timed_out = true;
                 prompt_err = Some(format!(
-                    "Timed out waiting for Antigravity ACP response ({STREAM_TIMEOUT_SECS}s)"
+                    "Timed out waiting for Antigravity ACP activity (idle {ACP_IDLE_TIMEOUT_SECS}s)"
+                ));
+                break;
+            }
+            _ = tokio::time::sleep_until(max_deadline) => {
+                timed_out = true;
+                prompt_err = Some(format!(
+                    "Antigravity ACP turn exceeded max duration ({ACP_MAX_TURN_SECS}s)"
                 ));
                 break;
             }
@@ -1054,6 +1064,7 @@ async fn run_acp_turn(
         if trimmed.is_empty() {
             continue;
         }
+        idle_deadline = tokio::time::Instant::now() + Duration::from_secs(ACP_IDLE_TIMEOUT_SECS);
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
