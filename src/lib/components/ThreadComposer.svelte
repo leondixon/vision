@@ -2,7 +2,7 @@
   import { onDestroy, untrack } from 'svelte';
   import { Paperclip, Mic, ArrowUp, Square, X, FileText, AtSign } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
-  import { store } from '../stores/app.svelte';
+  import { appendQuoteToDraft, store } from '../stores/app.svelte';
   import { getEffectiveSwatch } from '../colors';
   import { resolveAttachmentUrl } from '../api';
   import type { Thread } from '../types';
@@ -78,6 +78,9 @@
   );
   const hasContent = $derived(text.trim().length > 0 || pendingAttachments.length > 0);
   const draftPrefix = $derived(isDecision ? 'decision' : isSide ? 'side-thread' : 'thread');
+  const quoteTarget = $derived<'thread' | 'side' | 'decision'>(
+    isDecision ? 'decision' : isSide ? 'side' : 'thread'
+  );
 
   // Restore per-thread draft when active thread changes
   $effect(() => {
@@ -89,6 +92,21 @@
       mentionStart = -1;
       requestAnimationFrame(autoResize);
     }
+  });
+
+  // Insert quoted selection into this thread/side/decision composer
+  $effect(() => {
+    const q = store.pendingChatQuote;
+    if (!q || q.target !== quoteTarget) return;
+    const next = appendQuoteToDraft(untrack(() => text), q.text);
+    text = next;
+    persistDraft(next);
+    store.consumePendingChatQuote(q.id);
+    requestAnimationFrame(() => {
+      autoResize();
+      textareaEl?.focus();
+      textareaEl?.setSelectionRange(next.length, next.length);
+    });
   });
 
   function persistDraft(nextText: string) {
@@ -459,7 +477,7 @@
   }
 </script>
 
-<div class="thread-composer-outer" class:side-mode={isCompactPane}>
+<div class="thread-composer-outer" class:side-mode={isCompactPane} data-no-selection-comment>
   <div class="thread-composer-inner">
   {#if mentionQuery !== null && filteredCandidates.length > 0}
     <div class="mention-popover" role="listbox">

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
   import { Plus, Paperclip, Disc, Mic, ArrowUp, Square, X, FileText } from 'lucide-svelte';
-  import { store } from '../stores/app.svelte';
+  import { appendQuoteToDraft, store } from '../stores/app.svelte';
   import { getEffectiveSwatch } from '../colors';
   import { resolveAttachmentUrl } from '../api';
 
@@ -33,6 +33,21 @@
       text = key ? untrack(() => store.getDraft(key)) : '';
       requestAnimationFrame(autoResize);
     }
+  });
+
+  // Insert quoted selection into the bot chat composer
+  $effect(() => {
+    const q = store.pendingChatQuote;
+    if (!q || q.target !== 'bot') return;
+    const next = appendQuoteToDraft(untrack(() => text), q.text);
+    text = next;
+    persistDraft(next);
+    store.consumePendingChatQuote(q.id);
+    requestAnimationFrame(() => {
+      autoResize();
+      textareaEl?.focus();
+      textareaEl?.setSelectionRange(next.length, next.length);
+    });
   });
 
   function persistDraft(nextText: string) {

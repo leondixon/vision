@@ -215,11 +215,14 @@
   </button>
 
   {#if expanded}
-    <div class="sdc-body selectable" bind:this={bodyEl}>
+    <div class="sdc-body selectable" data-selection-bar-owner bind:this={bodyEl}>
       <SelectionCommentBar
         container={bodyEl}
-        disabled={!onProposeRefinement}
-        onCommentSelection={handleSelectionComment}
+        label="Quote in chat"
+        icon="quote"
+        onCommentSelection={(text) => store.quoteIntoChat('thread', text)}
+        secondaryLabel={onProposeRefinement ? 'Propose change' : undefined}
+        onSecondaryAction={onProposeRefinement ? handleSelectionComment : undefined}
       />
 
       <div class="sdc-list">

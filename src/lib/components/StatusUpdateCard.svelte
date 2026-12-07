@@ -63,7 +63,7 @@
     </span>
     <span class="actor-name">{senderName}</span>
     {#if cleanSummary}
-      <span class="status-summary" title={cleanSummary}>{cleanSummary}</span>
+      <span class="status-summary selectable" title={cleanSummary}>{cleanSummary}</span>
     {/if}
   </span>
 
@@ -80,14 +80,28 @@
 {/snippet}
 
 {#if onOpenCard}
-  <button
-    type="button"
+  <div
+    role="button"
+    tabindex="0"
     class="status-card is-clickable"
     aria-label={ariaLabel}
-    onclick={() => onOpenCard?.()}
+    onclick={(e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, a')) return;
+      if (typeof window !== 'undefined' && window.getSelection()?.toString().trim()) return;
+      onOpenCard?.();
+    }}
+    onkeydown={(e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, a')) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        onOpenCard?.();
+      }
+    }}
   >
     {@render cardInner()}
-  </button>
+  </div>
 {:else}
   <div class="status-card" role="status">
     {@render cardInner()}

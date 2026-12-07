@@ -187,13 +187,17 @@
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       class="spec-body md-content selectable"
+      data-selection-bar-owner
       bind:this={specBodyEl}
       onclick={handleMdClick}
     >
       <SelectionCommentBar
         container={specBodyEl}
-        disabled={!canReview || !onRequestChanges}
-        onCommentSelection={handleSelectionComment}
+        label="Quote in chat"
+        icon="quote"
+        onCommentSelection={(text) => store.quoteIntoChat('thread', text)}
+        secondaryLabel={canReview && onRequestChanges ? 'Request change' : undefined}
+        onSecondaryAction={canReview && onRequestChanges ? handleSelectionComment : undefined}
       />
       {@html renderThreadMarkdown(effectiveMarkdown, knownBotNames)}
     </div>

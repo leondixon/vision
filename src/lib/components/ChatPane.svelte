@@ -21,6 +21,7 @@
   import MessageBubble from './MessageBubble.svelte';
   import Composer from './Composer.svelte';
   import SharePopover from './SharePopover.svelte';
+  import SelectionCommentBar from './SelectionCommentBar.svelte';
   import { store } from '../stores/app.svelte';
   import { getEffectiveSwatch } from '../colors';
   import {
@@ -31,12 +32,19 @@
   } from '../markdown';
 
   let scrollEl: HTMLDivElement | undefined = $state();
+  let messagesInnerEl: HTMLDivElement | undefined = $state();
   let shareOpen = $state(false);
   let headerMenuOpen = $state(false);
   let confirmClear = $state(false);
   let dragOver = $state(false);
   let isNearBottom = $state(true);
   let lastBotId: string | null = null;
+
+  function handleSelectionQuote(selectedText: string, anchorEl: HTMLElement | null) {
+    const msgId = anchorEl?.closest<HTMLElement>('[data-msg-id]')?.dataset.msgId;
+    const replyMessage = msgId ? (store.messages.find((m) => m.id === msgId) ?? null) : null;
+    store.quoteIntoChat('bot', selectedText, { replyMessage });
+  }
 
   const bot = $derived(store.activeBot);
   const isChief = $derived(bot?.role === 'chief_of_staff');
@@ -372,7 +380,13 @@
       bind:this={scrollEl}
       onscroll={handleScroll}
     >
-      <div class="messages-inner">
+      <div class="messages-inner" bind:this={messagesInnerEl}>
+        <SelectionCommentBar
+          container={messagesInnerEl}
+          label="Quote in chat"
+          icon="quote"
+          onCommentSelection={handleSelectionQuote}
+        />
         {#if store.messages.length === 0 && isOnboarding}
           <div class="time-sep">{formatMessageTimestamp(new Date().toISOString())}</div>
         {/if}

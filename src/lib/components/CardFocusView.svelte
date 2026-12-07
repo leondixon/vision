@@ -12,7 +12,8 @@
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import TypingDots from './TypingDots.svelte';
-  import { store } from '../stores/app.svelte';
+  import SelectionCommentBar from './SelectionCommentBar.svelte';
+  import { appendQuoteToDraft, store } from '../stores/app.svelte';
   import { getEffectiveSwatch } from '../colors';
   import {
     formatClockTime,
@@ -423,6 +424,20 @@
     }
   });
 
+  $effect(() => {
+    const q = store.pendingChatQuote;
+    if (!q || q.target !== 'card-focus') return;
+    const next = appendQuoteToDraft(untrack(() => replyDraft), q.text);
+    replyDraft = next;
+    if (draftKey) store.setDraft(draftKey, next);
+    store.consumePendingChatQuote(q.id);
+    requestAnimationFrame(() => {
+      autoResizeReply();
+      replyTextareaEl?.focus();
+      replyTextareaEl?.setSelectionRange(next.length, next.length);
+    });
+  });
+
   let scrollRaf: number | null = null;
   onDestroy(() => {
     if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
@@ -566,6 +581,12 @@
   </header>
 
   <div class="cf-scroll" bind:this={scrollEl}>
+    <SelectionCommentBar
+      container={scrollEl}
+      label="Quote in chat"
+      icon="quote"
+      onCommentSelection={(text) => store.quoteIntoChat('card-focus', text)}
+    />
     <div class="cf-wrap">
       <div class="focus-card">
         <div class="big-card-head">
@@ -605,7 +626,7 @@
         </div>
 
         {#if cardTitle}
-          <h2 class="focus-title">{cardTitle}</h2>
+          <h2 class="focus-title selectable">{cardTitle}</h2>
         {/if}
 
         {#if cardBody}
@@ -618,7 +639,7 @@
 
         {#if cardResolved}
           <div class="resolved-action-banner">
-            <div class="dec-resolved-line">
+            <div class="dec-resolved-line selectable">
               <Check size={14} class="status-check" />
               <span>Decision: <strong>{cardResolution || 'Resolved'}</strong></span>
             </div>

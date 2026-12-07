@@ -93,10 +93,10 @@
     {/if}
   </div>
 
-  <div class="rc-title">{decision.title}</div>
+  <div class="rc-title selectable">{decision.title}</div>
 
   {#if decision.proposed_change || decision.summary}
-    <p class="rc-delta">{decision.proposed_change || decision.summary}</p>
+    <p class="rc-delta selectable">{decision.proposed_change || decision.summary}</p>
   {/if}
 
   <form class="rc-actions" onsubmit={submitApply}>

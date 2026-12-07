@@ -79,7 +79,7 @@
         <span class="doc-icon" aria-hidden="true">
           <FileText size={15} />
         </span>
-        <span class="card-title">{summaryData.title}</span>
+        <span class="card-title selectable">{summaryData.title}</span>
       </div>
 
       <div class="header-badges">
@@ -100,10 +100,10 @@
     </div>
 
     <div class="card-body">
-      <p class="summary-text">{summaryData.summary}</p>
+      <p class="summary-text selectable">{summaryData.summary}</p>
 
       {#if summaryData.bullets.length > 0}
-        <ul class="bullet-list">
+        <ul class="bullet-list selectable">
           {#each summaryData.bullets as bullet}
             <li>{bullet}</li>
           {/each}

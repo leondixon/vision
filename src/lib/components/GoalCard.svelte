@@ -277,11 +277,14 @@
   </div>
 
   {#if isExpanded}
-    <div class="goal-body selectable" bind:this={bodyEl}>
+    <div class="goal-body selectable" data-selection-bar-owner bind:this={bodyEl}>
       <SelectionCommentBar
         container={bodyEl}
-        disabled={!onRefineGoal}
-        onCommentSelection={handleSelectionComment}
+        label="Quote in chat"
+        icon="quote"
+        onCommentSelection={(text) => store.quoteIntoChat('thread', text)}
+        secondaryLabel={onRefineGoal ? 'Refine goal' : undefined}
+        onSecondaryAction={onRefineGoal ? handleSelectionComment : undefined}
       />
 
       <div class="goal-title selectable">{workflow.goal}</div>

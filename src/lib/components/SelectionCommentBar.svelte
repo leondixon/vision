@@ -1,20 +1,30 @@
 <script lang="ts">
-  import { MessageSquarePlus } from 'lucide-svelte';
+  import { MessageSquarePlus, Quote } from 'lucide-svelte';
 
   interface Props {
     container: HTMLElement | null | undefined;
     matchSelector?: string;
+    ignoreSelector?: string;
     minLength?: number;
     disabled?: boolean;
+    label?: string;
+    icon?: 'quote' | 'comment';
+    secondaryLabel?: string;
     onCommentSelection: (selectedText: string, anchorEl: HTMLElement | null) => void;
+    onSecondaryAction?: (selectedText: string, anchorEl: HTMLElement | null) => void;
   }
 
   let {
     container,
     matchSelector = '',
+    ignoreSelector = '',
     minLength = 3,
     disabled = false,
-    onCommentSelection
+    label = 'Quote in chat',
+    icon = 'quote',
+    secondaryLabel,
+    onCommentSelection,
+    onSecondaryAction
   }: Props = $props();
 
   let visible = $state(false);
@@ -25,7 +35,7 @@
     left: 0,
     placeBelow: false
   });
-  let pillEl: HTMLButtonElement | undefined = $state();
+  let pillEl: HTMLElement | undefined = $state();
 
   function nodeToElement(node: Node | null): HTMLElement | null {
     if (!node) return null;
@@ -37,9 +47,15 @@
   function isInsideIgnoredControl(node: Node | null): boolean {
     const el = nodeToElement(node);
     if (!el) return false;
-    return Boolean(
+    if (
       el.closest('input, textarea, select, [contenteditable="true"], [data-no-selection-comment]')
-    );
+    ) {
+      return true;
+    }
+    if (ignoreSelector && el.closest(ignoreSelector)) {
+      return true;
+    }
+    return false;
   }
 
   function dismiss() {
@@ -60,8 +76,18 @@
       return;
     }
 
-    const cleaned = sel.toString().replace(/\s+/g, ' ').trim();
-    if (cleaned.length < minLength) {
+    const cleaned = sel
+      .toString()
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+      .filter(
+        (line, idx, arr) =>
+          line.length > 0 || (idx > 0 && idx < arr.length - 1 && arr[idx - 1].length > 0)
+      )
+      .join('\n')
+      .trim();
+    if (cleaned.replace(/\s+/g, '').length < minLength) {
       if (visible) dismiss();
       return;
     }
@@ -86,7 +112,7 @@
       return;
     }
 
-    let matched: HTMLElement = container;
+    let matched: HTMLElement = startEl;
     if (matchSelector) {
       const startMatch = startEl.closest<HTMLElement>(matchSelector);
       const endMatch = endEl.closest<HTMLElement>(matchSelector);
@@ -121,7 +147,7 @@
     const top = placeBelow
       ? Math.min(window.innerHeight - 40, rect.bottom + 8)
       : Math.max(12, rect.top - 8);
-    const halfPill = 72;
+    const halfPill = secondaryLabel && onSecondaryAction ? 125 : 78;
     const left = Math.max(
       halfPill,
       Math.min(window.innerWidth - halfPill, rect.left + rect.width / 2)
@@ -133,7 +159,7 @@
     visible = true;
   }
 
-  function triggerComment() {
+  function triggerPrimary() {
     const text = selectedText;
     const target = anchorEl;
     if (!text) return;
@@ -142,6 +168,17 @@
       window.getSelection()?.removeAllRanges();
     }
     onCommentSelection(text, target);
+  }
+
+  function triggerSecondary() {
+    const text = selectedText;
+    const target = anchorEl;
+    if (!text || !onSecondaryAction) return;
+    dismiss();
+    if (typeof window !== 'undefined') {
+      window.getSelection()?.removeAllRanges();
+    }
+    onSecondaryAction(text, target);
   }
 
   $effect(() => {
@@ -271,19 +308,42 @@
 </script>
 
 {#if visible}
-  <button
+  <div
     bind:this={pillEl}
-    type="button"
+    role="toolbar"
+    aria-label="Text selection actions"
     class="selection-comment-pill"
     class:is-below={pos.placeBelow}
     style={`top: ${pos.top}px; left: ${pos.left}px;`}
-    aria-label="Add comment on highlighted text"
-    onmousedown={(e) => e.preventDefault()}
-    onclick={triggerComment}
   >
-    <MessageSquarePlus size={13} aria-hidden="true" />
-    <span>Add comment</span>
-  </button>
+    <button
+      type="button"
+      class="scp-btn"
+      aria-label={label}
+      onmousedown={(e) => e.preventDefault()}
+      onclick={triggerPrimary}
+    >
+      {#if icon === 'quote'}
+        <Quote size={12.5} aria-hidden="true" />
+      {:else}
+        <MessageSquarePlus size={13} aria-hidden="true" />
+      {/if}
+      <span>{label}</span>
+    </button>
+    {#if secondaryLabel && onSecondaryAction}
+      <span class="scp-div" aria-hidden="true"></span>
+      <button
+        type="button"
+        class="scp-btn is-secondary"
+        aria-label={secondaryLabel}
+        onmousedown={(e) => e.preventDefault()}
+        onclick={triggerSecondary}
+      >
+        <MessageSquarePlus size={12.5} aria-hidden="true" />
+        <span>{secondaryLabel}</span>
+      </button>
+    {/if}
+  </div>
 {/if}
 
 <style>
@@ -293,22 +353,13 @@
     transform: translate(-50%, -100%);
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    height: 30px;
-    padding: 0 11px;
+    padding: 2px;
     border-radius: 999px;
     border: 1px solid var(--border-medium);
     background: var(--bg-elevated);
-    color: var(--text-strong);
-    font-size: 12px;
-    font-weight: 500;
-    line-height: 1;
-    white-space: nowrap;
-    cursor: pointer;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
-    transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
     animation: selection-pill-in 0.12s ease-out;
   }
 
@@ -316,14 +367,43 @@
     transform: translate(-50%, 0);
   }
 
-  .selection-comment-pill:hover {
-    background: var(--bg-surface-hover);
-    border-color: var(--text-muted);
+  .scp-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: none;
+    background: transparent;
+    color: var(--text-strong);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease;
   }
 
-  .selection-comment-pill:focus-visible {
+  .scp-btn.is-secondary {
+    color: var(--text-secondary);
+  }
+
+  .scp-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .scp-btn:focus-visible {
     outline: 2px solid var(--accent-color);
-    outline-offset: 2px;
+    outline-offset: 1px;
+  }
+
+  .scp-div {
+    width: 1px;
+    height: 14px;
+    background: var(--border-subtle);
+    flex-shrink: 0;
   }
 
   :global(:root[data-theme="light"]) .selection-comment-pill {

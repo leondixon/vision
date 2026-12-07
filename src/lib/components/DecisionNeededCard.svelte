@@ -100,12 +100,12 @@
     {/if}
   </div>
 
-  <div class="decision-title">{title}</div>
+  <div class="decision-title selectable">{title}</div>
 
   {#if isResolved && resolution}
-    <p class="decision-resolution">{resolution}</p>
+    <p class="decision-resolution selectable">{resolution}</p>
   {:else if summary}
-    <p class="decision-summary">{summary}</p>
+    <p class="decision-summary selectable">{summary}</p>
   {/if}
 
   {#if onOpenCard}
@@ -201,14 +201,28 @@
 {/snippet}
 
 {#if onOpenCard}
-  <button
-    type="button"
+  <div
+    role="button"
+    tabindex="0"
     class="decision-card is-clickable"
     class:is-resolved={isResolved}
-    onclick={() => onOpenCard?.()}
+    onclick={(e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, a, input, textarea')) return;
+      if (typeof window !== 'undefined' && window.getSelection()?.toString().trim()) return;
+      onOpenCard?.();
+    }}
+    onkeydown={(e) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('button, a, input, textarea')) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        onOpenCard?.();
+      }
+    }}
   >
     {@render decisionCardContent()}
-  </button>
+  </div>
 {:else}
   <div class="decision-card" class:is-resolved={isResolved}>
     {@render decisionCardContent()}

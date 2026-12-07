@@ -32,6 +32,7 @@
   import DecisionNeededCard from './DecisionNeededCard.svelte';
   import ThreadSummaryCard from './ThreadSummaryCard.svelte';
   import ArtifactCard from './ArtifactCard.svelte';
+  import SelectionCommentBar from './SelectionCommentBar.svelte';
   import { store } from '../stores/app.svelte';
   import { resolveAttachmentUrl } from '../api';
   import {
@@ -44,6 +45,7 @@
   import { formatModelBadge, type ModelBadge } from '../models';
   import type { ThreadMessage } from '../types';
 
+  let paneEl: HTMLElement | undefined = $state();
   let scrollEl: HTMLDivElement | undefined = $state();
   let switcherOpen = $state(false);
   let creatingNew = $state(false);
@@ -147,6 +149,14 @@
       }
     }
   });
+
+  function handleSideSelectionQuote(selectedText: string, anchorEl: HTMLElement | null) {
+    const msgId = anchorEl?.closest<HTMLElement>('[data-msg-id]')?.dataset.msgId;
+    const msg = msgId ? (activeMsgById.get(msgId) ?? null) : null;
+    store.quoteIntoChat(isDecisionMode ? 'decision' : 'side', selectedText, {
+      replyThreadMessage: msg
+    });
+  }
 
   function handleScroll() {
     if (!scrollEl) return;
@@ -393,6 +403,7 @@
 
 {#if activePaneThread}
   <aside
+    bind:this={paneEl}
     class="side-pane"
     role="region"
     aria-label={isDecisionMode ? 'Decision Sub-Chat' : 'Side Thread'}
@@ -400,6 +411,12 @@
     ondragleave={handleDragLeave}
     ondrop={handleDrop}
   >
+    <SelectionCommentBar
+      container={paneEl}
+      label="Quote in chat"
+      icon="quote"
+      onCommentSelection={handleSideSelectionQuote}
+    />
     {#if dragOver}
       <div class="drop-overlay">
         <div class="drop-box">
@@ -442,14 +459,14 @@
               <span class="decision-open-dot"></span>
             {/if}
           </span>
-          <h3 class="decision-heading">{activeDecision.title}</h3>
+          <h3 class="decision-heading selectable">{activeDecision.title}</h3>
           <span class="decision-state-label">
             {isDecResolved ? 'Resolved' : 'Open'}
           </span>
         </div>
 
         {#if activeDecision.summary}
-          <p class="decision-summary-line">{activeDecision.summary}</p>
+          <p class="decision-summary-line selectable">{activeDecision.summary}</p>
         {/if}
 
         {#if isDecResolved}
@@ -458,7 +475,7 @@
               <div class="resolution-banner-head">
                 <span>Resolution</span>
               </div>
-              <p class="resolution-banner-text">
+              <p class="resolution-banner-text selectable">
                 {activeDecision.resolution || 'Marked as resolved.'}
               </p>
             </div>

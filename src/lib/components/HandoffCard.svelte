@@ -97,7 +97,7 @@
     </span>
 
     {#if displaySummary}
-      <span class="handoff-summary" title={displaySummary}>{displaySummary}</span>
+      <span class="handoff-summary selectable" title={displaySummary}>{displaySummary}</span>
     {/if}
   </div>
 

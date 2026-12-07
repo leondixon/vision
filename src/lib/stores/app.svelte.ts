@@ -54,6 +54,32 @@ export interface ThreadThinkingBot {
   bot_provider: string | null;
 }
 
+export interface PendingChatQuote {
+  id: number;
+  target: 'bot' | 'thread' | 'side' | 'decision' | 'card-focus';
+  text: string;
+  replyMessage?: Message | null;
+  replyThreadMessage?: ThreadMessage | null;
+}
+
+export function appendQuoteToDraft(currentDraft: string, quoteText: string): string {
+  const normalized = quoteText.replace(/\r\n/g, '\n').trim();
+  if (!normalized) return currentDraft;
+  const quotedBlock = normalized
+    .split('\n')
+    .map((line) => (line.trim() ? `> ${line}` : '>'))
+    .join('\n');
+  if (!currentDraft.trim()) {
+    return `${quotedBlock}\n\n`;
+  }
+  const sep = currentDraft.endsWith('\n\n')
+    ? ''
+    : currentDraft.endsWith('\n')
+      ? '\n'
+      : '\n\n';
+  return `${currentDraft}${sep}${quotedBlock}\n\n`;
+}
+
 export type WorkspaceViewKind = 'bot' | 'thread' | 'action_cards' | 'all_agents' | 'new_thread';
 type PersistentWorkspaceViewKind = Exclude<WorkspaceViewKind, 'new_thread'>;
 
@@ -195,6 +221,8 @@ export class AppStore {
   threadReplyTo = $state<ThreadMessage | null>(null);
   threadPendingAttachments = $state<Attachment[]>([]);
   summarizingThread = $state(false);
+  pendingChatQuote = $state<PendingChatQuote | null>(null);
+  private nextQuoteSeq = 1;
 
   settings = $state<AppSettings>({
     user_name: 'Local User',
@@ -4398,6 +4426,43 @@ export class AppStore {
 
   closeViewer() {
     this.viewerOpen = false;
+  }
+
+  quoteIntoChat(
+    target: PendingChatQuote['target'],
+    rawText: string,
+    opts?: {
+      replyMessage?: Message | null;
+      replyThreadMessage?: ThreadMessage | null;
+    }
+  ) {
+    const cleaned = rawText.replace(/\r\n/g, '\n').trim();
+    if (!cleaned) return;
+    if (opts?.replyMessage) {
+      this.replyTo = opts.replyMessage;
+    }
+    if (opts?.replyThreadMessage) {
+      if (target === 'decision') {
+        this.decisionReplyTo = opts.replyThreadMessage;
+      } else if (target === 'side') {
+        this.sideThreadReplyTo = opts.replyThreadMessage;
+      } else if (target === 'thread') {
+        this.threadReplyTo = opts.replyThreadMessage;
+      }
+    }
+    this.pendingChatQuote = {
+      id: this.nextQuoteSeq++,
+      target,
+      text: cleaned,
+      replyMessage: opts?.replyMessage ?? null,
+      replyThreadMessage: opts?.replyThreadMessage ?? null
+    };
+  }
+
+  consumePendingChatQuote(id: number) {
+    if (this.pendingChatQuote?.id === id) {
+      this.pendingChatQuote = null;
+    }
   }
 }
 
