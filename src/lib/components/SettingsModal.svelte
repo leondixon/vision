@@ -33,6 +33,7 @@
   import {
     buildAntigravityQuickModelOptions,
     formatModelBadge,
+    getBotClaudeModel,
     groupAntigravityModels
   } from '../models';
   import { store } from '../stores/app.svelte';
@@ -565,11 +566,17 @@
   );
 
   function currentBotModelKey(bot: Bot): string {
+    if (bot.provider === 'claude_code') return getBotClaudeModel(bot, store.providerModels);
     return (bot.antigravity_model || '').trim();
   }
 
   async function assignQuickModel(bot: Bot, nextVal: string) {
     const nextModel = nextVal.trim() || null;
+    if (bot.provider === 'claude_code') {
+      if (nextModel === (bot.model ?? null)) return;
+      await store.updateBot(bot.id, { model: nextModel });
+      return;
+    }
     if (nextModel === (bot.antigravity_model ?? null)) return;
     await store.updateBot(bot.id, { antigravity_model: nextModel });
   }
@@ -1029,6 +1036,16 @@
                     value={currentModelKey}
                     onchange={(e) => assignQuickModel(b, e.currentTarget.value)}
                   >
+                    {#if b.provider === 'claude_code'}
+                      <option value="">
+                        Default ({store.settings.claude_model || 'Claude Code default'})
+                      </option>
+                      <optgroup label="Claude Code">
+                        {#each claudeModels as m (m.id)}
+                          <option value={m.id}>{m.name}</option>
+                        {/each}
+                      </optgroup>
+                    {:else}
                     {#if !quickModelKeySet.has(currentModelKey)}
                       <option value={currentModelKey}>
                         {badge ? `${badge.label} (custom)` : 'Custom model'}
@@ -1047,6 +1064,7 @@
                         </optgroup>
                       {/if}
                     {/each}
+                    {/if}
                   </select>
                   <button
                     class="bot-act-btn"
@@ -2617,6 +2635,11 @@
   .mini-tag.model-tag.kind-agy {
     background: rgba(24, 132, 252, 0.16);
     color: #60a5fa;
+  }
+
+  .mini-tag.model-tag.kind-claude {
+    background: rgba(217, 119, 87, 0.18);
+    color: #f4b9a3;
   }
 
   .bot-mgmt-actions {

@@ -3758,6 +3758,11 @@
     color: #7cc0ff;
   }
 
+  .engine-badge[data-kind='claude'] {
+    background: rgba(217, 119, 87, 0.18);
+    color: #f4b9a3;
+  }
+
   .msg-time {
     font-size: 11px;
     color: var(--text-muted);

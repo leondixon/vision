@@ -32,6 +32,7 @@
   import { store } from '../stores/app.svelte';
   import { BOT_SHAPES, BOT_SWATCHES, getEffectiveSwatch } from '../colors';
   import {
+    getBotClaudeModel,
     getAntigravityModels,
     getDefaultAntigravityModelLabel,
     groupAntigravityModels
@@ -135,9 +136,7 @@
   const isClaudeProvider = $derived(botProvider === 'claude_code');
   const claudeRuntimeCheck = $derived(store.integrationStatus?.claude_code ?? null);
   const claudeModels = $derived(store.providerModels?.claude_code?.models ?? []);
-  const botClaudeModel = $derived(
-    claudeModels.some((m) => m.id === (bot?.model || '').trim()) ? (bot?.model || '').trim() : ''
-  );
+  const botClaudeModel = $derived(bot ? getBotClaudeModel(bot, store.providerModels) : '');
   const effectiveRexCommand = $derived((bot?.rex_command || '').trim());
   const rexCommandIsPreset = $derived(
     effectiveRexCommand === 'claude' ||

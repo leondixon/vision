@@ -37,7 +37,7 @@ export interface PersonaPreset {
   suggestedModel: string | null;
 }
 
-export type ModelBadgeKind = 'agy' | 'default';
+export type ModelBadgeKind = 'agy' | 'claude' | 'default';
 
 export interface ModelBadge {
   label: string;
@@ -221,6 +221,33 @@ export function buildAntigravityQuickModelOptions(
   return out;
 }
 
+export function getClaudeModelOptions(
+  liveModels: IntegrationsModelsResponse | null | undefined
+): ProviderModelOption[] {
+  return liveModels?.claude_code?.models ?? [];
+}
+
+// Mirrors the backend: a Claude Code bot's `model` only counts when it is a known Claude option.
+export function getBotClaudeModel(
+  bot: { model?: string | null },
+  liveModels: IntegrationsModelsResponse | null | undefined
+): string {
+  const id = (bot.model || '').trim();
+  return getClaudeModelOptions(liveModels).some((m) => m.id === id) ? id : '';
+}
+
+function formatClaudeModelBadge(
+  bot: { model?: string | null },
+  settings: { claude_model?: string } | undefined,
+  liveModels: IntegrationsModelsResponse | null | undefined
+): ModelBadge {
+  const id = getBotClaudeModel(bot, liveModels) || (settings?.claude_model || '').trim();
+  if (!id) return { label: 'Claude Code', kind: 'claude' };
+  const option = getClaudeModelOptions(liveModels).find((m) => m.id === id);
+  const name = option ? option.name.replace(/\s*\(latest\)$/i, '') : id;
+  return { label: shortenModelLabel(name), kind: 'claude' };
+}
+
 export function formatModelBadge(
   bot: {
     provider?: string | null;
@@ -229,9 +256,13 @@ export function formatModelBadge(
   },
   settings?: {
     antigravity_model?: string;
+    claude_model?: string;
   },
   liveModels?: IntegrationsModelsResponse | null
 ): ModelBadge | null {
+  if (bot.provider === 'claude_code') {
+    return formatClaudeModelBadge(bot, settings, liveModels);
+  }
   const rawModel = (
     bot.antigravity_model ||
     settings?.antigravity_model ||
