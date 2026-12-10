@@ -1,35 +1,36 @@
 :root {
-  --bg-sidebar: #0e0e0e;
-  --bg-chat: #121212;
-  --bg-surface: #1f1f1f;
-  --bg-surface-hover: #282828;
-  --bg-surface-active: #2c2c2c;
-  --user-bubble-bg: #2a2a2d;
-  --user-bubble-border: rgba(255, 255, 255, 0.1);
-  --bg-selected: #202020;
-  --bg-composer: #1a1a1a;
-  --bg-elevated: rgba(29, 29, 31, 0.96);
-  --glass-pill-bg: rgba(31, 31, 33, 0.88);
-  --glass-pill-hover: rgba(42, 42, 45, 0.94);
-  --glass-pill-border: rgba(255, 255, 255, 0.08);
-  --glass-card-bg: rgba(255, 255, 255, 0.035);
-  --glass-card-hover: rgba(255, 255, 255, 0.065);
-  --sidebar-row-hover: rgba(255, 255, 255, 0.05);
-  --sidebar-slot-bg: rgba(255, 255, 255, 0.045);
-  --header-fade-bg: linear-gradient(to bottom, rgba(18, 18, 18, 0.94) 35%, rgba(18, 18, 18, 0) 100%);
-  --border-sidebar: #1c1c1c;
-  --border-subtle: rgba(255, 255, 255, 0.07);
-  --border-medium: rgba(255, 255, 255, 0.11);
-  --text-primary: #ececec;
-  --text-strong: #f5f5f5;
-  --text-secondary: #8e8e93;
-  --text-muted: #6e6e73;
-  --unread-dot: #4d9bff;
-  --accent-color: #4d9bff;
-  --accent-soft: rgba(77, 155, 255, 0.16);
-  --accent-border: rgba(77, 155, 255, 0.28);
-  --danger: #e53945;
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", system-ui, sans-serif;
+  --bg-sidebar: #08090a;
+  --bg-chat: #101012;
+  --bg-surface: #16171b;
+  --bg-surface-hover: #1e2026;
+  --bg-surface-active: #252730;
+  --user-bubble-bg: #1c1d22;
+  --user-bubble-border: rgba(255, 255, 255, 0.08);
+  --bg-selected: rgba(255, 255, 255, 0.065);
+  --bg-composer: #16171b;
+  --bg-elevated: #18191e;
+  --glass-pill-bg: rgba(22, 23, 27, 0.92);
+  --glass-pill-hover: rgba(30, 32, 38, 0.96);
+  --glass-pill-border: rgba(255, 255, 255, 0.075);
+  --glass-card-bg: rgba(255, 255, 255, 0.025);
+  --glass-card-hover: rgba(255, 255, 255, 0.05);
+  --sidebar-row-hover: rgba(255, 255, 255, 0.045);
+  --sidebar-slot-bg: rgba(255, 255, 255, 0.04);
+  --header-fade-bg: linear-gradient(to bottom, rgba(16, 16, 18, 0.94) 35%, rgba(16, 16, 18, 0) 100%);
+  --border-sidebar: transparent;
+  --border-subtle: rgba(255, 255, 255, 0.068);
+  --border-medium: rgba(255, 255, 255, 0.12);
+  --text-primary: #eef0f2;
+  --text-strong: #f7f8f8;
+  --text-secondary: #8a8f98;
+  --text-muted: #62666d;
+  --unread-dot: #5e6ad2;
+  --accent-color: #5e6ad2;
+  --accent-hover: #6c77e0;
+  --accent-soft: rgba(94, 106, 210, 0.15);
+  --accent-border: rgba(94, 106, 210, 0.32);
+  --danger: #e5484d;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, sans-serif;
   --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -67,31 +68,36 @@
 }
 
 :root[data-theme="light"] {
-  --bg-sidebar: #f3f4f6;
+  --bg-sidebar: #f4f5f7;
   --bg-chat: #ffffff;
-  --bg-surface: #f4f4f5;
-  --bg-surface-hover: #e4e4e7;
-  --bg-surface-active: #d4d4d8;
-  --user-bubble-bg: #eaedf2;
-  --user-bubble-border: rgba(0, 0, 0, 0.09);
-  --bg-selected: #e5e7eb;
-  --bg-composer: #f4f4f5;
-  --bg-elevated: rgba(255, 255, 255, 0.96);
-  --glass-pill-bg: rgba(255, 255, 255, 0.86);
-  --glass-pill-hover: rgba(244, 244, 245, 0.98);
-  --glass-pill-border: rgba(0, 0, 0, 0.09);
-  --glass-card-bg: rgba(255, 255, 255, 0.78);
-  --glass-card-hover: rgba(255, 255, 255, 0.96);
+  --bg-surface: #f7f8f9;
+  --bg-surface-hover: #eeeff1;
+  --bg-surface-active: #e4e6ea;
+  --user-bubble-bg: #eef0f4;
+  --user-bubble-border: rgba(0, 0, 0, 0.08);
+  --bg-selected: rgba(0, 0, 0, 0.055);
+  --bg-composer: #f7f8f9;
+  --bg-elevated: #ffffff;
+  --glass-pill-bg: rgba(255, 255, 255, 0.9);
+  --glass-pill-hover: rgba(244, 245, 247, 0.98);
+  --glass-pill-border: rgba(0, 0, 0, 0.085);
+  --glass-card-bg: rgba(255, 255, 255, 0.84);
+  --glass-card-hover: rgba(255, 255, 255, 0.98);
   --sidebar-row-hover: rgba(0, 0, 0, 0.045);
   --sidebar-slot-bg: rgba(0, 0, 0, 0.045);
   --header-fade-bg: linear-gradient(to bottom, rgba(255, 255, 255, 0.96) 35%, rgba(255, 255, 255, 0) 100%);
-  --border-sidebar: #e4e4e7;
-  --border-subtle: rgba(0, 0, 0, 0.08);
-  --border-medium: rgba(0, 0, 0, 0.14);
-  --text-primary: #18181b;
-  --text-strong: #09090b;
-  --text-secondary: #52525b;
-  --text-muted: #71717a;
+  --border-sidebar: transparent;
+  --border-subtle: rgba(0, 0, 0, 0.075);
+  --border-medium: rgba(0, 0, 0, 0.13);
+  --text-primary: #17181c;
+  --text-strong: #08090a;
+  --text-secondary: #5c6066;
+  --text-muted: #8a8f98;
+  --accent-color: #5e6ad2;
+  --accent-hover: #4e5bc4;
+  --accent-soft: rgba(94, 106, 210, 0.12);
+  --accent-border: rgba(94, 106, 210, 0.28);
+  --unread-dot: #5e6ad2;
 }
 
 :root[data-theme="light"] ::-webkit-scrollbar-thumb {
@@ -524,7 +530,7 @@
 }
 
 :root[data-theme="light"] .md-content a {
-  color: #1676e3;
+  color: #4f5bd5;
 }
 
 :root[data-theme="light"] .toast {
@@ -548,8 +554,9 @@ body,
   background: var(--bg-sidebar);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: 13px;
   line-height: 1.45;
+  letter-spacing: -0.011em;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   user-select: none;
@@ -738,7 +745,7 @@ button {
   gap: 8px;
 }
 .md-content a {
-  color: #6ab0ff;
+  color: #7b84e8;
   text-decoration: none;
 }
 .md-content a:hover {
@@ -747,19 +754,134 @@ button {
 
 .md-content .mention-pill {
   display: inline-block;
-  padding: 0 6px;
-  border-radius: 6px;
-  background: rgba(77, 155, 255, 0.16);
-  color: #7cc0ff;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(94, 106, 210, 0.16);
+  color: #9ba5ff;
   font-weight: 500;
   font-size: 0.94em;
-  border: 1px solid rgba(77, 155, 255, 0.24);
+  border: 1px solid rgba(94, 106, 210, 0.28);
 }
 
 .md-content .mention-pill.mention-all {
   background: rgba(246, 148, 18, 0.18);
   color: #ffbd59;
   border-color: rgba(246, 148, 18, 0.3);
+}
+
+/* Inline @context reference pills inside chat messages */
+.md-content .inline-ctx-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 6px;
+  margin: 0 1px;
+  border-radius: 5px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.35;
+  vertical-align: -2px;
+  cursor: pointer;
+  transition: filter 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+
+.md-content .inline-ctx-ref:hover {
+  filter: brightness(1.12);
+}
+
+.md-content .inline-ctx-ref:focus-visible {
+  outline: 2px solid rgba(94, 106, 210, 0.65);
+  outline-offset: 1px;
+}
+
+.md-content .inline-ctx-ref .icr-ico {
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+
+.md-content .inline-ctx-ref .icr-glyph {
+  flex-shrink: 0;
+  font-weight: 600;
+  opacity: 0.8;
+}
+
+.md-content .inline-ctx-ref .icr-id {
+  flex-shrink: 0;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.md-content .inline-ctx-ref .icr-sep {
+  flex-shrink: 0;
+  opacity: 0.48;
+}
+
+.md-content .inline-ctx-ref .icr-title {
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 450;
+  opacity: 0.9;
+}
+
+.md-content .inline-ctx-ref .icr-name {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-content .inline-ctx-ref.is-ticket {
+  background: rgba(94, 106, 210, 0.14);
+  border: 1px solid rgba(94, 106, 210, 0.34);
+  color: #a5aeff;
+}
+
+.md-content .inline-ctx-ref.is-project {
+  background: rgba(16, 185, 129, 0.12);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  color: #34d399;
+}
+
+.md-content .inline-ctx-ref.is-chat {
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  color: #7dd3fc;
+}
+
+.md-content .inline-ctx-ref.is-person {
+  background: rgba(148, 163, 184, 0.14);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  color: #cbd5e1;
+}
+
+:root[data-theme="light"] .md-content .inline-ctx-ref.is-ticket {
+  background: rgba(94, 106, 210, 0.1);
+  border-color: rgba(94, 106, 210, 0.3);
+  color: #4650b5;
+}
+
+:root[data-theme="light"] .md-content .inline-ctx-ref.is-project {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(16, 185, 129, 0.3);
+  color: #047857;
+}
+
+:root[data-theme="light"] .md-content .inline-ctx-ref.is-chat {
+  background: rgba(14, 165, 233, 0.1);
+  border-color: rgba(14, 165, 233, 0.3);
+  color: #0369a1;
+}
+
+:root[data-theme="light"] .md-content .inline-ctx-ref.is-person {
+  background: rgba(100, 116, 139, 0.1);
+  border-color: rgba(100, 116, 139, 0.28);
+  color: #334155;
 }
 
 @keyframes pulse-dot {

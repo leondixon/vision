@@ -22,7 +22,7 @@
   let shape = $state('pentagon');
   let color = $state('#fc2c3e');
   let preset = $state<PersonaPresetId>('custom');
-  let role = $state<'specialist' | 'chief_of_staff'>('specialist');
+  let role = $state<'specialist'>('specialist');
   let description = $state('');
   let systemPrompt = $state('');
   let isPrivate = $state(true);
@@ -236,7 +236,6 @@
             <span class="engine-lbl">Role</span>
             <select class="engine-sel" bind:value={role}>
               <option value="specialist">Specialist</option>
-              <option value="chief_of_staff">Chief of Staff</option>
             </select>
           </label>
 

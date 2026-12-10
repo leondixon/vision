@@ -7,8 +7,15 @@ import type {
   Artifact,
   Attachment,
   Bot,
+  BotCodeExecResponse,
+  BotCodeFileContentResponse,
+  BotCodeTreeResponse,
+  BotJobRun,
   BotLesson,
   BotMember,
+  BotTrigger,
+  CreateBotTriggerReq,
+  UpdateBotTriggerReq,
   CloudComputerStatusResponse,
   CloudTestResponse,
   ComputerFileResponse,
@@ -43,7 +50,6 @@ import type {
   Skill,
   TeachTaskReq,
   TeachTaskResponse,
-  Team,
   Thread,
   ThreadDecision,
   ThreadParticipant,
@@ -51,6 +57,27 @@ import type {
   ThreadWorktreeStatus,
   ThreadMessage,
   UpdateLessonReq,
+  AddLinearReactionReq,
+  CreateLinearIssueReq,
+  LinearComment,
+  LinearIssue,
+  LinearIssueDetail,
+  LinearNotification,
+  LinearReaction,
+  LinearRepoMapping,
+  LinearViewer,
+  LinearWorkspaceSnapshot,
+  LinearAwaitingInput,
+  AskLinearTeamReq,
+  AskLinearTeamResponse,
+  CheckLinearAwaitingResponse,
+  LinearWebhookConfig,
+  MentionSearchResponse,
+  StartLinearWorkReq,
+  StartLinearWorkResponse,
+  SyncLinearSolutionReq,
+  UpdateLinearIssueReq,
+  UpsertLinearRepoMappingReq,
   UpdatesResponse,
   VaultEntry,
   WorkspaceFileContentResponse,
@@ -308,7 +335,6 @@ export const api = {
     slug?: string;
     topic?: string;
     participant_ids: string[];
-    team_ids?: string[];
     project_ids?: string[];
     created_by_bot_id?: string | null;
     origin_message_id?: string | null;
@@ -342,28 +368,6 @@ export const api = {
     jsonFetch<{ thread: Thread }>(`/api/threads/${threadId}/projects/${projectId}`, {
       method: 'DELETE'
     }),
-  listTeams: () => jsonFetch<Team[]>('/api/teams'),
-  createTeam: (body: {
-    name: string;
-    description?: string;
-    color?: string;
-    bot_ids?: string[];
-    project_ids?: string[];
-    workspace_path?: string | null;
-    auto_create_workspace?: boolean;
-  }) => jsonFetch<Team>('/api/teams', { method: 'POST', body: JSON.stringify(body) }),
-  updateTeam: (
-    id: string,
-    body: {
-      name?: string;
-      description?: string;
-      color?: string;
-      bot_ids?: string[];
-      project_ids?: string[];
-    }
-  ) => jsonFetch<Team>(`/api/teams/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
-  deleteTeam: (id: string) =>
-    jsonFetch<{ deleted: boolean }>(`/api/teams/${id}`, { method: 'DELETE' }),
   updateThread: (id: string, body: Record<string, unknown>) =>
     jsonFetch<Thread>(`/api/threads/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteThread: (id: string) =>
@@ -377,16 +381,6 @@ export const api = {
   removeThreadWorktree: (threadId: string, force = false) =>
     jsonFetch<{ ok: boolean; message: string }>(
       `/api/threads/${threadId}/worktree${force ? '?force=true' : ''}`,
-      { method: 'DELETE' }
-    ),
-  addThreadParticipant: (threadId: string, bot_id: string, is_lead = false) =>
-    jsonFetch<{ thread: Thread; system_message: ThreadMessage }>(
-      `/api/threads/${threadId}/participants`,
-      { method: 'POST', body: JSON.stringify({ bot_id, is_lead }) }
-    ),
-  removeThreadParticipant: (threadId: string, botId: string) =>
-    jsonFetch<{ thread: Thread; system_message: ThreadMessage }>(
-      `/api/threads/${threadId}/participants/${botId}`,
       { method: 'DELETE' }
     ),
   listThreadMessages: (threadId: string) =>
@@ -586,10 +580,13 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(body)
     }),
-  applyWorkflowTeam: (threadId: string) =>
-    jsonFetch<{ thread: Thread; added_participants: ThreadParticipant[] }>(
-      `/api/threads/${threadId}/workflow/apply-team`,
-      { method: 'POST' }
+  decideThreadSwarm: (threadId: string, action: 'accept' | 'dismiss') =>
+    jsonFetch<{ ok: boolean; thread: Thread; started: boolean }>(
+      `/api/threads/${encodeURIComponent(threadId)}/workflow/swarm-decision`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ action })
+      }
     ),
   draftThreadSpecStream: (
     threadId: string,
@@ -598,13 +595,13 @@ export const api = {
   ) => api.streamSse(`/api/threads/${threadId}/workflow/draft-spec`, undefined, onEvent, signal),
   approveThreadSpecStream: (
     threadId: string,
-    body: { spec_markdown?: string; apply_recommended_team?: boolean },
+    body: { spec_markdown?: string },
     onEvent: (ev: any) => void,
     signal?: AbortSignal
   ) => api.streamSse(`/api/threads/${threadId}/workflow/approve-spec`, body, onEvent, signal),
   startImplementingStream: (
     threadId: string,
-    body: { apply_recommended_team?: boolean },
+    body: Record<string, unknown>,
     onEvent: (ev: any) => void,
     signal?: AbortSignal
   ) =>
@@ -841,6 +838,250 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload)
     }),
+
+  // Linear Source-of-Truth API
+  getLinearStatus: () =>
+    jsonFetch<{ connected: boolean; has_token: boolean }>('/api/linear/status'),
+
+  connectLinear: (api_key: string) =>
+    jsonFetch<{ ok: boolean; viewer: LinearViewer; workspace?: LinearWorkspaceSnapshot | null }>(
+      '/api/linear/connect',
+      {
+        method: 'POST',
+        body: JSON.stringify({ api_key })
+      }
+    ),
+
+  disconnectLinear: () =>
+    jsonFetch<{ ok: boolean; connected: boolean }>('/api/linear/connect', {
+      method: 'DELETE'
+    }),
+
+  getLinearWorkspace: () => jsonFetch<LinearWorkspaceSnapshot>('/api/linear/workspace'),
+
+  listLinearIssues: (params?: {
+    team_id?: string | null;
+    project_id?: string | null;
+    cycle_id?: string | null;
+    assignee?: string | null;
+    state_type?: string | null;
+    q?: string | null;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.team_id) qs.set('team_id', params.team_id);
+    if (params?.project_id) qs.set('project_id', params.project_id);
+    if (params?.cycle_id) qs.set('cycle_id', params.cycle_id);
+    if (params?.assignee) qs.set('assignee', params.assignee);
+    if (params?.state_type && params.state_type !== 'all') qs.set('state_type', params.state_type);
+    if (params?.q?.trim()) qs.set('q', params.q.trim());
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return jsonFetch<LinearIssue[]>(`/api/linear/issues${suffix}`);
+  },
+
+  createLinearIssue: (req: CreateLinearIssueReq) =>
+    jsonFetch<LinearIssue>('/api/linear/issues', {
+      method: 'POST',
+      body: JSON.stringify(req)
+    }),
+
+  getLinearIssue: (issueId: string) =>
+    jsonFetch<LinearIssueDetail>(`/api/linear/issues/${encodeURIComponent(issueId)}`),
+
+  updateLinearIssue: (issueId: string, req: UpdateLinearIssueReq) =>
+    jsonFetch<LinearIssue>(`/api/linear/issues/${encodeURIComponent(issueId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(req)
+    }),
+
+  archiveLinearIssue: (issueId: string, trash = false) =>
+    jsonFetch<{ ok?: boolean; archived?: boolean; deleted?: boolean }>(
+      `/api/linear/issues/${encodeURIComponent(issueId)}${trash ? '?trash=true' : ''}`,
+      { method: 'DELETE' }
+    ),
+
+  createLinearComment: (issueId: string, body: string, parentId?: string | null) =>
+    jsonFetch<LinearComment>(`/api/linear/issues/${encodeURIComponent(issueId)}/comments`, {
+      method: 'POST',
+      body: JSON.stringify(parentId ? { body, parent_id: parentId } : { body })
+    }),
+
+  updateLinearComment: (commentId: string, body: string) =>
+    jsonFetch<LinearComment>(`/api/linear/comments/${encodeURIComponent(commentId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ body })
+    }),
+
+  deleteLinearComment: (commentId: string) =>
+    jsonFetch<{ ok?: boolean; deleted?: boolean }>(
+      `/api/linear/comments/${encodeURIComponent(commentId)}`,
+      { method: 'DELETE' }
+    ),
+
+  addLinearReaction: (req: AddLinearReactionReq) =>
+    jsonFetch<LinearReaction>('/api/linear/reactions', {
+      method: 'POST',
+      body: JSON.stringify(req)
+    }),
+
+  removeLinearReaction: (reactionId: string) =>
+    jsonFetch<{ ok?: boolean; deleted?: boolean }>(
+      `/api/linear/reactions/${encodeURIComponent(reactionId)}`,
+      { method: 'DELETE' }
+    ),
+
+  listLinearNotifications: (limit = 40) =>
+    jsonFetch<LinearNotification[]>(`/api/linear/notifications?limit=${limit}`),
+
+  markLinearNotificationRead: (notificationId: string) =>
+    jsonFetch<{ ok?: boolean; id?: string; read_at?: string | null }>(
+      `/api/linear/notifications/${encodeURIComponent(notificationId)}/read`,
+      { method: 'POST' }
+    ),
+
+  searchMentions: (q: string) =>
+    jsonFetch<MentionSearchResponse>(`/api/mentions/search?q=${encodeURIComponent(q)}`),
+
+  listLinearMappings: () => jsonFetch<LinearRepoMapping[]>('/api/linear/mappings'),
+
+  upsertLinearMapping: (req: UpsertLinearRepoMappingReq) =>
+    jsonFetch<LinearRepoMapping>('/api/linear/mappings', {
+      method: 'PUT',
+      body: JSON.stringify(req)
+    }),
+
+  deleteLinearMapping: (scopeType: 'team' | 'project', scopeId: string) =>
+    jsonFetch<{ deleted: boolean }>(
+      `/api/linear/mappings/${encodeURIComponent(scopeType)}/${encodeURIComponent(scopeId)}`,
+      { method: 'DELETE' }
+    ),
+
+  startLinearWork: (issueId: string, req: StartLinearWorkReq) =>
+    jsonFetch<StartLinearWorkResponse>(
+      `/api/linear/issues/${encodeURIComponent(issueId)}/start-work`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req)
+      }
+    ),
+
+  syncLinearSolution: (issueId: string, req: SyncLinearSolutionReq) =>
+    jsonFetch<{
+      ok: boolean;
+      comment: LinearComment;
+      state_updated: boolean;
+      merged: boolean;
+    }>(`/api/linear/issues/${encodeURIComponent(issueId)}/sync-solution`, {
+      method: 'POST',
+      body: JSON.stringify(req)
+    }),
+
+  askLinearTeam: (issueId: string, req: AskLinearTeamReq) =>
+    jsonFetch<AskLinearTeamResponse>(
+      `/api/linear/issues/${encodeURIComponent(issueId)}/ask`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req)
+      }
+    ),
+
+  listLinearAwaiting: (params?: { thread_id?: string; status?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.thread_id) qs.set('thread_id', params.thread_id);
+    if (params?.status) qs.set('status', params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return jsonFetch<LinearAwaitingInput[]>(`/api/linear/awaiting${suffix}`);
+  },
+
+  checkLinearAwaiting: (id: string) =>
+    jsonFetch<CheckLinearAwaitingResponse>(
+      `/api/linear/awaiting/${encodeURIComponent(id)}/check`,
+      { method: 'POST' }
+    ),
+
+  cancelLinearAwaiting: (id: string) =>
+    jsonFetch<{ ok: boolean; awaiting?: LinearAwaitingInput }>(
+      `/api/linear/awaiting/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE'
+      }
+    ),
+
+  getLinearWebhookConfig: () =>
+    jsonFetch<LinearWebhookConfig>('/api/linear/webhook-config'),
+
+  updateLinearWebhookConfig: (secret: string | null) =>
+    jsonFetch<LinearWebhookConfig>('/api/linear/webhook-config', {
+      method: 'PATCH',
+      body: JSON.stringify({ secret })
+    }),
+
+  listAllSkills: () => jsonFetch<Skill[]>('/api/skills'),
+
+  listBotTriggers: (botId: string) =>
+    jsonFetch<BotTrigger[]>(`/api/bots/${encodeURIComponent(botId)}/triggers`),
+
+  createBotTrigger: (botId: string, req: CreateBotTriggerReq) =>
+    jsonFetch<BotTrigger>(`/api/bots/${encodeURIComponent(botId)}/triggers`, {
+      method: 'POST',
+      body: JSON.stringify(req)
+    }),
+
+  updateBotTrigger: (triggerId: string, req: UpdateBotTriggerReq) =>
+    jsonFetch<BotTrigger>(`/api/triggers/${encodeURIComponent(triggerId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(req)
+    }),
+
+  deleteBotTrigger: (triggerId: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/triggers/${encodeURIComponent(triggerId)}`, {
+      method: 'DELETE'
+    }),
+
+  runBotTrigger: (triggerId: string, payload?: unknown) =>
+    jsonFetch<{ ok: boolean; run: BotJobRun }>(
+      `/api/triggers/${encodeURIComponent(triggerId)}/run`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload !== undefined ? { payload } : {})
+      }
+    ),
+
+  listBotJobRuns: (botId: string) =>
+    jsonFetch<BotJobRun[]>(`/api/bots/${encodeURIComponent(botId)}/job-runs`),
+
+  getBotCode: (botId: string) =>
+    jsonFetch<BotCodeTreeResponse>(`/api/bots/${encodeURIComponent(botId)}/code`),
+
+  readBotCodeFile: (botId: string, relPath: string) =>
+    jsonFetch<BotCodeFileContentResponse>(
+      `/api/bots/${encodeURIComponent(botId)}/code/file?path=${encodeURIComponent(relPath)}`
+    ),
+
+  writeBotCodeFile: (botId: string, path: string, content: string) =>
+    jsonFetch<{ ok: boolean; rel_path: string; size: number }>(
+      `/api/bots/${encodeURIComponent(botId)}/code/file`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ path, content })
+      }
+    ),
+
+  deleteBotCodeFile: (botId: string, relPath: string) =>
+    jsonFetch<{ ok: boolean; deleted: boolean }>(
+      `/api/bots/${encodeURIComponent(botId)}/code/file?path=${encodeURIComponent(relPath)}`,
+      { method: 'DELETE' }
+    ),
+
+  execBotCode: (botId: string, req: { path?: string; command?: string }) =>
+    jsonFetch<BotCodeExecResponse>(
+      `/api/bots/${encodeURIComponent(botId)}/code/exec`,
+      {
+        method: 'POST',
+        body: JSON.stringify(req)
+      }
+    ),
 
   async streamSse(
     path: string,

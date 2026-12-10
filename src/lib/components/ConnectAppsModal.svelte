@@ -218,11 +218,11 @@
         class="templates-btn"
         onclick={() => {
           store.connectAppsOpen = false;
-          store.teamBotsOpen = true;
+          store.createBotOpen = true;
         }}
       >
         <BotAvatar shape="circle" color="#ffffff" size={18} />
-        <span>Bot templates</span>
+        <span>New Bot</span>
         <ExternalLink size={13} />
       </button>
     </div>

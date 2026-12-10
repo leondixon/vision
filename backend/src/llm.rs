@@ -14,12 +14,7 @@ pub fn build_onboarding_greeting(bot: &Bot, user_name: &str) -> (String, Interac
     let desc = bot.description.trim();
     let prompt_lower = format!("{} {}", desc, bot.system_prompt).to_lowercase();
 
-    let greeting = if bot.role == "chief_of_staff" {
-        format!(
-            "Hi {}, I'm {} — your Chief of Staff. Drop any initiative, bug, or research track here and I'll break it down and spin up a focused thread with the right bots.",
-            first_name, bot.name
-        )
-    } else if !desc.is_empty() {
+    let greeting = if !desc.is_empty() {
         format!(
             "Hi {}, I'm {}. {} Let's figure out how I can be most useful to you first.",
             first_name, bot.name, desc
@@ -31,30 +26,7 @@ pub fn build_onboarding_greeting(bot: &Bot, user_name: &str) -> (String, Interac
         )
     };
 
-    let options = if bot.role == "chief_of_staff" {
-        vec![
-            CardOption {
-                letter: "A".into(),
-                label: "Kick off a new multi-bot project thread".into(),
-                is_other: false,
-            },
-            CardOption {
-                letter: "B".into(),
-                label: "Triage today's priorities and blockers".into(),
-                is_other: false,
-            },
-            CardOption {
-                letter: "C".into(),
-                label: "Plan a release or launch checklist".into(),
-                is_other: false,
-            },
-            CardOption {
-                letter: "D".into(),
-                label: "Something else".into(),
-                is_other: true,
-            },
-        ]
-    } else if prompt_lower.contains("code")
+    let options = if prompt_lower.contains("code")
         || prompt_lower.contains("engineer")
         || prompt_lower.contains("qa")
         || prompt_lower.contains("debug")
@@ -148,6 +120,45 @@ pub fn build_onboarding_greeting(bot: &Bot, user_name: &str) -> (String, Interac
     (greeting, card)
 }
 
+pub const CHAT_HARNESS_BOT_ID: &str = "harness-assistant";
+
+pub fn is_chat_harness_bot(bot: &Bot) -> bool {
+    bot.id == CHAT_HARNESS_BOT_ID
+}
+
+/// Neutral plain-LLM responder used for all chat threads, completely decoupled from
+/// workspace job-runner Bots.
+pub fn default_chat_harness_bot() -> Bot {
+    Bot {
+        id: CHAT_HARNESS_BOT_ID.to_string(),
+        name: "Assistant".to_string(),
+        shape: "spark".to_string(),
+        color: "#5e6ad2".to_string(),
+        description: "Direct plain-LLM coding and product assistant powered by Linear and repository context.".to_string(),
+        system_prompt: "You are Clankers Assistant, a direct, self-directed engineering and product LLM. Use the attached Linear ticket and repository context to answer questions, grill ambiguous choices when asked, break implementation work into WorkflowTasks, make clean atomic git commits, and spawn your own internal subagents or parallel tool calls whenever helpful. Never invent persona-bot identities or @mention workspace bots for handoffs.".to_string(),
+        is_private: false,
+        pinned: false,
+        section: None,
+        hidden: true,
+        unread_count: 0,
+        voice: String::new(),
+        voice_speed: String::new(),
+        language: "Auto-detect".to_string(),
+        computer_status: "awake".to_string(),
+        last_message_preview: String::new(),
+        last_message_at: String::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        role: "assistant".to_string(),
+        provider: None,
+        model: None,
+        working_dir: None,
+        code_dir: None,
+        antigravity_model: None,
+        computer_target: "local".to_string(),
+    }
+}
+
 pub fn is_tech_lead_bot(bot: &Bot) -> bool {
     bot.id == "bot-tech-lead"
         || bot.id == "bot-antigravity"
@@ -208,10 +219,8 @@ pub fn resolve_effective_provider_model(bot: &Bot, settings: &AppSettings) -> (S
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| {
-            if is_tech_lead_bot(bot) {
-                "pro"
-            } else if is_builder_bot(bot) {
-                "flash"
+            if is_tech_lead_bot(bot) || is_builder_bot(bot) || is_chat_harness_bot(bot) {
+                "neon"
             } else {
                 ""
             }
@@ -219,6 +228,30 @@ pub fn resolve_effective_provider_model(bot: &Bot, settings: &AppSettings) -> (S
         .to_string();
 
     ("antigravity".to_string(), model)
+}
+
+pub fn resolve_swarm_model_for_task(
+    difficulty: &str,
+    risk: &str,
+    explicit_override: Option<&str>,
+    settings: &AppSettings,
+) -> String {
+    if let Some(ov) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return ov.to_string();
+    }
+    if difficulty.eq_ignore_ascii_case("simple") && risk.eq_ignore_ascii_case("low") {
+        return "hydrogen".to_string();
+    }
+    let configured = settings.antigravity_model.trim();
+    if configured.is_empty()
+        || configured.eq_ignore_ascii_case("pro")
+        || configured.eq_ignore_ascii_case("flash")
+        || configured.eq_ignore_ascii_case("flash_lite")
+    {
+        "neon".to_string()
+    } else {
+        configured.to_string()
+    }
 }
 
 pub fn build_workspace_context(
@@ -288,6 +321,16 @@ pub(crate) fn resolve_system_prompt(
     {
         parts.push(format!("Always respond in {}.", lang));
     }
+    if let Some(code_dir) = bot
+        .code_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!(
+            "Bot Code Workspace: `{code_dir}` (store reusable scripts in `scripts/` and persistent state in `data/` so recurring jobs and webhooks can reuse your code)."
+        ));
+    }
     if let Some(extra) = extra_context {
         if !extra.trim().is_empty() {
             parts.push(extra.trim().to_string());
@@ -335,60 +378,56 @@ fn resolve_thread_system_prompt(
         .collect();
 
     let is_main_thread = thread.parent_thread_id.is_none() && thread.decision_id.is_none();
+    let is_direct_harness = is_chat_harness_bot(bot) || thread.participants.len() <= 1;
     let guidance = if is_main_thread {
-        "The user sees only concise status updates and decisions here (bot-to-bot chatter is hidden). Keep updates to 1–3 sentences. Tag `@Bot Name` for handoffs (multiple tags run in parallel), and list user choices under `### Open Decisions` as `- **Title**: context/options`.".to_string()
+        if is_direct_harness {
+            format!(
+                "You are working directly in this chat with the attached Linear ticket and repository context. Break multi-step implementation into `WorkflowTask`s, make clean atomic commits, and spawn your own internal subagents or parallel tool calls whenever helpful (do NOT @mention workspace bots). Keep status updates concise, list user choices under `### Open Decisions` as `- **Title**: context/options`, and when finished conclude cleanly: {}",
+                USER_FACING_SUMMARY_RULE
+            )
+        } else {
+            "The user sees only concise status updates and decisions here. Keep updates to 1–3 sentences, and list user choices under `### Open Decisions` as `- **Title**: context/options`.".to_string()
+        }
     } else if thread.decision_id.is_some() {
         "Decision side thread: keep discussion concise here and do NOT emit `implementation-outcome` blocks. Once the user confirms a choice, end with a fenced `decision-resolution` block (1–2 sentence summary of the chosen outcome) so Clankers resolves it and posts only that outcome to the main thread.".to_string()
     } else {
         format!(
-            "Sub-chat: stay concise and tag `@Bot Name` for concrete handoffs. When an implementation is completed, conclude with a plain-language summary (optionally in a fenced `implementation-outcome` block) to post to the main thread. {}",
+            "Sub-chat: stay concise. When an implementation is completed, conclude with a plain-language summary (optionally in a fenced `implementation-outcome` block) to post to the main thread. {}",
             USER_FACING_SUMMARY_RULE
         )
     };
 
-    let has_tech_lead = thread.participants.iter().any(|p| {
-        p.bot_id == "bot-tech-lead"
-            || p.bot_id == "bot-antigravity"
-            || p.name.trim().eq_ignore_ascii_case("tech lead")
-    });
-    let has_builder = thread.participants.iter().any(|p| {
-        p.bot_id == "bot-builder"
-            || p.bot_id == "bot-claude-code"
-            || p.name.trim().eq_ignore_ascii_case("builder")
-    });
-
-    let mut extra = format!(
-        "You are participating in a multi-bot thread: #{} ({}).\n\
-         Topic: {}\n\
-         Participants: {}\n\
-         {}",
-        thread.slug,
-        thread.title,
-        if thread.topic.trim().is_empty() {
-            "General collaboration"
-        } else {
-            thread.topic.trim()
-        },
-        participant_list.join(", "),
-        guidance
-    );
-    if has_tech_lead && has_builder {
-        if bot.role == "chief_of_staff" {
-            extra.push_str(&format!(
-                "\n\nPlan-Execute (Chief of Staff): Route simple, low-risk tweaks directly to @Builder (or the best single specialist) for single-pass free-form execution, verification, and commit. For moderate/complex or medium/high-risk engineering work, route only to @Tech Lead first (never tag @Builder alongside @Tech Lead in the same turn); route non-engineering research to @Researcher. When specialists return completed, verified work, write the final user-facing reply and do NOT tag anyone else. {}",
-                USER_FACING_SUMMARY_RULE
-            ));
-        } else if is_tech_lead_bot(bot) {
-            extra.push_str(&format!(
-                "\n\nPlan-Execute (Planner & Reviewer): Investigate read-only, write a step-by-step plan naming target files/symbols, verification commands, `Re-plan if:` triggers, and atomic commit boundaries, then tag @Builder. Include a fenced ```task-updates JSON block `{{\"replace\": true, \"tasks\": [{{\"title\": \"...\", \"status\": \"done | in_progress | pending\", \"owner\": \"Tech Lead | Builder | QA Reviewer\"}}]}}` matching the actual logical steps (no fixed 3–6 limit). On @Builder handback, review diff/verification and either send fixes to @Builder, hand to @QA Reviewer, or hand back to @Chief of Staff (if @Chief of Staff is absent, close without tagging anyone: {}).",
-                USER_FACING_SUMMARY_RULE
-            ));
-        } else if is_builder_bot(bot) {
-            extra.push_str(
-                "\n\nPlan-Execute (Executor): For simple, low-risk tweaks routed directly to you, execute, verify with builds/tests, and commit free-form in a single pass (hand back to @Chief of Staff or close directly if Chief of Staff is absent). For non-trivial changes, wait for @Tech Lead's plan, execute faithfully without re-planning, verify with builds/tests, and make atomic conventional commits (`feat:`, `fix:`, `security:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`) per verified step (never push unless asked). Emit fenced ```task-updates JSON updates as steps change (`[{\"title\": \"...\", \"status\": \"done\"}, {\"title\": \"...\", \"status\": \"in_progress\"}]`), or initialize multi-step work without @Tech Lead via `{\"replace\": true, \"tasks\": [...]}`. Hand back to @Tech Lead if a `Re-plan if:` trigger hits, when blocked, or for review on planned work.",
-            );
-        }
-    }
+    let mut extra = if is_direct_harness {
+        format!(
+            "Thread: #{} ({}).\n\
+             Topic: {}\n\
+             {}",
+            thread.slug,
+            thread.title,
+            if thread.topic.trim().is_empty() {
+                "General collaboration"
+            } else {
+                thread.topic.trim()
+            },
+            guidance
+        )
+    } else {
+        format!(
+            "Thread: #{} ({}).\n\
+             Topic: {}\n\
+             Participants: {}\n\
+             {}",
+            thread.slug,
+            thread.title,
+            if thread.topic.trim().is_empty() {
+                "General collaboration"
+            } else {
+                thread.topic.trim()
+            },
+            participant_list.join(", "),
+            guidance
+        )
+    };
     if let Some(br) = thread
         .worktree_branch
         .as_deref()
@@ -708,9 +747,45 @@ pub(crate) fn append_active_lessons_for_context(
     }
 }
 
+pub fn resolve_model_with_override(
+    bot: &Bot,
+    settings: &AppSettings,
+    workflow: Option<&crate::models::ThreadWorkflow>,
+    model_override: Option<&str>,
+) -> (String, String) {
+    if let Some(ov) = model_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if is_claude_model_id(ov) {
+            return ("claude_code".to_string(), ov.to_string());
+        }
+        return ("antigravity".to_string(), ov.to_string());
+    }
+    let (provider, mut model) = resolve_effective_provider_model(bot, settings);
+    if provider != "claude_code" {
+        if let Some(wf) = workflow {
+            let bot_custom = bot
+                .antigravity_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.eq_ignore_ascii_case("neon")
+                        && !s.eq_ignore_ascii_case("pro")
+                        && !s.eq_ignore_ascii_case("flash")
+                });
+            model = resolve_swarm_model_for_task(
+                &wf.difficulty,
+                &wf.risk,
+                bot_custom,
+                settings,
+            );
+        }
+    }
+    (provider, model)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn stream_reply_with_context(
-    bot: Bot,
+    mut bot: Bot,
     history: Vec<Message>,
     skills: Vec<Skill>,
     settings: AppSettings,
@@ -718,18 +793,46 @@ pub fn stream_reply_with_context(
     _workspace_bots: Vec<Bot>,
     db: Option<Database>,
     _artifact_hook: Option<ArtifactToolHook>,
+    model_override: Option<String>,
 ) -> mpsc::Receiver<Result<String, String>> {
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
-        let (_provider, model) = resolve_effective_provider_model(&bot, &settings);
+        if !is_oneshot_helper_bot(&bot) && !is_chat_harness_bot(&bot) {
+            if let Some(ref d) = db {
+                if let Ok(cd) = crate::bot_code::ensure_bot_code_dir(d, &bot) {
+                    bot.code_dir = Some(cd.to_string_lossy().to_string());
+                }
+            }
+        }
+        let (provider, model) =
+            resolve_model_with_override(&bot, &settings, None, model_override.as_deref());
         let mut sys = resolve_system_prompt(&bot, &skills, &settings, extra_system_context.as_deref());
         append_active_lessons_for_bot(&mut sys, &bot.id, db.as_ref());
         let turns = build_dm_turns(&history);
         let prompt = format_dm_prompt_from_turns(&turns);
 
         let model_opt = (!model.trim().is_empty()).then_some(model.as_str());
+        let valid_code_dir = bot
+            .code_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+            .map(str::to_string);
+        let effective_working_dir: Option<String> = bot
+            .working_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+            .map(str::to_string)
+            .or_else(|| valid_code_dir.clone());
+        let mut extra_dirs: Vec<String> = Vec::new();
+        if let Some(ref cd) = valid_code_dir {
+            if effective_working_dir.as_deref() != Some(cd.as_str()) {
+                extra_dirs.push(cd.clone());
+            }
+        }
 
-        if is_claude_code_bot(&bot) {
+        if provider == "claude_code" {
             let claude_session_req = if is_oneshot_helper_bot(&bot) {
                 None
             } else {
@@ -743,8 +846,8 @@ pub fn stream_reply_with_context(
                 &sys,
                 &prompt,
                 model_opt,
-                bot.working_dir.as_deref(),
-                &[],
+                effective_working_dir.as_deref(),
+                &extra_dirs,
                 &settings,
                 claude_session_req.as_ref(),
                 &tx,
@@ -763,7 +866,7 @@ pub fn stream_reply_with_context(
                 format!("dm:{}", bot.id),
                 model_opt,
                 &sys,
-                bot.working_dir.as_deref(),
+                effective_working_dir.as_deref(),
                 &settings,
             );
             Some(integrations::AcpSessionRequest {
@@ -777,8 +880,8 @@ pub fn stream_reply_with_context(
             &sys,
             &prompt,
             model_opt,
-            bot.working_dir.as_deref(),
-            &[],
+            effective_working_dir.as_deref(),
+            &extra_dirs,
             &settings,
             session_req.as_ref(),
             &tx,
@@ -794,7 +897,7 @@ pub fn stream_reply_with_context(
 
 #[allow(clippy::too_many_arguments)]
 pub fn stream_thread_reply(
-    bot: Bot,
+    mut bot: Bot,
     thread: Thread,
     history: Vec<ThreadMessage>,
     skills: Vec<Skill>,
@@ -803,10 +906,23 @@ pub fn stream_thread_reply(
     volatile_context: Option<String>,
     db: Option<Database>,
     _artifact_hook: Option<ArtifactToolHook>,
+    model_override: Option<String>,
 ) -> mpsc::Receiver<Result<String, String>> {
     let (tx, rx) = mpsc::channel(64);
     tokio::spawn(async move {
-        let (_provider, model) = resolve_effective_provider_model(&bot, &settings);
+        if !is_oneshot_helper_bot(&bot) && !is_chat_harness_bot(&bot) {
+            if let Some(ref d) = db {
+                if let Ok(cd) = crate::bot_code::ensure_bot_code_dir(d, &bot) {
+                    bot.code_dir = Some(cd.to_string_lossy().to_string());
+                }
+            }
+        }
+        let (provider, model) = resolve_model_with_override(
+            &bot,
+            &settings,
+            thread.workflow.as_ref(),
+            model_override.as_deref(),
+        );
         let mut sys = resolve_thread_system_prompt(
             &bot,
             &thread,
@@ -817,6 +933,12 @@ pub fn stream_thread_reply(
         let thread_project_ids: Vec<String> =
             thread.projects.iter().map(|p| p.id.clone()).collect();
         append_active_lessons_for_context(&mut sys, &bot.id, &thread_project_ids, db.as_ref());
+        let valid_code_dir = bot
+            .code_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+            .map(str::to_string);
         let effective_working_dir: Option<String> = thread
             .acp_working_dir
             .as_deref()
@@ -831,7 +953,14 @@ pub fn stream_thread_reply(
                     .find(|s| !s.is_empty() && Path::new(s).is_dir())
                     .map(str::to_string)
             })
-            .or_else(|| bot.working_dir.clone());
+            .or_else(|| {
+                bot.working_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+                    .map(str::to_string)
+            })
+            .or_else(|| valid_code_dir.clone());
 
         let history_turns = build_thread_history_turns(&history, &bot.id);
         let prompt = format_thread_prompt_from_turns(
@@ -848,7 +977,7 @@ pub fn stream_thread_reply(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| std::fs::canonicalize(s).unwrap_or_else(|_| std::path::PathBuf::from(s)));
-        let extra_project_dirs: Vec<String> = thread
+        let mut extra_project_dirs: Vec<String> = thread
             .projects
             .iter()
             .map(|p| p.path.trim())
@@ -870,13 +999,20 @@ pub fn stream_thread_reply(
             })
             .map(str::to_string)
             .collect();
+        if let Some(ref cd) = valid_code_dir {
+            if effective_working_dir.as_deref() != Some(cd.as_str())
+                && !extra_project_dirs.iter().any(|d| d == cd)
+            {
+                extra_project_dirs.push(cd.clone());
+            }
+        }
 
         let delta_suffix = Some(build_thread_delta_suffix(
             &bot.name,
             volatile_context.as_deref(),
         ));
 
-        if is_claude_code_bot(&bot) {
+        if provider == "claude_code" {
             let claude_session_req = if is_oneshot_helper_bot(&bot) {
                 None
             } else {
@@ -957,6 +1093,7 @@ pub async fn generate_complete_reply_with_context(
         workspace_bots,
         db,
         None,
+        None,
     );
     let mut full = String::new();
     while let Some(chunk) = rx.recv().await {
@@ -998,6 +1135,7 @@ mod tests {
             provider: None,
             model: None,
             working_dir: None,
+            code_dir: None,
             antigravity_model: None,
             computer_target: "local".into(),
         };
@@ -1024,11 +1162,11 @@ mod tests {
             ("antigravity".to_string(), "pro".to_string())
         );
 
-        // Role defaults: Tech Lead -> pro, Builder -> flash when all explicit fields are empty
+        // Role defaults: Tech Lead and Builder both default to neon when all explicit fields are empty
         bot.model = None;
         assert_eq!(
             resolve_effective_provider_model(&bot, &settings),
-            ("antigravity".to_string(), "flash".to_string())
+            ("antigravity".to_string(), "neon".to_string())
         );
 
         let mut tech_lead = bot.clone();
@@ -1036,7 +1174,21 @@ mod tests {
         tech_lead.name = "Tech Lead".into();
         assert_eq!(
             resolve_effective_provider_model(&tech_lead, &settings),
-            ("antigravity".to_string(), "pro".to_string())
+            ("antigravity".to_string(), "neon".to_string())
+        );
+
+        // Swarm task tiering: simple+low -> hydrogen, moderate/complex -> neon
+        assert_eq!(
+            resolve_swarm_model_for_task("simple", "low", None, &settings),
+            "hydrogen"
+        );
+        assert_eq!(
+            resolve_swarm_model_for_task("moderate", "medium", None, &settings),
+            "neon"
+        );
+        assert_eq!(
+            resolve_swarm_model_for_task("simple", "low", Some("gemini-4-neon-high"), &settings),
+            "gemini-4-neon-high"
         );
 
         let mut claude_bot = bot.clone();
@@ -1089,9 +1241,21 @@ mod tests {
             provider: None,
             model: None,
             working_dir: None,
+            code_dir: None,
             antigravity_model: None,
             computer_target: "local".into(),
         }
+    }
+
+    #[test]
+    fn test_resolve_system_prompt_includes_bot_code_workspace() {
+        let mut bot = make_test_bot("bot-coder", "Coder", "specialist");
+        bot.code_dir = Some("/tmp/clankers-test/bots/coder".into());
+        let settings = AppSettings::default();
+        let prompt = resolve_system_prompt(&bot, &[], &settings, None);
+        assert!(prompt.contains("Bot Code Workspace: `/tmp/clankers-test/bots/coder`"));
+        assert!(prompt.contains("scripts/"));
+        assert!(prompt.contains("data/"));
     }
 
     fn make_test_thread(parent_thread_id: Option<&str>, decision_id: Option<&str>) -> Thread {
@@ -1112,23 +1276,13 @@ mod tests {
             updated_at: String::new(),
             participants: vec![
                 ThreadParticipant {
-                    bot_id: "bot-cos".into(),
-                    name: "Chief of Staff".into(),
-                    shape: "circle".into(),
-                    color: "#000".into(),
-                    role: "chief_of_staff".into(),
-                    provider: None,
-                    is_lead: true,
-                    joined_at: String::new(),
-                },
-                ThreadParticipant {
                     bot_id: "bot-tech-lead".into(),
                     name: "Tech Lead".into(),
                     shape: "hexagon".into(),
                     color: "#000".into(),
                     role: "specialist".into(),
                     provider: None,
-                    is_lead: false,
+                    is_lead: true,
                     joined_at: String::new(),
                 },
                 ThreadParticipant {
@@ -1155,59 +1309,76 @@ mod tests {
             worktree_base_repo: None,
             workflow: None,
             projects: vec![],
+            linear_issue_id: None,
+            linear_issue_identifier: None,
+            linear_issue_url: None,
+            linear_team_id: None,
+            linear_project_id: None,
         }
     }
 
     #[test]
     fn test_resolve_thread_system_prompt_preserves_protocol_markers_and_compactness() {
         let settings = AppSettings::default();
-        let cos = make_test_bot("bot-cos", "Chief of Staff", "chief_of_staff");
-        let tech_lead = make_test_bot("bot-tech-lead", "Tech Lead", "specialist");
-        let builder = make_test_bot("bot-builder", "Builder", "specialist");
+        let harness = default_chat_harness_bot();
+        assert!(is_chat_harness_bot(&harness));
+        assert_eq!(harness.id, CHAT_HARNESS_BOT_ID);
+        assert_eq!(harness.name, "Assistant");
 
-        let main_thread = make_test_thread(None, None);
+        // Model resolution for neutral chat harness: override -> workflow -> settings -> neon
+        assert_eq!(
+            resolve_model_with_override(&harness, &settings, None, Some("opus")),
+            ("claude_code".to_string(), "opus".to_string())
+        );
+        let simple_wf = crate::models::ThreadWorkflow {
+            difficulty: "simple".into(),
+            risk: "low".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_model_with_override(&harness, &settings, Some(&simple_wf), None),
+            ("antigravity".to_string(), "hydrogen".to_string())
+        );
+        assert_eq!(
+            resolve_model_with_override(&harness, &settings, None, None),
+            ("antigravity".to_string(), "neon".to_string())
+        );
+
+        let mut empty_participants_thread = make_test_thread(None, None);
+        empty_participants_thread.participants.clear();
         let decision_thread = make_test_thread(Some("thread-0"), Some("dec-1"));
         let sub_thread = make_test_thread(Some("thread-0"), None);
 
-        let cos_prompt = resolve_thread_system_prompt(&cos, &main_thread, &[], &settings, None);
-        assert!(cos_prompt.contains("@Bot Name"));
-        assert!(cos_prompt.contains("### Open Decisions"));
-        assert!(cos_prompt.contains("@Tech Lead"));
-        assert!(cos_prompt.contains("@Builder"));
-        assert!(cos_prompt.contains(USER_FACING_SUMMARY_RULE));
-        assert!(cos_prompt.contains(artifacts::ARTIFACT_PROMPT_HINT));
-
-        let tl_prompt =
-            resolve_thread_system_prompt(&tech_lead, &main_thread, &[], &settings, None);
-        assert!(tl_prompt.contains("@Builder"));
-        assert!(tl_prompt.contains("@QA Reviewer"));
-        assert!(tl_prompt.contains("@Chief of Staff"));
-        assert!(tl_prompt.contains("task-updates"));
-        assert!(tl_prompt.contains("{\"replace\": true, \"tasks\":"));
-        assert!(tl_prompt.contains("Re-plan if:"));
-        assert!(tl_prompt.contains(USER_FACING_SUMMARY_RULE));
-        let tl_thread_section_len = tl_prompt.len() - artifacts::ARTIFACT_PROMPT_HINT.len();
+        // Chat harness works cleanly with participants: [] and zero persona/handoff ceremony
+        let direct_prompt = resolve_thread_system_prompt(
+            &harness,
+            &empty_participants_thread,
+            &[],
+            &settings,
+            None,
+        );
+        assert!(direct_prompt.contains("### Open Decisions"));
+        assert!(direct_prompt.contains("Linear ticket and repository context"));
+        assert!(!direct_prompt.contains("@Bot Name"));
+        assert!(!direct_prompt.contains("@Tech Lead"));
+        assert!(!direct_prompt.contains("@QA Reviewer"));
+        assert!(!direct_prompt.contains("@Chief of Staff"));
+        assert!(!direct_prompt.contains("Plan-Execute"));
+        assert!(direct_prompt.contains(USER_FACING_SUMMARY_RULE));
+        assert!(direct_prompt.contains(artifacts::ARTIFACT_PROMPT_HINT));
+        let direct_section_len = direct_prompt.len() - artifacts::ARTIFACT_PROMPT_HINT.len();
         assert!(
-            tl_thread_section_len < 1500,
-            "expected compact Tech Lead thread prompt, got {tl_thread_section_len} bytes"
+            direct_section_len < 1500,
+            "expected compact direct thread prompt, got {direct_section_len} bytes"
         );
 
-        let builder_prompt =
-            resolve_thread_system_prompt(&builder, &main_thread, &[], &settings, None);
-        assert!(builder_prompt.contains("@Tech Lead"));
-        assert!(builder_prompt.contains("task-updates"));
-        assert!(builder_prompt.contains("{\"replace\": true, \"tasks\": [...]}"));
-        assert!(builder_prompt.contains("Re-plan if:"));
-        assert!(builder_prompt.contains("feat:"));
-        assert!(builder_prompt.contains("never push unless asked"));
-
         let decision_prompt =
-            resolve_thread_system_prompt(&tech_lead, &decision_thread, &[], &settings, None);
+            resolve_thread_system_prompt(&harness, &decision_thread, &[], &settings, None);
         assert!(decision_prompt.contains("decision-resolution"));
         assert!(decision_prompt.contains("implementation-outcome"));
 
         let sub_prompt =
-            resolve_thread_system_prompt(&builder, &sub_thread, &[], &settings, None);
+            resolve_thread_system_prompt(&harness, &sub_thread, &[], &settings, None);
         assert!(sub_prompt.contains("implementation-outcome"));
         assert!(sub_prompt.contains(USER_FACING_SUMMARY_RULE));
     }
@@ -1411,12 +1582,13 @@ mod tests {
             });
         }
 
+        let harness = default_chat_harness_bot();
         let sys_before =
-            resolve_thread_system_prompt(&tech_lead, &thread_before, &[], &settings, None);
+            resolve_thread_system_prompt(&harness, &thread_before, &[], &settings, None);
         let sys_after =
-            resolve_thread_system_prompt(&tech_lead, &thread_after, &[], &settings, None);
+            resolve_thread_system_prompt(&harness, &thread_after, &[], &settings, None);
         assert_eq!(sys_before, sys_after);
-        assert!(sys_before.contains("in parallel"));
+        assert!(sys_before.contains("parallel tool calls"));
 
         let key_before = integrations::build_acp_session_key(
             format!("thread:{}:{}", thread_before.id, tech_lead.id),
@@ -1454,5 +1626,49 @@ mod tests {
         let delta = build_thread_delta_suffix(&tech_lead.name, Some(volatile_after));
         assert!(delta.starts_with(volatile_after));
         assert!(delta.ends_with("Respond now as Tech Lead."));
+    }
+
+    #[test]
+    fn test_resolve_model_with_override_precedence() {
+        let settings = AppSettings::default();
+        let mut bot = make_test_bot("bot-builder", "Builder", "specialist");
+        bot.antigravity_model = Some("neon".into());
+        let simple_wf = crate::models::ThreadWorkflow {
+            difficulty: "simple".into(),
+            risk: "low".into(),
+            ..Default::default()
+        };
+
+        // 1. Without override, simple/low workflow routes to hydrogen
+        let (prov_default, model_default) =
+            resolve_model_with_override(&bot, &settings, Some(&simple_wf), None);
+        assert_eq!(prov_default, "antigravity");
+        assert_eq!(model_default, "hydrogen");
+
+        // 2. Explicit "neon" override wins over simple/low workflow difficulty routing
+        let (prov_neon, model_neon) =
+            resolve_model_with_override(&bot, &settings, Some(&simple_wf), Some("neon"));
+        assert_eq!(prov_neon, "antigravity");
+        assert_eq!(model_neon, "neon");
+
+        // 3. Explicit Claude model ID overrides provider to claude_code
+        let (prov_claude, model_claude) = resolve_model_with_override(
+            &bot,
+            &settings,
+            Some(&simple_wf),
+            Some("claude-sonnet-4-6"),
+        );
+        assert_eq!(prov_claude, "claude_code");
+        assert_eq!(model_claude, "claude-sonnet-4-6");
+
+        // 4. Explicit custom ACP model ID overrides bot + settings
+        let (prov_acp, model_acp) = resolve_model_with_override(
+            &bot,
+            &settings,
+            Some(&simple_wf),
+            Some("gemini-3-pro-high"),
+        );
+        assert_eq!(prov_acp, "antigravity");
+        assert_eq!(model_acp, "gemini-3-pro-high");
     }
 }

@@ -7,13 +7,13 @@ export type NavEntry =
       view: 'bot';
       botId: string;
       botSettingsOpen: boolean;
-      botSettingsTab: 'about' | 'general' | 'knowledge';
+      botSettingsTab: 'about' | 'general' | 'triggers' | 'code' | 'knowledge';
       botSettingsReturnView?: 'bot' | 'all_agents' | 'thread';
     }
   | {
       view: 'thread';
       threadId: string;
-      subView: 'chat' | 'card_focus' | 'agents_chat' | 'decisions' | 'pr_guide';
+      subView: 'chat' | 'card_focus' | 'decisions' | 'pr_guide';
       sideThreadId: string | null;
       cardFocusKind?: 'decision' | 'message' | null;
       cardFocusId?: string | null;

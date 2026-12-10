@@ -1,9 +1,11 @@
 mod artifacts;
+mod bot_code;
 mod computer;
 mod db;
 mod feedback;
 mod guide_store;
 mod integrations;
+mod linear;
 mod llm;
 mod lsp;
 mod macos;
@@ -84,7 +86,11 @@ async fn auth_middleware(
         return next.run(req).await;
     }
     let path = req.uri().path();
-    if path == "/api/health" || !path.starts_with("/api/") {
+    if path == "/api/health"
+        || path == "/api/webhooks/linear"
+        || path.starts_with("/api/webhooks/bot/")
+        || !path.starts_with("/api/")
+    {
         return next.run(req).await;
     }
 
@@ -175,6 +181,7 @@ async fn main() {
     let db = Database::open(&data_dir).expect("Failed to initialize SQLite database");
     scheduler::spawn_scheduler(db.clone());
     let runs = RunManager::new(db.clone());
+    routes::spawn_linear_awaiting_poller(db.clone(), runs.clone());
     integrations::spawn_acp_prewarm(db.get_settings().unwrap_or_default());
     let resumed = runs.resume_interrupted_runs().await;
     if resumed > 0 {

@@ -213,7 +213,8 @@ const THREAD_SELECT_PREFIX: &str = "SELECT t.id, t.title, t.slug, t.topic, t.sta
              THEN (SELECT COUNT(*) FROM thread_decisions d WHERE d.thread_id = t.id AND d.status = 'open')
              ELSE (SELECT COUNT(*) FROM thread_decisions d WHERE d.side_thread_id = t.id AND d.status = 'open')
         END AS open_decision_count,
-        t.execution_mode, t.acp_working_dir, t.workflow_json, t.worktree_branch, t.worktree_base_repo
+        t.execution_mode, t.acp_working_dir, t.workflow_json, t.worktree_branch, t.worktree_base_repo,
+        t.linear_issue_id, t.linear_issue_identifier, t.linear_issue_url, t.linear_team_id, t.linear_project_id
  FROM threads t";
 
 pub fn compute_cloud_usage_summary(
@@ -290,6 +291,7 @@ pub fn compute_cloud_usage_summary(
 pub struct Database {
     pub conn: Arc<Mutex<Connection>>,
     pub attachments_dir: PathBuf,
+    pub bots_dir: PathBuf,
     pub(crate) secret_key: [u8; 32],
 }
 
@@ -298,6 +300,15 @@ impl Database {
         fs::create_dir_all(data_dir).map_err(|e| format!("create data dir: {e}"))?;
         let attachments_dir = data_dir.join("attachments");
         fs::create_dir_all(&attachments_dir).map_err(|e| format!("create attachments dir: {e}"))?;
+        #[cfg(test)]
+        let bots_dir = std::env::var("CLANKERS_BOTS_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("bots"));
+        #[cfg(not(test))]
+        let bots_dir = crate::bot_code::bots_base_dir();
         let secret_key = load_or_create_secret_key(data_dir)?;
 
         let db_path = data_dir.join("clankers.db");
@@ -305,6 +316,7 @@ impl Database {
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             attachments_dir,
+            bots_dir,
             secret_key,
         };
         db.init_schema()?;
@@ -313,7 +325,10 @@ impl Database {
         db.ensure_v3_persona_migration()?;
         db.ensure_v4_teams_seed()?;
         db.ensure_v5_plan_execute_personas()?;
+        db.ensure_v6_neon_hydrogen_models()?;
+        db.ensure_v7_remove_chief_of_staff()?;
         db.ensure_builtin_connectors()?;
+        db.ensure_all_bot_code_dirs();
         Ok(db)
     }
 
@@ -321,11 +336,13 @@ impl Database {
     pub fn open_in_memory() -> Result<Self, String> {
         let tmp = std::env::temp_dir().join(format!("clankers-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        let bots_dir = tmp.join("bots");
         let secret_key = load_or_create_secret_key(&tmp)?;
         let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             attachments_dir: tmp,
+            bots_dir,
             secret_key,
         };
         db.init_schema()?;
@@ -334,8 +351,19 @@ impl Database {
         db.ensure_v3_persona_migration()?;
         db.ensure_v4_teams_seed()?;
         db.ensure_v5_plan_execute_personas()?;
+        db.ensure_v6_neon_hydrogen_models()?;
+        db.ensure_v7_remove_chief_of_staff()?;
         db.ensure_builtin_connectors()?;
+        db.ensure_all_bot_code_dirs();
         Ok(db)
+    }
+
+    fn ensure_all_bot_code_dirs(&self) {
+        if let Ok(bots) = self.list_bots_with_hidden(true) {
+            for bot in bots {
+                let _ = crate::bot_code::ensure_bot_code_dir(self, &bot);
+            }
+        }
     }
 
     fn init_schema(&self) -> Result<(), String> {
@@ -608,6 +636,75 @@ impl Database {
                 hourly_rate_usd REAL NOT NULL DEFAULT 0.0
             );
             CREATE INDEX IF NOT EXISTS idx_cloud_usage_sessions_started ON cloud_usage_sessions(started_at DESC);
+
+            CREATE TABLE IF NOT EXISTS linear_repo_mappings (
+                id TEXT PRIMARY KEY,
+                linear_scope_type TEXT NOT NULL,
+                linear_scope_id TEXT NOT NULL,
+                linear_scope_name TEXT NOT NULL DEFAULT '',
+                project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+                repo_path TEXT NOT NULL DEFAULT '',
+                clankers_team_id TEXT REFERENCES teams(id) ON DELETE SET NULL,
+                default_model TEXT NOT NULL DEFAULT 'neon',
+                auto_sync_status INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(linear_scope_type, linear_scope_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_linear_repo_mappings_scope ON linear_repo_mappings(linear_scope_type, linear_scope_id);
+
+            CREATE TABLE IF NOT EXISTS linear_awaiting_inputs (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                linear_issue_id TEXT NOT NULL,
+                linear_issue_identifier TEXT NOT NULL DEFAULT '',
+                question_comment_id TEXT,
+                question_body TEXT NOT NULL,
+                mentioned_users_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'waiting',
+                response_comment_id TEXT,
+                response_author TEXT,
+                response_body TEXT,
+                created_at TEXT NOT NULL,
+                answered_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_linear_awaiting_issue_status ON linear_awaiting_inputs(linear_issue_id, status);
+            CREATE INDEX IF NOT EXISTS idx_linear_awaiting_thread_status ON linear_awaiting_inputs(thread_id, status);
+
+            CREATE TABLE IF NOT EXISTS bot_triggers (
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                prompt_template TEXT NOT NULL,
+                interval_minutes INTEGER NOT NULL DEFAULT 60,
+                webhook_secret TEXT,
+                query_type TEXT,
+                query_config_json TEXT NOT NULL DEFAULT '{}',
+                only_on_change INTEGER NOT NULL DEFAULT 0,
+                last_query_hash TEXT,
+                last_run_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_bot_triggers_bot_enabled ON bot_triggers(bot_id, enabled);
+
+            CREATE TABLE IF NOT EXISTS bot_job_runs (
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+                trigger_id TEXT,
+                trigger_name TEXT NOT NULL DEFAULT '',
+                trigger_kind TEXT NOT NULL DEFAULT 'manual',
+                status TEXT NOT NULL DEFAULT 'running',
+                input_preview TEXT NOT NULL DEFAULT '',
+                output_preview TEXT NOT NULL DEFAULT '',
+                error TEXT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                duration_ms INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_bot_job_runs_bot_started ON bot_job_runs(bot_id, started_at DESC);
             ",
         )
         .map_err(|e| format!("init schema: {e}"))?;
@@ -622,6 +719,7 @@ impl Database {
                 ("working_dir", "TEXT"),
                 ("antigravity_model", "TEXT"),
                 ("computer_target", "TEXT NOT NULL DEFAULT 'local'"),
+                ("code_dir", "TEXT"),
             ],
         )?;
         ensure_columns(&conn, "messages", &[("thread_ref_json", "TEXT")])?;
@@ -638,6 +736,11 @@ impl Database {
                 ("workflow_json", "TEXT"),
                 ("worktree_branch", "TEXT"),
                 ("worktree_base_repo", "TEXT"),
+                ("linear_issue_id", "TEXT"),
+                ("linear_issue_identifier", "TEXT"),
+                ("linear_issue_url", "TEXT"),
+                ("linear_team_id", "TEXT"),
+                ("linear_project_id", "TEXT"),
             ],
         )?;
         ensure_columns(
@@ -658,6 +761,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_thread_id, last_message_at DESC);
             CREATE INDEX IF NOT EXISTS idx_threads_parent_msg ON threads(parent_message_id);
             CREATE INDEX IF NOT EXISTS idx_threads_decision ON threads(decision_id);
+            CREATE INDEX IF NOT EXISTS idx_threads_linear_issue ON threads(linear_issue_id);
             CREATE INDEX IF NOT EXISTS idx_thread_messages_meta_created ON thread_messages(created_at DESC) WHERE metadata_json IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_thread_participants_bot ON thread_participants(bot_id);
             CREATE INDEX IF NOT EXISTS idx_thread_decisions_sub_thread ON thread_decisions(sub_thread_id);
@@ -890,37 +994,10 @@ impl Database {
         }
 
         let now = Utc::now();
-        let t_cos = (now - Duration::minutes(5)).to_rfc3339();
         let t_lead = (now - Duration::minutes(12)).to_rfc3339();
         let t_builder = (now - Duration::minutes(18)).to_rfc3339();
 
-        // Seed Chief of Staff, Tech Lead, and Builder personas
-        conn.execute(
-            "INSERT OR IGNORE INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, 0, 0, ?7, ?8, ?8, ?8, 'chief_of_staff', NULL, NULL, NULL)",
-            params![
-                "bot-chief-of-staff",
-                "Chief of Staff",
-                "star",
-                "#f69412",
-                "Orientates your work, breaks down initiatives, and spins up focused Slack-like threads with your personas.",
-                "You are the user's Chief of Staff. Orientate incoming work, break down initiatives, and spin up focused multi-bot threads with the right specialists.",
-                "Drop any initiative or messy task here and I'll spin up a focused thread with the right personas.",
-                t_cos
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-
-        conn.execute(
-            "INSERT OR IGNORE INTO messages (id, bot_id, role, content, attachments_json, reactions_json, request_id, created_at)
-             VALUES ('msg-cos-welcome', 'bot-chief-of-staff', 'assistant', ?1, '[]', '[]', 'req_cos_001', ?2)",
-            params![
-                "Welcome! I'm your **Chief of Staff**. Tell me what you're working on — a launch, a bug, a refactor, or a research track — and I'll break it down and spin up a focused thread with **@Tech Lead**, **@Builder**, **@QA Reviewer**, and **@Researcher**.",
-                t_cos
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-
+        // Seed Tech Lead and Builder personas
         conn.execute(
             "INSERT OR IGNORE INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role, provider, model, working_dir, antigravity_model)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, 0, 0, ?7, ?8, ?8, ?8, 'specialist', NULL, NULL, NULL, 'pro')",
@@ -988,7 +1065,7 @@ impl Database {
 
         conn.execute(
             "INSERT OR IGNORE INTO threads (id, title, slug, topic, status, created_by_bot_id, origin_message_id, pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at)
-             VALUES ('thr-launch-readiness', 'Launch Readiness', 'launch-readiness', 'Pre-launch QA, staging verification, and final engineering sign-off', 'active', 'bot-chief-of-staff', NULL, 1, 0, ?1, ?2, ?3, ?2)",
+             VALUES ('thr-launch-readiness', 'Launch Readiness', 'launch-readiness', 'Pre-launch QA, staging verification, and final engineering sign-off', 'active', 'bot-tech-lead', NULL, 1, 0, ?1, ?2, ?3, ?2)",
             params![
                 "Staging /register hydrates cleanly with 0 console errors; SSR fallback ticket tracked.",
                 t_lr_3,
@@ -999,7 +1076,7 @@ impl Database {
 
         conn.execute(
             "INSERT OR IGNORE INTO thread_participants (thread_id, bot_id, is_lead, joined_at)
-             VALUES ('thr-launch-readiness', 'bot-chief-of-staff', 1, ?1)",
+             VALUES ('thr-launch-readiness', 'bot-tech-lead', 1, ?1)",
             params![t_lr_1],
         )
         .map_err(|e| e.to_string())?;
@@ -1025,10 +1102,10 @@ impl Database {
         let lr_msgs = vec![
             (
                 "tmsg-lr-1",
-                "bot-chief-of-staff",
-                "Chief of Staff",
-                "star",
-                "#f69412",
+                "bot-tech-lead",
+                "Tech Lead",
+                "flower",
+                "#1884fc",
                 None::<&str>,
                 "Spinning up **#launch-readiness** to coordinate final pre-release checks. @Builder please verify build & API health; @QA Reviewer please confirm staging `/register` sign-off.",
                 r#"["bot-builder","bot-qa-reviewer"]"#,
@@ -1047,10 +1124,10 @@ impl Database {
             ),
             (
                 "tmsg-lr-3",
-                if has_qa { "bot-qa-reviewer" } else { "bot-chief-of-staff" },
-                if has_qa { "QA Reviewer" } else { "Chief of Staff" },
-                if has_qa { "square" } else { "star" },
-                if has_qa { "#fc2c3e" } else { "#f69412" },
+                if has_qa { "bot-qa-reviewer" } else { "bot-tech-lead" },
+                if has_qa { "QA Reviewer" } else { "Tech Lead" },
+                if has_qa { "square" } else { "flower" },
+                if has_qa { "#fc2c3e" } else { "#1884fc" },
                 None::<&str>,
                 "Staging `/register` hydrates cleanly with 0 console errors; SSR fallback ticket is tracked for the follow-up sprint. Ready to ship!",
                 "[]",
@@ -1072,7 +1149,7 @@ impl Database {
 
         conn.execute(
             "INSERT OR IGNORE INTO threads (id, title, slug, topic, status, created_by_bot_id, origin_message_id, pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at)
-             VALUES ('thr-architecture-review', 'Architecture Review', 'architecture-review', 'System design, trade-offs, and implementation handoff across the team', 'active', 'bot-chief-of-staff', NULL, 0, 1, ?1, ?2, ?3, ?2)",
+             VALUES ('thr-architecture-review', 'Architecture Review', 'architecture-review', 'System design, trade-offs, and implementation handoff across the team', 'active', 'bot-tech-lead', NULL, 0, 1, ?1, ?2, ?3, ?2)",
             params![
                 "Aligned on splitting system design & reviews to @Tech Lead, implementation to @Builder, and benchmarks to @Researcher.",
                 t_ar_3,
@@ -1082,8 +1159,7 @@ impl Database {
         .map_err(|e| e.to_string())?;
 
         for (bid, is_lead) in [
-            ("bot-chief-of-staff", 1i64),
-            ("bot-tech-lead", 0i64),
+            ("bot-tech-lead", 1i64),
             ("bot-builder", 0i64),
         ] {
             conn.execute(
@@ -1109,10 +1185,10 @@ impl Database {
         let ar_msgs = vec![
             (
                 "tmsg-ar-1",
-                "bot-chief-of-staff",
-                "Chief of Staff",
-                "star",
-                "#f69412",
+                "bot-tech-lead",
+                "Tech Lead",
+                "flower",
+                "#1884fc",
                 None::<&str>,
                 "Opened **#architecture-review** so @Tech Lead, @Builder, and @Researcher have a clean contract for multi-step technical work.",
                 r#"["bot-tech-lead","bot-builder","bot-researcher"]"#,
@@ -1308,8 +1384,10 @@ impl Database {
         Ok(())
     }
 
+    /// Legacy migration marker kept for schema compatibility; fresh workspaces no longer seed
+    /// multi-bot teams (chats run directly with a single primary LLM + Linear/repo context).
     pub fn ensure_v4_teams_seed(&self) -> Result<(), String> {
-        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let already: Option<String> = conn
             .query_row(
                 "SELECT value_json FROM settings WHERE key = 'migration_v4_teams'",
@@ -1321,164 +1399,11 @@ impl Database {
         if already.is_some() {
             return Ok(());
         }
-
-        let team_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM teams", [], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-
-        if team_count == 0 {
-            let existing_bots: Vec<(String, String, String, String)> = {
-                let mut stmt = conn
-                    .prepare("SELECT id, name, description, role FROM bots ORDER BY created_at ASC, id ASC")
-                    .map_err(|e| e.to_string())?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, Option<String>>(3)?
-                                .unwrap_or_else(|| "specialist".to_string()),
-                        ))
-                    })
-                    .map_err(|e| e.to_string())?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(row.map_err(|e| e.to_string())?);
-                }
-                out
-            };
-
-            let find_bot = |pred: &dyn Fn(&str, &str, &str) -> bool| -> Option<String> {
-                existing_bots
-                    .iter()
-                    .find(|(id, name, _desc, role)| pred(id, name, role))
-                    .map(|(id, _, _, _)| id.clone())
-            };
-
-            let chief_id = find_bot(&|id, name, role| {
-                role == "chief_of_staff"
-                    || id == "bot-chief-of-staff"
-                    || name.to_lowercase().contains("chief of staff")
-            });
-            let tech_lead_id = find_bot(&|id, name, _role| {
-                id == "bot-tech-lead"
-                    || id == "bot-antigravity"
-                    || name.to_lowercase().contains("tech lead")
-            });
-            let builder_id = find_bot(&|id, name, _role| {
-                id == "bot-builder"
-                    || id == "bot-claude-code"
-                    || name.to_lowercase().contains("builder")
-            });
-            let qa_id = find_bot(&|id, name, _role| {
-                id == "bot-qa-reviewer"
-                    || id == "bot-qa-tester"
-                    || name.to_lowercase().contains("qa")
-            });
-            let researcher_id = find_bot(&|id, name, _role| {
-                id == "bot-researcher"
-                    || id == "bot-research-scout"
-                    || name.to_lowercase().contains("research")
-            });
-
-            let mut product_members: Vec<String> = Vec::new();
-            for opt in [&chief_id, &tech_lead_id, &builder_id, &qa_id] {
-                if let Some(bid) = opt {
-                    if !product_members.contains(bid) {
-                        product_members.push(bid.clone());
-                    }
-                }
-            }
-
-            let mut marketing_members: Vec<String> = Vec::new();
-            for opt in [&chief_id, &researcher_id] {
-                if let Some(bid) = opt {
-                    if !marketing_members.contains(bid) {
-                        marketing_members.push(bid.clone());
-                    }
-                }
-            }
-            for (id, name, desc, _role) in &existing_bots {
-                let hay = format!("{} {}", name.to_lowercase(), desc.to_lowercase());
-                if (hay.contains("marketing")
-                    || hay.contains("growth")
-                    || hay.contains("copy")
-                    || hay.contains("content"))
-                    && !marketing_members.contains(id)
-                {
-                    marketing_members.push(id.clone());
-                }
-            }
-
-            let mut research_members: Vec<String> = Vec::new();
-            for opt in [&chief_id, &researcher_id, &tech_lead_id] {
-                if let Some(bid) = opt {
-                    if !research_members.contains(bid) {
-                        research_members.push(bid.clone());
-                    }
-                }
-            }
-
-            let now = Utc::now();
-            let seed_teams = [
-                (
-                    "team-product",
-                    "Product Team",
-                    "Architecture, implementation, and QA delivery.",
-                    "#1884fc",
-                    product_members,
-                ),
-                (
-                    "team-marketing",
-                    "Marketing Team",
-                    "Campaigns, positioning, messaging, and audience research.",
-                    "#f9670e",
-                    marketing_members,
-                ),
-                (
-                    "team-research",
-                    "Research Team",
-                    "Deep dives, benchmarks, and strategic synthesis.",
-                    "#905afb",
-                    research_members,
-                ),
-            ];
-
-            let tx = conn.transaction().map_err(|e| e.to_string())?;
-            for (t_idx, (tid, name, desc, color, members)) in seed_teams.iter().enumerate() {
-                let ts = (now + Duration::milliseconds(t_idx as i64)).to_rfc3339();
-                tx.execute(
-                    "INSERT OR IGNORE INTO teams (id, name, description, color, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                    params![tid, name, desc, color, ts],
-                )
-                .map_err(|e| e.to_string())?;
-
-                for (m_idx, bid) in members.iter().enumerate() {
-                    let m_ts = (now + Duration::milliseconds((t_idx * 100 + m_idx) as i64)).to_rfc3339();
-                    tx.execute(
-                        "INSERT OR IGNORE INTO team_members (team_id, bot_id, added_at)
-                         VALUES (?1, ?2, ?3)",
-                        params![tid, bid, m_ts],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-            }
-            tx.execute(
-                "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('migration_v4_teams', '\"done\"')",
-                [],
-            )
-            .map_err(|e| e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())?;
-        } else {
-            conn.execute(
-                "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('migration_v4_teams', '\"done\"')",
-                [],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('migration_v4_teams', '\"done\"')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1548,6 +1473,103 @@ impl Database {
         Ok(())
     }
 
+    /// Idempotently upgrades legacy `pro` / `flash` model defaults to `neon` (for coding)
+    /// while preserving any custom user model overrides.
+    pub fn ensure_v6_neon_hydrogen_models(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let already: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'migration_v6_neon_hydrogen'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if already.is_some() {
+            return Ok(());
+        }
+
+        conn.execute(
+            "UPDATE bots
+             SET antigravity_model = 'neon'
+             WHERE id IN ('bot-tech-lead', 'bot-antigravity', 'bot-builder', 'bot-claude-code')
+               AND LOWER(TRIM(COALESCE(antigravity_model, ''))) IN ('pro', 'flash')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        if let Some(raw_app) = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'app'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        {
+            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw_app) {
+                let needs_upgrade = val
+                    .get("antigravity_model")
+                    .and_then(|v| v.as_str())
+                    .map(|s| {
+                        let low = s.trim().to_ascii_lowercase();
+                        low == "flash" || low == "pro"
+                    })
+                    .unwrap_or(false);
+                if needs_upgrade {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "antigravity_model".to_string(),
+                            serde_json::Value::String("neon".to_string()),
+                        );
+                    }
+                    if let Ok(updated_json) = serde_json::to_string(&val) {
+                        let _ = conn.execute(
+                            "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('app', ?1)",
+                            params![updated_json],
+                        );
+                    }
+                }
+            }
+        }
+
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('migration_v6_neon_hydrogen', '\"done\"')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn ensure_v7_remove_chief_of_staff(&self) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let already: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'migration_v7_remove_chief_of_staff'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if already.is_some() {
+            return Ok(());
+        }
+
+        // Clean up seeded Chief of Staff cleanly (cascades from team_members, thread_participants, messages)
+        let _ = conn.execute(
+            "UPDATE threads SET created_by_bot_id = NULL WHERE created_by_bot_id = 'bot-chief-of-staff'",
+            [],
+        );
+        let _ = conn.execute("DELETE FROM bots WHERE id = 'bot-chief-of-staff'", []);
+
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('migration_v7_remove_chief_of_staff', '\"done\"')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     fn row_to_bot(r: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
         Ok(Bot {
             id: r.get(0)?,
@@ -1578,6 +1600,7 @@ impl Database {
                 &r.get::<_, Option<String>>(24)?
                     .unwrap_or_else(default_computer_target),
             ),
+            code_dir: r.get(25)?,
         })
     }
 
@@ -1607,14 +1630,14 @@ impl Database {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, antigravity_model, computer_target
+                    role, provider, model, working_dir, antigravity_model, computer_target, code_dir
              FROM bots
              ORDER BY pinned DESC, last_message_at DESC"
         } else {
             "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                     section, hidden, unread_count, voice, voice_speed, language, computer_status,
                     last_message_preview, last_message_at, created_at, updated_at,
-                    role, provider, model, working_dir, antigravity_model, computer_target
+                    role, provider, model, working_dir, antigravity_model, computer_target, code_dir
              FROM bots
              WHERE hidden = 0
              ORDER BY pinned DESC, last_message_at DESC"
@@ -1639,13 +1662,24 @@ impl Database {
                 "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                         section, hidden, unread_count, voice, voice_speed, language, computer_status,
                         last_message_preview, last_message_at, created_at, updated_at,
-                        role, provider, model, working_dir, antigravity_model, computer_target
+                        role, provider, model, working_dir, antigravity_model, computer_target, code_dir
                  FROM bots WHERE id = ?1",
             )
             .map_err(|e| e.to_string())?;
         stmt.query_row(params![id], Self::row_to_bot)
             .optional()
             .map_err(|e| e.to_string())
+    }
+
+    pub fn set_bot_code_dir(&self, bot_id: &str, code_dir: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE bots SET code_dir = ?1, updated_at = ?2 WHERE id = ?3",
+            params![code_dir.trim(), now, bot_id.trim()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn create_bot(&self, req: CreateBotReq) -> Result<Bot, String> {
@@ -1669,6 +1703,8 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         }
+        let created = self.get_bot(&id)?.ok_or_else(|| "Bot not found".to_string())?;
+        let _ = crate::bot_code::ensure_bot_code_dir(self, &created);
         self.get_bot(&id)?.ok_or_else(|| "Bot not found".to_string())
     }
 
@@ -2461,6 +2497,546 @@ impl Database {
         Ok(n > 0)
     }
 
+    pub fn list_all_skills(&self) -> Result<Vec<WorkspaceSkill>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT s.id, s.bot_id, s.name, s.description, s.instructions, s.enabled, s.created_at, b.name
+                 FROM skills s
+                 INNER JOIN bots b ON b.id = s.bot_id
+                 WHERE s.enabled = 1
+                 ORDER BY LOWER(s.name) ASC, s.created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(WorkspaceSkill {
+                    skill: Skill {
+                        id: r.get(0)?,
+                        bot_id: r.get(1)?,
+                        name: r.get(2)?,
+                        description: r.get(3)?,
+                        instructions: r.get(4)?,
+                        enabled: r.get::<_, i64>(5)? != 0,
+                        created_at: r.get(6)?,
+                    },
+                    bot_name: r.get(7)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_skills_by_ids(&self, ids: &[String]) -> Result<Vec<Skill>, String> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw_id in ids {
+            let id = raw_id.trim();
+            if id.is_empty() || !seen.insert(id.to_string()) {
+                continue;
+            }
+            if let Some(skill) = conn
+                .query_row(
+                    "SELECT id, bot_id, name, description, instructions, enabled, created_at
+                     FROM skills WHERE id = ?1",
+                    params![id],
+                    |r| {
+                        Ok(Skill {
+                            id: r.get(0)?,
+                            bot_id: r.get(1)?,
+                            name: r.get(2)?,
+                            description: r.get(3)?,
+                            instructions: r.get(4)?,
+                            enabled: r.get::<_, i64>(5)? != 0,
+                            created_at: r.get(6)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            {
+                out.push(skill);
+            }
+        }
+        Ok(out)
+    }
+
+    // Autonomous Bot Triggers & Job Runs
+    fn local_bot_webhook_url(trigger_id: &str) -> String {
+        let port: u16 = std::env::var("CLANKERS_PORT")
+            .or_else(|_| std::env::var("PORT"))
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(47821);
+        format!("http://127.0.0.1:{port}/api/webhooks/bot/{trigger_id}")
+    }
+
+    fn normalize_trigger_kind(kind: &str) -> Result<String, String> {
+        let k = kind.trim().to_ascii_lowercase();
+        match k.as_str() {
+            "loop" | "webhook" | "query" => Ok(k),
+            _ => Err("Trigger kind must be 'loop', 'webhook', or 'query'".to_string()),
+        }
+    }
+
+    fn normalize_query_type(qt: Option<&str>) -> Result<Option<String>, String> {
+        let Some(raw) = qt.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let low = raw.to_ascii_lowercase();
+        match low.as_str() {
+            "http" | "linear" | "shell" => Ok(Some(low)),
+            _ => Err("query_type must be 'http', 'linear', or 'shell'".to_string()),
+        }
+    }
+
+    fn row_to_bot_trigger(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotTrigger> {
+        let id: String = r.get(0)?;
+        let kind: String = r.get(3)?;
+        let secret_col: Option<String> = r.get(7)?;
+        let has_secret = secret_col
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let webhook_url = if kind == "webhook" {
+            Some(Self::local_bot_webhook_url(&id))
+        } else {
+            None
+        };
+        let qcfg_raw: String = r.get(9)?;
+        let query_config: serde_json::Value =
+            serde_json::from_str(&qcfg_raw).unwrap_or_else(|_| serde_json::json!({}));
+        Ok(BotTrigger {
+            id,
+            bot_id: r.get(1)?,
+            name: r.get(2)?,
+            kind,
+            enabled: r.get::<_, i64>(4)? != 0,
+            prompt_template: r.get(5)?,
+            interval_minutes: r.get(6)?,
+            has_secret,
+            webhook_url,
+            query_type: r.get(8)?,
+            query_config,
+            only_on_change: r.get::<_, i64>(10)? != 0,
+            last_query_hash: r.get(11)?,
+            last_run_at: r.get(12)?,
+            created_at: r.get(13)?,
+            updated_at: r.get(14)?,
+        })
+    }
+
+    pub fn list_bot_triggers(&self, bot_id: &str) -> Result<Vec<BotTrigger>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, bot_id, name, kind, enabled, prompt_template, interval_minutes,
+                        webhook_secret, query_type, query_config_json, only_on_change,
+                        last_query_hash, last_run_at, created_at, updated_at
+                 FROM bot_triggers
+                 WHERE bot_id = ?1
+                 ORDER BY created_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![bot_id.trim()], Self::row_to_bot_trigger)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_enabled_scheduled_triggers(&self) -> Result<Vec<BotTrigger>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, bot_id, name, kind, enabled, prompt_template, interval_minutes,
+                        webhook_secret, query_type, query_config_json, only_on_change,
+                        last_query_hash, last_run_at, created_at, updated_at
+                 FROM bot_triggers
+                 WHERE enabled = 1 AND kind IN ('loop', 'query')
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], Self::row_to_bot_trigger)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_bot_trigger(&self, trigger_id: &str) -> Result<Option<BotTrigger>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, bot_id, name, kind, enabled, prompt_template, interval_minutes,
+                    webhook_secret, query_type, query_config_json, only_on_change,
+                    last_query_hash, last_run_at, created_at, updated_at
+             FROM bot_triggers
+             WHERE id = ?1",
+            params![trigger_id.trim()],
+            Self::row_to_bot_trigger,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn get_bot_trigger_secret(&self, trigger_id: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT webhook_secret FROM bot_triggers WHERE id = ?1",
+                params![trigger_id.trim()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(Some(stored)) = raw else {
+            return Ok(None);
+        };
+        if stored.trim().is_empty() {
+            return Ok(None);
+        }
+        let plain = decrypt_secret(&self.secret_key, &stored)?;
+        let trimmed = plain.trim().to_string();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed))
+        }
+    }
+
+    pub fn create_bot_trigger(
+        &self,
+        bot_id: &str,
+        req: CreateBotTriggerReq,
+    ) -> Result<BotTrigger, String> {
+        let name = req.name.trim().to_string();
+        if name.is_empty() {
+            return Err("Trigger name cannot be empty".to_string());
+        }
+        let prompt_template = req.prompt_template.trim().to_string();
+        if prompt_template.is_empty() {
+            return Err("Prompt template cannot be empty".to_string());
+        }
+        let kind = Self::normalize_trigger_kind(&req.kind)?;
+        let query_type = Self::normalize_query_type(req.query_type.as_deref())?;
+        if kind == "query" && query_type.is_none() {
+            return Err("query_type ('http', 'linear', or 'shell') is required for query triggers".to_string());
+        }
+        let interval_minutes = req.interval_minutes.max(1);
+        let encrypted_secret = match req
+            .webhook_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(s) => Some(encrypt_secret(&self.secret_key, s)?),
+            None => None,
+        };
+        let qcfg_val = req.query_config.unwrap_or_else(|| serde_json::json!({}));
+        let qcfg_json = serde_json::to_string(&qcfg_val).unwrap_or_else(|_| "{}".to_string());
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let id = format!("trg-{}", Uuid::new_v4());
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO bot_triggers
+                (id, bot_id, name, kind, enabled, prompt_template, interval_minutes, webhook_secret,
+                 query_type, query_config_json, only_on_change, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+            params![
+                id,
+                bot_id.trim(),
+                name,
+                kind,
+                req.enabled as i64,
+                prompt_template,
+                interval_minutes,
+                encrypted_secret,
+                query_type,
+                qcfg_json,
+                req.only_on_change as i64,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.query_row(
+            "SELECT id, bot_id, name, kind, enabled, prompt_template, interval_minutes,
+                    webhook_secret, query_type, query_config_json, only_on_change,
+                    last_query_hash, last_run_at, created_at, updated_at
+             FROM bot_triggers WHERE id = ?1",
+            params![id],
+            Self::row_to_bot_trigger,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn update_bot_trigger(
+        &self,
+        trigger_id: &str,
+        req: UpdateBotTriggerReq,
+    ) -> Result<Option<BotTrigger>, String> {
+        let Some(existing) = self.get_bot_trigger(trigger_id)? else {
+            return Ok(None);
+        };
+        let name = match req.name {
+            Some(n) => {
+                let t = n.trim().to_string();
+                if t.is_empty() {
+                    return Err("Trigger name cannot be empty".to_string());
+                }
+                t
+            }
+            None => existing.name,
+        };
+        let kind = match req.kind {
+            Some(k) => Self::normalize_trigger_kind(&k)?,
+            None => existing.kind,
+        };
+        let enabled = req.enabled.unwrap_or(existing.enabled);
+        let prompt_template = match req.prompt_template {
+            Some(p) => {
+                let t = p.trim().to_string();
+                if t.is_empty() {
+                    return Err("Prompt template cannot be empty".to_string());
+                }
+                t
+            }
+            None => existing.prompt_template,
+        };
+        let interval_minutes = req
+            .interval_minutes
+            .unwrap_or(existing.interval_minutes)
+            .max(1);
+        let query_type = match req.query_type {
+            Some(qt_opt) => Self::normalize_query_type(qt_opt.as_deref())?,
+            None => existing.query_type,
+        };
+        if kind == "query" && query_type.is_none() {
+            return Err("query_type ('http', 'linear', or 'shell') is required for query triggers".to_string());
+        }
+        let qcfg_val = req.query_config.unwrap_or(existing.query_config);
+        let qcfg_json = serde_json::to_string(&qcfg_val).unwrap_or_else(|_| "{}".to_string());
+        let only_on_change = req.only_on_change.unwrap_or(existing.only_on_change);
+        let now = Utc::now().to_rfc3339();
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if let Some(secret_opt) = req.webhook_secret {
+            let enc = match secret_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => Some(encrypt_secret(&self.secret_key, s)?),
+                None => None,
+            };
+            conn.execute(
+                "UPDATE bot_triggers
+                 SET name=?1, kind=?2, enabled=?3, prompt_template=?4, interval_minutes=?5,
+                     webhook_secret=?6, query_type=?7, query_config_json=?8, only_on_change=?9, updated_at=?10
+                 WHERE id=?11",
+                params![
+                    name,
+                    kind,
+                    enabled as i64,
+                    prompt_template,
+                    interval_minutes,
+                    enc,
+                    query_type,
+                    qcfg_json,
+                    only_on_change as i64,
+                    now,
+                    trigger_id.trim()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "UPDATE bot_triggers
+                 SET name=?1, kind=?2, enabled=?3, prompt_template=?4, interval_minutes=?5,
+                     query_type=?6, query_config_json=?7, only_on_change=?8, updated_at=?9
+                 WHERE id=?10",
+                params![
+                    name,
+                    kind,
+                    enabled as i64,
+                    prompt_template,
+                    interval_minutes,
+                    query_type,
+                    qcfg_json,
+                    only_on_change as i64,
+                    now,
+                    trigger_id.trim()
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        conn.query_row(
+            "SELECT id, bot_id, name, kind, enabled, prompt_template, interval_minutes,
+                    webhook_secret, query_type, query_config_json, only_on_change,
+                    last_query_hash, last_run_at, created_at, updated_at
+             FROM bot_triggers WHERE id = ?1",
+            params![trigger_id.trim()],
+            Self::row_to_bot_trigger,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_bot_trigger(&self, trigger_id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute("DELETE FROM bot_triggers WHERE id = ?1", params![trigger_id.trim()])
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn mark_bot_trigger_ran(
+        &self,
+        trigger_id: &str,
+        last_query_hash: Option<&str>,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+        if let Some(hash) = last_query_hash {
+            conn.execute(
+                "UPDATE bot_triggers SET last_run_at = ?1, last_query_hash = ?2, updated_at = ?1 WHERE id = ?3",
+                params![now, hash, trigger_id.trim()],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "UPDATE bot_triggers SET last_run_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![now, trigger_id.trim()],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn row_to_bot_job_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<BotJobRun> {
+        Ok(BotJobRun {
+            id: r.get(0)?,
+            bot_id: r.get(1)?,
+            trigger_id: r.get(2)?,
+            trigger_name: r.get(3)?,
+            trigger_kind: r.get(4)?,
+            status: r.get(5)?,
+            input_preview: r.get(6)?,
+            output_preview: r.get(7)?,
+            error: r.get(8)?,
+            started_at: r.get(9)?,
+            finished_at: r.get(10)?,
+            duration_ms: r.get(11)?,
+        })
+    }
+
+    pub fn create_bot_job_run(
+        &self,
+        bot_id: &str,
+        trigger_id: Option<&str>,
+        trigger_name: &str,
+        trigger_kind: &str,
+        input_preview: &str,
+    ) -> Result<BotJobRun, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let id = format!("job-{}", Uuid::new_v4());
+        let now = Utc::now().to_rfc3339();
+        let trimmed_in: String = input_preview.trim().chars().take(1200).collect();
+        conn.execute(
+            "INSERT INTO bot_job_runs
+                (id, bot_id, trigger_id, trigger_name, trigger_kind, status, input_preview, output_preview, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, '', ?7)",
+            params![
+                id,
+                bot_id.trim(),
+                trigger_id,
+                trigger_name.trim(),
+                trigger_kind.trim(),
+                trimmed_in,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.query_row(
+            "SELECT id, bot_id, trigger_id, trigger_name, trigger_kind, status,
+                    input_preview, output_preview, error, started_at, finished_at, duration_ms
+             FROM bot_job_runs WHERE id = ?1",
+            params![id],
+            Self::row_to_bot_job_run,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn finish_bot_job_run(
+        &self,
+        run_id: &str,
+        status: &str,
+        output_preview: &str,
+        error: Option<&str>,
+        duration_ms: i64,
+    ) -> Result<Option<BotJobRun>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+        let trimmed_out: String = output_preview.trim().chars().take(2400).collect();
+        conn.execute(
+            "UPDATE bot_job_runs
+             SET status = ?2, output_preview = ?3, error = ?4, finished_at = ?5, duration_ms = ?6
+             WHERE id = ?1",
+            params![run_id.trim(), status, trimmed_out, error, now, duration_ms],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.query_row(
+            "SELECT id, bot_id, trigger_id, trigger_name, trigger_kind, status,
+                    input_preview, output_preview, error, started_at, finished_at, duration_ms
+             FROM bot_job_runs WHERE id = ?1",
+            params![run_id.trim()],
+            Self::row_to_bot_job_run,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_bot_job_runs(&self, bot_id: &str, limit: usize) -> Result<Vec<BotJobRun>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let cap = limit.clamp(1, 100) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, bot_id, trigger_id, trigger_name, trigger_kind, status,
+                        input_preview, output_preview, error, started_at, finished_at, duration_ms
+                 FROM bot_job_runs
+                 WHERE bot_id = ?1
+                 ORDER BY started_at DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![bot_id.trim(), cap], Self::row_to_bot_job_run)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
     // Connectors
     fn row_to_connector(r: &rusqlite::Row<'_>) -> rusqlite::Result<Connector> {
         let creds: Option<String> = r.get(8)?;
@@ -2617,6 +3193,43 @@ impl Database {
             .execute("DELETE FROM connectors WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(n > 0)
+    }
+
+    pub fn get_connector_token(&self, id_or_app_id: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let raw_opt: Option<Option<String>> = conn
+            .query_row(
+                "SELECT credentials FROM connectors
+                 WHERE id = ?1 OR (app_id = ?1 AND bot_id IS NULL)
+                 ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END
+                 LIMIT 1",
+                params![id_or_app_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(Some(stored)) = raw_opt else {
+            return Ok(None);
+        };
+        if stored.trim().is_empty() {
+            return Ok(None);
+        }
+        let decrypted = decrypt_secret(&self.secret_key, &stored)?;
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&decrypted) {
+            let tok = val
+                .get("token")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            return Ok(tok);
+        }
+        let trimmed = decrypted.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_string()))
+        }
     }
 
     // Vault
@@ -3042,7 +3655,576 @@ impl Database {
             worktree_base_repo: r.get(24)?,
             workflow,
             projects: Vec::new(),
+            linear_issue_id: r.get(25)?,
+            linear_issue_identifier: r.get(26)?,
+            linear_issue_url: r.get(27)?,
+            linear_team_id: r.get(28)?,
+            linear_project_id: r.get(29)?,
         })
+    }
+
+    pub fn set_thread_linear_link(
+        &self,
+        thread_id: &str,
+        issue_id: &str,
+        identifier: &str,
+        url: Option<&str>,
+        team_id: Option<&str>,
+        project_id: Option<&str>,
+    ) -> Result<Option<Thread>, String> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            let n = conn
+                .execute(
+                    "UPDATE threads
+                     SET linear_issue_id = ?1,
+                         linear_issue_identifier = ?2,
+                         linear_issue_url = ?3,
+                         linear_team_id = ?4,
+                         linear_project_id = ?5,
+                         updated_at = ?6
+                     WHERE id = ?7",
+                    params![issue_id, identifier, url, team_id, project_id, now, thread_id],
+                )
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Ok(None);
+            }
+        }
+        self.get_thread(thread_id)
+    }
+
+    pub fn find_thread_by_linear_issue(&self, linear_issue_id: &str) -> Result<Option<Thread>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = format!(
+            "{THREAD_SELECT_PREFIX} WHERE t.linear_issue_id = ?1 AND t.parent_thread_id IS NULL ORDER BY t.updated_at DESC LIMIT 1"
+        );
+        let mut thread = conn
+            .query_row(&sql, params![linear_issue_id], Self::row_to_thread)
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(ref mut t) = thread {
+            Self::hydrate_threads_conn(&conn, std::slice::from_mut(t))?;
+        }
+        Ok(thread)
+    }
+
+    pub fn list_threads_with_linear_issues(&self) -> Result<Vec<Thread>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = format!(
+            "{THREAD_SELECT_PREFIX} WHERE t.linear_issue_id IS NOT NULL AND t.parent_thread_id IS NULL AND t.status != 'archived' ORDER BY t.updated_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], Self::row_to_thread)
+            .map_err(|e| e.to_string())?;
+        let mut threads = Vec::new();
+        for r in rows {
+            threads.push(r.map_err(|e| e.to_string())?);
+        }
+        Self::hydrate_threads_conn(&conn, &mut threads)?;
+        Ok(threads)
+    }
+
+    fn row_to_linear_repo_mapping(r: &rusqlite::Row<'_>) -> rusqlite::Result<LinearRepoMapping> {
+        Ok(LinearRepoMapping {
+            id: r.get(0)?,
+            linear_scope_type: r.get(1)?,
+            linear_scope_id: r.get(2)?,
+            linear_scope_name: r.get(3)?,
+            project_id: r.get(4)?,
+            repo_path: r.get(5)?,
+            clankers_team_id: r.get(6)?,
+            default_model: r
+                .get::<_, Option<String>>(7)?
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "neon".to_string()),
+            auto_sync_status: r.get::<_, i64>(8)? != 0,
+            created_at: r.get(9)?,
+            updated_at: r.get(10)?,
+        })
+    }
+
+    pub fn list_linear_repo_mappings(&self) -> Result<Vec<LinearRepoMapping>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, linear_scope_type, linear_scope_id, linear_scope_name, project_id, repo_path,
+                        clankers_team_id, default_model, auto_sync_status, created_at, updated_at
+                 FROM linear_repo_mappings
+                 ORDER BY linear_scope_type ASC, linear_scope_name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], Self::row_to_linear_repo_mapping)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_linear_repo_mapping(
+        &self,
+        req: UpsertLinearRepoMappingReq,
+    ) -> Result<LinearRepoMapping, String> {
+        let scope_type = match req.linear_scope_type.trim().to_ascii_lowercase().as_str() {
+            "project" => "project".to_string(),
+            "team" => "team".to_string(),
+            other => return Err(format!("Invalid linear_scope_type '{other}' (expected 'team' or 'project')")),
+        };
+        let scope_id = req.linear_scope_id.trim().to_string();
+        if scope_id.is_empty() {
+            return Err("linear_scope_id cannot be empty".to_string());
+        }
+        let scope_name = req.linear_scope_name.trim().to_string();
+        let default_model = match req.default_model.trim().to_ascii_lowercase().as_str() {
+            "hydrogen" => "hydrogen".to_string(),
+            "" | "neon" => "neon".to_string(),
+            other => other.to_string(),
+        };
+        let now = Utc::now().to_rfc3339();
+        let id = format!("lmap-{}", Uuid::new_v4());
+        let project_id = req
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let clankers_team_id = req
+            .clankers_team_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut repo_path = req.repo_path.trim().to_string();
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if repo_path.is_empty() {
+            if let Some(ref pid) = project_id {
+                if let Ok(Some(p)) = conn
+                    .query_row("SELECT path FROM projects WHERE id = ?1", params![pid], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()
+                {
+                    repo_path = p;
+                }
+            }
+        }
+
+        conn.execute(
+            "INSERT INTO linear_repo_mappings
+                (id, linear_scope_type, linear_scope_id, linear_scope_name, project_id, repo_path,
+                 clankers_team_id, default_model, auto_sync_status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+             ON CONFLICT(linear_scope_type, linear_scope_id) DO UPDATE SET
+                linear_scope_name = CASE WHEN excluded.linear_scope_name != '' THEN excluded.linear_scope_name ELSE linear_repo_mappings.linear_scope_name END,
+                project_id = excluded.project_id,
+                repo_path = excluded.repo_path,
+                clankers_team_id = excluded.clankers_team_id,
+                default_model = excluded.default_model,
+                auto_sync_status = excluded.auto_sync_status,
+                updated_at = excluded.updated_at",
+            params![
+                id,
+                scope_type,
+                scope_id,
+                scope_name,
+                project_id,
+                repo_path,
+                clankers_team_id,
+                default_model,
+                if req.auto_sync_status { 1i64 } else { 0i64 },
+                now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.query_row(
+            "SELECT id, linear_scope_type, linear_scope_id, linear_scope_name, project_id, repo_path,
+                    clankers_team_id, default_model, auto_sync_status, created_at, updated_at
+             FROM linear_repo_mappings
+             WHERE linear_scope_type = ?1 AND linear_scope_id = ?2",
+            params![scope_type, scope_id],
+            Self::row_to_linear_repo_mapping,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_linear_repo_mapping(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let n = conn
+            .execute(
+                "DELETE FROM linear_repo_mappings WHERE linear_scope_type = ?1 AND linear_scope_id = ?2",
+                params![scope_type.trim().to_ascii_lowercase(), scope_id.trim()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn resolve_linear_repo_mapping(
+        &self,
+        project_id: Option<&str>,
+        team_id: Option<&str>,
+    ) -> Result<Option<LinearRepoMapping>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(m) = conn
+                .query_row(
+                    "SELECT id, linear_scope_type, linear_scope_id, linear_scope_name, project_id, repo_path,
+                            clankers_team_id, default_model, auto_sync_status, created_at, updated_at
+                     FROM linear_repo_mappings
+                     WHERE linear_scope_type = 'project' AND linear_scope_id = ?1",
+                    params![pid],
+                    Self::row_to_linear_repo_mapping,
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(Some(m));
+            }
+        }
+        if let Some(tid) = team_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(m) = conn
+                .query_row(
+                    "SELECT id, linear_scope_type, linear_scope_id, linear_scope_name, project_id, repo_path,
+                            clankers_team_id, default_model, auto_sync_status, created_at, updated_at
+                     FROM linear_repo_mappings
+                     WHERE linear_scope_type = 'team' AND linear_scope_id = ?1",
+                    params![tid],
+                    Self::row_to_linear_repo_mapping,
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(Some(m));
+            }
+        }
+        Ok(None)
+    }
+
+    fn row_to_linear_awaiting_input(r: &rusqlite::Row<'_>) -> rusqlite::Result<LinearAwaitingInput> {
+        let mentioned_raw: String = r.get(6)?;
+        Ok(LinearAwaitingInput {
+            id: r.get(0)?,
+            thread_id: r.get(1)?,
+            linear_issue_id: r.get(2)?,
+            linear_issue_identifier: r.get(3)?,
+            question_comment_id: r.get(4)?,
+            question_body: r.get(5)?,
+            mentioned_users: parse_json_vec(&mentioned_raw),
+            status: r.get(7)?,
+            response_comment_id: r.get(8)?,
+            response_author: r.get(9)?,
+            response_body: r.get(10)?,
+            created_at: r.get(11)?,
+            answered_at: r.get(12)?,
+        })
+    }
+
+    pub fn create_linear_awaiting_input(
+        &self,
+        thread_id: &str,
+        linear_issue_id: &str,
+        linear_issue_identifier: &str,
+        question_comment_id: Option<&str>,
+        question_body: &str,
+        mentioned_users: Vec<String>,
+    ) -> Result<LinearAwaitingInput, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let id = format!("law-{}", Uuid::new_v4());
+        let now = Utc::now().to_rfc3339();
+        let mentioned_json =
+            serde_json::to_string(&mentioned_users).unwrap_or_else(|_| "[]".to_string());
+        conn.execute(
+            "INSERT INTO linear_awaiting_inputs
+                (id, thread_id, linear_issue_id, linear_issue_identifier, question_comment_id, question_body, mentioned_users_json, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'waiting', ?8)",
+            params![
+                id,
+                thread_id.trim(),
+                linear_issue_id.trim(),
+                linear_issue_identifier.trim(),
+                question_comment_id.map(str::trim).filter(|s| !s.is_empty()),
+                question_body.trim(),
+                mentioned_json,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        conn.query_row(
+            "SELECT id, thread_id, linear_issue_id, linear_issue_identifier, question_comment_id,
+                    question_body, mentioned_users_json, status, response_comment_id,
+                    response_author, response_body, created_at, answered_at
+             FROM linear_awaiting_inputs WHERE id = ?1",
+            params![id],
+            Self::row_to_linear_awaiting_input,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn get_linear_awaiting_input(
+        &self,
+        id: &str,
+    ) -> Result<Option<LinearAwaitingInput>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, thread_id, linear_issue_id, linear_issue_identifier, question_comment_id,
+                    question_body, mentioned_users_json, status, response_comment_id,
+                    response_author, response_body, created_at, answered_at
+             FROM linear_awaiting_inputs WHERE id = ?1",
+            params![id.trim()],
+            Self::row_to_linear_awaiting_input,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn list_linear_awaiting_inputs(
+        &self,
+        thread_id: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Vec<LinearAwaitingInput>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tid = thread_id.map(str::trim).filter(|s| !s.is_empty());
+        let st = status.map(str::trim).filter(|s| !s.is_empty());
+        let mut out = Vec::new();
+        match (tid, st) {
+            (Some(t), Some(s)) => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, thread_id, linear_issue_id, linear_issue_identifier, question_comment_id,
+                                question_body, mentioned_users_json, status, response_comment_id,
+                                response_author, response_body, created_at, answered_at
+                         FROM linear_awaiting_inputs
+                         WHERE thread_id = ?1 AND status = ?2
+                         ORDER BY created_at DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![t, s], Self::row_to_linear_awaiting_input)
+                    .map_err(|e| e.to_string())?;
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+            }
+            (Some(t), None) => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, thread_id, linear_issue_id, linear_issue_identifier, question_comment_id,
+                                question_body, mentioned_users_json, status, response_comment_id,
+                                response_author, response_body, created_at, answered_at
+                         FROM linear_awaiting_inputs
+                         WHERE thread_id = ?1
+                         ORDER BY created_at DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![t], Self::row_to_linear_awaiting_input)
+                    .map_err(|e| e.to_string())?;
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+            }
+            (None, Some(s)) => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, thread_id, linear_issue_id, linear_issue_identifier, question_comment_id,
+                                question_body, mentioned_users_json, status, response_comment_id,
+                                response_author, response_body, created_at, answered_at
+                         FROM linear_awaiting_inputs
+                         WHERE status = ?1
+                         ORDER BY created_at DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![s], Self::row_to_linear_awaiting_input)
+                    .map_err(|e| e.to_string())?;
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, thread_id, linear_issue_id, linear_issue_identifier, question_comment_id,
+                                question_body, mentioned_users_json, status, response_comment_id,
+                                response_author, response_body, created_at, answered_at
+                         FROM linear_awaiting_inputs
+                         ORDER BY created_at DESC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], Self::row_to_linear_awaiting_input)
+                    .map_err(|e| e.to_string())?;
+                for r in rows {
+                    out.push(r.map_err(|e| e.to_string())?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn find_waiting_inputs_for_issue(
+        &self,
+        linear_issue_id: &str,
+    ) -> Result<Vec<LinearAwaitingInput>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, thread_id, linear_issue_id, linear_issue_identifier, question_comment_id,
+                        question_body, mentioned_users_json, status, response_comment_id,
+                        response_author, response_body, created_at, answered_at
+                 FROM linear_awaiting_inputs
+                 WHERE linear_issue_id = ?1 AND status = 'waiting'
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![linear_issue_id.trim()],
+                Self::row_to_linear_awaiting_input,
+            )
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically transitions a `waiting` entry to `answered`.
+    /// Returns `Ok(None)` if the entry was already answered or cancelled (prevents double-triggering
+    /// between incoming webhooks and the background polling fallback).
+    pub fn mark_linear_awaiting_answered(
+        &self,
+        id: &str,
+        response_comment_id: Option<&str>,
+        response_author: Option<&str>,
+        response_body: &str,
+    ) -> Result<Option<LinearAwaitingInput>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+        let updated = conn
+            .execute(
+                "UPDATE linear_awaiting_inputs
+                 SET status = 'answered',
+                     response_comment_id = ?2,
+                     response_author = ?3,
+                     response_body = ?4,
+                     answered_at = ?5
+                 WHERE id = ?1 AND status = 'waiting'",
+                params![
+                    id.trim(),
+                    response_comment_id.map(str::trim).filter(|s| !s.is_empty()),
+                    response_author.map(str::trim).filter(|s| !s.is_empty()),
+                    response_body.trim(),
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if updated == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT id, thread_id, linear_issue_id, linear_issue_identifier, question_comment_id,
+                    question_body, mentioned_users_json, status, response_comment_id,
+                    response_author, response_body, created_at, answered_at
+             FROM linear_awaiting_inputs WHERE id = ?1",
+            params![id.trim()],
+            Self::row_to_linear_awaiting_input,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn cancel_linear_awaiting_input(
+        &self,
+        id: &str,
+    ) -> Result<Option<LinearAwaitingInput>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let updated = conn
+            .execute(
+                "UPDATE linear_awaiting_inputs
+                 SET status = 'cancelled'
+                 WHERE id = ?1 AND status = 'waiting'",
+                params![id.trim()],
+            )
+            .map_err(|e| e.to_string())?;
+        if updated == 0 {
+            return conn
+                .query_row(
+                    "SELECT id, thread_id, linear_issue_id, linear_issue_identifier, question_comment_id,
+                            question_body, mentioned_users_json, status, response_comment_id,
+                            response_author, response_body, created_at, answered_at
+                     FROM linear_awaiting_inputs WHERE id = ?1",
+                    params![id.trim()],
+                    Self::row_to_linear_awaiting_input,
+                )
+                .optional()
+                .map_err(|e| e.to_string());
+        }
+        conn.query_row(
+            "SELECT id, thread_id, linear_issue_id, linear_issue_identifier, question_comment_id,
+                    question_body, mentioned_users_json, status, response_comment_id,
+                    response_author, response_body, created_at, answered_at
+             FROM linear_awaiting_inputs WHERE id = ?1",
+            params![id.trim()],
+            Self::row_to_linear_awaiting_input,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn get_linear_webhook_secret(&self) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'linear_webhook_secret'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(stored_json) = raw else {
+            return Ok(None);
+        };
+        let stored_str: String = serde_json::from_str(&stored_json).unwrap_or(stored_json);
+        let dec = decrypt_secret(&self.secret_key, &stored_str)?;
+        let trimmed = dec.trim().to_string();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed))
+        }
+    }
+
+    pub fn set_linear_webhook_secret(&self, secret: Option<&str>) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        match secret.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => {
+                let enc = encrypt_secret(&self.secret_key, s)?;
+                let val_json = serde_json::to_string(&enc).map_err(|e| e.to_string())?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('linear_webhook_secret', ?1)",
+                    params![val_json],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            None => {
+                conn.execute("DELETE FROM settings WHERE key = 'linear_webhook_secret'", [])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
     }
 
     fn hydrate_threads_conn(conn: &Connection, threads: &mut [Thread]) -> Result<(), String> {
@@ -3424,7 +4606,7 @@ impl Database {
                          FROM team_members tm
                          INNER JOIN bots b ON b.id = tm.bot_id
                          WHERE tm.team_id = ?1
-                         ORDER BY CASE WHEN b.role = 'chief_of_staff' THEN 0 ELSE 1 END, tm.added_at ASC, b.name ASC",
+                         ORDER BY tm.added_at ASC, b.name ASC",
                     )
                     .map_err(|e| e.to_string())?;
                 let rows = stmt
@@ -3438,31 +4620,24 @@ impl Database {
                 }
             }
 
-            // Resolve existing bots and their roles
-            let mut resolved_participants: Vec<(String, String)> = Vec::new();
+            // Resolve explicit bots (if any); empty participant_ids stays empty (`participants: []`)
+            // so chats run cleanly with the neutral plain-LLM harness decoupled from job-runner bots.
+            let mut resolved_participants: Vec<String> = Vec::new();
             for pid in &merged_ids {
-                let role_opt: Option<Option<String>> = tx
-                    .query_row("SELECT role FROM bots WHERE id = ?1", params![pid], |r| r.get(0))
+                let exists: Option<String> = tx
+                    .query_row("SELECT id FROM bots WHERE id = ?1", params![pid], |r| r.get(0))
                     .optional()
                     .map_err(|e| e.to_string())?;
-                if let Some(role) = role_opt {
-                    resolved_participants.push((
-                        pid.clone(),
-                        role.unwrap_or_else(|| "specialist".to_string()),
-                    ));
+                if exists.is_some() {
+                    resolved_participants.push(pid.clone());
                 } else {
                     return Err(format!("Participant bot '{}' not found", pid));
                 }
             }
-            let has_chief_in_participants = resolved_participants
-                .iter()
-                .any(|(_, role)| role == "chief_of_staff");
 
-            // Add requested participants (marking any chief_of_staff as lead)
-            for (idx, (pid, role)) in resolved_participants.iter().enumerate() {
-                let is_lead = if role == "chief_of_staff"
-                    || (req.created_by_bot_id.is_none() && !has_chief_in_participants && idx == 0)
-                {
+            // Add requested participants (first participant is lead when not created by a bot)
+            for (idx, pid) in resolved_participants.iter().enumerate() {
+                let is_lead = if req.created_by_bot_id.is_none() && idx == 0 {
                     1i64
                 } else {
                     0i64
@@ -6020,7 +7195,7 @@ impl Database {
                 "SELECT id, name, shape, color, description, system_prompt, is_private, pinned,
                         section, hidden, unread_count, voice, voice_speed, language, computer_status,
                         last_message_preview, last_message_at, created_at, updated_at,
-                        role, provider, model, working_dir, antigravity_model, computer_target
+                        role, provider, model, working_dir, antigravity_model, computer_target, code_dir
                  FROM bots
                  WHERE updated_at > ?1
                  ORDER BY pinned DESC, last_message_at DESC",
@@ -6419,7 +7594,7 @@ impl Database {
                  FROM team_members tm
                  INNER JOIN bots b ON b.id = tm.bot_id
                  WHERE tm.team_id = ?1
-                 ORDER BY CASE WHEN b.role = 'chief_of_staff' THEN 0 ELSE 1 END, tm.added_at ASC, b.name ASC",
+                 ORDER BY tm.added_at ASC, b.name ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -6479,7 +7654,7 @@ impl Database {
                     "SELECT tm.team_id, b.id, b.name, b.shape, b.color, b.role
                      FROM team_members tm
                      INNER JOIN bots b ON b.id = tm.bot_id
-                     ORDER BY CASE WHEN b.role = 'chief_of_staff' THEN 0 ELSE 1 END, tm.added_at ASC, b.name ASC",
+                     ORDER BY tm.added_at ASC, b.name ASC",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = m_stmt
@@ -7745,15 +8920,9 @@ mod tests {
     fn test_seed_and_crud() {
         let db = Database::open_in_memory().unwrap();
         let bots = db.list_bots().unwrap();
-        // 5 persona bots: Chief of Staff, Tech Lead, Builder, QA Reviewer, Researcher
-        assert_eq!(bots.len(), 5);
-        assert!(bots.iter().any(|b| {
-            b.id == "bot-chief-of-staff"
-                && b.name == "Chief of Staff"
-                && b.role == "chief_of_staff"
-                && b.provider.is_none()
-                && b.model.is_none()
-        }));
+        // 4 persona bots: Tech Lead, Builder, QA Reviewer, Researcher (Chief of Staff removed)
+        assert_eq!(bots.len(), 4);
+        assert!(!bots.iter().any(|b| b.id == "bot-chief-of-staff"));
         assert!(bots.iter().any(|b| {
             b.id == "bot-tech-lead"
                 && b.name == "Tech Lead"
@@ -7847,6 +9016,7 @@ mod tests {
 
         let db = Database {
             conn: Arc::new(Mutex::new(conn)),
+            bots_dir: tmp.join("bots"),
             attachments_dir: tmp,
             secret_key: [7u8; 32],
         };
@@ -7856,14 +9026,14 @@ mod tests {
         db.ensure_v2_seed().unwrap();
 
         let bots = db.list_bots().unwrap();
-        assert_eq!(bots.len(), 4); // legacy + Chief of Staff + Claude Code + Antigravity
+        assert_eq!(bots.len(), 3); // legacy + Tech Lead + Builder
         let threads = db.list_threads().unwrap();
         assert_eq!(threads.len(), 2);
 
         // Old v1 settings JSON must deserialize cleanly with new defaults
         let settings = db.get_settings().unwrap();
         assert_eq!(settings.antigravity_cli_path, "agy");
-        assert_eq!(settings.antigravity_model, "flash");
+        assert_eq!(settings.antigravity_model, "neon");
         assert_eq!(settings.antigravity_permission_mode, "default");
     }
 
@@ -7881,7 +9051,7 @@ mod tests {
                 participant_ids: vec!["bot-builder".into()],
                 team_ids: vec![],
                 project_ids: vec![],
-                created_by_bot_id: Some("bot-chief-of-staff".into()),
+                created_by_bot_id: Some("bot-qa-reviewer".into()),
                 origin_message_id: None,
                 initial_message: Some("Thread created for API reliability.".into()),
                 parent_thread_id: None,
@@ -8225,10 +9395,10 @@ mod tests {
         {
             let db = Database::open(&tmp_dir).unwrap();
             let all_bots = db.list_bots_with_hidden(true).unwrap();
-            assert_eq!(all_bots.len(), 5);
+            assert_eq!(all_bots.len(), 4);
 
             // Pick a seeded bot that participates in threads and created them
-            let target_id = "bot-chief-of-staff";
+            let target_id = "bot-tech-lead";
             db.add_bot_connector(
                 target_id,
                 AddBotConnectorReq {
@@ -8296,6 +9466,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         let db = Database {
             conn: Arc::new(Mutex::new(conn)),
+            bots_dir: tmp.join("bots"),
             attachments_dir: tmp.clone(),
             secret_key: [9u8; 32],
         };
@@ -8407,7 +9578,7 @@ mod tests {
                 participant_ids: vec!["bot-tech-lead".into(), "bot-builder".into()],
                 team_ids: vec![],
                 project_ids: vec![],
-                created_by_bot_id: Some("bot-chief-of-staff".into()),
+                created_by_bot_id: Some("bot-qa-reviewer".into()),
                 origin_message_id: None,
                 initial_message: Some("System kickoff".into()),
                 parent_thread_id: None,
@@ -8602,40 +9773,33 @@ mod tests {
     fn test_teams_seed_crud_thread_expansion_and_cascade() {
         let db = Database::open_in_memory().unwrap();
 
-        // 1. Verify seeded default teams
-        let teams = db.list_teams().unwrap();
-        assert_eq!(teams.len(), 3);
-        let names: Vec<&str> = teams.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["Product Team", "Marketing Team", "Research Team"]);
-
-        let product = db.get_team("team-product").unwrap().unwrap();
-        assert_eq!(product.color, "#1884fc");
-        assert_eq!(product.members.len(), 4);
-        // Chief of Staff is ordered first
-        assert_eq!(product.members[0].bot_id, "bot-chief-of-staff");
-        assert_eq!(product.members[0].role, "chief_of_staff");
-        let product_member_ids: Vec<&str> = product.members.iter().map(|m| m.bot_id.as_str()).collect();
-        assert!(product_member_ids.contains(&"bot-tech-lead"));
-        assert!(product_member_ids.contains(&"bot-builder"));
-        assert!(product_member_ids.contains(&"bot-qa-reviewer"));
-
-        let marketing = db.get_team("team-marketing").unwrap().unwrap();
-        assert_eq!(marketing.color, "#f9670e");
-        assert_eq!(marketing.members[0].bot_id, "bot-chief-of-staff");
-        assert!(marketing.members.iter().any(|m| m.bot_id == "bot-researcher"));
-
-        let research = db.get_team("team-research").unwrap().unwrap();
-        assert_eq!(research.color, "#905afb");
-        assert_eq!(research.members.len(), 3);
-        assert_eq!(research.members[0].bot_id, "bot-chief-of-staff");
-        assert!(research.members.iter().any(|m| m.bot_id == "bot-researcher"));
-        assert!(research.members.iter().any(|m| m.bot_id == "bot-tech-lead"));
-
-        // Re-running seed is idempotent
+        // 1. Fresh DBs do NOT seed default multi-bot teams
+        assert!(db.list_teams().unwrap().is_empty());
         db.ensure_v4_teams_seed().unwrap();
-        assert_eq!(db.list_teams().unwrap().len(), 3);
+        assert!(db.list_teams().unwrap().is_empty());
 
-        // 2. Team CRUD + validation
+        // Creating a thread with no explicit participants leaves participants empty
+        // (chats run directly via the neutral plain-LLM harness, decoupled from job-runner bots).
+        let default_thr = db
+            .create_thread(CreateThreadReq {
+                title: "Direct LLM Chat".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        assert!(default_thr.participants.is_empty());
+
+        // 2. Team CRUD + validation (backwards-compatible DB schema)
         assert!(db
             .create_team(CreateTeamReq {
                 name: "   ".into(),
@@ -8668,7 +9832,7 @@ mod tests {
                 color: "#13b8a3".into(),
                 bot_ids: vec![
                     "bot-builder".into(),
-                    "bot-chief-of-staff".into(),
+                    "bot-tech-lead".into(),
                     "bot-builder".into(),
                 ],
                 project_ids: vec![],
@@ -8679,10 +9843,11 @@ mod tests {
         assert_eq!(created.name, "Platform Team");
         assert_eq!(created.description, "Infra and reliability");
         assert_eq!(created.color, "#13b8a3");
-        // Duplicate deduped, Chief of Staff ordered first
+        // Duplicate deduped cleanly
         assert_eq!(created.members.len(), 2);
-        assert_eq!(created.members[0].bot_id, "bot-chief-of-staff");
-        assert_eq!(created.members[1].bot_id, "bot-builder");
+        let created_ids: Vec<&str> = created.members.iter().map(|m| m.bot_id.as_str()).collect();
+        assert!(created_ids.contains(&"bot-builder"));
+        assert!(created_ids.contains(&"bot-tech-lead"));
 
         // Reject empty name on update
         assert!(db
@@ -8720,54 +9885,13 @@ mod tests {
         assert_eq!(updated.members[0].bot_id, "bot-tech-lead");
         assert_eq!(updated.members[1].bot_id, "bot-qa-reviewer");
 
-        // 3. create_thread with team_ids expands members, dedupes with participant_ids, and marks Chief of Staff as lead
-        let thr = db
-            .create_thread(CreateThreadReq {
-                title: "Q4 Launch".into(),
-                slug: None,
-                topic: Some("Coordinate product + research".into()),
-                participant_ids: vec!["bot-researcher".into(), "bot-builder".into()],
-                team_ids: vec!["team-product".into()],
-                project_ids: vec![],
-                created_by_bot_id: None,
-                origin_message_id: None,
-                initial_message: None,
-                parent_thread_id: None,
-                parent_message_id: None,
-                execution_mode: None,
-                acp_working_dir: None,
-            })
-            .unwrap();
-        // Product Team (4 bots: chief, tech-lead, builder, qa) + Researcher = 5 unique participants
-        assert_eq!(thr.participants.len(), 5);
-        let chief_p = thr
-            .participants
-            .iter()
-            .find(|p| p.bot_id == "bot-chief-of-staff")
-            .unwrap();
-        assert!(chief_p.is_lead);
-        for p in thr
-            .participants
-            .iter()
-            .filter(|p| p.bot_id != "bot-chief-of-staff")
-        {
-            assert!(!p.is_lead);
-        }
-
-        // 4. Deleting a bot cascades removal from team_members
+        // 3. Deleting a bot cascades removal from team_members
         assert!(db.delete_bot("bot-qa-reviewer").unwrap());
-        let product_after = db.get_team("team-product").unwrap().unwrap();
-        assert!(!product_after
-            .members
-            .iter()
-            .any(|m| m.bot_id == "bot-qa-reviewer"));
-        assert_eq!(product_after.members.len(), 3);
-
         let platform_after = db.get_team(&created.id).unwrap().unwrap();
         assert_eq!(platform_after.members.len(), 1);
         assert_eq!(platform_after.members[0].bot_id, "bot-tech-lead");
 
-        // 5. Delete team
+        // 4. Delete team
         assert!(db.delete_team(&created.id).unwrap());
         assert!(!db.delete_team(&created.id).unwrap());
         assert!(db.get_team(&created.id).unwrap().is_none());
@@ -9260,7 +10384,7 @@ mod tests {
         // Default settings start on Antigravity ACP with default model
         let s0 = db.get_settings().unwrap();
         assert_eq!(s0.antigravity_cli_path, "agy");
-        assert_eq!(s0.antigravity_model, "flash");
+        assert_eq!(s0.antigravity_model, "neon");
         assert_eq!(s0.antigravity_agent, "");
         assert!(!s0.antigravity_minimal_customizations);
         assert_eq!(s0.antigravity_permission_mode, "default");
@@ -9404,13 +10528,13 @@ mod tests {
 
     #[test]
     fn test_v5_plan_execute_migration_upgrades_defaults_and_preserves_custom_prompts() {
-        // 1. Fresh DB seeds Tech Lead (pro) and Builder (flash) with Plan-Execute prompts
+        // 1. Fresh DB seeds Tech Lead and Builder with neon via v6 migration
         let fresh = Database::open_in_memory().unwrap();
         let tl = fresh.get_bot("bot-tech-lead").unwrap().unwrap();
         let builder = fresh.get_bot("bot-builder").unwrap().unwrap();
-        assert_eq!(tl.antigravity_model.as_deref(), Some("pro"));
+        assert_eq!(tl.antigravity_model.as_deref(), Some("neon"));
         assert!(tl.system_prompt.contains("Planning & Review lead"));
-        assert_eq!(builder.antigravity_model.as_deref(), Some("flash"));
+        assert_eq!(builder.antigravity_model.as_deref(), Some("neon"));
         assert!(builder.system_prompt.contains("Execution engineer"));
 
         // 2. Existing DB with legacy default prompts upgrades cleanly, while preserving custom prompts/models
@@ -9753,5 +10877,379 @@ mod tests {
         assert_eq!(lessons[0].applied_count, 3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_linear_connector_token_repo_mappings_and_thread_link() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Connector token round-trip via encrypted credentials
+        assert_eq!(db.get_connector_token("conn-linear").unwrap(), None);
+        db.update_connector_credentials("conn-linear", Some("lin_api_test_secret_123".into()), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db.get_connector_token("conn-linear").unwrap().as_deref(),
+            Some("lin_api_test_secret_123")
+        );
+        assert_eq!(
+            db.get_connector_token("linear").unwrap().as_deref(),
+            Some("lin_api_test_secret_123")
+        );
+
+        // Repo mappings: project mapping takes precedence over team mapping
+        let team_map = db
+            .upsert_linear_repo_mapping(UpsertLinearRepoMappingReq {
+                linear_scope_type: "team".into(),
+                linear_scope_id: "lin-team-1".into(),
+                linear_scope_name: "Engineering".into(),
+                project_id: None,
+                repo_path: "/tmp/team-repo".into(),
+                clankers_team_id: None,
+                default_model: "neon".into(),
+                auto_sync_status: true,
+            })
+            .unwrap();
+        assert_eq!(team_map.repo_path, "/tmp/team-repo");
+        assert_eq!(team_map.default_model, "neon");
+
+        let resolved_team = db
+            .resolve_linear_repo_mapping(Some("lin-proj-unmapped"), Some("lin-team-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved_team.repo_path, "/tmp/team-repo");
+
+        let _proj_map = db
+            .upsert_linear_repo_mapping(UpsertLinearRepoMappingReq {
+                linear_scope_type: "project".into(),
+                linear_scope_id: "lin-proj-1".into(),
+                linear_scope_name: "Mobile App".into(),
+                project_id: None,
+                repo_path: "/tmp/mobile-repo".into(),
+                clankers_team_id: None,
+                default_model: "hydrogen".into(),
+                auto_sync_status: false,
+            })
+            .unwrap();
+        let resolved_proj = db
+            .resolve_linear_repo_mapping(Some("lin-proj-1"), Some("lin-team-1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved_proj.repo_path, "/tmp/mobile-repo");
+        assert_eq!(resolved_proj.default_model, "hydrogen");
+        assert!(!resolved_proj.auto_sync_status);
+
+        assert!(db.delete_linear_repo_mapping("project", "lin-proj-1").unwrap());
+        assert_eq!(db.list_linear_repo_mappings().unwrap().len(), 1);
+
+        // Thread linking to Linear issue
+        let thr = db
+            .create_thread(CreateThreadReq {
+                title: "ENG-42: Fix login".into(),
+                slug: Some("eng-42-fix-login".into()),
+                topic: None,
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        let linked = db
+            .set_thread_linear_link(
+                &thr.id,
+                "lin-issue-42",
+                "ENG-42",
+                Some("https://linear.app/acme/issue/ENG-42"),
+                Some("lin-team-1"),
+                Some("lin-proj-1"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.linear_issue_id.as_deref(), Some("lin-issue-42"));
+        assert_eq!(linked.linear_issue_identifier.as_deref(), Some("ENG-42"));
+
+        let found = db.find_thread_by_linear_issue("lin-issue-42").unwrap().unwrap();
+        assert_eq!(found.id, thr.id);
+        assert_eq!(db.list_threads_with_linear_issues().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_v7_remove_chief_of_staff_migration_idempotent() {
+        let tmp = std::env::temp_dir().join(format!("clankers-v7-mig-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        let db = Database {
+            conn: Arc::new(Mutex::new(conn)),
+            bots_dir: tmp.join("bots"),
+            attachments_dir: tmp.clone(),
+            secret_key: [11u8; 32],
+        };
+        db.init_schema().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let ts = "2026-01-15T12:00:00Z";
+            conn.execute(
+                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role)
+                 VALUES ('bot-chief-of-staff', 'Chief of Staff', 'star', '#f69412', '', '', 1, 1, 0, 0, '', ?1, ?1, ?1, 'chief_of_staff')",
+                params![ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO bots (id, name, shape, color, description, system_prompt, is_private, pinned, hidden, unread_count, last_message_preview, last_message_at, created_at, updated_at, role)
+                 VALUES ('bot-builder', 'Builder', 'hexagon', '#f9670e', '', '', 1, 0, 0, 0, '', ?1, ?1, ?1, 'specialist')",
+                params![ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, title, slug, topic, status, created_by_bot_id, pinned, unread_count, last_message_preview, last_message_at, created_at, updated_at)
+                 VALUES ('thr-old', 'Old', 'old', '', 'active', 'bot-chief-of-staff', 0, 0, '', ?1, ?1, ?1)",
+                params![ts],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO thread_participants (thread_id, bot_id, is_lead, joined_at)
+                 VALUES ('thr-old', 'bot-chief-of-staff', 1, ?1), ('thr-old', 'bot-builder', 0, ?1)",
+                params![ts],
+            ).unwrap();
+        }
+
+        // Run v7 migration twice -> removes bot-chief-of-staff cleanly, leaves bot-builder intact
+        db.ensure_v7_remove_chief_of_staff().unwrap();
+        db.ensure_v7_remove_chief_of_staff().unwrap();
+
+        assert!(db.get_bot("bot-chief-of-staff").unwrap().is_none());
+        assert!(db.get_bot("bot-builder").unwrap().is_some());
+        let thr = db.get_thread("thr-old").unwrap().unwrap();
+        assert!(thr.created_by_bot_id.is_none());
+        assert_eq!(thr.participants.len(), 1);
+        assert_eq!(thr.participants[0].bot_id, "bot-builder");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_linear_awaiting_inputs_crud_idempotent_answer_and_webhook_secret() {
+        let db = Database::open_in_memory().unwrap();
+        let thr = db
+            .create_thread(CreateThreadReq {
+                title: "ENG-88: Clarify pricing".into(),
+                slug: Some("eng-88-pricing".into()),
+                topic: None,
+                participant_ids: vec!["bot-builder".into()],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        // 1. Create awaiting input
+        let waiting = db
+            .create_linear_awaiting_input(
+                &thr.id,
+                "iss-uuid-88",
+                "ENG-88",
+                Some("cm-q-1"),
+                "Should annual billing default to 20% off?",
+                vec!["maya".into()],
+            )
+            .unwrap();
+        assert_eq!(waiting.status, "waiting");
+        assert_eq!(waiting.mentioned_users, vec!["maya"]);
+        assert_eq!(
+            db.find_waiting_inputs_for_issue("iss-uuid-88").unwrap().len(),
+            1
+        );
+        assert_eq!(
+            db.list_linear_awaiting_inputs(Some(&thr.id), Some("waiting"))
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. Atomic answer guard prevents double-triggering
+        let answered = db
+            .mark_linear_awaiting_answered(
+                &waiting.id,
+                Some("cm-a-1"),
+                Some("Maya"),
+                "Yes, 20% off annual.",
+            )
+            .unwrap()
+            .expect("first mark answered succeeds");
+        assert_eq!(answered.status, "answered");
+        assert_eq!(answered.response_author.as_deref(), Some("Maya"));
+        assert!(answered.answered_at.is_some());
+
+        // Second call must return None (idempotent guard)
+        let dup = db
+            .mark_linear_awaiting_answered(&waiting.id, Some("cm-a-2"), Some("Other"), "Dup")
+            .unwrap();
+        assert!(dup.is_none());
+        assert!(db.find_waiting_inputs_for_issue("iss-uuid-88").unwrap().is_empty());
+
+        // 3. Cancel awaiting input
+        let w2 = db
+            .create_linear_awaiting_input(
+                &thr.id,
+                "iss-uuid-88",
+                "ENG-88",
+                Some("cm-q-2"),
+                "Second question?",
+                vec![],
+            )
+            .unwrap();
+        let cancelled = db.cancel_linear_awaiting_input(&w2.id).unwrap().unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+
+        // 4. Encrypted Linear webhook signing secret roundtrip + clear
+        assert!(db.get_linear_webhook_secret().unwrap().is_none());
+        db.set_linear_webhook_secret(Some("lin_wh_secret_abc123")).unwrap();
+        assert_eq!(
+            db.get_linear_webhook_secret().unwrap().as_deref(),
+            Some("lin_wh_secret_abc123")
+        );
+        // Verify raw row is encrypted at rest
+        {
+            let conn = db.conn.lock().unwrap();
+            let raw: String = conn
+                .query_row(
+                    "SELECT value_json FROM settings WHERE key = 'linear_webhook_secret'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(raw.contains("enc:v1:"));
+            assert!(!raw.contains("lin_wh_secret_abc123"));
+        }
+        db.set_linear_webhook_secret(None).unwrap();
+        assert!(db.get_linear_webhook_secret().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_bot_triggers_job_runs_and_workspace_skills() {
+        let db = Database::open_in_memory().unwrap();
+        let bot = db.get_bot("bot-builder").unwrap().unwrap();
+
+        // 1. Create webhook trigger with encrypted secret
+        let wh = db
+            .create_bot_trigger(
+                &bot.id,
+                CreateBotTriggerReq {
+                    name: "Deploy Hook".into(),
+                    kind: "webhook".into(),
+                    enabled: true,
+                    prompt_template: "Inspect deploy payload: {{payload}}".into(),
+                    interval_minutes: 60,
+                    webhook_secret: Some("wh_secret_xyz".into()),
+                    query_type: None,
+                    query_config: None,
+                    only_on_change: false,
+                },
+            )
+            .unwrap();
+        assert!(wh.has_secret);
+        assert!(wh.webhook_url.as_deref().unwrap().contains(&wh.id));
+        assert_eq!(
+            db.get_bot_trigger_secret(&wh.id).unwrap().as_deref(),
+            Some("wh_secret_xyz")
+        );
+
+        // 2. Query trigger requires query_type
+        assert!(db
+            .create_bot_trigger(
+                &bot.id,
+                CreateBotTriggerReq {
+                    name: "Bad Query".into(),
+                    kind: "query".into(),
+                    enabled: true,
+                    prompt_template: "Check {{query_result}}".into(),
+                    interval_minutes: 15,
+                    webhook_secret: None,
+                    query_type: None,
+                    query_config: None,
+                    only_on_change: true,
+                },
+            )
+            .is_err());
+
+        let q = db
+            .create_bot_trigger(
+                &bot.id,
+                CreateBotTriggerReq {
+                    name: "Status Poll".into(),
+                    kind: "query".into(),
+                    enabled: true,
+                    prompt_template: "Review: {{query_result}}".into(),
+                    interval_minutes: 15,
+                    webhook_secret: None,
+                    query_type: Some("http".into()),
+                    query_config: Some(serde_json::json!({ "url": "https://example.com/health" })),
+                    only_on_change: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(q.query_type.as_deref(), Some("http"));
+        assert!(q.only_on_change);
+        assert_eq!(db.list_bot_triggers(&bot.id).unwrap().len(), 2);
+        assert_eq!(db.list_all_enabled_scheduled_triggers().unwrap().len(), 1);
+
+        db.mark_bot_trigger_ran(&q.id, Some("abc123hash")).unwrap();
+        let q_after = db.get_bot_trigger(&q.id).unwrap().unwrap();
+        assert_eq!(q_after.last_query_hash.as_deref(), Some("abc123hash"));
+        assert!(q_after.last_run_at.is_some());
+
+        // 3. Job run lifecycle
+        let run = db
+            .create_bot_job_run(&bot.id, Some(&wh.id), &wh.name, "webhook", "payload input")
+            .unwrap();
+        assert_eq!(run.status, "running");
+        let done = db
+            .finish_bot_job_run(&run.id, "completed", "All checks green", None, 420)
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.status, "completed");
+        assert_eq!(done.duration_ms, Some(420));
+        let runs = db.list_bot_job_runs(&bot.id, 40).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, run.id);
+
+        // 4. Workspace skills across bots
+        let s1 = db
+            .create_skill(
+                "bot-builder",
+                CreateSkillReq {
+                    name: "deep-audit".into(),
+                    description: "Run thorough security & diff audit".into(),
+                    instructions: "Inspect every changed file carefully.".into(),
+                },
+            )
+            .unwrap();
+        let s2 = db
+            .create_skill(
+                "bot-tech-lead",
+                CreateSkillReq {
+                    name: "rfc-writer".into(),
+                    description: "Write concise technical RFC".into(),
+                    instructions: "Include trade-offs and rollback plan.".into(),
+                },
+            )
+            .unwrap();
+        let all_skills = db.list_all_skills().unwrap();
+        assert!(all_skills.iter().any(|ws| ws.skill.id == s1.id && ws.bot_name == "Builder"));
+        assert!(all_skills.iter().any(|ws| ws.skill.id == s2.id && ws.bot_name == "Tech Lead"));
+
+        let by_ids = db.get_skills_by_ids(&[s1.id.clone(), s2.id.clone()]).unwrap();
+        assert_eq!(by_ids.len(), 2);
+
+        assert!(db.delete_bot_trigger(&wh.id).unwrap());
     }
 }

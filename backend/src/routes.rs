@@ -1,8 +1,14 @@
 use crate::artifacts;
+use crate::bot_code;
 use crate::computer;
 use crate::db::Database;
 use crate::guide_store;
 use crate::integrations;
+use crate::linear::{
+    CreateLinearCommentReq, CreateLinearIssueReq, CreateLinearReactionReq, LinearClient,
+    LinearIssue, LinearIssuesFilter, LinearWorkspaceSnapshot, UpdateLinearCommentReq,
+    UpdateLinearIssueReq,
+};
 use crate::llm;
 use crate::lsp;
 use crate::macos;
@@ -12,8 +18,9 @@ use crate::pr_guide;
 use crate::runs::{RunEvent, RunManager};
 use crate::scheduler;
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -58,6 +65,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots/{id}/computer/file", get(get_bot_computer_file))
         .route("/api/bots/{id}/computer/status", post(set_bot_computer_status))
         .route("/api/bots/{id}/computer/exec", post(exec_bot_computer))
+        .route("/api/bots/{id}/code", get(get_bot_code_tree))
+        .route(
+            "/api/bots/{id}/code/file",
+            get(get_bot_code_file)
+                .put(put_bot_code_file)
+                .delete(delete_bot_code_file),
+        )
+        .route("/api/bots/{id}/code/exec", post(exec_bot_code_route))
         .route("/api/bots/{id}/computer/logs/{log_id}/approve", post(approve_computer_log))
         .route("/api/bots/{id}/computer/logs/{log_id}/reject", post(reject_computer_log))
         .route("/api/computer/cloud/status", get(get_cloud_computer_status))
@@ -93,6 +108,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/bots/{id}/routines", get(list_routines).post(create_routine))
         .route("/api/routines/{id}", patch(update_routine).delete(delete_routine))
         .route("/api/routines/{id}/run", post(run_routine))
+        .route("/api/bots/{id}/triggers", get(list_bot_triggers).post(create_bot_trigger))
+        .route("/api/triggers/{id}", patch(update_bot_trigger).delete(delete_bot_trigger))
+        .route("/api/triggers/{id}/run", post(run_bot_trigger_now))
+        .route("/api/bots/{id}/job-runs", get(list_bot_job_runs))
+        .route("/api/webhooks/bot/{trigger_id}", post(bot_trigger_webhook))
+        .route("/api/skills", get(list_all_skills))
         .route("/api/bots/{id}/skills", get(list_skills).post(create_skill))
         .route("/api/skills/{id}", patch(update_skill).delete(delete_skill))
         .route("/api/lessons", get(list_lessons_route).post(create_lesson_route))
@@ -110,10 +131,50 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/integrations/models", get(integrations_models))
         .route("/api/integrations/test", post(test_integration))
         .route("/api/integrations/antigravity/usage", get(antigravity_usage))
+        .route("/api/linear/status", get(linear_status))
+        .route("/api/linear/connect", post(connect_linear).delete(disconnect_linear))
+        .route("/api/linear/workspace", get(linear_workspace))
+        .route("/api/linear/issues", get(list_linear_issues).post(create_linear_issue))
+        .route(
+            "/api/linear/issues/{issue_id}",
+            get(get_linear_issue)
+                .patch(update_linear_issue)
+                .delete(archive_linear_issue),
+        )
+        .route("/api/linear/issues/{issue_id}/comments", post(create_linear_comment))
+        .route("/api/linear/issues/{issue_id}/ask", post(ask_linear_team))
+        .route("/api/linear/awaiting", get(list_linear_awaiting))
+        .route("/api/linear/awaiting/{id}/check", post(check_linear_awaiting))
+        .route("/api/linear/awaiting/{id}", delete(cancel_linear_awaiting))
+        .route(
+            "/api/linear/webhook-config",
+            get(get_linear_webhook_config).patch(update_linear_webhook_config),
+        )
+        .route("/api/webhooks/linear", post(linear_webhook))
+        .route(
+            "/api/linear/comments/{comment_id}",
+            patch(update_linear_comment).delete(delete_linear_comment),
+        )
+        .route("/api/linear/reactions", post(create_linear_reaction))
+        .route("/api/linear/reactions/{reaction_id}", delete(delete_linear_reaction))
+        .route("/api/linear/notifications", get(list_linear_notifications))
+        .route(
+            "/api/linear/notifications/{id}/read",
+            post(mark_linear_notification_read),
+        )
+        .route("/api/linear/issues/{issue_id}/start-work", post(start_linear_issue_work))
+        .route(
+            "/api/linear/issues/{issue_id}/sync-solution",
+            post(sync_linear_issue_solution),
+        )
+        .route("/api/linear/mappings", get(list_linear_mappings).put(upsert_linear_mapping))
+        .route(
+            "/api/linear/mappings/{scope_type}/{scope_id}",
+            delete(delete_linear_mapping),
+        )
         .route("/api/threads", get(list_threads).post(create_thread))
         .route("/api/threads/{id}", get(get_thread).patch(update_thread).delete(delete_thread))
         .route("/api/threads/{id}/workflow", patch(update_thread_workflow))
-        .route("/api/threads/{id}/workflow/apply-team", post(apply_workflow_team))
         .route("/api/threads/{id}/workflow/draft-spec", post(draft_thread_spec_stream))
         .route("/api/threads/{id}/workflow/approve-spec", post(approve_thread_spec_stream))
         .route(
@@ -125,6 +186,10 @@ pub fn build_router(state: AppState) -> Router {
             post(request_spec_changes_stream),
         )
         .route("/api/threads/{id}/workflow/resume", post(resume_thread_workflow_stream))
+        .route(
+            "/api/threads/{id}/workflow/swarm-decision",
+            post(decide_thread_swarm),
+        )
         .route(
             "/api/threads/{id}/side-threads",
             get(list_side_threads).post(create_side_thread),
@@ -166,6 +231,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/thread-messages/{id}/reactions", post(toggle_thread_reaction))
         .route("/api/search", get(search))
+        .route("/api/mentions/search", get(search_mentions))
         .route("/api/artifacts", get(list_artifacts_route).post(create_artifact_route))
         .route(
             "/api/artifacts/{id}",
@@ -631,7 +697,7 @@ async fn stream_message(
     Path(id): Path<String>,
     Json(req): Json<SendMessageReq>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
-    let bot = state
+    let _bot = state
         .db
         .get_bot(&id)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
@@ -651,10 +717,9 @@ async fn stream_message(
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let is_chief = bot.role == "chief_of_staff";
     let (run_rx, initial_events) = state
         .runs
-        .start_bot_run(&id, user_msg, is_chief)
+        .start_bot_run(&id, user_msg, req.model_override, req.skill_ids)
         .await
         .map_err(|(status, msg)| err_resp(status, msg))?;
 
@@ -1863,6 +1928,7 @@ async fn summarize_thread(State(state): State<AppState>, Path(id): Path<String>)
             provider: None,
             model: None,
             working_dir: None,
+            code_dir: None,
             antigravity_model: None,
             computer_target: "local".into(),
         };
@@ -1946,27 +2012,240 @@ pub(crate) fn working_bot_from_bot(bot: &Bot, activity: Option<String>) -> Worki
     }
 }
 
+async fn process_thread_context_refs(
+    db: &Database,
+    thread_id: &str,
+    initial_thread: &Thread,
+    raw_refs: &[ContextRef],
+) -> (Vec<ContextRef>, Option<String>) {
+    let mut cleaned_refs: Vec<ContextRef> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    for r in raw_refs {
+        let kind = r.kind.trim().to_ascii_lowercase();
+        let id = r.id.trim().to_string();
+        let label = r.label.trim().to_string();
+        if kind.is_empty() || id.is_empty() || label.is_empty() {
+            continue;
+        }
+        if seen.insert((kind.clone(), id.clone())) {
+            cleaned_refs.push(ContextRef {
+                kind,
+                id,
+                label,
+                subtitle: r
+                    .subtitle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                url: r
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            });
+        }
+    }
+
+    if cleaned_refs.is_empty() {
+        return (Vec::new(), None);
+    }
+
+    let mut current_thread = initial_thread.clone();
+    let mut attached_project = false;
+    let mut context_blocks: Vec<String> = Vec::new();
+    let linear_token = db
+        .get_connector_token("conn-linear")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+
+    for cref in &mut cleaned_refs {
+        match cref.kind.as_str() {
+            "project" => {
+                if let Ok(Some(project)) = db.get_project(&cref.id) {
+                    if cref.subtitle.is_none() && !project.path.trim().is_empty() {
+                        cref.subtitle = Some(project.path.clone());
+                    }
+                    if !current_thread.projects.iter().any(|p| p.id == project.id) {
+                        if let Ok(Some((_, updated))) = db.add_thread_project(thread_id, &project.id)
+                        {
+                            current_thread = updated;
+                            attached_project = true;
+                        }
+                    } else {
+                        attached_project = true;
+                    }
+                }
+            }
+            "ticket" => {
+                if let Some(ref token) = linear_token {
+                    let client = LinearClient::new();
+                    if let Ok(detail) = client.fetch_issue_detail(token, &cref.id).await {
+                        let issue = &detail.issue;
+                        if cref.url.is_none() && !issue.url.trim().is_empty() {
+                            cref.url = Some(issue.url.clone());
+                        }
+                        if cref.subtitle.is_none() && !issue.title.trim().is_empty() {
+                            cref.subtitle = Some(issue.title.clone());
+                        }
+                        if !issue.identifier.trim().is_empty() {
+                            cref.label = issue.identifier.clone();
+                        }
+                        context_blocks.push(orchestrator::format_referenced_ticket_context(&detail));
+
+                        if current_thread.linear_issue_id.is_none() {
+                            if let Ok(Some(linked)) = db.set_thread_linear_link(
+                                thread_id,
+                                &issue.id,
+                                &issue.identifier,
+                                Some(&issue.url),
+                                Some(&issue.team_id),
+                                issue.project_id.as_deref(),
+                            ) {
+                                current_thread = linked;
+                            }
+                        }
+
+                        if let Ok(Some(mapping)) = db.resolve_linear_repo_mapping(
+                            issue.project_id.as_deref(),
+                            Some(&issue.team_id),
+                        ) {
+                            let mapped_project_id = mapping.project_id.clone().or_else(|| {
+                                if !mapping.repo_path.trim().is_empty() {
+                                    ensure_project_for_repo_path(db, &mapping.repo_path).ok()
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some(pid) = mapped_project_id {
+                                if !current_thread.projects.iter().any(|p| p.id == pid) {
+                                    if let Ok(Some((_, updated))) =
+                                        db.add_thread_project(thread_id, &pid)
+                                    {
+                                        current_thread = updated;
+                                        attached_project = true;
+                                    }
+                                } else {
+                                    attached_project = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "chat" => {
+                if cref.id != thread_id {
+                    if let Ok(Some(ref_thread)) = db.get_thread(&cref.id) {
+                        if cref.subtitle.is_none() && !ref_thread.title.trim().is_empty() {
+                            cref.subtitle = Some(ref_thread.title.clone());
+                        }
+                        let decisions = db
+                            .list_thread_decisions(&ref_thread.id, None)
+                            .unwrap_or_default();
+                        let messages = db.list_thread_messages(&ref_thread.id).unwrap_or_default();
+                        context_blocks.push(orchestrator::format_referenced_chat_context(
+                            &ref_thread,
+                            &decisions,
+                            &messages,
+                        ));
+                    }
+                }
+            }
+            "person" => {
+                context_blocks.push(orchestrator::format_referenced_person_context(cref));
+            }
+            _ => {}
+        }
+    }
+
+    if attached_project {
+        if let Ok(Some(latest)) = db.get_thread(thread_id) {
+            let _ = crate::worktrees::ensure_thread_worktree(db, &latest);
+        }
+    }
+
+    let resolved = if context_blocks.is_empty() {
+        None
+    } else {
+        Some(context_blocks.join("\n\n"))
+    };
+    (cleaned_refs, resolved)
+}
+
 async fn stream_thread_message(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<SendThreadMessageReq>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
-    let _initial_thread = state
+    let initial_thread = state
         .db
         .get_thread(&id)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Thread not found".into()))?;
 
-    let all_bots = state
-        .db
-        .list_bots()
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let settings = state
         .db
         .get_settings()
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let (mentioned_bot_ids, mention_all) = orchestrator::extract_mentions(&req.content, &all_bots);
+    let (context_refs, mut resolved_context) =
+        process_thread_context_refs(&state.db, &id, &initial_thread, &req.context_refs).await;
+
+    let active_skills = if !req.skill_ids.is_empty() {
+        state
+            .db
+            .get_skills_by_ids(&req.skill_ids)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if !active_skills.is_empty() {
+        let mut skill_block = String::from("### Active Slash Skills\n");
+        for sk in &active_skills {
+            skill_block.push_str(&format!("- **/{}**: {}\n", sk.name, sk.instructions.trim()));
+        }
+        let skill_block = skill_block.trim_end().to_string();
+        resolved_context = Some(match resolved_context {
+            Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{skill_block}"),
+            _ => skill_block,
+        });
+    }
+
+    let model_override = req
+        .model_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let msg_metadata = if !context_refs.is_empty()
+        || resolved_context.is_some()
+        || !active_skills.is_empty()
+        || model_override.is_some()
+    {
+        let mut meta = serde_json::Map::new();
+        if !context_refs.is_empty() {
+            meta.insert("context_refs".into(), json!(context_refs));
+        }
+        if !active_skills.is_empty() {
+            let skill_chips: Vec<serde_json::Value> = active_skills
+                .iter()
+                .map(|s| json!({ "id": s.id, "name": s.name }))
+                .collect();
+            meta.insert("skills".into(), json!(skill_chips));
+        }
+        if let Some(ref ov) = model_override {
+            meta.insert("model_override".into(), json!(ov));
+        }
+        if let Some(ref resolved) = resolved_context {
+            meta.insert("resolved_context".into(), json!(resolved));
+        }
+        Some(serde_json::Value::Object(meta))
+    } else {
+        None
+    };
 
     let user_msg = state
         .db
@@ -1980,84 +2259,31 @@ async fn stream_thread_message(
             None,
             &req.content,
             req.reply_to_id.clone(),
-            mentioned_bot_ids.clone(),
+            vec![],
             req.attachments.clone(),
-            None,
+            msg_metadata,
             false,
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let (run_rx, initial_events) = state
+    let (run_rx, mut initial_events) = state
         .runs
-        .start_thread_run(&id, user_msg, mentioned_bot_ids, mention_all, req.target_bot_ids)
+        .start_thread_run(&id, user_msg, vec![], false, vec![])
         .await
         .map_err(|(status, msg)| err_resp(status, msg))?;
+
+    if !context_refs.is_empty() {
+        if let Ok(Some(updated_thread)) = state.db.get_thread(&id) {
+            initial_events.push(ThreadStreamEvent::WorkflowUpdated {
+                thread: updated_thread,
+            });
+        }
+    }
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     forward_thread_events_to_sse(tx, initial_events, run_rx);
 
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
-}
-
-fn collect_recommended_bot_ids(db: &Database, wf: &ThreadWorkflow) -> Vec<String> {
-    let mut ids = wf.recommended_bot_ids.clone();
-    if let Some(ref team_id) = wf.recommended_team_id {
-        if let Ok(Some(team)) = db.get_team(team_id) {
-            for m in team.members {
-                if !ids.contains(&m.bot_id) {
-                    ids.push(m.bot_id);
-                }
-            }
-        }
-    }
-    ids
-}
-
-fn apply_recommended_participants(
-    db: &Database,
-    thread: &Thread,
-    wf: &mut ThreadWorkflow,
-) -> (Thread, Vec<ThreadParticipant>) {
-    let mut current = thread.clone();
-    let mut added = Vec::new();
-    for bot_id in collect_recommended_bot_ids(db, wf) {
-        if !current.participants.iter().any(|p| p.bot_id == bot_id) {
-            if let Ok(Some((participant, updated))) =
-                db.add_thread_participant(&current.id, &bot_id, false)
-            {
-                current = updated;
-                added.push(participant);
-            }
-        }
-    }
-    wf.team_applied = true;
-    wf.updated_at = Utc::now().to_rfc3339();
-    if let Ok(Some(updated)) = db.update_thread_workflow(&current.id, Some(wf)) {
-        current = updated;
-    }
-    (current, added)
-}
-
-fn lead_target_for_thread(thread: &Thread) -> Vec<String> {
-    thread
-        .participants
-        .iter()
-        .find(|p| p.is_lead)
-        .or_else(|| thread.participants.first())
-        .map(|p| vec![p.bot_id.clone()])
-        .unwrap_or_default()
-}
-
-fn technical_lead_target_for_thread(db: &Database, thread: &Thread) -> Vec<String> {
-    if let Ok(bots) = db.list_bots() {
-        if let Some(p) = thread.participants.iter().find(|p| {
-            bots.iter()
-                .any(|b| b.id == p.bot_id && llm::is_tech_lead_bot(b))
-        }) {
-            return vec![p.bot_id.clone()];
-        }
-    }
-    lead_target_for_thread(thread)
 }
 
 const VALID_WORKFLOW_STAGES: &[&str] = &["intake", "grilling", "spec_review", "implementing", "done"];
@@ -2137,21 +2363,6 @@ async fn update_thread_workflow(
     if let Some(rat) = req.rationale {
         wf.rationale = rat;
     }
-    if let Some(tid) = req.recommended_team_id {
-        wf.recommended_team_id = if tid.trim().is_empty() { None } else { Some(tid) };
-    }
-    if let Some(tn) = req.recommended_team_name {
-        wf.recommended_team_name = if tn.trim().is_empty() { None } else { Some(tn) };
-    }
-    if let Some(bids) = req.recommended_bot_ids {
-        wf.recommended_bot_ids = bids;
-    }
-    if let Some(bnames) = req.recommended_bot_names {
-        wf.recommended_bot_names = bnames;
-    }
-    if let Some(ta) = req.team_applied {
-        wf.team_applied = ta;
-    }
     if let Some(sm) = req.spec_markdown {
         wf.spec_markdown = sm;
     }
@@ -2172,96 +2383,6 @@ async fn update_thread_workflow(
         Ok(None) => err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-}
-
-#[derive(Deserialize, Default)]
-struct ApplyWorkflowTeamReq {
-    team_id: Option<String>,
-}
-
-async fn apply_workflow_team(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    body: axum::body::Bytes,
-) -> Response {
-    let req: ApplyWorkflowTeamReq = if body.iter().all(|b| b.is_ascii_whitespace()) {
-        ApplyWorkflowTeamReq::default()
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(r) => r,
-            Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("Invalid JSON body: {e}")),
-        }
-    };
-    let thread = match state.db.get_thread(&id) {
-        Ok(Some(t)) => t,
-        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    let Some(mut wf) = thread.workflow.clone() else {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "Thread does not have a workflow recommendation yet.".into(),
-        );
-    };
-
-    if let Some(explicit_tid) = req
-        .team_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match state.db.get_team(explicit_tid) {
-            Ok(Some(_)) => wf.recommended_team_id = Some(explicit_tid.to_string()),
-            Ok(None) => {
-                return err_resp(
-                    StatusCode::NOT_FOUND,
-                    format!("Team '{}' not found.", explicit_tid),
-                );
-            }
-            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-        }
-    } else if let Some(ref rec_tid) = wf.recommended_team_id {
-        let trimmed = rec_tid.trim();
-        if !trimmed.is_empty() {
-            match state.db.get_team(trimmed) {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return err_resp(
-                        StatusCode::NOT_FOUND,
-                        format!("Recommended team '{}' not found.", trimmed),
-                    );
-                }
-                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-            }
-        }
-    }
-
-    let (mut updated_thread, added) = apply_recommended_participants(&state.db, &thread, &mut wf);
-    if !added.is_empty() {
-        let names: Vec<String> = added.iter().map(|p| p.name.clone()).collect();
-        let _ = state.db.insert_thread_message(
-            &id,
-            "system",
-            None,
-            "System",
-            None,
-            None,
-            None,
-            &format!("Assigned {} to the thread.", names.join(", ")),
-            None,
-            vec![],
-            vec![],
-            None,
-            false,
-        );
-        updated_thread = state.db.get_thread(&id).ok().flatten().unwrap_or(updated_thread);
-    }
-
-    Json(json!({
-        "thread": updated_thread,
-        "added_participants": added
-    }))
-    .into_response()
 }
 
 async fn draft_thread_spec_stream(
@@ -2298,35 +2419,28 @@ async fn draft_thread_spec_stream(
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let target_ids = technical_lead_target_for_thread(&state.db, &thread);
     let mut workflow_tasks_changed = false;
     if let Some(mut wf) = thread.workflow.clone() {
         if !wf.tasks.is_empty() {
-            let all_bots = state.db.list_bots().unwrap_or_default();
-            if let Some(lead_bot) = target_ids
-                .first()
-                .and_then(|tid| all_bots.iter().find(|b| &b.id == tid))
-                .or_else(|| all_bots.first())
-            {
-                let prev_tasks = wf.tasks.clone();
-                orchestrator::advance_workflow_tasks_for_turn(
-                    &mut wf.tasks,
-                    lead_bot,
-                    "spec_review",
-                    "start",
-                );
-                if wf.tasks != prev_tasks {
-                    wf.updated_at = Utc::now().to_rfc3339();
-                    let _ = state.db.update_thread_workflow(&id, Some(&wf));
-                    workflow_tasks_changed = true;
-                }
+            let harness_bot = llm::default_chat_harness_bot();
+            let prev_tasks = wf.tasks.clone();
+            orchestrator::advance_workflow_tasks_for_turn(
+                &mut wf.tasks,
+                &harness_bot,
+                "spec_review",
+                "start",
+            );
+            if wf.tasks != prev_tasks {
+                wf.updated_at = Utc::now().to_rfc3339();
+                let _ = state.db.update_thread_workflow(&id, Some(&wf));
+                workflow_tasks_changed = true;
             }
         }
     }
 
     let (run_rx, mut initial_events) = state
         .runs
-        .start_thread_run(&id, trigger_msg, vec![], false, target_ids)
+        .start_thread_run(&id, trigger_msg, vec![], false, vec![])
         .await
         .map_err(|(status, msg)| err_resp(status, msg))?;
 
@@ -2386,33 +2500,21 @@ async fn approve_thread_spec_stream(
     wf.stage = "implementing".to_string();
     wf.spec_approved_at = Some(now.clone());
     if !wf.tasks.is_empty() {
-        let all_bots = state.db.list_bots().unwrap_or_default();
-        let lead_ids = technical_lead_target_for_thread(&state.db, &thread);
-        if let Some(lead_bot) = lead_ids
-            .first()
-            .and_then(|tid| all_bots.iter().find(|b| &b.id == tid))
-            .or_else(|| all_bots.first())
-        {
-            orchestrator::advance_workflow_tasks_for_turn(
-                &mut wf.tasks,
-                lead_bot,
-                "implementing",
-                "start",
-            );
-        }
+        let harness_bot = llm::default_chat_harness_bot();
+        orchestrator::advance_workflow_tasks_for_turn(
+            &mut wf.tasks,
+            &harness_bot,
+            "implementing",
+            "start",
+        );
     }
     wf.updated_at = now;
 
-    let (updated_thread, added_participants) = if req.apply_recommended_team.unwrap_or(true) {
-        apply_recommended_participants(&state.db, &thread, &mut wf)
-    } else {
-        let updated = state
-            .db
-            .update_thread_workflow(&id, Some(&wf))
-            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
-            .unwrap_or(thread);
-        (updated, Vec::new())
-    };
+    let updated_thread = state
+        .db
+        .update_thread_workflow(&id, Some(&wf))
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .unwrap_or(thread);
 
     let approved_msg = state
         .db
@@ -2424,7 +2526,7 @@ async fn approve_thread_spec_stream(
             None,
             None,
             None,
-            "Spec approved — proceed with autonomous implementation and report blockers as Action Cards if needed.",
+            "Spec approved — proceed with direct implementation and report blockers as Action Cards if needed.",
             wf.spec_message_id.clone(),
             vec![],
             vec![],
@@ -2432,27 +2534,18 @@ async fn approve_thread_spec_stream(
                 "kind": "spec_approved",
                 "goal": wf.goal,
                 "spec_message_id": wf.spec_message_id,
-                "recommended_team_name": wf.recommended_team_name,
-                "recommended_bot_names": wf.recommended_bot_names,
             })),
             false,
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let target_ids = technical_lead_target_for_thread(&state.db, &updated_thread);
     let (run_rx, mut initial_events) = state
         .runs
-        .start_thread_run(&id, approved_msg, vec![], false, target_ids)
+        .start_thread_run(&id, approved_msg, vec![], false, vec![])
         .await
         .map_err(|(status, msg)| err_resp(status, msg))?;
 
     let latest_thread = state.db.get_thread(&id).ok().flatten().unwrap_or(updated_thread);
-    for p in added_participants {
-        initial_events.push(ThreadStreamEvent::ParticipantAdded {
-            participant: p,
-            thread: latest_thread.clone(),
-        });
-    }
     initial_events.push(ThreadStreamEvent::WorkflowUpdated {
         thread: latest_thread,
     });
@@ -2465,9 +2558,8 @@ async fn approve_thread_spec_stream(
 async fn start_implementing_stream(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    body: Option<Json<ApproveSpecReq>>,
+    _body: Option<Json<ApproveSpecReq>>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
-    let req = body.map(|Json(r)| r).unwrap_or_default();
     let thread = state
         .db
         .get_thread(&id)
@@ -2497,33 +2589,21 @@ async fn start_implementing_stream(
 
     wf.stage = "implementing".to_string();
     if !wf.tasks.is_empty() {
-        let all_bots = state.db.list_bots().unwrap_or_default();
-        let lead_ids = technical_lead_target_for_thread(&state.db, &thread);
-        if let Some(lead_bot) = lead_ids
-            .first()
-            .and_then(|tid| all_bots.iter().find(|b| &b.id == tid))
-            .or_else(|| all_bots.first())
-        {
-            orchestrator::advance_workflow_tasks_for_turn(
-                &mut wf.tasks,
-                lead_bot,
-                "implementing",
-                "start",
-            );
-        }
+        let harness_bot = llm::default_chat_harness_bot();
+        orchestrator::advance_workflow_tasks_for_turn(
+            &mut wf.tasks,
+            &harness_bot,
+            "implementing",
+            "start",
+        );
     }
     wf.updated_at = now;
 
-    let (updated_thread, added_participants) = if req.apply_recommended_team.unwrap_or(true) {
-        apply_recommended_participants(&state.db, &thread, &mut wf)
-    } else {
-        let updated = state
-            .db
-            .update_thread_workflow(&id, Some(&wf))
-            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
-            .unwrap_or(thread);
-        (updated, Vec::new())
-    };
+    let updated_thread = state
+        .db
+        .update_thread_workflow(&id, Some(&wf))
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .unwrap_or(thread);
 
     // Evict prior ACP sessions so implementation begins in a fresh context seeded with
     // Clankers' structured goal and settled ThreadDecisions.
@@ -2544,10 +2624,10 @@ async fn start_implementing_stream(
             "decisions"
         };
         format!(
-            "Start implementing directly using the {settled_decisions_count} settled {noun} (no formal spec required) — proceed with autonomous implementation and report blockers as Action Cards if needed."
+            "Start implementing directly using the {settled_decisions_count} settled {noun} (no formal spec required) — proceed with direct implementation and report blockers as Action Cards if needed."
         )
     } else {
-        "Start implementing directly (no formal spec required) — proceed with autonomous implementation and report blockers as Action Cards if needed.".to_string()
+        "Start implementing directly (no formal spec required) — proceed with direct implementation and report blockers as Action Cards if needed.".to_string()
     };
 
     let trigger_msg = state
@@ -2569,27 +2649,18 @@ async fn start_implementing_stream(
                 "goal": wf.goal,
                 "settled_decisions_count": settled_decisions_count,
                 "skipped_spec_review": true,
-                "recommended_team_name": wf.recommended_team_name,
-                "recommended_bot_names": wf.recommended_bot_names,
             })),
             false,
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let target_ids = technical_lead_target_for_thread(&state.db, &updated_thread);
     let (run_rx, mut initial_events) = state
         .runs
-        .start_thread_run(&id, trigger_msg, vec![], false, target_ids)
+        .start_thread_run(&id, trigger_msg, vec![], false, vec![])
         .await
         .map_err(|(status, msg)| err_resp(status, msg))?;
 
     let latest_thread = state.db.get_thread(&id).ok().flatten().unwrap_or(updated_thread);
-    for p in added_participants {
-        initial_events.push(ThreadStreamEvent::ParticipantAdded {
-            participant: p,
-            thread: latest_thread.clone(),
-        });
-    }
     initial_events.push(ThreadStreamEvent::WorkflowUpdated {
         thread: latest_thread,
     });
@@ -2650,10 +2721,9 @@ async fn request_spec_changes_stream(
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let target_ids = technical_lead_target_for_thread(&state.db, &thread);
     let (run_rx, mut initial_events) = state
         .runs
-        .start_thread_run(&id, user_msg, vec![], false, target_ids)
+        .start_thread_run(&id, user_msg, vec![], false, vec![])
         .await
         .map_err(|(status, msg)| err_resp(status, msg))?;
     initial_events.push(ThreadStreamEvent::WorkflowUpdated { thread });
@@ -2754,16 +2824,186 @@ async fn resume_thread_workflow_stream(
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let target_ids = technical_lead_target_for_thread(&state.db, &thread);
     let (run_rx, initial_events) = state
         .runs
-        .start_thread_run(&id, resume_msg, vec![], false, target_ids)
+        .start_thread_run(&id, resume_msg, vec![], false, vec![])
         .await
         .map_err(|(status, msg)| err_resp(status, msg))?;
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     forward_thread_events_to_sse(tx, initial_events, run_rx);
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
+#[derive(Deserialize)]
+struct SwarmDecisionReq {
+    action: String, // "accept" | "dismiss"
+}
+
+async fn decide_thread_swarm(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SwarmDecisionReq>,
+) -> Response {
+    let action = req.action.trim().to_ascii_lowercase();
+    if action != "accept" && action != "dismiss" {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Invalid action: expected 'accept' or 'dismiss'.".into(),
+        );
+    }
+
+    let thread = match state.db.get_thread(&id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let Some(mut wf) = thread.workflow.clone() else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Thread does not have an active workflow.".into(),
+        );
+    };
+
+    let Some(mut suggestion) = wf.swarm_suggestion.clone() else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Thread does not have a swarm suggestion to decide on.".into(),
+        );
+    };
+
+    let now = Utc::now().to_rfc3339();
+    if action == "dismiss" {
+        suggestion.dismissed = true;
+        suggestion.accepted = false;
+        wf.swarm_suggestion = Some(suggestion);
+        wf.updated_at = now;
+        let updated = match state.db.update_thread_workflow(&id, Some(&wf)) {
+            Ok(Some(t)) => t,
+            Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        return Json(json!({
+            "ok": true,
+            "thread": updated,
+            "started": false
+        }))
+        .into_response();
+    }
+
+    // action == "accept"
+    if suggestion.tracks.len() < 2 {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Swarm suggestion requires at least 2 parallel tracks.".into(),
+        );
+    }
+
+    suggestion.accepted = true;
+    suggestion.dismissed = false;
+    let tracks_snapshot = suggestion.tracks.clone();
+    wf.swarm_suggestion = Some(suggestion);
+    wf.stage = "implementing".to_string();
+
+    if wf.tasks.is_empty() || orchestrator::can_expand_coarse_tasks_from_plan(&wf.tasks) {
+        wf.tasks = tracks_snapshot
+            .iter()
+            .enumerate()
+            .map(|(idx, tr)| WorkflowTask {
+                id: format!("task-{}", idx + 1),
+                title: match tr.scope.as_deref() {
+                    Some(sc) if !sc.trim().is_empty() => format!("{} ({})", tr.title, sc.trim()),
+                    _ => tr.title.clone(),
+                },
+                status: if idx == 0 {
+                    "in_progress".to_string()
+                } else {
+                    "pending".to_string()
+                },
+                owner_bot_id: None,
+                owner_bot_name: None,
+            })
+            .collect();
+    }
+    wf.updated_at = now;
+
+    let updated_thread = match state.db.update_thread_workflow(&id, Some(&wf)) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let track_lines: Vec<String> = tracks_snapshot
+        .iter()
+        .enumerate()
+        .map(|(i, tr)| {
+            let scope_suffix = tr
+                .scope
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" — `{s}`"))
+                .unwrap_or_default();
+            let tier_suffix = tr
+                .model_tier
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" [{s}]"))
+                .unwrap_or_default();
+            format!("{}. **{}**{}{}", i + 1, tr.title, scope_suffix, tier_suffix)
+        })
+        .collect();
+
+    let kickoff_content = format!(
+        "Swarm accepted — execute these {} parallel tracks using subagents/parallel tool calls, update `WorkflowTask` statuses as each track progresses, commit each verified unit atomically, and conclude with a concise Proposed Solution:\n{}",
+        tracks_snapshot.len(),
+        track_lines.join("\n")
+    );
+
+    let settings = state.db.get_settings().unwrap_or_default();
+    let kickoff_msg = match state.db.insert_thread_message(
+        &id,
+        "user",
+        None,
+        &settings.user_name,
+        None,
+        None,
+        None,
+        &kickoff_content,
+        None,
+        vec![],
+        vec![],
+        Some(json!({
+            "kind": "swarm_accepted",
+            "tracks": tracks_snapshot,
+        })),
+        false,
+    ) {
+        Ok(m) => m,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let started = state
+        .runs
+        .start_thread_run(&id, kickoff_msg, vec![], false, vec![])
+        .await
+        .is_ok();
+
+    let latest_thread = state
+        .db
+        .get_thread(&id)
+        .ok()
+        .flatten()
+        .unwrap_or(updated_thread);
+
+    Json(json!({
+        "ok": true,
+        "thread": latest_thread,
+        "started": started
+    }))
+    .into_response()
 }
 
 async fn regenerate_thread_message_stream(
@@ -2795,15 +3035,15 @@ async fn regenerate_thread_message_stream(
     .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Bot thread message not found".into()))?;
 
     let target_msg = existing_msgs[target_idx].clone();
-    let bot_id = target_msg
-        .sender_bot_id
-        .clone()
-        .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "Message has no sender bot".into()))?;
-    let responder = state
-        .db
-        .get_bot(&bot_id)
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Sender bot not found".into()))?;
+    let responder = match target_msg.sender_bot_id.as_deref() {
+        Some(bid) => state
+            .db
+            .get_bot(bid)
+            .ok()
+            .flatten()
+            .unwrap_or_else(llm::default_chat_harness_bot),
+        None => llm::default_chat_harness_bot(),
+    };
 
     let history_before = existing_msgs[..target_idx].to_vec();
     let skills = state
@@ -2859,6 +3099,7 @@ async fn regenerate_thread_message_stream(
             volatile_ctx,
             Some(db.clone()),
             Some(art_hook.clone()),
+            None,
         );
 
         let mut full_text = String::new();
@@ -3039,9 +3280,11 @@ pub(crate) fn build_thread_bot_context(
     thread: &Thread,
 ) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(ws) = build_bot_workspace_context(db, bot) {
-        if !ws.trim().is_empty() {
-            parts.push(ws);
+    if !llm::is_chat_harness_bot(bot) {
+        if let Some(ws) = build_bot_workspace_context(db, bot) {
+            if !ws.trim().is_empty() {
+                parts.push(ws);
+            }
         }
     }
     if !thread.projects.is_empty() {
@@ -3105,17 +3348,41 @@ pub(crate) fn build_thread_bot_context(
 }
 
 pub(crate) fn build_thread_volatile_context(db: &Database, thread: &Thread) -> Option<String> {
-    if thread.parent_thread_id.is_some() || thread.decision_id.is_some() {
-        return None;
+    let mut parts: Vec<String> = Vec::new();
+
+    if thread.parent_thread_id.is_none() && thread.decision_id.is_none() {
+        let decisions = db.list_thread_decisions(&thread.id, None).unwrap_or_default();
+        let wf_ctx = orchestrator::build_workflow_prompt_context(thread, &[], &[], &decisions);
+        if !wf_ctx.trim().is_empty() {
+            parts.push(wf_ctx);
+        }
     }
-    let teams = db.list_teams().unwrap_or_default();
-    let bots = db.list_bots().unwrap_or_default();
-    let decisions = db.list_thread_decisions(&thread.id, None).unwrap_or_default();
-    let wf_ctx = orchestrator::build_workflow_prompt_context(thread, &teams, &bots, &decisions);
-    if wf_ctx.trim().is_empty() {
+
+    // Inject resolved @context_refs from the most recent user message(s) in this thread
+    if let Ok(messages) = db.list_thread_messages(&thread.id) {
+        if let Some(resolved) = messages
+            .iter()
+            .rev()
+            .filter(|m| m.sender_type == "user")
+            .take(2)
+            .find_map(|m| {
+                m.metadata
+                    .as_ref()
+                    .and_then(|meta| meta.get("resolved_context"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+        {
+            parts.push(format!("REFERENCED CONTEXT (@mentions):\n{resolved}"));
+        }
+    }
+
+    if parts.is_empty() {
         None
     } else {
-        Some(wf_ctx)
+        Some(parts.join("\n\n"))
     }
 }
 
@@ -3169,24 +3436,11 @@ async fn regenerate_message_stream(
         .get_settings()
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    let is_chief = bot.role == "chief_of_staff";
     let workspace_ctx = build_bot_workspace_context(&state.db, &bot);
-    let (extra_ctx, workspace_bots) = if is_chief {
-        let bots = state.db.list_bots().unwrap_or_default();
-        let threads = state.db.list_threads().unwrap_or_default();
-        let chief_ctx = orchestrator::build_chief_of_staff_context(&bots, &threads);
-        let combined = match workspace_ctx {
-            Some(ws) => format!("{chief_ctx}\n\n{ws}"),
-            None => chief_ctx,
-        };
-        (Some(combined), bots)
-    } else {
-        (workspace_ctx, Vec::new())
-    };
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let db = state.db.clone();
-    let runs = state.runs.clone();
+    let _ = origin_msg_id;
 
     tokio::spawn(async move {
         let send_ev = |ev: StreamEvent| -> Result<Event, Infallible> {
@@ -3202,13 +3456,13 @@ async fn regenerate_message_stream(
             history,
             skills,
             settings.clone(),
-            extra_ctx,
-            workspace_bots.clone(),
+            workspace_ctx,
+            Vec::new(),
             Some(db.clone()),
             Some(art_hook.clone()),
+            None,
         );
         let mut full_text = String::new();
-        let mut plan_filter = orchestrator::ThreadPlanStreamFilter::new();
         let mut art_filter = artifacts::ArtifactBlockStreamFilter::new();
         loop {
             tokio::select! {
@@ -3226,12 +3480,7 @@ async fn regenerate_message_stream(
                     match chunk {
                         Ok(delta) => {
                             full_text.push_str(&delta);
-                            let after_plan = if is_chief {
-                                plan_filter.push(&delta)
-                            } else {
-                                delta
-                            };
-                            let visible = art_filter.push(&after_plan);
+                            let visible = art_filter.push(&delta);
                             if !visible.is_empty()
                                 && tx
                                     .send(send_ev(StreamEvent::Delta { text: visible }))
@@ -3257,34 +3506,12 @@ async fn regenerate_message_stream(
                 }))
                 .await;
         }
-        let mut tail = String::new();
-        if is_chief {
-            let plan_tail = plan_filter.finish();
-            if !plan_tail.is_empty() {
-                tail.push_str(&art_filter.push(&plan_tail));
-            }
-        }
-        tail.push_str(&art_filter.finish());
+        let tail = art_filter.finish();
         if !tail.is_empty() {
             let _ = tx.send(send_ev(StreamEvent::Delta { text: tail })).await;
         }
 
-        let (raw_final_content, thread_ref) = if is_chief {
-            let (content, tref, created_thread) = runs
-                .apply_chief_thread_plan(
-                    &bot,
-                    origin_msg_id,
-                    &full_text,
-                    &workspace_bots,
-                )
-                .await;
-            if let Some(refreshed) = created_thread {
-                let _ = tx
-                    .send(send_ev(StreamEvent::ThreadCreated { thread: refreshed }))
-                    .await;
-            }
-            (content, tref)
-        } else if full_text.trim().is_empty() {
+        let (raw_final_content, thread_ref) = if full_text.trim().is_empty() {
             ("Done.".to_string(), None)
         } else {
             (full_text, None)
@@ -4790,6 +5017,7 @@ async fn ask_pr_guide_question_route(
         provider: None,
         model: None,
         working_dir: active_root,
+        code_dir: None,
         antigravity_model: None,
         computer_target: "local".into(),
     };
@@ -4983,6 +5211,2056 @@ async fn serve_preview_subpath(
     Path((token, subpath)): Path<(String, String)>,
 ) -> Response {
     serve_preview_impl(&state, &token, Some(&subpath), true).await
+}
+
+// ============================================================================
+// Linear Source-of-Truth & Ticket-to-Swarm Routes
+// ============================================================================
+
+#[derive(Deserialize)]
+struct ConnectLinearReq {
+    api_key: String,
+}
+
+#[derive(Deserialize, Default)]
+struct StartLinearWorkReq {
+    #[serde(default)]
+    mode: String, // "swarm" | "grill"
+    #[serde(default)]
+    model_tier: Option<String>, // "neon" | "hydrogen"
+    #[serde(default)]
+    repo_path: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    clankers_team_id: Option<String>,
+    #[serde(default)]
+    extra_instructions: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct SyncLinearSolutionReq {
+    thread_id: String,
+    #[serde(default)]
+    comment_body: Option<String>,
+    #[serde(default)]
+    target_state: Option<String>, // "review" | "completed"
+    #[serde(default)]
+    merge_worktree: bool,
+}
+
+fn require_linear_token(db: &Database) -> Result<String, Response> {
+    match db.get_connector_token("conn-linear") {
+        Ok(Some(tok)) if !tok.trim().is_empty() => Ok(tok),
+        Ok(_) => Err(err_resp(
+            StatusCode::PRECONDITION_REQUIRED,
+            "Linear API key is not configured. Connect Linear with a personal API key first."
+                .to_string(),
+        )),
+        Err(e) => Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)),
+    }
+}
+
+async fn hydrate_linear_issues_with_threads(state: &AppState, issues: &mut [LinearIssue]) {
+    let linked_threads = state
+        .db
+        .list_threads_with_linear_issues()
+        .unwrap_or_default();
+    let active_runs = state.runs.list_active_summaries().await;
+    let active_thread_ids: std::collections::HashSet<String> = active_runs
+        .into_iter()
+        .filter(|r| r.scope_type == "thread")
+        .map(|r| r.scope_id)
+        .collect();
+
+    let mut by_issue: std::collections::HashMap<String, Thread> = std::collections::HashMap::new();
+    for t in linked_threads {
+        if let Some(ref lid) = t.linear_issue_id {
+            by_issue.entry(lid.clone()).or_insert(t);
+        }
+    }
+
+    for issue in issues.iter_mut() {
+        if let Some(thr) = by_issue.get(&issue.id) {
+            issue.linked_thread_id = Some(thr.id.clone());
+            issue.linked_thread_stage = thr.workflow.as_ref().map(|w| w.stage.clone());
+            issue.linked_thread_working = active_thread_ids.contains(&thr.id);
+            issue.linked_worktree_branch = thr.worktree_branch.clone();
+        }
+    }
+}
+
+async fn linear_status(State(state): State<AppState>) -> Response {
+    let token = state
+        .db
+        .get_connector_token("conn-linear")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let has_token = token.is_some();
+    Json(json!({
+        "connected": has_token,
+        "has_token": has_token
+    }))
+    .into_response()
+}
+
+async fn connect_linear(
+    State(state): State<AppState>,
+    Json(req): Json<ConnectLinearReq>,
+) -> Response {
+    let api_key = req.api_key.trim().to_string();
+    if api_key.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Linear API key cannot be empty".into());
+    }
+    let client = LinearClient::new();
+    let viewer = match client.fetch_viewer(&api_key).await {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    if let Err(e) = state
+        .db
+        .update_connector_credentials("conn-linear", Some(api_key.clone()), None)
+    {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    crate::linear::invalidate_linear_cache().await;
+    let mappings = state.db.list_linear_repo_mappings().unwrap_or_default();
+    let workspace = client.fetch_workspace(&api_key, mappings).await.ok();
+    Json(json!({
+        "ok": true,
+        "viewer": viewer,
+        "workspace": workspace
+    }))
+    .into_response()
+}
+
+async fn disconnect_linear(State(state): State<AppState>) -> Response {
+    match state
+        .db
+        .update_connector_credentials("conn-linear", None, None)
+    {
+        Ok(_) => {
+            crate::linear::invalidate_linear_cache().await;
+            Json(json!({ "ok": true, "connected": false })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn linear_workspace(State(state): State<AppState>) -> Response {
+    let mappings = state.db.list_linear_repo_mappings().unwrap_or_default();
+    let token = match state.db.get_connector_token("conn-linear") {
+        Ok(Some(t)) if !t.trim().is_empty() => t,
+        Ok(_) => {
+            return Json(LinearWorkspaceSnapshot {
+                connected: false,
+                organization: None,
+                viewer: None,
+                teams: vec![],
+                projects: vec![],
+                cycles: vec![],
+                users: vec![],
+                mappings,
+                error: None,
+            })
+            .into_response();
+        }
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let client = LinearClient::new();
+    match client.fetch_workspace(&token, mappings.clone()).await {
+        Ok(snap) => Json(snap).into_response(),
+        Err(e) => Json(LinearWorkspaceSnapshot {
+            connected: false,
+            organization: None,
+            viewer: None,
+            teams: vec![],
+            projects: vec![],
+            cycles: vec![],
+            users: vec![],
+            mappings,
+            error: Some(e),
+        })
+        .into_response(),
+    }
+}
+
+async fn list_linear_issues(
+    State(state): State<AppState>,
+    Query(filter): Query<LinearIssuesFilter>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let client = LinearClient::new();
+    match client.fetch_issues(&token, &filter).await {
+        Ok(mut issues) => {
+            hydrate_linear_issues_with_threads(&state, &mut issues).await;
+            Json(issues).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn create_linear_issue(
+    State(state): State<AppState>,
+    Json(req): Json<CreateLinearIssueReq>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let client = LinearClient::new();
+    match client.create_issue(&token, &req).await {
+        Ok(issue) => {
+            crate::linear::invalidate_linear_cache().await;
+            (StatusCode::CREATED, Json(issue)).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn get_linear_issue(
+    State(state): State<AppState>,
+    Path(issue_id): Path<String>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let client = LinearClient::new();
+    match client.fetch_issue_detail(&token, &issue_id).await {
+        Ok(mut detail) => {
+            hydrate_linear_issues_with_threads(&state, std::slice::from_mut(&mut detail.issue))
+                .await;
+            Json(detail).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn update_linear_issue(
+    State(state): State<AppState>,
+    Path(issue_id): Path<String>,
+    Json(req): Json<UpdateLinearIssueReq>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let client = LinearClient::new();
+    match client.update_issue(&token, &issue_id, &req).await {
+        Ok(mut issue) => {
+            crate::linear::invalidate_linear_cache().await;
+            hydrate_linear_issues_with_threads(&state, std::slice::from_mut(&mut issue)).await;
+            Json(issue).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct MentionSearchQuery {
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+fn trim_mention_description(raw: &str, max_chars: usize) -> String {
+    let normalized = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    let mut out: String = normalized
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
+    out.push('…');
+    out
+}
+
+async fn search_mentions(
+    State(state): State<AppState>,
+    Query(query): Query<MentionSearchQuery>,
+) -> Response {
+    let raw_q = query.q.unwrap_or_default();
+    let trimmed_q = raw_q.trim().trim_start_matches('@');
+    let q_lower = trimmed_q.to_ascii_lowercase();
+    let limit = query.limit.unwrap_or(8).clamp(1, 20);
+
+    // 1. Local Clankers Projects
+    let mut projects_out: Vec<serde_json::Value> = Vec::new();
+    if let Ok(local_projects) = state.db.list_projects() {
+        for p in local_projects {
+            if !q_lower.is_empty()
+                && !p.name.to_ascii_lowercase().contains(&q_lower)
+                && !p.path.to_ascii_lowercase().contains(&q_lower)
+                && !p.description.to_ascii_lowercase().contains(&q_lower)
+            {
+                continue;
+            }
+            projects_out.push(json!({
+                "id": p.id,
+                "name": p.name,
+                "description": trim_mention_description(&p.description, 280),
+                "path": p.path,
+                "color": p.color,
+                "source": "local",
+                "url": serde_json::Value::Null,
+                "lead_name": serde_json::Value::Null,
+                "state": serde_json::Value::Null,
+                "progress": serde_json::Value::Null
+            }));
+            if projects_out.len() >= limit {
+                break;
+            }
+        }
+    }
+
+    // 2. Non-archived top-level Clankers Chats (Threads)
+    let mut chats_out: Vec<serde_json::Value> = Vec::new();
+    if let Ok(threads) = state.db.list_threads() {
+        for t in threads {
+            if t.status.eq_ignore_ascii_case("archived")
+                || t.parent_thread_id.is_some()
+                || t.decision_id.is_some()
+            {
+                continue;
+            }
+            let matches_q = q_lower.is_empty()
+                || t.title.to_ascii_lowercase().contains(&q_lower)
+                || t.slug.to_ascii_lowercase().contains(&q_lower)
+                || t.topic.to_ascii_lowercase().contains(&q_lower)
+                || t.linear_issue_identifier
+                    .as_deref()
+                    .is_some_and(|id| id.to_ascii_lowercase().contains(&q_lower));
+            if !matches_q {
+                continue;
+            }
+            chats_out.push(json!({
+                "id": t.id,
+                "slug": t.slug,
+                "title": t.title,
+                "topic": t.topic,
+                "status": t.status,
+                "linear_issue_identifier": t.linear_issue_identifier,
+                "updated_at": t.updated_at
+            }));
+            if chats_out.len() >= limit {
+                break;
+            }
+        }
+    }
+
+    // 3. Cached Linear Projects, Tickets, and People (when connected)
+    let token = state
+        .db
+        .get_connector_token("conn-linear")
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty());
+    let linear_connected = token.is_some();
+    let mut tickets_out: Vec<serde_json::Value> = Vec::new();
+    let mut people_out: Vec<serde_json::Value> = Vec::new();
+
+    if let Some(ref api_key) = token {
+        let (ws_res, issues_res) = tokio::join!(
+            crate::linear::get_cached_workspace(api_key, vec![]),
+            crate::linear::get_cached_recent_issues(api_key)
+        );
+
+        if let Ok(ws) = ws_res {
+            for lp in ws.projects {
+                if !q_lower.is_empty()
+                    && !lp.name.to_ascii_lowercase().contains(&q_lower)
+                    && !lp.description.to_ascii_lowercase().contains(&q_lower)
+                {
+                    continue;
+                }
+                projects_out.push(json!({
+                    "id": lp.id,
+                    "name": lp.name,
+                    "description": trim_mention_description(&lp.description, 280),
+                    "path": serde_json::Value::Null,
+                    "color": lp.color.unwrap_or_else(|| "#5e6ad2".to_string()),
+                    "source": "linear",
+                    "url": if lp.url.trim().is_empty() { serde_json::Value::Null } else { json!(lp.url) },
+                    "lead_name": lp.lead_name,
+                    "state": if lp.state.trim().is_empty() { serde_json::Value::Null } else { json!(lp.state) },
+                    "progress": lp.progress
+                }));
+                if projects_out.len() >= limit * 2 {
+                    break;
+                }
+            }
+
+            for u in ws.users {
+                let matches_u = q_lower.is_empty()
+                    || u.display_name.to_ascii_lowercase().contains(&q_lower)
+                    || u.name.to_ascii_lowercase().contains(&q_lower)
+                    || u.email.to_ascii_lowercase().contains(&q_lower);
+                if !matches_u {
+                    continue;
+                }
+                people_out.push(json!({
+                    "id": u.id,
+                    "name": u.name,
+                    "display_name": u.display_name,
+                    "email": u.email,
+                    "url": u.url,
+                    "avatar_url": u.avatar_url
+                }));
+                if people_out.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        let mut matched_issues: Vec<LinearIssue> = Vec::new();
+        if let Ok(issues) = issues_res {
+            for iss in issues {
+                let matches_i = q_lower.is_empty()
+                    || iss.identifier.to_ascii_lowercase().contains(&q_lower)
+                    || iss.title.to_ascii_lowercase().contains(&q_lower)
+                    || iss
+                        .project_name
+                        .as_deref()
+                        .is_some_and(|p| p.to_ascii_lowercase().contains(&q_lower));
+                if matches_i {
+                    matched_issues.push(iss);
+                }
+            }
+        }
+
+        // Direct identifier lookup when query looks like ENG-123 and isn't already in cached results
+        if crate::linear::looks_like_linear_identifier(trimmed_q) {
+            let has_exact = matched_issues
+                .iter()
+                .any(|i| i.identifier.eq_ignore_ascii_case(trimmed_q));
+            if !has_exact {
+                if let Ok(Some(exact)) =
+                    crate::linear::lookup_issue_by_identifier(api_key, trimmed_q).await
+                {
+                    matched_issues.insert(0, exact);
+                }
+            }
+        }
+
+        for iss in matched_issues.into_iter().take(limit) {
+            tickets_out.push(json!({
+                "id": iss.id,
+                "identifier": iss.identifier,
+                "title": iss.title,
+                "description": trim_mention_description(&iss.description, 280),
+                "state": iss.state,
+                "priority": iss.priority,
+                "priority_label": iss.priority_label,
+                "project_name": iss.project_name,
+                "url": iss.url
+            }));
+        }
+    }
+
+    Json(json!({
+        "projects": projects_out,
+        "chats": chats_out,
+        "tickets": tickets_out,
+        "people": people_out,
+        "linear_connected": linear_connected
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ArchiveLinearIssueQuery {
+    #[serde(default)]
+    trash: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct ListLinearNotificationsQuery {
+    limit: Option<usize>,
+    #[serde(default)]
+    include_archived: bool,
+}
+
+async fn archive_linear_issue(
+    State(state): State<AppState>,
+    Path(issue_id): Path<String>,
+    Query(q): Query<ArchiveLinearIssueQuery>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let client = LinearClient::new();
+    match client.archive_issue(&token, &issue_id, q.trash).await {
+        Ok(archived) => {
+            crate::linear::invalidate_linear_cache().await;
+            Json(json!({
+                "ok": true,
+                "archived": archived,
+                "issue_id": issue_id
+            }))
+            .into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn create_linear_comment(
+    State(state): State<AppState>,
+    Path(issue_id): Path<String>,
+    Json(req): Json<CreateLinearCommentReq>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let client = LinearClient::new();
+    match client
+        .create_comment(&token, &issue_id, &req.body, req.parent_id.as_deref())
+        .await
+    {
+        Ok(comment) => (StatusCode::CREATED, Json(comment)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn update_linear_comment(
+    State(state): State<AppState>,
+    Path(comment_id): Path<String>,
+    Json(req): Json<UpdateLinearCommentReq>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let client = LinearClient::new();
+    match client.update_comment(&token, &comment_id, &req.body).await {
+        Ok(comment) => Json(comment).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_linear_comment(
+    State(state): State<AppState>,
+    Path(comment_id): Path<String>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let client = LinearClient::new();
+    match client.delete_comment(&token, &comment_id).await {
+        Ok(deleted) => Json(json!({
+            "ok": true,
+            "deleted": deleted,
+            "comment_id": comment_id
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn create_linear_reaction(
+    State(state): State<AppState>,
+    Json(req): Json<CreateLinearReactionReq>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let client = LinearClient::new();
+    match client.add_reaction(&token, &req).await {
+        Ok(reaction) => (StatusCode::CREATED, Json(reaction)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_linear_reaction(
+    State(state): State<AppState>,
+    Path(reaction_id): Path<String>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let client = LinearClient::new();
+    match client.remove_reaction(&token, &reaction_id).await {
+        Ok(deleted) => Json(json!({
+            "ok": true,
+            "deleted": deleted,
+            "reaction_id": reaction_id
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn list_linear_notifications(
+    State(state): State<AppState>,
+    Query(q): Query<ListLinearNotificationsQuery>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let client = LinearClient::new();
+    match client
+        .fetch_notifications(&token, q.limit, q.include_archived)
+        .await
+    {
+        Ok(notifications) => Json(notifications).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn mark_linear_notification_read(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let client = LinearClient::new();
+    match client.mark_notification_read(&token, &id).await {
+        Ok(read_at) => Json(json!({
+            "ok": true,
+            "id": id,
+            "read_at": read_at
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn list_linear_mappings(State(state): State<AppState>) -> Response {
+    match state.db.list_linear_repo_mappings() {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn upsert_linear_mapping(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertLinearRepoMappingReq>,
+) -> Response {
+    match state.db.upsert_linear_repo_mapping(req) {
+        Ok(m) => Json(m).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_linear_mapping(
+    State(state): State<AppState>,
+    Path((scope_type, scope_id)): Path<(String, String)>,
+) -> Response {
+    match state.db.delete_linear_repo_mapping(&scope_type, &scope_id) {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+fn ensure_project_for_repo_path(db: &Database, repo_path: &str) -> Result<String, String> {
+    let trimmed = repo_path.trim();
+    if trimmed.is_empty() {
+        return Err("repo_path is empty".to_string());
+    }
+    let norm = trimmed.trim_end_matches('/');
+    if let Ok(projects) = db.list_projects() {
+        if let Some(existing) = projects
+            .iter()
+            .find(|p| p.path.trim().trim_end_matches('/') == norm)
+        {
+            return Ok(existing.id.clone());
+        }
+    }
+    let name = std::path::Path::new(norm)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Repository")
+        .to_string();
+    let created = db.create_project(CreateProjectReq {
+        name,
+        description: "Linked from Linear workspace".to_string(),
+        path: Some(norm.to_string()),
+        color: "#5e6ad2".to_string(),
+    })?;
+    Ok(created.id)
+}
+
+async fn start_linear_issue_work(
+    State(state): State<AppState>,
+    Path(issue_id): Path<String>,
+    Json(req): Json<StartLinearWorkReq>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let client = LinearClient::new();
+    let detail = match client.fetch_issue_detail(&token, &issue_id).await {
+        Ok(d) => d,
+        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
+    };
+    let issue = &detail.issue;
+    let mode = if req.mode.trim().eq_ignore_ascii_case("grill") {
+        "grill"
+    } else {
+        "swarm"
+    };
+
+    let mapping = state
+        .db
+        .resolve_linear_repo_mapping(issue.project_id.as_deref(), Some(&issue.team_id))
+        .ok()
+        .flatten();
+
+    let model_tier = req
+        .model_tier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| mapping.as_ref().map(|m| m.default_model.clone()))
+        .unwrap_or_else(|| "neon".to_string());
+
+    // Resolve local project_id / repo_path
+    let mut project_ids: Vec<String> = Vec::new();
+    let mut resolved_repo_path: Option<String> = None;
+
+    if let Some(pid) = req
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        project_ids.push(pid.to_string());
+        if let Ok(Some(proj)) = state.db.get_project(pid) {
+            resolved_repo_path = Some(proj.path);
+        }
+    } else if let Some(rpath) = req
+        .repo_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(pid) = ensure_project_for_repo_path(&state.db, rpath) {
+            project_ids.push(pid);
+        }
+        resolved_repo_path = Some(rpath.to_string());
+    } else if let Some(ref m) = mapping {
+        if let Some(ref pid) = m.project_id {
+            project_ids.push(pid.clone());
+            if let Ok(Some(proj)) = state.db.get_project(pid) {
+                resolved_repo_path = Some(proj.path);
+            }
+        } else if !m.repo_path.trim().is_empty() {
+            if let Ok(pid) = ensure_project_for_repo_path(&state.db, &m.repo_path) {
+                project_ids.push(pid);
+            }
+            resolved_repo_path = Some(m.repo_path.clone());
+        }
+    }
+
+    // Chats are decoupled from job-runner bots and run directly via the neutral plain-LLM harness.
+    let participant_ids: Vec<String> = Vec::new();
+    let team_ids: Vec<String> = Vec::new();
+
+    let mut thread = match state.db.find_thread_by_linear_issue(&issue.id) {
+        Ok(Some(existing)) => {
+            for pid in &project_ids {
+                if !existing.projects.iter().any(|p| &p.id == pid) {
+                    let _ = state.db.add_thread_project(&existing.id, pid);
+                }
+            }
+            state
+                .db
+                .get_thread(&existing.id)
+                .ok()
+                .flatten()
+                .unwrap_or(existing)
+        }
+        Ok(None) => {
+            let slug = orchestrator::derive_thread_slug(&format!(
+                "{}-{}",
+                issue.identifier, issue.title
+            ));
+            let created = match state.db.create_thread(CreateThreadReq {
+                title: format!("{}: {}", issue.identifier, issue.title),
+                slug: Some(slug),
+                topic: Some(format!("Linear {} — {}", issue.identifier, issue.title)),
+                participant_ids,
+                team_ids,
+                project_ids,
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: Some("orchestrated".to_string()),
+                acp_working_dir: resolved_repo_path.clone(),
+            }) {
+                Ok(t) => t,
+                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
+            state
+                .db
+                .set_thread_linear_link(
+                    &created.id,
+                    &issue.id,
+                    &issue.identifier,
+                    Some(&issue.url),
+                    Some(&issue.team_id),
+                    issue.project_id.as_deref(),
+                )
+                .ok()
+                .flatten()
+                .unwrap_or(created)
+        }
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    if !thread.projects.is_empty() || thread.acp_working_dir.is_some() {
+        if crate::worktrees::ensure_thread_worktree(&state.db, &thread).is_ok() {
+            if let Ok(Some(refreshed)) = state.db.get_thread(&thread.id) {
+                thread = refreshed;
+            }
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let is_easy = model_tier.eq_ignore_ascii_case("hydrogen");
+    let wf = if mode == "grill" {
+        ThreadWorkflow {
+            stage: "intake".to_string(),
+            goal: format!("{}: {}", issue.identifier, issue.title),
+            context_summary: issue.description.clone(),
+            difficulty: if is_easy { "simple" } else { "moderate" }.to_string(),
+            risk: if is_easy { "low" } else { "medium" }.to_string(),
+            needs_grill: true,
+            rationale: format!("Started from Linear ticket {}", issue.identifier),
+            updated_at: now.clone(),
+            ..Default::default()
+        }
+    } else {
+        ThreadWorkflow {
+            stage: "implementing".to_string(),
+            goal: format!("{}: {}", issue.identifier, issue.title),
+            context_summary: issue.description.clone(),
+            difficulty: if is_easy { "simple" } else { "moderate" }.to_string(),
+            risk: if is_easy { "low" } else { "medium" }.to_string(),
+            needs_grill: false,
+            rationale: format!(
+                "Autonomous swarm started from Linear {} ({})",
+                issue.identifier, model_tier
+            ),
+            spec_markdown: if issue.description.trim().is_empty() {
+                format!("# {} — {}", issue.identifier, issue.title)
+            } else {
+                format!(
+                    "# {} — {}\n\n{}",
+                    issue.identifier,
+                    issue.title,
+                    issue.description.trim()
+                )
+            },
+            spec_approved_at: Some(now.clone()),
+            updated_at: now.clone(),
+            ..Default::default()
+        }
+    };
+
+    if let Ok(Some(updated)) = state.db.update_thread_workflow(&thread.id, Some(&wf)) {
+        thread = updated;
+    }
+
+    let settings = state.db.get_settings().unwrap_or_default();
+    let kickoff = orchestrator::build_linear_ticket_kickoff_prompt(
+        &detail,
+        mode,
+        &model_tier,
+        req.extra_instructions.as_deref(),
+    );
+
+    let trigger_msg = match state.db.insert_thread_message(
+        &thread.id,
+        "user",
+        None,
+        &settings.user_name,
+        None,
+        None,
+        None,
+        &kickoff,
+        None,
+        vec![],
+        vec![],
+        Some(json!({
+            "kind": "linear_ticket_kickoff",
+            "linear_issue_id": issue.id,
+            "linear_issue_identifier": issue.identifier,
+            "mode": mode,
+            "model_tier": model_tier,
+        })),
+        false,
+    ) {
+        Ok(m) => m,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let _ = state
+        .runs
+        .start_thread_run(&thread.id, trigger_msg, vec![], false, vec![])
+        .await;
+
+    // Best-effort two-way Linear status sync -> In Progress ("started")
+    let auto_sync = mapping.as_ref().map(|m| m.auto_sync_status).unwrap_or(true);
+    let mut linear_state_updated = false;
+    if auto_sync && !issue.team_id.is_empty() {
+        if let Ok(states) = client.fetch_team_states(&token, &issue.team_id).await {
+            if let Some(started_id) = crate::linear::pick_workflow_state_id(&states, "started") {
+                let already_started = issue
+                    .state
+                    .as_ref()
+                    .map(|s| s.id == started_id || s.state_type.eq_ignore_ascii_case("started"))
+                    .unwrap_or(false);
+                if !already_started {
+                    let patch = UpdateLinearIssueReq {
+                        state_id: Some(started_id),
+                        ..Default::default()
+                    };
+                    if client.update_issue(&token, &issue.id, &patch).await.is_ok() {
+                        linear_state_updated = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let refreshed_thread = state
+        .db
+        .get_thread(&thread.id)
+        .ok()
+        .flatten()
+        .unwrap_or(thread);
+
+    Json(json!({
+        "thread": refreshed_thread,
+        "issue_identifier": issue.identifier,
+        "linear_state_updated": linear_state_updated,
+        "repo_path": resolved_repo_path,
+        "model_tier": model_tier,
+        "mode": mode
+    }))
+    .into_response()
+}
+
+async fn sync_linear_issue_solution(
+    State(state): State<AppState>,
+    Path(issue_id): Path<String>,
+    Json(req): Json<SyncLinearSolutionReq>,
+) -> Response {
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let thread = match state.db.get_thread(&req.thread_id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Linked thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let mut merged = false;
+    if req.merge_worktree {
+        match crate::worktrees::merge_thread_worktree(&state.db, &thread) {
+            Ok(_) => merged = true,
+            Err((status, msg)) => return err_resp(status, msg),
+        }
+    }
+
+    let client = LinearClient::new();
+    let detail = match client.fetch_issue_detail(&token, &issue_id).await {
+        Ok(d) => d,
+        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
+    };
+
+    let comment_text = req
+        .comment_body
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let msgs = state.db.list_thread_messages(&thread.id).unwrap_or_default();
+            let last_bot_summary = msgs
+                .iter()
+                .rev()
+                .find(|m| m.sender_type == "bot" && !m.content.trim().is_empty())
+                .map(|m| orchestrator::strip_workflow_blocks(&m.content))
+                .unwrap_or_else(|| "Work completed in Clankers.".to_string());
+            let branch_note = thread
+                .worktree_branch
+                .as_deref()
+                .map(|b| format!("\n\n**Branch:** `{b}`{}", if merged { " (merged)" } else { "" }))
+                .unwrap_or_default();
+            format!(
+                "### Proposed Solution (Clankers)\n\n{}{}",
+                last_bot_summary.trim(),
+                branch_note
+            )
+        });
+
+    let posted_comment = match client
+        .create_comment(&token, &issue_id, &comment_text, None)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
+    };
+
+    let mut state_updated = false;
+    if let Some(target) = req.target_state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !detail.issue.team_id.is_empty() {
+            if let Ok(states) = client.fetch_team_states(&token, &detail.issue.team_id).await {
+                if let Some(next_state_id) = crate::linear::pick_workflow_state_id(&states, target) {
+                    let patch = UpdateLinearIssueReq {
+                        state_id: Some(next_state_id),
+                        ..Default::default()
+                    };
+                    if client.update_issue(&token, &issue_id, &patch).await.is_ok() {
+                        state_updated = true;
+                    }
+                }
+            }
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "comment": posted_comment,
+        "state_updated": state_updated,
+        "merged": merged
+    }))
+    .into_response()
+}
+
+// ============================================================================
+// Ask Team via Linear + Inbuilt Linear Webhooks & Auto-Resume Flow
+// ============================================================================
+
+#[derive(Deserialize)]
+struct AskLinearTeamReq {
+    thread_id: String,
+    question: String,
+    #[serde(default)]
+    mention_user_ids: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ListLinearAwaitingQuery {
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateLinearWebhookConfigReq {
+    #[serde(default)]
+    secret: Option<String>,
+}
+
+fn decode_hex_bytes(hex_str: &str) -> Option<Vec<u8>> {
+    let s = hex_str.trim();
+    if s.is_empty() || s.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let hi = (chunk[0] as char).to_digit(16)?;
+        let lo = (chunk[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+pub(crate) fn verify_linear_webhook_signature(
+    secret: &str,
+    raw_body: &[u8],
+    signature_header: Option<&str>,
+) -> bool {
+    let trimmed_secret = secret.trim();
+    if trimmed_secret.is_empty() {
+        return true;
+    }
+    let Some(sig_hex) = signature_header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(sig_bytes) = decode_hex_bytes(sig_hex) else {
+        return false;
+    };
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, trimmed_secret.as_bytes());
+    ring::hmac::verify(&key, raw_body, &sig_bytes).is_ok()
+}
+
+pub(crate) fn find_reply_comment_for_awaiting<'a>(
+    awaiting: &LinearAwaitingInput,
+    comments: &'a [crate::linear::LinearComment],
+) -> Option<&'a crate::linear::LinearComment> {
+    if let Some(ref q_cid) = awaiting.question_comment_id {
+        if let Some(pos) = comments.iter().position(|c| &c.id == q_cid) {
+            return comments
+                .iter()
+                .skip(pos + 1)
+                .find(|c| &c.id != q_cid && !c.body.trim().is_empty());
+        }
+    }
+    let awaiting_ts = chrono::DateTime::parse_from_rfc3339(&awaiting.created_at).ok();
+    comments.iter().find(|c| {
+        if awaiting.question_comment_id.as_deref() == Some(c.id.as_str()) {
+            return false;
+        }
+        if c.body.trim().is_empty() {
+            return false;
+        }
+        match (
+            awaiting_ts,
+            chrono::DateTime::parse_from_rfc3339(&c.created_at).ok(),
+        ) {
+            (Some(at), Some(ct)) => ct > at,
+            _ => c.created_at.as_str() > awaiting.created_at.as_str(),
+        }
+    })
+}
+
+pub(crate) async fn ingest_linear_reply_and_resume(
+    db: &Database,
+    runs: &RunManager,
+    awaiting: &LinearAwaitingInput,
+    comment_id: Option<&str>,
+    author: Option<&str>,
+    body: &str,
+) -> Result<Option<LinearAwaitingInput>, String> {
+    let reply_body = body.trim();
+    if reply_body.is_empty() {
+        return Ok(None);
+    }
+    let author_name = author
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Linear Teammate");
+
+    // Atomic transition waiting -> answered prevents double-triggering between webhook & poller.
+    let Some(answered) =
+        db.mark_linear_awaiting_answered(&awaiting.id, comment_id, Some(author_name), reply_body)?
+    else {
+        return Ok(None);
+    };
+
+    let issue_label = if !answered.linear_issue_identifier.trim().is_empty() {
+        answered.linear_issue_identifier.as_str()
+    } else {
+        answered.linear_issue_id.as_str()
+    };
+
+    let formatted_content = format!(
+        "**Linear reply from {} on {}**\n> Question: {}\n\n{}\n\nPlease incorporate this answer from the team and continue.",
+        author_name,
+        issue_label,
+        answered.question_body.trim(),
+        reply_body
+    );
+
+    let reply_msg = db.insert_thread_message(
+        &answered.thread_id,
+        "user",
+        None,
+        author_name,
+        None,
+        None,
+        None,
+        &formatted_content,
+        None,
+        vec![],
+        vec![],
+        Some(json!({
+            "kind": "linear_team_reply",
+            "awaiting_id": answered.id,
+            "linear_issue_id": answered.linear_issue_id,
+            "linear_issue_identifier": answered.linear_issue_identifier,
+            "author": author_name,
+            "comment_id": comment_id,
+            "question": answered.question_body,
+            "reply_body": reply_body
+        })),
+        false,
+    )?;
+
+    if db.get_thread(&answered.thread_id).ok().flatten().is_some() {
+        let _ = runs
+            .start_thread_run(&answered.thread_id, reply_msg, vec![], false, vec![])
+            .await;
+    }
+
+    Ok(Some(answered))
+}
+
+async fn check_waiting_entries_via_api(
+    db: &Database,
+    runs: &RunManager,
+    token: &str,
+    entries: &[LinearAwaitingInput],
+) -> Result<Vec<LinearAwaitingInput>, String> {
+    let mut by_issue: std::collections::HashMap<String, Vec<LinearAwaitingInput>> =
+        std::collections::HashMap::new();
+    for entry in entries {
+        if entry.status == "waiting" {
+            by_issue
+                .entry(entry.linear_issue_id.clone())
+                .or_default()
+                .push(entry.clone());
+        }
+    }
+    if by_issue.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let client = LinearClient::new();
+    let mut answered_list = Vec::new();
+    for (issue_id, waiting_items) in by_issue {
+        let Ok(detail) = client.fetch_issue_detail(token, &issue_id).await else {
+            continue;
+        };
+        for item in waiting_items {
+            if let Some(reply) = find_reply_comment_for_awaiting(&item, &detail.comments) {
+                if let Ok(Some(done)) = ingest_linear_reply_and_resume(
+                    db,
+                    runs,
+                    &item,
+                    Some(&reply.id),
+                    Some(&reply.user_name),
+                    &reply.body,
+                )
+                .await
+                {
+                    answered_list.push(done);
+                }
+            }
+        }
+    }
+    Ok(answered_list)
+}
+
+pub fn spawn_linear_awaiting_poller(db: Database, runs: RunManager) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(25));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip immediate tick at startup so boot stays instant
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let waiting = match db.list_linear_awaiting_inputs(None, Some("waiting")) {
+                Ok(list) if !list.is_empty() => list,
+                _ => continue,
+            };
+            let token = match db.get_connector_token("conn-linear") {
+                Ok(Some(t)) if !t.trim().is_empty() => t,
+                _ => continue,
+            };
+            let _ = check_waiting_entries_via_api(&db, &runs, &token, &waiting).await;
+        }
+    });
+}
+
+async fn ask_linear_team(
+    State(state): State<AppState>,
+    Path(issue_id): Path<String>,
+    Json(req): Json<AskLinearTeamReq>,
+) -> Response {
+    let question = req.question.trim();
+    if question.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Question cannot be empty".into());
+    }
+    let thread = match state.db.get_thread(req.thread_id.trim()) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Thread not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+
+    let client = LinearClient::new();
+    let raw_target = issue_id.trim();
+    let (resolved_uuid, display_identifier) = if crate::linear::looks_like_linear_identifier(raw_target)
+    {
+        if thread
+            .linear_issue_identifier
+            .as_deref()
+            .is_some_and(|i| i.eq_ignore_ascii_case(raw_target))
+        {
+            if let Some(ref uuid) = thread.linear_issue_id {
+                (
+                    uuid.clone(),
+                    thread
+                        .linear_issue_identifier
+                        .clone()
+                        .unwrap_or_else(|| raw_target.to_ascii_uppercase()),
+                )
+            } else {
+                match client.fetch_issue_summary_by_id(&token, raw_target).await {
+                    Ok(Some(iss)) => (iss.id, iss.identifier),
+                    Ok(None) => {
+                        return err_resp(
+                            StatusCode::NOT_FOUND,
+                            format!("Linear issue '{raw_target}' not found"),
+                        )
+                    }
+                    Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
+                }
+            }
+        } else {
+            match client.fetch_issue_summary_by_id(&token, raw_target).await {
+                Ok(Some(iss)) => (iss.id, iss.identifier),
+                Ok(None) => {
+                    return err_resp(
+                        StatusCode::NOT_FOUND,
+                        format!("Linear issue '{raw_target}' not found"),
+                    )
+                }
+                Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
+            }
+        }
+    } else {
+        let ident = if thread.linear_issue_id.as_deref() == Some(raw_target) {
+            thread.linear_issue_identifier.clone().unwrap_or_default()
+        } else {
+            client
+                .fetch_issue_summary_by_id(&token, raw_target)
+                .await
+                .ok()
+                .flatten()
+                .map(|i| i.identifier)
+                .unwrap_or_default()
+        };
+        (raw_target.to_string(), ident)
+    };
+
+    let workspace = crate::linear::get_cached_workspace(&token, vec![])
+        .await
+        .ok();
+    let mut mention_urls: Vec<String> = Vec::new();
+    let mut mentioned_names: Vec<String> = Vec::new();
+    if let Some(ref ws) = workspace {
+        for uid in &req.mention_user_ids {
+            let trimmed = uid.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(u) = ws.users.iter().find(|u| {
+                u.id == trimmed
+                    || u.display_name.eq_ignore_ascii_case(trimmed)
+                    || u.name.eq_ignore_ascii_case(trimmed)
+            }) {
+                if !mentioned_names.contains(&u.display_name) {
+                    mentioned_names.push(u.display_name.clone());
+                }
+                if let Some(ref url) = u.url {
+                    if !url.trim().is_empty() {
+                        mention_urls.push(url.trim().to_string());
+                    }
+                } else {
+                    mention_urls.push(format!("@{}", u.display_name));
+                }
+            }
+        }
+    }
+
+    let comment_body = if mention_urls.is_empty() {
+        question.to_string()
+    } else {
+        format!("{} {}", mention_urls.join(" "), question)
+    };
+
+    let comment = match client
+        .create_comment(&token, &resolved_uuid, &comment_body, None)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, e),
+    };
+
+    let awaiting = match state.db.create_linear_awaiting_input(
+        &thread.id,
+        &resolved_uuid,
+        &display_identifier,
+        Some(&comment.id),
+        question,
+        mentioned_names.clone(),
+    ) {
+        Ok(a) => a,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let label = if !display_identifier.is_empty() {
+        display_identifier.as_str()
+    } else {
+        resolved_uuid.as_str()
+    };
+    let mention_suffix = if mentioned_names.is_empty() {
+        String::new()
+    } else {
+        format!(" (cc: {})", mentioned_names.join(", "))
+    };
+    let sys_body = format!("Asked team on Linear **{}**{}: {}", label, mention_suffix, question);
+    let _ = state.db.insert_thread_message(
+        &thread.id,
+        "system",
+        None,
+        "Linear",
+        None,
+        None,
+        None,
+        &sys_body,
+        None,
+        vec![],
+        vec![],
+        Some(json!({
+            "kind": "linear_team_question",
+            "awaiting_id": awaiting.id,
+            "linear_issue_id": resolved_uuid,
+            "linear_issue_identifier": display_identifier,
+            "comment_id": comment.id,
+            "question": question,
+            "mentioned_users": mentioned_names
+        })),
+        false,
+    );
+
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "awaiting": awaiting,
+            "comment": comment
+        })),
+    )
+        .into_response()
+}
+
+async fn list_linear_awaiting(
+    State(state): State<AppState>,
+    Query(q): Query<ListLinearAwaitingQuery>,
+) -> Response {
+    match state
+        .db
+        .list_linear_awaiting_inputs(q.thread_id.as_deref(), q.status.as_deref())
+    {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn check_linear_awaiting(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let awaiting = match state.db.get_linear_awaiting_input(&id) {
+        Ok(Some(a)) => a,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Awaiting input not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    if awaiting.status != "waiting" {
+        return Json(json!({
+            "answered": awaiting.status == "answered",
+            "awaiting": awaiting
+        }))
+        .into_response();
+    }
+    let token = match require_linear_token(&state.db) {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+
+    match check_waiting_entries_via_api(&state.db, &state.runs, &token, &[awaiting.clone()]).await {
+        Ok(answered_list) => {
+            if let Some(updated) = answered_list.into_iter().next() {
+                Json(json!({
+                    "answered": true,
+                    "awaiting": updated
+                }))
+                .into_response()
+            } else {
+                let latest = state
+                    .db
+                    .get_linear_awaiting_input(&id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(awaiting);
+                Json(json!({
+                    "answered": latest.status == "answered",
+                    "awaiting": latest
+                }))
+                .into_response()
+            }
+        }
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn cancel_linear_awaiting(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.cancel_linear_awaiting_input(&id) {
+        Ok(Some(updated)) => Json(json!({
+            "ok": true,
+            "awaiting": updated
+        }))
+        .into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Awaiting input not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+fn build_linear_webhook_config(db: &Database) -> Result<LinearWebhookConfig, String> {
+    let port: u16 = std::env::var("CLANKERS_PORT")
+        .or_else(|_| std::env::var("PORT"))
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(47821);
+    let has_secret = db.get_linear_webhook_secret()?.is_some();
+    let active_waiting_count = db
+        .list_linear_awaiting_inputs(None, Some("waiting"))?
+        .len();
+    Ok(LinearWebhookConfig {
+        endpoint_path: "/api/webhooks/linear".to_string(),
+        local_url: format!("http://127.0.0.1:{port}/api/webhooks/linear"),
+        has_secret,
+        active_waiting_count,
+    })
+}
+
+async fn get_linear_webhook_config(State(state): State<AppState>) -> Response {
+    match build_linear_webhook_config(&state.db) {
+        Ok(cfg) => Json(cfg).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn update_linear_webhook_config(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateLinearWebhookConfigReq>,
+) -> Response {
+    if let Err(e) = state
+        .db
+        .set_linear_webhook_secret(req.secret.as_deref())
+    {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    match build_linear_webhook_config(&state.db) {
+        Ok(cfg) => Json(cfg).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn linear_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Response {
+    let sig_header = headers
+        .get("Linear-Signature")
+        .and_then(|v| v.to_str().ok());
+
+    if let Ok(Some(secret)) = state.db.get_linear_webhook_secret() {
+        if !verify_linear_webhook_signature(&secret, &raw_body, sig_header) {
+            return err_resp(
+                StatusCode::UNAUTHORIZED,
+                "Invalid Linear-Signature".to_string(),
+            );
+        }
+    }
+
+    let payload: serde_json::Value = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid webhook JSON payload: {e}"),
+            )
+        }
+    };
+
+    let event_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let action = payload.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let mut processed = 0usize;
+
+    if event_type == "Comment" && action == "create" {
+        crate::linear::invalidate_linear_cache().await;
+        if let Some(data) = payload.get("data") {
+            let comment_id = data.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let issue_id = data.get("issueId").and_then(|v| v.as_str()).unwrap_or("");
+            let body = data.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let author = data
+                .pointer("/user/displayName")
+                .or_else(|| data.pointer("/user/name"))
+                .or_else(|| data.get("userId"))
+                .and_then(|v| v.as_str());
+
+            if !issue_id.trim().is_empty() && !body.trim().is_empty() {
+                if let Ok(waiting_list) = state.db.find_waiting_inputs_for_issue(issue_id) {
+                    for waiting in waiting_list {
+                        // Ignore self-echo of our own question comment
+                        if !comment_id.is_empty()
+                            && waiting.question_comment_id.as_deref() == Some(comment_id)
+                        {
+                            continue;
+                        }
+                        if let Ok(Some(_)) = ingest_linear_reply_and_resume(
+                            &state.db,
+                            &state.runs,
+                            &waiting,
+                            (!comment_id.is_empty()).then_some(comment_id),
+                            author,
+                            body,
+                        )
+                        .await
+                        {
+                            processed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    } else if event_type == "Issue" {
+        crate::linear::invalidate_linear_cache().await;
+    }
+
+    Json(json!({
+        "ok": true,
+        "processed": processed
+    }))
+    .into_response()
+}
+
+// ============================================================================
+// Workspace Slash Skills & Autonomous Bot Triggers (Loops, Webhooks, Queries)
+// ============================================================================
+
+async fn list_all_skills(State(state): State<AppState>) -> Response {
+    match state.db.list_all_skills() {
+        Ok(skills) => Json(skills).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn list_bot_triggers(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    match state.db.list_bot_triggers(&id) {
+        Ok(triggers) => Json(triggers).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn create_bot_trigger(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<CreateBotTriggerReq>,
+) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    match state.db.create_bot_trigger(&id, req) {
+        Ok(trigger) => (StatusCode::CREATED, Json(trigger)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn update_bot_trigger(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateBotTriggerReq>,
+) -> Response {
+    match state.db.update_bot_trigger(&id, req) {
+        Ok(Some(trigger)) => Json(trigger).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Trigger not found".into()),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_bot_trigger(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.delete_bot_trigger(&id) {
+        Ok(true) => Json(json!({ "ok": true, "deleted": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Trigger not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RunBotTriggerReq {
+    #[serde(default)]
+    payload: Option<serde_json::Value>,
+}
+
+async fn run_bot_trigger_now(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<RunBotTriggerReq>>,
+) -> Response {
+    let payload = body.and_then(|Json(r)| r.payload);
+    match scheduler::execute_bot_trigger_with_run_id(&state.db, &id, payload, Some("manual"), None, false).await {
+        Ok(run) => Json(json!({
+            "ok": true,
+            "run": run
+        }))
+        .into_response(),
+        Err(e) if e.contains("not found") => err_resp(StatusCode::NOT_FOUND, e),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn list_bot_job_runs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.get_bot(&id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    match state.db.list_bot_job_runs(&id, 40) {
+        Ok(runs) => Json(runs).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+fn constant_time_secret_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(crate) fn verify_bot_webhook_auth(
+    secret: &str,
+    raw_body: &[u8],
+    headers: &HeaderMap,
+) -> bool {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if let Some(hdr) = headers
+        .get("X-Webhook-Secret")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        if constant_time_secret_eq(hdr.as_bytes(), trimmed.as_bytes()) {
+            return true;
+        }
+    }
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(tok) = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+            .map(str::trim)
+        {
+            if constant_time_secret_eq(tok.as_bytes(), trimmed.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    for sig_hdr_name in ["X-Hub-Signature-256", "Linear-Signature"] {
+        if let Some(sig_raw) = headers.get(sig_hdr_name).and_then(|v| v.to_str().ok()) {
+            let sig_hex = sig_raw
+                .trim()
+                .strip_prefix("sha256=")
+                .unwrap_or(sig_raw.trim());
+            if verify_linear_webhook_signature(trimmed, raw_body, Some(sig_hex)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn bot_trigger_webhook(
+    State(state): State<AppState>,
+    Path(trigger_id): Path<String>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Response {
+    let trigger = match state.db.get_bot_trigger(&trigger_id) {
+        Ok(Some(t)) => t,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Trigger not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    if !trigger.enabled {
+        return err_resp(
+            StatusCode::CONFLICT,
+            "Bot trigger is currently disabled".to_string(),
+        );
+    }
+    if let Ok(Some(secret)) = state.db.get_bot_trigger_secret(&trigger.id) {
+        if !verify_bot_webhook_auth(&secret, &raw_body, &headers) {
+            return err_resp(
+                StatusCode::UNAUTHORIZED,
+                "Invalid webhook secret or signature".to_string(),
+            );
+        }
+    }
+
+    let payload_val: Option<serde_json::Value> = if raw_body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<serde_json::Value>(&raw_body) {
+            Ok(v) => Some(v),
+            Err(_) => Some(serde_json::Value::String(
+                String::from_utf8_lossy(&raw_body).to_string(),
+            )),
+        }
+    };
+
+    let preview = payload_val
+        .as_ref()
+        .map(|v| {
+            if let Some(s) = v.as_str() {
+                s.to_string()
+            } else {
+                v.to_string()
+            }
+        })
+        .unwrap_or_else(|| trigger.prompt_template.clone());
+
+    let job_run = match state.db.create_bot_job_run(
+        &trigger.bot_id,
+        Some(&trigger.id),
+        &trigger.name,
+        "webhook",
+        &preview,
+    ) {
+        Ok(r) => r,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let db_clone = state.db.clone();
+    let tid = trigger.id.clone();
+    let run_id = job_run.id.clone();
+    tokio::spawn(async move {
+        let _ = scheduler::execute_bot_trigger_with_run_id(
+            &db_clone,
+            &tid,
+            payload_val,
+            Some("webhook"),
+            Some(&run_id),
+            false,
+        )
+        .await;
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "run_id": job_run.id,
+            "trigger_id": trigger.id
+        })),
+    )
+        .into_response()
+}
+
+// ── Per-Bot Code Workspace Routes ───────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct BotCodePathQuery {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct WriteBotCodeFileReq {
+    path: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct ExecBotCodeReq {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+}
+
+fn map_bot_code_error(e: String) -> Response {
+    let lower = e.to_ascii_lowercase();
+    let status = if lower.contains("access denied") || lower.contains("escapes") {
+        StatusCode::FORBIDDEN
+    } else if lower.contains("not found") {
+        StatusCode::NOT_FOUND
+    } else if lower.contains("traversal")
+        || lower.contains("absolute paths")
+        || lower.contains("must be relative")
+        || lower.contains("cannot be empty")
+        || lower.contains("invalid path")
+        || lower.contains("relative '.'")
+        || lower.contains("directory")
+        || lower.contains("either 'path' or 'command'")
+    {
+        StatusCode::BAD_REQUEST
+    } else if lower.contains("timed out") {
+        StatusCode::GATEWAY_TIMEOUT
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    err_resp(status, e)
+}
+
+async fn get_bot_code_tree(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let bot = match state.db.get_bot(&id) {
+        Ok(Some(b)) => b,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || bot_code::list_bot_code_tree(&db, &bot)).await {
+        Ok(Ok(tree)) => Json(tree).into_response(),
+        Ok(Err(e)) => map_bot_code_error(e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn get_bot_code_file(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<BotCodePathQuery>,
+) -> Response {
+    let bot = match state.db.get_bot(&id) {
+        Ok(Some(b)) => b,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let db = state.db.clone();
+    let rel_path = q.path;
+    match tokio::task::spawn_blocking(move || {
+        let code_dir = bot_code::ensure_bot_code_dir(&db, &bot)?;
+        bot_code::read_bot_code_file(&code_dir, &rel_path)
+    })
+    .await
+    {
+        Ok(Ok(file)) => Json(file).into_response(),
+        Ok(Err(e)) => map_bot_code_error(e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn put_bot_code_file(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<WriteBotCodeFileReq>,
+) -> Response {
+    let bot = match state.db.get_bot(&id) {
+        Ok(Some(b)) => b,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let db = state.db.clone();
+    match tokio::task::spawn_blocking(move || {
+        let code_dir = bot_code::ensure_bot_code_dir(&db, &bot)?;
+        bot_code::write_bot_code_file(&code_dir, &req.path, &req.content)
+    })
+    .await
+    {
+        Ok(Ok((rel_path, size))) => Json(json!({
+            "ok": true,
+            "rel_path": rel_path,
+            "size": size
+        }))
+        .into_response(),
+        Ok(Err(e)) => map_bot_code_error(e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn delete_bot_code_file(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<BotCodePathQuery>,
+) -> Response {
+    let bot = match state.db.get_bot(&id) {
+        Ok(Some(b)) => b,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let db = state.db.clone();
+    let rel_path = q.path;
+    match tokio::task::spawn_blocking(move || {
+        let code_dir = bot_code::ensure_bot_code_dir(&db, &bot)?;
+        bot_code::delete_bot_code_file(&code_dir, &rel_path)
+    })
+    .await
+    {
+        Ok(Ok(deleted)) => Json(json!({
+            "ok": true,
+            "deleted": deleted
+        }))
+        .into_response(),
+        Ok(Err(e)) => map_bot_code_error(e),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn exec_bot_code_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ExecBotCodeReq>,
+) -> Response {
+    let bot = match state.db.get_bot(&id) {
+        Ok(Some(b)) => b,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Bot not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let code_dir = match bot_code::ensure_bot_code_dir(&state.db, &bot) {
+        Ok(dir) => dir,
+        Err(e) => return map_bot_code_error(e),
+    };
+    match bot_code::exec_bot_code(&code_dir, req.path.as_deref(), req.command.as_deref()).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => map_bot_code_error(e),
+    }
 }
 
 #[cfg(test)]
@@ -5568,7 +7846,7 @@ mod tests {
             })
             .unwrap();
 
-        let _ = update_thread_workflow(
+        let wf_resp = update_thread_workflow(
             State(state.clone()),
             Path(thread.id.clone()),
             Json(UpdateThreadWorkflowReq {
@@ -5583,22 +7861,13 @@ mod tests {
             }),
         )
         .await;
-
-        let apply_resp = apply_workflow_team(
-            State(state.clone()),
-            Path(thread.id.clone()),
-            axum::body::Bytes::new(),
-        )
-        .await;
-        assert_eq!(apply_resp.status(), StatusCode::OK);
-        let apply_bytes = axum::body::to_bytes(apply_resp.into_body(), 65536).await.unwrap();
-        let apply_json: serde_json::Value = serde_json::from_slice(&apply_bytes).unwrap();
-        assert_eq!(apply_json["thread"]["workflow"]["team_applied"], json!(true));
-        assert!(apply_json["thread"]["participants"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["bot_id"] == json!("bot-builder")));
+        assert_eq!(wf_resp.status(), StatusCode::OK);
+        let wf_bytes = axum::body::to_bytes(wf_resp.into_body(), 65536).await.unwrap();
+        let wf_json: serde_json::Value = serde_json::from_slice(&wf_bytes).unwrap();
+        assert_eq!(wf_json["thread"]["workflow"]["stage"], json!("grilling"));
+        // Team recommendation fields are ignored in plain-LLM mode
+        assert_eq!(wf_json["thread"]["workflow"]["recommended_bot_ids"], json!([]));
+        assert_eq!(wf_json["thread"]["participants"].as_array().unwrap().len(), 1);
 
         let d1 = db
             .create_decision(
@@ -5817,7 +8086,6 @@ mod tests {
             Path(thread.id.clone()),
             Json(UpdateThreadWorkflowReq {
                 stage: Some("grilling".into()),
-                recommended_team_id: Some("team-does-not-exist".into()),
                 ..Default::default()
             }),
         )
@@ -5835,25 +8103,7 @@ mod tests {
         .expect("approve in grilling should fail");
         assert_eq!(wrong_stage_approve.status(), StatusCode::CONFLICT);
 
-        // 4. apply-team with nonexistent recommended_team_id -> 404
-        let missing_rec_team = apply_workflow_team(
-            State(state.clone()),
-            Path(thread.id.clone()),
-            axum::body::Bytes::new(),
-        )
-        .await;
-        assert_eq!(missing_rec_team.status(), StatusCode::NOT_FOUND);
-
-        // 5. apply-team with explicit nonexistent team_id -> 404
-        let missing_explicit_team = apply_workflow_team(
-            State(state.clone()),
-            Path(thread.id.clone()),
-            axum::body::Bytes::from_static(br#"{"team_id":"team-missing"}"#),
-        )
-        .await;
-        assert_eq!(missing_explicit_team.status(), StatusCode::NOT_FOUND);
-
-        // 6. approve-spec in spec_review with empty spec_markdown -> 400
+        // 4. approve-spec in spec_review with empty spec_markdown -> 400
         let _ = update_thread_workflow(
             State(state.clone()),
             Path(thread.id.clone()),
@@ -6814,5 +9064,790 @@ mod tests {
         .err()
         .expect("start-implementing from done should fail");
         assert_eq!(done_err.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn test_mentions_search_and_context_refs_processing() {
+        let db = Database::open_in_memory().unwrap();
+        let runs = RunManager::new(db.clone());
+        let state = AppState {
+            db: db.clone(),
+            runs,
+        };
+
+        let tmp_repo = std::env::temp_dir().join(format!("clankers-mention-repo-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp_repo).unwrap();
+        let proj = db
+            .create_project(CreateProjectReq {
+                name: "clankers-core".into(),
+                description: "Core workspace".into(),
+                path: Some(tmp_repo.to_string_lossy().to_string()),
+                color: "#5e6ad2".into(),
+            })
+            .unwrap();
+
+        let ref_chat = db
+            .create_thread(CreateThreadReq {
+                title: "Auth Refactor".into(),
+                slug: Some("auth-refactor".into()),
+                topic: Some("PKCE login migration".into()),
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+        let _ = db.insert_thread_message(
+            &ref_chat.id,
+            "user",
+            None,
+            "Leon",
+            None,
+            None,
+            None,
+            "Decided to use PKCE with HttpOnly session cookies.",
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        );
+
+        let target_chat = db
+            .create_thread(CreateThreadReq {
+                title: "New Task".into(),
+                slug: Some("new-task".into()),
+                topic: None,
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        // 1. /api/mentions/search returns matching local projects & chats even when Linear is disconnected
+        let resp = search_mentions(
+            State(state.clone()),
+            Query(MentionSearchQuery {
+                q: Some("auth".into()),
+                limit: Some(10),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["linear_connected"].as_bool(), Some(false));
+        let chats = body["chats"].as_array().unwrap();
+        assert!(chats.iter().any(|c| c["id"].as_str() == Some(&ref_chat.id)));
+
+        let proj_resp = search_mentions(
+            State(state),
+            Query(MentionSearchQuery {
+                q: Some("@clankers".into()),
+                limit: Some(10),
+            }),
+        )
+        .await;
+        let proj_bytes = axum::body::to_bytes(proj_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let proj_body: serde_json::Value = serde_json::from_slice(&proj_bytes).unwrap();
+        let projects = proj_body["projects"].as_array().unwrap();
+        assert!(projects.iter().any(|p| {
+            p["id"].as_str() == Some(&proj.id)
+                && p["source"].as_str() == Some("local")
+                && p["description"].as_str() == Some("Core workspace")
+        }));
+        let long_desc = "word ".repeat(100);
+        let trimmed_desc = trim_mention_description(&long_desc, 280);
+        assert_eq!(trimmed_desc.chars().count(), 280);
+        assert!(trimmed_desc.ends_with('…'));
+
+        // 2. process_thread_context_refs auto-attaches local project and formats chat + person context
+        let (refs, resolved) = process_thread_context_refs(
+            &db,
+            &target_chat.id,
+            &target_chat,
+            &[
+                ContextRef {
+                    kind: "project".into(),
+                    id: proj.id.clone(),
+                    label: "clankers-core".into(),
+                    subtitle: None,
+                    url: None,
+                },
+                ContextRef {
+                    kind: "chat".into(),
+                    id: ref_chat.id.clone(),
+                    label: "auth-refactor".into(),
+                    subtitle: None,
+                    url: None,
+                },
+                ContextRef {
+                    kind: "person".into(),
+                    id: "u2".into(),
+                    label: "Maya".into(),
+                    subtitle: Some("maya@acme.dev".into()),
+                    url: Some("https://linear.app/acme/profiles/maya".into()),
+                },
+            ],
+        )
+        .await;
+
+        assert_eq!(refs.len(), 3);
+        let updated_target = db.get_thread(&target_chat.id).unwrap().unwrap();
+        assert!(updated_target.projects.iter().any(|p| p.id == proj.id));
+
+        let resolved_str = resolved.expect("resolved context produced");
+        assert!(resolved_str.contains("### Referenced Chat (#auth-refactor — Auth Refactor)"));
+        assert!(resolved_str.contains("PKCE with HttpOnly session cookies"));
+        assert!(resolved_str.contains("https://linear.app/acme/profiles/maya"));
+
+        // 3. Storing resolved_context on user message feeds build_thread_volatile_context
+        let _ = db.insert_thread_message(
+            &target_chat.id,
+            "user",
+            None,
+            "Leon",
+            None,
+            None,
+            None,
+            "Build this using @auth-refactor",
+            None,
+            vec![],
+            vec![],
+            Some(json!({
+                "context_refs": refs,
+                "resolved_context": resolved_str
+            })),
+            false,
+        );
+        let volatile = build_thread_volatile_context(&db, &updated_target).unwrap();
+        assert!(volatile.contains("REFERENCED CONTEXT (@mentions):"));
+        assert!(volatile.contains("PKCE with HttpOnly session cookies"));
+
+        let _ = fs::remove_dir_all(&tmp_repo);
+    }
+
+    #[tokio::test]
+    async fn test_linear_webhook_hmac_verification_and_comment_ingestion() {
+        let db = Database::open_in_memory().unwrap();
+        let runs = RunManager::new(db.clone());
+        let state = AppState {
+            db: db.clone(),
+            runs,
+        };
+
+        let secret = "lin_wh_test_secret_42";
+        db.set_linear_webhook_secret(Some(secret)).unwrap();
+
+        let thread = db
+            .create_thread(CreateThreadReq {
+                title: "ENG-77: Webhook flow".into(),
+                slug: Some("eng-77-webhook".into()),
+                topic: None,
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        let awaiting = db
+            .create_linear_awaiting_input(
+                &thread.id,
+                "iss-uuid-77",
+                "ENG-77",
+                Some("cm-question-1"),
+                "Should we enable SSO by default?",
+                vec!["maya".into()],
+            )
+            .unwrap();
+
+        let sign_payload = |body: &[u8]| -> String {
+            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+            let tag = ring::hmac::sign(&key, body);
+            tag.as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+
+        // 1. Unit-check HMAC helper directly (valid vs invalid vs missing)
+        let sample_bytes = br#"{"type":"Issue","action":"update"}"#;
+        let valid_sig = sign_payload(sample_bytes);
+        assert!(verify_linear_webhook_signature(secret, sample_bytes, Some(&valid_sig)));
+        assert!(!verify_linear_webhook_signature(secret, sample_bytes, Some("deadbeef")));
+        assert!(!verify_linear_webhook_signature(secret, sample_bytes, None));
+
+        // 2. Invalid signature on HTTP webhook handler -> 401 Unauthorized
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert("Linear-Signature", "0000".parse().unwrap());
+        let unauth_resp = linear_webhook(
+            State(state.clone()),
+            bad_headers,
+            Bytes::from_static(sample_bytes),
+        )
+        .await;
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Self-echo of our own question comment is ignored (processed: 0, still waiting)
+        let self_echo_bytes = serde_json::to_vec(&json!({
+            "type": "Comment",
+            "action": "create",
+            "data": {
+                "id": "cm-question-1",
+                "issueId": "iss-uuid-77",
+                "body": "Should we enable SSO by default?",
+                "user": { "displayName": "Leon" }
+            }
+        }))
+        .unwrap();
+        let mut echo_headers = HeaderMap::new();
+        echo_headers.insert("Linear-Signature", sign_payload(&self_echo_bytes).parse().unwrap());
+        let echo_resp = linear_webhook(
+            State(state.clone()),
+            echo_headers,
+            Bytes::from(self_echo_bytes),
+        )
+        .await;
+        assert_eq!(echo_resp.status(), StatusCode::OK);
+        let echo_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(echo_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(echo_json["processed"].as_u64(), Some(0));
+        assert_eq!(
+            db.get_linear_awaiting_input(&awaiting.id).unwrap().unwrap().status,
+            "waiting"
+        );
+
+        // 4. Real teammate reply -> marks answered, inserts linear_team_reply message, processed: 1
+        let reply_bytes = serde_json::to_vec(&json!({
+            "type": "Comment",
+            "action": "create",
+            "data": {
+                "id": "cm-answer-2",
+                "issueId": "iss-uuid-77",
+                "body": "Yes! Enable SSO by default for enterprise orgs.",
+                "user": { "displayName": "Maya" }
+            }
+        }))
+        .unwrap();
+        let mut reply_headers = HeaderMap::new();
+        reply_headers.insert(
+            "Linear-Signature",
+            sign_payload(&reply_bytes).parse().unwrap(),
+        );
+        let reply_resp = linear_webhook(
+            State(state.clone()),
+            reply_headers.clone(),
+            Bytes::from(reply_bytes.clone()),
+        )
+        .await;
+        assert_eq!(reply_resp.status(), StatusCode::OK);
+        let reply_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(reply_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply_json["processed"].as_u64(), Some(1));
+
+        let updated_awaiting = db.get_linear_awaiting_input(&awaiting.id).unwrap().unwrap();
+        assert_eq!(updated_awaiting.status, "answered");
+        assert_eq!(updated_awaiting.response_author.as_deref(), Some("Maya"));
+        assert_eq!(
+            updated_awaiting.response_comment_id.as_deref(),
+            Some("cm-answer-2")
+        );
+
+        let thread_msgs = db.list_thread_messages(&thread.id).unwrap();
+        let team_reply_msg = thread_msgs
+            .iter()
+            .find(|m| {
+                m.metadata
+                    .as_ref()
+                    .and_then(|meta| meta.get("kind"))
+                    .and_then(|v| v.as_str())
+                    == Some("linear_team_reply")
+            })
+            .expect("linear_team_reply message inserted");
+        assert!(team_reply_msg.content.contains("Enable SSO by default"));
+
+        // 5. Duplicate delivery is a no-op (processed: 0)
+        let dup_resp = linear_webhook(State(state), reply_headers, Bytes::from(reply_bytes)).await;
+        assert_eq!(dup_resp.status(), StatusCode::OK);
+        let dup_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dup_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dup_json["processed"].as_u64(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn test_bot_webhook_auth_status_codes_and_workspace_skills_route() {
+        let db = Database::open_in_memory().unwrap();
+        let runs = RunManager::new(db.clone());
+        let state = AppState {
+            db: db.clone(),
+            runs,
+        };
+
+        let secret = "bot_wh_secret_99";
+        let trig = db
+            .create_bot_trigger(
+                "bot-builder",
+                CreateBotTriggerReq {
+                    name: "CI Failure Hook".into(),
+                    kind: "webhook".into(),
+                    enabled: true,
+                    prompt_template: "Investigate CI payload: {{payload}}".into(),
+                    interval_minutes: 60,
+                    webhook_secret: Some(secret.into()),
+                    query_type: None,
+                    query_config: None,
+                    only_on_change: false,
+                },
+            )
+            .unwrap();
+
+        let payload = br#"{"status":"failed","branch":"main"}"#;
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+        let sig_hex: String = ring::hmac::sign(&key, payload)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        // 1. Direct helper checks: X-Webhook-Secret, Bearer, X-Hub-Signature-256, wrong secret
+        let mut h_secret = HeaderMap::new();
+        h_secret.insert("X-Webhook-Secret", secret.parse().unwrap());
+        assert!(verify_bot_webhook_auth(secret, payload, &h_secret));
+
+        let mut h_bearer = HeaderMap::new();
+        h_bearer.insert(header::AUTHORIZATION, format!("Bearer {secret}").parse().unwrap());
+        assert!(verify_bot_webhook_auth(secret, payload, &h_bearer));
+
+        let mut h_hmac = HeaderMap::new();
+        h_hmac.insert(
+            "X-Hub-Signature-256",
+            format!("sha256={sig_hex}").parse().unwrap(),
+        );
+        assert!(verify_bot_webhook_auth(secret, payload, &h_hmac));
+
+        let mut h_bad = HeaderMap::new();
+        h_bad.insert("X-Webhook-Secret", "wrong".parse().unwrap());
+        assert!(!verify_bot_webhook_auth(secret, payload, &h_bad));
+
+        // 2. Unauthorized -> 401
+        let resp_401 = bot_trigger_webhook(
+            State(state.clone()),
+            Path(trig.id.clone()),
+            h_bad,
+            Bytes::from_static(payload),
+        )
+        .await;
+        assert_eq!(resp_401.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Disabled trigger -> 409 Conflict
+        let _ = db
+            .update_bot_trigger(
+                &trig.id,
+                UpdateBotTriggerReq {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let resp_409 = bot_trigger_webhook(
+            State(state.clone()),
+            Path(trig.id.clone()),
+            h_hmac.clone(),
+            Bytes::from_static(payload),
+        )
+        .await;
+        assert_eq!(resp_409.status(), StatusCode::CONFLICT);
+
+        // 4. Re-enabled with valid HMAC -> 202 Accepted + job run created
+        let _ = db
+            .update_bot_trigger(
+                &trig.id,
+                UpdateBotTriggerReq {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let resp_202 = bot_trigger_webhook(
+            State(state.clone()),
+            Path(trig.id.clone()),
+            h_hmac,
+            Bytes::from_static(payload),
+        )
+        .await;
+        assert_eq!(resp_202.status(), StatusCode::ACCEPTED);
+        let body_202: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp_202.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body_202["ok"].as_bool(), Some(true));
+        assert_eq!(body_202["trigger_id"].as_str(), Some(trig.id.as_str()));
+        assert!(body_202["run_id"].as_str().is_some());
+
+        // 5. GET /api/skills returns workspace skills with bot_name
+        let _ = db
+            .create_skill(
+                "bot-builder",
+                CreateSkillReq {
+                    name: "ship-check".into(),
+                    description: "Pre-ship checklist".into(),
+                    instructions: "Verify tests and build.".into(),
+                },
+            )
+            .unwrap();
+        let skills_resp = list_all_skills(State(state)).await;
+        assert_eq!(skills_resp.status(), StatusCode::OK);
+        let skills_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(skills_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let arr = skills_json.as_array().unwrap();
+        assert!(arr
+            .iter()
+            .any(|s| s["name"].as_str() == Some("ship-check") && s["bot_name"].as_str() == Some("Builder")));
+    }
+
+    #[tokio::test]
+    async fn test_bot_code_routes_crud_exec_and_traversal_blocking() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            runs: RunManager::new(db.clone()),
+            db: db.clone(),
+        };
+
+        // 1. GET /api/bots/{id}/code returns scaffolded tree
+        let tree_resp = get_bot_code_tree(State(state.clone()), Path("bot-builder".into())).await;
+        assert_eq!(tree_resp.status(), StatusCode::OK);
+        let tree_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(tree_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tree_json["bot_id"].as_str(), Some("bot-builder"));
+        assert!(tree_json["code_dir"].as_str().unwrap().contains("builder"));
+        let files = tree_json["files"].as_array().unwrap();
+        assert!(files.iter().any(|f| f["rel_path"].as_str() == Some("BOT.md")));
+        assert!(files.iter().any(|f| f["rel_path"].as_str() == Some("scripts")));
+
+        // 2. PUT /api/bots/{id}/code/file writes a new script
+        let put_resp = put_bot_code_file(
+            State(state.clone()),
+            Path("bot-builder".into()),
+            Json(WriteBotCodeFileReq {
+                path: "scripts/greet.sh".into(),
+                content: "#!/usr/bin/env bash\necho \"hello-from-bot-code\"\n".into(),
+            }),
+        )
+        .await;
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        let put_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(put_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(put_json["ok"].as_bool(), Some(true));
+        assert_eq!(put_json["rel_path"].as_str(), Some("scripts/greet.sh"));
+
+        // 3. GET /api/bots/{id}/code/file reads it back
+        let get_resp = get_bot_code_file(
+            State(state.clone()),
+            Path("bot-builder".into()),
+            Query(BotCodePathQuery {
+                path: "scripts/greet.sh".into(),
+            }),
+        )
+        .await;
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(get_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(get_json["content"]
+            .as_str()
+            .unwrap()
+            .contains("hello-from-bot-code"));
+        assert_eq!(get_json["truncated"].as_bool(), Some(false));
+
+        // 4. POST /api/bots/{id}/code/exec executes script & command
+        let exec_resp = exec_bot_code_route(
+            State(state.clone()),
+            Path("bot-builder".into()),
+            Json(ExecBotCodeReq {
+                path: Some("scripts/greet.sh".into()),
+                command: None,
+            }),
+        )
+        .await;
+        assert_eq!(exec_resp.status(), StatusCode::OK);
+        let exec_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(exec_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(exec_json["ok"].as_bool(), Some(true));
+        assert_eq!(exec_json["exit_code"].as_i64(), Some(0));
+        assert!(exec_json["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("hello-from-bot-code"));
+
+        // 5. Traversal attempts rejected with 400/403
+        let trav_resp = get_bot_code_file(
+            State(state.clone()),
+            Path("bot-builder".into()),
+            Query(BotCodePathQuery {
+                path: "../secret.txt".into(),
+            }),
+        )
+        .await;
+        assert!(matches!(
+            trav_resp.status(),
+            StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+        ));
+
+        let abs_resp = put_bot_code_file(
+            State(state.clone()),
+            Path("bot-builder".into()),
+            Json(WriteBotCodeFileReq {
+                path: "/tmp/pwned.txt".into(),
+                content: "nope".into(),
+            }),
+        )
+        .await;
+        assert!(matches!(
+            abs_resp.status(),
+            StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+        ));
+
+        // 6. DELETE /api/bots/{id}/code/file removes the script
+        let del_resp = delete_bot_code_file(
+            State(state.clone()),
+            Path("bot-builder".into()),
+            Query(BotCodePathQuery {
+                path: "scripts/greet.sh".into(),
+            }),
+        )
+        .await;
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let del_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(del_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(del_json["ok"].as_bool(), Some(true));
+        assert_eq!(del_json["deleted"].as_bool(), Some(true));
+
+        let missing_resp = get_bot_code_file(
+            State(state),
+            Path("bot-builder".into()),
+            Query(BotCodePathQuery {
+                path: "scripts/greet.sh".into(),
+            }),
+        )
+        .await;
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_swarm_decision_route_accept_and_dismiss() {
+        let db = Database::open_in_memory().unwrap();
+        let state = AppState {
+            runs: RunManager::new(db.clone()),
+            db: db.clone(),
+        };
+
+        let thread = db
+            .create_thread(CreateThreadReq {
+                title: "Parallel OAuth Rollout".into(),
+                slug: None,
+                topic: None,
+                participant_ids: vec![],
+                team_ids: vec![],
+                project_ids: vec![],
+                created_by_bot_id: None,
+                origin_message_id: None,
+                initial_message: None,
+                parent_thread_id: None,
+                parent_message_id: None,
+                execution_mode: None,
+                acp_working_dir: None,
+            })
+            .unwrap();
+
+        // 1. Invalid action -> 400
+        let bad_action = decide_thread_swarm(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Json(SwarmDecisionReq {
+                action: "invalid".into(),
+            }),
+        )
+        .await;
+        assert_eq!(bad_action.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Missing workflow/suggestion -> 400
+        let no_wf = decide_thread_swarm(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Json(SwarmDecisionReq {
+                action: "dismiss".into(),
+            }),
+        )
+        .await;
+        assert_eq!(no_wf.status(), StatusCode::BAD_REQUEST);
+
+        // Seed workflow with a 2-track swarm suggestion
+        let wf = ThreadWorkflow {
+            stage: "grilling".into(),
+            goal: "Roll out OAuth across backend and UI".into(),
+            difficulty: "complex".into(),
+            risk: "medium".into(),
+            needs_grill: true,
+            swarm_suggestion: Some(SwarmSuggestion {
+                recommended: true,
+                reason: "Backend API and frontend UI are disjoint.".into(),
+                tracks: vec![
+                    SwarmTrack {
+                        title: "Backend OAuth routes".into(),
+                        scope: Some("backend/src/routes.rs".into()),
+                        model_tier: Some("neon".into()),
+                    },
+                    SwarmTrack {
+                        title: "Frontend OAuth settings".into(),
+                        scope: Some("src/lib/components/".into()),
+                        model_tier: Some("hydrogen".into()),
+                    },
+                ],
+                dismissed: false,
+                accepted: false,
+            }),
+            ..Default::default()
+        };
+        db.update_thread_workflow(&thread.id, Some(&wf)).unwrap();
+
+        // 3. Dismiss marks dismissed=true and does not start a run
+        let dismiss_resp = decide_thread_swarm(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Json(SwarmDecisionReq {
+                action: "dismiss".into(),
+            }),
+        )
+        .await;
+        assert_eq!(dismiss_resp.status(), StatusCode::OK);
+        let dismiss_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(dismiss_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dismiss_json["ok"].as_bool(), Some(true));
+        assert_eq!(dismiss_json["started"].as_bool(), Some(false));
+        assert_eq!(
+            dismiss_json["thread"]["workflow"]["swarm_suggestion"]["dismissed"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            dismiss_json["thread"]["workflow"]["stage"].as_str(),
+            Some("grilling")
+        );
+
+        // 4. Accept marks accepted=true, advances to implementing, seeds tasks, and kicks off run
+        let accept_resp = decide_thread_swarm(
+            State(state.clone()),
+            Path(thread.id.clone()),
+            Json(SwarmDecisionReq {
+                action: "accept".into(),
+            }),
+        )
+        .await;
+        assert_eq!(accept_resp.status(), StatusCode::OK);
+        let accept_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(accept_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(accept_json["ok"].as_bool(), Some(true));
+        assert_eq!(accept_json["started"].as_bool(), Some(true));
+        assert_eq!(
+            accept_json["thread"]["workflow"]["stage"].as_str(),
+            Some("implementing")
+        );
+        assert_eq!(
+            accept_json["thread"]["workflow"]["swarm_suggestion"]["accepted"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            accept_json["thread"]["workflow"]["swarm_suggestion"]["dismissed"].as_bool(),
+            Some(false)
+        );
+        let tasks = accept_json["thread"]["workflow"]["tasks"]
+            .as_array()
+            .unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks[0]["title"]
+            .as_str()
+            .unwrap()
+            .contains("Backend OAuth routes"));
+        assert!(tasks[1]["title"]
+            .as_str()
+            .unwrap()
+            .contains("Frontend OAuth settings"));
+
+        let msgs = db.list_thread_messages(&thread.id).unwrap();
+        assert!(msgs.iter().any(|m| {
+            m.metadata
+                .as_ref()
+                .and_then(|meta| meta.get("kind"))
+                .and_then(|v| v.as_str())
+                == Some("swarm_accepted")
+        }));
     }
 }

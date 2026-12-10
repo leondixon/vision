@@ -9,28 +9,40 @@ import type {
   ArtifactKind,
   Attachment,
   Bot,
+  BotJobRun,
   BotLesson,
   BotMember,
+  BotTrigger,
+  CreateBotTriggerReq,
+  UpdateBotTriggerReq,
   CloudComputerStatusResponse,
   CloudTestResponse,
   ComputerFileResponse,
   ComputerStateResponse,
   Connector,
+  ContextRef,
   CreateLessonReq,
   IntegrationsModelsResponse,
   IntegrationsStatusResponse,
   LibraryResponse,
+  AskLinearTeamReq,
+  LinearAwaitingInput,
+  LinearNotification,
+  LinearRepoMapping,
+  LinearWebhookConfig,
+  LinearWorkspaceSnapshot,
   MacAppStatus,
   Message,
   Project,
   Routine,
   Skill,
+  SyncLinearSolutionReq,
   TeachTaskReq,
-  Team,
   Thread,
   ThreadDecision,
   ThreadMessage,
   UpdateLessonReq,
+  UpsertLinearRepoMappingReq,
   VaultEntry,
   ViewerTab,
   WorkingBot
@@ -80,7 +92,12 @@ export function appendQuoteToDraft(currentDraft: string, quoteText: string): str
   return `${currentDraft}${sep}${quotedBlock}\n\n`;
 }
 
-export type WorkspaceViewKind = 'bot' | 'thread' | 'action_cards' | 'all_agents' | 'new_thread';
+export type WorkspaceViewKind =
+  | 'bot'
+  | 'thread'
+  | 'action_cards'
+  | 'all_agents'
+  | 'new_thread';
 type PersistentWorkspaceViewKind = Exclude<WorkspaceViewKind, 'new_thread'>;
 
 interface PersistedUiState {
@@ -91,6 +108,7 @@ interface PersistedUiState {
   inspectorTab?: 'activity' | 'library';
   threadInfoOpen?: boolean;
   viewerWidth?: number;
+  composerModelOverride?: string;
 }
 
 const UI_STATE_STORAGE_KEY = 'clankers:ui-state:v1';
@@ -133,17 +151,38 @@ export class AppStore {
   initError = $state<string | null>(null);
 
   // Persisted UI state backing fields
-  private _activeView = $state<WorkspaceViewKind>('bot');
+  private _activeView = $state<WorkspaceViewKind>('new_thread');
   private _activeBotId = $state<string | null>(null);
   private _activeThreadId = $state<string | null>(null);
+
+  // Linear Headless state
+  linearConnected = $state(false);
+  linearConnectModalOpen = $state(false);
+  contextPreviewRef = $state<ContextRef | null>(null);
+  linearLoading = $state(false);
+  linearError = $state<string | null>(null);
+  linearWorkspace = $state<LinearWorkspaceSnapshot | null>(null);
+  linearNotifications = $state<LinearNotification[]>([]);
+  linearNotificationsLoading = $state(false);
+  linearAwaiting = $state<LinearAwaitingInput[]>([]);
+  linearWebhookConfig = $state<LinearWebhookConfig | null>(null);
+  private linearAwaitingPollTimer: ReturnType<typeof setInterval> | null = null;
+  unreadLinearNotifications = $derived.by(() =>
+    this.linearNotifications.filter((n) => !n.read_at && !n.archived_at)
+  );
+  repoMappingModalTarget = $state<{
+    scopeType: 'team' | 'project';
+    scopeId: string;
+    scopeName: string;
+  } | null>(null);
   private _inspectorOpen = $state(false);
   private _inspectorTab = $state<'activity' | 'library'>('activity');
   private _threadInfoOpen = $state(false);
   private _viewerOpen = $state(false);
   private _viewerWidth = $state(560);
 
-  // Full-width Thread Card Focus, Decisions, Agents Chat, Guide & Global Views
-  threadSubView = $state<'chat' | 'card_focus' | 'agents_chat' | 'decisions' | 'pr_guide'>('chat');
+  // Full-width Thread Card Focus, Decisions, Guide & Global Views
+  threadSubView = $state<'chat' | 'card_focus' | 'decisions' | 'pr_guide'>('chat');
   cardFocus = $state<{
     kind: 'decision' | 'message';
     id: string;
@@ -152,7 +191,6 @@ export class AppStore {
     returnView: 'thread' | 'decisions' | 'action_cards' | 'all_agents';
     navMode: 'actions' | 'all';
   } | null>(null);
-  agentsChatFilterBotId = $state<string>('all');
   allAgentsFilterBotId = $state<string | null>(null);
   allAgentsThreadFilter = $state<string>('all');
   prGuideRoot = $state<string | null>(null);
@@ -181,15 +219,11 @@ export class AppStore {
   lessonsLoading = $state(false);
   library = $state<LibraryResponse>({ private_files: [], bot_files: [] });
 
-  // Threads, Teams & Integrations state
+  // Threads, Projects & Integrations state
   threads = $state<Thread[]>([]);
-  teams = $state<Team[]>([]);
   projects = $state<Project[]>([]);
-  teamModalOpen = $state(false);
-  editingTeam = $state<Team | null>(null);
   projectModalOpen = $state(false);
   editingProject = $state<Project | null>(null);
-  createThreadPresetTeamId = $state<string | null>(null);
   createThreadPresetProjectId = $state<string | null>(null);
   threadMessages = $state<ThreadMessage[]>([]);
   sideThreads = $state<Thread[]>([]);
@@ -242,7 +276,7 @@ export class AppStore {
     read_texts: false,
     send_texts: false,
     antigravity_cli_path: 'agy',
-    antigravity_model: 'flash',
+    antigravity_model: 'neon',
     antigravity_working_dir: '',
     antigravity_permission_mode: 'default',
     antigravity_agent: '',
@@ -290,7 +324,14 @@ export class AppStore {
 
   // Layout & Drawer / Modal state
   botSettingsOpen = $state(false);
-  botSettingsTab = $state<'about' | 'general' | 'knowledge'>('general');
+  botSettingsTab = $state<'about' | 'general' | 'triggers' | 'code' | 'knowledge'>('general');
+
+  // Slash skills, per-turn composer model override, and autonomous bot triggers
+  allSkills = $state<Skill[]>([]);
+  composerModelOverride = $state<string>('neon');
+  askTeamTriggerCount = $state(0);
+  botTriggersByBot = $state<Record<string, BotTrigger[]>>({});
+  botJobRunsByBot = $state<Record<string, BotJobRun[]>>({});
 
   createBotOpen = $state(false);
   createBotSubmitting = $state(false);
@@ -304,10 +345,9 @@ export class AppStore {
   deleteTarget = $state<Bot | null>(null);
   lightboxAttachment = $state<Attachment | null>(null);
 
-  // Computer, Teach, Team Bots, Members, Hidden Bots, macOS, Dictation & Polling
+  // Computer, Teach, Members, Hidden Bots, macOS, Dictation & Polling
   computerModalOpen = $state(false);
   teachTaskOpen = $state(false);
-  teamBotsOpen = $state(false);
   botMembers = $state<BotMember[]>([]);
   computerState = $state<ComputerStateResponse | null>(null);
   hiddenBots = $state<Bot[]>([]);
@@ -336,6 +376,9 @@ export class AppStore {
       this._inspectorTab = savedUi.inspectorTab;
     }
     if (savedUi.threadInfoOpen !== undefined) this._threadInfoOpen = !!savedUi.threadInfoOpen;
+    if (typeof savedUi.composerModelOverride === 'string' && savedUi.composerModelOverride.trim()) {
+      this.composerModelOverride = savedUi.composerModelOverride.trim();
+    }
     if (
       typeof savedUi.viewerWidth === 'number' &&
       Number.isFinite(savedUi.viewerWidth) &&
@@ -359,12 +402,22 @@ export class AppStore {
       inspectorOpen: this._inspectorOpen,
       inspectorTab: this._inspectorTab,
       threadInfoOpen: this._threadInfoOpen,
-      viewerWidth: this._viewerWidth
+      viewerWidth: this._viewerWidth,
+      composerModelOverride: this.composerModelOverride
     } satisfies PersistedUiState);
   }
 
+  setComposerModelOverride(model: string) {
+    const clean = model.trim() || 'neon';
+    this.composerModelOverride = clean;
+    this.persistUiState();
+  }
+
+  triggerAskTeamOnLinear() {
+    this.askTeamTriggerCount += 1;
+  }
+
   private clearCreateThreadTransient() {
-    this.createThreadPresetTeamId = null;
     this.createThreadPresetProjectId = null;
     this.createThreadReturnView = null;
   }
@@ -1203,12 +1256,13 @@ export class AppStore {
     return this.bots.find((b) => b.id === this._activeBotId) ?? this.bots[0] ?? null;
   });
 
-  chiefOfStaffBot = $derived.by(
-    () => this.bots.find((b) => b.role === 'chief_of_staff') ?? null
-  );
-
-  specialistBots = $derived.by(() =>
-    this.bots.filter((b) => b.role !== 'chief_of_staff')
+  defaultBot = $derived.by(
+    () =>
+      this.bots.find(
+        (b) => b.id === 'bot-builder' || b.name.trim().toLowerCase() === 'builder'
+      ) ??
+      this.bots[0] ??
+      null
   );
 
   activeThread = $derived.by(() => {
@@ -1258,16 +1312,14 @@ export class AppStore {
     this.initError = null;
     try {
       await initApiBase();
-      const [bots, threads, teams, projects, settings] = await Promise.all([
+      const [bots, threads, projects, settings] = await Promise.all([
         api.listBots(),
         api.listThreads().catch(() => [] as Thread[]),
-        api.listTeams().catch(() => [] as Team[]),
         api.listProjects().catch(() => [] as Project[]),
         api.getSettings()
       ]);
       this.bots = bots;
       this.threads = threads;
-      this.teams = teams;
       this.projects = projects;
       this.settings = { ...this.settings, ...settings };
 
@@ -1281,15 +1333,15 @@ export class AppStore {
       this.refreshAntigravityUsage(false).catch(() => {});
       this.refreshCloudComputerStatus().catch(() => {});
       void this.refreshGlobalActivity();
+      void this.loadLinearWorkspace().catch(() => {});
+      void this.loadLinearAwaiting();
+      void this.loadAllSkills();
+      this.startLinearAwaitingPolling();
 
       const savedUi = loadJsonStorage<PersistedUiState>(UI_STATE_STORAGE_KEY, {});
       const params = new URLSearchParams(window.location.search);
       const paramBot = params.get('botId');
       const paramThread = params.get('threadId');
-
-      const topLevelThreads = threads.filter((t) => !t.parent_thread_id);
-      const firstActiveThread =
-        topLevelThreads.find((t) => t.status !== 'archived') ?? topLevelThreads[0] ?? null;
 
       if (paramThread && threads.some((t) => t.id === paramThread)) {
         await this.selectThread(paramThread);
@@ -1306,23 +1358,19 @@ export class AppStore {
       ) {
         await this.selectThread(savedUi.activeThreadId);
         if (savedUi.threadInfoOpen) this.threadInfoOpen = true;
-      } else if (savedUi.activeView === 'bot') {
-        const savedBot =
-          savedUi.activeBotId && bots.find((b) => b.id === savedUi.activeBotId)?.id;
-        const initial = savedBot || this.chiefOfStaffBot?.id || bots[0]?.id || null;
-        if (initial) {
-          await this.selectBot(initial);
-          if (savedUi.inspectorOpen) this.inspectorOpen = true;
-          if (savedUi.inspectorTab === 'activity' || savedUi.inspectorTab === 'library') {
-            this.inspectorTab = savedUi.inspectorTab;
-          }
-        }
-      } else if (firstActiveThread) {
-        await this.selectThread(firstActiveThread.id);
       } else {
-        const initial = this.chiefOfStaffBot?.id || bots[0]?.id || null;
-        if (initial) {
-          await this.selectBot(initial);
+        // Default Headless Chat Harness: open most recent active chat, or New Chat canvas
+        const recentChat = [...threads]
+          .filter((t) => !t.parent_thread_id && t.status !== 'archived')
+          .sort(
+            (a, b) =>
+              new Date(b.last_message_at || b.updated_at || 0).getTime() -
+              new Date(a.last_message_at || a.updated_at || 0).getTime()
+          )[0];
+        if (recentChat) {
+          await this.selectThread(recentChat.id);
+        } else {
+          this.openCreateThread();
         }
       }
       this.ready = true;
@@ -1530,7 +1578,10 @@ export class AppStore {
     }
   }
 
-  async sendMessage(content: string) {
+  async sendMessage(
+    content: string,
+    options?: { model_override?: string | null; skill_ids?: string[] }
+  ) {
     const bot = this.activeBot;
     if (!bot) return;
     if (this.streamingBotIds[bot.id]) return;
@@ -1584,9 +1635,17 @@ export class AppStore {
     };
 
     try {
+      const effectiveModel = options?.model_override ?? (this.composerModelOverride || null);
+      const skillIds = options?.skill_ids ?? [];
       await api.streamSse(
         `/api/bots/${bot.id}/messages/stream`,
-        { content: trimmed, reply_to_id: replyId, attachments },
+        {
+          content: trimmed,
+          reply_to_id: replyId,
+          attachments,
+          ...(effectiveModel ? { model_override: effectiveModel } : {}),
+          ...(skillIds.length > 0 ? { skill_ids: skillIds } : {})
+        },
         (ev) => {
           const isViewing = this._activeBotId === bot.id;
           if (ev.type === 'user_message' && ev.message) {
@@ -1708,11 +1767,6 @@ export class AppStore {
       t.participants?.some((p) => p.bot_id === id)
         ? { ...t, participants: t.participants.filter((p) => p.bot_id !== id) }
         : t
-    );
-    this.teams = this.teams.map((team) =>
-      team.members.some((m) => m.bot_id === id)
-        ? { ...team, members: team.members.filter((m) => m.bot_id !== id) }
-        : team
     );
     this.setDraft(`bot:${id}`, '');
     this.deleteTarget = null;
@@ -1938,17 +1992,20 @@ export class AppStore {
     if (this._activeBotId === targetBotId) {
       this.skills = [s, ...this.skills];
     }
+    void this.loadAllSkills();
     return s;
   }
 
   async toggleSkill(s: Skill) {
     const updated = await api.updateSkill(s.id, { enabled: !s.enabled });
     this.skills = this.skills.map((x) => (x.id === s.id ? updated : x));
+    void this.loadAllSkills();
   }
 
   async deleteSkill(id: string) {
     await api.deleteSkill(id);
     this.skills = this.skills.filter((s) => s.id !== id);
+    void this.loadAllSkills();
   }
 
   async loadBotLessons(botId?: string | null) {
@@ -2110,6 +2167,9 @@ export class AppStore {
     this.cardFocus = null;
     this.persistUiState();
     void this.refreshGlobalActivity();
+    if (this.linearConnected) {
+      void this.refreshLinearNotifications();
+    }
   }
 
   openAllAgents(filterBotId: string | null = null) {
@@ -2123,11 +2183,15 @@ export class AppStore {
     this.cardFocus = null;
     this.persistUiState();
     void this.refreshGlobalActivity();
+    if (this.linearConnected) {
+      void this.refreshLinearNotifications();
+    }
   }
 
   async openBotSettingsFrom(
     botId: string,
-    returnView: 'bot' | 'all_agents' | 'thread' = 'all_agents'
+    returnView: 'bot' | 'all_agents' | 'thread' = 'all_agents',
+    initialTab: 'about' | 'general' | 'triggers' | 'code' | 'knowledge' = 'general'
   ) {
     const prevView = this._activeView;
     const prevThreadId = this._activeThreadId;
@@ -2144,7 +2208,7 @@ export class AppStore {
       this._activeView = prevView === 'thread' ? 'thread' : 'bot';
     }
     this.botSettingsReturnView = returnView;
-    this.botSettingsTab = 'general';
+    this.botSettingsTab = initialTab;
     this.botSettingsOpen = true;
     this.persistUiState();
   }
@@ -2198,19 +2262,6 @@ export class AppStore {
         await this.openSideThread(opts.sideThreadId);
       }
     }
-  }
-
-  async openAgentsChat(threadId: string, filterBotId = 'all') {
-    if (this._activeThreadId !== threadId || this._activeView !== 'thread') {
-      await this.selectThread(threadId, { preserveSubView: true });
-    } else {
-      this._activeView = 'thread';
-      this.botSettingsOpen = false;
-      this.persistUiState();
-    }
-    this.agentsChatFilterBotId = filterBotId;
-    this.cardFocus = null;
-    this.threadSubView = 'agents_chat';
   }
 
   async openThreadDecisions(threadId: string) {
@@ -2325,7 +2376,7 @@ export class AppStore {
     }
   }
 
-  openCreateThread(presetTeamId: string | null = null, presetProjectId: string | null = null) {
+  openCreateThread(presetProjectId: string | null = null) {
     if (this._activeView !== 'new_thread') {
       this.createThreadReturnView = {
         view: this._activeView,
@@ -2334,7 +2385,6 @@ export class AppStore {
       };
     }
     this.botSettingsOpen = false;
-    this.createThreadPresetTeamId = presetTeamId;
     this.createThreadPresetProjectId = presetProjectId;
     this.createThreadSessionId += 1;
     this._activeView = 'new_thread';
@@ -2373,22 +2423,12 @@ export class AppStore {
         this._activeView = 'thread';
         this._activeThreadId = firstThread.id;
       } else {
-        const fallbackBot = this.chiefOfStaffBot ?? this.bots[0] ?? null;
+        const fallbackBot = this.defaultBot;
         this._activeView = 'bot';
         this._activeBotId = fallbackBot?.id ?? null;
       }
     }
     this.persistUiState();
-  }
-
-  openCreateTeam() {
-    this.editingTeam = null;
-    this.teamModalOpen = true;
-  }
-
-  openEditTeam(team: Team) {
-    this.editingTeam = team;
-    this.teamModalOpen = true;
   }
 
   openCreateProject() {
@@ -2426,10 +2466,6 @@ export class AppStore {
   ) {
     const updated = await api.updateProject(id, body);
     this.projects = this.projects.map((p) => (p.id === id ? updated : p));
-    this.teams = this.teams.map((t) => ({
-      ...t,
-      projects: (t.projects ?? []).map((p) => (p.id === id ? updated : p))
-    }));
     this.threads = this.threads.map((t) => ({
       ...t,
       projects: (t.projects ?? []).map((p) => (p.id === id ? updated : p))
@@ -2444,10 +2480,6 @@ export class AppStore {
     const target = this.projects.find((p) => p.id === id);
     await api.deleteProject(id);
     this.projects = this.projects.filter((p) => p.id !== id);
-    this.teams = this.teams.map((t) => ({
-      ...t,
-      projects: (t.projects ?? []).filter((p) => p.id !== id)
-    }));
     this.threads = this.threads.map((t) => ({
       ...t,
       projects: (t.projects ?? []).filter((p) => p.id !== id)
@@ -2476,97 +2508,21 @@ export class AppStore {
     return res;
   }
 
-  async createTeam(body: {
-    name: string;
-    description?: string;
-    color?: string;
-    bot_ids?: string[];
-    project_ids?: string[];
-    workspace_path?: string | null;
-    auto_create_workspace?: boolean;
-  }) {
-    const created = await api.createTeam(body);
-    this.teams = [...this.teams, created];
-    if (created.projects && created.projects.length > 0) {
-      const existingIds = new Set(this.projects.map((p) => p.id));
-      const newOnes = created.projects.filter((p) => !existingIds.has(p.id));
-      if (newOnes.length > 0) {
-        this.projects = [...this.projects, ...newOnes];
-      }
-    }
-    this.teamModalOpen = false;
-    this.editingTeam = null;
-    this.showToast(`Created team "${created.name}"`);
-    return created;
-  }
-
-  async updateTeam(
-    id: string,
-    body: {
-      name?: string;
-      description?: string;
-      color?: string;
-      bot_ids?: string[];
-      project_ids?: string[];
-    }
-  ) {
-    const updated = await api.updateTeam(id, body);
-    this.teams = this.teams.map((t) => (t.id === id ? updated : t));
-    this.teamModalOpen = false;
-    this.editingTeam = null;
-    this.showToast(`Updated team "${updated.name}"`);
-    return updated;
-  }
-
-  async deleteTeam(id: string) {
-    const target = this.teams.find((t) => t.id === id);
-    await api.deleteTeam(id);
-    this.teams = this.teams.filter((t) => t.id !== id);
-    if (this.editingTeam?.id === id) {
-      this.editingTeam = null;
-      this.teamModalOpen = false;
-    }
-    if (this.createThreadPresetTeamId === id) {
-      this.createThreadPresetTeamId = null;
-    }
-    this.showToast(`Deleted team "${target?.name ?? 'team'}"`);
-  }
-
-  async addTeamToThread(threadId: string, team: Team) {
-    const thread = this.threads.find((t) => t.id === threadId);
-    const existingIds = new Set((thread?.participants ?? []).map((p) => p.bot_id));
-    const toAdd = team.members.filter((m) => !existingIds.has(m.bot_id));
-    if (toAdd.length === 0) {
-      this.showToast(`All members of "${team.name}" are already in this thread`);
-      return;
-    }
-    let added = 0;
-    for (const m of toAdd) {
-      try {
-        await this.addThreadParticipant(threadId, m.bot_id, m.role === 'chief_of_staff');
-        added += 1;
-      } catch {
-        // continue adding remaining members
-      }
-    }
-    if (added > 0) {
-      this.showToast(`Added ${team.name} (${added} ${added === 1 ? 'bot' : 'bots'})`);
-    }
-  }
-
   async createThread(body: {
     title: string;
     slug?: string;
     topic?: string;
     participant_ids: string[];
-    team_ids?: string[];
     project_ids?: string[];
     created_by_bot_id?: string | null;
     origin_message_id?: string | null;
     initial_message?: string;
     acp_working_dir?: string | null;
+    context_refs?: ContextRef[];
+    model_override?: string | null;
+    skill_ids?: string[];
   }) {
-    const { initial_message, ...createPayload } = body;
+    const { initial_message, context_refs, model_override, skill_ids, ...createPayload } = body;
     const kickoffPrompt =
       initial_message?.trim() || body.topic?.trim() || body.title.trim();
     const created = await api.createThread(createPayload);
@@ -2575,7 +2531,10 @@ export class AppStore {
     await this.selectThread(created.id);
     this.showToast(`Created #${created.slug}`);
     if (kickoffPrompt) {
-      void this.sendThreadMessage(kickoffPrompt);
+      void this.sendThreadMessage(kickoffPrompt, [], context_refs ?? [], {
+        model_override,
+        skill_ids
+      });
     }
     return created;
   }
@@ -2633,7 +2592,7 @@ export class AppStore {
       participant_ids,
       project_ids: testProject ? [testProject.id] : [],
       acp_working_dir: TEST_REPO_PATH,
-      created_by_bot_id: this.chiefOfStaffBot?.id ?? this.bots[0]?.id ?? null,
+      created_by_bot_id: this.defaultBot?.id ?? null,
       initial_message
     });
   }
@@ -2683,33 +2642,19 @@ export class AppStore {
       if (nextThread) {
         await this.selectThread(nextThread.id);
       } else {
-        const fallbackBot = this.chiefOfStaffBot ?? this.bots[0];
+        const fallbackBot = this.defaultBot;
         if (fallbackBot) await this.selectBot(fallbackBot.id);
         else this.activeView = 'bot';
       }
     }
   }
 
-  async addThreadParticipant(threadId: string, botId: string, isLead = false) {
-    const res = await api.addThreadParticipant(threadId, botId, isLead);
-    this.patchThreadInList(res.thread);
-    if (this._activeThreadId === threadId && res.system_message) {
-      this.threadMessages = [...this.threadMessages, res.system_message];
-    }
-  }
-
-  async removeThreadParticipant(threadId: string, botId: string) {
-    const res = await api.removeThreadParticipant(threadId, botId);
-    this.patchThreadInList(res.thread);
-    if (this._activeThreadId === threadId && res.system_message) {
-      this.threadMessages = [...this.threadMessages, res.system_message];
-    }
-  }
-
   private async sendScopedThreadMessage(
     scope: 'thread' | 'side-thread' | 'decision',
     content: string,
-    targetBotIds: string[] = []
+    targetBotIds: string[] = [],
+    contextRefs: ContextRef[] = [],
+    options?: { model_override?: string | null; skill_ids?: string[] }
   ) {
     const thread =
       scope === 'thread'
@@ -2784,13 +2729,18 @@ export class AppStore {
     };
 
     try {
+      const effectiveModel = options?.model_override ?? (this.composerModelOverride || null);
+      const skillIds = options?.skill_ids ?? [];
       await api.streamSse(
         `/api/threads/${thread.id}/messages/stream`,
         {
           content: trimmed,
           reply_to_id: replyId,
           attachments,
-          target_bot_ids: targetBotIds
+          target_bot_ids: targetBotIds,
+          ...(contextRefs.length > 0 ? { context_refs: contextRefs } : {}),
+          ...(effectiveModel ? { model_override: effectiveModel } : {}),
+          ...(skillIds.length > 0 ? { skill_ids: skillIds } : {})
         },
         (ev) => {
           if (ev.type === 'user_message' && ev.message) userMessageSaved = true;
@@ -2954,8 +2904,13 @@ export class AppStore {
     }
   }
 
-  async sendThreadMessage(content: string, targetBotIds: string[] = []) {
-    await this.sendScopedThreadMessage('thread', content, targetBotIds);
+  async sendThreadMessage(
+    content: string,
+    targetBotIds: string[] = [],
+    contextRefs: ContextRef[] = [],
+    options?: { model_override?: string | null; skill_ids?: string[] }
+  ) {
+    await this.sendScopedThreadMessage('thread', content, targetBotIds, contextRefs, options);
   }
 
   async editThreadMessage(msgId: string, content: string) {
@@ -3130,8 +3085,13 @@ export class AppStore {
     this.sideThreadPendingAttachments = [];
   }
 
-  async sendSideThreadMessage(content: string, targetBotIds: string[] = []) {
-    await this.sendScopedThreadMessage('side-thread', content, targetBotIds);
+  async sendSideThreadMessage(
+    content: string,
+    targetBotIds: string[] = [],
+    contextRefs: ContextRef[] = [],
+    options?: { model_override?: string | null; skill_ids?: string[] }
+  ) {
+    await this.sendScopedThreadMessage('side-thread', content, targetBotIds, contextRefs, options);
   }
 
   async editSideThreadMessage(msgId: string, content: string) {
@@ -3396,29 +3356,6 @@ export class AppStore {
     }
   }
 
-  async applyWorkflowTeam(threadId: string) {
-    try {
-      const res = await api.applyWorkflowTeam(threadId);
-      this.patchThreadInList(res.thread);
-      const count = res.added_participants.length;
-      this.showToast(
-        count > 0
-          ? `Assigned ${res.added_participants.map((p) => p.name).join(', ')}`
-          : 'Recommended team already assigned'
-      );
-      if (this._activeThreadId === threadId) {
-        const msgs = await api.listThreadMessages(threadId);
-        if (this._activeThreadId === threadId) {
-          this.threadMessages = msgs;
-        }
-      }
-      return res.thread;
-    } catch (e: any) {
-      this.showToast(e?.message || 'Failed to assign team');
-      throw e;
-    }
-  }
-
   async updateThreadSpecDraft(threadId: string, specMarkdown: string) {
     try {
       const res = await api.updateThreadWorkflow(threadId, { spec_markdown: specMarkdown });
@@ -3427,6 +3364,29 @@ export class AppStore {
       return res.thread;
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to save spec draft');
+      throw e;
+    }
+  }
+
+  async decideThreadSwarm(threadId: string, action: 'accept' | 'dismiss') {
+    try {
+      const res = await api.decideThreadSwarm(threadId, action);
+      this.patchThreadInList(res.thread);
+      if (this._activeThreadId === threadId) {
+        const msgs = await api.listThreadMessages(threadId).catch(() => null);
+        if (msgs && this._activeThreadId === threadId) {
+          this.threadMessages = msgs;
+        }
+      }
+      if (res.started) {
+        void this.attachThreadRun(threadId);
+        this.showToast('Launching parallel Swarm tracks…');
+      } else if (action === 'dismiss') {
+        this.showToast('Continuing as single pass');
+      }
+      return res;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to update swarm mode');
       throw e;
     }
   }
@@ -3442,8 +3402,7 @@ export class AppStore {
       api.approveThreadSpecStream(
         threadId,
         {
-          spec_markdown: specMarkdown,
-          apply_recommended_team: true
+          spec_markdown: specMarkdown
         },
         onEvent,
         signal
@@ -3453,14 +3412,7 @@ export class AppStore {
 
   async startImplementing(threadId: string) {
     await this.runWorkflowActionStream(threadId, 'start implementing', (onEvent, signal) =>
-      api.startImplementingStream(
-        threadId,
-        {
-          apply_recommended_team: true
-        },
-        onEvent,
-        signal
-      )
+      api.startImplementingStream(threadId, {}, onEvent, signal)
     );
   }
 
@@ -3511,8 +3463,13 @@ export class AppStore {
     }
   }
 
-  async sendDecisionMessage(content: string, targetBotIds: string[] = []) {
-    await this.sendScopedThreadMessage('decision', content, targetBotIds);
+  async sendDecisionMessage(
+    content: string,
+    targetBotIds: string[] = [],
+    contextRefs: ContextRef[] = [],
+    options?: { model_override?: string | null; skill_ids?: string[] }
+  ) {
+    await this.sendScopedThreadMessage('decision', content, targetBotIds, contextRefs, options);
   }
 
   async editDecisionMessage(msgId: string, content: string) {
@@ -3567,7 +3524,7 @@ export class AppStore {
     const firstLine = (msg.content || '').split('\n')[0].replace(/[#*`]/g, '').trim();
     const title = firstLine ? firstLine.slice(0, 52) : 'New Initiative';
     const participantIds: string[] = [];
-    if (this.chiefOfStaffBot) participantIds.push(this.chiefOfStaffBot.id);
+    if (this.defaultBot) participantIds.push(this.defaultBot.id);
     for (const b of this.bots) {
       if (!participantIds.includes(b.id) && participantIds.length < 4) {
         participantIds.push(b.id);
@@ -3581,7 +3538,7 @@ export class AppStore {
       title,
       topic: msg.content.slice(0, 240),
       participant_ids: participantIds,
-      created_by_bot_id: this.chiefOfStaffBot?.id ?? this.activeBot?.id ?? null,
+      created_by_bot_id: this.defaultBot?.id ?? this.activeBot?.id ?? null,
       origin_message_id: msg.id,
       initial_message: msg.content
     });
@@ -4576,6 +4533,372 @@ export class AppStore {
   consumePendingChatQuote(id: number) {
     if (this.pendingChatQuote?.id === id) {
       this.pendingChatQuote = null;
+    }
+  }
+
+  // ============================================================================
+  // Linear Source-of-Truth & Ticket-to-Swarm Actions
+  // ============================================================================
+
+  async loadLinearWorkspace() {
+    this.linearLoading = true;
+    this.linearError = null;
+    try {
+      const snap = await api.getLinearWorkspace();
+      this.linearWorkspace = snap;
+      this.linearConnected = snap.connected;
+      this.linearError = snap.error ?? null;
+      if (snap.connected) {
+        void this.refreshLinearNotifications();
+        void this.loadLinearAwaiting();
+        this.startLinearAwaitingPolling();
+      }
+    } catch (e: any) {
+      this.linearError = e?.message || 'Failed to load Linear workspace';
+      this.linearConnected = false;
+    } finally {
+      this.linearLoading = false;
+    }
+  }
+
+  async connectLinear(apiKey: string) {
+    this.linearLoading = true;
+    this.linearError = null;
+    try {
+      const res = await api.connectLinear(apiKey);
+      if (res.workspace) {
+        this.linearWorkspace = res.workspace;
+        this.linearConnected = res.workspace.connected;
+        if (this.linearConnected) {
+          void this.refreshLinearNotifications();
+        }
+      } else {
+        await this.loadLinearWorkspace();
+      }
+      this.linearConnectModalOpen = false;
+      this.showToast(`Connected to Linear as ${res.viewer.display_name || res.viewer.name}`);
+    } catch (e: any) {
+      this.linearError = e?.message || 'Failed to connect Linear';
+      throw e;
+    } finally {
+      this.linearLoading = false;
+    }
+  }
+
+  async disconnectLinear() {
+    await api.disconnectLinear();
+    this.linearConnected = false;
+    this.linearWorkspace = null;
+    this.linearNotifications = [];
+    this.linearAwaiting = [];
+    this.linearWebhookConfig = null;
+    this.stopLinearAwaitingPolling();
+    this.showToast('Disconnected from Linear');
+  }
+
+  getLinearRepoMapping(
+    projectId?: string | null,
+    teamId?: string | null
+  ): LinearRepoMapping | null {
+    const mappings = this.linearWorkspace?.mappings ?? [];
+    if (projectId) {
+      const byProj = mappings.find(
+        (m) => m.linear_scope_type === 'project' && m.linear_scope_id === projectId
+      );
+      if (byProj) return byProj;
+    }
+    if (teamId) {
+      const byTeam = mappings.find(
+        (m) => m.linear_scope_type === 'team' && m.linear_scope_id === teamId
+      );
+      if (byTeam) return byTeam;
+    }
+    return null;
+  }
+
+  openLinearRepoMapping(scopeType: 'team' | 'project', scopeId: string, scopeName: string) {
+    this.repoMappingModalTarget = { scopeType, scopeId, scopeName };
+  }
+
+  openContextPreview(ref: ContextRef) {
+    this.contextPreviewRef = ref;
+  }
+
+  closeContextPreview() {
+    this.contextPreviewRef = null;
+  }
+
+  async saveLinearRepoMapping(req: UpsertLinearRepoMappingReq) {
+    const saved = await api.upsertLinearMapping(req);
+    if (this.linearWorkspace) {
+      const others = this.linearWorkspace.mappings.filter(
+        (m) =>
+          !(
+            m.linear_scope_type === saved.linear_scope_type &&
+            m.linear_scope_id === saved.linear_scope_id
+          )
+      );
+      this.linearWorkspace = {
+        ...this.linearWorkspace,
+        mappings: [...others, saved]
+      };
+    }
+    this.showToast(`Linked repo for ${saved.linear_scope_name || saved.linear_scope_id}`);
+    return saved;
+  }
+
+  async deleteLinearRepoMapping(scopeType: 'team' | 'project', scopeId: string) {
+    await api.deleteLinearMapping(scopeType, scopeId);
+    if (this.linearWorkspace) {
+      this.linearWorkspace = {
+        ...this.linearWorkspace,
+        mappings: this.linearWorkspace.mappings.filter(
+          (m) => !(m.linear_scope_type === scopeType && m.linear_scope_id === scopeId)
+        )
+      };
+    }
+    this.showToast('Removed Linear repo link');
+  }
+
+  async refreshLinearNotifications() {
+    if (!this.linearConnected) return;
+    this.linearNotificationsLoading = true;
+    try {
+      const list = await api.listLinearNotifications(40);
+      this.linearNotifications = list.filter((n) => !n.archived_at);
+    } catch {
+      // Non-fatal: keep existing notifications
+    } finally {
+      this.linearNotificationsLoading = false;
+    }
+  }
+
+  async markLinearNotificationRead(notificationId: string) {
+    const nowIso = new Date().toISOString();
+    this.linearNotifications = this.linearNotifications.map((n) =>
+      n.id === notificationId ? { ...n, read_at: n.read_at || nowIso } : n
+    );
+    try {
+      const res = await api.markLinearNotificationRead(notificationId);
+      if (res?.read_at) {
+        this.linearNotifications = this.linearNotifications.map((n) =>
+          n.id === notificationId ? { ...n, read_at: res.read_at } : n
+        );
+      }
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to mark notification read');
+    }
+  }
+
+  async syncLinearSolution(issueId: string, req: SyncLinearSolutionReq) {
+    const res = await api.syncLinearSolution(issueId, req);
+    this.showToast(
+      res.merged
+        ? 'Merged worktree & synced solution to Linear'
+        : 'Posted proposed solution to Linear'
+    );
+    return res;
+  }
+
+  getWaitingInputsForThread(threadId: string): LinearAwaitingInput[] {
+    return this.linearAwaiting.filter(
+      (item) => item.thread_id === threadId && item.status === 'waiting'
+    );
+  }
+
+  hasWaitingLinearInput(threadId: string): boolean {
+    return this.linearAwaiting.some(
+      (item) => item.thread_id === threadId && item.status === 'waiting'
+    );
+  }
+
+  startLinearAwaitingPolling() {
+    if (this.linearAwaitingPollTimer || typeof window === 'undefined') return;
+    this.linearAwaitingPollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (!this.linearConnected && this.linearAwaiting.length === 0) return;
+      void this.loadLinearAwaiting();
+    }, 10000);
+  }
+
+  stopLinearAwaitingPolling() {
+    if (this.linearAwaitingPollTimer) {
+      clearInterval(this.linearAwaitingPollTimer);
+      this.linearAwaitingPollTimer = null;
+    }
+  }
+
+  async loadLinearAwaiting() {
+    try {
+      const prevWaitingForActive = this._activeThreadId
+        ? new Set(
+            this.linearAwaiting
+              .filter((a) => a.thread_id === this._activeThreadId && a.status === 'waiting')
+              .map((a) => a.id)
+          )
+        : new Set<string>();
+      const list = await api.listLinearAwaiting({ status: 'waiting' });
+      this.linearAwaiting = list;
+
+      if (this._activeThreadId && prevWaitingForActive.size > 0) {
+        const stillWaitingIds = new Set(list.map((a) => a.id));
+        const resolvedAny = [...prevWaitingForActive].some((id) => !stillWaitingIds.has(id));
+        if (resolvedAny) {
+          const activeId = this._activeThreadId;
+          const msgs = await api.listThreadMessages(activeId).catch(() => null);
+          if (msgs && this._activeThreadId === activeId) {
+            this.threadMessages = msgs;
+          }
+          void this.syncActiveRuns();
+        }
+      }
+    } catch {
+      // Non-fatal background refresh
+    }
+  }
+
+  async askLinearTeam(issueId: string, req: AskLinearTeamReq) {
+    const res = await api.askLinearTeam(issueId, req);
+    this.linearAwaiting = [
+      res.awaiting,
+      ...this.linearAwaiting.filter((a) => a.id !== res.awaiting.id)
+    ];
+    this.startLinearAwaitingPolling();
+    if (this._activeThreadId === req.thread_id) {
+      const msgs = await api.listThreadMessages(req.thread_id).catch(() => null);
+      if (msgs && this._activeThreadId === req.thread_id) {
+        this.threadMessages = msgs;
+      }
+    }
+    this.showToast('Question posted to Linear — awaiting reply');
+    return res;
+  }
+
+  async checkLinearAwaiting(id: string) {
+    const res = await api.checkLinearAwaiting(id);
+    if (res.answered) {
+      this.linearAwaiting = this.linearAwaiting.filter((a) => a.id !== id);
+      if (this._activeThreadId && this._activeThreadId === res.awaiting.thread_id) {
+        const msgs = await api.listThreadMessages(this._activeThreadId).catch(() => null);
+        if (msgs && this._activeThreadId === res.awaiting.thread_id) {
+          this.threadMessages = msgs;
+        }
+      }
+      void this.syncActiveRuns();
+      this.showToast('Linear reply received — resuming chat');
+    } else {
+      this.showToast('No new reply on Linear yet');
+    }
+    return res;
+  }
+
+  async cancelLinearAwaiting(id: string) {
+    await api.cancelLinearAwaiting(id);
+    this.linearAwaiting = this.linearAwaiting.filter((a) => a.id !== id);
+    this.showToast('Cancelled waiting for Linear reply');
+  }
+
+  async loadLinearWebhookConfig() {
+    try {
+      this.linearWebhookConfig = await api.getLinearWebhookConfig();
+      return this.linearWebhookConfig;
+    } catch {
+      return null;
+    }
+  }
+
+  async updateLinearWebhookConfig(signingSecret: string | null) {
+    const cfg = await api.updateLinearWebhookConfig(signingSecret);
+    this.linearWebhookConfig = cfg;
+    this.showToast(
+      signingSecret ? 'Saved Linear webhook signing secret' : 'Cleared Linear webhook signing secret'
+    );
+    return cfg;
+  }
+
+  // ============================================================================
+  // Workspace Slash Skills & Autonomous Bot Triggers (Loops, Webhooks, Queries)
+  // ============================================================================
+
+  async loadAllSkills() {
+    try {
+      this.allSkills = await api.listAllSkills();
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  async loadBotTriggers(botId: string) {
+    try {
+      const list = await api.listBotTriggers(botId);
+      this.botTriggersByBot = { ...this.botTriggersByBot, [botId]: list };
+      return list;
+    } catch {
+      return this.botTriggersByBot[botId] ?? [];
+    }
+  }
+
+  async loadAllBotTriggers() {
+    const bots = this.bots;
+    await Promise.all(
+      bots.map((b) =>
+        api
+          .listBotTriggers(b.id)
+          .then((list) => {
+            this.botTriggersByBot = { ...this.botTriggersByBot, [b.id]: list };
+          })
+          .catch(() => {})
+      )
+    );
+  }
+
+  async createBotTrigger(botId: string, req: CreateBotTriggerReq) {
+    const created = await api.createBotTrigger(botId, req);
+    const prev = this.botTriggersByBot[botId] ?? [];
+    this.botTriggersByBot = { ...this.botTriggersByBot, [botId]: [created, ...prev] };
+    this.showToast(`Created ${created.kind} trigger "${created.name}"`);
+    return created;
+  }
+
+  async updateBotTrigger(botId: string, triggerId: string, req: UpdateBotTriggerReq) {
+    const updated = await api.updateBotTrigger(triggerId, req);
+    const prev = this.botTriggersByBot[botId] ?? [];
+    this.botTriggersByBot = {
+      ...this.botTriggersByBot,
+      [botId]: prev.map((t) => (t.id === triggerId ? updated : t))
+    };
+    return updated;
+  }
+
+  async deleteBotTrigger(botId: string, triggerId: string) {
+    await api.deleteBotTrigger(triggerId);
+    const prev = this.botTriggersByBot[botId] ?? [];
+    this.botTriggersByBot = {
+      ...this.botTriggersByBot,
+      [botId]: prev.filter((t) => t.id !== triggerId)
+    };
+    this.showToast('Trigger deleted');
+  }
+
+  async runBotTrigger(botId: string, triggerId: string, payload?: unknown) {
+    const res = await api.runBotTrigger(triggerId, payload);
+    const prevRuns = this.botJobRunsByBot[botId] ?? [];
+    this.botJobRunsByBot = {
+      ...this.botJobRunsByBot,
+      [botId]: [res.run, ...prevRuns.filter((r) => r.id !== res.run.id)].slice(0, 40)
+    };
+    void this.loadBotTriggers(botId);
+    this.showToast(`Triggered "${res.run.trigger_name || 'job'}"`);
+    return res;
+  }
+
+  async loadBotJobRuns(botId: string) {
+    try {
+      const runs = await api.listBotJobRuns(botId);
+      this.botJobRunsByBot = { ...this.botJobRunsByBot, [botId]: runs };
+      return runs;
+    } catch {
+      return this.botJobRunsByBot[botId] ?? [];
     }
   }
 }

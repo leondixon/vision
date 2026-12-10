@@ -27,6 +27,8 @@
     Terminal
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
+  import BotTriggersPanel from './BotTriggersPanel.svelte';
+  import BotCodePanel from './BotCodePanel.svelte';
   import SharePopover from './SharePopover.svelte';
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
@@ -418,6 +420,7 @@
         instructions: editSkillInst.trim()
       });
       store.skills = store.skills.map((x) => (x.id === updated.id ? updated : x));
+      void store.loadAllSkills();
       editingSkillId = null;
       store.showToast('Skill updated');
     } catch (e: any) {
@@ -585,15 +588,31 @@
         {/if}
       </div>
 
-      <div class="tabs">
+      <div class="tabs" role="tablist" aria-label="Bot settings sections">
         <button
+          type="button"
+          role="tab"
+          aria-selected={store.botSettingsTab === 'triggers'}
           class="tab-btn"
-          class:active={store.botSettingsTab === 'about'}
-          onclick={() => (store.botSettingsTab = 'about')}
+          class:active={store.botSettingsTab === 'triggers'}
+          onclick={() => (store.botSettingsTab = 'triggers')}
         >
-          About
+          Jobs &amp; Triggers
         </button>
         <button
+          type="button"
+          role="tab"
+          aria-selected={store.botSettingsTab === 'code'}
+          class="tab-btn"
+          class:active={store.botSettingsTab === 'code'}
+          onclick={() => (store.botSettingsTab = 'code')}
+        >
+          Code
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={store.botSettingsTab === 'general'}
           class="tab-btn"
           class:active={store.botSettingsTab === 'general'}
           onclick={() => (store.botSettingsTab = 'general')}
@@ -601,16 +620,37 @@
           General
         </button>
         <button
+          type="button"
+          role="tab"
+          aria-selected={store.botSettingsTab === 'knowledge'}
           class="tab-btn"
           class:active={store.botSettingsTab === 'knowledge'}
           onclick={() => (store.botSettingsTab = 'knowledge')}
         >
           Knowledge
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={store.botSettingsTab === 'about'}
+          class="tab-btn"
+          class:active={store.botSettingsTab === 'about'}
+          onclick={() => (store.botSettingsTab = 'about')}
+        >
+          About
+        </button>
       </div>
 
+      <!-- JOBS & TRIGGERS TAB -->
+      {#if store.botSettingsTab === 'triggers'}
+        <BotTriggersPanel {bot} />
+
+      <!-- CODE WORKSPACE TAB -->
+      {:else if store.botSettingsTab === 'code'}
+        <BotCodePanel {bot} />
+
       <!-- ABOUT TAB -->
-      {#if store.botSettingsTab === 'about'}
+      {:else if store.botSettingsTab === 'about'}
         <div class="sec-label">What it's for</div>
         {#if editingAbout}
           <div class="edit-box">
@@ -678,7 +718,6 @@
                 onchange={(e) => store.updateBot(bot.id, { role: e.currentTarget.value })}
               >
                 <option value="specialist">Specialist Bot</option>
-                <option value="chief_of_staff">Chief of Staff (Coordinator)</option>
               </select>
             </div>
           </div>

@@ -930,9 +930,6 @@
                       {#if b.hidden}
                         <span class="mini-tag warn">Hidden</span>
                       {/if}
-                      {#if b.role === 'chief_of_staff'}
-                        <span class="mini-tag accent">Chief of Staff</span>
-                      {/if}
                     </div>
                     <div class="r-sub bot-desc-line">
                       {b.description || 'Specialist persona'}
@@ -2498,11 +2495,6 @@
   .mini-tag.warn {
     background: rgba(245, 158, 11, 0.16);
     color: #fbbf24;
-  }
-
-  .mini-tag.accent {
-    background: var(--accent-soft);
-    color: var(--accent-color);
   }
 
   .mini-tag.model-tag.kind-agy {

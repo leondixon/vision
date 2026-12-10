@@ -317,6 +317,15 @@ pub fn resolve_allowed_workspace_roots(
                         &resolved.to_string_lossy(),
                         "bot_working_dir",
                     );
+                    if let Ok(code_dir) = crate::bot_code::ensure_bot_code_dir(db, &bot) {
+                        push_unique_root(
+                            &mut roots,
+                            &mut seen,
+                            format!("{} Code", bot.name),
+                            &code_dir.to_string_lossy(),
+                            "bot_code_dir",
+                        );
+                    }
                 }
             }
         }

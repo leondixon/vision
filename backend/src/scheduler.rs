@@ -1,9 +1,10 @@
 use crate::db::Database;
+use crate::linear::{LinearClient, LinearIssuesFilter};
 use crate::llm;
-use crate::models::{Bot, Message, Routine};
-use crate::orchestrator;
+use crate::models::{Bot, BotJobRun, BotTrigger, Message, Routine};
 use crate::routes;
 use chrono::{DateTime, Datelike, Duration, Local, Timelike, Utc, Weekday};
+use std::time::Instant;
 
 /// Parses a time-of-day like "9:00 AM", "5:30 pm", or "14:30" from a schedule label.
 pub(crate) fn parse_schedule_time(label: &str) -> Option<(u32, u32)> {
@@ -152,9 +153,12 @@ pub async fn run_routine_now(db: &Database, routine_id: &str) -> Result<(Message
     let routine = db
         .get_routine(routine_id)?
         .ok_or_else(|| "Routine not found".to_string())?;
-    let bot = db
+    let mut bot = db
         .get_bot(&routine.bot_id)?
         .ok_or_else(|| "Bot not found".to_string())?;
+    if let Ok(code_dir) = crate::bot_code::ensure_bot_code_dir(db, &bot) {
+        bot.code_dir = Some(code_dir.to_string_lossy().to_string());
+    }
     let skills = db.list_skills(&bot.id)?;
     let settings = db.get_settings()?;
     let mut history = db.list_messages(&bot.id)?;
@@ -174,26 +178,14 @@ pub async fn run_routine_now(db: &Database, routine_id: &str) -> Result<(Message
     });
 
     let workspace_ctx = routes::build_bot_workspace_context(db, &bot);
-    let (extra_ctx, workspace_bots) = if bot.role == "chief_of_staff" {
-        let bots = db.list_bots().unwrap_or_default();
-        let threads = db.list_threads().unwrap_or_default();
-        let chief_ctx = orchestrator::build_chief_of_staff_context(&bots, &threads);
-        let combined = match workspace_ctx {
-            Some(ws) => format!("{chief_ctx}\n\n{ws}"),
-            None => chief_ctx,
-        };
-        (Some(combined), bots)
-    } else {
-        (workspace_ctx, Vec::new())
-    };
 
     let reply = llm::generate_complete_reply_with_context(
         bot.clone(),
         history,
         skills,
         settings,
-        extra_ctx,
-        workspace_bots,
+        workspace_ctx,
+        Vec::new(),
         Some(db.clone()),
     )
     .await?;
@@ -204,6 +196,425 @@ pub async fn run_routine_now(db: &Database, routine_id: &str) -> Result<(Message
         .get_bot(&bot.id)?
         .ok_or_else(|| "Bot not found".to_string())?;
     Ok((msg, updated_bot))
+}
+
+const MAX_TRIGGER_QUERY_BYTES: usize = 16 * 1024;
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = input[..end].to_string();
+    out.push_str("\n...[truncated]");
+    out
+}
+
+pub fn hash_query_output(text: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
+    digest
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+}
+
+pub fn interpolate_trigger_prompt(
+    template: &str,
+    payload: Option<&str>,
+    query_result: Option<&str>,
+) -> String {
+    let mut out = template.trim().to_string();
+    if let Some(p) = payload {
+        if out.contains("{{payload}}") {
+            out = out.replace("{{payload}}", p);
+        } else if !p.trim().is_empty() {
+            out.push_str("\n\nPayload:\n");
+            out.push_str(p);
+        }
+    }
+    if let Some(q) = query_result {
+        if out.contains("{{query_result}}") {
+            out = out.replace("{{query_result}}", q);
+        } else if !q.trim().is_empty() {
+            out.push_str("\n\nQuery Result:\n");
+            out.push_str(q);
+        }
+    }
+    out
+}
+
+pub fn is_trigger_due(trigger: &BotTrigger, now: DateTime<Utc>) -> bool {
+    if !trigger.enabled || (trigger.kind != "loop" && trigger.kind != "query") {
+        return false;
+    }
+    let interval = Duration::minutes(trigger.interval_minutes.max(1));
+    match trigger
+        .last_run_at
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+    {
+        Some(last) => now.signed_duration_since(last) >= interval,
+        None => {
+            if let Ok(created) = DateTime::parse_from_rfc3339(&trigger.created_at) {
+                now.signed_duration_since(created.with_timezone(&Utc)) >= Duration::minutes(1)
+            } else {
+                true
+            }
+        }
+    }
+}
+
+pub async fn execute_trigger_query(
+    db: &Database,
+    bot: &Bot,
+    query_type: &str,
+    query_config: &serde_json::Value,
+) -> Result<String, String> {
+    match query_type.trim().to_ascii_lowercase().as_str() {
+        "http" => {
+            let url = query_config
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err("HTTP query URL must start with http:// or https://".to_string());
+            }
+            let method_str = query_config
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("GET")
+                .trim()
+                .to_ascii_uppercase();
+            let method = match method_str.as_str() {
+                "POST" => reqwest::Method::POST,
+                "PUT" => reqwest::Method::PUT,
+                "PATCH" => reqwest::Method::PATCH,
+                "DELETE" => reqwest::Method::DELETE,
+                _ => reqwest::Method::GET,
+            };
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()
+                .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+            let mut req_builder = client.request(method, url);
+            if let Some(headers_obj) = query_config.get("headers").and_then(|v| v.as_object()) {
+                for (k, v) in headers_obj {
+                    if let Some(val_str) = v.as_str() {
+                        req_builder = req_builder.header(k.as_str(), val_str);
+                    }
+                }
+            }
+            if let Some(body_val) = query_config.get("body") {
+                if !body_val.is_null() {
+                    if let Some(s) = body_val.as_str() {
+                        if !s.is_empty() {
+                            req_builder = req_builder.body(s.to_string());
+                        }
+                    } else {
+                        req_builder = req_builder.json(body_val);
+                    }
+                }
+            }
+            let resp = req_builder
+                .send()
+                .await
+                .map_err(|e| format!("HTTP query failed: {e}"))?;
+            let status = resp.status();
+            let text = resp
+                .text()
+                .await
+                .map_err(|e| format!("Failed reading HTTP response: {e}"))?;
+            let formatted = format!("HTTP {status}\n{text}");
+            Ok(truncate_utf8_bytes(&formatted, MAX_TRIGGER_QUERY_BYTES))
+        }
+        "linear" => {
+            let token = db
+                .get_connector_token("conn-linear")?
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Linear API key is not configured".to_string())?;
+            let filter = LinearIssuesFilter {
+                team_id: query_config
+                    .get("team_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                project_id: query_config
+                    .get("project_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                cycle_id: query_config
+                    .get("cycle_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                assignee: query_config
+                    .get("assignee")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                state_type: query_config
+                    .get("state_type")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                q: query_config
+                    .get("q")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                limit: query_config
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize),
+            };
+            let issues = LinearClient::new().fetch_issues(&token, &filter).await?;
+            let summary: Vec<serde_json::Value> = issues
+                .into_iter()
+                .map(|i| {
+                    serde_json::json!({
+                        "identifier": i.identifier,
+                        "title": i.title,
+                        "state": i.state.map(|s| s.name),
+                        "priority": i.priority_label,
+                        "assignee": i.assignee_name,
+                        "url": i.url
+                    })
+                })
+                .collect();
+            let serialized =
+                serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "[]".to_string());
+            Ok(truncate_utf8_bytes(&serialized, MAX_TRIGGER_QUERY_BYTES))
+        }
+        "shell" => {
+            let command = query_config
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if command.is_empty() {
+                return Err("Shell query requires a non-empty command".to_string());
+            }
+            let cwd = query_config
+                .get("working_dir")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    bot.code_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from)
+                })
+                .or_else(|| {
+                    bot.working_dir
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from)
+                })
+                .filter(|p| p.is_dir());
+
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.arg("-c").arg(command);
+            if let Some(dir) = cwd {
+                cmd.current_dir(dir);
+            }
+            let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+                .await
+                .map_err(|_| "Shell query timed out after 30s".to_string())?
+                .map_err(|e| format!("Failed to execute shell query: {e}"))?;
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let mut combined = String::new();
+            if !stdout.trim().is_empty() {
+                combined.push_str(stdout.trim());
+            }
+            if !stderr.trim().is_empty() {
+                if !combined.is_empty() {
+                    combined.push_str("\n[stderr]\n");
+                }
+                combined.push_str(stderr.trim());
+            }
+            if combined.is_empty() {
+                combined = format!("(exit code {})", output.status.code().unwrap_or(-1));
+            }
+            Ok(truncate_utf8_bytes(&combined, MAX_TRIGGER_QUERY_BYTES))
+        }
+        other => Err(format!("Unsupported query_type '{other}'")),
+    }
+}
+
+pub async fn execute_bot_trigger_with_run_id(
+    db: &Database,
+    trigger_id: &str,
+    payload: Option<serde_json::Value>,
+    trigger_kind_override: Option<&str>,
+    existing_run_id: Option<&str>,
+    respect_only_on_change: bool,
+) -> Result<BotJobRun, String> {
+    let started = Instant::now();
+    let trigger = db
+        .get_bot_trigger(trigger_id)?
+        .ok_or_else(|| "Trigger not found".to_string())?;
+    let mut bot = db
+        .get_bot(&trigger.bot_id)?
+        .ok_or_else(|| "Bot not found".to_string())?;
+    if let Ok(code_dir) = crate::bot_code::ensure_bot_code_dir(db, &bot) {
+        bot.code_dir = Some(code_dir.to_string_lossy().to_string());
+    }
+    let run_kind = trigger_kind_override.unwrap_or(&trigger.kind);
+
+    let payload_str = payload.as_ref().map(|v| {
+        if let Some(s) = v.as_str() {
+            s.to_string()
+        } else {
+            serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
+        }
+    });
+
+    // Execute query source if this is a query trigger
+    let mut query_result: Option<String> = None;
+    let mut new_query_hash: Option<String> = None;
+    if trigger.kind == "query" {
+        let qt = trigger
+            .query_type
+            .as_deref()
+            .ok_or_else(|| "Query trigger is missing query_type".to_string())?;
+        match execute_trigger_query(db, &bot, qt, &trigger.query_config).await {
+            Ok(res) => {
+                let hash = hash_query_output(&res);
+                if respect_only_on_change
+                    && trigger.only_on_change
+                    && trigger.last_query_hash.as_deref() == Some(hash.as_str())
+                {
+                    let _ = db.mark_bot_trigger_ran(&trigger.id, Some(&hash));
+                    let run_id = match existing_run_id {
+                        Some(id) => id.to_string(),
+                        None => {
+                            db.create_bot_job_run(
+                                &bot.id,
+                                Some(&trigger.id),
+                                &trigger.name,
+                                run_kind,
+                                &format!("[Query unchanged — skipped LLM]\n{res}"),
+                            )?
+                            .id
+                        }
+                    };
+                    let elapsed = started.elapsed().as_millis() as i64;
+                    return db
+                        .finish_bot_job_run(
+                            &run_id,
+                            "completed",
+                            "Skipped: query output unchanged (only_on_change enabled).",
+                            None,
+                            elapsed,
+                        )?
+                        .ok_or_else(|| "Job run not found".to_string());
+                }
+                new_query_hash = Some(hash);
+                query_result = Some(res);
+            }
+            Err(err_msg) => {
+                let _ = db.mark_bot_trigger_ran(&trigger.id, None);
+                let run_id = match existing_run_id {
+                    Some(id) => id.to_string(),
+                    None => {
+                        db.create_bot_job_run(
+                            &bot.id,
+                            Some(&trigger.id),
+                            &trigger.name,
+                            run_kind,
+                            &trigger.prompt_template,
+                        )?
+                        .id
+                    }
+                };
+                let elapsed = started.elapsed().as_millis() as i64;
+                return db
+                    .finish_bot_job_run(&run_id, "failed", "", Some(&err_msg), elapsed)?
+                    .ok_or_else(|| "Job run not found".to_string());
+            }
+        }
+    }
+
+    let prompt = interpolate_trigger_prompt(
+        &trigger.prompt_template,
+        payload_str.as_deref(),
+        query_result.as_deref(),
+    );
+
+    let run_id = match existing_run_id {
+        Some(id) => id.to_string(),
+        None => {
+            db.create_bot_job_run(
+                &bot.id,
+                Some(&trigger.id),
+                &trigger.name,
+                run_kind,
+                &prompt,
+            )?
+            .id
+        }
+    };
+
+    let mut history = db.list_messages(&bot.id)?;
+    let skills = db.list_skills(&bot.id)?;
+    let settings = db.get_settings()?;
+
+    history.push(Message {
+        id: format!("trg-msg-{}", uuid::Uuid::new_v4()),
+        bot_id: bot.id.clone(),
+        role: "user".into(),
+        content: format!("[Trigger: {} ({})]\n{}", trigger.name, run_kind, prompt),
+        reply_to_id: None,
+        attachments: vec![],
+        card: None,
+        reactions: vec![],
+        request_id: run_id.clone(),
+        created_at: Utc::now().to_rfc3339(),
+        thread_ref: None,
+        artifacts: vec![],
+    });
+
+    let workspace_ctx = routes::build_bot_workspace_context(db, &bot);
+    let reply_res = llm::generate_complete_reply_with_context(
+        bot.clone(),
+        history,
+        skills,
+        settings,
+        workspace_ctx,
+        Vec::new(),
+        Some(db.clone()),
+    )
+    .await;
+
+    let elapsed = started.elapsed().as_millis() as i64;
+    let _ = db.mark_bot_trigger_ran(&trigger.id, new_query_hash.as_deref());
+
+    match reply_res {
+        Ok(reply) => {
+            let _ = db.insert_message(&bot.id, "assistant", &reply, None, vec![], None, true);
+            db.finish_bot_job_run(&run_id, "completed", &reply, None, elapsed)?
+                .ok_or_else(|| "Job run not found".to_string())
+        }
+        Err(err_msg) => db
+            .finish_bot_job_run(&run_id, "failed", "", Some(&err_msg), elapsed)?
+            .ok_or_else(|| "Job run not found".to_string()),
+    }
+}
+
+pub async fn execute_bot_trigger(
+    db: &Database,
+    trigger_id: &str,
+    payload: Option<serde_json::Value>,
+    trigger_kind_override: Option<&str>,
+) -> Result<BotJobRun, String> {
+    execute_bot_trigger_with_run_id(db, trigger_id, payload, trigger_kind_override, None, true).await
 }
 
 pub fn spawn_scheduler(db: Database) {
@@ -222,11 +633,11 @@ pub fn spawn_scheduler(db: Database) {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
                     eprintln!("[scheduler] Failed to list enabled routines: {e}");
-                    continue;
+                    Vec::new()
                 }
                 Err(e) => {
                     eprintln!("[scheduler] Routine poll join error: {e}");
-                    continue;
+                    Vec::new()
                 }
             };
             let now = Utc::now();
@@ -240,6 +651,39 @@ pub fn spawn_scheduler(db: Database) {
                             eprintln!(
                                 "[scheduler] Routine '{}' ({}) failed: {}",
                                 routine_title, routine_id, e
+                            );
+                        }
+                    });
+                }
+            }
+
+            // Poll autonomous loop & query bot triggers
+            let db_trig = db.clone();
+            let triggers = match tokio::task::spawn_blocking(move || {
+                db_trig.list_all_enabled_scheduled_triggers()
+            })
+            .await
+            {
+                Ok(Ok(t)) => t,
+                Ok(Err(e)) => {
+                    eprintln!("[scheduler] Failed to list enabled bot triggers: {e}");
+                    Vec::new()
+                }
+                Err(e) => {
+                    eprintln!("[scheduler] Trigger poll join error: {e}");
+                    Vec::new()
+                }
+            };
+            for trig in triggers {
+                if is_trigger_due(&trig, now) {
+                    let db_clone = db.clone();
+                    let tid = trig.id;
+                    let tname = trig.name;
+                    tokio::spawn(async move {
+                        if let Err(e) = execute_bot_trigger(&db_clone, &tid, None, None).await {
+                            eprintln!(
+                                "[scheduler] Bot trigger '{}' ({}) failed: {}",
+                                tname, tid, e
                             );
                         }
                     });
@@ -406,5 +850,63 @@ for raw in sys.stdin:
         assert_eq!(msg.content, "Routine completed via ACP.");
 
         let _ = std::fs::remove_file(&script_path);
+    }
+
+    #[tokio::test]
+    async fn test_query_trigger_only_on_change_hash_dedupe_and_prompt_interpolation() {
+        let interpolated = interpolate_trigger_prompt(
+            "Analyze: {{payload}} and {{query_result}}",
+            Some("{\"event\":\"push\"}"),
+            Some("OK 200"),
+        );
+        assert_eq!(interpolated, "Analyze: {\"event\":\"push\"} and OK 200");
+
+        let appended = interpolate_trigger_prompt("Check status", Some("body"), None);
+        assert!(appended.contains("Payload:\nbody"));
+
+        let db = Database::open_in_memory().unwrap();
+        let bot = db.get_bot("bot-builder").unwrap().unwrap();
+
+        // Reject invalid non-http(s) URL scheme
+        assert!(execute_trigger_query(
+            &db,
+            &bot,
+            "http",
+            &serde_json::json!({ "url": "file:///etc/passwd" })
+        )
+        .await
+        .is_err());
+
+        // Shell query with only_on_change skips LLM when hash matches last_query_hash
+        let trig = db
+            .create_bot_trigger(
+                &bot.id,
+                crate::models::CreateBotTriggerReq {
+                    name: "Constant Shell Check".into(),
+                    kind: "query".into(),
+                    enabled: true,
+                    prompt_template: "Summarize: {{query_result}}".into(),
+                    interval_minutes: 15,
+                    webhook_secret: None,
+                    query_type: Some("shell".into()),
+                    query_config: Some(serde_json::json!({ "command": "echo stable-state" })),
+                    only_on_change: true,
+                },
+            )
+            .unwrap();
+
+        let expected_out = execute_trigger_query(&db, &bot, "shell", &trig.query_config)
+            .await
+            .unwrap();
+        assert_eq!(expected_out.trim(), "stable-state");
+        let hash = hash_query_output(&expected_out);
+        db.mark_bot_trigger_ran(&trig.id, Some(&hash)).unwrap();
+
+        // Since last_query_hash matches, execute_bot_trigger skips invoking the LLM cleanly
+        let skipped_run = execute_bot_trigger(&db, &trig.id, None, None)
+            .await
+            .unwrap();
+        assert_eq!(skipped_run.status, "completed");
+        assert!(skipped_run.output_preview.contains("unchanged"));
     }
 }

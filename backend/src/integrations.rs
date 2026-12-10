@@ -1052,22 +1052,13 @@ pub async fn check_antigravity(settings: &AppSettings) -> IntegrationCheck {
     }
 }
 
-fn match_acp_available_model(session_resp: &Value, desired: &str) -> Option<String> {
+fn find_matching_acp_model_id(arr: &[Value], desired: &str) -> Option<String> {
     let desired_trimmed = desired.trim();
     if desired_trimmed.is_empty() {
         return None;
     }
-    let models_obj = session_resp.get("result").and_then(|r| r.get("models"))?;
-    let arr = models_obj
-        .get("availableModels")
-        .and_then(|a| a.as_array())?;
-    if arr.is_empty() {
-        return None;
-    }
-
     let desired_lower = desired_trimmed.to_lowercase();
-    let matched = arr
-        .iter()
+    arr.iter()
         .filter_map(|item| item.get("modelId").and_then(|id| id.as_str()))
         .find(|id| id.eq_ignore_ascii_case(desired_trimmed))
         .or_else(|| {
@@ -1084,8 +1075,41 @@ fn match_acp_available_model(session_resp: &Value, desired: &str) -> Option<Stri
             arr.iter()
                 .filter_map(|item| item.get("modelId").and_then(|id| id.as_str()))
                 .find(|id| id.to_lowercase().contains(&desired_lower))
-        })?
-        .to_string();
+        })
+        .or_else(|| {
+            arr.iter()
+                .find(|item| {
+                    item.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|n| n.to_lowercase().contains(&desired_lower))
+                        .unwrap_or(false)
+                })
+                .and_then(|item| item.get("modelId").and_then(|id| id.as_str()))
+        })
+        .map(str::to_string)
+}
+
+fn match_acp_available_model(session_resp: &Value, desired: &str) -> Option<String> {
+    let desired_trimmed = desired.trim();
+    if desired_trimmed.is_empty() {
+        return None;
+    }
+    let models_obj = session_resp.get("result").and_then(|r| r.get("models"))?;
+    let arr = models_obj
+        .get("availableModels")
+        .and_then(|a| a.as_array())?;
+    if arr.is_empty() {
+        return None;
+    }
+
+    let desired_lower = desired_trimmed.to_lowercase();
+    let matched = find_matching_acp_model_id(arr, desired_trimmed).or_else(|| {
+        match desired_lower.as_str() {
+            "pro" => find_matching_acp_model_id(arr, "neon"),
+            "flash" | "flash_lite" | "flash-lite" => find_matching_acp_model_id(arr, "hydrogen"),
+            _ => None,
+        }
+    })?;
 
     if let Some(cur) = models_obj
         .get("currentModelId")
@@ -4722,5 +4746,40 @@ print(json.dumps({{
         assert_eq!(cleared.active_tokens, 0);
         assert_eq!(cleared.source, "none");
         assert_eq!(cleared.turns, 0);
+    }
+
+    #[test]
+    fn test_match_acp_available_model_neon_hydrogen_and_legacy_aliases() {
+        let resp = json!({
+            "result": {
+                "models": {
+                    "currentModelId": "other-default",
+                    "availableModels": [
+                        { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
+                        { "modelId": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen" }
+                    ]
+                }
+            }
+        });
+        assert_eq!(
+            match_acp_available_model(&resp, "neon").as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            match_acp_available_model(&resp, "hydrogen").as_deref(),
+            Some("gemini-4-hydrogen")
+        );
+        assert_eq!(
+            match_acp_available_model(&resp, "pro").as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            match_acp_available_model(&resp, "flash").as_deref(),
+            Some("gemini-4-hydrogen")
+        );
+        assert_eq!(
+            match_acp_available_model(&resp, "flash_lite").as_deref(),
+            Some("gemini-4-hydrogen")
+        );
     }
 }

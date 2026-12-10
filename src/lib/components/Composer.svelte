@@ -1,14 +1,21 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
-  import { Plus, Paperclip, Disc, Mic, ArrowUp, Square, X, FileText } from 'lucide-svelte';
+  import { Plus, Paperclip, Disc, Mic, ArrowUp, Square, X, FileText, BookOpen, Slash } from 'lucide-svelte';
+  import SlashSkillPopover, { type BuiltinSlashCommand } from './SlashSkillPopover.svelte';
+  import ModelPickerMenu from './ModelPickerMenu.svelte';
   import { appendQuoteToDraft, store } from '../stores/app.svelte';
   import { getEffectiveSwatch } from '../colors';
   import { resolveAttachmentUrl } from '../api';
+  import type { Skill } from '../types';
 
   let text = $state('');
   let plusOpen = $state(false);
   let recording = $state(false);
   let textareaEl: HTMLTextAreaElement | undefined = $state();
+  let slashPopover: ReturnType<typeof SlashSkillPopover> | undefined = $state();
+  let slashQuery = $state<string | null>(null);
+  let slashStart = $state(-1);
+  let selectedSkills = $state<Skill[]>([]);
 
   let recognition: any = null;
   let dictationBaseText = '';
@@ -187,15 +194,96 @@
     }
   });
 
+  function detectSlash() {
+    if (!textareaEl) return;
+    const pos = textareaEl.selectionStart ?? text.length;
+    const before = text.slice(0, pos);
+    const slashMatch = before.match(/(^|[\s([{"'])\/([A-Za-z0-9_-]{0,40})$/);
+    if (slashMatch) {
+      slashQuery = slashMatch[2] ?? '';
+      slashStart = pos - (slashMatch[2]?.length ?? 0) - 1;
+      return;
+    }
+    slashQuery = null;
+    slashStart = -1;
+  }
+
+  function clearSlashRange(replacement = '') {
+    if (!textareaEl) {
+      slashQuery = null;
+      slashStart = -1;
+      return;
+    }
+    const pos = textareaEl.selectionStart ?? text.length;
+    const start = slashStart >= 0 ? slashStart : pos;
+    text = text.slice(0, start) + replacement + text.slice(pos);
+    persistDraft(text);
+    slashQuery = null;
+    slashStart = -1;
+    requestAnimationFrame(() => {
+      if (!textareaEl) return;
+      const cursor = start + replacement.length;
+      textareaEl.focus();
+      textareaEl.setSelectionRange(cursor, cursor);
+      autoResize();
+    });
+  }
+
+  function handleSelectSkill(skill: Skill) {
+    if (!selectedSkills.some((s) => s.id === skill.id)) {
+      selectedSkills = [...selectedSkills, skill];
+    }
+    clearSlashRange('');
+  }
+
+  function removeSelectedSkill(skillId: string) {
+    selectedSkills = selectedSkills.filter((s) => s.id !== skillId);
+  }
+
+  function handleSelectCommand(cmd: BuiltinSlashCommand) {
+    if (cmd.id === 'grill') {
+      clearSlashRange('Grill me on edge cases and open decisions before implementing: ');
+    } else if (cmd.id === 'plan') {
+      clearSlashRange('Investigate read-only first and draft a step-by-step plan: ');
+    } else if (cmd.id === 'swarm') {
+      clearSlashRange('Break this down into tasks and execute autonomously: ');
+    } else if (cmd.id === 'review') {
+      clearSlashRange('Review the current diff and summarize risks and test gaps: ');
+    } else {
+      clearSlashRange('');
+      store.showToast('Use /ask-linear inside a Linear-linked chat');
+    }
+  }
+
+  function toggleSlashPicker() {
+    if (slashQuery !== null) {
+      slashQuery = null;
+      slashStart = -1;
+      return;
+    }
+    plusOpen = false;
+    slashStart = textareaEl?.selectionStart ?? text.length;
+    slashQuery = '';
+    textareaEl?.focus();
+  }
+
   async function submit() {
     if (!hasContent || isStreaming) return;
     stopDictation();
     const targetBotId = bot?.id ?? null;
     const payload = text;
+    const skillIdsToSend = selectedSkills.map((s) => s.id);
+    const modelOverride = store.composerModelOverride || null;
     text = '';
+    selectedSkills = [];
+    slashQuery = null;
+    slashStart = -1;
     if (targetBotId) store.setDraft(`bot:${targetBotId}`, '');
     if (textareaEl) textareaEl.style.height = 'auto';
-    await store.sendMessage(payload);
+    await store.sendMessage(payload, {
+      model_override: modelOverride,
+      skill_ids: skillIdsToSend
+    });
     if (targetBotId && bot?.id === targetBotId && !text) {
       const restored = store.getDraft(`bot:${targetBotId}`);
       if (restored) {
@@ -207,6 +295,9 @@
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.isComposing || e.keyCode === 229) return;
+    if (slashQuery !== null && slashPopover?.handleKeydown(e)) {
+      return;
+    }
     if (store.settings.send_with_cmd_enter) {
       if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
@@ -232,6 +323,39 @@
 <svelte:window onclick={() => (plusOpen = false)} />
 
 <div class="composer-outer">
+  <SlashSkillPopover
+    bind:this={slashPopover}
+    open={slashQuery !== null}
+    query={slashQuery ?? ''}
+    hasLinkedLinearTicket={false}
+    selectedSkillIds={selectedSkills.map((s) => s.id)}
+    onSelectSkill={handleSelectSkill}
+    onSelectCommand={handleSelectCommand}
+    onClose={() => {
+      slashQuery = null;
+      slashStart = -1;
+    }}
+  />
+
+  {#if selectedSkills.length > 0}
+    <div class="skill-strip" role="list" aria-label="Attached slash skills">
+      {#each selectedSkills as sk (sk.id)}
+        <span class="skill-chip" role="listitem" title={sk.description || sk.name}>
+          <BookOpen size={11} />
+          <span>/{sk.name}</span>
+          <button
+            type="button"
+            class="skill-remove"
+            aria-label={`Remove /${sk.name} skill`}
+            onclick={() => removeSelectedSkill(sk.id)}
+          >
+            <X size={10.5} />
+          </button>
+        </span>
+      {/each}
+    </div>
+  {/if}
+
   {#if store.replyTo}
     <div class="reply-bar">
       <div class="reply-bar-text">
@@ -267,109 +391,138 @@
   {/if}
 
   <div class="composer-pill">
-    <div class="plus-anchor">
-      <button
-        class="composer-circle"
-        title="Add files or teach a task"
-        onclick={(e) => {
-          e.stopPropagation();
-          plusOpen = !plusOpen;
-        }}
-      >
-        <Plus size={18} strokeWidth={1.9} />
-      </button>
-
-      {#if plusOpen}
-        <div
-          class="composer-menu"
-          role="menu"
-          tabindex="-1"
-          onclick={(e) => e.stopPropagation()}
-          onkeydown={(e) => {
-            if (e.key === 'Escape') {
-              e.preventDefault();
-              e.stopPropagation();
-              plusOpen = false;
-            }
-          }}
-        >
-          <button
-            class="cmenu-item"
-            onclick={() => {
-              plusOpen = false;
-              store.addFilesFromDialog();
-            }}
-          >
-            <Paperclip size={15} />
-            <span>Attach files</span>
-          </button>
-          <button
-            class="cmenu-item"
-            onclick={() => {
-              plusOpen = false;
-              store.teachTaskOpen = true;
-            }}
-          >
-            <Disc size={15} color="#f04d58" />
-            <span>Teach a task</span>
-          </button>
-        </div>
-      {/if}
-    </div>
-
     <textarea
       bind:this={textareaEl}
       bind:value={text}
       class="composer-input selectable"
       rows="1"
-      {placeholder}
+      placeholder={`${placeholder} — type / for skills`}
       spellcheck={store.settings.spellcheck}
       oninput={() => {
         autoResize();
+        detectSlash();
         persistDraft(text);
       }}
+      onclick={detectSlash}
       onkeydown={handleKeydown}
       onpaste={handlePaste}
     ></textarea>
 
-    <div class="composer-right">
-      <button
-        class="mic-btn"
-        class:recording
-        title={recording ? 'Stop dictation (⌘D)' : 'Dictate (⌘D)'}
-        aria-label={recording ? 'Stop dictation' : 'Dictate'}
-        onclick={toggleDictation}
-      >
-        <Mic size={16} strokeWidth={1.9} />
-      </button>
+    <div class="composer-bar">
+      <div class="composer-left">
+        <div class="plus-anchor">
+          <button
+            type="button"
+            class="composer-circle"
+            title="Add files or teach a task"
+            aria-label="Add files or teach a task"
+            onclick={(e) => {
+              e.stopPropagation();
+              plusOpen = !plusOpen;
+            }}
+          >
+            <Plus size={14} strokeWidth={2} />
+          </button>
 
-      {#if isStreaming && bot}
+          {#if plusOpen}
+            <div
+              class="composer-menu"
+              role="menu"
+              tabindex="-1"
+              onclick={(e) => e.stopPropagation()}
+              onkeydown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  plusOpen = false;
+                }
+              }}
+            >
+              <button
+                type="button"
+                class="cmenu-item"
+                onclick={() => {
+                  plusOpen = false;
+                  store.addFilesFromDialog();
+                }}
+              >
+                <Paperclip size={15} />
+                <span>Attach files</span>
+              </button>
+              <button
+                type="button"
+                class="cmenu-item"
+                onclick={() => {
+                  plusOpen = false;
+                  store.teachTaskOpen = true;
+                }}
+              >
+                <Disc size={15} color="#f04d58" />
+                <span>Teach a task</span>
+              </button>
+            </div>
+          {/if}
+        </div>
+
         <button
-          class="action-circle stop-btn"
-          title="Stop generating"
-          aria-label="Stop generating"
-          onclick={() => store.stopStreaming(bot.id)}
+          type="button"
+          class="composer-circle"
+          class:active={slashQuery !== null}
+          title="Slash skills & commands (/)"
+          aria-label="Open slash skills and commands"
+          aria-expanded={slashQuery !== null}
+          onclick={toggleSlashPicker}
         >
-          <Square size={13} fill="currentColor" />
+          <Slash size={12.5} strokeWidth={2.2} />
         </button>
-      {:else if hasContent}
+
+        <ModelPickerMenu />
+      </div>
+
+      <div class="composer-right">
         <button
-          class="action-circle"
-          style:background={swatch.btnBg}
-          style:color={swatch.textOnAccent}
-          title="Send message"
-          onclick={submit}
+          type="button"
+          class="mic-btn"
+          class:recording
+          title={recording ? 'Stop dictation (⌘D)' : 'Dictate (⌘D)'}
+          aria-label={recording ? 'Stop dictation' : 'Dictate'}
+          onclick={toggleDictation}
         >
-          <ArrowUp size={18} strokeWidth={2.3} />
+          <Mic size={15} strokeWidth={1.9} />
         </button>
-      {:else}
-        <button
-          class="action-circle"
-          style:background={swatch.btnBg}
-          style:color={swatch.textOnAccent}
-          title="Start voice chat"
-          onclick={() => (store.voiceOverlayOpen = true)}
-        >
+
+        {#if isStreaming && bot}
+          <button
+            type="button"
+            class="action-circle stop-btn"
+            title="Stop generating"
+            aria-label="Stop generating"
+            onclick={() => store.stopStreaming(bot.id)}
+          >
+            <Square size={13} fill="currentColor" />
+          </button>
+        {:else if hasContent}
+          <button
+            type="button"
+            class="action-circle"
+            style:background={swatch.btnBg}
+            style:color={swatch.textOnAccent}
+            title="Send message"
+            aria-label="Send message"
+            onclick={submit}
+          >
+            <ArrowUp size={17} strokeWidth={2.3} />
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="action-circle"
+            style:background={swatch.btnBg}
+            style:color={swatch.textOnAccent}
+            title="Start voice chat"
+            aria-label="Start voice chat"
+            onclick={() => (store.voiceOverlayOpen = true)}
+          >
           <!-- Authentic 5-bar waveform icon matching Grok Bot -->
           <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
             <rect x="3" y="8" width="2" height="4" rx="1" fill="currentColor" />
@@ -379,7 +532,8 @@
             <rect x="17" y="8" width="2" height="4" rx="1" fill="currentColor" />
           </svg>
         </button>
-      {/if}
+        {/if}
+      </div>
     </div>
   </div>
 </div>
@@ -472,20 +626,79 @@
     display: flex;
   }
 
+  .skill-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 7px;
+  }
+
+  .skill-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 4px 0 7px;
+    border-radius: 5px;
+    border: 1px solid rgba(16, 185, 129, 0.32);
+    background: rgba(16, 185, 129, 0.13);
+    color: #34d399;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  :global(:root[data-theme='light']) .skill-chip {
+    color: #047857;
+  }
+
+  .skill-remove {
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    opacity: 0.7;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .skill-remove:hover {
+    opacity: 1;
+    background: rgba(255, 255, 255, 0.12);
+  }
+
   .composer-pill {
     display: flex;
-    align-items: flex-end;
-    gap: 10px;
+    flex-direction: column;
+    gap: 6px;
     background: var(--bg-composer);
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    border-radius: 26px;
-    padding: 6px 7px 6px 7px;
-    min-height: 46px;
-    transition: border-color 0.15s ease;
+    border: 1px solid var(--border-medium);
+    border-radius: 14px;
+    padding: 10px 11px 8px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
   }
 
   .composer-pill:focus-within {
-    border-color: rgba(255, 255, 255, 0.2);
+    border-color: rgba(94, 106, 210, 0.5);
+    box-shadow: 0 0 0 2px rgba(94, 106, 210, 0.12);
+  }
+
+  .composer-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .composer-left {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
   }
 
   .plus-anchor {
@@ -494,20 +707,24 @@
   }
 
   .composer-circle {
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    background: #252527;
-    color: #b4b4ba;
-    display: flex;
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: background 0.12s ease, color 0.12s ease;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
   }
 
-  .composer-circle:hover {
-    background: #303034;
-    color: #ffffff;
+  .composer-circle:hover,
+  .composer-circle.active {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
   }
 
   .composer-menu {

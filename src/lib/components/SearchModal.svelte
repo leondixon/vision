@@ -157,16 +157,6 @@
       }
     },
     {
-      id: 'team-bots',
-      title: 'Team Bots',
-      sub: 'Browse pre-built Bot templates',
-      icon: 'users',
-      run: () => {
-        store.searchOpen = false;
-        store.teamBotsOpen = true;
-      }
-    },
-    {
       id: 'teach-task',
       title: 'Teach a task',
       sub: 'Teach the active Bot a repeatable skill or routine',

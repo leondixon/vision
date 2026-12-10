@@ -63,7 +63,6 @@
   }
 
   const bot = $derived(store.activeBot);
-  const isChief = $derived(bot?.role === 'chief_of_staff');
   const swatch = $derived(getEffectiveSwatch(bot?.color || '#fc2c3e', store.settings.accent));
   const isThinking = $derived(bot !== null && store.thinkingBotId === bot.id);
   const isOnboarding = $derived(bot !== null && store.onboardingBotId === bot.id);
@@ -414,17 +413,15 @@
             <span class="viewer-hdr-count">{store.viewerTabs.length || store.artifacts.length}</span>
           {/if}
         </button>
-        {#if isChief}
-          <button
-            class="new-thread-pill"
-            onclick={() => store.openCreateThread()}
-            title="Start a new multi-bot thread"
-          >
-            <Hash size={13} strokeWidth={2.2} />
-            <span>New Thread</span>
-            <Plus size={13} />
-          </button>
-        {/if}
+        <button
+          class="new-thread-pill"
+          onclick={() => store.openCreateThread()}
+          title="Start a new multi-bot chat"
+        >
+          <Hash size={13} strokeWidth={2.2} />
+          <span>New Chat</span>
+          <Plus size={13} />
+        </button>
         <div class="private-anchor">
           <button
             class="private-pill"
@@ -552,7 +549,6 @@
               message={msg}
               botColor={bot.color}
               replySource={findReplySource(msg.reply_to_id)}
-              isChiefOfStaff={isChief}
             />
           </div>
         {/each}
@@ -609,15 +605,11 @@
           <Sparkles size={24} />
         </div>
         <h3>No active Bot</h3>
-        <p>Create a custom AI Bot or start from a ready-made template to begin chatting.</p>
+        <p>Create a custom AI Bot to start chatting or running autonomous jobs.</p>
         <div class="empty-actions">
           <button class="empty-btn primary" onclick={() => (store.createBotOpen = true)}>
             <Plus size={15} />
             <span>Create a Bot</span>
-          </button>
-          <button class="empty-btn" onclick={() => (store.teamBotsOpen = true)}>
-            <Users size={15} />
-            <span>Browse Templates</span>
           </button>
         </div>
       </div>

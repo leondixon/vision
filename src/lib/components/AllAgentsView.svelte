@@ -5,8 +5,12 @@
     Bot as BotIcon,
     CheckCircle2,
     Circle,
+    Database,
+    FileCode2,
     Plus,
-    Settings
+    Repeat,
+    Settings,
+    Webhook
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import TypingDots from './TypingDots.svelte';
@@ -17,9 +21,28 @@
 
   let expandedTaskIds = $state<Record<string, boolean>>({});
 
-  const activeTopThreads = $derived(
-    store.threads.filter((t) => !t.parent_thread_id && t.status !== 'archived')
-  );
+  $effect(() => {
+    if (store.bots.length > 0) {
+      void store.loadAllBotTriggers();
+    }
+  });
+
+  function shortenCodeDir(p?: string | null): string {
+    if (!p) return '';
+    return p.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~');
+  }
+
+  function getTriggerSummary(botId: string) {
+    const all = store.botTriggersByBot[botId] ?? [];
+    const active = all.filter((t) => t.enabled);
+    return {
+      total: all.length,
+      activeCount: active.length,
+      loops: active.filter((t) => t.kind === 'loop').length,
+      webhooks: active.filter((t) => t.kind === 'webhook').length,
+      queries: active.filter((t) => t.kind === 'query').length
+    };
+  }
 
   const visibleBots = $derived.by(() => {
     const filterId = store.allAgentsFilterBotId;
@@ -30,12 +53,7 @@
   });
 
   function isBotWorkingHere(botId: string): boolean {
-    if (store.allAgentsThreadFilter === 'all') {
-      return store.isBotWorking(botId);
-    }
-    return store
-      .getThreadWorkingBots(store.allAgentsThreadFilter)
-      .some((wb) => wb.bot_id === botId);
+    return store.isBotWorking(botId);
   }
 
   const threadById = $derived(new Map(store.threads.map((t) => [t.id, t])));
@@ -136,39 +154,18 @@
   <header class="aa-hdr">
     <div class="aa-hdr-left">
       <span class="hash-badge"><BotIcon size={14} /></span>
-      <h1 class="hdr-title">All Agents</h1>
-      <span class="hdr-sub">Live status & tasks across all threads</span>
+      <h1 class="hdr-title">Autonomous Bots</h1>
+      <span class="hdr-sub">Job loops, webhooks, queries &amp; persistent code workspaces</span>
     </div>
 
     <div class="aa-hdr-right">
-      <div class="filter-pills">
-        <button
-          type="button"
-          class="ap-filter-pill"
-          class:active={store.allAgentsThreadFilter === 'all'}
-          onclick={() => (store.allAgentsThreadFilter = 'all')}
-        >
-          All threads
-        </button>
-        {#each activeTopThreads.slice(0, 5) as th (th.id)}
-          <button
-            type="button"
-            class="ap-filter-pill"
-            class:active={store.allAgentsThreadFilter === th.id}
-            onclick={() => (store.allAgentsThreadFilter = th.id)}
-          >
-            #{th.slug}
-          </button>
-        {/each}
-      </div>
-
       <button
         type="button"
         class="new-agent-btn"
         onclick={() => (store.createBotOpen = true)}
       >
         <Plus size={13} />
-        <span>New Agent</span>
+        <span>New Bot</span>
       </button>
     </div>
   </header>
@@ -221,6 +218,7 @@
         {@const botTasks = cardData?.tasks ?? []}
         {@const statusKind = cardData?.status ?? 'idle'}
         {@const badge = formatModelBadge(bot, store.settings, store.providerModels)}
+        {@const trigSummary = getTriggerSummary(bot.id)}
         <div class="agent-global-card">
           <div class="agc-head">
             <button
@@ -244,8 +242,13 @@
                   </span>
                 </div>
                 <div class="agc-role">
-                  {bot.role === 'chief_of_staff' ? 'Orchestrator' : 'Specialist'}{#if badge}{' · '}{badge.label}{/if}
+                  Specialist{#if badge}{' · '}{badge.label}{/if}
                 </div>
+                {#if bot.code_dir}
+                  <div class="agc-code-hint" title={bot.code_dir}>
+                    {shortenCodeDir(bot.code_dir)}
+                  </div>
+                {/if}
               </div>
             </button>
 
@@ -321,14 +324,6 @@
                           <span>Open #{task.thread_slug}</span>
                           <ArrowRight size={11} />
                         </button>
-                        <button
-                          type="button"
-                          class="td-link"
-                          onclick={() => store.openAgentsChat(task.thread_id, bot.id)}
-                        >
-                          <span>Agents Chat</span>
-                          <ArrowRight size={11} />
-                        </button>
                       </div>
                     {/if}
                   </div>
@@ -339,6 +334,54 @@
             {#if botTasks.length === 0}
               <div class="tp-empty">No recent tasks in this filter.</div>
             {/if}
+          </div>
+
+          <div class="agc-jobs-bar">
+            <div class="agc-jobs-pills">
+              {#if trigSummary.activeCount > 0}
+                {#if trigSummary.loops > 0}
+                  <span class="job-pill is-loop" title="Active recurring loops">
+                    <Repeat size={10.5} />
+                    <span>{trigSummary.loops} {trigSummary.loops === 1 ? 'Loop' : 'Loops'}</span>
+                  </span>
+                {/if}
+                {#if trigSummary.webhooks > 0}
+                  <span class="job-pill is-webhook" title="Active inbound webhooks">
+                    <Webhook size={10.5} />
+                    <span>{trigSummary.webhooks} {trigSummary.webhooks === 1 ? 'Webhook' : 'Webhooks'}</span>
+                  </span>
+                {/if}
+                {#if trigSummary.queries > 0}
+                  <span class="job-pill is-query" title="Active live queries">
+                    <Database size={10.5} />
+                    <span>{trigSummary.queries} {trigSummary.queries === 1 ? 'Query' : 'Queries'}</span>
+                  </span>
+                {/if}
+              {:else}
+                <span class="agc-jobs-muted">
+                  {trigSummary.total > 0 ? `${trigSummary.total} paused` : 'No active jobs'}
+                </span>
+              {/if}
+            </div>
+            <div class="agc-jobs-actions">
+              <button
+                type="button"
+                class="configure-jobs-btn"
+                onclick={() => store.openBotSettingsFrom(bot.id, 'all_agents', 'code')}
+                title="Open persistent bot code workspace"
+              >
+                <FileCode2 size={11} />
+                <span>Code</span>
+              </button>
+              <button
+                type="button"
+                class="configure-jobs-btn"
+                onclick={() => store.openBotSettingsFrom(bot.id, 'all_agents', 'triggers')}
+              >
+                <Repeat size={11} />
+                <span>Configure Jobs</span>
+              </button>
+            </div>
           </div>
         </div>
       {/each}
@@ -399,13 +442,6 @@
   .hdr-sub {
     font-size: 12.5px;
     color: var(--text-secondary);
-  }
-
-  .filter-pills {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
   }
 
   .aa-empty-state {
@@ -734,6 +770,94 @@
     font-size: 12.5px;
     color: var(--text-muted);
     padding: 6px 2px;
+  }
+
+  .agc-jobs-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 9px;
+    margin-top: auto;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .agc-jobs-pills {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .job-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 19px;
+    padding: 0 6px;
+    border-radius: 5px;
+    font-size: 10.5px;
+    font-weight: 550;
+  }
+
+  .job-pill.is-loop {
+    background: rgba(94, 106, 210, 0.14);
+    color: #a5aeff;
+  }
+
+  .job-pill.is-webhook {
+    background: rgba(16, 185, 129, 0.14);
+    color: #34d399;
+  }
+
+  .job-pill.is-query {
+    background: rgba(245, 158, 11, 0.14);
+    color: #fbbf24;
+  }
+
+  .agc-jobs-muted {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .agc-code-hint {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    margin-top: 1px;
+  }
+
+  .agc-jobs-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .configure-jobs-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .configure-jobs-btn:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
   }
 
   :global(:root[data-theme="light"]) .hash-badge,

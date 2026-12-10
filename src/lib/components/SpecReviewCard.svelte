@@ -126,12 +126,6 @@
       ></span>
       <span class="spec-title">{isApproved ? 'Spec Approved' : 'Spec Review'}</span>
 
-      {#if workflow?.recommended_team_name}
-        <span class="spec-meta">· {workflow.recommended_team_name}</span>
-      {:else if workflow?.recommended_bot_names && workflow.recommended_bot_names.length > 0}
-        <span class="spec-meta">· {workflow.recommended_bot_names.join(', ')}</span>
-      {/if}
-
       {#if settledDecisionCount > 0}
         <span class="spec-meta">
           · {settledDecisionCount} {settledDecisionCount === 1 ? 'decision' : 'decisions'} settled

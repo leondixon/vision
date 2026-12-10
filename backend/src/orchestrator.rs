@@ -1,4 +1,4 @@
-use crate::models::{Bot, Team, Thread, ThreadDecision, ThreadMessage, WorkflowTask};
+use crate::models::{Bot, ContextRef, Team, Thread, ThreadDecision, ThreadMessage, WorkflowTask};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 
@@ -174,6 +174,8 @@ pub struct GoalAssessment {
     pub grill_questions: Vec<ExtractedDecision>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tasks: Vec<GoalTaskDraft>,
+    #[serde(default)]
+    pub swarm_suggestion: Option<crate::models::SwarmSuggestion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -705,69 +707,6 @@ fn trailing_ascii_ci_prefix_len(s: &str, needle: &[u8]) -> usize {
     0
 }
 
-pub fn build_chief_of_staff_context(bots: &[Bot], threads: &[Thread]) -> String {
-    let mut lines = Vec::new();
-    lines.push(
-        "You are the user's Chief of Staff. Your job is to orientate incoming work, break down initiatives, \
-         and spin up focused Slack-like multi-bot threads with the right specialists."
-            .to_string(),
-    );
-
-    if !bots.is_empty() {
-        lines.push("Available workspace personas:".to_string());
-        for b in bots {
-            let provider = b.provider.as_deref().unwrap_or("default");
-            let model = b.model.as_deref().unwrap_or("default");
-            lines.push(format!(
-                "- {} (id: `{}`, role: {}, provider: {}, model: {}): {}",
-                b.name,
-                b.id,
-                b.role,
-                provider,
-                model,
-                if b.description.trim().is_empty() {
-                    "General specialist"
-                } else {
-                    b.description.trim()
-                }
-            ));
-        }
-    }
-
-    if !threads.is_empty() {
-        lines.push("Active threads:".to_string());
-        for t in threads.iter().filter(|t| t.status == "active").take(10) {
-            let names: Vec<&str> = t.participants.iter().map(|p| p.name.as_str()).collect();
-            lines.push(format!(
-                "- #{} ({}) — {} [participants: {}]",
-                t.slug,
-                t.title,
-                t.topic,
-                names.join(", ")
-            ));
-        }
-    }
-
-    lines.push(
-        "When the user brings a concrete task, project, bug, launch, research initiative, or multi-step workflow, \
-         briefly orientate the work and append a fenced JSON block tagged `thread-plan` so the workspace automatically \
-         creates a focused thread:\n\
-         ```thread-plan\n\
-         {\n  \
-           \"title\": \"Short Title\",\n  \
-           \"slug\": \"short-slug\",\n  \
-           \"topic\": \"One-line objective for the thread\",\n  \
-           \"participants\": [\"Tech Lead\", \"Builder\", \"QA Reviewer\"],\n  \
-           \"kickoff\": \"Opening brief tagging the specialists with @Tech Lead, @Builder, @QA Reviewer, or @Researcher and their first actions.\"\n\
-         }\n\
-         ```\n\
-         Only omit the `thread-plan` block for casual greetings or simple quick questions."
-            .to_string(),
-    );
-
-    lines.join("\n\n")
-}
-
 fn normalize_difficulty(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "simple" | "easy" | "trivial" | "low" => "simple".to_string(),
@@ -885,6 +824,38 @@ pub fn parse_goal_assessment(raw: &str) -> (String, Option<GoalAssessment>) {
         .filter(|s| !s.is_empty())
         .collect();
     parsed.tasks = clean_goal_task_drafts(parsed.tasks);
+    parsed.swarm_suggestion = parsed.swarm_suggestion.take().and_then(|mut s| {
+        if !s.recommended {
+            return None;
+        }
+        s.reason = strip_markdown_inline(s.reason.trim());
+        s.tracks = s
+            .tracks
+            .into_iter()
+            .filter_map(|mut t| {
+                t.title = strip_markdown_inline(t.title.trim());
+                if t.title.is_empty() {
+                    return None;
+                }
+                t.title = truncate_chars(&t.title, 120);
+                t.scope = t
+                    .scope
+                    .map(|sc| sc.trim().to_string())
+                    .filter(|sc| !sc.is_empty());
+                t.model_tier = t
+                    .model_tier
+                    .map(|mt| mt.trim().to_ascii_lowercase())
+                    .filter(|mt| !mt.is_empty());
+                Some(t)
+            })
+            .collect();
+        if s.tracks.len() < 2 {
+            return None;
+        }
+        s.dismissed = false;
+        s.accepted = false;
+        Some(s)
+    });
     if parsed.goal.is_empty() {
         return (raw.trim().to_string(), None);
     }
@@ -961,14 +932,6 @@ fn resolve_task_owner(owner_hint: Option<&str>, bots: &[Bot]) -> (Option<String>
     (None, Some(raw.to_string()))
 }
 
-fn find_chief_of_staff(bots: &[Bot]) -> Option<&Bot> {
-    bots.iter().find(|b| {
-        b.id == "bot-chief-of-staff"
-            || b.role == "chief_of_staff"
-            || b.name.to_ascii_lowercase().contains("chief")
-    })
-}
-
 fn next_workflow_task_id(existing: &[WorkflowTask]) -> String {
     let mut n = existing.len() + 1;
     loop {
@@ -1027,7 +990,6 @@ pub fn build_workflow_tasks_from_assessment(
         }
     });
 
-    let chief = find_chief_of_staff(bots);
     let tech_lead = match_tech_lead(bots);
     let builder = match_builder(bots);
     let qa = match_qa_reviewer(bots);
@@ -1045,11 +1007,11 @@ pub fn build_workflow_tasks_from_assessment(
         vec![
             (
                 "Clarify key decisions & lock spec".to_string(),
-                owner_tuple(chief, tech_lead, "Chief of Staff"),
+                owner_tuple(tech_lead, builder, "Tech Lead"),
             ),
             (
                 "Plan architecture & implementation steps".to_string(),
-                owner_tuple(tech_lead, chief, "Tech Lead"),
+                owner_tuple(tech_lead, builder, "Tech Lead"),
             ),
             (
                 format!("Implement {short_goal}"),
@@ -1064,7 +1026,7 @@ pub fn build_workflow_tasks_from_assessment(
         vec![
             (
                 format!("Plan approach for {short_goal}"),
-                owner_tuple(tech_lead, chief, "Tech Lead"),
+                owner_tuple(tech_lead, builder, "Tech Lead"),
             ),
             (
                 format!("Implement {short_goal}"),
@@ -2261,19 +2223,98 @@ pub fn should_promote_subchat_outcome(
     false
 }
 
-/// Strips ```goal-assessment, ```spec-draft, and ```task-updates blocks so raw workflow JSON/fences never leak.
+/// Strips ```goal-assessment, ```spec-draft, ```task-updates, and ```linear-action blocks so raw JSON/fences never leak.
 pub fn strip_workflow_blocks(raw: &str) -> String {
     let (s1, _) = parse_goal_assessment(raw);
     let (s2, _) = parse_spec_draft(&s1);
     let (s3, _) = parse_task_updates(&s2);
-    s3
+    let (s4, _) = parse_linear_actions(&s3);
+    s4
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum LinearAgentAction {
+    Comment {
+        #[serde(default)]
+        issue_id: String,
+        body: String,
+        #[serde(default)]
+        parent_id: Option<String>,
+    },
+    CreateIssue {
+        #[serde(default)]
+        team_id: String,
+        title: String,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        priority: Option<i64>,
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        assignee_id: Option<String>,
+    },
+    UpdateIssue {
+        #[serde(default)]
+        issue_id: String,
+        #[serde(default)]
+        state_name: Option<String>,
+        #[serde(default)]
+        state_id: Option<String>,
+        #[serde(default)]
+        priority: Option<i64>,
+        #[serde(default)]
+        assignee_id: Option<String>,
+    },
+    AskTeam {
+        #[serde(default)]
+        issue_id: String,
+        question: String,
+        #[serde(default)]
+        mention_user_ids: Vec<String>,
+    },
+}
+
+/// Parses and strips one or more fenced ```linear-action JSON blocks from an agent's reply.
+/// Supports either a single JSON action object or a JSON array of action objects per block.
+/// Always strips the fence span so raw JSON never leaks into visible prose.
+pub fn parse_linear_actions(raw: &str) -> (String, Vec<LinearAgentAction>) {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawLinearActionPayload {
+        Single(LinearAgentAction),
+        List(Vec<LinearAgentAction>),
+    }
+
+    let mut current = raw.to_string();
+    let mut actions: Vec<LinearAgentAction> = Vec::new();
+    let mut guard = 0usize;
+
+    while guard < 12 {
+        let Some((start, end, body)) =
+            extract_fenced_block_ci(&current, b"```linear-action", false)
+        else {
+            break;
+        };
+        guard += 1;
+        if let Ok(parsed) = serde_json::from_str::<RawLinearActionPayload>(body) {
+            match parsed {
+                RawLinearActionPayload::Single(a) => actions.push(a),
+                RawLinearActionPayload::List(list) => actions.extend(list),
+            }
+        }
+        current = remove_span(&current, start, end);
+    }
+
+    (current.trim().to_string(), actions)
 }
 
 /// Builds stage-aware instructions for the Prompt -> Goal -> Grill -> Spec Review -> Implement flow.
 pub fn build_workflow_prompt_context(
     thread: &Thread,
-    teams: &[Team],
-    bots: &[Bot],
+    _teams: &[Team],
+    _bots: &[Bot],
     decisions: &[ThreadDecision],
 ) -> String {
     let stage = thread
@@ -2292,15 +2333,6 @@ pub fn build_workflow_prompt_context(
                     "- Goal: {}\n- Difficulty / Risk: {} / {}\n",
                     wf.goal, wf.difficulty, wf.risk
                 ));
-                if let Some(ref team_name) = wf.recommended_team_name {
-                    buf.push_str(&format!("- Recommended Team: {}\n", team_name));
-                }
-                if !wf.recommended_bot_names.is_empty() {
-                    buf.push_str(&format!(
-                        "- Recommended Agents: {}\n",
-                        wf.recommended_bot_names.join(", ")
-                    ));
-                }
             }
             let open: Vec<&ThreadDecision> =
                 decisions.iter().filter(|d| d.status != "resolved").collect();
@@ -2356,7 +2388,7 @@ pub fn build_workflow_prompt_context(
         }
         "implementing" | "done" => {
             if let Some(ref wf) = thread.workflow {
-                let mut buf = String::from("WORKFLOW STAGE: AUTONOMOUS IMPLEMENTATION\n");
+                let mut buf = String::from("WORKFLOW STAGE: DIRECT IMPLEMENTATION\n");
                 buf.push_str(&format!("- Approved Goal: {}\n", wf.goal));
                 if !wf.spec_markdown.trim().is_empty() {
                     buf.push_str(&format!("\nApproved Spec:\n{}\n", wf.spec_markdown.trim()));
@@ -2380,27 +2412,29 @@ pub fn build_workflow_prompt_context(
                 if !wf.tasks.is_empty() {
                     buf.push_str("\nCurrent Goal Tasks:\n");
                     for t in &wf.tasks {
-                        let owner = t.owner_bot_name.as_deref().unwrap_or("Unassigned");
-                        buf.push_str(&format!("- [{}] {} ({})\n", t.status, t.title, owner));
+                        buf.push_str(&format!("- [{}] {}\n", t.status, t.title));
                     }
                 }
                 buf.push_str(
-                    "\nExecute the plan with clear role hierarchy and verify all changes:\n\
-                     - For simple + low-risk tasks, `@Builder` (or the assigned specialist) can execute, verify, and commit free-form in one shot without waiting for `@Tech Lead`. For moderate/complex or medium/high-risk tasks when `@Tech Lead` and `@Builder` are in the thread: `@Tech Lead` investigates read-only, writes concrete step-by-step instructions naming exact files/symbols and verification commands, and hands off to `@Builder` (never tag `@Builder` alongside `@Tech Lead` before a plan exists). `@Builder` executes `@Tech Lead`'s plan, runs builds/tests, and hands back to `@Tech Lead` when done or stuck. `@Tech Lead` reviews `@Builder`'s work and either sends fixes back to `@Builder`, hands to `@QA Reviewer`, or hands to `@Chief of Staff` (or summarizes directly if Chief of Staff is absent) once complete.\n\
-                     - **Atomic Git Commits**: When working in a git repository, break changes into **very atomic commits** (one small, focused logical change per commit) so Guide can isolate important behavior changes in a file from mechanical or supporting edits. Keep core behavior/feature/fix/API/security edits in separate commits from supporting edits (refactors, renames, formatting/styling, imports/boilerplate, tests, docs), especially when both touch the same file. Use clear conventional-style subjects (`feat:`, `fix:`, `security:`, `perf:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`). `@Tech Lead` structures planned steps along atomic commit boundaries; `@Builder` stages and commits each verified logical unit cleanly (`git add <paths> && git commit -m \"...\"`) instead of leaving changes uncommitted or bundled in one commit. Never push to a remote unless explicitly asked.\n\
-                     - Non-overlapping research or QA tracks can be tagged in parallel when they do not depend on unbuilt edits.\n\
-                     - **Logical Task Breakdown & Progress (`task-updates`)**: When `@Tech Lead` produces an implementation plan and hands off to `@Builder` (or any bot begins multi-step implementation of defined work), break the work into **concrete logical implementation & verification steps** matching the actual atomic units being built (no fixed 3–6 limit) by appending a fenced ```task-updates JSON object (stripped from visible prose): `{\"replace\": true, \"tasks\": [{\"title\": \"Concrete logical step\", \"status\": \"done | in_progress | pending\", \"owner\": \"Tech Lead | Builder | QA Reviewer\"}]}` (mark completed planning/spec steps `\"done\"`, the active next step `\"in_progress\"`, and remaining steps `\"pending\"`). As each step starts or completes, `@Builder` and specialists should append lightweight ```task-updates JSON arrays like `[{\"title\": \"Concrete logical step\", \"status\": \"in_progress | done | needs_input | failed\", \"owner\": \"Builder\"}]`.\n\
-                     - When all work is verified and complete, present a short, user-facing final summary of ONLY what functionality was added, changed, or fixed in plain language without tagging more teammates—omit file paths, commit hashes, symbol names, diff stats, and test logs because Guide already covers file-level technicals. Only raise a `### Open Decisions` card if genuinely blocked on a user decision (prefix with `[Product]`, `[Technical]`, or `[Refines Goal: <section>]` / `[Refines Product: <section>]` / `[Refines Technical: <section>]` when refining a specific section).",
+                    "\nExecute the goal directly using the Linear ticket and attached repository context, and verify all changes end-to-end:\n\
+                     - Break the work into concrete, atomic `WorkflowTask`s matching the real implementation & verification units by appending a fenced ```task-updates JSON object (stripped from visible prose): `{\"replace\": true, \"tasks\": [{\"title\": \"Concrete logical step\", \"status\": \"in_progress | pending | done\"}]}`. Update task statuses as each unit starts or finishes.\n\
+                     - Execute directly in one cohesive flow: inspect the codebase, edit files, run builds/tests, and verify end-to-end.\n\
+                     - **Atomic Git Commits**: When working in a git repository, break changes into **very atomic commits** (one small, focused logical change per commit) so PR Guide can isolate behavior changes from mechanical/supporting edits. Keep core behavior/feature/fix/API/security edits separate from refactors, formatting/styling, tests, and docs. Use clear conventional subjects (`feat:`, `fix:`, `security:`, `perf:`, `refactor:`, `style:`, `test:`, `docs:`, `chore:`) and commit each verified logical unit cleanly (`git add <paths> && git commit -m \"...\"`). Never push to a remote unless explicitly asked.\n\
+                     - When all work is verified and complete, present a concise, user-facing **Proposed Solution** summary of ONLY what functionality was added, changed, or fixed in plain language (ready to post back to Linear)—omit raw file paths, commit hashes, symbol names, diff stats, and test logs because PR Guide covers file-level technicals. Only raise a `### Open Decisions` card if genuinely blocked on a user decision.",
                 );
                 sections.push(buf);
             }
         }
         _ => {
-            let mut buf = String::from(
-                "WORKFLOW STAGE: GOAL & RISK INTAKE\n\
+            let buf = String::from(
+                "WORKFLOW STAGE: AUTO-DECIDE GOAL & RISK INTAKE\n\
                  Before implementing any concrete feature, fix, or multi-step task:\n\
-                 1. Gather quick context first (read relevant files if projects are attached; do NOT edit code yet unless it is obviously simple & low risk).\n\
-                 2. Identify the clear Goal, judge difficulty (`simple` | `moderate` | `complex`) and risk of change (`low` | `medium` | `high`), and recommend the best existing Team or Agents.\n\
+                 1. Gather quick context first using the Linear ticket and attached repository files (do NOT edit code yet if there is meaningful ambiguity or risk).\n\
+                 2. Auto-decide how to proceed based on ambiguity, reversibility, and parallelizability:\n\
+                    - **Clear, low-risk, or easily reversible work** → set `\"needs_grill\": false`, `\"grill_questions\": []`, and execute directly without nagging the user.\n\
+                    - **Meaningful product ambiguity or hard-to-reverse technical choice** (schema, auth, API contract, destructive migration) → set `\"needs_grill\": true` with 2–4 crisp `grill_questions` (or use `ask_team` on Linear when a teammate owns the answer), and do NOT edit code yet.\n\
+                    - **Parallelizable work (2+ genuinely independent, non-overlapping tracks across disjoint files, modules, or tickets)** → include `\"swarm_suggestion\"` with `\"recommended\": true`, a 1-sentence `\"reason\"`, and 2+ concrete `\"tracks\"`. Omit `swarm_suggestion` (or set `\"recommended\": false`) for small or sequential tasks.\n\
+                    - **Explicit user overrides**: always respect `/grill` (force `needs_grill: true` with crisp questions) or `/swarm` (proceed directly with parallel execution tracks) when the user explicitly includes them in the prompt.\n\
                  3. Append ONE fenced JSON block tagged `goal-assessment`:\n\
                  ```goal-assessment\n\
                  {\n  \
@@ -2409,61 +2443,343 @@ pub fn build_workflow_prompt_context(
                    \"context_summary\": \"Key context gathered so far\",\n  \
                    \"difficulty\": \"simple | moderate | complex\",\n  \
                    \"risk\": \"low | medium | high\",\n  \
-                   \"needs_grill\": true,\n  \
-                   \"rationale\": \"Why this difficulty/risk and team recommendation fits\",\n  \
-                   \"recommended_team\": \"Exact Team Name or null\",\n  \
-                   \"recommended_agents\": [\"Builder\", \"QA Reviewer\"],\n  \
+                   \"needs_grill\": false,\n  \
+                   \"rationale\": \"Why this difficulty/risk assessment fits\",\n  \
                    \"tasks\": [\n    \
-                     {\"title\": \"Short high-level milestone\", \"owner\": \"Tech Lead\"}\n  \
+                     {\"title\": \"Concrete logical step\"}\n  \
                    ],\n  \
                    \"grill_questions\": [\n    \
                      {\"title\": \"Product or hard-to-reverse choice\", \"summary\": \"Options & trade-offs to decide before coding\", \"category\": \"product | technical\"}\n  \
-                   ]\n\
+                   ],\n  \
+                   \"swarm_suggestion\": {\n    \
+                     \"recommended\": false,\n    \
+                     \"reason\": \"1-sentence why parallelizing helps (only when recommended is true)\",\n    \
+                     \"tracks\": [\n      \
+                       {\"title\": \"Track name\", \"scope\": \"optional dir/files\", \"model_tier\": \"neon | hydrogen\"}\n    \
+                     ]\n  \
+                   }\n\
                  }\n\
                  ```\n\
-                 - Include as many or as few concise outcome-level `tasks` as the goal naturally requires (no fixed 3–6 limit — 1–2 for a tiny tweak, more for multi-part work) in execution order explaining how to achieve the goal, each with a short `\"title\"` and `\"owner\"` (e.g. `\"Chief of Staff\"`, `\"Tech Lead\"`, `\"Builder\"`, `\"QA Reviewer\"`, or another available agent).\n\
+                 - Include as many or as few concise outcome-level `tasks` as the goal naturally requires (1–2 for a tiny tweak, more for multi-part work) in execution order.\n\
                  - Tag each `grill_questions` item with `\"category\": \"product\"` (user-facing behavior, scope, UX) or `\"category\": \"technical\"` (architecture, APIs, persistence, performance). If a question refines only a specific section of an earlier layer, also include `\"refines_layer\": \"goal\" | \"product\" | \"technical\"`, `\"refines_section\": \"Short section name\"`, and `\"proposed_change\": \"Concise delta\"`.\n\
-                 - For simple + low-risk goals (including Quick Tasks): set `\"needs_grill\": false`, `\"grill_questions\": []`, and route directly to `@Builder` (or the best single specialist) to execute, verify, and commit free-form in one shot—reserve the `@Tech Lead` -> `@Builder` Plan-Execute relay for moderate/complex or medium/high-risk tasks.\n\
-                 - For moderate/complex or medium/high-risk tasks with meaningful product or hard-to-reverse technical choices: set `\"needs_grill\": true`, include 2-5 crisp `grill_questions`, and do NOT start implementing yet.\n\
                  - Only omit `goal-assessment` for casual chat or simple standalone Q&A.\n",
             );
-            if !teams.is_empty() {
-                buf.push_str("\nAvailable Teams:\n");
-                for t in teams {
-                    let members: Vec<String> = t
-                        .members
-                        .iter()
-                        .filter_map(|m| bots.iter().find(|b| b.id == m.bot_id).map(|b| b.name.clone()))
-                        .collect();
-                    let desc = if t.description.trim().is_empty() {
-                        String::new()
-                    } else {
-                        format!(" — {}", t.description.trim())
-                    };
-                    buf.push_str(&format!(
-                        "- {} (members: {}){}\n",
-                        t.name,
-                        members.join(", "),
-                        desc
-                    ));
-                }
-            }
-            if !bots.is_empty() {
-                buf.push_str("\nAvailable Agents:\n");
-                for b in bots {
-                    let desc = if b.description.trim().is_empty() {
-                        "Specialist"
-                    } else {
-                        b.description.trim()
-                    };
-                    buf.push_str(&format!("- {} ({}): {}\n", b.name, b.role, desc));
-                }
-            }
             sections.push(buf);
         }
     }
 
     sections.join("\n\n")
+}
+
+pub fn build_linear_ticket_kickoff_prompt(
+    detail: &crate::linear::LinearIssueDetail,
+    mode: &str,
+    model_tier: &str,
+    extra_instructions: Option<&str>,
+) -> String {
+    let issue = &detail.issue;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Linear Ticket: **{} — {}**\n",
+        issue.identifier, issue.title
+    ));
+    if !issue.url.trim().is_empty() {
+        out.push_str(&format!("URL: {}\n", issue.url.trim()));
+    }
+    let mut meta: Vec<String> = Vec::new();
+    if let Some(ref st) = issue.state {
+        meta.push(format!("Status: {}", st.name));
+    }
+    if !issue.priority_label.trim().is_empty() {
+        meta.push(format!("Priority: {}", issue.priority_label));
+    }
+    if let Some(ref proj) = issue.project_name {
+        meta.push(format!("Project: {proj}"));
+    }
+    if !issue.labels.is_empty() {
+        let lbls: Vec<&str> = issue.labels.iter().map(|l| l.name.as_str()).collect();
+        meta.push(format!("Labels: {}", lbls.join(", ")));
+    }
+    if !meta.is_empty() {
+        out.push_str(&format!("{}\n", meta.join(" · ")));
+    }
+
+    if !issue.description.trim().is_empty() {
+        out.push_str("\n### Ticket Specification\n");
+        out.push_str(issue.description.trim());
+        out.push('\n');
+    }
+
+    if !detail.comments.is_empty() {
+        out.push_str("\n### Recent Linear Comments\n");
+        for c in detail.comments.iter().rev().take(6).rev() {
+            let body = c.body.trim();
+            if !body.is_empty() {
+                out.push_str(&format!("- **{}**: {}\n", c.user_name, body));
+            }
+        }
+    }
+
+    if let Some(extra) = extra_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("\n### Additional Instructions\n{extra}\n"));
+    }
+
+    if mode.eq_ignore_ascii_case("grill") {
+        out.push_str(
+            "\n### Action\nAnalyze this Linear ticket against the repository, identify any ambiguous product or technical choices, and produce a `goal-assessment` with crisp grill questions before editing code.",
+        );
+    } else {
+        let tier_label = if model_tier.eq_ignore_ascii_case("hydrogen") {
+            "Hydrogen (easy/fast)"
+        } else {
+            "Neon (coding)"
+        };
+        out.push_str(&format!(
+            "\n### Action\nStart autonomous swarm execution ({tier_label}) for **{}**. Break the work into concrete logical tasks (`task-updates`), implement and verify every change with atomic commits in this worktree, and conclude with a concise Proposed Solution summary ready to post back to Linear.",
+            issue.identifier
+        ));
+    }
+
+    out
+}
+
+pub fn format_referenced_ticket_context(detail: &crate::linear::LinearIssueDetail) -> String {
+    let issue = &detail.issue;
+    let mut out = format!(
+        "### Referenced Linear Ticket ({})\n**{}**\n",
+        issue.identifier, issue.title
+    );
+    let mut meta: Vec<String> = Vec::new();
+    if let Some(ref st) = issue.state {
+        meta.push(format!("Status: {}", st.name));
+    }
+    if !issue.priority_label.trim().is_empty() {
+        meta.push(format!("Priority: {}", issue.priority_label));
+    }
+    if let Some(ref assignee) = issue.assignee_name {
+        meta.push(format!("Assignee: {assignee}"));
+    }
+    if let Some(ref proj) = issue.project_name {
+        meta.push(format!("Project: {proj}"));
+    }
+    if !issue.labels.is_empty() {
+        let lbls: Vec<&str> = issue.labels.iter().map(|l| l.name.as_str()).collect();
+        meta.push(format!("Labels: {}", lbls.join(", ")));
+    }
+    meta.push(format!("Issue ID: `{}`", issue.id));
+    if !issue.url.trim().is_empty() {
+        meta.push(format!("URL: {}", issue.url.trim()));
+    }
+    out.push_str(&format!("{}\n", meta.join(" · ")));
+
+    if !issue.description.trim().is_empty() {
+        out.push_str("\nDescription:\n");
+        out.push_str(&truncate_chars(&issue.description, 2000));
+        out.push('\n');
+    }
+
+    if !detail.comments.is_empty() {
+        out.push_str("\nRecent comments:\n");
+        for c in detail.comments.iter().rev().take(6).rev() {
+            let body = c.body.trim();
+            if !body.is_empty() {
+                out.push_str(&format!(
+                    "- **{}**: {}\n",
+                    c.user_name,
+                    truncate_chars(body, 320)
+                ));
+            }
+        }
+    }
+
+    out.trim_end().to_string()
+}
+
+pub fn format_referenced_chat_context(
+    thread: &Thread,
+    decisions: &[ThreadDecision],
+    messages: &[ThreadMessage],
+) -> String {
+    const MAX_TOTAL_CHARS: usize = 3000;
+    let mut out = format!("### Referenced Chat (#{} — {})\n", thread.slug, thread.title);
+
+    if let Some(ref wf) = thread.workflow {
+        if !wf.goal.trim().is_empty() {
+            out.push_str(&format!("Goal: {}\n", truncate_chars(&wf.goal, 280)));
+        }
+        if !wf.spec_markdown.trim().is_empty() {
+            out.push_str(&format!(
+                "Spec summary:\n{}\n",
+                truncate_chars(&wf.spec_markdown, 650)
+            ));
+        }
+    } else if !thread.topic.trim().is_empty() {
+        out.push_str(&format!("Topic: {}\n", truncate_chars(&thread.topic, 280)));
+    }
+
+    let settled: Vec<&ThreadDecision> = decisions
+        .iter()
+        .filter(|d| d.status == "resolved")
+        .take(6)
+        .collect();
+    if !settled.is_empty() {
+        out.push_str("Settled decisions:\n");
+        for d in settled {
+            let res = if d.resolution.trim().is_empty() {
+                "Resolved".to_string()
+            } else {
+                truncate_chars(&d.resolution, 200)
+            };
+            out.push_str(&format!("- {}: {}\n", truncate_chars(&d.title, 120), res));
+        }
+    }
+
+    let non_system: Vec<&ThreadMessage> = messages
+        .iter()
+        .filter(|m| m.sender_type != "system" && !m.content.trim().is_empty())
+        .collect();
+    let recent: Vec<&ThreadMessage> = non_system
+        .iter()
+        .rev()
+        .take(8)
+        .copied()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    if !recent.is_empty() {
+        out.push_str("Recent messages:\n");
+        for m in recent {
+            let cleaned = strip_workflow_blocks(&m.content);
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let line = format!("- **{}**: {}\n", m.sender_name, truncate_chars(trimmed, 360));
+            if out.chars().count() + line.chars().count() > MAX_TOTAL_CHARS {
+                let remaining = MAX_TOTAL_CHARS.saturating_sub(out.chars().count());
+                if remaining > 24 {
+                    out.push_str(&truncate_chars(&line, remaining));
+                    out.push('\n');
+                }
+                break;
+            }
+            out.push_str(&line);
+        }
+    }
+
+    truncate_chars(&out, MAX_TOTAL_CHARS)
+}
+
+pub fn format_referenced_person_context(cref: &ContextRef) -> String {
+    let mut out = format!("### Referenced Teammate (@{})\n", cref.label.trim());
+    if let Some(ref sub) = cref.subtitle {
+        if !sub.trim().is_empty() {
+            out.push_str(&format!("Details: {}\n", sub.trim()));
+        }
+    }
+    if let Some(ref url) = cref.url {
+        if !url.trim().is_empty() {
+            out.push_str(&format!(
+                "Linear profile URL (use this exact bare URL to natively @mention them in Linear comments): {}\n",
+                url.trim()
+            ));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn text_mentions_linear_or_ticket(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("linear") || lower.contains("ticket") {
+        return true;
+    }
+    for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-') {
+        let cleaned = token.trim_matches('-');
+        if crate::linear::looks_like_linear_identifier(cleaned) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn should_inject_linear_actions(thread: &Thread, history: &[ThreadMessage]) -> bool {
+    if thread.linear_issue_id.is_some() {
+        return true;
+    }
+    for msg in history.iter().rev().filter(|m| m.sender_type == "user").take(5) {
+        if let Some(refs) = msg
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("context_refs"))
+            .and_then(|v| v.as_array())
+        {
+            for r in refs {
+                let kind = r.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+                if kind == "ticket" || kind == "person" {
+                    return true;
+                }
+            }
+        }
+        if text_mentions_linear_or_ticket(&msg.content) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn build_linear_headless_actions_prompt(
+    thread: &Thread,
+    workspace: Option<&crate::linear::LinearWorkspaceSnapshot>,
+) -> String {
+    let mut lines: Vec<String> = vec![
+        "LINEAR HEADLESS ACTIONS:".to_string(),
+        "Linear is connected headlessly. When the user asks you to comment on, create, or update a Linear ticket, emit a fenced ```linear-action JSON block in your reply (the runtime executes it automatically and hides the raw JSON from chat).".to_string(),
+        "Supported schemas (emit one object or a JSON array of objects):".to_string(),
+        r#"- Comment: {"action": "comment", "issue_id": "<issue-uuid-or-id>", "body": "markdown text (use bare Linear profile URLs for @mentions)", "parent_id": null}"#.to_string(),
+        r#"- Create issue: {"action": "create_issue", "team_id": "<team-uuid>", "title": "...", "description": "...", "priority": 3, "project_id": null, "assignee_id": null}"#.to_string(),
+        r#"- Update issue: {"action": "update_issue", "issue_id": "<issue-uuid-or-id>", "state_name": "In Progress | In Review | Done", "priority": null, "assignee_id": null}"#.to_string(),
+        r#"- Ask team (posts a question to Linear and awaits their reply to auto-resume this chat): {"action": "ask_team", "issue_id": "<issue-uuid-or-id>", "question": "concise question for the team", "mention_user_ids": ["<user-uuid>"]}"#.to_string(),
+    ];
+
+    if let Some(ref lid) = thread.linear_issue_id {
+        let ident = thread
+            .linear_issue_identifier
+            .as_deref()
+            .unwrap_or("linked issue");
+        lines.push(format!("Currently linked issue for this chat: {ident} (issue_id: `{lid}`)."));
+    }
+
+    if let Some(ws) = workspace {
+        if !ws.teams.is_empty() {
+            let mut team_parts: Vec<String> = Vec::new();
+            for t in ws.teams.iter().take(8) {
+                let state_names: Vec<&str> = t.states.iter().map(|s| s.name.as_str()).collect();
+                team_parts.push(format!(
+                    "- {} (`{}`): states [{}]",
+                    t.key,
+                    t.id,
+                    state_names.join(", ")
+                ));
+            }
+            lines.push(format!("Available Linear teams:\n{}", team_parts.join("\n")));
+        }
+        if !ws.users.is_empty() {
+            let people: Vec<String> = ws
+                .users
+                .iter()
+                .take(15)
+                .map(|u| match u.url.as_deref() {
+                    Some(url) => format!("{} (`{}`, mention URL: {})", u.display_name, u.id, url),
+                    None => format!("{} (`{}`)", u.display_name, u.id),
+                })
+                .collect();
+            lines.push(format!("Linear teammates: {}", people.join("; ")));
+        }
+    }
+
+    lines.join("\n")
 }
 
 /// Builds a `SIDE THREAD CONTEXT` system prompt section so bots inside a side thread
@@ -3477,6 +3793,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 
 /// Extracts a crisp 1-line task summary (up to ~140 chars) from the sentence/line
 /// mentioning `@target_bot_name` (or fallback to the first substantive line).
+#[allow(dead_code)]
 pub fn extract_handoff_summary(content: &str, target_bot_name: &str) -> String {
     let clean_content = strip_acp_activity_markers(content);
     let content = clean_content.as_str();
@@ -3617,7 +3934,7 @@ fn find_persona_bot<'a>(
 ) -> Option<&'a Bot> {
     bots.iter()
         .find(|b| primary(b))
-        .or_else(|| bots.iter().find(|b| b.role != "chief_of_staff" && secondary(b)))
+        .or_else(|| bots.iter().find(|b| secondary(b)))
 }
 
 fn match_tech_lead(bots: &[Bot]) -> Option<&Bot> {
@@ -3704,14 +4021,6 @@ fn resolve_alias(alias_lower: &str, bots: &[Bot]) -> Option<String> {
         "builder" | "engineer" | "dev" | "coder" => match_builder(bots).map(|b| b.id.clone()),
         "qa" | "reviewer" | "tester" => match_qa_reviewer(bots).map(|b| b.id.clone()),
         "researcher" | "research" | "scout" => match_researcher(bots).map(|b| b.id.clone()),
-        "chief" | "cos" | "chief-of-staff" => bots
-            .iter()
-            .find(|b| {
-                b.id == "bot-chief-of-staff"
-                    || b.role == "chief_of_staff"
-                    || b.name.to_lowercase().contains("chief")
-            })
-            .map(|b| b.id.clone()),
         "claude" | "claude-code" | "claudecode" => bots
             .iter()
             .find(|b| {
@@ -3903,6 +4212,7 @@ fn is_word_boundary(s: &str, byte_idx: usize) -> bool {
 }
 
 /// Selects which bots should respond in a thread turn.
+#[allow(dead_code)]
 pub fn select_thread_responders(
     thread: &Thread,
     all_bots: &[Bot],
@@ -3955,19 +4265,9 @@ pub fn select_thread_responders(
         return out;
     }
 
-    // No explicit mention: prefer lead participant (e.g. Chief of Staff), else first participant
+    // No explicit mention: prefer lead participant, else first participant
     if let Some(lead) = thread.participants.iter().find(|p| p.is_lead) {
         if let Some(b) = find_bot(&lead.bot_id) {
-            out.push(b);
-            return out;
-        }
-    }
-    if let Some(cos) = thread
-        .participants
-        .iter()
-        .find(|p| p.role == "chief_of_staff")
-    {
-        if let Some(b) = find_bot(&cos.bot_id) {
             out.push(b);
             return out;
         }
@@ -4010,17 +4310,11 @@ mod tests {
             provider: None,
             model: model.map(|s| s.to_string()),
             working_dir: None,
+            code_dir: None,
             antigravity_model: None,
             computer_target: "local".into(),
         };
         vec![
-            make(
-                "bot-chief-of-staff",
-                "Chief of Staff",
-                "chief_of_staff",
-                Some("claude-opus-4-6"),
-                "Orientates incoming work and spins up focused threads.",
-            ),
             make(
                 "bot-tech-lead",
                 "Tech Lead",
@@ -4068,7 +4362,7 @@ mod tests {
     fn test_extract_mentions_and_aliases() {
         let bots = sample_bots();
         let (ids, all) = extract_mentions(
-            "Hey @Tech Lead and @dev, also loop in @qa, @scout, and @cos please.",
+            "Hey @Tech Lead and @dev, also loop in @qa and @scout please.",
             &bots,
         );
         assert!(!all);
@@ -4078,8 +4372,7 @@ mod tests {
                 "bot-tech-lead",
                 "bot-builder",
                 "bot-qa-reviewer",
-                "bot-researcher",
-                "bot-chief-of-staff"
+                "bot-researcher"
             ]
         );
 
@@ -4146,6 +4439,7 @@ mod tests {
             provider: None,
             model: None,
             working_dir: None,
+            code_dir: None,
             antigravity_model: None,
             computer_target: "local".into(),
         });
@@ -4697,13 +4991,14 @@ CREATE TABLE roles (id TEXT PRIMARY KEY);
             recommended_agents: vec![],
             grill_questions: vec![],
             tasks: vec![],
+            swarm_suggestion: None,
         };
         let complex_tasks = build_workflow_tasks_from_assessment(&complex, &bots);
         assert_eq!(complex_tasks.len(), 4);
         assert_eq!(complex_tasks[0].title, "Clarify key decisions & lock spec");
         assert_eq!(
             complex_tasks[0].owner_bot_id.as_deref(),
-            Some("bot-chief-of-staff")
+            Some("bot-tech-lead")
         );
         assert_eq!(
             complex_tasks[1].title,
@@ -4736,6 +5031,7 @@ CREATE TABLE roles (id TEXT PRIMARY KEY);
             recommended_agents: vec![],
             grill_questions: vec![],
             tasks: vec![],
+            swarm_suggestion: None,
         };
         let simple_tasks = build_workflow_tasks_from_assessment(&simple, &bots);
         assert_eq!(simple_tasks.len(), 3);
@@ -4816,8 +5112,8 @@ Handing off to @Builder."#;
                 id: "task-1".into(),
                 title: "Clarify key decisions & lock spec".into(),
                 status: "pending".into(),
-                owner_bot_id: Some("bot-chief-of-staff".into()),
-                owner_bot_name: Some("Chief of Staff".into()),
+                owner_bot_id: Some("bot-tech-lead".into()),
+                owner_bot_name: Some("Tech Lead".into()),
             },
             WorkflowTask {
                 id: "task-2".into(),
@@ -4902,6 +5198,7 @@ Handing off to @Builder."#;
             recommended_agents: vec![],
             grill_questions: vec![],
             tasks: ten_titles,
+            swarm_suggestion: None,
         };
         let mut wf_tasks = build_workflow_tasks_from_assessment(&assessment, &bots);
         assert_eq!(wf_tasks.len(), 10);
@@ -4938,7 +5235,7 @@ Handing off to @Builder."#;
 {
   "replace": true,
   "tasks": [
-    {"title": "Clarify key decisions & lock spec", "status": "pending", "owner": "Chief of Staff"},
+    {"title": "Clarify key decisions & lock spec", "status": "pending", "owner": "Tech Lead"},
     {"title": "Add TaskUpdatePayload schema", "status": "in_progress", "owner": "Builder"},
     {"title": "Wire plan expansion in runs.rs", "status": "pending", "owner": "Builder"},
     {"title": "Add unit and integration tests", "status": "pending", "owner": "QA Reviewer"}
@@ -4960,8 +5257,8 @@ Handing off to @Builder."#;
                 id: "task-1".into(),
                 title: "Clarify key decisions & lock spec".into(),
                 status: "done".into(),
-                owner_bot_id: Some("bot-chief-of-staff".into()),
-                owner_bot_name: Some("Chief of Staff".into()),
+                owner_bot_id: Some("bot-tech-lead".into()),
+                owner_bot_name: Some("Tech Lead".into()),
             },
             WorkflowTask {
                 id: "task-2".into(),
@@ -5064,5 +5361,316 @@ Handing off to @Builder."#;
             "Before we lock this in, would you prefer JWT or session cookies?"
         )
         .is_none());
+    }
+
+    #[test]
+    fn test_parse_linear_actions_and_strip_workflow_blocks() {
+        let raw = r#"I'll update the ticket and post a summary for you.
+
+```linear-action
+{"action": "comment", "issue_id": "iss-1", "body": "Ready for review https://linear.app/acme/profiles/maya", "parent_id": null}
+```
+
+```linear-action
+[
+  {"action": "update_issue", "issue_id": "iss-1", "state_name": "In Review", "priority": 2, "assignee_id": null},
+  {"action": "create_issue", "team_id": "team-1", "title": "Follow-up metrics", "description": "Add telemetry", "priority": 3},
+  {"action": "ask_team", "issue_id": "ENG-42", "question": "Should we rotate refresh tokens on each use?", "mention_user_ids": ["u2"]}
+]
+```
+
+All set!"#;
+
+        let (prose, actions) = parse_linear_actions(raw);
+        assert!(!prose.contains("linear-action"));
+        assert!(!prose.contains("iss-1"));
+        assert!(prose.contains("I'll update the ticket"));
+        assert!(prose.contains("All set!"));
+        assert_eq!(actions.len(), 4);
+        assert!(matches!(
+            &actions[0],
+            LinearAgentAction::Comment { issue_id, body, parent_id: None }
+            if issue_id == "iss-1" && body.contains("profiles/maya")
+        ));
+        assert!(matches!(
+            &actions[1],
+            LinearAgentAction::UpdateIssue { issue_id, state_name: Some(st), priority: Some(2), .. }
+            if issue_id == "iss-1" && st == "In Review"
+        ));
+        assert!(matches!(
+            &actions[2],
+            LinearAgentAction::CreateIssue { team_id, title, priority: Some(3), .. }
+            if team_id == "team-1" && title == "Follow-up metrics"
+        ));
+        assert!(matches!(
+            &actions[3],
+            LinearAgentAction::AskTeam { issue_id, question, mention_user_ids }
+            if issue_id == "ENG-42"
+                && question.contains("refresh tokens")
+                && mention_user_ids == &vec!["u2".to_string()]
+        ));
+
+        // strip_workflow_blocks must also strip linear-action blocks (even malformed ones)
+        let bad = "Visible text\n```linear-action\n{not valid json\n```\nFooter";
+        let stripped = strip_workflow_blocks(bad);
+        assert!(!stripped.contains("not valid json"));
+        assert!(stripped.contains("Visible text"));
+        assert!(stripped.contains("Footer"));
+    }
+
+    #[test]
+    fn test_context_ref_formatting_and_linear_injection_trigger() {
+        let now = "2026-12-09T12:00:00Z".to_string();
+        let ref_thread = Thread {
+            id: "thr-ref".into(),
+            title: "Auth Refactor".into(),
+            slug: "auth-refactor".into(),
+            topic: "Move to PKCE OAuth".into(),
+            status: "active".into(),
+            created_by_bot_id: None,
+            origin_message_id: None,
+            pinned: false,
+            unread_count: 0,
+            last_message_preview: String::new(),
+            last_message_at: now.clone(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            participants: vec![],
+            projects: vec![],
+            parent_thread_id: None,
+            parent_message_id: None,
+            side_thread_count: 0,
+            message_count: 10,
+            decision_id: None,
+            decision_count: 1,
+            open_decision_count: 0,
+            execution_mode: "orchestrated".into(),
+            acp_working_dir: None,
+            workflow: None,
+            worktree_branch: None,
+            worktree_base_repo: None,
+            linear_issue_id: None,
+            linear_issue_identifier: None,
+            linear_issue_url: None,
+            linear_team_id: None,
+            linear_project_id: None,
+        };
+        let decisions = vec![ThreadDecision {
+            id: "d1".into(),
+            thread_id: "thr-ref".into(),
+            side_thread_id: None,
+            source_message_id: None,
+            title: "Token storage".into(),
+            summary: String::new(),
+            status: "resolved".into(),
+            resolution: "Use HttpOnly cookies".into(),
+            sub_thread_id: None,
+            category: "architecture".into(),
+            refines_layer: None,
+            refines_section: None,
+            proposed_change: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            resolved_at: Some(now.clone()),
+            message_count: 0,
+        }];
+        let mut msgs = Vec::new();
+        for i in 1..=12 {
+            msgs.push(ThreadMessage {
+                id: format!("m-{i}"),
+                thread_id: "thr-ref".into(),
+                sender_type: if i % 2 == 0 { "bot" } else { "user" }.into(),
+                sender_bot_id: None,
+                sender_name: format!("Speaker {i}"),
+                sender_shape: None,
+                sender_color: None,
+                sender_provider: None,
+                content: format!("Message number {i} details"),
+                reply_to_id: None,
+                mentions: vec![],
+                attachments: vec![],
+                reactions: vec![],
+                metadata: None,
+                request_id: String::new(),
+                created_at: now.clone(),
+                side_thread_id: None,
+                side_thread_reply_count: 0,
+                decision_count: 0,
+                open_decision_count: 0,
+                artifacts: vec![],
+            });
+        }
+
+        let chat_md = format_referenced_chat_context(&ref_thread, &decisions, &msgs);
+        assert!(chat_md.contains("### Referenced Chat (#auth-refactor — Auth Refactor)"));
+        assert!(chat_md.contains("Use HttpOnly cookies"));
+        // Only last 8 messages included (5..=12), not message 1..=4
+        assert!(!chat_md.contains("Message number 1 details"));
+        assert!(chat_md.contains("Message number 5 details"));
+        assert!(chat_md.contains("Message number 12 details"));
+        assert!(chat_md.chars().count() <= 3000);
+
+        let person_md = format_referenced_person_context(&ContextRef {
+            kind: "person".into(),
+            id: "u2".into(),
+            label: "Maya".into(),
+            subtitle: Some("maya@acme.dev".into()),
+            url: Some("https://linear.app/acme/profiles/maya".into()),
+        });
+        assert!(person_md.contains("https://linear.app/acme/profiles/maya"));
+
+        // should_inject_linear_actions checks
+        assert!(!should_inject_linear_actions(&ref_thread, &[]));
+        let msg_with_id = ThreadMessage {
+            content: "Can you fix ENG-42?".into(),
+            sender_type: "user".into(),
+            ..msgs[0].clone()
+        };
+        assert!(should_inject_linear_actions(&ref_thread, &[msg_with_id]));
+    }
+
+    #[test]
+    fn test_workflow_prompt_context_omits_team_assignment_ceremony() {
+        use crate::models::ThreadWorkflow;
+        let now = "2026-12-09T12:00:00Z".to_string();
+        let make_thread = |wf: Option<ThreadWorkflow>| Thread {
+            id: "thr-wf".into(),
+            title: "Ship OAuth".into(),
+            slug: "ship-oauth".into(),
+            topic: String::new(),
+            status: "active".into(),
+            created_by_bot_id: None,
+            origin_message_id: None,
+            pinned: false,
+            unread_count: 0,
+            last_message_preview: String::new(),
+            last_message_at: now.clone(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            participants: vec![],
+            projects: vec![],
+            parent_thread_id: None,
+            parent_message_id: None,
+            side_thread_count: 0,
+            message_count: 0,
+            decision_id: None,
+            decision_count: 0,
+            open_decision_count: 0,
+            execution_mode: "orchestrated".into(),
+            acp_working_dir: None,
+            workflow: wf,
+            worktree_branch: None,
+            worktree_base_repo: None,
+            linear_issue_id: None,
+            linear_issue_identifier: None,
+            linear_issue_url: None,
+            linear_team_id: None,
+            linear_project_id: None,
+        };
+
+        let intake = build_workflow_prompt_context(&make_thread(None), &[], &[], &[]);
+        assert!(!intake.contains("Available Teams"));
+        assert!(!intake.contains("Available Agents"));
+        assert!(!intake.contains("recommended_team"));
+        assert!(!intake.contains("recommended_agents"));
+
+        let grilling = build_workflow_prompt_context(
+            &make_thread(Some(ThreadWorkflow {
+                stage: "grilling".into(),
+                goal: "Ship OAuth".into(),
+                recommended_team_name: Some("Legacy Team".into()),
+                recommended_bot_names: vec!["Builder".into()],
+                ..Default::default()
+            })),
+            &[],
+            &[],
+            &[],
+        );
+        assert!(!grilling.contains("Recommended Team"));
+        assert!(!grilling.contains("Recommended Agents"));
+
+        let impl_ctx = build_workflow_prompt_context(
+            &make_thread(Some(ThreadWorkflow {
+                stage: "implementing".into(),
+                goal: "Ship OAuth".into(),
+                ..Default::default()
+            })),
+            &[],
+            &[],
+            &[],
+        );
+        assert!(impl_ctx.contains("DIRECT IMPLEMENTATION"));
+        assert!(!impl_ctx.contains("QA Reviewer"));
+        assert!(intake.contains("swarm_suggestion"));
+        assert!(intake.contains("/grill"));
+        assert!(intake.contains("/swarm"));
+    }
+
+    #[test]
+    fn test_parse_goal_assessment_swarm_suggestion() {
+        let raw = r#"We can split backend and frontend cleanly.
+```goal-assessment
+{
+  "thread_title": "Parallel OAuth Rollout",
+  "goal": "Implement OAuth across backend API and Svelte settings UI",
+  "difficulty": "complex",
+  "risk": "medium",
+  "needs_grill": false,
+  "rationale": "Two disjoint modules with a fixed contract",
+  "swarm_suggestion": {
+    "recommended": true,
+    "reason": "Backend OAuth endpoints and frontend login UI touch disjoint files.",
+    "tracks": [
+      {"title": "Backend OAuth endpoints", "scope": "backend/src/auth.rs", "model_tier": "Neon"},
+      {"title": "Frontend login & settings UI", "scope": "src/lib/components/", "model_tier": "hydrogen"}
+    ]
+  }
+}
+```"#;
+        let (_clean, parsed) = parse_goal_assessment(raw);
+        let ga = parsed.expect("should parse goal-assessment with swarm_suggestion");
+        let sugg = ga.swarm_suggestion.expect("should keep valid 2-track suggestion");
+        assert!(sugg.recommended);
+        assert!(!sugg.dismissed);
+        assert!(!sugg.accepted);
+        assert_eq!(sugg.tracks.len(), 2);
+        assert_eq!(sugg.tracks[0].title, "Backend OAuth endpoints");
+        assert_eq!(sugg.tracks[0].scope.as_deref(), Some("backend/src/auth.rs"));
+        assert_eq!(sugg.tracks[0].model_tier.as_deref(), Some("neon"));
+        assert_eq!(sugg.tracks[1].model_tier.as_deref(), Some("hydrogen"));
+
+        // Single-track suggestion is dropped cleanly
+        let one_track = r#"```goal-assessment
+{
+  "goal": "Small tweak",
+  "difficulty": "simple",
+  "risk": "low",
+  "needs_grill": false,
+  "swarm_suggestion": {
+    "recommended": true,
+    "reason": "Only one track",
+    "tracks": [{"title": "Only track"}]
+  }
+}
+```"#;
+        let (_, parsed_one) = parse_goal_assessment(one_track);
+        assert!(parsed_one.unwrap().swarm_suggestion.is_none());
+
+        // recommended: false is dropped cleanly
+        let not_rec = r#"```goal-assessment
+{
+  "goal": "Sequential refactor",
+  "difficulty": "moderate",
+  "risk": "low",
+  "needs_grill": false,
+  "swarm_suggestion": {
+    "recommended": false,
+    "reason": "Sequential",
+    "tracks": [{"title": "Step 1"}, {"title": "Step 2"}]
+  }
+}
+```"#;
+        let (_, parsed_not_rec) = parse_goal_assessment(not_rec);
+        assert!(parsed_not_rec.unwrap().swarm_suggestion.is_none());
     }
 }

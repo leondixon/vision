@@ -24,7 +24,6 @@
     message: Message;
     botColor: string;
     replySource?: Message | null;
-    isChiefOfStaff?: boolean;
     isThread?: boolean;
   }
 
@@ -32,7 +31,6 @@
     message,
     botColor,
     replySource = null,
-    isChiefOfStaff = false,
     isThread = false
   }: Props = $props();
 
@@ -549,7 +547,7 @@
         <span>Regenerate</span>
       </button>
     {/if}
-    {#if isChiefOfStaff}
+    {#if !isThread}
       <button
         class="ctx-item"
         onclick={() => {

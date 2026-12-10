@@ -15,7 +15,6 @@
     Copy,
     MoreHorizontal,
     FileText,
-    Crown,
     ArrowUpRight,
     ArrowDown,
     UserMinus,
@@ -37,20 +36,26 @@
     ThumbsUp,
     ThumbsDown,
     RotateCcw,
-    Check
+    Check,
+    ExternalLink,
+    Ticket,
+    AtSign,
+    FileCode2,
+    Send,
+    BookOpen
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import TypingDots from './TypingDots.svelte';
   import ThreadComposer from './ThreadComposer.svelte';
   import SideThreadPane from './SideThreadPane.svelte';
   import CardFocusView from './CardFocusView.svelte';
-  import AgentsChatView from './AgentsChatView.svelte';
   import ThreadDecisionsView from './ThreadDecisionsView.svelte';
   import PrGuideView from './PrGuideView.svelte';
   import MessageSummaryCard from './MessageSummaryCard.svelte';
   import StatusUpdateCard from './StatusUpdateCard.svelte';
   import DecisionNeededCard from './DecisionNeededCard.svelte';
   import GoalCard from './GoalCard.svelte';
+  import SwarmSuggestionCard from './SwarmSuggestionCard.svelte';
   import DecisionStageCard from './DecisionStageCard.svelte';
   import GranularRefinementCard from './GranularRefinementCard.svelte';
   import SpecReviewCard from './SpecReviewCard.svelte';
@@ -72,16 +77,185 @@
     formatClockTime,
     formatMessageTimestamp,
     renderThreadMarkdown,
+    renderThreadMarkdownWithContextRefs,
+    parseTicketRefLabel,
     handleMarkdownClickEvent,
     stripAcpActivityMarkers,
     isTrivialStatusText
   } from '../markdown';
   import { formatModelBadge, type ModelBadge } from '../models';
-  import type { ThreadDecision, ThreadMessage, ThreadWorktreeStatus } from '../types';
+  import type { ContextRef, MessageSkillRef, ThreadDecision, ThreadMessage, ThreadWorktreeStatus } from '../types';
 
   let scrollEl: HTMLDivElement | undefined = $state();
   let streamEl: HTMLDivElement | undefined = $state();
-  let participantsOpen = $state(false);
+  let syncingLinearSolution = $state(false);
+  let mergingLinearDone = $state(false);
+  let askTeamOpen = $state(false);
+  let askTeamQuestion = $state('');
+  let askTeamMentionIds = $state<string[]>([]);
+  let askingTeam = $state(false);
+  let checkingAwaitingId = $state<string | null>(null);
+  let cancellingAwaitingId = $state<string | null>(null);
+
+  const activeWaitingInputs = $derived(
+    store.activeThread ? store.getWaitingInputsForThread(store.activeThread.id) : []
+  );
+  const linearTeammates = $derived(
+    (store.linearWorkspace?.users ?? []).filter((u) => u.active !== false)
+  );
+
+  $effect(() => {
+    const _tid = store.activeThread?.id;
+    untrack(() => {
+      askTeamOpen = false;
+      askTeamQuestion = '';
+      askTeamMentionIds = [];
+    });
+  });
+
+  function toggleAskMention(userId: string) {
+    if (askTeamMentionIds.includes(userId)) {
+      askTeamMentionIds = askTeamMentionIds.filter((id) => id !== userId);
+    } else {
+      askTeamMentionIds = [...askTeamMentionIds, userId];
+    }
+  }
+
+  function resolveMentionDisplayNames(raw: unknown): string[] {
+    let list: string[] = [];
+    if (Array.isArray(raw)) {
+      list = raw.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+    } else if (typeof raw === 'string' && raw.trim().startsWith('[')) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          list = parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+        }
+      } catch {
+        // ignore malformed json
+      }
+    }
+    const users = store.linearWorkspace?.users ?? [];
+    return list.map((item) => {
+      const matched = users.find((u) => u.id === item);
+      return matched ? matched.display_name || matched.name : item;
+    });
+  }
+
+  async function handleAskTeamSubmit() {
+    const q = askTeamQuestion.trim();
+    if (!thread?.linear_issue_id || !q || askingTeam) return;
+    askingTeam = true;
+    try {
+      await store.askLinearTeam(thread.linear_issue_id, {
+        thread_id: thread.id,
+        question: q,
+        mention_user_ids: askTeamMentionIds.length > 0 ? askTeamMentionIds : undefined
+      });
+      askTeamQuestion = '';
+      askTeamMentionIds = [];
+      askTeamOpen = false;
+    } catch (err: any) {
+      store.showToast(err?.message || 'Failed to post question to Linear');
+    } finally {
+      askingTeam = false;
+    }
+  }
+
+  async function handleCheckAwaiting(id: string) {
+    if (checkingAwaitingId) return;
+    checkingAwaitingId = id;
+    try {
+      await store.checkLinearAwaiting(id);
+    } catch (err: any) {
+      store.showToast(err?.message || 'Failed to check Linear replies');
+    } finally {
+      checkingAwaitingId = null;
+    }
+  }
+
+  async function handleCancelAwaiting(id: string) {
+    if (cancellingAwaitingId) return;
+    cancellingAwaitingId = id;
+    try {
+      await store.cancelLinearAwaiting(id);
+    } catch (err: any) {
+      store.showToast(err?.message || 'Failed to cancel waiting state');
+    } finally {
+      cancellingAwaitingId = null;
+    }
+  }
+
+  async function handleHeadlessPostSolution() {
+    if (!thread?.linear_issue_id || syncingLinearSolution) return;
+    syncingLinearSolution = true;
+    try {
+      await store.syncLinearSolution(thread.linear_issue_id, {
+        thread_id: thread.id,
+        target_state: 'review',
+        merge_worktree: false
+      });
+    } catch (err: any) {
+      store.showToast(err?.message || 'Failed to post solution to Linear');
+    } finally {
+      syncingLinearSolution = false;
+    }
+  }
+
+  async function handleHeadlessMergeAndDone() {
+    if (!thread?.linear_issue_id || mergingLinearDone) return;
+    mergingLinearDone = true;
+    try {
+      await store.syncLinearSolution(thread.linear_issue_id, {
+        thread_id: thread.id,
+        target_state: 'completed',
+        merge_worktree: true
+      });
+    } catch (err: any) {
+      store.showToast(err?.message || 'Failed to merge & mark done in Linear');
+    } finally {
+      mergingLinearDone = false;
+    }
+  }
+
+  function resolveLinearExternalUrl(url?: string | null, identifier?: string | null): string | null {
+    if (url && /^https?:\/\//i.test(url)) return url;
+    const orgKey = store.linearWorkspace?.organization?.url_key;
+    if (orgKey && identifier) {
+      return `https://linear.app/${encodeURIComponent(orgKey)}/issue/${encodeURIComponent(identifier)}`;
+    }
+    return null;
+  }
+
+  function handleContextRefClick(ref: ContextRef) {
+    store.openContextPreview(ref);
+  }
+
+  let lastAskTeamTrigger = untrack(() => store.askTeamTriggerCount);
+
+  $effect(() => {
+    const count = store.askTeamTriggerCount;
+    if (count > 0 && count !== lastAskTeamTrigger) {
+      lastAskTeamTrigger = count;
+      if (store.activeThread?.linear_issue_id) {
+        askTeamOpen = true;
+      }
+    }
+  });
+
+  function getMessageSkills(msg: ThreadMessage): MessageSkillRef[] {
+    const raw = msg.metadata?.skills;
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (s): s is MessageSkillRef =>
+        Boolean(s && typeof s === 'object' && typeof (s as any).name === 'string')
+    );
+  }
+
+  function getMessageContextRefs(msg: ThreadMessage): ContextRef[] {
+    const raw = msg.metadata?.context_refs;
+    return Array.isArray(raw) ? (raw as ContextRef[]) : [];
+  }
   let moreMenuOpen = $state(false);
   let sideThreadsOpen = $state(false);
   let creatingSideThread = $state(false);
@@ -89,7 +263,6 @@
   let newSideTopic = $state('');
   let creatingSideBusy = $state(false);
   let expandedMsgIds = $state<Record<string, boolean>>({});
-  let assigningWorkflowTeam = $state(false);
   let cardExpandOverrides = $state<Record<string, boolean>>({});
   let mergingRefinementIds = $state<Record<string, boolean>>({});
   let recentlyAbsorbedLayer = $state<'goal' | 'product' | 'technical' | null>(null);
@@ -482,20 +655,6 @@
     );
   });
 
-  const participantIdSet = $derived(
-    new Set((thread?.participants ?? []).map((p) => p.bot_id))
-  );
-
-  const invitableBots = $derived(
-    isChatSubView ? store.bots.filter((b) => !participantIdSet.has(b.id)) : []
-  );
-
-  const invitableTeams = $derived(
-    isChatSubView
-      ? store.teams.filter((t) => t.members.some((m) => !participantIdSet.has(m.bot_id)))
-      : []
-  );
-
   const attachedProjectIds = $derived(
     new Set((thread?.projects ?? []).map((p) => p.id))
   );
@@ -662,16 +821,6 @@
       kind === 'outcome_card' ||
       kind === 'summary'
     );
-  }
-
-  async function handleApplyWorkflowTeam() {
-    if (!thread || assigningWorkflowTeam) return;
-    assigningWorkflowTeam = true;
-    try {
-      await store.applyWorkflowTeam(thread.id);
-    } finally {
-      assigningWorkflowTeam = false;
-    }
   }
 
   // Sync drafts & scroll state when active thread changes
@@ -913,6 +1062,26 @@
     });
   }
 
+  function handleMessageMarkdownClick(e: MouseEvent, msgRefs: ContextRef[]) {
+    handleMarkdownClickEvent(e, {
+      onOpenContextRef: (idx) => {
+        const ref = msgRefs[idx];
+        if (ref) handleContextRefClick(ref);
+      },
+      onCopyCode: (code) => store.copyText(code, 'Code copied'),
+      onOpenFile: (path, lineStart, lineEnd) => {
+        store.openFileInViewer(path, { lineStart, lineEnd });
+      },
+      onOpenUrl: (href, openExternal) => {
+        if (openExternal) {
+          void store.openExternalUrl(href);
+        } else {
+          store.openUrlInViewer(href);
+        }
+      }
+    });
+  }
+
   function getBotModelBadge(
     botId?: string | null,
     fallbackProvider?: string | null
@@ -962,7 +1131,6 @@
   }
 
   function openMsgMenu(x: number, y: number, msg: ThreadMessage) {
-    participantsOpen = false;
     moreMenuOpen = false;
     sideThreadsOpen = false;
     msgMenu = {
@@ -999,7 +1167,6 @@
   }
 
   function closeHeaderPopovers() {
-    participantsOpen = false;
     moreMenuOpen = false;
     sideThreadsOpen = false;
     creatingSideThread = false;
@@ -1007,7 +1174,7 @@
   }
 
   function handleWindowKeydownCapture(e: KeyboardEvent) {
-    if (e.key === 'Escape' && (participantsOpen || moreMenuOpen || sideThreadsOpen || msgMenu)) {
+    if (e.key === 'Escape' && (moreMenuOpen || sideThreadsOpen || msgMenu)) {
       e.preventDefault();
       e.stopPropagation();
       if (creatingSideThread) {
@@ -1076,9 +1243,6 @@
         });
         return;
       }
-    }
-    if (task.botId) {
-      void store.openAgentsChat(thread.id, task.botId);
     }
   }
 
@@ -1184,8 +1348,6 @@
 <section class="thread-shell">
   {#if thread && store.threadSubView === 'card_focus' && store.cardFocus}
     <CardFocusView />
-  {:else if thread && store.threadSubView === 'agents_chat'}
-    <AgentsChatView />
   {:else if thread && store.threadSubView === 'decisions'}
     <ThreadDecisionsView />
   {:else if thread && store.threadSubView === 'pr_guide'}
@@ -1235,142 +1397,6 @@
         </div>
 
         <div class="header-actions">
-          <div class="part-anchor">
-            <button
-              type="button"
-              class="participants-btn"
-              class:has-working={workingBots.length > 0}
-              onclick={(e) => {
-                e.stopPropagation();
-                const next = !participantsOpen;
-                closeHeaderPopovers();
-                if (next) {
-                  positionHeaderPopover(e.currentTarget as HTMLElement, 270);
-                  participantsOpen = true;
-                }
-              }}
-              title={workingBots.length > 0
-                ? `Working: ${workingBots.map((b) => b.name).join(', ')}`
-                : 'Manage thread participants'}
-            >
-              <div class="avatar-stack">
-                {#each thread.participants.slice(0, 4) as p (p.bot_id)}
-                  {@const pWorking = workingBotIdSet.has(p.bot_id)}
-                  <span class="stack-item" class:is-working={pWorking}>
-                    <BotAvatar
-                      shape={p.shape}
-                      color={p.color}
-                      size={20}
-                      outlined={true}
-                      animate={pWorking ? 'think' : 'none'}
-                    />
-                  </span>
-                {/each}
-              </div>
-              <span class="part-count">{thread.participants.length}</span>
-            </button>
-
-            {#if participantsOpen}
-              <div
-                class="participants-popover"
-                role="dialog"
-                tabindex="-1"
-                style:top="{headerPopPos.top}px"
-                style:left="{headerPopPos.left}px"
-                onclick={(e) => e.stopPropagation()}
-                onkeydown={(e) => {
-                  if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    participantsOpen = false;
-                  }
-                }}
-              >
-                <div class="pop-title">
-                  <Users size={14} />
-                  <span>Participants ({thread.participants.length})</span>
-                </div>
-
-                <div class="pop-list">
-                  {#each thread.participants as p (p.bot_id)}
-                    {@const pBadge = getBotModelBadge(p.bot_id, p.provider)}
-                    {@const pWorking = workingBotIdSet.has(p.bot_id)}
-                    <div class="pop-row" class:is-working={pWorking}>
-                      <BotAvatar
-                        shape={p.shape}
-                        color={p.color}
-                        size={24}
-                        animate={pWorking ? 'think' : 'none'}
-                      />
-                      <div class="pop-info">
-                        <span class="pop-name">
-                          {p.name}
-                          {#if p.is_lead}
-                            <span class="lead-tag">Lead</span>
-                          {/if}
-                          {#if pWorking}
-                            <span class="working-pill">
-                              <span class="working-dot" aria-hidden="true"></span>
-                              <span>Working</span>
-                            </span>
-                          {/if}
-                        </span>
-                        {#if pBadge}
-                          <span class="pop-sub">{pBadge.label}</span>
-                        {/if}
-                      </div>
-                      {#if thread.participants.length > 1}
-                        <button
-                          class="pop-icon-btn danger"
-                          title="Remove from thread"
-                          onclick={() => store.removeThreadParticipant(thread.id, p.bot_id)}
-                        >
-                          <UserMinus size={13} />
-                        </button>
-                      {/if}
-                    </div>
-                  {/each}
-                </div>
-
-                {#if invitableTeams.length > 0}
-                  <div class="pop-divider"></div>
-                  <div class="pop-subtitle">Add a team</div>
-                  <div class="pop-list">
-                    {#each invitableTeams as team (team.id)}
-                      {@const remaining = team.members.filter((m) => !participantIdSet.has(m.bot_id)).length}
-                      <button
-                        class="pop-add-row"
-                        onclick={() => store.addTeamToThread(thread.id, team)}
-                      >
-                        <span class="pop-team-dot" style:background={team.color}></span>
-                        <span class="pop-name">{team.name}</span>
-                        <span class="pop-team-rem">+{remaining}</span>
-                        <span class="add-plus"><Plus size={13} /></span>
-                      </button>
-                    {/each}
-                  </div>
-                {/if}
-
-                {#if invitableBots.length > 0}
-                  <div class="pop-divider"></div>
-                  <div class="pop-subtitle">Add bot to thread</div>
-                  <div class="pop-list">
-                    {#each invitableBots as b (b.id)}
-                      <button
-                        class="pop-add-row"
-                        onclick={() => store.addThreadParticipant(thread.id, b.id)}
-                      >
-                        <BotAvatar shape={b.shape} color={b.color} size={22} />
-                        <span class="pop-name">{b.name}</span>
-                        <span class="add-plus"><Plus size={13} /></span>
-                      </button>
-                    {/each}
-                  </div>
-                {/if}
-              </div>
-            {/if}
-          </div>
-
           {#if openDecisionsCount > 0}
             <button
               type="button"
@@ -1583,24 +1609,6 @@
                   {/if}
                 </button>
 
-                <button
-                  type="button"
-                  class="more-item"
-                  onclick={() => {
-                    moreMenuOpen = false;
-                    store.openAgentsChat(thread.id);
-                  }}
-                >
-                  <MessagesSquare size={14} />
-                  <span>Agents Chat</span>
-                  {#if isStreaming || workingBots.length > 0}
-                    <TypingDots size={3.5} color="#f59e0b" />
-                  {/if}
-                  {#if agentsChatterCount > 0}
-                    <span class="more-badge">{agentsChatterCount}</span>
-                  {/if}
-                </button>
-
                 {#if store.threadDecisions.length > 0}
                   <button
                     type="button"
@@ -1786,6 +1794,270 @@
         {/if}
       </header>
 
+      {#if thread.linear_issue_identifier || thread.linear_issue_id}
+        <div class="headless-linear-strip" role="region" aria-label="Linked Linear ticket actions">
+          <div class="hls-left">
+            <div class="hls-ticket-group">
+              <button
+                type="button"
+                class="hls-ticket-badge"
+                title="Preview linked Linear ticket"
+                onclick={() => {
+                  store.openContextPreview({
+                    kind: 'ticket',
+                    id: thread.linear_issue_id || thread.linear_issue_identifier || '',
+                    label: thread.linear_issue_identifier || 'LINEAR',
+                    url: thread.linear_issue_url ?? null
+                  });
+                }}
+              >
+                <Ticket size={11.5} />
+                <span>{thread.linear_issue_identifier || 'LINEAR'}</span>
+              </button>
+              {#if resolveLinearExternalUrl(thread.linear_issue_url, thread.linear_issue_identifier)}
+                {@const linearUrl = resolveLinearExternalUrl(
+                  thread.linear_issue_url,
+                  thread.linear_issue_identifier
+                )!}
+                <button
+                  type="button"
+                  class="hls-ext-btn"
+                  title="Open ticket in Linear"
+                  aria-label="Open ticket in Linear"
+                  onclick={() => store.openExternalUrl(linearUrl)}
+                >
+                  <ExternalLink size={11} />
+                </button>
+              {/if}
+            </div>
+
+            {#if thread.worktree_branch}
+              <span class="hls-branch" title={thread.worktree_branch}>
+                <GitBranch size={11} />
+                <span>{thread.worktree_branch}</span>
+              </span>
+            {/if}
+          </div>
+
+          <div class="hls-right">
+            <button
+              type="button"
+              class="hls-btn"
+              onclick={() => store.openThreadPrGuide(thread.id)}
+              title="Open PR Guide & Diff Walkthrough"
+            >
+              <FileCode2 size={11.5} />
+              <span>PR Guide</span>
+            </button>
+
+            <button
+              type="button"
+              class="hls-btn"
+              class:active={store.viewerOpen}
+              aria-pressed={store.viewerOpen}
+              onclick={() => store.toggleViewer()}
+              title="Toggle Live Preview & Workspace Files"
+            >
+              <PanelRight size={11.5} />
+              <span>Preview</span>
+            </button>
+
+            {#if thread.linear_issue_id}
+              <button
+                type="button"
+                class="hls-btn"
+                class:active={askTeamOpen}
+                aria-expanded={askTeamOpen}
+                aria-haspopup="dialog"
+                onclick={() => (askTeamOpen = !askTeamOpen)}
+                title="Ask teammates a question on Linear and auto-resume when they reply"
+              >
+                <MessageSquare size={11.5} />
+                <span>Ask Team</span>
+              </button>
+
+              <button
+                type="button"
+                class="hls-btn primary"
+                disabled={syncingLinearSolution || isStreaming}
+                onclick={handleHeadlessPostSolution}
+                title="Post proposed solution summary to Linear & move to In Review"
+              >
+                <CheckCircle2 size={11.5} />
+                <span>{syncingLinearSolution ? 'Posting…' : 'Post Solution to Linear'}</span>
+              </button>
+
+              {#if thread.worktree_branch}
+                <button
+                  type="button"
+                  class="hls-btn success"
+                  disabled={mergingLinearDone || isStreaming}
+                  onclick={handleHeadlessMergeAndDone}
+                  title="Merge worktree branch & mark Linear ticket Done"
+                >
+                  <GitMerge size={11.5} />
+                  <span>{mergingLinearDone ? 'Merging…' : 'Merge & Mark Done'}</span>
+                </button>
+              {/if}
+            {/if}
+          </div>
+        </div>
+
+        {#if askTeamOpen && thread.linear_issue_id}
+          <div
+            class="ask-team-panel"
+            role="dialog"
+            aria-labelledby="ask-linear-heading"
+            tabindex="-1"
+            onkeydown={(e) => {
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                askTeamOpen = false;
+              }
+            }}
+          >
+            <div class="ask-panel-hdr">
+              <div class="ask-panel-title">
+                <Ticket size={12.5} />
+                <span id="ask-linear-heading">
+                  Ask teammates on {thread.linear_issue_identifier || 'Linear'}
+                </span>
+              </div>
+              <button
+                type="button"
+                class="ask-close-btn"
+                aria-label="Close Ask Team dialog"
+                onclick={() => (askTeamOpen = false)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+
+            <div class="ask-field">
+              <label for="ask-linear-question" class="ask-lbl">Question</label>
+              <textarea
+                id="ask-linear-question"
+                class="ask-textarea selectable"
+                rows="3"
+                placeholder="What do you need from your team? Clankers will post this comment on Linear and resume automatically when they reply…"
+                bind:value={askTeamQuestion}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    void handleAskTeamSubmit();
+                  }
+                }}
+              ></textarea>
+            </div>
+
+            {#if linearTeammates.length > 0}
+              <div class="ask-field">
+                <span class="ask-lbl">Mention teammates on Linear (optional)</span>
+                <div class="ask-mention-chips" role="group" aria-label="Mention teammates on Linear">
+                  {#each linearTeammates as u (u.id)}
+                    {@const selected = askTeamMentionIds.includes(u.id)}
+                    <button
+                      type="button"
+                      class="ask-user-chip"
+                      class:selected
+                      aria-pressed={selected}
+                      onclick={() => toggleAskMention(u.id)}
+                    >
+                      <span>@{u.display_name || u.name}</span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <div class="ask-panel-ftr">
+              <span class="ask-hint">⌘↵ to post · Auto-resumes via Linear webhook or 25s poll</span>
+              <div class="ask-ftr-actions">
+                <button
+                  type="button"
+                  class="hls-btn"
+                  disabled={askingTeam}
+                  onclick={() => (askTeamOpen = false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  class="hls-btn primary"
+                  disabled={askingTeam || !askTeamQuestion.trim()}
+                  onclick={handleAskTeamSubmit}
+                >
+                  <Send size={11} />
+                  <span>{askingTeam ? 'Posting…' : 'Ask on Linear'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        {/if}
+      {/if}
+
+      {#if activeWaitingInputs.length > 0}
+        <div class="linear-awaiting-stack">
+          {#each activeWaitingInputs as waiting (waiting.id)}
+            {@const mentions = resolveMentionDisplayNames(waiting.mentioned_users)}
+            <div class="linear-awaiting-bar" role="status" aria-live="polite">
+              <div class="law-left">
+                <span class="law-pulse" aria-hidden="true"></span>
+                <span class="law-badge">Waiting on Linear reply</span>
+                {#if waiting.linear_issue_identifier}
+                  <button
+                    type="button"
+                    class="law-ticket"
+                    title="Preview Linear ticket"
+                    onclick={() =>
+                      store.openContextPreview({
+                        kind: 'ticket',
+                        id: waiting.linear_issue_id,
+                        label: waiting.linear_issue_identifier,
+                        url: thread?.linear_issue_url ?? null
+                      })}
+                  >
+                    {waiting.linear_issue_identifier}
+                  </button>
+                {/if}
+                <span class="law-question" title={waiting.question_body}>
+                  {waiting.question_body}
+                </span>
+                {#if mentions.length > 0}
+                  <span class="law-mentions">
+                    {#each mentions as name (name)}
+                      <span class="law-mention-pill">@{name}</span>
+                    {/each}
+                  </span>
+                {/if}
+              </div>
+
+              <div class="law-actions">
+                <button
+                  type="button"
+                  class="hls-btn"
+                  disabled={checkingAwaitingId === waiting.id}
+                  onclick={() => handleCheckAwaiting(waiting.id)}
+                >
+                  <RefreshCw size={11} class={checkingAwaitingId === waiting.id ? 'spin' : ''} />
+                  <span>{checkingAwaitingId === waiting.id ? 'Checking…' : 'Check replies'}</span>
+                </button>
+                <button
+                  type="button"
+                  class="hls-btn law-cancel-btn"
+                  disabled={cancellingAwaitingId === waiting.id}
+                  aria-label="Cancel waiting for Linear reply"
+                  onclick={() => handleCancelAwaiting(waiting.id)}
+                >
+                  <X size={11} />
+                  <span>Cancel</span>
+                </button>
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+
       {#if thread.workflow}
         {@const wf = thread.workflow}
         {@const stage = wf.stage}
@@ -1859,16 +2131,6 @@
           </div>
 
           <div class="wpb-actions">
-            {#if !wf.team_applied && (wf.recommended_team_name || wf.recommended_bot_ids.length > 0)}
-              <button
-                type="button"
-                class="wpb-btn"
-                disabled={assigningWorkflowTeam}
-                onclick={handleApplyWorkflowTeam}
-              >
-                {assigningWorkflowTeam ? 'Assigning…' : `Assign ${wf.recommended_team_name || 'Team'}`}
-              </button>
-            {/if}
             {#if stage === 'grilling'}
               {#if openDecisionsCount > 0}
                 <button type="button" class="wpb-btn is-warn" onclick={() => store.openThreadDecisions(thread.id)}>
@@ -2036,15 +2298,14 @@
                   data-msg-id={msg.id}
                 >
                   <GoalCard
+                    threadId={thread.id}
                     workflow={cardWf}
                     timestamp={formatClockTime(msg.created_at)}
                     openDecisionCount={openDecisionsCount}
-                    assigning={assigningWorkflowTeam}
                     streaming={isStreaming}
                     expanded={isStageCardExpanded('goal')}
                     recentlyAbsorbed={recentlyAbsorbedLayer === 'goal'}
                     onToggleExpand={() => toggleStageCard('goal')}
-                    onApplyTeam={handleApplyWorkflowTeam}
                     onStartGrill={openDecisionsCount > 0
                       ? () => store.openThreadDecisions(thread.id)
                       : () => store.draftThreadSpec(thread.id)}
@@ -2254,6 +2515,76 @@
                   />
                 </div>
               </div>
+            {:else if msg.metadata?.kind === 'linear_team_question' || msg.metadata?.kind === 'linear_team_reply'}
+              {@const isLinearReply = msg.metadata.kind === 'linear_team_reply'}
+              {@const qaTicketId =
+                (typeof msg.metadata.linear_issue_id === 'string' && msg.metadata.linear_issue_id) ||
+                thread?.linear_issue_id ||
+                ''}
+              {@const qaTicketIdent =
+                (typeof msg.metadata.linear_issue_identifier === 'string' &&
+                  msg.metadata.linear_issue_identifier) ||
+                thread?.linear_issue_identifier ||
+                ''}
+              {@const qaAuthor =
+                (typeof msg.metadata.author === 'string' && msg.metadata.author) ||
+                (typeof msg.metadata.response_author === 'string' && msg.metadata.response_author) ||
+                'Linear teammate'}
+              {@const qaMentions = resolveMentionDisplayNames(msg.metadata.mentioned_users)}
+              {@const qaBody =
+                (isLinearReply &&
+                  ((typeof msg.metadata.reply_body === 'string' && msg.metadata.reply_body) ||
+                    (typeof msg.metadata.response_body === 'string' &&
+                      msg.metadata.response_body))) ||
+                (!isLinearReply && typeof msg.metadata.question === 'string' && msg.metadata.question) ||
+                msg.content}
+              <div
+                class="system-card-row"
+                class:msg-highlight={store.highlightMessageId === msg.id}
+                data-msg-id={msg.id}
+              >
+                <div class="linear-qa-card" class:is-reply={isLinearReply} class:is-question={!isLinearReply}>
+                  <div class="lqa-hdr">
+                    <div class="lqa-hdr-left">
+                      <span class="lqa-badge">
+                        <Ticket size={11.5} />
+                        <span>
+                          {isLinearReply ? `Linear reply from ${qaAuthor}` : 'Asked team on Linear'}
+                        </span>
+                      </span>
+                      {#if qaTicketIdent}
+                        <button
+                          type="button"
+                          class="lqa-ticket-btn"
+                          title="Preview Linear ticket"
+                          onclick={() =>
+                            store.openContextPreview({
+                              kind: 'ticket',
+                              id: qaTicketId || qaTicketIdent,
+                              label: qaTicketIdent,
+                              url: thread?.linear_issue_url ?? null
+                            })}
+                        >
+                          {qaTicketIdent}
+                        </button>
+                      {/if}
+                      {#if !isLinearReply && qaMentions.length > 0}
+                        <span class="lqa-mentions">
+                          {#each qaMentions as mName (mName)}
+                            <span class="lqa-mention-pill">@{mName}</span>
+                          {/each}
+                        </span>
+                      {/if}
+                    </div>
+                    <span class="lqa-time">{formatClockTime(msg.created_at)}</span>
+                  </div>
+                  <!-- svelte-ignore a11y_click_events_have_key_events -->
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div class="lqa-body md-content selectable" onclick={handleMarkdownClick}>
+                    {@html renderThreadMarkdown(qaBody, knownBotNames)}
+                  </div>
+                </div>
+              </div>
             {:else if msg.sender_type === 'system'}
               <div class="system-row" data-msg-id={msg.id}>
                 <span class="system-pill">{msg.content}</span>
@@ -2266,6 +2597,17 @@
                 msg.sender_type === 'bot'
                   ? getBotModelBadge(msg.sender_bot_id, msg.sender_provider)
                   : null}
+              {@const msgRefs = getMessageContextRefs(msg)}
+              {@const msgSkills = getMessageSkills(msg)}
+              {@const renderedMsg = msg.content
+                ? renderThreadMarkdownWithContextRefs(msg.content, knownBotNames, msgRefs)
+                : { html: '', matchedIndices: new Set<number>() }}
+              {@const isCollapsedLarge = Boolean(
+                msg.content && isLargeMessage(msg.content) && !expandedMsgIds[msg.id]
+              )}
+              {@const chipRowRefs = isCollapsedLarge
+                ? msgRefs
+                : msgRefs.filter((_, refIdx) => !renderedMsg.matchedIndices.has(refIdx))}
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div
                 class="msg-row"
@@ -2281,13 +2623,19 @@
                 <div class="msg-col" class:is-user={isUser}>
                   {#if !isUser && !compact}
                     <div class="speaker-line">
-                      <BotAvatar
-                        shape={msg.sender_shape || 'hexagon'}
-                        color={msg.sender_color || '#4d9bff'}
-                        size={20}
-                        expression={msg.sender_bot_id && store.happyBotId === msg.sender_bot_id ? 'happy' : 'neutral'}
-                      />
-                      <span class="speaker-name">{msg.sender_name}</span>
+                      {#if msg.sender_bot_id}
+                        <BotAvatar
+                          shape={msg.sender_shape || 'hexagon'}
+                          color={msg.sender_color || '#4d9bff'}
+                          size={20}
+                          expression={store.happyBotId === msg.sender_bot_id ? 'happy' : 'neutral'}
+                        />
+                      {:else}
+                        <span class="assistant-spark-badge" aria-hidden="true">
+                          <Sparkles size={11.5} />
+                        </span>
+                      {/if}
+                      <span class="speaker-name">{msg.sender_name || 'Assistant'}</span>
                       {#if badge}
                         <span class="engine-badge" data-kind={badge.kind}>
                           {badge.label}
@@ -2313,6 +2661,50 @@
                       <span class="rq-bar"></span>
                       <span class="rq-author">{replySource.sender_name}:</span>
                       <span class="rq-snippet">{replySource.content || 'Attachment'}</span>
+                    </div>
+                  {/if}
+
+                  {#if msgSkills.length > 0 || chipRowRefs.length > 0}
+                    <div class="msg-ctx-refs" class:is-user={isUser} role="group" aria-label="Referenced skills and context">
+                      {#each msgSkills as sk (sk.id || sk.name)}
+                        <span class="msg-skill-chip" title={`Skill: /${sk.name}`}>
+                          <BookOpen size={10} class="ref-ico" />
+                          <span>/{sk.name}</span>
+                        </span>
+                      {/each}
+                      {#each chipRowRefs as ref (`${ref.kind}:${ref.id}`)}
+                        {@const ticket = ref.kind === 'ticket' ? parseTicketRefLabel(ref) : null}
+                        {@const chipTooltip =
+                          ticket
+                            ? `${ticket.code}${ticket.title ? ` — ${ticket.title}` : ''}`
+                            : ref.subtitle
+                              ? `${ref.label} — ${ref.subtitle}`
+                              : ref.label}
+                        <button
+                          type="button"
+                          class="msg-ctx-chip kind-{ref.kind}"
+                          title={`Preview ${chipTooltip}`}
+                          onclick={() => handleContextRefClick(ref)}
+                        >
+                          {#if ref.kind === 'project'}
+                            <Folder size={10.5} class="ref-ico" />
+                            <span class="ref-name">{ref.label}</span>
+                          {:else if ticket}
+                            <Ticket size={10.5} class="ref-ico" />
+                            <span class="ref-id">{ticket.code}</span>
+                            {#if ticket.title}
+                              <span class="ref-sep" aria-hidden="true">·</span>
+                              <span class="ref-title">{ticket.title}</span>
+                            {/if}
+                          {:else if ref.kind === 'chat'}
+                            <Hash size={10.5} class="ref-ico" />
+                            <span class="ref-name">{ref.subtitle || ref.label}</span>
+                          {:else}
+                            <AtSign size={10.5} class="ref-ico" />
+                            <span class="ref-name">{ref.label}</span>
+                          {/if}
+                        </button>
+                      {/each}
                     </div>
                   {/if}
 
@@ -2423,10 +2815,10 @@
                             class:user-bubble={isUser}
                             class:bot-bubble={!isUser}
                             data-comment-msg-id={!isUser ? msg.id : undefined}
-                            onclick={handleMarkdownClick}
+                            onclick={(e) => handleMessageMarkdownClick(e, msgRefs)}
                           >
                             <div class="md-content">
-                              {@html renderThreadMarkdown(msg.content, knownBotNames)}
+                              {@html renderedMsg.html}
                             </div>
                           </div>
                         {/if}
@@ -2525,10 +2917,10 @@
                         class:user-bubble={isUser}
                         class:bot-bubble={!isUser}
                         data-comment-msg-id={!isUser ? msg.id : undefined}
-                        onclick={handleMarkdownClick}
+                        onclick={(e) => handleMessageMarkdownClick(e, msgRefs)}
                       >
                         <div class="md-content">
-                          {@html renderThreadMarkdown(msg.content, knownBotNames)}
+                          {@html renderedMsg.html}
                         </div>
                       </div>
                       <div class="hover-actions">
@@ -2780,15 +3172,14 @@
             {#if promoted.key === 'goal' && thread.workflow}
               <div class="system-card-row">
                 <GoalCard
+                  threadId={thread.id}
                   workflow={thread.workflow}
                   timestamp={formatClockTime(thread.workflow.last_refined_at || thread.workflow.updated_at)}
                   openDecisionCount={openDecisionsCount}
-                  assigning={assigningWorkflowTeam}
                   streaming={isStreaming}
                   expanded={isStageCardExpanded('goal')}
                   recentlyAbsorbed={recentlyAbsorbedLayer === 'goal'}
                   onToggleExpand={() => toggleStageCard('goal')}
-                  onApplyTeam={handleApplyWorkflowTeam}
                   onStartGrill={openDecisionsCount > 0
                     ? () => store.openThreadDecisions(thread.id)
                     : () => store.draftThreadSpec(thread.id)}
@@ -2865,6 +3256,18 @@
             </div>
           {/if}
 
+          {#if thread.workflow?.swarm_suggestion?.recommended && !thread.workflow.swarm_suggestion.dismissed && !thread.workflow.swarm_suggestion.accepted && (thread.workflow.swarm_suggestion.tracks?.length ?? 0) >= 2 && (!isStageCardExpanded('goal') || (!goalIsPromoted && !visibleMessages.some((m) => m.metadata?.kind === 'goal_card')))}
+            <div class="system-card-row">
+              <div class="standalone-swarm-wrap">
+                <SwarmSuggestionCard
+                  threadId={thread.id}
+                  suggestion={thread.workflow.swarm_suggestion}
+                  busy={isStreaming}
+                />
+              </div>
+            </div>
+          {/if}
+
           {#if isStreaming || workingBots.length > 0}
             <div class="system-card-row">
               <div
@@ -2898,16 +3301,27 @@
                   {:else if workingBots.length === 1}
                     {@const wb = workingBots[0]}
                     <span class="ltr-avatar" aria-hidden="true">
-                      <BotAvatar shape={wb.shape} color={wb.color} size={16} animate="think" />
+                      {#if wb.bot_id && wb.bot_id !== 'harness-assistant'}
+                        <BotAvatar shape={wb.shape} color={wb.color} size={16} animate="think" />
+                      {:else}
+                        <span class="assistant-spark-badge sm">
+                          <Sparkles size={10} />
+                        </span>
+                      {/if}
                     </span>
-                    <span class="ltr-names">{wb.name}</span>
+                    <span class="ltr-names">{wb.name || 'Assistant'}</span>
                     <span
                       class="ltr-activity"
-                      title={wb.activity || `${wb.name} is working`}
+                      title={wb.activity || `${wb.name || 'Assistant'} is working`}
                     >{wb.activity || 'Working…'}</span>
                   {:else}
-                    <span class="ltr-names">Thinking</span>
-                    <span class="ltr-activity">Preparing response…</span>
+                    <span class="ltr-avatar" aria-hidden="true">
+                      <span class="assistant-spark-badge sm">
+                        <Sparkles size={10} />
+                      </span>
+                    </span>
+                    <span class="ltr-names">Assistant</span>
+                    <span class="ltr-activity">Working…</span>
                   {/if}
                 </div>
 
@@ -3282,85 +3696,6 @@
             {/if}
           </div>
 
-          <div class="info-section">
-            <div class="info-label">Participants ({thread.participants.length})</div>
-            <div class="drawer-roster">
-              {#each thread.participants as p (p.bot_id)}
-                {@const rBadge = getBotModelBadge(p.bot_id, p.provider)}
-                {@const rWorking = workingBotIdSet.has(p.bot_id)}
-                <div class="roster-row" class:is-working={rWorking}>
-                  <BotAvatar
-                    shape={p.shape}
-                    color={p.color}
-                    size={26}
-                    animate={rWorking ? 'think' : 'none'}
-                  />
-                  <div class="roster-meta">
-                    <span class="roster-name">
-                      {p.name}
-                      {#if rWorking}
-                        <span class="working-pill">
-                          <span class="working-dot" aria-hidden="true"></span>
-                          <span>Working</span>
-                        </span>
-                      {/if}
-                    </span>
-                    {#if rBadge}
-                      <span class="roster-sub">{rBadge.label}</span>
-                    {/if}
-                  </div>
-                  {#if thread.participants.length > 1}
-                    <button
-                      class="pop-icon-btn danger"
-                      title="Remove from thread"
-                      onclick={() => store.removeThreadParticipant(thread.id, p.bot_id)}
-                    >
-                      <UserMinus size={13} />
-                    </button>
-                  {/if}
-                </div>
-              {/each}
-            </div>
-
-            {#if invitableTeams.length > 0}
-              <div class="invite-wrap">
-                <div class="invite-lbl">Add a team</div>
-                <div class="invite-chips">
-                  {#each invitableTeams as team (team.id)}
-                    {@const remaining = team.members.filter((m) => !participantIdSet.has(m.bot_id)).length}
-                    <button
-                      class="invite-chip"
-                      onclick={() => store.addTeamToThread(thread.id, team)}
-                    >
-                      <span class="pop-team-dot" style:background={team.color}></span>
-                      <span>{team.name}</span>
-                      <span class="chip-rem">+{remaining}</span>
-                      <Plus size={12} />
-                    </button>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            {#if invitableBots.length > 0}
-              <div class="invite-wrap">
-                <div class="invite-lbl">Add to thread</div>
-                <div class="invite-chips">
-                  {#each invitableBots as b (b.id)}
-                    <button
-                      class="invite-chip"
-                      onclick={() => store.addThreadParticipant(thread.id, b.id)}
-                    >
-                      <BotAvatar shape={b.shape} color={b.color} size={16} />
-                      <span>{b.name}</span>
-                      <Plus size={12} />
-                    </button>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-          </div>
-
           <div class="info-section actions-sec">
             <button
               class="drawer-action-btn primary"
@@ -3369,21 +3704,9 @@
             >
               <Sparkles size={15} />
               <span>
-                {store.summarizingThread ? 'Summarizing thread…' : 'Ask Chief of Staff to summarize'}
+                {store.summarizingThread ? 'Summarizing thread…' : 'Summarize thread'}
               </span>
             </button>
-
-            {#if store.chiefOfStaffBot}
-              {@const cos = store.chiefOfStaffBot}
-              <button
-                class="drawer-action-btn"
-                onclick={() => store.selectBot(cos.id)}
-              >
-                <Crown size={15} />
-                <span>Back to Chief of Staff</span>
-                <ArrowUpRight size={14} class="ml-auto" />
-              </button>
-            {/if}
           </div>
         </div>
       </aside>
@@ -6276,5 +6599,632 @@
     background: rgba(16, 185, 129, 0.14);
     border-color: rgba(16, 185, 129, 0.35);
     color: #047857;
+  }
+
+  /* Headless Linear Strip inside Chat */
+  .headless-linear-strip {
+    min-height: 34px;
+    padding: 4px 16px;
+    background: rgba(94, 106, 210, 0.045);
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .hls-left,
+  .hls-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .hls-ticket-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .hls-ticket-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid var(--accent-border, rgba(94, 106, 210, 0.35));
+    background: var(--accent-soft, rgba(94, 106, 210, 0.14));
+    color: #9ba5ff;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    font-weight: 550;
+    cursor: pointer;
+  }
+
+  .hls-ticket-badge:hover {
+    background: rgba(94, 106, 210, 0.24);
+    color: #c2c8ff;
+  }
+
+  .hls-ext-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .hls-ext-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .hls-branch {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    max-width: 190px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .hls-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .hls-btn:hover:not(:disabled),
+  .hls-btn.active {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
+  }
+
+  .hls-btn.primary {
+    background: var(--accent-color, #5e6ad2);
+    border-color: var(--accent-color, #5e6ad2);
+    color: #ffffff;
+  }
+
+  .hls-btn.primary:hover:not(:disabled) {
+    background: var(--accent-hover, #6c77e0);
+  }
+
+  .hls-btn.success {
+    background: #16a34a;
+    border-color: #16a34a;
+    color: #ffffff;
+  }
+
+  .hls-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  /* Message context_refs chips */
+  .msg-ctx-refs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 5px;
+  }
+
+  .msg-ctx-refs.is-user {
+    justify-content: flex-end;
+  }
+
+  .msg-skill-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid rgba(16, 185, 129, 0.32);
+    background: rgba(16, 185, 129, 0.12);
+    color: #34d399;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+
+  :global(:root[data-theme='light']) .msg-skill-chip {
+    background: rgba(16, 185, 129, 0.1);
+    border-color: rgba(16, 185, 129, 0.3);
+    color: #047857;
+  }
+
+  .msg-ctx-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .msg-ctx-chip:hover {
+    filter: brightness(1.12);
+  }
+
+  .msg-ctx-chip :global(.ref-ico) {
+    flex-shrink: 0;
+  }
+
+  .msg-ctx-chip .ref-id {
+    flex-shrink: 0;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+
+  .msg-ctx-chip .ref-sep {
+    flex-shrink: 0;
+    opacity: 0.48;
+  }
+
+  .msg-ctx-chip .ref-title {
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 450;
+    opacity: 0.9;
+  }
+
+  .msg-ctx-chip .ref-name {
+    max-width: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .msg-ctx-chip.kind-ticket {
+    background: rgba(94, 106, 210, 0.14);
+    border-color: rgba(94, 106, 210, 0.34);
+    color: #a5aeff;
+  }
+
+  .msg-ctx-chip.kind-project {
+    background: rgba(16, 185, 129, 0.12);
+    border-color: rgba(16, 185, 129, 0.3);
+    color: #34d399;
+  }
+
+  .msg-ctx-chip.kind-chat {
+    background: rgba(56, 189, 248, 0.12);
+    border-color: rgba(56, 189, 248, 0.3);
+    color: #7dd3fc;
+  }
+
+  .msg-ctx-chip.kind-person {
+    background: rgba(148, 163, 184, 0.14);
+    border-color: rgba(148, 163, 184, 0.3);
+    color: #cbd5e1;
+  }
+
+  :global(:root[data-theme='light']) .msg-ctx-chip.kind-ticket {
+    background: rgba(94, 106, 210, 0.1);
+    border-color: rgba(94, 106, 210, 0.3);
+    color: #4650b5;
+  }
+
+  :global(:root[data-theme='light']) .msg-ctx-chip.kind-project {
+    background: rgba(16, 185, 129, 0.1);
+    border-color: rgba(16, 185, 129, 0.3);
+    color: #047857;
+  }
+
+  :global(:root[data-theme='light']) .msg-ctx-chip.kind-chat {
+    background: rgba(14, 165, 233, 0.1);
+    border-color: rgba(14, 165, 233, 0.3);
+    color: #0369a1;
+  }
+
+  :global(:root[data-theme='light']) .msg-ctx-chip.kind-person {
+    background: rgba(100, 116, 139, 0.1);
+    border-color: rgba(100, 116, 139, 0.28);
+    color: #334155;
+  }
+
+  /* Ask Team inline panel + Waiting on Linear reply bar + Inline Linear Q&A cards */
+  .ask-team-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 11px 16px 12px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .ask-panel-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .ask-panel-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .ask-close-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .ask-close-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .ask-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .ask-lbl {
+    font-size: 11px;
+    font-weight: 550;
+    color: var(--text-secondary);
+  }
+
+  .ask-textarea {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chat);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 12.5px;
+    line-height: 1.45;
+    resize: vertical;
+  }
+
+  .ask-textarea:focus {
+    outline: none;
+    border-color: var(--accent-color, #5e6ad2);
+  }
+
+  .ask-mention-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .ask-user-chip {
+    display: inline-flex;
+    align-items: center;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chat);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+  }
+
+  .ask-user-chip:hover {
+    border-color: var(--border-medium);
+    color: var(--text-primary);
+  }
+
+  .ask-user-chip.selected {
+    background: rgba(94, 106, 210, 0.16);
+    border-color: rgba(94, 106, 210, 0.42);
+    color: #a5aeff;
+  }
+
+  :global(:root[data-theme='light']) .ask-user-chip.selected {
+    background: rgba(94, 106, 210, 0.12);
+    border-color: rgba(94, 106, 210, 0.36);
+    color: #4650b5;
+  }
+
+  .ask-panel-ftr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .ask-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .ask-ftr-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .linear-awaiting-stack {
+    display: flex;
+    flex-direction: column;
+    border-bottom: 1px solid var(--border-subtle);
+    background: rgba(245, 158, 11, 0.06);
+  }
+
+  .linear-awaiting-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 16px;
+    flex-wrap: wrap;
+  }
+
+  .linear-awaiting-bar + .linear-awaiting-bar {
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .law-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1 1 240px;
+  }
+
+  .law-pulse {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #f59e0b;
+    flex-shrink: 0;
+    animation: pulse-dot 1.5s ease-in-out infinite;
+  }
+
+  .law-badge {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #fbbf24;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  :global(:root[data-theme='light']) .law-badge {
+    color: #b45309;
+  }
+
+  .law-ticket {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid rgba(94, 106, 210, 0.34);
+    background: rgba(94, 106, 210, 0.14);
+    color: #a5aeff;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  :global(:root[data-theme='light']) .law-ticket {
+    color: #4650b5;
+  }
+
+  .law-question {
+    font-size: 12px;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .law-mentions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .law-mention-pill,
+  .lqa-mention-pill {
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(94, 106, 210, 0.14);
+    color: #a5aeff;
+  }
+
+  :global(:root[data-theme='light']) .law-mention-pill,
+  :global(:root[data-theme='light']) .lqa-mention-pill {
+    color: #4650b5;
+  }
+
+  .law-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .law-cancel-btn:hover:not(:disabled) {
+    color: #f87171;
+    border-color: rgba(248, 113, 113, 0.32);
+  }
+
+  .linear-qa-card {
+    width: 100%;
+    max-width: 680px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .linear-qa-card.is-question {
+    border-color: rgba(245, 158, 11, 0.28);
+    background: rgba(245, 158, 11, 0.05);
+  }
+
+  .linear-qa-card.is-reply {
+    border-color: rgba(94, 106, 210, 0.34);
+    background: rgba(94, 106, 210, 0.07);
+  }
+
+  .lqa-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .lqa-hdr-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .lqa-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .linear-qa-card.is-question .lqa-badge {
+    color: #fbbf24;
+  }
+
+  .linear-qa-card.is-reply .lqa-badge {
+    color: #a5aeff;
+  }
+
+  :global(:root[data-theme='light']) .linear-qa-card.is-question .lqa-badge {
+    color: #b45309;
+  }
+
+  :global(:root[data-theme='light']) .linear-qa-card.is-reply .lqa-badge {
+    color: #4650b5;
+  }
+
+  .lqa-ticket-btn {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid rgba(94, 106, 210, 0.3);
+    background: rgba(94, 106, 210, 0.12);
+    color: #a5aeff;
+    cursor: pointer;
+  }
+
+  :global(:root[data-theme='light']) .lqa-ticket-btn {
+    color: #4650b5;
+  }
+
+  .lqa-mentions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .lqa-time {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .lqa-body {
+    font-size: 13px;
+    color: var(--text-primary);
+  }
+
+  .assistant-spark-badge {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    background: rgba(94, 106, 210, 0.16);
+    border: 1px solid rgba(94, 106, 210, 0.34);
+    color: #a5aeff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .assistant-spark-badge.sm {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+  }
+
+  :global(:root[data-theme='light']) .assistant-spark-badge {
+    background: rgba(94, 106, 210, 0.12);
+    border-color: rgba(94, 106, 210, 0.32);
+    color: #4650b5;
+  }
+
+  .standalone-swarm-wrap {
+    width: 100%;
+    max-width: 680px;
   }
 </style>

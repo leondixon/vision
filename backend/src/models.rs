@@ -77,7 +77,7 @@ pub struct Bot {
     pub created_at: String,
     pub updated_at: String,
     #[serde(default = "default_bot_role")]
-    pub role: String, // "chief_of_staff" | "specialist"
+    pub role: String, // "specialist"
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -88,6 +88,8 @@ pub struct Bot {
     pub antigravity_model: Option<String>,
     #[serde(default = "default_computer_target")]
     pub computer_target: String, // "local" | "cloud"
+    #[serde(default)]
+    pub code_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -208,6 +210,10 @@ pub struct SendMessageReq {
     pub reply_to_id: Option<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    #[serde(default)]
+    pub skill_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -289,6 +295,143 @@ pub struct Skill {
     pub instructions: String,
     pub enabled: bool,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceSkill {
+    #[serde(flatten)]
+    pub skill: Skill,
+    pub bot_name: String,
+}
+
+fn default_trigger_interval() -> i64 {
+    60
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BotTrigger {
+    pub id: String,
+    pub bot_id: String,
+    pub name: String,
+    pub kind: String, // "loop" | "webhook" | "query"
+    pub enabled: bool,
+    pub prompt_template: String,
+    pub interval_minutes: i64,
+    pub has_secret: bool,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub query_type: Option<String>, // "http" | "linear" | "shell"
+    #[serde(default)]
+    pub query_config: serde_json::Value,
+    #[serde(default)]
+    pub only_on_change: bool,
+    #[serde(default)]
+    pub last_query_hash: Option<String>,
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateBotTriggerReq {
+    pub name: String,
+    pub kind: String, // "loop" | "webhook" | "query"
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub prompt_template: String,
+    #[serde(default = "default_trigger_interval")]
+    pub interval_minutes: i64,
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
+    #[serde(default)]
+    pub query_type: Option<String>,
+    #[serde(default)]
+    pub query_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub only_on_change: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UpdateBotTriggerReq {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub prompt_template: Option<String>,
+    #[serde(default)]
+    pub interval_minutes: Option<i64>,
+    #[serde(default)]
+    pub webhook_secret: Option<Option<String>>,
+    #[serde(default)]
+    pub query_type: Option<Option<String>>,
+    #[serde(default)]
+    pub query_config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub only_on_change: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BotJobRun {
+    pub id: String,
+    pub bot_id: String,
+    #[serde(default)]
+    pub trigger_id: Option<String>,
+    #[serde(default)]
+    pub trigger_name: String,
+    #[serde(default)]
+    pub trigger_kind: String, // "loop" | "webhook" | "query" | "manual"
+    pub status: String,       // "running" | "completed" | "failed"
+    #[serde(default)]
+    pub input_preview: String,
+    #[serde(default)]
+    pub output_preview: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BotCodeFileEntry {
+    pub name: String,
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BotCodeTreeResponse {
+    pub bot_id: String,
+    pub code_dir: String,
+    pub files: Vec<BotCodeFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BotCodeFileContentResponse {
+    pub rel_path: String,
+    pub abs_path: String,
+    pub content: String,
+    pub size: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BotCodeExecResponse {
+    pub ok: bool,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -378,7 +521,7 @@ fn default_antigravity_cli_path() -> String {
 }
 
 fn default_antigravity_model() -> String {
-    "flash".to_string()
+    "neon".to_string()
 }
 
 fn default_antigravity_permission_mode() -> String {
@@ -435,7 +578,7 @@ pub struct AppSettings {
     #[serde(default = "default_antigravity_cli_path")]
     pub antigravity_cli_path: String,
     #[serde(default = "default_antigravity_model")]
-    pub antigravity_model: String, // "flash" | "pro" | "flash_lite" | live ACP model ID
+    pub antigravity_model: String, // "neon" | "hydrogen" | live ACP model ID
     #[serde(default)]
     pub antigravity_agent: String,
     #[serde(default)]
@@ -623,6 +766,29 @@ pub struct WorkflowTask {
     pub owner_bot_name: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SwarmTrack {
+    pub title: String,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub model_tier: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SwarmSuggestion {
+    #[serde(default)]
+    pub recommended: bool,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub tracks: Vec<SwarmTrack>,
+    #[serde(default)]
+    pub dismissed: bool,
+    #[serde(default)]
+    pub accepted: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct ThreadWorkflow {
     pub stage: String, // "intake" | "grilling" | "spec_review" | "implementing" | "done"
@@ -671,6 +837,8 @@ pub struct ThreadWorkflow {
     #[serde(default)]
     pub tasks: Vec<WorkflowTask>,
     #[serde(default)]
+    pub swarm_suggestion: Option<SwarmSuggestion>,
+    #[serde(default)]
     pub updated_at: String,
 }
 
@@ -716,6 +884,16 @@ pub struct Thread {
     pub workflow: Option<ThreadWorkflow>,
     #[serde(default)]
     pub projects: Vec<Project>,
+    #[serde(default)]
+    pub linear_issue_id: Option<String>,
+    #[serde(default)]
+    pub linear_issue_identifier: Option<String>,
+    #[serde(default)]
+    pub linear_issue_url: Option<String>,
+    #[serde(default)]
+    pub linear_team_id: Option<String>,
+    #[serde(default)]
+    pub linear_project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -885,10 +1063,15 @@ pub struct UpdateThreadWorkflowReq {
     pub risk: Option<String>,
     pub needs_grill: Option<bool>,
     pub rationale: Option<String>,
+    #[allow(dead_code)]
     pub recommended_team_id: Option<String>,
+    #[allow(dead_code)]
     pub recommended_team_name: Option<String>,
+    #[allow(dead_code)]
     pub recommended_bot_ids: Option<Vec<String>>,
+    #[allow(dead_code)]
     pub recommended_bot_names: Option<Vec<String>>,
+    #[allow(dead_code)]
     pub team_applied: Option<bool>,
     pub spec_markdown: Option<String>,
 }
@@ -896,6 +1079,7 @@ pub struct UpdateThreadWorkflowReq {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ApproveSpecReq {
     pub spec_markdown: Option<String>,
+    #[allow(dead_code)]
     pub apply_recommended_team: Option<bool>,
 }
 
@@ -911,6 +1095,17 @@ pub struct AddParticipantReq {
     pub is_lead: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContextRef {
+    pub kind: String, // "project" | "chat" | "ticket" | "person"
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SendThreadMessageReq {
     pub content: String,
@@ -918,7 +1113,14 @@ pub struct SendThreadMessageReq {
     #[serde(default)]
     pub attachments: Vec<Attachment>,
     #[serde(default)]
+    #[allow(dead_code)]
     pub target_bot_ids: Vec<String>,
+    #[serde(default)]
+    pub context_refs: Vec<ContextRef>,
+    #[serde(default)]
+    pub model_override: Option<String>,
+    #[serde(default)]
+    pub skill_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -959,6 +1161,7 @@ pub enum StreamEvent {
     UserMessage { message: Message },
     Thinking {},
     Delta { text: String },
+    #[allow(dead_code)]
     ThreadCreated { thread: Thread },
     ArtifactCreated { artifact: Artifact, auto_open: bool },
     Done { message: Message, bot: Bot },
@@ -988,6 +1191,7 @@ pub enum ThreadStreamEvent {
     SystemMessage {
         message: ThreadMessage,
     },
+    #[allow(dead_code)]
     ParticipantAdded {
         participant: ThreadParticipant,
         thread: Thread,
@@ -1594,4 +1798,79 @@ pub struct WorkspaceFilesResponse {
     pub active_root: Option<String>,
     pub subpath: String,
     pub entries: Vec<WorkspaceFileEntry>,
+}
+
+// ============================================================================
+// Linear Integration DTOs
+// ============================================================================
+
+fn default_linear_model() -> String {
+    "neon".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinearRepoMapping {
+    pub id: String,
+    pub linear_scope_type: String, // "team" | "project"
+    pub linear_scope_id: String,
+    pub linear_scope_name: String,
+    pub project_id: Option<String>,
+    pub repo_path: String,
+    pub clankers_team_id: Option<String>,
+    #[serde(default = "default_linear_model")]
+    pub default_model: String, // "neon" | "hydrogen"
+    #[serde(default = "default_true")]
+    pub auto_sync_status: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertLinearRepoMappingReq {
+    pub linear_scope_type: String, // "team" | "project"
+    pub linear_scope_id: String,
+    #[serde(default)]
+    pub linear_scope_name: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub repo_path: String,
+    #[serde(default)]
+    pub clankers_team_id: Option<String>,
+    #[serde(default = "default_linear_model")]
+    pub default_model: String,
+    #[serde(default = "default_true")]
+    pub auto_sync_status: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LinearAwaitingInput {
+    pub id: String,
+    pub thread_id: String,
+    pub linear_issue_id: String,
+    #[serde(default)]
+    pub linear_issue_identifier: String,
+    #[serde(default)]
+    pub question_comment_id: Option<String>,
+    pub question_body: String,
+    #[serde(default)]
+    pub mentioned_users: Vec<String>,
+    pub status: String, // "waiting" | "answered" | "cancelled"
+    #[serde(default)]
+    pub response_comment_id: Option<String>,
+    #[serde(default)]
+    pub response_author: Option<String>,
+    #[serde(default)]
+    pub response_body: Option<String>,
+    pub created_at: String,
+    #[serde(default)]
+    pub answered_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LinearWebhookConfig {
+    pub endpoint_path: String,
+    pub local_url: String,
+    pub has_secret: bool,
+    pub active_waiting_count: usize,
 }

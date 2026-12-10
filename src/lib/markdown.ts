@@ -1,3 +1,5 @@
+import type { ContextRef } from './types';
+
 export interface MarkdownHeading {
   id: string;
   level: number;
@@ -8,6 +10,8 @@ export interface RenderMarkdownOptions {
   enableMentions?: boolean;
   botNames?: string[];
   imageBaseUrl?: string;
+  contextRefs?: ContextRef[];
+  matchedRefIndices?: Set<number>;
 }
 
 export interface MarkdownClickHandlers {
@@ -15,6 +19,27 @@ export interface MarkdownClickHandlers {
   onOpenUrl?: (url: string, external: boolean) => void;
   onOpenFile?: (path: string, lineStart?: number, lineEnd?: number) => void;
   onAnchor?: (id: string) => void;
+  onOpenContextRef?: (index: number) => void;
+}
+
+export function parseTicketRefLabel(ref: Pick<ContextRef, 'label' | 'subtitle'>): {
+  code: string;
+  title: string;
+} {
+  const rawLabel = (ref.label || '').trim();
+  const rawSubtitle = (ref.subtitle || '').trim();
+  if (rawSubtitle) {
+    const idMatch = rawLabel.match(/^([A-Z][A-Z0-9]*-\d+)\b/i);
+    return {
+      code: idMatch ? idMatch[1].toUpperCase() : rawLabel,
+      title: rawSubtitle
+    };
+  }
+  const combined = rawLabel.match(/^([A-Z][A-Z0-9]*-\d+)\s*[-:·—]?\s*(.+)$/i);
+  if (combined) {
+    return { code: combined[1].toUpperCase(), title: combined[2].trim() };
+  }
+  return { code: rawLabel, title: '' };
 }
 
 export interface ParsedFileLink {
@@ -611,6 +636,93 @@ function renderCore(input: string, options?: RenderMarkdownOptions): string {
   // 3. Escape remaining HTML
   text = escapeHtml(text);
 
+  // 3.5 Inline @context reference pills (ticket, project, chat, person) BEFORE generic @mentions
+  const ctxRefPlaceholders: string[] = [];
+  if (options?.contextRefs && options.contextRefs.length > 0) {
+    interface RefMatcher {
+      refIndex: number;
+      pattern: string;
+      ref: ContextRef;
+    }
+    const matchers: RefMatcher[] = [];
+    const seenPatterns = new Set<string>();
+    const addMatcher = (refIndex: number, rawPattern: string, ref: ContextRef) => {
+      const trimmed = rawPattern.trim();
+      if (!trimmed) return;
+      const escaped = escapeHtml(trimmed);
+      const key = escaped.toLowerCase();
+      if (seenPatterns.has(key)) return;
+      seenPatterns.add(key);
+      matchers.push({ refIndex, pattern: escaped, ref });
+    };
+
+    options.contextRefs.forEach((ref, refIndex) => {
+      const label = (ref.label || '').trim();
+      if (!label) return;
+      if (ref.kind === 'ticket') {
+        const { code } = parseTicketRefLabel(ref);
+        addMatcher(refIndex, `@${label}`, ref);
+        if (code && code.toLowerCase() !== label.toLowerCase()) {
+          addMatcher(refIndex, `@${code}`, ref);
+        }
+        if (/^[A-Z][A-Z0-9]*-\d+$/i.test(code)) {
+          addMatcher(refIndex, code, ref);
+        }
+      } else if (ref.kind === 'chat') {
+        addMatcher(refIndex, `@${label}`, ref);
+        addMatcher(refIndex, `#${label}`, ref);
+      } else {
+        addMatcher(refIndex, `@${label}`, ref);
+      }
+    });
+
+    // Match longest patterns first so multi-word names and @-prefixed tokens win
+    matchers.sort((a, b) => b.pattern.length - a.pattern.length);
+
+    const buildInlineRefHtml = (ref: ContextRef, refIndex: number): string => {
+      if (ref.kind === 'ticket') {
+        const { code, title } = parseTicketRefLabel(ref);
+        const tooltip = title ? `${code} — ${title}` : code;
+        const aria = `Preview Linear ticket ${tooltip}`;
+        const icon =
+          '<svg class="icr-ico" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z"/><path d="M13 5v2"/><path d="M13 17v2"/><path d="M13 11v2"/></svg>';
+        const titleHtml = title
+          ? `<span class="icr-sep" aria-hidden="true">·</span><span class="icr-title">${escapeHtml(title)}</span>`
+          : '';
+        return `<button type="button" class="inline-ctx-ref is-ticket" data-ctx-ref-idx="${refIndex}" title="${escapeAttr(tooltip)}" aria-label="${escapeAttr(aria)}">${icon}<span class="icr-id">${escapeHtml(code)}</span>${titleHtml}</button>`;
+      }
+      if (ref.kind === 'project') {
+        const tooltip = ref.subtitle ? `${ref.label} — ${ref.subtitle}` : ref.label;
+        const aria = `Preview project ${ref.label}`;
+        const icon =
+          '<svg class="icr-ico" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
+        return `<button type="button" class="inline-ctx-ref is-project" data-ctx-ref-idx="${refIndex}" title="${escapeAttr(tooltip)}" aria-label="${escapeAttr(aria)}">${icon}<span class="icr-name">${escapeHtml(ref.label)}</span></button>`;
+      }
+      if (ref.kind === 'chat') {
+        const displayTitle = (ref.subtitle || '').trim() || ref.label;
+        const tooltip = ref.subtitle ? `#${ref.label} — ${ref.subtitle}` : `#${ref.label}`;
+        const aria = `Preview chat ${tooltip}`;
+        return `<button type="button" class="inline-ctx-ref is-chat" data-ctx-ref-idx="${refIndex}" title="${escapeAttr(tooltip)}" aria-label="${escapeAttr(aria)}"><span class="icr-glyph" aria-hidden="true">#</span><span class="icr-name">${escapeHtml(displayTitle)}</span></button>`;
+      }
+      const tooltip = ref.subtitle ? `${ref.label} (${ref.subtitle})` : ref.label;
+      const aria = `Preview teammate ${ref.label}`;
+      return `<button type="button" class="inline-ctx-ref is-person" data-ctx-ref-idx="${refIndex}" title="${escapeAttr(tooltip)}" aria-label="${escapeAttr(aria)}"><span class="icr-glyph" aria-hidden="true">@</span><span class="icr-name">${escapeHtml(ref.label)}</span></button>`;
+    };
+
+    for (const m of matchers) {
+      const re = new RegExp(
+        `(^|[\\s([{'"]|&quot;|&lt;)(${escapeRegExp(m.pattern)})(?=$|[\\s.,!?:;)\\}'"]|&quot;|&gt;|\\](?!\\())`,
+        'gi'
+      );
+      text = text.replace(re, (_full, prefix: string) => {
+        const placeholderIdx = ctxRefPlaceholders.length;
+        ctxRefPlaceholders.push(buildInlineRefHtml(m.ref, m.refIndex));
+        options.matchedRefIndices?.add(m.refIndex);
+        return `${prefix}\uE000CTXREF_${placeholderIdx}\uE001`;
+      });
+    }
+  }
+
   // 4. Optional @mention highlighting for threads (using dynamic botNames)
   const mentionPlaceholders: string[] = [];
   if (options?.enableMentions) {
@@ -642,6 +754,9 @@ function renderCore(input: string, options?: RenderMarkdownOptions): string {
   let html = renderBlocks(text, inlineCodeRaw, options?.imageBaseUrl);
 
   // 6. Restore placeholders (use callback to avoid $-replacement issues)
+  ctxRefPlaceholders.forEach((pill, idx) => {
+    html = html.replace(`\uE000CTXREF_${idx}\uE001`, () => pill);
+  });
   mentionPlaceholders.forEach((pill, idx) => {
     html = html.replace(`@@MENTION_${idx}@@`, () => pill);
   });
@@ -684,6 +799,17 @@ export function handleMarkdownClickEvent(
 ): boolean {
   const target = e.target as HTMLElement | null;
   if (!target) return false;
+
+  const ctxRefBtn = target.closest<HTMLButtonElement>('button.inline-ctx-ref[data-ctx-ref-idx]');
+  if (ctxRefBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    const parsedIdx = Number.parseInt(ctxRefBtn.dataset.ctxRefIdx ?? '', 10);
+    if (Number.isFinite(parsedIdx) && parsedIdx >= 0) {
+      handlers.onOpenContextRef?.(parsedIdx);
+    }
+    return true;
+  }
 
   const copyBtn = target.closest<HTMLButtonElement>('.code-copy-btn');
   if (copyBtn) {
@@ -817,6 +943,25 @@ export function renderThreadMarkdown(raw: string, botNames?: string[]): string {
   return cachedRender(`t\0${namesKey}\0${raw}`, () =>
     renderCore(stripAcpActivityMarkers(raw), { enableMentions: true, botNames })
   );
+}
+
+export function renderThreadMarkdownWithContextRefs(
+  raw: string,
+  botNames?: string[],
+  contextRefs?: ContextRef[]
+): { html: string; matchedIndices: Set<number> } {
+  const matchedIndices = new Set<number>();
+  if (!raw) return { html: '', matchedIndices };
+  if (!contextRefs || contextRefs.length === 0) {
+    return { html: renderThreadMarkdown(raw, botNames), matchedIndices };
+  }
+  const html = renderCore(stripAcpActivityMarkers(raw), {
+    enableMentions: true,
+    botNames,
+    contextRefs,
+    matchedRefIndices: matchedIndices
+  });
+  return { html, matchedIndices };
 }
 
 export function formatClockTime(iso: string): string {

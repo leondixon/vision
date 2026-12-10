@@ -22,7 +22,6 @@
     Archive,
     ArchiveRestore,
     Hash,
-    Crown,
     CheckCircle2,
     CircleDot,
     RotateCcw,
@@ -32,13 +31,21 @@
     Zap,
     ChevronLeft,
     ChevronRight,
+    ChevronDown,
     Layers,
     Bot as BotIcon,
     AlertTriangle,
     Circle,
     ArrowRight,
     Cloud,
-    Laptop
+    Laptop,
+    Inbox,
+    ListChecks,
+    FolderGit2,
+    RefreshCw,
+    Kanban,
+    SquarePen,
+    CircleDashed
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import TypingDots from './TypingDots.svelte';
@@ -52,7 +59,7 @@
     quotaFillColor,
     shortQuotaGroupName
   } from '../usage';
-  import type { Bot, Project, Team, Thread } from '../types';
+  import type { Bot, Project, Thread } from '../types';
 
   let {
     onNavBack,
@@ -63,8 +70,20 @@
   } = $props();
 
   let hoveredAgentId = $state<string | null>(null);
-  let hoverPos = $state<{ top: number; left: number }>({ top: 160, left: 286 });
+  let hoverPos = $state<{ top: number; left: number }>({ top: 160, left: 244 });
   let hoverLeaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let localWorkspaceOpen = $state(false);
+
+  const runningSwarmThreads = $derived.by(() =>
+    store.threads
+      .filter(
+        (t) =>
+          !t.parent_thread_id &&
+          t.status !== 'archived' &&
+          (store.isThreadStreaming(t.id) || store.getThreadWorkingBots(t.id).length > 0)
+      )
+      .slice(0, 10)
+  );
 
   function openAgentHover(botId: string, el: HTMLElement | null) {
     if (hoverLeaveTimer) {
@@ -106,7 +125,6 @@
   let userMenuOpen = $state(false);
   let botContextMenu = $state<{ bot: Bot; x: number; y: number } | null>(null);
   let threadContextMenu = $state<{ thread: Thread; x: number; y: number } | null>(null);
-  let teamContextMenu = $state<{ team: Team; x: number; y: number } | null>(null);
   let projectContextMenu = $state<{ project: Project; x: number; y: number } | null>(null);
 
   let renamingBotId = $state<string | null>(null);
@@ -117,7 +135,6 @@
 
   let sectionPopover = $state<{ bot: Bot; x: number; y: number } | null>(null);
   let sectionDraft = $state('');
-  let confirmDeleteTeamId = $state<string | null>(null);
   let confirmDeleteProjectId = $state<string | null>(null);
 
   function focusOnMount(node: HTMLElement) {
@@ -140,12 +157,11 @@
     }
   }
 
-  const chief = $derived(store.chiefOfStaffBot);
   const specialistBuckets = $derived.by(() => {
     const pinned: Bot[] = [];
     const unsectioned: Bot[] = [];
     const groups = new Map<string, Bot[]>();
-    for (const bot of store.specialistBots) {
+    for (const bot of store.bots) {
       if (bot.pinned) {
         pinned.push(bot);
         continue;
@@ -256,13 +272,6 @@
     threadContextMenu = { thread, x, y };
   }
 
-  function openTeamContext(e: MouseEvent, team: Team) {
-    e.preventDefault();
-    closeMenus();
-    const { x, y } = clampMenuPos(e.clientX, e.clientY, 224, 170);
-    teamContextMenu = { team, x, y };
-  }
-
   function openProjectContext(e: MouseEvent, project: Project) {
     e.preventDefault();
     closeMenus();
@@ -275,10 +284,8 @@
     userMenuOpen = false;
     botContextMenu = null;
     threadContextMenu = null;
-    teamContextMenu = null;
     projectContextMenu = null;
     sectionPopover = null;
-    confirmDeleteTeamId = null;
     confirmDeleteProjectId = null;
   }
 
@@ -288,7 +295,6 @@
         userMenuOpen ||
         botContextMenu ||
         threadContextMenu ||
-        teamContextMenu ||
         projectContextMenu ||
         sectionPopover
     );
@@ -349,71 +355,6 @@
 
     return null;
   }
-
-  const threadTeamLabelById = $derived.by(() => {
-    const teams = store.teams;
-    const teamById = new Map<string, Team>();
-    const teamByName = new Map<string, Team>();
-    for (const t of teams) {
-      teamById.set(t.id, t);
-      const norm = t.name.trim().toLowerCase();
-      if (norm) teamByName.set(norm, t);
-    }
-
-    const out = new Map<string, { name: string; title: string } | null>();
-    for (const thread of visibleThreads) {
-      let label: { name: string; title: string } | null = null;
-      const wf = thread.workflow;
-      if (wf?.team_applied && (wf.recommended_team_id || wf.recommended_team_name?.trim())) {
-        const recId = wf.recommended_team_id?.trim() || '';
-        const recName = wf.recommended_team_name?.trim() || '';
-        const matched =
-          (recId ? teamById.get(recId) : undefined) ??
-          (recName ? teamByName.get(recName.toLowerCase()) : undefined);
-        if (matched && matched.name.trim()) {
-          const name = matched.name.trim();
-          const members = matched.members.map((m) => m.name).filter(Boolean);
-          label = { name, title: members.join(', ') || name };
-        } else if (recName) {
-          label = { name: recName, title: recName };
-        }
-      }
-
-      if (!label) {
-        const participants = thread.participants ?? [];
-        if (participants.length >= 2 && teams.length > 0) {
-          const participantIds = new Set(participants.map((p) => p.bot_id));
-          let bestTeam: Team | null = null;
-          let bestExact = false;
-          let bestSize = 0;
-
-          for (const team of teams) {
-            if (team.members.length < 2 || !team.name.trim()) continue;
-            if (!team.members.every((m) => participantIds.has(m.bot_id))) continue;
-            const isExact = team.members.length === participantIds.size;
-            const size = team.members.length;
-            if (
-              !bestTeam ||
-              (isExact && !bestExact) ||
-              (isExact === bestExact && size > bestSize)
-            ) {
-              bestTeam = team;
-              bestExact = isExact;
-              bestSize = size;
-            }
-          }
-
-          if (bestTeam) {
-            const name = bestTeam.name.trim();
-            const members = bestTeam.members.map((m) => m.name).filter(Boolean);
-            label = { name, title: members.join(', ') || name };
-          }
-        }
-      }
-      out.set(thread.id, label);
-    }
-    return out;
-  });
 
   function startRenameBot(bot: Bot) {
     botContextMenu = null;
@@ -476,7 +417,7 @@
 <svelte:window onclick={closeMenus} onkeydowncapture={handleWindowKeydownCapture} />
 
 <aside class="sidebar">
-  <!-- Top drag header with native macOS traffic light inset -->
+  <!-- Top macOS traffic-light safe drag strip -->
   <div class="sidebar-header">
     <div class="history-nav" role="group" aria-label="Navigation history">
       <button
@@ -487,7 +428,7 @@
         disabled={!navHistory.canGoBack}
         onclick={() => onNavBack?.()}
       >
-        <ChevronLeft size={14} strokeWidth={2.2} />
+        <ChevronLeft size={13} strokeWidth={2} />
       </button>
       <button
         type="button"
@@ -497,28 +438,138 @@
         disabled={!navHistory.canGoForward}
         onclick={() => onNavForward?.()}
       >
-        <ChevronRight size={14} strokeWidth={2.2} />
+        <ChevronRight size={13} strokeWidth={2} />
       </button>
     </div>
+  </div>
 
-    <div class="header-actions">
+  <!-- Linear Workspace Switcher & Compact Action Row -->
+  <div class="linear-ws-row">
+    <div class="plus-wrap ws-left-wrap">
       <button
         type="button"
-        class="quick-task-btn"
-        disabled={startingQuickTask}
-        title="Start a simple task with all workspace agents"
-        aria-label="Start a simple task with all workspace agents"
+        class="ws-switcher-btn"
+        title="Workspace menu & Quick actions"
+        aria-label="Workspace menu"
+        aria-haspopup="menu"
+        aria-expanded={plusMenuOpen}
         onclick={(e) => {
           e.stopPropagation();
-          runQuickTask();
+          const next = !plusMenuOpen;
+          closeMenus();
+          plusMenuOpen = next;
         }}
       >
-        <Zap size={12} strokeWidth={2.2} />
-        <span>{startingQuickTask ? 'Starting…' : 'Quick Task'}</span>
+        <span class="ws-org-badge" aria-hidden="true">
+          {(store.linearWorkspace?.organization?.name || 'Clankers').slice(0, 1).toUpperCase()}
+        </span>
+        <span class="ws-org-name">
+          {store.linearWorkspace?.organization?.name || 'Clankers'}
+        </span>
+        <ChevronDown size={12} class="ws-org-chev" />
       </button>
 
+      {#if plusMenuOpen}
+        <div
+          class="dropdown-menu plus-dropdown"
+          role="menu"
+          tabindex="-1"
+          onclick={(e) => e.stopPropagation()}
+          onkeydown={(e) => e.key === 'Escape' && closeMenus()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            class="menu-item"
+            onclick={() => {
+              plusMenuOpen = false;
+              store.openCreateThread();
+            }}
+          >
+            <SquarePen size={14} />
+            <span>New Chat (C)</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="menu-item"
+            disabled={startingQuickTask}
+            onclick={() => {
+              plusMenuOpen = false;
+              runQuickTask();
+            }}
+          >
+            <Zap size={14} />
+            <span>{startingQuickTask ? 'Starting Quick Task…' : 'Quick Task (All Agents)'}</span>
+          </button>
+          <div class="menu-divider"></div>
+          <button
+            type="button"
+            role="menuitem"
+            class="menu-item"
+            onclick={() => {
+              plusMenuOpen = false;
+              store.openCreateProject();
+            }}
+          >
+            <Folder size={14} />
+            <span>New Project</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="menu-item"
+            onclick={() => {
+              plusMenuOpen = false;
+              store.createBotOpen = true;
+            }}
+          >
+            <Plus size={14} />
+            <span>Create a Bot</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="menu-item"
+            onclick={openManageBots}
+          >
+            <SlidersHorizontal size={14} />
+            <span>Manage Bots</span>
+          </button>
+          <div class="menu-divider"></div>
+          <button
+            type="button"
+            role="menuitem"
+            class="menu-item"
+            onclick={() => {
+              plusMenuOpen = false;
+              store.settingsTab = 'general';
+              store.settingsOpen = true;
+            }}
+          >
+            <Settings size={14} />
+            <span>Preferences</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            class="menu-item"
+            onclick={() => {
+              plusMenuOpen = false;
+              store.connectAppsOpen = true;
+            }}
+          >
+            <LayoutGrid size={14} />
+            <span>Connect Apps &amp; Integrations</span>
+          </button>
+        </div>
+      {/if}
+    </div>
+
+    <div class="ws-right-actions">
       <button
-        class="icon-circle"
+        type="button"
+        class="ws-icon-btn"
         title="Search (⌘K)"
         aria-label="Search"
         onclick={(e) => {
@@ -527,157 +578,82 @@
           store.searchOpen = true;
         }}
       >
-        <Search size={15} strokeWidth={1.9} />
+        <Search size={14} strokeWidth={1.85} />
       </button>
 
-      <div class="plus-wrap">
-        <button
-          class="icon-circle"
-          title="New Bot or Thread"
-          aria-label="New Bot or Thread"
-          onclick={(e) => {
-            e.stopPropagation();
-            const next = !plusMenuOpen;
-            closeMenus();
-            plusMenuOpen = next;
-          }}
-        >
-          <Plus size={16} strokeWidth={1.9} />
-        </button>
-
-        {#if plusMenuOpen}
-          <div
-            class="dropdown-menu plus-dropdown"
-            role="menu"
-            tabindex="-1"
-            onclick={(e) => e.stopPropagation()}
-            onkeydown={(e) => e.key === 'Escape' && closeMenus()}
-          >
-            <button
-              class="menu-item"
-              onclick={() => {
-                plusMenuOpen = false;
-                store.openCreateThread();
-              }}
-            >
-              <Hash size={15} />
-              <span>New Thread</span>
-            </button>
-            <button
-              class="menu-item"
-              onclick={() => {
-                plusMenuOpen = false;
-                store.openCreateTeam();
-              }}
-            >
-              <Users size={15} />
-              <span>New Team</span>
-            </button>
-            <button
-              class="menu-item"
-              onclick={() => {
-                plusMenuOpen = false;
-                store.openCreateProject();
-              }}
-            >
-              <Folder size={15} />
-              <span>New Project</span>
-            </button>
-            <button
-              class="menu-item"
-              onclick={() => {
-                plusMenuOpen = false;
-                store.createBotOpen = true;
-              }}
-            >
-              <Plus size={15} />
-              <span>Create a Bot</span>
-            </button>
-            <button
-              class="menu-item"
-              onclick={() => {
-                plusMenuOpen = false;
-                store.teamBotsOpen = true;
-              }}
-            >
-              <Users size={15} />
-              <span>Browse Team Bots</span>
-            </button>
-            <button
-              class="menu-item"
-              onclick={openManageBots}
-            >
-              <SlidersHorizontal size={15} />
-              <span>Manage Bots</span>
-            </button>
-            <div class="menu-divider"></div>
-            <button
-              class="menu-item"
-              onclick={() => {
-                plusMenuOpen = false;
-                store.connectAppsOpen = true;
-              }}
-            >
-              <LayoutGrid size={15} />
-              <span>Connect Apps & Integrations</span>
-            </button>
-          </div>
-        {/if}
-      </div>
+      <button
+        type="button"
+        class="ws-icon-btn compose"
+        title="New Chat (C)"
+        aria-label="New Chat"
+        onclick={(e) => {
+          e.stopPropagation();
+          closeMenus();
+          store.openCreateThread();
+        }}
+      >
+        <SquarePen size={14} strokeWidth={1.85} />
+      </button>
     </div>
   </div>
 
-  <!-- Main Scrollable Navigation -->
+  <!-- Main Scrollable Navigation (Headless Linear + Universal @ Chat Harness) -->
   <div class="bot-list">
-    <!-- Global Workspace Views -->
-    <div class="section-header-row global-hdr">
-      <span class="section-label">Global</span>
+    <!-- Needs You / Running -->
+    <div class="linear-primary-nav">
+      <button
+        type="button"
+        class="lnav-row"
+        class:selected={store.activeView === 'action_cards' && !store.botSettingsOpen}
+        onclick={() => store.openActionCards()}
+      >
+        <span class="lnav-ico"><Inbox size={14} strokeWidth={1.8} /></span>
+        <span class="lnav-label">Inbox</span>
+        {#if store.openGlobalActionCards.length + store.unreadLinearNotifications.length > 0}
+          <span class="lnav-badge is-indigo">
+            {store.openGlobalActionCards.length + store.unreadLinearNotifications.length}
+          </span>
+        {/if}
+      </button>
     </div>
 
-    <button
-      type="button"
-      class="global-nav-row"
-      class:selected={store.activeView === 'action_cards' && !store.botSettingsOpen}
-      onclick={() => store.openActionCards()}
-    >
-      <span class="global-nav-ico is-cards"><Layers size={14} /></span>
-      <span class="global-nav-label">Action Cards</span>
-      {#if store.openGlobalActionCards.length > 0}
-        <span class="global-count-pill is-warn">{store.openGlobalActionCards.length}</span>
-      {:else if store.globalActionCards.length > 0}
-        <span class="global-done-ico" title="All caught up">
-          <CheckCircle2 size={13} />
-        </span>
-      {/if}
-    </button>
+    {#if runningSwarmThreads.length > 0}
+      <div class="linear-sec-hdr">
+        <span class="linear-sec-label">Active swarms</span>
+        <span class="lnav-count">{runningSwarmThreads.length}</span>
+      </div>
 
-    <button
-      type="button"
-      class="global-nav-row"
-      class:selected={(store.activeView === 'all_agents' || (store.botSettingsOpen && store.botSettingsReturnView === 'all_agents'))}
-      onclick={() => store.openAllAgents(null)}
-    >
-      <span class="global-nav-ico is-agents"><BotIcon size={14} /></span>
-      <span class="global-nav-label">All Agents</span>
-      <span class="global-nav-right">
-        {#if store.isAnyBotWorking}
-          <TypingDots size={4} color="#f59e0b" />
-        {/if}
-        <span class="global-count-muted">{store.bots.length}</span>
-      </span>
-    </button>
+      <div class="linear-swarms-list">
+        {#each runningSwarmThreads as st (st.id)}
+          <button
+            type="button"
+            class="lnav-row compact linear-swarm-row"
+            class:selected={store.activeView === 'thread' &&
+              !store.botSettingsOpen &&
+              store.activeThread?.id === st.id}
+            onclick={() => store.selectThread(st.id)}
+          >
+            <TypingDots size={3.2} color="#f59e0b" />
+            {#if st.linear_issue_identifier}
+              <span class="swarm-id-mono">{st.linear_issue_identifier}</span>
+            {/if}
+            <span class="lnav-label">{st.title.replace(/^[^:]+:\s*/, '') || st.slug}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
 
-    <!-- Threads Section (Primary) -->
+    <!-- Primary Chats List -->
     <div class="section-header-row threads-hdr">
       <span class="section-label">
-        {showArchivedThreads ? 'Archived Threads' : 'Threads'}
+        {showArchivedThreads ? 'Archived chats' : 'Chats'}
       </span>
       <div class="section-hdr-actions">
         {#if archivedThreads.length > 0 || showArchivedThreads}
           <button
             class="archive-filter-btn"
             class:active={showArchivedThreads}
-            title={showArchivedThreads ? 'Show active threads' : `Show archived threads (${archivedThreads.length})`}
+            title={showArchivedThreads ? 'Show active chats' : `Show archived chats (${archivedThreads.length})`}
             onclick={() => (showArchivedThreads = !showArchivedThreads)}
           >
             <Archive size={11} />
@@ -688,9 +664,9 @@
           class="section-plus"
           class:active={store.activeView === 'new_thread' && !store.botSettingsOpen}
           aria-pressed={store.activeView === 'new_thread' && !store.botSettingsOpen}
-          title="New Thread"
+          title="New Chat (C)"
           onclick={() => store.openCreateThread()}
-          aria-label="Create new thread"
+          aria-label="Start new chat"
         >
           <Plus size={13} strokeWidth={2.2} />
         </button>
@@ -700,19 +676,18 @@
     {#if activeThreads.length === 0 && archivedThreads.length === 0}
       <button class="empty-threads-btn" onclick={() => store.openCreateThread()}>
         <Hash size={13} />
-        <span>Start your first thread</span>
+        <span>Start your first chat</span>
       </button>
     {:else if visibleThreads.length === 0}
       <div class="empty-filter-note">
-        {showArchivedThreads ? 'No archived threads.' : 'All threads are archived.'}
+        {showArchivedThreads ? 'No archived chats.' : 'All chats are archived.'}
       </div>
     {:else}
       {#each visibleThreads as thread (thread.id)}
         {@const tWorking = store.getThreadWorkingBots(thread.id)}
         {@const tBusy = store.isThreadStreaming(thread.id) || tWorking.length > 0}
         {@const tProject = getThreadProjectLabel(thread)}
-        {@const tTeam = threadTeamLabelById.get(thread.id) ?? null}
-        {@const hasBotsOrTeam = Boolean(tTeam || tWorking.length > 0 || thread.participants.length > 0)}
+        {@const tAwaitingLinear = store.hasWaitingLinearInput(thread.id)}
         <div
           class="thread-row"
           class:selected={store.activeView === 'thread' && !store.botSettingsOpen && store.activeThread?.id === thread.id}
@@ -731,7 +706,7 @@
           }}
         >
           <div class="thread-top">
-            <span class="thread-hash"><Hash size={13} strokeWidth={2.2} /></span>
+            <span class="thread-hash"><Hash size={12.5} strokeWidth={2} /></span>
             {#if renamingThreadId === thread.id}
               <!-- svelte-ignore a11y_autofocus -->
               <input
@@ -768,7 +743,7 @@
                   {#if tWorking.length > 1}
                     <span class="twi-count">{tWorking.length}</span>
                   {/if}
-                  <TypingDots size={4} color="#f59e0b" />
+                  <TypingDots size={3.5} color="#f59e0b" />
                 </span>
               {:else if (thread.open_decision_count ?? 0) > 0}
                 <span
@@ -778,6 +753,8 @@
                   <CircleDot size={10} />
                   <span>{thread.open_decision_count}</span>
                 </span>
+              {:else if thread.worktree_branch}
+                <span class="swarm-status-dot ready" title={`Worktree ready: ${thread.worktree_branch}`}></span>
               {:else if thread.status === 'resolved'}
                 <span class="resolved-pill" title="Resolved">
                   <CheckCircle2 size={12} />
@@ -794,38 +771,27 @@
             </div>
           </div>
 
-          {#if tBusy || thread.last_message_preview || thread.title || (thread.side_thread_count ?? 0) > 0}
-            <div class="thread-sub">
-              {#if tBusy}
-                <div class="thread-preview is-working-preview">
-                  {#if tWorking.length > 0}
-                    Working: {tWorking.map((b) => b.name).join(', ')}
-                  {:else}
-                    Working…
-                  {/if}
-                </div>
-              {:else}
-                <div class="thread-preview">
-                  {thread.last_message_preview || thread.title}
-                </div>
-              {/if}
-
-              {#if (thread.side_thread_count ?? 0) > 0}
-                <div class="thread-meta-right">
-                  <span
-                    class="side-count-pill"
-                    title="{thread.side_thread_count} side {thread.side_thread_count === 1 ? 'thread' : 'threads'}"
-                  >
-                    <GitBranch size={9.5} />
-                    <span>{thread.side_thread_count}</span>
-                  </span>
-                </div>
-              {/if}
-            </div>
-          {/if}
-
-          {#if tProject || hasBotsOrTeam}
+          {#if thread.linear_issue_identifier || tAwaitingLinear || tProject}
             <div class="thread-project-row">
+              {#if thread.linear_issue_identifier}
+                <span
+                  class="chat-ticket-chip"
+                  title={`Linked Linear ticket ${thread.linear_issue_identifier}`}
+                >
+                  @{thread.linear_issue_identifier}
+                </span>
+              {/if}
+
+              {#if tAwaitingLinear}
+                <span
+                  class="chat-awaiting-chip"
+                  title="Waiting for a teammate reply on Linear"
+                >
+                  <span class="await-dot" aria-hidden="true"></span>
+                  <span>Awaiting Linear</span>
+                </span>
+              {/if}
+
               {#if tProject}
                 <span
                   class="thread-project-tag"
@@ -834,54 +800,11 @@
                     ? `Project: ${tProject.label} and ${tProject.extraCount} more`
                     : `Project: ${tProject.label}`}
                 >
-                  <span class="thread-project-name">{tProject.label}</span>
+                  <span class="thread-project-name">@{tProject.label}</span>
                   {#if tProject.extraCount > 0}
                     <span class="thread-project-extra">+{tProject.extraCount}</span>
                   {/if}
                 </span>
-              {/if}
-
-              {#if tProject && hasBotsOrTeam}
-                <span class="thread-subtext-sep" aria-hidden="true">·</span>
-              {/if}
-
-              {#if tTeam}
-                <span
-                  class="thread-team-tag"
-                  title={tWorking.length > 0
-                    ? `${tTeam.title !== tTeam.name ? `${tTeam.name}: ${tTeam.title}` : tTeam.name} — Working: ${tWorking.map((b) => b.name).join(', ')}`
-                    : tTeam.title !== tTeam.name
-                      ? `${tTeam.name}: ${tTeam.title}`
-                      : tTeam.name}
-                  aria-label={`Team: ${tTeam.name}`}
-                >
-                  <span class="thread-team-name">{tTeam.name}</span>
-                  {#if tWorking.length > 0}
-                    <span class="thread-team-working-dot" aria-hidden="true"></span>
-                  {/if}
-                </span>
-              {:else if tWorking.length > 0}
-                <div
-                  class="mini-stack thread-bots-stack"
-                  aria-label={`Working bots: ${tWorking.map((b) => b.name).join(', ')}`}
-                >
-                  {#each tWorking.slice(0, 3) as wb (wb.id)}
-                    <span class="mini-av is-working" title={`${wb.name} is working`}>
-                      <BotAvatar shape={wb.shape} color={wb.color} size={13} outlined={true} animate="think" />
-                    </span>
-                  {/each}
-                </div>
-              {:else if thread.participants.length > 0}
-                <div
-                  class="mini-stack thread-bots-stack"
-                  aria-label={`Bots: ${thread.participants.map((p) => p.name).join(', ')}`}
-                >
-                  {#each thread.participants.slice(0, 3) as p (p.bot_id)}
-                    <span class="mini-av" title={p.name}>
-                      <BotAvatar shape={p.shape} color={p.color} size={13} outlined={true} />
-                    </span>
-                  {/each}
-                </div>
               {/if}
             </div>
           {/if}
@@ -889,130 +812,37 @@
       {/each}
     {/if}
 
-    <!-- Thread Agents Section (contextual to active thread) -->
-    {#if store.activeView === 'thread' && !store.botSettingsOpen && store.activeThread && store.activeThread.participants.length > 0}
-      {@const activeThread = store.activeThread}
-      <div class="section-header-row thread-agents-hdr">
-        <span class="section-label">Thread Agents</span>
-        <span class="section-count-badge">{activeThread.participants.length}</span>
-      </div>
+    <!-- Tucked Bots & Repos Drawer -->
+    <button
+      type="button"
+      class="local-ws-toggle"
+      aria-expanded={localWorkspaceOpen}
+      onclick={() => (localWorkspaceOpen = !localWorkspaceOpen)}
+    >
+      {#if localWorkspaceOpen}
+        <ChevronDown size={12} />
+      {:else}
+        <ChevronRight size={12} />
+      {/if}
+      <span>Bots &amp; Repos</span>
+    </button>
 
-      {#each activeThread.participants as p (p.bot_id)}
-        {@const botWorkCtx = store.getBotWorkingContext(p.bot_id)}
-        {@const latestTask = store.globalAgentTasks.find(
-          (t) => t.bot_id === p.bot_id && t.thread_id === activeThread.id
-        )}
-        <div
-          class="thread-agent-row"
-          class:working={botWorkCtx !== null}
-          class:hovered={hoveredAgentId === p.bot_id}
-          role="button"
-          tabindex="0"
-          onclick={() => store.openAllAgents(p.bot_id)}
-          onkeydown={(e) => e.key === 'Enter' && store.openAllAgents(p.bot_id)}
-          onmouseenter={(e) => openAgentHover(p.bot_id, e.currentTarget as HTMLElement)}
-          onmouseleave={scheduleCloseHover}
-          onfocus={(e) => openAgentHover(p.bot_id, e.currentTarget as HTMLElement)}
-          onblur={scheduleCloseHover}
-        >
-          <span class="lead-slot">
-            <BotAvatar
-              shape={p.shape}
-              color={p.color}
-              size={20}
-              animate={botWorkCtx ? 'think' : 'none'}
-            />
-          </span>
-          <span class="ta-name">{p.name}</span>
-          {#if botWorkCtx}
-            <span class="ta-state is-working">
-              <TypingDots size={4} color="#f59e0b" />
-            </span>
-          {:else if latestTask?.status === 'blocked' || latestTask?.status === 'needs_input'}
-            <span class="ta-state is-blocked" title="Needs decision">
-              <AlertTriangle size={11} />
-            </span>
-          {:else}
-            <span class="ta-state is-idle">idle</span>
-          {/if}
-        </div>
-      {/each}
-    {/if}
-
-    <!-- Teams Section -->
-    <div class="section-header-row teams-hdr">
-      <span class="section-label">Teams</span>
-      <div class="section-hdr-actions">
-        <button
-          class="section-plus"
-          title="New Team"
-          onclick={() => store.openCreateTeam()}
-          aria-label="Create new team"
-        >
-          <Plus size={13} strokeWidth={2.2} />
-        </button>
-      </div>
-    </div>
-
-    {#if store.teams.length === 0}
-      <button class="empty-threads-btn" onclick={() => store.openCreateTeam()}>
-        <Users size={13} />
-        <span>Create your first team</span>
-      </button>
-    {:else}
-      {#each store.teams as team (team.id)}
-        <div
-          class="team-row"
-          role="group"
-          oncontextmenu={(e) => openTeamContext(e, team)}
-        >
-          <button
-            type="button"
-            class="team-row-main"
-            title={team.description || `Start thread with ${team.name}`}
-            onclick={() => store.openCreateThread(team.id)}
-          >
-            <span class="lead-slot"><span class="team-dot" style:background={team.color}></span></span>
-            <span class="team-name">{team.name}</span>
-
-            {#if team.members.length > 0}
-              <div class="mini-stack team-stack">
-                {#each team.members.slice(0, 3) as m (m.bot_id)}
-                  <span class="mini-av">
-                    <BotAvatar shape={m.shape} color={m.color} size={16} outlined={true} />
-                  </span>
-                {/each}
-              </div>
-            {/if}
-
-            {#if (team.projects?.length ?? 0) > 0}
-              <span
-                class="team-proj-badge"
-                title={(team.projects ?? []).map((p) => `${p.name}: ${p.path}`).join('\n')}
-              >
-                <Folder size={10} />
-                <span>{team.projects?.length}</span>
-              </span>
-            {/if}
-
-            <span class="team-count">{team.members.length}</span>
-          </button>
-
-          <button
-            type="button"
-            class="team-edit-btn"
-            title="Edit team"
-            aria-label="Edit {team.name}"
-            onclick={(e) => {
-              e.stopPropagation();
-              store.openEditTeam(team);
-            }}
-          >
-            <Pencil size={12} />
-          </button>
-        </div>
-      {/each}
-    {/if}
+    {#if localWorkspaceOpen}
+    <button
+      type="button"
+      class="global-nav-row"
+      class:selected={(store.activeView === 'all_agents' || (store.botSettingsOpen && store.botSettingsReturnView === 'all_agents'))}
+      onclick={() => store.openAllAgents(null)}
+    >
+      <span class="global-nav-ico is-agents"><BotIcon size={14} /></span>
+      <span class="global-nav-label">Autonomous Bots</span>
+      <span class="global-nav-right">
+        {#if store.isAnyBotWorking}
+          <TypingDots size={4} color="#f59e0b" />
+        {/if}
+        <span class="global-count-muted">{store.bots.length}</span>
+      </span>
+    </button>
 
     <!-- Projects Section -->
     <div class="section-header-row teams-hdr">
@@ -1045,7 +875,7 @@
             type="button"
             class="team-row-main"
             title={`Start thread with ${project.name} (${project.path})`}
-            onclick={() => store.openCreateThread(null, project.id)}
+            onclick={() => store.openCreateThread(project.id)}
           >
             <span class="proj-row-ico" style:color={project.color}><Folder size={13} /></span>
             <div class="proj-row-copy">
@@ -1100,17 +930,9 @@
             <Plus size={13} />
             <span>Create a Bot</span>
           </button>
-          <button class="empty-bots-btn" onclick={() => (store.teamBotsOpen = true)}>
-            <Users size={13} />
-            <span>Templates</span>
-          </button>
         </div>
       </div>
     {:else}
-      {#if chief}
-        {@render botRow(chief)}
-      {/if}
-
       {#if pinnedSpecialists.length > 0}
         {#each pinnedSpecialists as bot (bot.id)}
           {@render botRow(bot)}
@@ -1128,9 +950,11 @@
         {/each}
       {/each}
     {/if}
+    {/if}
   </div>
 
-  <!-- Antigravity 5h & Weekly Quota Strip -->
+  <!-- Antigravity 5h & Weekly Quota Strip (tucked when drawer collapsed) -->
+  {#if localWorkspaceOpen}
   <div class="ag-usage-strip">
     {#if store.antigravityUsage?.available && antigravityGroups.length > 0}
       <button
@@ -1274,8 +1098,49 @@
       </button>
     {/if}
   </div>
+  {/if}
 
-  <!-- Bottom User & Apps Bar -->
+  <!-- Compact Bottom Utility Strip: Linear (Headless), Repos, Settings -->
+  <div class="headless-utility-strip" role="region" aria-label="Workspace utilities">
+    <button
+      type="button"
+      class="util-pill linear-pill"
+      class:connected={store.linearConnected}
+      title={store.linearConnected
+        ? 'Headless Linear connected — click to manage'
+        : 'Connect Linear API key for headless @ticket & @person context'}
+      onclick={() => (store.linearConnectModalOpen = true)}
+    >
+      <span class="util-dot" aria-hidden="true"></span>
+      <span>{store.linearConnected ? 'Linear' : 'Connect Linear'}</span>
+    </button>
+
+    <button
+      type="button"
+      class="util-pill"
+      title="Add or manage local git repositories"
+      onclick={() => store.openCreateProject()}
+    >
+      <FolderGit2 size={11.5} />
+      <span>Repos{#if store.projects.length > 0} ({store.projects.length}){/if}</span>
+    </button>
+
+    <button
+      type="button"
+      class="util-icon-btn"
+      title="Settings (⌘,)"
+      aria-label="Open Settings"
+      onclick={() => {
+        closeMenus();
+        store.settingsTab = 'general';
+        store.settingsOpen = true;
+      }}
+    >
+      <Settings size={13} />
+    </button>
+  </div>
+
+  <!-- Bottom User & Apps Bar (slim Linear-style 36px footer) -->
   <div class="sidebar-footer">
     <div class="user-wrap">
       <button
@@ -1727,68 +1592,6 @@
   </div>
 {/if}
 
-<!-- Right-click Team Context Menu -->
-{#if teamContextMenu}
-  {@const team = teamContextMenu.team}
-  <div
-    class="dropdown-menu ctx-menu"
-    role="menu"
-    tabindex="-1"
-    use:focusOnMount
-    style:left="{teamContextMenu.x}px"
-    style:top="{teamContextMenu.y}px"
-    onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        closeMenus();
-      }
-    }}
-  >
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = team;
-        teamContextMenu = null;
-        store.openCreateThread(target.id);
-      }}
-    >
-      <Hash size={15} />
-      <span>Start thread with team</span>
-    </button>
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = team;
-        teamContextMenu = null;
-        store.openEditTeam(target);
-      }}
-    >
-      <Pencil size={15} />
-      <span>Edit team</span>
-    </button>
-
-    <div class="menu-divider"></div>
-
-    <button
-      class="menu-item danger"
-      onclick={() => {
-        const target = team;
-        if (confirmDeleteTeamId !== target.id) {
-          confirmDeleteTeamId = target.id;
-          return;
-        }
-        closeMenus();
-        store.deleteTeam(target.id);
-      }}
-    >
-      <Trash2 size={15} />
-      <span>{confirmDeleteTeamId === team.id ? 'Click again to delete' : 'Delete team'}</span>
-    </button>
-  </div>
-{/if}
-
 {#if projectContextMenu}
   {@const project = projectContextMenu.project}
   <div
@@ -1812,7 +1615,7 @@
       onclick={() => {
         const target = project;
         projectContextMenu = null;
-        store.openCreateThread(null, target.id);
+        store.openCreateThread(target.id);
       }}
     >
       <Hash size={15} />
@@ -1928,11 +1731,6 @@
         <div class="bot-meta">
           <div class="name-line">
             <span class="bot-name">{bot.name}</span>
-            {#if bot.role === 'chief_of_staff'}
-              <span class="chief-badge" title="Chief of Staff">
-                <Crown size={11} />
-              </span>
-            {/if}
             {#if isWorking}
               <span class="bot-working-pill" title={workCtx.activity || workCtx.label}>Working</span>
             {/if}
@@ -2006,7 +1804,7 @@
               <span class="ahc-status is-idle">Idle</span>
             {/if}
           </div>
-          <span class="ahc-role">{hoverBot.role === 'chief_of_staff' ? 'Chief of Staff' : 'Specialist'}</span>
+          <span class="ahc-role">Specialist</span>
         </div>
       </div>
 
@@ -2078,11 +1876,12 @@
 
 <style>
   .sidebar {
-    width: 292px;
-    min-width: 292px;
+    width: 236px;
+    min-width: 236px;
     height: 100%;
     background: var(--bg-sidebar);
-    border-right: 1px solid var(--border-sidebar);
+    border-right: none;
+    padding: 0 2px;
     display: flex;
     flex-direction: column;
     position: relative;
@@ -2090,14 +1889,112 @@
   }
 
   .sidebar-header {
-    height: 54px;
-    padding: 0 12px 0 70px;
+    height: 36px;
+    padding: 0 8px 0 72px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 4px;
+    -webkit-app-region: drag;
+    flex-shrink: 0;
+  }
+
+  .linear-ws-row {
+    height: 32px;
+    padding: 0 8px 4px;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 6px;
-    -webkit-app-region: drag;
     flex-shrink: 0;
+  }
+
+  .ws-left-wrap {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .ws-switcher-btn {
+    max-width: 100%;
+    height: 26px;
+    padding: 0 6px 0 4px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: var(--text-strong);
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 13px;
+    font-weight: 550;
+    cursor: pointer;
+    transition: background 0.12s ease;
+  }
+
+  .ws-switcher-btn:hover {
+    background: var(--sidebar-row-hover);
+  }
+
+  .ws-org-badge {
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    background: var(--accent-color, #5e6ad2);
+    color: #ffffff;
+    font-size: 10.5px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .ws-org-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  :global(.ws-org-chev) {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .ws-right-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .ws-icon-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .ws-icon-btn:hover {
+    background: var(--sidebar-row-hover);
+    color: var(--text-strong);
+  }
+
+  .ws-icon-btn.compose {
+    background: var(--bg-surface);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .ws-icon-btn.compose:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
   }
 
   .history-nav {
@@ -2472,18 +2369,6 @@
     color: var(--text-strong);
   }
 
-  .chief-badge {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 17px;
-    height: 17px;
-    border-radius: 999px;
-    background: rgba(246, 148, 18, 0.16);
-    color: #f5a623;
-    flex-shrink: 0;
-  }
-
   .empty-threads-btn {
     display: flex;
     align-items: center;
@@ -2592,13 +2477,11 @@
     line-height: 1.25;
   }
 
-  .thread-row.selected .thread-project-tag,
-  .thread-row.selected .thread-team-tag {
+  .thread-row.selected .thread-project-tag {
     color: var(--text-muted);
   }
 
-  .thread-project-name,
-  .thread-team-name {
+  .thread-project-name {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -2623,23 +2506,6 @@
     user-select: none;
   }
 
-  .thread-team-tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 3.5px;
-    max-width: 100%;
-    min-width: 0;
-    flex: 0 1 auto;
-    padding: 0;
-    border-radius: 0;
-    background: transparent;
-    border: none;
-    color: var(--text-muted);
-    font-size: 10.5px;
-    font-weight: 400;
-    line-height: 1.25;
-  }
-
   .thread-team-working-dot {
     width: 5px;
     height: 5px;
@@ -2648,18 +2514,6 @@
     flex-shrink: 0;
     margin-left: 1px;
     animation: sidebar-work-pulse 1.3s ease-in-out infinite;
-  }
-
-  .thread-bots-stack {
-    flex-shrink: 0;
-  }
-
-  .thread-bots-stack .mini-av {
-    margin-left: -4px;
-  }
-
-  .thread-bots-stack .mini-av:first-child {
-    margin-left: 0;
   }
 
   .thread-sub {
@@ -3150,8 +3004,8 @@
   }
 
   .sidebar-footer {
-    height: 54px;
-    padding: 2px 10px 8px 10px;
+    height: 38px;
+    padding: 0 8px 4px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -3161,9 +3015,9 @@
   .user-btn {
     display: flex;
     align-items: center;
-    gap: 9px;
-    padding: 4px 10px 4px 4px;
-    border-radius: 999px;
+    gap: 7px;
+    padding: 3px 8px 3px 4px;
+    border-radius: 6px;
     transition: background 0.12s ease;
   }
 
@@ -3172,13 +3026,13 @@
   }
 
   .user-avatar {
-    width: 30px;
-    height: 30px;
+    width: 20px;
+    height: 20px;
     border-radius: 50%;
-    background: var(--glass-pill-bg);
-    border: 1px solid var(--glass-pill-border);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
     color: var(--text-primary);
-    font-size: 11.5px;
+    font-size: 9.5px;
     font-weight: 600;
     display: flex;
     align-items: center;
@@ -3186,27 +3040,26 @@
   }
 
   .user-name {
-    font-size: 13.5px;
+    font-size: 12.5px;
     font-weight: 500;
-    color: var(--text-primary);
+    color: var(--text-secondary);
   }
 
   .dropdown-menu {
     position: absolute;
-    background: var(--bg-elevated, #1d1d1f);
-    backdrop-filter: blur(16px);
+    background: var(--bg-elevated, #18191e);
     border: 1px solid var(--border-medium);
-    border-radius: 14px;
-    padding: 6px;
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+    border-radius: 8px;
+    padding: 4px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.52);
     z-index: 100;
     animation: fade-in 0.12s ease-out;
   }
 
   .plus-dropdown {
-    top: 44px;
-    right: 0;
-    width: 236px;
+    top: 32px;
+    left: 0;
+    width: 224px;
   }
 
   .user-popover {
@@ -3550,10 +3403,6 @@
     white-space: nowrap;
   }
 
-  .thread-agent-row.working .ta-name {
-    color: var(--text-strong);
-  }
-
   .ta-state {
     display: inline-flex;
     align-items: center;
@@ -3813,5 +3662,335 @@
       opacity: 0.42;
       transform: scale(0.78);
     }
+  }
+
+  .global-nav-ico.is-linear {
+    color: #8b96f8;
+  }
+
+  .linear-sub-hdr {
+    margin-top: 10px;
+  }
+
+  .linear-connect-cta {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    margin: 4px 0 8px;
+    border-radius: 8px;
+    border: 1px solid rgba(94, 106, 210, 0.35);
+    background: rgba(94, 106, 210, 0.14);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .linear-connect-cta:hover {
+    background: rgba(94, 106, 210, 0.24);
+  }
+
+  .l-badge {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    background: #5e6ad2;
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+
+  .linear-primary-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    margin-bottom: 10px;
+  }
+
+  .lnav-row {
+    width: 100%;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+    transition: background 0.1s ease, color 0.1s ease;
+  }
+
+  .lnav-row.compact {
+    height: 26px;
+    font-size: 12.5px;
+  }
+
+  .lnav-row:hover {
+    background: var(--sidebar-row-hover);
+    color: var(--text-primary);
+  }
+
+  .lnav-row.selected {
+    background: var(--bg-selected);
+    color: var(--text-strong);
+  }
+
+  .lnav-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .lnav-row:hover .lnav-ico,
+  .lnav-row.selected .lnav-ico {
+    color: var(--text-primary);
+  }
+
+  .lnav-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lnav-badge {
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    padding: 0 5px;
+    height: 17px;
+    line-height: 17px;
+    border-radius: 4px;
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .lnav-badge.is-indigo {
+    background: rgba(94, 106, 210, 0.22);
+    color: #9ba5ff;
+  }
+
+  .lnav-count {
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .linear-sec-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 8px 4px;
+  }
+
+  .linear-sec-label {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+
+  .linear-sec-sync {
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0.55;
+  }
+
+  .linear-sec-sync:hover {
+    opacity: 1;
+    background: var(--sidebar-row-hover);
+    color: var(--text-primary);
+  }
+
+  .linear-swarms-list {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    margin-bottom: 6px;
+  }
+
+  .swarm-status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  .swarm-status-dot.busy {
+    background: #f59e0b;
+    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.2);
+  }
+
+  .swarm-status-dot.ready {
+    background: #22c55e;
+  }
+
+  .swarm-id-mono {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .chat-ticket-chip {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+    font-weight: 550;
+    padding: 0 4px;
+    height: 16px;
+    line-height: 16px;
+    border-radius: 4px;
+    background: rgba(94, 106, 210, 0.14);
+    border: 1px solid rgba(94, 106, 210, 0.28);
+    color: #9ba5ff;
+    flex-shrink: 0;
+  }
+
+  .chat-awaiting-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10px;
+    font-weight: 550;
+    padding: 0 5px;
+    height: 16px;
+    line-height: 16px;
+    border-radius: 4px;
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    color: #fbbf24;
+    flex-shrink: 0;
+  }
+
+  :global(:root[data-theme='light']) .chat-awaiting-chip {
+    background: rgba(245, 158, 11, 0.12);
+    border-color: rgba(217, 119, 6, 0.3);
+    color: #b45309;
+  }
+
+  .await-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: currentColor;
+    animation: pulse-dot 1.6s ease-in-out infinite;
+  }
+
+  .headless-utility-strip {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 8px 4px;
+    border-top: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .util-pill {
+    flex: 1;
+    min-width: 0;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .util-pill:hover {
+    background: var(--sidebar-row-hover);
+    border-color: var(--border-medium);
+    color: var(--text-primary);
+  }
+
+  .util-pill.linear-pill.connected {
+    color: var(--text-primary);
+  }
+
+  .util-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .util-pill.linear-pill.connected .util-dot {
+    background: #22c55e;
+  }
+
+  .util-icon-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .util-icon-btn:hover {
+    background: var(--sidebar-row-hover);
+    color: var(--text-strong);
+  }
+
+  .local-ws-toggle {
+    width: 100%;
+    height: 26px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 12px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .local-ws-toggle:hover {
+    color: var(--text-secondary);
+    background: var(--sidebar-row-hover);
   }
 </style>

@@ -1,11 +1,14 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
-  import { Paperclip, Mic, ArrowUp, Square, X, FileText, AtSign } from 'lucide-svelte';
-  import BotAvatar from './BotAvatar.svelte';
+  import { Plus, Mic, ArrowUp, Square, X, FileText, AtSign, Folder, Hash, Ticket, BookOpen, Slash } from 'lucide-svelte';
+  import UniversalMentionPopover from './UniversalMentionPopover.svelte';
+  import SlashSkillPopover, { type BuiltinSlashCommand } from './SlashSkillPopover.svelte';
+  import ModelPickerMenu from './ModelPickerMenu.svelte';
   import { appendQuoteToDraft, store } from '../stores/app.svelte';
   import { getEffectiveSwatch } from '../colors';
   import { resolveAttachmentUrl } from '../api';
-  import type { Thread } from '../types';
+  import { parseTicketRefLabel } from '../markdown';
+  import type { ContextRef, Skill, Thread } from '../types';
 
   interface Props {
     thread?: Thread | null;
@@ -14,23 +17,17 @@
 
   let { thread: threadProp = undefined, mode = 'main' }: Props = $props();
 
-  interface MentionCandidate {
-    id: string;
-    label: string;
-    insert: string;
-    shape?: string;
-    color?: string;
-    badge?: string;
-    isAll?: boolean;
-    inThread: boolean;
-  }
-
   let text = $state('');
   let recording = $state(false);
   let textareaEl: HTMLTextAreaElement | undefined = $state();
+  let mentionPopover: ReturnType<typeof UniversalMentionPopover> | undefined = $state();
+  let slashPopover: ReturnType<typeof SlashSkillPopover> | undefined = $state();
   let mentionQuery = $state<string | null>(null);
   let mentionStart = $state<number>(-1);
-  let mentionIndex = $state(0);
+  let slashQuery = $state<string | null>(null);
+  let slashStart = $state<number>(-1);
+  let contextRefs = $state<ContextRef[]>([]);
+  let selectedSkills = $state<Skill[]>([]);
 
   let recognition: any = null;
   let dictationBaseText = '';
@@ -47,11 +44,7 @@
         ? (threadProp ?? store.activeSideThread)
         : (threadProp ?? store.activeThread)
   );
-  const threadSwatch = $derived.by(() => {
-    const participants = thread?.participants ?? store.activeThread?.participants ?? [];
-    const lead = participants.find((p) => p.is_lead) ?? participants[0];
-    return getEffectiveSwatch(lead?.color || '#1884fc', store.settings.accent);
-  });
+  const threadSwatch = $derived(getEffectiveSwatch('#5e6ad2', store.settings.accent));
   const replyTo = $derived(
     isDecision
       ? store.decisionReplyTo
@@ -90,6 +83,7 @@
       text = key ? untrack(() => store.getDraft(key)) : '';
       mentionQuery = null;
       mentionStart = -1;
+      contextRefs = [];
       requestAnimationFrame(autoResize);
     }
   });
@@ -115,64 +109,6 @@
     }
   }
 
-  const participantIds = $derived(
-    new Set((thread?.participants ?? []).map((p) => p.bot_id))
-  );
-
-  const allCandidates = $derived.by((): MentionCandidate[] => {
-    const list: MentionCandidate[] = [
-      {
-        id: 'all',
-        label: 'all',
-        insert: '@all ',
-        badge: 'Everyone in thread',
-        isAll: true,
-        inThread: true
-      }
-    ];
-
-    const participants = thread?.participants ?? [];
-    for (const p of participants) {
-      list.push({
-        id: p.bot_id,
-        label: p.name,
-        insert: `@${p.name} `,
-        shape: p.shape,
-        color: p.color,
-        badge: p.role === 'chief_of_staff' ? 'Lead' : providerLabel(p.provider),
-        inThread: true
-      });
-    }
-
-    for (const b of store.bots) {
-      if (!participantIds.has(b.id)) {
-        list.push({
-          id: b.id,
-          label: b.name,
-          insert: `@${b.name} `,
-          shape: b.shape,
-          color: b.color,
-          badge: 'Invite to thread',
-          inThread: false
-        });
-      }
-    }
-
-    return list;
-  });
-
-  const filteredCandidates = $derived.by(() => {
-    if (mentionQuery === null) return [];
-    const q = mentionQuery.toLowerCase();
-    if (!q) return allCandidates;
-    return allCandidates.filter((c) => c.label.toLowerCase().includes(q));
-  });
-
-  function providerLabel(provider: string | null): string | undefined {
-    if (provider === 'antigravity') return 'Antigravity';
-    return undefined;
-  }
-
   function autoResize() {
     if (!textareaEl) return;
     textareaEl.style.height = 'auto';
@@ -188,83 +124,126 @@
     if (!textareaEl) return;
     const pos = textareaEl.selectionStart ?? text.length;
     const before = text.slice(0, pos);
-    const match = before.match(/(^|[\s([{"'])@([^@\n]{0,40})$/);
+    const slashMatch = before.match(/(^|[\s([{"'])\/([A-Za-z0-9_-]{0,40})$/);
+    if (slashMatch) {
+      const rawQuery = slashMatch[2] ?? '';
+      slashQuery = rawQuery;
+      slashStart = pos - rawQuery.length - 1;
+      mentionQuery = null;
+      mentionStart = -1;
+      return;
+    }
+    slashQuery = null;
+    slashStart = -1;
+
+    const match = before.match(/(^|[\s([{"'])@([^\s@\n]{0,40})$/);
     if (match) {
       const rawQuery = match[2] ?? '';
-      const qLower = rawQuery.toLowerCase();
-      const hasMatch =
-        rawQuery === '' || allCandidates.some((c) => c.label.toLowerCase().includes(qLower));
-      if (hasMatch) {
-        mentionQuery = rawQuery;
-        mentionStart = pos - rawQuery.length - 1;
-        mentionIndex = 0;
-        return;
-      }
+      mentionQuery = rawQuery;
+      mentionStart = pos - rawQuery.length - 1;
+      return;
     }
     mentionQuery = null;
     mentionStart = -1;
   }
 
-  function resolveTargetBotIds(content: string): string[] {
-    const ids: string[] = [];
-    const addId = (id: string) => {
-      if (!ids.includes(id)) ids.push(id);
-    };
-
-    if (/(^|[\s([{"'])@(all|everyone|channel)(?=$|[\s.,!?:;)\]}"'])/i.test(content)) {
-      for (const p of thread?.participants ?? []) {
-        addId(p.bot_id);
-      }
+  function clearSlashRange(replacement = '') {
+    if (!textareaEl) {
+      slashQuery = null;
+      slashStart = -1;
+      return;
     }
-
-    const sortedBots = [...store.bots].sort((a, b) => b.name.length - a.name.length);
-    for (const bot of sortedBots) {
-      const name = bot.name.trim();
-      if (!name) continue;
-      const re = new RegExp(
-        `(^|[\\s([{"'])@${escapeRegExp(name)}(?=$|[\\s.,!?:;)\\]}"'])`,
-        'i'
-      );
-      if (re.test(content)) {
-        addId(bot.id);
-      }
-    }
-
-    return ids;
-  }
-
-  function insertMention(candidate: MentionCandidate) {
-    if (!textareaEl) return;
     const pos = textareaEl.selectionStart ?? text.length;
-    const start = mentionStart >= 0 ? mentionStart : pos;
-    const next = text.slice(0, start) + candidate.insert + text.slice(pos);
+    const start = slashStart >= 0 ? slashStart : pos;
+    const next = text.slice(0, start) + replacement + text.slice(pos);
     text = next;
     persistDraft(text);
-    mentionQuery = null;
-    mentionStart = -1;
+    slashQuery = null;
+    slashStart = -1;
     requestAnimationFrame(() => {
       if (!textareaEl) return;
-      const cursor = start + candidate.insert.length;
+      const cursor = start + replacement.length;
       textareaEl.focus();
       textareaEl.setSelectionRange(cursor, cursor);
       autoResize();
     });
   }
 
-  function appendQuickMention(name: string) {
-    const token = `@${name} `;
-    if (text && !text.endsWith(' ') && !text.endsWith('\n')) {
-      text = `${text} ${token}`;
-    } else {
-      text = `${text}${token}`;
+  function handleSelectSkill(skill: Skill) {
+    if (!selectedSkills.some((s) => s.id === skill.id)) {
+      selectedSkills = [...selectedSkills, skill];
     }
+    clearSlashRange('');
+  }
+
+  function removeSelectedSkill(skillId: string) {
+    selectedSkills = selectedSkills.filter((s) => s.id !== skillId);
+  }
+
+  function handleSelectCommand(cmd: BuiltinSlashCommand) {
+    if (cmd.id === 'review') {
+      clearSlashRange('');
+      if (thread) store.openThreadPrGuide(thread.id);
+      return;
+    }
+    if (cmd.id === 'ask-linear') {
+      clearSlashRange('');
+      if (thread?.linear_issue_id) {
+        store.triggerAskTeamOnLinear();
+      } else {
+        store.showToast('Link a Linear ticket first to ask teammates on Linear');
+      }
+      return;
+    }
+    if (cmd.id === 'grill') {
+      clearSlashRange('Grill me on edge cases, assumptions, and open decisions before implementing: ');
+    } else if (cmd.id === 'plan') {
+      clearSlashRange('Investigate read-only first and draft a concrete step-by-step plan before editing: ');
+    } else if (cmd.id === 'swarm') {
+      clearSlashRange('Decompose this into parallel tasks and execute autonomously as a swarm: ');
+    }
+  }
+
+  function toggleSlashPicker() {
+    if (slashQuery !== null) {
+      slashQuery = null;
+      slashStart = -1;
+      return;
+    }
+    mentionQuery = null;
+    mentionStart = -1;
+    slashStart = textareaEl?.selectionStart ?? text.length;
+    slashQuery = '';
+    textareaEl?.focus();
+  }
+
+  function insertTokenAtMention(token: string) {
+    if (!textareaEl) return;
+    const pos = textareaEl.selectionStart ?? text.length;
+    const start = mentionStart >= 0 ? mentionStart : pos;
+    const next = text.slice(0, start) + token + text.slice(pos);
+    text = next;
     persistDraft(text);
+    mentionQuery = null;
+    mentionStart = -1;
     requestAnimationFrame(() => {
       if (!textareaEl) return;
+      const cursor = start + token.length;
       textareaEl.focus();
-      textareaEl.setSelectionRange(text.length, text.length);
+      textareaEl.setSelectionRange(cursor, cursor);
       autoResize();
     });
+  }
+
+  function handleSelectContextRef(ref: ContextRef) {
+    if (!contextRefs.some((r) => r.kind === ref.kind && r.id === ref.id)) {
+      contextRefs = [...contextRefs, ref];
+    }
+    insertTokenAtMention(`@${ref.label} `);
+  }
+
+  function removeContextRef(ref: ContextRef) {
+    contextRefs = contextRefs.filter((r) => !(r.kind === ref.kind && r.id === ref.id));
   }
 
   function resolveSpeechLang(lang?: string | null): string {
@@ -402,18 +381,25 @@
     const targetThreadId = thread?.id ?? null;
     const keyPrefix = draftPrefix;
     const payload = text;
-    const targetBotIds = resolveTargetBotIds(payload);
+    const refsToSend = [...contextRefs];
+    const skillIdsToSend = selectedSkills.map((s) => s.id);
+    const modelOverride = store.composerModelOverride || null;
     text = '';
+    contextRefs = [];
+    selectedSkills = [];
     if (targetThreadId) store.setDraft(`${keyPrefix}:${targetThreadId}`, '');
     mentionQuery = null;
     mentionStart = -1;
+    slashQuery = null;
+    slashStart = -1;
     if (textareaEl) textareaEl.style.height = 'auto';
+    const turnOpts = { model_override: modelOverride, skill_ids: skillIdsToSend };
     if (isDecision) {
-      await store.sendDecisionMessage(payload, targetBotIds);
+      await store.sendDecisionMessage(payload, [], refsToSend, turnOpts);
     } else if (isSide) {
-      await store.sendSideThreadMessage(payload, targetBotIds);
+      await store.sendSideThreadMessage(payload, [], refsToSend, turnOpts);
     } else {
-      await store.sendThreadMessage(payload, targetBotIds);
+      await store.sendThreadMessage(payload, [], refsToSend, turnOpts);
     }
     if (targetThreadId && thread?.id === targetThreadId && !text) {
       const restored = store.getDraft(`${keyPrefix}:${targetThreadId}`);
@@ -437,30 +423,11 @@
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.isComposing || e.keyCode === 229) return;
-    if (mentionQuery !== null && filteredCandidates.length > 0) {
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        mentionIndex = (mentionIndex + 1) % filteredCandidates.length;
-        return;
-      }
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        mentionIndex = (mentionIndex - 1 + filteredCandidates.length) % filteredCandidates.length;
-        return;
-      }
-      if (e.key === 'Enter' || e.key === 'Tab') {
-        e.preventDefault();
-        const picked = filteredCandidates[mentionIndex];
-        if (picked) insertMention(picked);
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        mentionQuery = null;
-        mentionStart = -1;
-        return;
-      }
+    if (slashQuery !== null && slashPopover?.handleKeydown(e)) {
+      return;
+    }
+    if (mentionQuery !== null && mentionPopover?.handleKeydown(e)) {
+      return;
     }
 
     if (store.settings.send_with_cmd_enter) {
@@ -479,29 +446,92 @@
 
 <div class="thread-composer-outer" class:side-mode={isCompactPane} data-no-selection-comment>
   <div class="thread-composer-inner">
-  {#if mentionQuery !== null && filteredCandidates.length > 0}
-    <div class="mention-popover" role="listbox">
-      <div class="mp-header">Mention a bot</div>
-      {#each filteredCandidates as cand, idx (cand.id)}
-        <button
-          class="mp-row"
-          class:active={idx === mentionIndex}
-          onmouseenter={() => (mentionIndex = idx)}
-          onmousedown={(e) => {
-            e.preventDefault();
-            insertMention(cand);
-          }}
-        >
-          {#if cand.isAll}
-            <span class="mp-all-ico"><AtSign size={14} /></span>
-          {:else}
-            <BotAvatar shape={cand.shape || 'hexagon'} color={cand.color || '#4d9bff'} size={22} />
-          {/if}
-          <span class="mp-name">@{cand.label}</span>
-          {#if cand.badge}
-            <span class="mp-badge" class:invite={!cand.inThread}>{cand.badge}</span>
-          {/if}
-        </button>
+  <UniversalMentionPopover
+    bind:this={mentionPopover}
+    open={mentionQuery !== null}
+    query={mentionQuery ?? ''}
+    {thread}
+    onSelectRef={handleSelectContextRef}
+    onClose={() => {
+      mentionQuery = null;
+      mentionStart = -1;
+    }}
+  />
+
+  <SlashSkillPopover
+    bind:this={slashPopover}
+    open={slashQuery !== null}
+    query={slashQuery ?? ''}
+    hasLinkedLinearTicket={Boolean(thread?.linear_issue_id)}
+    selectedSkillIds={selectedSkills.map((s) => s.id)}
+    onSelectSkill={handleSelectSkill}
+    onSelectCommand={handleSelectCommand}
+    onClose={() => {
+      slashQuery = null;
+      slashStart = -1;
+    }}
+  />
+
+  {#if selectedSkills.length > 0 || contextRefs.length > 0}
+    <div class="ctx-refs-strip" role="list" aria-label="Attached skills and context references">
+      {#each selectedSkills as sk (sk.id)}
+        <span class="ctx-ref-chip kind-skill" role="listitem">
+          <span class="ctx-skill-label" title={sk.description || sk.name}>
+            <BookOpen size={11} class="ref-ico" />
+            <span>/{sk.name}</span>
+          </span>
+          <button
+            type="button"
+            class="ctx-ref-remove"
+            aria-label={`Remove /${sk.name} skill`}
+            onclick={() => removeSelectedSkill(sk.id)}
+          >
+            <X size={10.5} />
+          </button>
+        </span>
+      {/each}
+      {#each contextRefs as ref (`${ref.kind}:${ref.id}`)}
+        {@const ticket = ref.kind === 'ticket' ? parseTicketRefLabel(ref) : null}
+        {@const chipTooltip =
+          ticket
+            ? `${ticket.code}${ticket.title ? ` — ${ticket.title}` : ''}`
+            : ref.subtitle
+              ? `${ref.label} — ${ref.subtitle}`
+              : ref.label}
+        <span class="ctx-ref-chip kind-{ref.kind}" role="listitem">
+          <button
+            type="button"
+            class="ctx-ref-open"
+            title={`Preview ${chipTooltip}`}
+            onclick={() => store.openContextPreview(ref)}
+          >
+            {#if ref.kind === 'project'}
+              <Folder size={11} class="ref-ico" />
+              <span class="ref-name">{ref.label}</span>
+            {:else if ticket}
+              <Ticket size={11} class="ref-ico" />
+              <span class="ref-id">{ticket.code}</span>
+              {#if ticket.title}
+                <span class="ref-sep" aria-hidden="true">·</span>
+                <span class="ref-title">{ticket.title}</span>
+              {/if}
+            {:else if ref.kind === 'chat'}
+              <Hash size={11} class="ref-ico" />
+              <span class="ref-name">{ref.subtitle || ref.label}</span>
+            {:else}
+              <AtSign size={11} class="ref-ico" />
+              <span class="ref-name">{ref.label}</span>
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="ctx-ref-remove"
+            aria-label={`Remove ${ticket ? ticket.code : ref.label} context`}
+            onclick={() => removeContextRef(ref)}
+          >
+            <X size={10.5} />
+          </button>
+        </span>
       {/each}
     </div>
   {/if}
@@ -554,51 +584,19 @@
     </div>
   {/if}
 
-  {#if thread}
-    <div class="quick-mentions">
-      {#each thread.participants as p (p.bot_id)}
-        <button
-          class="qm-chip"
-          onclick={() => appendQuickMention(p.name)}
-          title="Mention @{p.name}"
-        >
-          <BotAvatar shape={p.shape} color={p.color} size={15} />
-          <span>@{p.name}</span>
-        </button>
-      {/each}
-      <button class="qm-chip all-chip" onclick={() => appendQuickMention('all')} title="Notify all bots in thread">
-        <span>@all</span>
-      </button>
-    </div>
-  {/if}
-
   <div class="composer-pill">
-    <button
-      class="composer-circle"
-      title="Attach files"
-      onclick={() =>
-        isDecision
-          ? store.addDecisionFilesFromDialog()
-          : isSide
-            ? store.addSideThreadFilesFromDialog()
-            : store.addThreadFilesFromDialog()
-      }
-    >
-      <Paperclip size={16} strokeWidth={1.9} />
-    </button>
-
     <textarea
       bind:this={textareaEl}
       bind:value={text}
       class="composer-input selectable"
       rows="1"
       placeholder={isDecision
-        ? 'Discuss this decision — type @ to tag a bot'
+        ? 'Discuss this decision — type @ for context, / for skills'
         : isSide
-          ? 'Reply in side thread — type @ to tag a bot'
+          ? 'Reply in side thread — type @ for context, / for skills'
           : thread
-            ? `Message #${thread.slug} — type @ to tag a bot`
-            : 'Message thread'}
+            ? `Message #${thread.slug} — type @ for context, / for skills`
+            : 'Message chat'}
       spellcheck={store.settings.spellcheck}
       oninput={() => {
         autoResize();
@@ -610,39 +608,77 @@
       onpaste={handlePaste}
     ></textarea>
 
-    <div class="composer-right">
-      <button
-        class="mic-btn"
-        class:recording
-        title={recording ? 'Stop dictation (⌘D)' : 'Dictate (⌘D)'}
-        aria-label={recording ? 'Stop dictation' : 'Dictate'}
-        onclick={toggleDictation}
-      >
-        <Mic size={16} strokeWidth={1.9} />
-      </button>
+    <div class="composer-bar">
+      <div class="composer-left">
+        <button
+          type="button"
+          class="composer-tool-btn"
+          title="Attach files"
+          aria-label="Attach files"
+          onclick={() =>
+            isDecision
+              ? store.addDecisionFilesFromDialog()
+              : isSide
+                ? store.addSideThreadFilesFromDialog()
+                : store.addThreadFilesFromDialog()
+          }
+        >
+          <Plus size={14} strokeWidth={2} />
+        </button>
 
-      {#if isBusy && thread}
         <button
-          class="send-circle stop-btn"
-          title="Stop generating"
-          aria-label="Stop generating"
-          onclick={() => store.stopStreaming(thread.id)}
+          type="button"
+          class="composer-tool-btn"
+          class:active={slashQuery !== null}
+          title="Slash skills & commands (/)"
+          aria-label="Open slash skills and commands"
+          aria-expanded={slashQuery !== null}
+          onclick={toggleSlashPicker}
         >
-          <Square size={12} fill="currentColor" />
+          <Slash size={12.5} strokeWidth={2.2} />
         </button>
-      {:else}
+
+        <ModelPickerMenu compact={isCompactPane} />
+      </div>
+
+      <div class="composer-right">
         <button
-          class="send-circle"
-          class:ready={hasContent}
-          style:background={hasContent ? threadSwatch.btnBg : undefined}
-          style:color={hasContent ? threadSwatch.textOnAccent : undefined}
-          disabled={!hasContent}
-          title="Send message"
-          onclick={submit}
+          type="button"
+          class="mic-btn"
+          class:recording
+          title={recording ? 'Stop dictation (⌘D)' : 'Dictate (⌘D)'}
+          aria-label={recording ? 'Stop dictation' : 'Dictate'}
+          onclick={toggleDictation}
         >
-          <ArrowUp size={17} strokeWidth={2.3} />
+          <Mic size={15} strokeWidth={1.9} />
         </button>
-      {/if}
+
+        {#if isBusy && thread}
+          <button
+            type="button"
+            class="send-circle stop-btn"
+            title="Stop generating"
+            aria-label="Stop generating"
+            onclick={() => store.stopStreaming(thread.id)}
+          >
+            <Square size={11.5} fill="currentColor" />
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="send-circle"
+            class:ready={hasContent}
+            style:background={hasContent ? threadSwatch.btnBg : undefined}
+            style:color={hasContent ? threadSwatch.textOnAccent : undefined}
+            disabled={!hasContent}
+            title="Send message"
+            aria-label="Send message"
+            onclick={submit}
+          >
+            <ArrowUp size={16} strokeWidth={2.3} />
+          </button>
+        {/if}
+      </div>
     </div>
   </div>
   </div>
@@ -670,86 +706,167 @@
     max-width: none;
   }
 
-  .thread-composer-outer.side-mode .mention-popover {
-    left: 0;
-    width: min(300px, 100%);
+  .ctx-refs-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 7px;
   }
 
-  .mention-popover {
-    position: absolute;
-    bottom: calc(100% + 6px);
-    left: 0;
-    width: 320px;
-    max-height: 240px;
-    overflow-y: auto;
-    background: #1d1d20;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 14px;
-    padding: 6px;
-    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
-    animation: fade-in 0.1s ease-out;
-    z-index: 50;
-  }
-
-  .mp-header {
-    font-size: 11px;
+  .ctx-ref-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    max-width: 100%;
+    height: 23px;
+    padding: 0 4px 0 6px;
+    border-radius: 5px;
+    font-size: 11.5px;
     font-weight: 500;
-    color: var(--text-muted);
-    padding: 4px 8px 6px;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
-
-  .mp-row {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    padding: 7px 9px;
-    border-radius: 9px;
-    font-size: 13.5px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
     color: var(--text-primary);
-    text-align: left;
   }
 
-  .mp-row.active,
-  .mp-row:hover {
-    background: rgba(255, 255, 255, 0.09);
-  }
-
-  .mp-all-ico {
-    width: 22px;
-    height: 22px;
-    border-radius: 50%;
-    background: rgba(246, 148, 18, 0.2);
-    color: #ffbd59;
-    display: flex;
+  .ctx-ref-open {
+    display: inline-flex;
     align-items: center;
-    justify-content: center;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
+    height: 100%;
+    padding: 0 2px 0 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font-size: inherit;
+    font-weight: inherit;
+    cursor: pointer;
+  }
+
+  .ctx-ref-open:hover {
+    text-decoration: underline;
+  }
+
+  .ctx-ref-open :global(.ref-ico) {
     flex-shrink: 0;
   }
 
-  .mp-name {
-    font-weight: 500;
-    color: var(--text-strong);
-    flex: 1;
-    white-space: nowrap;
+  .ctx-ref-open .ref-id {
+    flex-shrink: 0;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .ctx-ref-open .ref-sep {
+    flex-shrink: 0;
+    opacity: 0.48;
+  }
+
+  .ctx-ref-open .ref-title {
+    max-width: 240px;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 450;
+    opacity: 0.9;
   }
 
-  .mp-badge {
+  .ctx-ref-open .ref-name {
+    max-width: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ctx-ref-chip.kind-ticket {
+    background: rgba(94, 106, 210, 0.14);
+    border-color: rgba(94, 106, 210, 0.34);
+    color: #a5aeff;
+  }
+
+  .ctx-ref-chip.kind-project {
+    background: rgba(16, 185, 129, 0.12);
+    border-color: rgba(16, 185, 129, 0.3);
+    color: #34d399;
+  }
+
+  .ctx-ref-chip.kind-chat {
+    background: rgba(56, 189, 248, 0.12);
+    border-color: rgba(56, 189, 248, 0.3);
+    color: #7dd3fc;
+  }
+
+  .ctx-ref-chip.kind-person {
+    background: rgba(148, 163, 184, 0.14);
+    border-color: rgba(148, 163, 184, 0.3);
+    color: #cbd5e1;
+  }
+
+  .ctx-ref-chip.kind-skill {
+    background: rgba(16, 185, 129, 0.13);
+    border-color: rgba(16, 185, 129, 0.32);
+    color: #34d399;
+  }
+
+  :global(:root[data-theme='light']) .ctx-ref-chip.kind-skill {
+    background: rgba(16, 185, 129, 0.1);
+    border-color: rgba(16, 185, 129, 0.3);
+    color: #047857;
+  }
+
+  .ctx-skill-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
     font-size: 11px;
-    color: var(--text-secondary);
-    background: rgba(255, 255, 255, 0.06);
-    padding: 2px 7px;
-    border-radius: 999px;
-    flex-shrink: 0;
+    font-weight: 600;
   }
 
-  .mp-badge.invite {
-    color: #7cc0ff;
-    background: rgba(77, 155, 255, 0.14);
+  :global(:root[data-theme='light']) .ctx-ref-chip.kind-ticket {
+    background: rgba(94, 106, 210, 0.1);
+    border-color: rgba(94, 106, 210, 0.3);
+    color: #4650b5;
+  }
+
+  :global(:root[data-theme='light']) .ctx-ref-chip.kind-project {
+    background: rgba(16, 185, 129, 0.1);
+    border-color: rgba(16, 185, 129, 0.3);
+    color: #047857;
+  }
+
+  :global(:root[data-theme='light']) .ctx-ref-chip.kind-chat {
+    background: rgba(14, 165, 233, 0.1);
+    border-color: rgba(14, 165, 233, 0.3);
+    color: #0369a1;
+  }
+
+  :global(:root[data-theme='light']) .ctx-ref-chip.kind-person {
+    background: rgba(100, 116, 139, 0.1);
+    border-color: rgba(100, 116, 139, 0.28);
+    color: #334155;
+  }
+
+  .ctx-ref-remove {
+    flex-shrink: 0;
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    opacity: 0.7;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .ctx-ref-remove:hover {
+    opacity: 1;
+    background: rgba(255, 255, 255, 0.12);
   }
 
   .reply-bar {
@@ -832,105 +949,71 @@
     display: flex;
   }
 
-  .quick-mentions {
+  .composer-pill {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-medium);
+    border-radius: 14px;
+    padding: 10px 11px 8px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .composer-pill:focus-within {
+    border-color: rgba(94, 106, 210, 0.5);
+    box-shadow: 0 0 0 2px rgba(94, 106, 210, 0.12);
+  }
+
+  .composer-bar {
     display: flex;
     align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    margin-bottom: 8px;
+    justify-content: space-between;
+    gap: 8px;
   }
 
-  .thread-composer-outer.side-mode .quick-mentions {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
-    padding-bottom: 2px;
-  }
-
-  .thread-composer-outer.side-mode .quick-mentions::-webkit-scrollbar {
-    display: none;
-  }
-
-  .qm-chip {
-    display: inline-flex;
+  .composer-left {
+    display: flex;
     align-items: center;
     gap: 5px;
-    min-height: 26px;
-    padding: 2px 10px 2px 6px;
-    border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 12px;
-    font-weight: 500;
-    white-space: nowrap;
-    flex-shrink: 0;
-    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    min-width: 0;
   }
 
-  .qm-chip:hover {
+  .composer-tool-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .composer-tool-btn:hover,
+  .composer-tool-btn.active {
     background: var(--bg-surface-hover);
     border-color: var(--border-medium);
     color: var(--text-strong);
   }
 
-  .qm-chip.all-chip {
-    padding: 0 9px;
-    color: #ffbd59;
-    background: rgba(246, 148, 18, 0.1);
-    border-color: rgba(246, 148, 18, 0.22);
-  }
-
-  .qm-chip.all-chip:hover {
-    background: rgba(246, 148, 18, 0.18);
-  }
-
-  .composer-pill {
-    display: flex;
-    align-items: flex-end;
-    gap: 10px;
-    background: var(--bg-composer);
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    border-radius: 26px;
-    padding: 6px 7px;
-    min-height: 46px;
-    transition: border-color 0.15s ease;
-  }
-
-  .composer-pill:focus-within {
-    border-color: rgba(255, 255, 255, 0.22);
-  }
-
-  .composer-circle {
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    background: #252527;
-    color: #b4b4ba;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    transition: background 0.12s ease, color 0.12s ease;
-  }
-
-  .composer-circle:hover {
-    background: #303034;
-    color: #ffffff;
-  }
-
   .composer-input {
-    flex: 1;
+    width: 100%;
     min-width: 0;
     background: transparent;
     border: none;
     outline: none;
     resize: none;
     font-family: inherit;
-    font-size: 14px;
-    line-height: 1.4;
+    font-size: 13.5px;
+    line-height: 1.45;
     color: var(--text-strong);
-    padding: 6px 0;
+    padding: 0 2px;
+    min-height: 22px;
     max-height: 45vh;
     overflow-y: auto;
   }

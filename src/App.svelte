@@ -88,8 +88,6 @@
           returnView: entry.cardReturnView ?? 'thread',
           sideThreadId: entry.sideThreadId
         });
-      } else if (entry.subView === 'agents_chat') {
-        await store.openAgentsChat(entry.threadId);
       } else if (entry.subView === 'decisions') {
         await store.openThreadDecisions(entry.threadId);
       } else if (entry.subView === 'pr_guide') {
@@ -182,9 +180,6 @@
       } else if (k === 'd') {
         e.preventDefault();
         store.triggerDictation();
-      } else if (k === 't') {
-        e.preventDefault();
-        store.teamBotsOpen = true;
       } else if (k === ',') {
         e.preventDefault();
         store.settingsOpen = true;
@@ -204,17 +199,16 @@
       if (store.lightboxAttachment) store.lightboxAttachment = null;
       else if (store.deleteTarget) store.deleteTarget = null;
       else if (store.deleteThreadTarget) store.deleteThreadTarget = null;
+      else if (store.contextPreviewRef) store.closeContextPreview();
+      else if (store.linearConnectModalOpen) store.linearConnectModalOpen = false;
+      else if (store.repoMappingModalTarget) store.repoMappingModalTarget = null;
       else if (store.computerModalOpen) store.computerModalOpen = false;
       else if (store.teachTaskOpen) store.teachTaskOpen = false;
-      else if (store.teamBotsOpen) store.teamBotsOpen = false;
       else if (store.voiceOverlayOpen) store.voiceOverlayOpen = false;
       else if (store.shortcutsOpen) store.shortcutsOpen = false;
       else if (store.projectModalOpen) {
         store.projectModalOpen = false;
         store.editingProject = null;
-      } else if (store.teamModalOpen) {
-        store.teamModalOpen = false;
-        store.editingTeam = null;
       } else if (store.createBotOpen) {
         if (!store.createBotSubmitting) store.createBotOpen = false;
       }
@@ -232,6 +226,30 @@
       else if (store.viewerOpen) store.closeViewer();
       else if (store.threadInfoOpen) store.threadInfoOpen = false;
       else if (store.inspectorOpen) store.inspectorOpen = false;
+    } else if (
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      e.key.toLowerCase() === 'c' &&
+      !store.contextPreviewRef &&
+      !store.linearConnectModalOpen &&
+      !store.repoMappingModalTarget &&
+      !store.searchOpen &&
+      !store.settingsOpen &&
+      !store.createBotOpen &&
+      !store.projectModalOpen
+    ) {
+      const t = e.target as HTMLElement | null;
+      const isEditable =
+        t &&
+        (t.tagName === 'INPUT' ||
+          t.tagName === 'TEXTAREA' ||
+          t.tagName === 'SELECT' ||
+          t.isContentEditable);
+      if (!isEditable) {
+        e.preventDefault();
+        store.openCreateThread();
+      }
     }
   }
 </script>
@@ -278,12 +296,6 @@
 {#if store.createBotOpen}
   {#await import('./lib/components/CreateBotModal.svelte') then { default: CreateBotModal }}
     <CreateBotModal />
-  {/await}
-{/if}
-
-{#if store.teamModalOpen}
-  {#await import('./lib/components/TeamModal.svelte') then { default: TeamModal }}
-    <TeamModal />
   {/await}
 {/if}
 
@@ -347,9 +359,21 @@
   {/await}
 {/if}
 
-{#if store.teamBotsOpen}
-  {#await import('./lib/components/TeamBotsModal.svelte') then { default: TeamBotsModal }}
-    <TeamBotsModal />
+{#if store.repoMappingModalTarget}
+  {#await import('./lib/components/LinearRepoMappingModal.svelte') then { default: LinearRepoMappingModal }}
+    <LinearRepoMappingModal />
+  {/await}
+{/if}
+
+{#if store.linearConnectModalOpen}
+  {#await import('./lib/components/LinearConnectModal.svelte') then { default: LinearConnectModal }}
+    <LinearConnectModal />
+  {/await}
+{/if}
+
+{#if store.contextPreviewRef}
+  {#await import('./lib/components/ContextPreviewModal.svelte') then { default: ContextPreviewModal }}
+    <ContextPreviewModal />
   {/await}
 {/if}
 
@@ -381,7 +405,11 @@
   .workspace-main {
     flex: 1;
     min-width: 0;
-    height: 100%;
+    height: calc(100% - 12px);
+    margin: 6px 6px 6px 0;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chat);
     display: flex;
     overflow: hidden;
   }

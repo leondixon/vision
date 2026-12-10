@@ -20,10 +20,11 @@ export interface Bot {
   color: string;
   description: string;
   system_prompt: string;
-  role: 'chief_of_staff' | 'specialist' | string;
+  role: 'specialist' | string;
   provider: string | null;
   model: string | null;
   working_dir: string | null;
+  code_dir?: string | null;
   antigravity_model?: string | null;
   is_private: boolean;
   pinned: boolean;
@@ -314,6 +315,7 @@ export interface Routine {
 export interface Skill {
   id: string;
   bot_id: string;
+  bot_name?: string;
   name: string;
   description: string;
   instructions: string;
@@ -541,6 +543,20 @@ export interface WorkflowTask {
   owner_bot_name?: string | null;
 }
 
+export interface SwarmTrack {
+  title: string;
+  scope?: string | null;
+  model_tier?: string | null;
+}
+
+export interface SwarmSuggestion {
+  recommended: boolean;
+  reason: string;
+  tracks: SwarmTrack[];
+  dismissed: boolean;
+  accepted: boolean;
+}
+
 export interface ThreadWorkflow {
   stage: 'intake' | 'grilling' | 'spec_review' | 'implementing' | 'done' | string;
   goal: string;
@@ -565,6 +581,7 @@ export interface ThreadWorkflow {
   technical_promoted_at?: string | null;
   auto_thread_title?: string | null;
   tasks?: WorkflowTask[];
+  swarm_suggestion?: SwarmSuggestion | null;
   updated_at: string;
 }
 
@@ -596,6 +613,11 @@ export interface Thread {
   created_at: string;
   updated_at: string;
   participants: ThreadParticipant[];
+  linear_issue_id?: string | null;
+  linear_issue_identifier?: string | null;
+  linear_issue_url?: string | null;
+  linear_team_id?: string | null;
+  linear_project_id?: string | null;
 }
 
 export interface ThreadWorktreeStatus {
@@ -1127,6 +1149,473 @@ export interface UpdatesResponse {
   updated_threads: Thread[];
   pending_approvals: number;
   active_runs?: ActiveRunSummary[];
+}
+
+// ============================================================================
+// Linear Source-of-Truth & Ticket-to-Swarm Types
+// ============================================================================
+
+export interface LinearOrganization {
+  id: string;
+  name: string;
+  url_key: string;
+}
+
+export interface LinearViewer {
+  id: string;
+  name: string;
+  display_name: string;
+  email: string;
+  avatar_url?: string | null;
+  url?: string | null;
+}
+
+export interface LinearWorkflowState {
+  id: string;
+  name: string;
+  color: string;
+  state_type: 'triage' | 'backlog' | 'unstarted' | 'started' | 'completed' | 'canceled' | string;
+  position: number;
+}
+
+export interface LinearLabel {
+  id: string;
+  name: string;
+  color: string;
+}
+
+export interface LinearUser {
+  id: string;
+  name: string;
+  display_name: string;
+  email: string;
+  avatar_url?: string | null;
+  url?: string | null;
+  active: boolean;
+}
+
+export interface LinearCycle {
+  id: string;
+  number: number;
+  name?: string | null;
+  starts_at?: string | null;
+  ends_at?: string | null;
+  progress: number;
+  is_active: boolean;
+  is_future: boolean;
+  is_past: boolean;
+  team_id: string;
+}
+
+export interface LinearProject {
+  id: string;
+  name: string;
+  description: string;
+  state: string;
+  progress: number;
+  color?: string | null;
+  icon?: string | null;
+  url: string;
+  target_date?: string | null;
+  start_date?: string | null;
+  lead_name?: string | null;
+  team_ids: string[];
+}
+
+export interface LinearTeam {
+  id: string;
+  key: string;
+  name: string;
+  description?: string | null;
+  color?: string | null;
+  states: LinearWorkflowState[];
+  labels: LinearLabel[];
+  active_cycle_id?: string | null;
+}
+
+export interface LinearReaction {
+  id: string;
+  emoji: string;
+  user_id?: string | null;
+  user_name: string;
+}
+
+export interface LinearComment {
+  id: string;
+  body: string;
+  created_at: string;
+  updated_at: string;
+  url?: string | null;
+  parent_id?: string | null;
+  user_id?: string | null;
+  user_name: string;
+  user_avatar_url?: string | null;
+  reactions?: LinearReaction[];
+}
+
+export interface LinearSubIssue {
+  id: string;
+  identifier: string;
+  title: string;
+  priority: number;
+  priority_label: string;
+  state?: LinearWorkflowState | null;
+}
+
+export interface LinearIssue {
+  id: string;
+  identifier: string;
+  title: string;
+  description: string;
+  priority: number;
+  priority_label: string;
+  url: string;
+  branch_name?: string | null;
+  created_at: string;
+  updated_at: string;
+  state?: LinearWorkflowState | null;
+  team_id: string;
+  team_key: string;
+  team_name: string;
+  project_id?: string | null;
+  project_name?: string | null;
+  cycle_id?: string | null;
+  cycle_name?: string | null;
+  assignee_id?: string | null;
+  assignee_name?: string | null;
+  assignee_avatar_url?: string | null;
+  creator_id?: string | null;
+  creator_name?: string | null;
+  labels: LinearLabel[];
+  comments_count: number;
+  linked_thread_id?: string | null;
+  linked_thread_stage?: string | null;
+  linked_thread_working?: boolean;
+  linked_worktree_branch?: string | null;
+}
+
+export interface LinearIssueDetail extends LinearIssue {
+  comments: LinearComment[];
+  sub_issues: LinearSubIssue[];
+  reactions?: LinearReaction[];
+}
+
+export interface LinearNotification {
+  id: string;
+  notification_type?: string;
+  type?: string;
+  category?: string | null;
+  created_at: string;
+  read_at?: string | null;
+  archived_at?: string | null;
+  actor_id?: string | null;
+  actor_name?: string | null;
+  actor_avatar_url?: string | null;
+  issue_id?: string | null;
+  issue_identifier?: string | null;
+  issue_title?: string | null;
+  issue_url?: string | null;
+  issue_state?: LinearWorkflowState | null;
+  comment_id?: string | null;
+  comment_body?: string | null;
+}
+
+export interface LinearRepoMapping {
+  id: string;
+  linear_scope_type: 'team' | 'project' | string;
+  linear_scope_id: string;
+  linear_scope_name: string;
+  project_id?: string | null;
+  repo_path: string;
+  clankers_team_id?: string | null;
+  default_model: 'neon' | 'hydrogen' | string;
+  auto_sync_status: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LinearWorkspaceSnapshot {
+  connected: boolean;
+  organization?: LinearOrganization | null;
+  viewer: LinearViewer | null;
+  teams: LinearTeam[];
+  projects: LinearProject[];
+  cycles: LinearCycle[];
+  users: LinearUser[];
+  mappings: LinearRepoMapping[];
+  error?: string | null;
+}
+
+export interface LinearIssuesFilter {
+  scope: 'my_issues' | 'team' | 'project' | 'cycle' | 'all';
+  teamId?: string | null;
+  projectId?: string | null;
+  cycleId?: string | null;
+  stateFilter?: 'all' | 'active' | 'backlog' | 'review' | 'completed';
+  search?: string;
+}
+
+export interface CreateLinearIssueReq {
+  team_id: string;
+  title: string;
+  description?: string;
+  parent_id?: string | null;
+  project_id?: string | null;
+  state_id?: string | null;
+  priority?: number;
+  assignee_id?: string | null;
+  cycle_id?: string | null;
+  label_ids?: string[];
+}
+
+export interface AddLinearReactionReq {
+  issue_id?: string;
+  comment_id?: string;
+  emoji: string;
+}
+
+export interface UpdateLinearIssueReq {
+  title?: string;
+  description?: string;
+  state_id?: string;
+  priority?: number;
+  assignee_id?: string | null;
+  project_id?: string | null;
+  cycle_id?: string | null;
+  label_ids?: string[];
+}
+
+export interface UpsertLinearRepoMappingReq {
+  linear_scope_type: 'team' | 'project';
+  linear_scope_id: string;
+  linear_scope_name?: string;
+  project_id?: string | null;
+  repo_path?: string;
+  clankers_team_id?: string | null;
+  default_model?: 'neon' | 'hydrogen' | string;
+  auto_sync_status?: boolean;
+}
+
+export interface StartLinearWorkReq {
+  mode: 'swarm' | 'grill';
+  model_tier?: 'neon' | 'hydrogen';
+  repo_path?: string | null;
+  project_id?: string | null;
+  clankers_team_id?: string | null;
+  extra_instructions?: string;
+}
+
+export interface StartLinearWorkResponse {
+  thread: Thread;
+  issue_identifier: string;
+  linear_state_updated: boolean;
+  repo_path?: string | null;
+  model_tier: string;
+  mode: string;
+}
+
+export interface SyncLinearSolutionReq {
+  thread_id: string;
+  comment_body?: string;
+  target_state?: 'review' | 'completed';
+  merge_worktree?: boolean;
+}
+
+export interface ContextRef {
+  kind: 'project' | 'chat' | 'ticket' | 'person' | string;
+  id: string;
+  label: string;
+  subtitle?: string | null;
+  url?: string | null;
+}
+
+export interface MentionProjectHit {
+  id: string;
+  name: string;
+  description?: string | null;
+  path?: string | null;
+  color?: string | null;
+  source?: 'local' | 'linear' | string;
+  url?: string | null;
+  state?: string | null;
+  progress?: number | null;
+  lead_name?: string | null;
+}
+
+export interface MentionChatHit {
+  id: string;
+  slug: string;
+  title: string;
+  topic?: string | null;
+  status?: string | null;
+  linear_issue_identifier?: string | null;
+  updated_at?: string | null;
+}
+
+export interface MentionTicketHit {
+  id: string;
+  identifier: string;
+  title: string;
+  description?: string | null;
+  state?: LinearWorkflowState | null;
+  state_name?: string | null;
+  state_color?: string | null;
+  priority?: number;
+  priority_label?: string | null;
+  project_name?: string | null;
+  url?: string | null;
+}
+
+export interface MentionPersonHit {
+  id: string;
+  name: string;
+  display_name?: string | null;
+  email?: string | null;
+  url?: string | null;
+  avatar_url?: string | null;
+}
+
+export interface MentionSearchResponse {
+  projects: MentionProjectHit[];
+  chats: MentionChatHit[];
+  tickets: MentionTicketHit[];
+  people: MentionPersonHit[];
+  linear_connected: boolean;
+}
+
+export interface LinearAwaitingInput {
+  id: string;
+  thread_id: string;
+  linear_issue_id: string;
+  linear_issue_identifier: string;
+  question_comment_id?: string | null;
+  question_body: string;
+  mentioned_users?: string[];
+  status: 'waiting' | 'answered' | 'cancelled' | string;
+  response_comment_id?: string | null;
+  response_author?: string | null;
+  response_body?: string | null;
+  created_at: string;
+  answered_at?: string | null;
+}
+
+export interface AskLinearTeamReq {
+  thread_id: string;
+  question: string;
+  mention_user_ids?: string[];
+}
+
+export interface AskLinearTeamResponse {
+  awaiting: LinearAwaitingInput;
+  comment: LinearComment;
+}
+
+export interface CheckLinearAwaitingResponse {
+  answered: boolean;
+  awaiting: LinearAwaitingInput;
+}
+
+export interface LinearWebhookConfig {
+  endpoint_path: string;
+  local_url: string;
+  has_secret: boolean;
+  active_waiting_count: number;
+}
+
+export interface MessageSkillRef {
+  id: string;
+  name: string;
+}
+
+export type BotTriggerKind = 'loop' | 'webhook' | 'query';
+export type BotTriggerQueryType = 'http' | 'linear' | 'shell';
+
+export interface BotTrigger {
+  id: string;
+  bot_id: string;
+  name: string;
+  kind: BotTriggerKind | string;
+  enabled: boolean;
+  prompt_template: string;
+  interval_minutes: number;
+  has_secret: boolean;
+  webhook_url?: string | null;
+  query_type?: BotTriggerQueryType | string | null;
+  query_config?: Record<string, any> | null;
+  only_on_change: boolean;
+  last_query_hash?: string | null;
+  last_run_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateBotTriggerReq {
+  name: string;
+  kind: BotTriggerKind;
+  enabled?: boolean;
+  prompt_template: string;
+  interval_minutes?: number;
+  webhook_secret?: string | null;
+  query_type?: BotTriggerQueryType | null;
+  query_config?: Record<string, any> | null;
+  only_on_change?: boolean;
+}
+
+export interface UpdateBotTriggerReq {
+  name?: string;
+  kind?: BotTriggerKind;
+  enabled?: boolean;
+  prompt_template?: string;
+  interval_minutes?: number;
+  webhook_secret?: string | null;
+  query_type?: BotTriggerQueryType | null;
+  query_config?: Record<string, any> | null;
+  only_on_change?: boolean;
+}
+
+export interface BotJobRun {
+  id: string;
+  bot_id: string;
+  trigger_id?: string | null;
+  trigger_name: string;
+  trigger_kind: string;
+  status: 'running' | 'completed' | 'failed' | string;
+  input_preview: string;
+  output_preview: string;
+  error?: string | null;
+  started_at: string;
+  finished_at?: string | null;
+  duration_ms?: number | null;
+}
+
+export interface BotCodeFileEntry {
+  name: string;
+  rel_path: string;
+  is_dir: boolean;
+  size: number;
+  updated_at?: string | null;
+}
+
+export interface BotCodeTreeResponse {
+  bot_id: string;
+  code_dir: string;
+  files: BotCodeFileEntry[];
+}
+
+export interface BotCodeFileContentResponse {
+  rel_path: string;
+  abs_path: string;
+  content: string;
+  size: number;
+  truncated: boolean;
+}
+
+export interface BotCodeExecResponse {
+  ok: boolean;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
 }
 
 export interface ElectronWebviewElement extends HTMLElement {

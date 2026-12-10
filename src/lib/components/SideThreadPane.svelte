@@ -21,7 +21,8 @@
     Trash2,
     Square,
     MessageSquare,
-    Send
+    Send,
+    Sparkles
   } from 'lucide-svelte';
   import BotAvatar from './BotAvatar.svelte';
   import TypingDots from './TypingDots.svelte';
@@ -39,11 +40,12 @@
     formatClockTime,
     formatMessageTimestamp,
     renderThreadMarkdown,
+    renderThreadMarkdownWithContextRefs,
     handleMarkdownClickEvent,
     stripAcpActivityMarkers
   } from '../markdown';
   import { formatModelBadge, type ModelBadge } from '../models';
-  import type { ThreadMessage } from '../types';
+  import type { ContextRef, ThreadMessage } from '../types';
 
   let paneEl: HTMLElement | undefined = $state();
   let scrollEl: HTMLDivElement | undefined = $state();
@@ -207,8 +209,17 @@
     }
   });
 
-  function handleMarkdownClick(e: MouseEvent) {
+  function getMessageContextRefs(msg: ThreadMessage): ContextRef[] {
+    const raw = msg.metadata?.context_refs;
+    return Array.isArray(raw) ? (raw as ContextRef[]) : [];
+  }
+
+  function handleMarkdownClick(e: MouseEvent, msgRefs: ContextRef[] = []) {
     handleMarkdownClickEvent(e, {
+      onOpenContextRef: (idx) => {
+        const ref = msgRefs[idx];
+        if (ref) store.openContextPreview(ref);
+      },
       onCopyCode: (code) => store.copyText(code, 'Code copied'),
       onOpenFile: (path, lineStart, lineEnd) => {
         store.openFileInViewer(path, { lineStart, lineEnd });
@@ -785,16 +796,20 @@
           <div class="anchor-author">
             {#if anchoredMessage.sender_type === 'user'}
               <div class="anchor-user-av">{store.settings.user_initials}</div>
-            {:else}
+            {:else if anchoredMessage.sender_bot_id}
               <BotAvatar
                 shape={anchoredMessage.sender_shape || 'hexagon'}
                 color={anchoredMessage.sender_color || '#4d9bff'}
                 size={20}
               />
+            {:else}
+              <span class="assistant-spark-badge" aria-hidden="true">
+                <Sparkles size={11} />
+              </span>
             {/if}
             <span class="anchor-label">Anchored Message</span>
             <span class="anchor-sep">·</span>
-            <span class="anchor-name">{anchoredMessage.sender_name}</span>
+            <span class="anchor-name">{anchoredMessage.sender_name || 'Assistant'}</span>
             {#if anchorBadge}
               <span class="engine-badge" data-kind={anchorBadge.kind}>{anchorBadge.label}</span>
             {/if}
@@ -892,13 +907,19 @@
               <div class="msg-col" class:is-user={isUser}>
                 {#if !isUser && !compact}
                   <div class="speaker-line">
-                    <BotAvatar
-                      shape={msg.sender_shape || 'hexagon'}
-                      color={msg.sender_color || '#4d9bff'}
-                      size={18}
-                      expression={msg.sender_bot_id && store.happyBotId === msg.sender_bot_id ? 'happy' : 'neutral'}
-                    />
-                    <span class="speaker-name">{msg.sender_name}</span>
+                    {#if msg.sender_bot_id}
+                      <BotAvatar
+                        shape={msg.sender_shape || 'hexagon'}
+                        color={msg.sender_color || '#4d9bff'}
+                        size={18}
+                        expression={store.happyBotId === msg.sender_bot_id ? 'happy' : 'neutral'}
+                      />
+                    {:else}
+                      <span class="assistant-spark-badge" aria-hidden="true">
+                        <Sparkles size={10.5} />
+                      </span>
+                    {/if}
+                    <span class="speaker-name">{msg.sender_name || 'Assistant'}</span>
                     {#if badge}
                       <span class="engine-badge" data-kind={badge.kind}>
                         {badge.label}
@@ -982,6 +1003,12 @@
                     </div>
                   </div>
                 {:else if msg.content}
+                  {@const sideMsgRefs = getMessageContextRefs(msg)}
+                  {@const sideRendered = renderThreadMarkdownWithContextRefs(
+                    msg.content,
+                    knownBotNames,
+                    sideMsgRefs
+                  )}
                   <div class="bubble-line" class:is-user={isUser}>
                     <!-- svelte-ignore a11y_click_events_have_key_events -->
                     <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -989,10 +1016,10 @@
                       class="bubble selectable"
                       class:user-bubble={isUser}
                       class:bot-bubble={!isUser}
-                      onclick={handleMarkdownClick}
+                      onclick={(e) => handleMarkdownClick(e, sideMsgRefs)}
                     >
                       <div class="md-content">
-                        {@html renderThreadMarkdown(msg.content, knownBotNames)}
+                        {@html sideRendered.html}
                       </div>
                     </div>
                     <div class="hover-actions">
@@ -1120,8 +1147,14 @@
           <div class="msg-row streaming-row">
             <div class="msg-col">
               <div class="speaker-line">
-                <BotAvatar shape={tb.bot_shape} color={tb.bot_color} size={18} animate="think" />
-                <span class="speaker-name">{tb.bot_name}</span>
+                {#if tb.bot_id && tb.bot_id !== 'harness-assistant'}
+                  <BotAvatar shape={tb.bot_shape} color={tb.bot_color} size={18} animate="think" />
+                {:else}
+                  <span class="assistant-spark-badge" aria-hidden="true">
+                    <Sparkles size={10.5} />
+                  </span>
+                {/if}
+                <span class="speaker-name">{tb.bot_name || 'Assistant'}</span>
                 {#if tbBadge}
                   <span class="engine-badge" data-kind={tbBadge.kind}>{tbBadge.label}</span>
                 {/if}
@@ -2530,5 +2563,23 @@
 
   .artifacts-wrap.is-user {
     align-items: flex-end;
+  }
+  .assistant-spark-badge {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    background: rgba(94, 106, 210, 0.16);
+    border: 1px solid rgba(94, 106, 210, 0.34);
+    color: #a5aeff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  :global(:root[data-theme='light']) .assistant-spark-badge {
+    background: rgba(94, 106, 210, 0.12);
+    border-color: rgba(94, 106, 210, 0.32);
+    color: #4650b5;
   }
 </style>

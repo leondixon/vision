@@ -74,7 +74,9 @@
   );
 
   const scopeType = $derived<'thread' | 'bot'>(
-    store.activeView === 'thread' && store.activeThreadId ? 'thread' : 'bot'
+    store.activeView === 'thread' && store.activeThreadId
+      ? 'thread'
+      : 'bot'
   );
   const scopeId = $derived(
     scopeType === 'thread' ? store.activeThreadId : store.activeBotId

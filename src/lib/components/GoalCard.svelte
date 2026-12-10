@@ -4,38 +4,37 @@
     ChevronRight,
     ChevronDown,
     SlidersHorizontal,
+    Sparkles,
     X
   } from 'lucide-svelte';
-  import BotAvatar from './BotAvatar.svelte';
   import SelectionCommentBar from './SelectionCommentBar.svelte';
+  import SwarmSuggestionCard from './SwarmSuggestionCard.svelte';
   import { store } from '../stores/app.svelte';
   import type { ThreadWorkflow } from '../types';
 
   interface Props {
+    threadId?: string;
     workflow: ThreadWorkflow;
     timestamp?: string;
     openDecisionCount?: number;
-    assigning?: boolean;
     streaming?: boolean;
     expanded?: boolean;
     recentlyAbsorbed?: boolean;
     onToggleExpand?: () => void;
-    onApplyTeam?: () => Promise<unknown> | void;
     onStartGrill?: () => void;
     onStartImplement?: () => void;
     onRefineGoal?: (section: string, proposedChange: string) => Promise<unknown> | void;
   }
 
   let {
+    threadId = undefined,
     workflow,
     timestamp = '',
     openDecisionCount = 0,
-    assigning = false,
     streaming = false,
     expanded = undefined,
     recentlyAbsorbed = false,
     onToggleExpand,
-    onApplyTeam,
     onStartGrill,
     onStartImplement,
     onRefineGoal
@@ -81,57 +80,18 @@
   const riskLabel = $derived(
     workflow.risk === 'high' ? 'High Risk' : workflow.risk === 'low' ? 'Low Risk' : 'Medium Risk'
   );
-
-  const recommendedTeam = $derived.by(() => {
-    const teamId = workflow.recommended_team_id?.trim();
-    if (teamId) {
-      const byId = store.teams.find((t) => t.id === teamId);
-      if (byId) return byId;
-    }
-    const teamName = workflow.recommended_team_name?.trim().toLowerCase();
-    if (teamName) {
-      return store.teams.find((t) => t.name.trim().toLowerCase() === teamName) ?? null;
-    }
-    return null;
-  });
-  const recommendedTeamName = $derived(
-    workflow.recommended_team_name?.trim() || recommendedTeam?.name || ''
-  );
-  const hasRecommendedTeam = $derived(Boolean(recommendedTeamName));
-  const teamMemberIds = $derived(new Set((recommendedTeam?.members ?? []).map((m) => m.bot_id)));
-  const teamMemberNames = $derived(
-    new Set((recommendedTeam?.members ?? []).map((m) => m.name.trim().toLowerCase()))
-  );
-  const resolvedRecommendedBots = $derived(
-    workflow.recommended_bot_ids
-      .map((id) => store.bots.find((b) => b.id === id))
-      .filter((b): b is NonNullable<typeof b> => Boolean(b))
-  );
-  const displayedBots = $derived.by(() => {
-    if (resolvedRecommendedBots.length === 0) return [];
-    if (!hasRecommendedTeam) return resolvedRecommendedBots;
-    return recommendedTeam
-      ? resolvedRecommendedBots.filter((b) => !teamMemberIds.has(b.id))
-      : [];
-  });
-  const displayedFallbackBotNames = $derived.by(() => {
-    if (resolvedRecommendedBots.length > 0) return [];
-    if (!hasRecommendedTeam) return workflow.recommended_bot_names;
-    return recommendedTeam
-      ? workflow.recommended_bot_names.filter(
-          (name) => !teamMemberNames.has(name.trim().toLowerCase())
-        )
-      : [];
-  });
-
-  const hasTeamRecommendation = $derived(
-    hasRecommendedTeam || displayedBots.length > 0 || displayedFallbackBotNames.length > 0
-  );
-  const showAssignTeam = $derived(
-    Boolean(hasTeamRecommendation && !workflow.team_applied && onApplyTeam)
-  );
   const goalVersion = $derived(workflow.goal_version ?? 1);
   const hasRefinement = $derived(goalVersion > 1 || Boolean(workflow.last_refined_note));
+  const resolvedThreadId = $derived(threadId || store.activeThread?.id || '');
+  const pendingSwarmSuggestion = $derived.by(() => {
+    const s = workflow.swarm_suggestion;
+    if (!s || !s.recommended || s.dismissed || s.accepted) return null;
+    if (!s.tracks || s.tracks.length < 2) return null;
+    return s;
+  });
+  const acceptedSwarmTracks = $derived(
+    workflow.swarm_suggestion?.accepted ? (workflow.swarm_suggestion.tracks?.length ?? 0) : 0
+  );
 
   const isWorking = $derived(
     workflow.stage !== 'done' &&
@@ -189,7 +149,6 @@
     <button
       type="button"
       class="goal-row"
-      class:has-sibling-actions={showAssignTeam}
       aria-expanded={isExpanded}
       aria-label={isExpanded ? `Collapse goal: ${workflow.goal}` : `Expand goal: ${workflow.goal}`}
       onclick={toggleExpand}
@@ -204,28 +163,11 @@
 
         <span class="goal-label">Goal</span>
 
-        {#if hasRecommendedTeam}
-          <span
-            class="goal-team-inline"
-            title={recommendedTeam && recommendedTeam.members.length > 0
-              ? recommendedTeam.members.map((m) => m.name).join(', ')
-              : undefined}
-          >
-            · {recommendedTeamName}
+        {#if acceptedSwarmTracks >= 2}
+          <span class="goal-swarm-pill">
+            <Sparkles size={10} />
+            <span>Swarm · {acceptedSwarmTracks} tracks</span>
           </span>
-        {/if}
-
-        {#if displayedBots.length > 0}
-          <span class="goal-bots-inline">
-            {#each displayedBots as bot (bot.id)}
-              <span class="inline-bot">
-                <BotAvatar shape={bot.shape} color={bot.color} size={14} />
-                <span>{bot.name}</span>
-              </span>
-            {/each}
-          </span>
-        {:else if displayedFallbackBotNames.length > 0}
-          <span class="goal-bots-inline">· {displayedFallbackBotNames.join(', ')}</span>
         {/if}
 
         {#if !isExpanded}
@@ -235,47 +177,17 @@
         {/if}
       </span>
 
-      {#if !showAssignTeam}
-        <span class="goal-row-right">
-          <span class="goal-cta">
-            <span>{isExpanded ? 'Collapse' : 'Expand'}</span>
-            {#if isExpanded}
-              <ChevronDown size={13} />
-            {:else}
-              <ChevronRight size={13} />
-            {/if}
-          </span>
-        </span>
-      {/if}
-    </button>
-
-    {#if showAssignTeam}
-      <div class="goal-head-actions">
-        <button
-          type="button"
-          class="assign-action"
-          disabled={assigning}
-          onclick={() => onApplyTeam?.()}
-        >
-          {assigning ? 'Assigning…' : 'Assign Team'}
-        </button>
-
-        <button
-          type="button"
-          class="goal-cta-btn"
-          aria-expanded={isExpanded}
-          aria-label={isExpanded ? 'Collapse goal details' : 'Expand goal details'}
-          onclick={toggleExpand}
-        >
+      <span class="goal-row-right">
+        <span class="goal-cta">
           <span>{isExpanded ? 'Collapse' : 'Expand'}</span>
           {#if isExpanded}
             <ChevronDown size={13} />
           {:else}
             <ChevronRight size={13} />
           {/if}
-        </button>
-      </div>
-    {/if}
+        </span>
+      </span>
+    </button>
   </div>
 
   {#if isExpanded}
@@ -293,9 +205,6 @@
 
       <div class="goal-meta-row">
         <span>{difficultyLabel} · {riskLabel}</span>
-        {#if recommendedTeam && recommendedTeam.members.length > 0}
-          <span>· {recommendedTeam.members.map((m) => m.name).join(', ')}</span>
-        {/if}
         {#if timestamp}
           <span class="goal-time">· {timestamp}</span>
         {/if}
@@ -385,6 +294,14 @@
             </button>
           </div>
         </form>
+      {/if}
+
+      {#if pendingSwarmSuggestion && resolvedThreadId}
+        <SwarmSuggestionCard
+          threadId={resolvedThreadId}
+          suggestion={pendingSwarmSuggestion}
+          busy={streaming}
+        />
       {/if}
 
       <div class="goal-footer">
@@ -558,13 +475,7 @@
     cursor: pointer;
   }
 
-  .goal-row.has-sibling-actions {
-    padding-right: 0;
-  }
-
   .goal-row:focus-visible,
-  .assign-action:focus-visible,
-  .goal-cta-btn:focus-visible,
   .grill-bar:focus-visible,
   .goal-primary-btn:focus-visible,
   .goal-secondary-btn:focus-visible,
@@ -626,29 +537,31 @@
     flex-shrink: 0;
   }
 
-  .goal-team-inline,
+  .goal-swarm-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: rgba(94, 106, 210, 0.14);
+    border: 1px solid rgba(94, 106, 210, 0.3);
+    color: #a5aeff;
+    font-size: 10.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  :global(:root[data-theme='light']) .goal-swarm-pill {
+    color: #4650b5;
+  }
+
   .goal-meta-inline {
     font-size: 12.5px;
     color: var(--text-secondary);
     white-space: nowrap;
     flex-shrink: 0;
-  }
-
-  .goal-bots-inline {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    color: var(--text-secondary);
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-
-  .inline-bot {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    white-space: nowrap;
   }
 
   .goal-preview {
@@ -661,44 +574,14 @@
     flex: 1;
   }
 
-  .goal-row-right,
-  .goal-head-actions {
+  .goal-row-right {
     display: flex;
     align-items: center;
     gap: 10px;
     flex-shrink: 0;
   }
 
-  .goal-head-actions {
-    padding-right: 14px;
-  }
-
-  .assign-action {
-    padding: 2px 4px;
-    border-radius: 6px;
-    border: none;
-    background: transparent;
-    color: var(--text-strong);
-    font-size: 12px;
-    font-weight: 600;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: opacity 0.14s ease;
-  }
-
-  .assign-action:hover:not(:disabled) {
-    opacity: 0.78;
-    text-decoration: underline;
-    text-underline-offset: 2px;
-  }
-
-  .assign-action:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
-  .goal-cta,
-  .goal-cta-btn {
+  .goal-cta {
     display: inline-flex;
     align-items: center;
     gap: 3px;
@@ -710,15 +593,7 @@
     transition: color 0.14s ease;
   }
 
-  .goal-cta-btn {
-    padding: 2px 0;
-    border: none;
-    background: transparent;
-    cursor: pointer;
-  }
-
-  .goal-head:hover .goal-cta,
-  .goal-cta-btn:hover {
+  .goal-head:hover .goal-cta {
     color: var(--text-strong);
   }
 

@@ -18,8 +18,7 @@
     return [
       ['Search Bots, chats, settings', `${m} K`],
       ['Create new Bot', `${m} N`],
-      ['New Thread', `${m} ⇧ N`],
-      ['Team Bots & Templates', `${m} T`],
+      ['New Chat', `${m} ⇧ N`],
       ['Dictate message', `${m} D`],
       ['Open Settings', `${m} ,`],
       ['Toggle Bot inspector drawer', `${m} I`],

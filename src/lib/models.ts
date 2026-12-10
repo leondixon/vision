@@ -22,8 +22,7 @@ export type PersonaPresetId =
   | 'tech_lead'
   | 'builder'
   | 'qa_reviewer'
-  | 'researcher'
-  | 'chief_of_staff';
+  | 'researcher';
 
 export interface PersonaPreset {
   id: PersonaPresetId;
@@ -31,7 +30,7 @@ export interface PersonaPreset {
   name: string;
   shape: BotShape;
   color: string;
-  role: 'specialist' | 'chief_of_staff';
+  role: 'specialist';
   description: string;
   system_prompt: string;
   suggestedModel: string | null;
@@ -67,7 +66,7 @@ export const PERSONA_PRESETS: PersonaPreset[] = [
       "Plan-Execute lead: investigates read-only, architects plans, and reviews Builder's checkpoints.",
     system_prompt:
       "You are Tech Lead, the Planning & Review lead in an Antigravity Plan-Execute pair with Builder. Investigate read-only (do not edit files directly during planning), make all architecture/API/order-of-work decisions, and write a concrete step-by-step plan naming exact files, symbols, changes, verification commands, pitfalls, and explicit 'Re-plan if:' triggers. Hand execution to @Builder. When @Builder hands back at a review checkpoint, blocker, or completion, verify their work against the plan and either approve completion, issue remaining steps, or revise the plan.",
-    suggestedModel: 'pro'
+    suggestedModel: 'neon'
   },
   {
     id: 'builder',
@@ -80,7 +79,7 @@ export const PERSONA_PRESETS: PersonaPreset[] = [
       "Plan-Execute builder: carries out Tech Lead's plans step-by-step and verifies every change.",
     system_prompt:
       "You are Builder, the Execution engineer in an Antigravity Plan-Execute pair with Tech Lead. Carry out @Tech Lead's plan step by step—edit files, run tests/checks, and report concrete verification output—without re-planning or improvising past the plan. Hand back immediately to @Tech Lead when a step fails twice, an assumption in the plan proves false, an unplanned design decision is needed, or all planned steps are complete and verified.",
-    suggestedModel: 'flash'
+    suggestedModel: 'neon'
   },
   {
     id: 'qa_reviewer',
@@ -92,7 +91,7 @@ export const PERSONA_PRESETS: PersonaPreset[] = [
     description: 'Audits diffs for regressions, edge cases, security risks, and test gaps.',
     system_prompt:
       'You are a detail-oriented QA Reviewer. Hunt for bugs, edge cases, race conditions, security flaws, and missing test coverage. Give concise, actionable findings.',
-    suggestedModel: null
+    suggestedModel: 'neon'
   },
   {
     id: 'researcher',
@@ -104,19 +103,7 @@ export const PERSONA_PRESETS: PersonaPreset[] = [
     description: 'Synthesizes technical docs, benchmarks, and competitive landscape.',
     system_prompt:
       'You are a sharp technical Researcher. Synthesize information into structured briefs with concrete evidence, comparisons, and clear recommendations.',
-    suggestedModel: null
-  },
-  {
-    id: 'chief_of_staff',
-    label: 'Chief of Staff',
-    name: 'Chief of Staff',
-    shape: 'star',
-    color: '#f69412',
-    role: 'chief_of_staff',
-    description: 'Coordinates priorities, delegates to specialists, and keeps threads aligned.',
-    system_prompt:
-      'You are a Chief of Staff. Orient work, break ambiguous goals into clear tasks, coordinate specialist personas, and keep summaries crisp and decision-oriented.',
-    suggestedModel: null
+    suggestedModel: 'neon'
   }
 ];
 
@@ -165,7 +152,7 @@ export function getDefaultAntigravityModelId(
 ): string {
   const configured = (settings?.antigravity_model || '').trim();
   if (configured) return configured;
-  return liveModels?.antigravity?.current_model_id || 'flash';
+  return liveModels?.antigravity?.current_model_id || 'neon';
 }
 
 export function getDefaultAntigravityModelLabel(
@@ -176,7 +163,8 @@ export function getDefaultAntigravityModelLabel(
   const live = findLiveModelOption(id, liveModels);
   if (live) return live.name;
   const lower = id.toLowerCase();
-  if (lower === 'flash') return 'Flash (ACP Default)';
+  if (lower === 'neon') return 'Neon (Coding)';
+  if (lower === 'hydrogen') return 'Hydrogen (Easy tasks)';
   return id || 'ACP Default';
 }
 
@@ -212,9 +200,8 @@ export function buildAntigravityQuickModelOptions(
     }
   } else {
     out.push(
-      { model: 'flash', label: 'Flash', group: 'Antigravity (ACP)' },
-      { model: 'pro', label: 'Pro', group: 'Antigravity (ACP)' },
-      { model: 'flash_lite', label: 'Flash Lite', group: 'Antigravity (ACP)' }
+      { model: 'neon', label: 'Neon (Coding)', group: 'Antigravity (ACP)' },
+      { model: 'hydrogen', label: 'Hydrogen (Easy tasks)', group: 'Antigravity (ACP)' }
     );
   }
 
@@ -260,8 +247,22 @@ export function formatModelBadge(
   },
   liveModels?: IntegrationsModelsResponse | null
 ): ModelBadge | null {
-  if (bot.provider === 'claude_code') {
+  const provider = (bot.provider || '').trim();
+  if (provider === 'claude_code') {
     return formatClaudeModelBadge(bot, settings, liveModels);
+  }
+  if (provider && provider !== 'antigravity_acp' && provider !== 'antigravity') {
+    const lower = provider.toLowerCase();
+    if (lower === 'neon') return { label: 'Neon', kind: 'agy' };
+    if (lower === 'hydrogen') return { label: 'Hydrogen', kind: 'agy' };
+    if (lower.startsWith('claude')) {
+      return { label: shortenModelLabel(provider), kind: 'claude' };
+    }
+    const live = findLiveModelOption(provider, liveModels);
+    return {
+      label: live ? shortenModelLabel(live.name) : shortenModelLabel(provider),
+      kind: 'agy'
+    };
   }
   const rawModel = (
     bot.antigravity_model ||
@@ -270,6 +271,9 @@ export function formatModelBadge(
     ''
   ).trim();
   if (rawModel) {
+    const lower = rawModel.toLowerCase();
+    if (lower === 'neon') return { label: 'Neon', kind: 'agy' };
+    if (lower === 'hydrogen') return { label: 'Hydrogen', kind: 'agy' };
     const live = findLiveModelOption(rawModel, liveModels);
     return {
       label: live ? shortenModelLabel(live.name) : shortenModelLabel(rawModel),
