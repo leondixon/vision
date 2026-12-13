@@ -22,7 +22,6 @@
   import ResizeHandle from './ResizeHandle.svelte';
   import TypingDots from './TypingDots.svelte';
   import { resolveAttachmentUrl } from '../api';
-  import { formatModelLabel } from '../models';
   import { renderMarkdown, stripAcpActivityMarkers } from '../markdown';
   import {
     DRAWER_DEFAULT_WIDTH,
@@ -358,12 +357,6 @@
 
           {#if isStreaming}
             <article class="streaming-row" aria-label="Assistant responding">
-              <div class="streaming-meta">
-                <span>{store.activeAgent?.name || store.activeAgentId}</span>
-                <span class="meta-sep">·</span>
-                <span>{formatModelLabel(store.activeModel, store.providerModels)}</span>
-              </div>
-
               {#if store.streamingThoughts.length > 0}
                 <details class="live-details" open>
                   <summary>
@@ -829,19 +822,6 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-  }
-
-  .streaming-meta {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 11.5px;
-    font-weight: 600;
-    color: var(--text-secondary);
-  }
-
-  .meta-sep {
-    color: var(--text-muted);
   }
 
   .live-details {

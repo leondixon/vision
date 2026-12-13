@@ -15,9 +15,7 @@
     FileText
   } from 'lucide-svelte';
   import { resolveAttachmentUrl } from '../api';
-  import { formatModelLabel } from '../models';
   import {
-    formatMessageTimestamp,
     handleMarkdownClickEvent,
     renderMarkdown,
     stripAcpActivityMarkers
@@ -41,9 +39,6 @@
     isUser ? message.content : stripAcpActivityMarkers(message.content)
   );
   const renderedHtml = $derived(isUser ? '' : renderMarkdown(displayContent));
-  const modelLabel = $derived(
-    message.model ? formatModelLabel(message.model, store.providerModels) : ''
-  );
   const thoughts = $derived(message.thoughts ?? []);
   const toolCalls = $derived(message.tool_calls ?? []);
   const contextItems = $derived(message.context_items ?? []);
@@ -123,11 +118,6 @@
 
 <article class="msg-row" class:user={isUser} aria-label={isUser ? 'Your message' : 'Assistant message'}>
   <div class="msg-body">
-    <div class="msg-meta">
-      <span class="msg-author">{isUser ? 'You' : modelLabel || 'Assistant'}</span>
-      <span class="msg-time">{formatMessageTimestamp(message.created_at)}</span>
-    </div>
-
     {#if contextItems.length > 0}
       <div class="msg-ctx-pills" aria-label="Attached context">
         {#each contextItems as ctx (ctx.id)}
@@ -343,19 +333,6 @@
 
   .msg-row.user .msg-body {
     align-items: flex-end;
-  }
-
-  .msg-meta {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 11.5px;
-    color: var(--text-muted);
-  }
-
-  .msg-author {
-    font-weight: 600;
-    color: var(--text-secondary);
   }
 
   .msg-ctx-pills {
