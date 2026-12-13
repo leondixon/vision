@@ -1120,8 +1120,19 @@ class AppStore {
       if (this.activeChatId === chatId) {
         this.activeGitDiff = diff;
       }
-    } catch {
-      // ignore
+    } catch (e: any) {
+      if (this.activeChatId === chatId) {
+        this.activeGitDiff = {
+          available: false,
+          repo_root: null,
+          branch: null,
+          files: [],
+          raw_diff: '',
+          truncated: false,
+          summary: 'Failed to load git diff',
+          error: e?.message || 'Failed to load git diff'
+        };
+      }
     } finally {
       this.loadingGitDiff = false;
     }
