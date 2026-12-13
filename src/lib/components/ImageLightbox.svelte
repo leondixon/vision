@@ -93,9 +93,17 @@
   {@const att = store.lightboxAttachment}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="lb-backdrop" onclick={close}>
-    <div class="lb-toolbar" onclick={(e) => e.stopPropagation()}>
+  <div
+    class="lb-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Image preview"
+    tabindex="-1"
+    onclick={close}
+  >
+    <div class="lb-toolbar" role="toolbar" aria-label="Image controls" tabindex="-1" onclick={(e) => e.stopPropagation()}>
       <button
+        type="button"
         class="lb-tool-btn"
         onclick={zoomOut}
         disabled={zoom <= 0.5}
@@ -106,6 +114,7 @@
       </button>
       <span class="lb-zoom-label">{Math.round(zoom * 100)}%</span>
       <button
+        type="button"
         class="lb-tool-btn"
         onclick={zoomIn}
         disabled={zoom >= 3}
@@ -116,6 +125,7 @@
       </button>
       {#if zoom !== 1}
         <button
+          type="button"
           class="lb-tool-btn"
           onclick={resetZoom}
           title="Reset zoom (0)"
@@ -139,8 +149,12 @@
     </div>
 
     <button
+      type="button"
       class="lb-close"
-      onclick={close}
+      onclick={(e) => {
+        e.stopPropagation();
+        close();
+      }}
       title="Close (Esc)"
       aria-label="Close image preview"
     >
@@ -149,6 +163,7 @@
 
     {#if hasMultiple}
       <button
+        type="button"
         class="lb-nav lb-prev"
         onclick={(e) => {
           e.stopPropagation();
@@ -160,6 +175,7 @@
         <ChevronLeft size={22} />
       </button>
       <button
+        type="button"
         class="lb-nav lb-next"
         onclick={(e) => {
           e.stopPropagation();
@@ -200,6 +216,7 @@
     align-items: center;
     justify-content: center;
     z-index: 400;
+    -webkit-app-region: no-drag;
   }
 
   .lb-toolbar {
@@ -215,6 +232,7 @@
     background: rgba(30, 30, 34, 0.92);
     border: 1px solid rgba(255, 255, 255, 0.12);
     z-index: 410;
+    -webkit-app-region: no-drag;
   }
 
   .lb-tool-btn {
@@ -268,6 +286,8 @@
     align-items: center;
     justify-content: center;
     z-index: 410;
+    cursor: pointer;
+    -webkit-app-region: no-drag;
     transition: background 0.12s ease;
   }
 
@@ -289,6 +309,8 @@
     align-items: center;
     justify-content: center;
     z-index: 410;
+    cursor: pointer;
+    -webkit-app-region: no-drag;
     transition: background 0.12s ease;
   }
 
