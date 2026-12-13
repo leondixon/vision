@@ -38,6 +38,8 @@ export interface Chat {
   model: string;
   agent_id: string;
   project_id: string | null;
+  branch: string | null;
+  worktree_path: string | null;
   handoff_from_chat_id: string | null;
   pinned: boolean;
   last_message_preview: string;
@@ -65,8 +67,24 @@ export interface Project {
   description: string;
   path: string;
   color: string;
+  default_branch: string | null;
+  default_use_worktree: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface ProjectGitBranch {
+  name: string;
+  is_current: boolean;
+  is_worktree: boolean;
+}
+
+export interface ProjectGitBranchesResponse {
+  is_git_repo: boolean;
+  repo_root: string | null;
+  current_branch: string | null;
+  branches: ProjectGitBranch[];
+  error: string | null;
 }
 
 export interface AppSettings {

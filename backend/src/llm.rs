@@ -126,14 +126,32 @@ fn format_prompt_from_turns(turns: &[integrations::AcpHistoryTurn]) -> String {
 }
 
 pub fn build_system_prompt(project: Option<&Project>) -> String {
+    build_system_prompt_with_workspace(project, None, None)
+}
+
+pub fn build_system_prompt_with_workspace(
+    project: Option<&Project>,
+    workspace_override: Option<&Path>,
+    branch: Option<&str>,
+) -> String {
     let mut parts = vec![
         "You are a helpful, concise AI assistant in Clankers.".to_string(),
         "Respond clearly using markdown when helpful.".to_string(),
     ];
     if let Some(proj) = project {
-        let p = proj.path.trim();
-        if !p.is_empty() && Path::new(p).is_dir() {
-            parts.push(format!("Working repository: {} ({})", proj.name, p));
+        let effective_path = workspace_override
+            .filter(|w| w.is_dir())
+            .map(|w| w.to_string_lossy().to_string())
+            .unwrap_or_else(|| proj.path.trim().to_string());
+        if !effective_path.is_empty() && Path::new(&effective_path).is_dir() {
+            if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty()) {
+                parts.push(format!(
+                    "Working repository: {} ({}) [branch: {}]",
+                    proj.name, effective_path, b
+                ));
+            } else {
+                parts.push(format!("Working repository: {} ({})", proj.name, effective_path));
+            }
             if !proj.description.trim().is_empty() {
                 parts.push(format!("Repository description: {}", proj.description.trim()));
             }

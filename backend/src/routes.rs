@@ -138,6 +138,10 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(update_project)
                 .delete(delete_project),
         )
+        .route(
+            "/api/projects/{id}/git/branches",
+            get(get_project_git_branches),
+        )
         // Settings & Search
         .route("/api/settings", get(get_settings).patch(patch_settings))
         .route("/api/search", get(search))
@@ -205,6 +209,12 @@ fn derive_chat_title(content: &str, attachments: &[Attachment]) -> String {
 }
 
 fn resolve_chat_workspace(state: &AppState, chat: &Chat, settings: &AppSettings) -> PathBuf {
+    if let Some(wt) = chat.worktree_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let wt_path = std::path::Path::new(wt);
+        if wt_path.is_dir() {
+            return wt_path.to_path_buf();
+        }
+    }
     if let Some(pid) = chat.project_id.as_deref() {
         if let Ok(Some(proj)) = state.db.get_project(pid) {
             let p = proj.path.trim();
@@ -376,8 +386,87 @@ async fn list_chats(State(state): State<AppState>) -> Response {
 
 async fn create_chat(
     State(state): State<AppState>,
-    Json(req): Json<CreateChatReq>,
+    Json(mut req): Json<CreateChatReq>,
 ) -> Response {
+    let pid = req
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let has_explicit_wt = req
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    if let Some(ref project_id) = pid {
+        if !has_explicit_wt {
+            let project = match state.db.get_project(project_id) {
+                Ok(p) => p,
+                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+            };
+            if req.use_worktree {
+                let Some(proj) = project else {
+                    return err_resp(StatusCode::NOT_FOUND, "Project not found".into());
+                };
+                let repo_path = PathBuf::from(proj.path.trim());
+                if proj.path.trim().is_empty() || !repo_path.is_dir() {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "Cannot create a worktree: selected repo has no valid folder path".into(),
+                    );
+                }
+                let hint = req
+                    .worktree_hint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        req.title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty() && *t != "New Chat")
+                    });
+                match git_diff::create_git_worktree(
+                    &repo_path,
+                    &state.db.worktrees_dir,
+                    &proj.name,
+                    req.branch.as_deref(),
+                    hint,
+                )
+                .await
+                {
+                    Ok(wt) => {
+                        req.branch = Some(wt.branch);
+                        req.worktree_path = Some(wt.path.to_string_lossy().to_string());
+                    }
+                    Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+                }
+            } else if let Some(proj) = project {
+                let repo_path = PathBuf::from(proj.path.trim());
+                if !proj.path.trim().is_empty() && repo_path.is_dir() {
+                    let requested_branch = req
+                        .branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if let Some(target_branch) = requested_branch {
+                        match git_diff::checkout_git_branch(&repo_path, &target_branch).await {
+                            Ok(checked_out) => {
+                                req.branch = Some(checked_out);
+                            }
+                            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+                        }
+                    } else {
+                        req.branch = git_diff::current_git_branch(&repo_path).await;
+                    }
+                }
+            }
+        }
+    }
+
     match state.db.create_chat(req) {
         Ok(chat) => (StatusCode::CREATED, Json(chat)).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -544,6 +633,10 @@ async fn execute_handoff(
         model: Some(target_model),
         agent_id: Some(target_agent_id.to_string()),
         project_id: source_chat.project_id.clone(),
+        branch: source_chat.branch.clone(),
+        worktree_path: source_chat.worktree_path.clone(),
+        use_worktree: false,
+        worktree_hint: None,
         handoff_from_chat_id: Some(source_chat.id.clone()),
     }) {
         Ok(c) => c,
@@ -768,11 +861,19 @@ fn spawn_sse_chat_stream(
         }
 
         let (acp_tx, mut acp_rx) = mpsc::channel::<AcpStreamEvent>(128);
+        let workspace_override = chat
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         let turn_req = AcpTurnRequest {
             chat_id: chat.id.clone(),
             agent_id: effective_agent_id,
             model: Some(effective_model.clone()),
             project,
+            workspace_override,
+            branch: chat.branch.clone(),
             history,
             context_block,
             settings,
@@ -973,6 +1074,7 @@ async fn stream_chat_message(
                 },
                 project_id: None,
                 pinned: None,
+                ..Default::default()
             },
         ) {
             chat = c.clone();
@@ -1693,6 +1795,30 @@ async fn delete_project(State(state): State<AppState>, Path(id): Path<String>) -
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "Project not found".into()),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+async fn get_project_git_branches(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let proj = match state.db.get_project(&id) {
+        Ok(Some(p)) => p,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Project not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let trimmed = proj.path.trim();
+    if trimmed.is_empty() {
+        return Json(ProjectGitBranchesResponse {
+            is_git_repo: false,
+            repo_root: None,
+            current_branch: None,
+            branches: vec![],
+            error: Some("Project has no folder path".to_string()),
+        })
+        .into_response();
+    }
+    let res = git_diff::list_git_branches(std::path::Path::new(trimmed)).await;
+    Json(res).into_response()
 }
 
 // ============================================================================

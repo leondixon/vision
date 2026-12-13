@@ -74,6 +74,7 @@ fn preview_from_content(content: &str, attachments: &[Attachment]) -> String {
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     pub attachments_dir: PathBuf,
+    pub worktrees_dir: PathBuf,
 }
 
 impl Database {
@@ -82,11 +83,15 @@ impl Database {
         let attachments_dir = data_dir.join("attachments");
         fs::create_dir_all(&attachments_dir)
             .map_err(|e| format!("create attachments dir: {e}"))?;
+        let worktrees_dir = data_dir.join("worktrees");
+        fs::create_dir_all(&worktrees_dir)
+            .map_err(|e| format!("create worktrees dir: {e}"))?;
         let db_path = data_dir.join("clankers.db");
         let conn = Connection::open(&db_path).map_err(|e| format!("open db: {e}"))?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             attachments_dir,
+            worktrees_dir,
         };
         db.init_schema()?;
         Ok(db)
@@ -98,9 +103,14 @@ impl Database {
         let attachments_dir = std::env::temp_dir().join(format!("clankers-test-{}", Uuid::new_v4()));
         fs::create_dir_all(&attachments_dir)
             .map_err(|e| format!("create temp attachments dir: {e}"))?;
+        let worktrees_dir =
+            std::env::temp_dir().join(format!("clankers-test-worktrees-{}", Uuid::new_v4()));
+        fs::create_dir_all(&worktrees_dir)
+            .map_err(|e| format!("create temp worktrees dir: {e}"))?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             attachments_dir,
+            worktrees_dir,
         };
         db.init_schema()?;
         Ok(db)
@@ -124,6 +134,8 @@ impl Database {
                 description TEXT NOT NULL DEFAULT '',
                 path TEXT NOT NULL,
                 color TEXT NOT NULL DEFAULT '#1884fc',
+                default_branch TEXT,
+                default_use_worktree INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -134,6 +146,8 @@ impl Database {
                 model TEXT NOT NULL DEFAULT 'neon',
                 agent_id TEXT NOT NULL DEFAULT 'agy',
                 project_id TEXT,
+                branch TEXT,
+                worktree_path TEXT,
                 handoff_from_chat_id TEXT,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 last_message_preview TEXT NOT NULL DEFAULT '',
@@ -185,7 +199,16 @@ impl Database {
         )
         .map_err(|e| format!("init schema: {e}"))?;
 
+        Self::ensure_column(&conn, "projects", "default_branch", "TEXT")?;
+        Self::ensure_column(
+            &conn,
+            "projects",
+            "default_use_worktree",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         Self::ensure_column(&conn, "chats", "agent_id", "TEXT NOT NULL DEFAULT 'agy'")?;
+        Self::ensure_column(&conn, "chats", "branch", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "worktree_path", "TEXT")?;
         Self::ensure_column(&conn, "chats", "handoff_from_chat_id", "TEXT")?;
         Self::ensure_column(
             &conn,
@@ -240,7 +263,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, model, agent_id, project_id, handoff_from_chat_id, pinned, last_message_preview, last_message_at, created_at, updated_at
+                "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, last_message_preview, last_message_at, created_at, updated_at
                  FROM chats
                  ORDER BY pinned DESC, COALESCE(NULLIF(last_message_at, ''), updated_at) DESC",
             )
@@ -253,12 +276,14 @@ impl Database {
                     model: r.get(2)?,
                     agent_id: r.get::<_, String>(3).unwrap_or_else(|_| "agy".to_string()),
                     project_id: r.get(4)?,
-                    handoff_from_chat_id: r.get(5)?,
-                    pinned: r.get::<_, i64>(6)? != 0,
-                    last_message_preview: r.get(7)?,
-                    last_message_at: r.get(8)?,
-                    created_at: r.get(9)?,
-                    updated_at: r.get(10)?,
+                    branch: r.get(5)?,
+                    worktree_path: r.get(6)?,
+                    handoff_from_chat_id: r.get(7)?,
+                    pinned: r.get::<_, i64>(8)? != 0,
+                    last_message_preview: r.get(9)?,
+                    last_message_at: r.get(10)?,
+                    created_at: r.get(11)?,
+                    updated_at: r.get(12)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -272,7 +297,7 @@ impl Database {
     pub fn get_chat(&self, id: &str) -> Result<Option<Chat>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, title, model, agent_id, project_id, handoff_from_chat_id, pinned, last_message_preview, last_message_at, created_at, updated_at
+            "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, last_message_preview, last_message_at, created_at, updated_at
              FROM chats WHERE id = ?1",
             params![id],
             |r| {
@@ -282,12 +307,14 @@ impl Database {
                     model: r.get(2)?,
                     agent_id: r.get::<_, String>(3).unwrap_or_else(|_| "agy".to_string()),
                     project_id: r.get(4)?,
-                    handoff_from_chat_id: r.get(5)?,
-                    pinned: r.get::<_, i64>(6)? != 0,
-                    last_message_preview: r.get(7)?,
-                    last_message_at: r.get(8)?,
-                    created_at: r.get(9)?,
-                    updated_at: r.get(10)?,
+                    branch: r.get(5)?,
+                    worktree_path: r.get(6)?,
+                    handoff_from_chat_id: r.get(7)?,
+                    pinned: r.get::<_, i64>(8)? != 0,
+                    last_message_preview: r.get(9)?,
+                    last_message_at: r.get(10)?,
+                    created_at: r.get(11)?,
+                    updated_at: r.get(12)?,
                 })
             },
         )
@@ -325,6 +352,18 @@ impl Database {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let branch = req
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let worktree_path = req
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let handoff_from_chat_id = req
             .handoff_from_chat_id
             .as_deref()
@@ -334,9 +373,9 @@ impl Database {
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO chats (id, title, model, agent_id, project_id, handoff_from_chat_id, pinned, last_message_preview, last_message_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, '', '', ?7, ?7)",
-            params![id, title, model, agent_id, project_id, handoff_from_chat_id, now],
+            "INSERT INTO chats (id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, last_message_preview, last_message_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, '', '', ?9, ?9)",
+            params![id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, now],
         )
         .map_err(|e| e.to_string())?;
 
@@ -346,6 +385,8 @@ impl Database {
             model,
             agent_id,
             project_id,
+            branch,
+            worktree_path,
             handoff_from_chat_id,
             pinned: false,
             last_message_preview: String::new(),
@@ -379,10 +420,35 @@ impl Database {
         }
         if let Some(pid) = req.project_id {
             let p = pid.trim();
-            chat.project_id = if p.is_empty() {
+            let next_pid = if p.is_empty() {
                 None
             } else {
                 Some(p.to_string())
+            };
+            if next_pid != chat.project_id {
+                chat.project_id = next_pid;
+                if req.branch.is_none() {
+                    chat.branch = None;
+                }
+                if req.worktree_path.is_none() {
+                    chat.worktree_path = None;
+                }
+            }
+        }
+        if let Some(branch) = req.branch {
+            let b = branch.trim();
+            chat.branch = if b.is_empty() {
+                None
+            } else {
+                Some(b.to_string())
+            };
+        }
+        if let Some(wt) = req.worktree_path {
+            let w = wt.trim();
+            chat.worktree_path = if w.is_empty() {
+                None
+            } else {
+                Some(w.to_string())
             };
         }
         if let Some(pinned) = req.pinned {
@@ -392,12 +458,14 @@ impl Database {
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE chats SET title = ?1, model = ?2, agent_id = ?3, project_id = ?4, pinned = ?5, updated_at = ?6 WHERE id = ?7",
+            "UPDATE chats SET title = ?1, model = ?2, agent_id = ?3, project_id = ?4, branch = ?5, worktree_path = ?6, pinned = ?7, updated_at = ?8 WHERE id = ?9",
             params![
                 chat.title,
                 chat.model,
                 chat.agent_id,
                 chat.project_id,
+                chat.branch,
+                chat.worktree_path,
                 if chat.pinned { 1 } else { 0 },
                 chat.updated_at,
                 chat.id
@@ -621,7 +689,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, name, description, path, color, created_at, updated_at
+                "SELECT id, name, description, path, color, default_branch, default_use_worktree, created_at, updated_at
                  FROM projects ORDER BY name COLLATE NOCASE ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -633,8 +701,10 @@ impl Database {
                     description: r.get(2)?,
                     path: r.get(3)?,
                     color: r.get(4)?,
-                    created_at: r.get(5)?,
-                    updated_at: r.get(6)?,
+                    default_branch: r.get(5)?,
+                    default_use_worktree: r.get::<_, i64>(6).unwrap_or(0) != 0,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -648,7 +718,7 @@ impl Database {
     pub fn get_project(&self, id: &str) -> Result<Option<Project>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, name, description, path, color, created_at, updated_at
+            "SELECT id, name, description, path, color, default_branch, default_use_worktree, created_at, updated_at
              FROM projects WHERE id = ?1",
             params![id],
             |r| {
@@ -658,8 +728,10 @@ impl Database {
                     description: r.get(2)?,
                     path: r.get(3)?,
                     color: r.get(4)?,
-                    created_at: r.get(5)?,
-                    updated_at: r.get(6)?,
+                    default_branch: r.get(5)?,
+                    default_use_worktree: r.get::<_, i64>(6).unwrap_or(0) != 0,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
                 })
             },
         )
@@ -684,8 +756,8 @@ impl Database {
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO projects (id, name, description, path, color, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            "INSERT INTO projects (id, name, description, path, color, default_branch, default_use_worktree, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, ?6, ?6)",
             params![id, name, description, path, color, now],
         )
         .map_err(|e| e.to_string())?;
@@ -696,6 +768,8 @@ impl Database {
             description,
             path,
             color,
+            default_branch: None,
+            default_use_worktree: false,
             created_at: now.clone(),
             updated_at: now,
         })
@@ -723,12 +797,32 @@ impl Database {
                 proj.color = c.to_string();
             }
         }
+        if let Some(default_branch) = req.default_branch {
+            let b = default_branch.trim();
+            proj.default_branch = if b.is_empty() {
+                None
+            } else {
+                Some(b.to_string())
+            };
+        }
+        if let Some(default_use_worktree) = req.default_use_worktree {
+            proj.default_use_worktree = default_use_worktree;
+        }
         proj.updated_at = Utc::now().to_rfc3339();
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE projects SET name = ?1, description = ?2, path = ?3, color = ?4, updated_at = ?5 WHERE id = ?6",
-            params![proj.name, proj.description, proj.path, proj.color, proj.updated_at, proj.id],
+            "UPDATE projects SET name = ?1, description = ?2, path = ?3, color = ?4, default_branch = ?5, default_use_worktree = ?6, updated_at = ?7 WHERE id = ?8",
+            params![
+                proj.name,
+                proj.description,
+                proj.path,
+                proj.color,
+                proj.default_branch,
+                if proj.default_use_worktree { 1 } else { 0 },
+                proj.updated_at,
+                proj.id
+            ],
         )
         .map_err(|e| e.to_string())?;
         Ok(Some(proj))

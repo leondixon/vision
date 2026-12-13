@@ -1,4 +1,5 @@
 import { api, initApiBase } from '../api';
+import { buildWorktreeHint, resolveInitialBranch } from '../gitBranches';
 import {
   buildModelFamiliesForAgent,
   findFamilyForModel,
@@ -39,6 +40,7 @@ import type {
   IntegrationsStatusResponse,
   PermissionRequestEvent,
   Project,
+  ProjectGitBranchesResponse,
   ServerWsEvent,
   ToolCallRecord,
   UpsertAgentRequest
@@ -104,6 +106,14 @@ class AppStore {
   effort = $state<EffortLevel>(AppStore.loadInitialEffort());
   /** Project selected when starting a new chat */
   pendingProjectId = $state<string | null>(null);
+  /** Git branch selected when starting a new chat */
+  pendingBranch = $state<string | null>(null);
+  /** Whether to create a new git worktree when starting a new chat */
+  pendingUseWorktree = $state<boolean>(false);
+  /** Cached git branch lists keyed by project ID */
+  projectBranches = $state<Record<string, ProjectGitBranchesResponse>>({});
+  /** In-flight branch fetch flags keyed by project ID */
+  projectBranchesLoading = $state<Record<string, boolean>>({});
 
   private static loadInitialEffort(): EffortLevel {
     try {
@@ -175,6 +185,18 @@ class AppStore {
     const pid = this.activeProjectId;
     if (!pid) return null;
     return this.projects.find((p) => p.id === pid) ?? null;
+  }
+
+  get activeProjectBranches(): ProjectGitBranchesResponse | null {
+    const pid = this.activeProjectId;
+    if (!pid) return null;
+    return this.projectBranches[pid] ?? null;
+  }
+
+  get activeProjectBranchesLoading(): boolean {
+    const pid = this.activeProjectId;
+    if (!pid) return false;
+    return Boolean(this.projectBranchesLoading[pid]);
   }
 
   get isStreaming(): boolean {
@@ -456,6 +478,94 @@ class AppStore {
     this.streamingThoughts = [];
     this.streamingToolCalls = [];
     this.pendingProjectId = presetProjectId;
+    this.syncPendingGitStateForProject(presetProjectId);
+  }
+
+  syncPendingGitStateForProject(projectId: string | null) {
+    if (!projectId) {
+      this.pendingBranch = null;
+      this.pendingUseWorktree = false;
+      return;
+    }
+    const proj = this.projects.find((p) => p.id === projectId) ?? null;
+    this.pendingUseWorktree = Boolean(proj?.default_use_worktree);
+    this.pendingBranch = resolveInitialBranch(
+      this.projectBranches[projectId],
+      proj?.default_branch
+    );
+    void this.refreshProjectBranches(projectId);
+  }
+
+  async refreshProjectBranches(projectId: string): Promise<ProjectGitBranchesResponse | null> {
+    if (!projectId) return null;
+    this.projectBranchesLoading = { ...this.projectBranchesLoading, [projectId]: true };
+    try {
+      const res = await api.getProjectBranches(projectId);
+      this.projectBranches = { ...this.projectBranches, [projectId]: res };
+      if (!this.activeChatId && this.pendingProjectId === projectId) {
+        if (!res.is_git_repo) {
+          this.pendingBranch = null;
+        } else {
+          const currentPending = this.pendingBranch;
+          const pendingStillValid =
+            currentPending && res.branches.some((b) => b.name === currentPending);
+          if (!pendingStillValid) {
+            const proj = this.projects.find((p) => p.id === projectId) ?? null;
+            this.pendingBranch = resolveInitialBranch(res, proj?.default_branch);
+          }
+        }
+      }
+      return res;
+    } catch {
+      return null;
+    } finally {
+      this.projectBranchesLoading = { ...this.projectBranchesLoading, [projectId]: false };
+    }
+  }
+
+  private async saveProjectGitDefaults(
+    projectId: string,
+    patch: { default_branch?: string; default_use_worktree?: boolean }
+  ) {
+    // Optimistically update local project record so switching/creating chats immediately uses it.
+    this.projects = this.projects.map((p) => {
+      if (p.id !== projectId) return p;
+      return {
+        ...p,
+        default_branch:
+          patch.default_branch !== undefined
+            ? patch.default_branch.trim() || null
+            : p.default_branch,
+        default_use_worktree:
+          patch.default_use_worktree !== undefined
+            ? patch.default_use_worktree
+            : p.default_use_worktree
+      };
+    });
+    try {
+      const updated = await api.updateProject(projectId, patch);
+      this.projects = this.projects.map((p) => (p.id === projectId ? updated : p));
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to save repo default');
+    }
+  }
+
+  async setPendingBranch(branch: string) {
+    const trimmed = branch.trim();
+    if (!trimmed) return;
+    this.pendingBranch = trimmed;
+    if (!this.activeChatId && this.pendingProjectId) {
+      await this.saveProjectGitDefaults(this.pendingProjectId, { default_branch: trimmed });
+    }
+  }
+
+  async setPendingUseWorktree(useWorktree: boolean) {
+    this.pendingUseWorktree = useWorktree;
+    if (!this.activeChatId && this.pendingProjectId) {
+      await this.saveProjectGitDefaults(this.pendingProjectId, {
+        default_use_worktree: useWorktree
+      });
+    }
   }
 
   async selectChat(chatId: string) {
@@ -572,6 +682,7 @@ class AppStore {
   async setProject(projectId: string | null) {
     if (!this.activeChatId) {
       this.pendingProjectId = projectId;
+      this.syncPendingGitStateForProject(projectId);
       return;
     }
     try {
@@ -618,6 +729,7 @@ class AppStore {
         this.activeChatId = null;
         this.messages = [];
         this.activeGitDiff = null;
+        this.syncPendingGitStateForProject(this.pendingProjectId);
       }
       this.showToast('Chat deleted');
     } catch (e: any) {
@@ -689,12 +801,19 @@ class AppStore {
     const agentId = this.activeAgentId;
 
     if (!chatId) {
+      const hasGitProject = Boolean(
+        this.pendingProjectId &&
+          (this.projectBranches[this.pendingProjectId]?.is_git_repo ?? true)
+      );
       try {
         const created = await api.createChat({
           title: 'New Chat',
           model,
           agent_id: agentId,
-          project_id: this.pendingProjectId
+          project_id: this.pendingProjectId,
+          branch: hasGitProject ? this.pendingBranch : null,
+          use_worktree: hasGitProject ? this.pendingUseWorktree : false,
+          worktree_hint: hasGitProject ? buildWorktreeHint(trimmed) : null
         });
         this.upsertChat(created);
         this.activeChatId = created.id;
@@ -1074,6 +1193,9 @@ class AppStore {
       .sort((a, b) => a.name.localeCompare(b.name));
     this.projectModalOpen = false;
     this.editingProject = null;
+    if (body.path !== undefined) {
+      void this.refreshProjectBranches(id);
+    }
     this.showToast(`Updated repo "${updated.name}"`);
     return updated;
   }

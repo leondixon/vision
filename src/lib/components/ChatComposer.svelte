@@ -12,6 +12,7 @@
     GitBranch,
     FileText
   } from 'lucide-svelte';
+  import BranchPickerMenu from './BranchPickerMenu.svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
   import UsagePopover from './UsagePopover.svelte';
   import { api, resolveAttachmentUrl } from '../api';
@@ -62,6 +63,16 @@
     for (const item of pendingItems) {
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
     }
+  });
+
+  $effect(() => {
+    const onClosePopovers = (e: Event) => {
+      if ((e as CustomEvent).detail !== 'repo-picker' && repoMenuOpen) {
+        repoMenuOpen = false;
+      }
+    };
+    window.addEventListener('clankers:close-popovers', onClosePopovers);
+    return () => window.removeEventListener('clankers:close-popovers', onClosePopovers);
   });
 
   $effect(() => {
@@ -383,6 +394,11 @@
           onclick={(e) => {
             e.stopPropagation();
             repoMenuOpen = !repoMenuOpen;
+            if (repoMenuOpen) {
+              window.dispatchEvent(
+                new CustomEvent('clankers:close-popovers', { detail: 'repo-picker' })
+              );
+            }
           }}
         >
           <Folder size={15} class="repo-ico" />
@@ -446,6 +462,8 @@
           </div>
         {/if}
       </div>
+
+      <BranchPickerMenu />
     </div>
 
     <div class="composer-right">

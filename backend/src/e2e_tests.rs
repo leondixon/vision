@@ -87,6 +87,8 @@ async fn test_acp_lifecycle_thoughts_tools_permissions_reuse_and_env_stripping()
         agent_id: "mock".into(),
         model: Some("mock-default".into()),
         project: None,
+        workspace_override: None,
+        branch: None,
         history: vec![mock_user_message(
             "m1",
             &chat_id,
@@ -165,6 +167,8 @@ async fn test_acp_lifecycle_thoughts_tools_permissions_reuse_and_env_stripping()
         agent_id: "mock".into(),
         model: Some("mock-default".into()),
         project: None,
+        workspace_override: None,
+        branch: None,
         history: vec![
             mock_user_message("m1", &chat_id, "Please run envcheck with permission"),
             mock_user_message("m2", &chat_id, "Please run another permission action"),
@@ -283,6 +287,7 @@ async fn test_git_diff_and_thread_handoff_endpoints() {
             agent_id: Some("agy".into()),
             project_id: Some(proj.id.clone()),
             handoff_from_chat_id: None,
+            ..Default::default()
         })
         .unwrap();
     state
@@ -639,6 +644,7 @@ async fn test_stream_chat_with_context_prefetch_and_persistence() {
             agent_id: Some("mock".into()),
             project_id: None,
             handoff_from_chat_id: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -720,6 +726,7 @@ async fn test_full_mock_acp_to_clankers_cli_to_approval_gate_loop() {
             agent_id: Some("mock".into()),
             project_id: None,
             handoff_from_chat_id: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -836,6 +843,7 @@ async fn test_multiturn_reused_acp_session_skips_prior_assistant_reply() {
             agent_id: Some("mock".into()),
             project_id: None,
             handoff_from_chat_id: None,
+            ..Default::default()
         })
         .unwrap();
 
@@ -1020,5 +1028,165 @@ async fn test_raw_attachment_upload_and_auth() {
         .unwrap();
     assert_eq!(forbidden_resp.status(), 403);
 
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_project_git_branches_defaults_and_worktree_chat() {
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Create a temp git repo with two branches: main and dev
+    let repo_dir =
+        std::env::temp_dir().join(format!("clankers-e2e-wt-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.email", "test@clankers.local"]);
+    run(&["config", "user.name", "Clankers Test"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "init"]);
+    run(&["checkout", "-b", "dev"]);
+    std::fs::write(repo_dir.join("dev.txt"), "dev file\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "dev commit"]);
+    run(&["checkout", "main"]);
+
+    let proj = state
+        .db
+        .create_project(CreateProjectReq {
+            name: "TestRepo".into(),
+            description: String::new(),
+            path: Some(repo_dir.to_string_lossy().to_string()),
+            color: "#1884fc".into(),
+        })
+        .unwrap();
+
+    // 1. GET /api/projects/{id}/git/branches lists both branches
+    let branches_resp: Value = client
+        .get(format!("{base}/api/projects/{}/git/branches", proj.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(branches_resp["is_git_repo"], true);
+    assert_eq!(branches_resp["current_branch"], "main");
+    let branch_names: Vec<&str> = branches_resp["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["name"].as_str())
+        .collect();
+    assert!(branch_names.contains(&"main"));
+    assert!(branch_names.contains(&"dev"));
+
+    // 2. PATCH /api/projects/{id} persists per-repo default_branch & default_use_worktree
+    let patched: Value = client
+        .patch(format!("{base}/api/projects/{}", proj.id))
+        .json(&json!({
+            "default_branch": "dev",
+            "default_use_worktree": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["default_branch"], "dev");
+    assert_eq!(patched["default_use_worktree"], true);
+
+    let listed_projects: Vec<Value> = client
+        .get(format!("{base}/api/projects"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reloaded_proj = listed_projects
+        .iter()
+        .find(|p| p["id"] == proj.id)
+        .unwrap();
+    assert_eq!(reloaded_proj["default_branch"], "dev");
+    assert_eq!(reloaded_proj["default_use_worktree"], true);
+
+    // 3. POST /api/chats with use_worktree: true creates isolated worktree and diffs from it
+    let wt_chat_resp = client
+        .post(format!("{base}/api/chats"))
+        .json(&json!({
+            "title": "New Chat",
+            "project_id": proj.id,
+            "branch": "dev",
+            "use_worktree": true,
+            "worktree_hint": "Fix branch picker"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wt_chat_resp.status(), 201);
+    let wt_chat: Value = wt_chat_resp.json().await.unwrap();
+    let wt_chat_id = wt_chat["id"].as_str().unwrap();
+    let wt_branch = wt_chat["branch"].as_str().unwrap();
+    let wt_path_str = wt_chat["worktree_path"].as_str().unwrap();
+    assert!(wt_branch.starts_with("clankers/fix-branch-picker-"));
+    let wt_path = PathBuf::from(wt_path_str);
+    assert!(wt_path.is_dir());
+    assert!(wt_path.join("dev.txt").is_file());
+
+    // Edit a file in the worktree and verify chat diff sees it while main repo remains clean
+    std::fs::write(wt_path.join("dev.txt"), "dev file modified in worktree\n").unwrap();
+    let diff_resp: Value = client
+        .get(format!("{base}/api/chats/{wt_chat_id}/diff"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff_resp["available"], true);
+    assert_eq!(diff_resp["branch"], wt_branch);
+    assert!(diff_resp["raw_diff"]
+        .as_str()
+        .unwrap()
+        .contains("dev file modified in worktree"));
+    assert!(!repo_dir.join("dev.txt").exists());
+
+    // 4. POST /api/chats with use_worktree: false and branch: "dev" checks out dev in repo_dir
+    let direct_chat_resp = client
+        .post(format!("{base}/api/chats"))
+        .json(&json!({
+            "title": "Direct checkout chat",
+            "project_id": proj.id,
+            "branch": "dev",
+            "use_worktree": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct_chat_resp.status(), 201);
+    let direct_chat: Value = direct_chat_resp.json().await.unwrap();
+    assert_eq!(direct_chat["branch"], "dev");
+    assert!(direct_chat["worktree_path"].is_null());
+    assert!(repo_dir.join("dev.txt").is_file());
+
+    let _ = std::fs::remove_dir_all(&repo_dir);
+    let _ = std::fs::remove_dir_all(&state.db.worktrees_dir);
     server_handle.abort();
 }

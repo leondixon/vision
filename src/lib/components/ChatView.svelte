@@ -11,7 +11,9 @@
     Brain,
     Wrench,
     Camera,
-    ExternalLink
+    ExternalLink,
+    GitBranch,
+    GitFork
   } from 'lucide-svelte';
   import ApprovalCard from './ApprovalCard.svelte';
   import ChatComposer from './ChatComposer.svelte';
@@ -229,6 +231,23 @@
             <span class="header-repo" title={activeProject.path || activeProject.name}>
               <span class="repo-dot" style:background={activeProject.color}></span>
               {activeProject.name}
+            </span>
+          {/if}
+
+          {#if chat.branch || chat.worktree_path}
+            <span
+              class="header-branch"
+              class:worktree={Boolean(chat.worktree_path)}
+              title={chat.worktree_path
+                ? `Worktree: ${chat.worktree_path}`
+                : `Branch: ${chat.branch}`}
+            >
+              {#if chat.worktree_path}
+                <GitFork size={11} />
+              {:else}
+                <GitBranch size={11} />
+              {/if}
+              <span class="header-branch-name">{chat.branch || 'worktree'}</span>
             </span>
           {/if}
 
@@ -687,6 +706,32 @@
     width: 7px;
     height: 7px;
     border-radius: 50%;
+  }
+
+  .header-branch {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    max-width: 210px;
+    white-space: nowrap;
+  }
+
+  .header-branch.worktree {
+    color: var(--accent-color);
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
+  .header-branch-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .handoff-origin-pill {

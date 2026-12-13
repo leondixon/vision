@@ -20,6 +20,7 @@ import type {
   LinearIssuesResponse,
   PermissionRequestEvent,
   Project,
+  ProjectGitBranchesResponse,
   SearchResults,
   SlackChannelsResponse,
   SlackHistoryResponse,
@@ -212,6 +213,9 @@ export const api = {
     model?: string;
     agent_id?: string;
     project_id?: string | null;
+    branch?: string | null;
+    use_worktree?: boolean;
+    worktree_hint?: string | null;
     handoff_from_chat_id?: string | null;
   }) => req<Chat>('/api/chats', { method: 'POST', body: JSON.stringify(body) }),
   updateChat: (
@@ -344,10 +348,21 @@ export const api = {
   }) => req<Project>('/api/projects', { method: 'POST', body: JSON.stringify(body) }),
   updateProject: (
     id: string,
-    body: { name?: string; description?: string; path?: string; color?: string }
+    body: {
+      name?: string;
+      description?: string;
+      path?: string;
+      color?: string;
+      default_branch?: string;
+      default_use_worktree?: boolean;
+    }
   ) => req<Project>(`/api/projects/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteProject: (id: string) =>
     req<{ deleted: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
+  getProjectBranches: (projectId: string) =>
+    req<ProjectGitBranchesResponse>(
+      `/api/projects/${encodeURIComponent(projectId)}/git/branches`
+    ),
 
   // Settings
   getSettings: () => req<AppSettings>('/api/settings'),

@@ -1,20 +1,21 @@
-use crate::models::{GitDiffFile, GitDiffResponse};
+use crate::models::{GitDiffFile, GitDiffResponse, ProjectGitBranch, ProjectGitBranchesResponse};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
+use uuid::Uuid;
 
 const MAX_DIFF_BYTES: usize = 200_000;
 
-async fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+async fn run_git_with_timeout(dir: &Path, args: &[&str], timeout_secs: u64) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(6), cmd.output())
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
         .map_err(|_| "git command timed out".to_string())?
         .map_err(|e| format!("failed to run git: {e}"))?;
@@ -28,6 +29,238 @@ async fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
             stderr
         })
     }
+}
+
+async fn run_git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_with_timeout(dir, args, 6).await
+}
+
+pub fn validate_branch_name(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Branch name cannot be empty".to_string());
+    }
+    if trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || trimmed.contains("@{")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("Invalid git branch name: {trimmed}"));
+    }
+    Ok(trimmed)
+}
+
+pub fn slugify_worktree_segment(raw: &str, fallback: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub async fn current_git_branch(dir: &Path) -> Option<String> {
+    if !dir.is_dir() {
+        return None;
+    }
+    run_git(dir, &["branch", "--show-current"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub async fn list_git_branches(dir: &Path) -> ProjectGitBranchesResponse {
+    if !dir.is_dir() {
+        return ProjectGitBranchesResponse {
+            is_git_repo: false,
+            repo_root: None,
+            current_branch: None,
+            branches: vec![],
+            error: Some(format!("Directory not found: {}", dir.display())),
+        };
+    }
+
+    let repo_root = match run_git(dir, &["rev-parse", "--show-toplevel"]).await {
+        Ok(s) => s.trim().to_string(),
+        Err(e) => {
+            return ProjectGitBranchesResponse {
+                is_git_repo: false,
+                repo_root: None,
+                current_branch: None,
+                branches: vec![],
+                error: Some(e),
+            };
+        }
+    };
+
+    let current_branch = current_git_branch(dir).await;
+    let canonical_root = std::fs::canonicalize(&repo_root).ok();
+
+    let raw_refs = run_git(
+        dir,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:short)\t%(HEAD)\t%(worktreepath)",
+            "refs/heads",
+        ],
+    )
+    .await
+    .unwrap_or_default();
+
+    let mut branches: Vec<ProjectGitBranch> = Vec::new();
+    for line in raw_refs.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let name = parts.next().unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        let head_marker = parts.next().unwrap_or("").trim();
+        let wt_path = parts.next().unwrap_or("").trim();
+        let is_current = head_marker == "*"
+            || current_branch.as_deref().is_some_and(|cur| cur == name);
+        let is_worktree = if wt_path.is_empty() {
+            false
+        } else {
+            let canonical_wt = std::fs::canonicalize(wt_path).ok();
+            match (&canonical_root, &canonical_wt) {
+                (Some(r), Some(w)) => r != w,
+                _ => wt_path != repo_root,
+            }
+        };
+        branches.push(ProjectGitBranch {
+            name: name.to_string(),
+            is_current,
+            is_worktree,
+        });
+    }
+
+    if branches.is_empty() {
+        if let Some(ref cur) = current_branch {
+            branches.push(ProjectGitBranch {
+                name: cur.clone(),
+                is_current: true,
+                is_worktree: false,
+            });
+        }
+    } else {
+        // Keep current branch first, preserving -committerdate order for the rest.
+        branches.sort_by_key(|b| !b.is_current);
+    }
+
+    ProjectGitBranchesResponse {
+        is_git_repo: true,
+        repo_root: Some(repo_root),
+        current_branch,
+        branches,
+        error: None,
+    }
+}
+
+pub async fn checkout_git_branch(dir: &Path, branch: &str) -> Result<String, String> {
+    let valid = validate_branch_name(branch)?;
+    if !dir.is_dir() {
+        return Err(format!("Directory not found: {}", dir.display()));
+    }
+    let _ = run_git(dir, &["rev-parse", "--show-toplevel"])
+        .await
+        .map_err(|_| "Selected folder is not a git repository".to_string())?;
+
+    if current_git_branch(dir).await.as_deref() == Some(valid) {
+        return Ok(valid.to_string());
+    }
+
+    let ref_name = format!("refs/heads/{valid}");
+    run_git(dir, &["show-ref", "--verify", "--quiet", &ref_name])
+        .await
+        .map_err(|_| format!("Local branch '{valid}' does not exist"))?;
+
+    run_git_with_timeout(dir, &["checkout", valid], 15).await?;
+    Ok(valid.to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatedWorktree {
+    pub branch: String,
+    pub path: PathBuf,
+}
+
+pub async fn create_git_worktree(
+    repo_dir: &Path,
+    worktrees_root: &Path,
+    repo_name: &str,
+    base_branch: Option<&str>,
+    hint: Option<&str>,
+) -> Result<CreatedWorktree, String> {
+    if !repo_dir.is_dir() {
+        return Err(format!("Directory not found: {}", repo_dir.display()));
+    }
+    let _ = run_git(repo_dir, &["rev-parse", "--show-toplevel"])
+        .await
+        .map_err(|_| "Cannot create a worktree: selected folder is not a git repository".to_string())?;
+
+    let base_ref = match base_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => {
+            let valid = validate_branch_name(b)?;
+            let commit_spec = format!("{valid}^{{commit}}");
+            run_git(repo_dir, &["rev-parse", "--verify", "--quiet", &commit_spec])
+                .await
+                .map_err(|_| format!("Base branch '{valid}' has no commits or does not exist"))?;
+            valid.to_string()
+        }
+        None => {
+            run_git(repo_dir, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+                .await
+                .map_err(|_| "Cannot create a worktree: repository has no commits yet".to_string())?;
+            "HEAD".to_string()
+        }
+    };
+
+    let repo_slug = slugify_worktree_segment(repo_name, "repo", 32);
+    let hint_slug = slugify_worktree_segment(hint.unwrap_or(""), "chat", 36);
+    let short_id: String = Uuid::new_v4().simple().to_string().chars().take(6).collect();
+    let new_branch = format!("clankers/{hint_slug}-{short_id}");
+
+    let parent_dir = worktrees_root.join(&repo_slug);
+    tokio::fs::create_dir_all(&parent_dir)
+        .await
+        .map_err(|e| format!("Failed to create worktrees directory: {e}"))?;
+    let wt_path = parent_dir.join(format!("{hint_slug}-{short_id}"));
+    let wt_path_str = wt_path.to_string_lossy().to_string();
+
+    run_git_with_timeout(
+        repo_dir,
+        &["worktree", "add", "-b", &new_branch, &wt_path_str, &base_ref],
+        20,
+    )
+    .await?;
+
+    Ok(CreatedWorktree {
+        branch: new_branch,
+        path: wt_path,
+    })
 }
 
 pub async fn capture_git_diff(workspace_dir: &Path) -> GitDiffResponse {
@@ -177,5 +410,98 @@ mod tests {
         assert!(diff.raw_diff.contains("+line 3"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate_branch_name_and_slugify() {
+        assert_eq!(validate_branch_name("main").unwrap(), "main");
+        assert_eq!(
+            validate_branch_name("clankers/fix-thing-123").unwrap(),
+            "clankers/fix-thing-123"
+        );
+        assert!(validate_branch_name("").is_err());
+        assert!(validate_branch_name("-flag").is_err());
+        assert!(validate_branch_name("a..b").is_err());
+        assert!(validate_branch_name("bad name").is_err());
+        assert!(validate_branch_name("foo.lock").is_err());
+
+        assert_eq!(
+            slugify_worktree_segment("Add Branch Selector!", "chat", 36),
+            "add-branch-selector"
+        );
+        assert_eq!(slugify_worktree_segment("!!!", "chat", 36), "chat");
+    }
+
+    #[tokio::test]
+    async fn test_list_branches_checkout_and_create_worktree() {
+        let base = std::env::temp_dir().join(format!("clankers-wt-test-{}", Uuid::new_v4()));
+        let repo_dir = base.join("repo");
+        let wt_root = base.join("worktrees");
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&wt_root).unwrap();
+
+        run_git(&repo_dir, &["init", "-b", "main"]).await.unwrap();
+        run_git(&repo_dir, &["config", "user.email", "test@clankers.local"])
+            .await
+            .unwrap();
+        run_git(&repo_dir, &["config", "user.name", "Clankers Test"])
+            .await
+            .unwrap();
+
+        fs::write(repo_dir.join("file.txt"), "main content\n").unwrap();
+        run_git(&repo_dir, &["add", "."]).await.unwrap();
+        run_git(&repo_dir, &["commit", "-m", "initial on main"])
+            .await
+            .unwrap();
+
+        run_git(&repo_dir, &["checkout", "-b", "feature/demo"])
+            .await
+            .unwrap();
+        fs::write(repo_dir.join("feature.txt"), "feature content\n").unwrap();
+        run_git(&repo_dir, &["add", "."]).await.unwrap();
+        run_git(&repo_dir, &["commit", "-m", "feature commit"])
+            .await
+            .unwrap();
+
+        run_git(&repo_dir, &["checkout", "main"]).await.unwrap();
+
+        let listed = list_git_branches(&repo_dir).await;
+        assert!(listed.is_git_repo);
+        assert_eq!(listed.current_branch.as_deref(), Some("main"));
+        assert_eq!(listed.branches[0].name, "main");
+        assert!(listed.branches[0].is_current);
+        assert!(listed.branches.iter().any(|b| b.name == "feature/demo"));
+
+        // Creating a worktree from feature/demo keeps main checkout untouched on main
+        let wt = create_git_worktree(
+            &repo_dir,
+            &wt_root,
+            "Clankers",
+            Some("feature/demo"),
+            Some("Add branch picker"),
+        )
+        .await
+        .unwrap();
+        assert!(wt.path.is_dir());
+        assert!(wt.branch.starts_with("clankers/add-branch-picker-"));
+        assert!(wt.path.join("feature.txt").is_file());
+        assert_eq!(current_git_branch(&repo_dir).await.as_deref(), Some("main"));
+        assert!(!repo_dir.join("feature.txt").exists());
+
+        // Checkout switches branch in main repo
+        let checked = checkout_git_branch(&repo_dir, "feature/demo").await.unwrap();
+        assert_eq!(checked, "feature/demo");
+        assert_eq!(
+            current_git_branch(&repo_dir).await.as_deref(),
+            Some("feature/demo")
+        );
+
+        // Non-git directory returns is_git_repo = false
+        let non_git = base.join("plain");
+        fs::create_dir_all(&non_git).unwrap();
+        let non_git_res = list_git_branches(&non_git).await;
+        assert!(!non_git_res.is_git_repo);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

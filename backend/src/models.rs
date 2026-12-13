@@ -165,6 +165,10 @@ pub struct Chat {
     pub agent_id: String,
     pub project_id: Option<String>,
     #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
     pub handoff_from_chat_id: Option<String>,
     pub pinned: bool,
     pub last_message_preview: String,
@@ -179,6 +183,11 @@ pub struct CreateChatReq {
     pub model: Option<String>,
     pub agent_id: Option<String>,
     pub project_id: Option<String>,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub use_worktree: bool,
+    pub worktree_hint: Option<String>,
     pub handoff_from_chat_id: Option<String>,
 }
 
@@ -189,6 +198,10 @@ pub struct UpdateChatReq {
     pub agent_id: Option<String>,
     /// Pass `Some("")` to clear `project_id` to `None`.
     pub project_id: Option<String>,
+    /// Pass `Some("")` to clear `branch` to `None`.
+    pub branch: Option<String>,
+    /// Pass `Some("")` to clear `worktree_path` to `None`.
+    pub worktree_path: Option<String>,
     pub pinned: Option<bool>,
 }
 
@@ -294,6 +307,10 @@ pub struct Project {
     pub description: String,
     pub path: String,
     pub color: String,
+    #[serde(default)]
+    pub default_branch: Option<String>,
+    #[serde(default)]
+    pub default_use_worktree: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -315,6 +332,25 @@ pub struct UpdateProjectReq {
     pub description: Option<String>,
     pub path: Option<String>,
     pub color: Option<String>,
+    /// Pass `Some("")` to clear `default_branch` to `None`.
+    pub default_branch: Option<String>,
+    pub default_use_worktree: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectGitBranch {
+    pub name: String,
+    pub is_current: bool,
+    pub is_worktree: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectGitBranchesResponse {
+    pub is_git_repo: bool,
+    pub repo_root: Option<String>,
+    pub current_branch: Option<String>,
+    pub branches: Vec<ProjectGitBranch>,
+    pub error: Option<String>,
 }
 
 // ============================================================================

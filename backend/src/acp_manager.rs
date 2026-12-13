@@ -121,6 +121,8 @@ pub struct AcpTurnRequest {
     pub agent_id: String,
     pub model: Option<String>,
     pub project: Option<Project>,
+    pub workspace_override: Option<PathBuf>,
+    pub branch: Option<String>,
     pub history: Vec<ChatMessage>,
     pub context_block: String,
     pub settings: AppSettings,
@@ -276,7 +278,16 @@ impl AcpSessionManager {
         Some(guard.session_id.clone())
     }
 
-    fn resolve_workspace_dir(project: Option<&Project>, settings: &AppSettings) -> PathBuf {
+    fn resolve_workspace_dir(
+        workspace_override: Option<&Path>,
+        project: Option<&Project>,
+        settings: &AppSettings,
+    ) -> PathBuf {
+        if let Some(wt) = workspace_override {
+            if wt.is_dir() {
+                return wt.to_path_buf();
+            }
+        }
         if let Some(p) = project {
             let trimmed = p.path.trim();
             if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
@@ -306,7 +317,11 @@ impl AcpSessionManager {
             return Err(format!("Agent '{}' is disabled", agent_cfg.name));
         }
 
-        let cwd_path = Self::resolve_workspace_dir(req.project.as_ref(), &req.settings);
+        let cwd_path = Self::resolve_workspace_dir(
+            req.workspace_override.as_deref(),
+            req.project.as_ref(),
+            &req.settings,
+        );
         let cwd_str = cwd_path.to_string_lossy().to_string();
 
         // Fallback transport: direct headless Claude CLI (`claude -p`)
@@ -382,6 +397,8 @@ impl AcpSessionManager {
             &req.context_block,
             &req.attachments_dir,
             req.project.as_ref(),
+            &cwd_path,
+            req.branch.as_deref(),
         );
 
         let prompt_rpc_id = session.next_id();
@@ -986,7 +1003,11 @@ impl AcpSessionManager {
         tx: mpsc::Sender<AcpStreamEvent>,
         mut cancel_rx: oneshot::Receiver<()>,
     ) -> Result<(), String> {
-        let sys = llm::build_system_prompt(req.project.as_ref());
+        let sys = llm::build_system_prompt_with_workspace(
+            req.project.as_ref(),
+            Some(cwd),
+            req.branch.as_deref(),
+        );
         let turns = llm::build_chat_history_turns(&req.history, &req.attachments_dir);
         let mut prompt = if turns.len() == 1 {
             turns[0].formatted.clone()
@@ -1080,14 +1101,20 @@ fn build_acp_prompt(
     context_block: &str,
     attachments_dir: &Path,
     project: Option<&Project>,
+    workspace_dir: &Path,
+    branch: Option<&str>,
 ) -> String {
     let turns = llm::build_chat_history_turns(history, attachments_dir);
     let body = if sent_message_ids.is_empty() {
         let mut parts = Vec::new();
         if let Some(proj) = project {
-            let p = proj.path.trim();
-            if !p.is_empty() {
-                parts.push(format!("Working repository: {} ({})", proj.name, p));
+            let p = workspace_dir.to_string_lossy();
+            if !p.trim().is_empty() {
+                if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(format!("Working repository: {} ({}) [branch: {}]", proj.name, p, b));
+                } else {
+                    parts.push(format!("Working repository: {} ({})", proj.name, p));
+                }
             }
         }
         if turns.len() <= 1 {
