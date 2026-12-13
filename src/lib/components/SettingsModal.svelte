@@ -9,7 +9,10 @@
     Bot,
     Plus,
     Trash2,
-    Plug
+    Plug,
+    KeyRound,
+    Eye,
+    EyeOff
   } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
   import type { AgentStatusView } from '../types';
@@ -22,12 +25,24 @@
     { id: 'integrations', label: 'Integrations' }
   ];
 
-  let activeTab = $state<SettingsTab>('general');
+  let activeTab = $derived(store.settingsTab);
   let tablistEl = $state<HTMLDivElement | null>(null);
   let testingId = $state<'antigravity' | 'claude_code' | null>(null);
   let refreshingModels = $state(false);
   let refreshingUsage = $state(false);
   let refreshingExternal = $state(false);
+
+  // External API credentials form state
+  let linearKeyDraft = $state(store.settings.linear_api_key ?? '');
+  let slackTokenDraft = $state(store.settings.slack_bot_token ?? '');
+  let showLinearKey = $state(false);
+  let showSlackToken = $state(false);
+  let savingExternalKeys = $state(false);
+
+  $effect(() => {
+    linearKeyDraft = store.settings.linear_api_key ?? '';
+    slackTokenDraft = store.settings.slack_bot_token ?? '';
+  });
 
   // Add custom ACP agent form state
   let agentId = $state('');
@@ -66,9 +81,33 @@
     else return;
 
     e.preventDefault();
-    activeTab = TABS[nextIdx].id;
+    store.settingsTab = TABS[nextIdx].id;
     const tabs = tablistEl?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
     tabs?.[nextIdx]?.focus();
+  }
+
+  async function saveExternalCredentials(e: SubmitEvent) {
+    e.preventDefault();
+    savingExternalKeys = true;
+    try {
+      const linearKey = linearKeyDraft.trim();
+      const slackToken = slackTokenDraft.trim();
+      const patch: Partial<typeof store.settings> = {
+        linear_api_key: linearKey,
+        slack_bot_token: slackToken
+      };
+      if ((linearKey || slackToken) && store.settings.mock_integrations) {
+        patch.mock_integrations = false;
+      }
+      await store.patchSettings(patch);
+      store.showToast(
+        patch.mock_integrations === false
+          ? 'API credentials saved (switched to live mode)'
+          : 'API credentials saved'
+      );
+    } finally {
+      savingExternalKeys = false;
+    }
   }
 
   async function runTest(id: 'antigravity' | 'claude_code') {
@@ -215,7 +254,7 @@
           tabindex={selected ? 0 : -1}
           class="tab-btn"
           class:active={selected}
-          onclick={() => (activeTab = tab.id)}
+          onclick={() => (store.settingsTab = tab.id)}
           onkeydown={(e) => handleTabKeydown(e, idx)}
         >
           {tab.label}
@@ -623,7 +662,7 @@
               <div class="toggle-desc">
                 <label for="setting-mock-integrations"><strong>Mock Integrations</strong></label>
                 <span class="hint">
-                  Use built-in mock Linear &amp; Slack fixtures when real API tokens are not configured.
+                  Use built-in mock Linear &amp; Slack fixtures instead of live API requests.
                 </span>
               </div>
               <input
@@ -637,6 +676,75 @@
               />
             </div>
           </section>
+
+          <form class="provider-card" aria-label="API credentials" onsubmit={(e) => void saveExternalCredentials(e)}>
+            <div class="provider-title">
+              <KeyRound size={14} />
+              <strong>API Credentials</strong>
+            </div>
+            <p class="provider-detail">
+              Stored locally in Clankers settings and never exposed to agent subprocesses. Environment variables
+              <code>LINEAR_API_KEY</code> and <code>SLACK_BOT_TOKEN</code> are also supported as fallbacks.
+            </p>
+
+            <div class="field-grid">
+              <label for="setting-linear-api-key">Linear API key</label>
+              <div class="secret-input-row">
+                <input
+                  id="setting-linear-api-key"
+                  type={showLinearKey ? 'text' : 'password'}
+                  placeholder="lin_api_…"
+                  autocomplete="off"
+                  spellcheck="false"
+                  bind:value={linearKeyDraft}
+                />
+                <button
+                  type="button"
+                  class="icon-toggle"
+                  onclick={() => (showLinearKey = !showLinearKey)}
+                  aria-label={showLinearKey ? 'Hide Linear API key' : 'Show Linear API key'}
+                  aria-pressed={showLinearKey}
+                >
+                  {#if showLinearKey}
+                    <EyeOff size={13} />
+                  {:else}
+                    <Eye size={13} />
+                  {/if}
+                </button>
+              </div>
+
+              <label for="setting-slack-bot-token">Slack Bot token</label>
+              <div class="secret-input-row">
+                <input
+                  id="setting-slack-bot-token"
+                  type={showSlackToken ? 'text' : 'password'}
+                  placeholder="xoxb-…"
+                  autocomplete="off"
+                  spellcheck="false"
+                  bind:value={slackTokenDraft}
+                />
+                <button
+                  type="button"
+                  class="icon-toggle"
+                  onclick={() => (showSlackToken = !showSlackToken)}
+                  aria-label={showSlackToken ? 'Hide Slack Bot token' : 'Show Slack Bot token'}
+                  aria-pressed={showSlackToken}
+                >
+                  {#if showSlackToken}
+                    <EyeOff size={13} />
+                  {:else}
+                    <Eye size={13} />
+                  {/if}
+                </button>
+              </div>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn-primary" disabled={savingExternalKeys}>
+                <span>{savingExternalKeys ? 'Saving…' : 'Save credentials'}</span>
+              </button>
+            </div>
+          </form>
 
           <section class="provider-card" aria-label="External integration statuses">
             <div class="provider-title">
@@ -1073,5 +1181,36 @@
     color: var(--accent-color);
     font-size: 11.5px;
     cursor: pointer;
+  }
+
+  .secret-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .secret-input-row input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .icon-toggle {
+    width: 30px;
+    height: 30px;
+    border-radius: 7px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .icon-toggle:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
   }
 </style>

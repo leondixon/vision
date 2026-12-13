@@ -60,7 +60,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   claude_model: '',
   claude_permission_mode: 'default',
   claude_minimal_mode: false,
-  mock_integrations: true
+  mock_integrations: true,
+  linear_api_key: '',
+  slack_bot_token: ''
 };
 
 class AppStore {
@@ -126,6 +128,8 @@ class AppStore {
   // Modals & UI state
   searchOpen = $state(false);
   settingsOpen = $state(false);
+  settingsTab = $state<'general' | 'agents' | 'providers' | 'integrations'>('general');
+  externalConfigVersion = $state(0);
   projectModalOpen = $state(false);
   editingProject = $state<Project | null>(null);
   lightboxAttachment = $state<Attachment | null>(null);
@@ -1084,12 +1088,24 @@ class AppStore {
     this.showToast('Repo removed');
   }
 
+  openSettings(tab?: 'general' | 'agents' | 'providers' | 'integrations') {
+    if (tab) {
+      this.settingsTab = tab;
+    }
+    this.settingsOpen = true;
+  }
+
   // Settings & Integrations
   async patchSettings(patch: Partial<AppSettings>) {
     try {
       this.settings = { ...DEFAULT_SETTINGS, ...(await api.patchSettings(patch)) };
-      if (patch.mock_integrations !== undefined) {
-        void this.refreshExternalStatus();
+      if (
+        patch.mock_integrations !== undefined ||
+        patch.linear_api_key !== undefined ||
+        patch.slack_bot_token !== undefined
+      ) {
+        this.externalConfigVersion += 1;
+        await this.refreshExternalStatus();
       }
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to save settings');

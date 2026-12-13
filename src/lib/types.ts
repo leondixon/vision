@@ -86,6 +86,8 @@ export interface AppSettings {
   claude_permission_mode: string;
   claude_minimal_mode: boolean;
   mock_integrations: boolean;
+  linear_api_key: string;
+  slack_bot_token: string;
 }
 
 export interface SearchChatHit {

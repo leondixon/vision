@@ -99,6 +99,10 @@ pub struct AppSettings {
     pub claude_minimal_mode: bool,
     #[serde(default = "default_mock_integrations")]
     pub mock_integrations: bool,
+    #[serde(default)]
+    pub linear_api_key: String,
+    #[serde(default)]
+    pub slack_bot_token: String,
 }
 
 impl Default for AppSettings {
@@ -120,6 +124,8 @@ impl Default for AppSettings {
             claude_permission_mode: default_claude_permission_mode(),
             claude_minimal_mode: false,
             mock_integrations: default_mock_integrations(),
+            linear_api_key: String::new(),
+            slack_bot_token: String::new(),
         }
     }
 }
@@ -142,6 +148,8 @@ pub struct PatchSettingsReq {
     pub claude_permission_mode: Option<String>,
     pub claude_minimal_mode: Option<bool>,
     pub mock_integrations: Option<bool>,
+    pub linear_api_key: Option<String>,
+    pub slack_bot_token: Option<String>,
 }
 
 // ============================================================================

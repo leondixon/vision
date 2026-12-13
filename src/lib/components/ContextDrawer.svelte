@@ -8,7 +8,10 @@
     Hash,
     Ticket,
     MessageSquare,
-    ExternalLink
+    ExternalLink,
+    KeyRound,
+    Settings,
+    AlertCircle
   } from 'lucide-svelte';
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
@@ -36,6 +39,9 @@
   let linearError = $state<string | null>(null);
   let selectedIssue = $state<LinearIssue | null>(null);
   let loadingIssueDetail = $state(false);
+  let linearLoadedVersion = $state(-1);
+  let linearKeyInput = $state('');
+  let savingLinearKey = $state(false);
 
   // Slack state
   let slackLoading = $state(false);
@@ -47,14 +53,38 @@
   let selectedThreadTs = $state<string | null>(null);
   let threadMessages = $state<SlackMessage[]>([]);
   let loadingThread = $state(false);
+  let slackLoadedVersion = $state(-1);
+  let slackTokenInput = $state('');
+  let savingSlackToken = $state(false);
 
   const activeTab = $derived(store.contextDrawerTab);
 
+  const linearNeedsSetup = $derived(
+    Boolean(
+      (store.externalStatus &&
+        !store.externalStatus.linear.mock &&
+        !store.externalStatus.linear.configured) ||
+        (linearError && /not configured|LINEAR_API_KEY/i.test(linearError))
+    )
+  );
+
+  const slackNeedsSetup = $derived(
+    Boolean(
+      (store.externalStatus &&
+        !store.externalStatus.slack.mock &&
+        !store.externalStatus.slack.configured) ||
+        (slackError && /not configured|SLACK_BOT_TOKEN/i.test(slackError))
+    )
+  );
+
   $effect(() => {
     if (!store.contextDrawerOpen) return;
-    if (activeTab === 'linear' && linearIssues.length === 0 && !linearLoading) {
+    const configVersion = store.externalConfigVersion;
+    if (activeTab === 'linear' && linearLoadedVersion !== configVersion && !linearLoading) {
+      linearLoadedVersion = configVersion;
       void loadLinear();
-    } else if (activeTab === 'slack' && slackChannels.length === 0 && !slackLoading) {
+    } else if (activeTab === 'slack' && slackLoadedVersion !== configVersion && !slackLoading) {
+      slackLoadedVersion = configVersion;
       void loadSlackChannels();
     } else if (activeTab === 'diff') {
       void store.refreshActiveDiff();
@@ -107,10 +137,46 @@
       linearMock = res.mock;
       linearIssues = res.issues ?? [];
     } catch (e: any) {
+      linearMock = false;
+      linearIssues = [];
+      selectedIssue = null;
       linearError = e?.message || 'Failed to load Linear issues';
     } finally {
       linearLoading = false;
     }
+  }
+
+  async function saveInlineLinearKey(e: SubmitEvent) {
+    e.preventDefault();
+    const key = linearKeyInput.trim();
+    if (!key) return;
+    savingLinearKey = true;
+    try {
+      await store.patchSettings({ linear_api_key: key, mock_integrations: false });
+      linearKeyInput = '';
+      store.showToast('Linear API key saved');
+    } finally {
+      savingLinearKey = false;
+    }
+  }
+
+  async function saveInlineSlackToken(e: SubmitEvent) {
+    e.preventDefault();
+    const token = slackTokenInput.trim();
+    if (!token) return;
+    savingSlackToken = true;
+    try {
+      await store.patchSettings({ slack_bot_token: token, mock_integrations: false });
+      slackTokenInput = '';
+      store.showToast('Slack Bot token saved');
+    } finally {
+      savingSlackToken = false;
+    }
+  }
+
+  async function enableMockIntegrations() {
+    await store.patchSettings({ mock_integrations: true });
+    store.showToast('Mock integrations enabled');
   }
 
   async function openIssueDetail(issue: LinearIssue) {
@@ -175,6 +241,10 @@
         await loadSlackHistory(selectedChannel);
       }
     } catch (e: any) {
+      slackMock = false;
+      slackChannels = [];
+      selectedChannel = '';
+      slackMessages = [];
       slackError = e?.message || 'Failed to load Slack channels';
     } finally {
       slackLoading = false;
@@ -390,11 +460,89 @@
         </form>
 
         {#if linearMock}
-          <div class="mock-badge">Mock Linear data</div>
+          <div class="mock-bar">
+            <span class="mock-badge">Mock Linear data</span>
+            <button
+              type="button"
+              class="mock-config-btn"
+              onclick={() => store.openSettings('integrations')}
+            >
+              Configure API key
+            </button>
+          </div>
         {/if}
 
-        {#if linearError}
-          <p class="panel-error" role="alert">{linearError}</p>
+        {#if linearNeedsSetup}
+          <section class="setup-card" aria-label="Configure Linear integration">
+            <div class="setup-head">
+              <KeyRound size={15} />
+              <h3>Linear API key not configured</h3>
+            </div>
+            <p class="setup-desc">
+              Add your Linear personal API key to load and attach live issues, or enable mock data to preview.
+            </p>
+            <form class="setup-form" onsubmit={saveInlineLinearKey}>
+              <label for="drawer-linear-key" class="setup-label">Linear API Key</label>
+              <input
+                id="drawer-linear-key"
+                type="password"
+                class="setup-input"
+                placeholder="lin_api_..."
+                autocomplete="off"
+                bind:value={linearKeyInput}
+              />
+              <button
+                type="submit"
+                class="setup-primary-btn"
+                disabled={savingLinearKey || !linearKeyInput.trim()}
+              >
+                {savingLinearKey ? 'Saving…' : 'Save & Load Issues'}
+              </button>
+            </form>
+            <div class="setup-actions">
+              <button
+                type="button"
+                class="setup-secondary-btn"
+                onclick={() => store.openSettings('integrations')}
+              >
+                <Settings size={12} />
+                <span>Open Settings</span>
+              </button>
+              <button
+                type="button"
+                class="setup-secondary-btn"
+                onclick={() => void enableMockIntegrations()}
+              >
+                Use Mock Data
+              </button>
+            </div>
+          </section>
+        {:else if linearError}
+          <section class="setup-card error-card" role="alert">
+            <div class="setup-head error-head">
+              <AlertCircle size={15} />
+              <h3>Couldn't load Linear issues</h3>
+            </div>
+            <p class="setup-desc selectable">{linearError}</p>
+            <div class="setup-actions">
+              <button
+                type="button"
+                class="setup-primary-btn"
+                onclick={() => void loadLinear()}
+                disabled={linearLoading}
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                class="setup-secondary-btn"
+                onclick={() => store.openSettings('integrations')}
+              >
+                <Settings size={12} />
+                <span>Check API Key</span>
+              </button>
+            </div>
+          </section>
         {:else if linearLoading && linearIssues.length === 0}
           <p class="panel-empty">Loading issues…</p>
         {:else if linearIssues.length === 0}
@@ -514,13 +662,93 @@
         </div>
 
         {#if slackMock}
-          <div class="mock-badge">Mock Slack data</div>
+          <div class="mock-bar">
+            <span class="mock-badge">Mock Slack data</span>
+            <button
+              type="button"
+              class="mock-config-btn"
+              onclick={() => store.openSettings('integrations')}
+            >
+              Configure Bot token
+            </button>
+          </div>
         {/if}
 
-        {#if slackError}
-          <p class="panel-error" role="alert">{slackError}</p>
+        {#if slackNeedsSetup}
+          <section class="setup-card" aria-label="Configure Slack integration">
+            <div class="setup-head">
+              <KeyRound size={15} />
+              <h3>Slack Bot token not configured</h3>
+            </div>
+            <p class="setup-desc">
+              Add your Slack Bot User OAuth token (<code>xoxb-...</code>) to browse channels and attach messages, or enable mock data.
+            </p>
+            <form class="setup-form" onsubmit={saveInlineSlackToken}>
+              <label for="drawer-slack-token" class="setup-label">Slack Bot Token</label>
+              <input
+                id="drawer-slack-token"
+                type="password"
+                class="setup-input"
+                placeholder="xoxb-..."
+                autocomplete="off"
+                bind:value={slackTokenInput}
+              />
+              <button
+                type="submit"
+                class="setup-primary-btn"
+                disabled={savingSlackToken || !slackTokenInput.trim()}
+              >
+                {savingSlackToken ? 'Saving…' : 'Save & Load Channels'}
+              </button>
+            </form>
+            <div class="setup-actions">
+              <button
+                type="button"
+                class="setup-secondary-btn"
+                onclick={() => store.openSettings('integrations')}
+              >
+                <Settings size={12} />
+                <span>Open Settings</span>
+              </button>
+              <button
+                type="button"
+                class="setup-secondary-btn"
+                onclick={() => void enableMockIntegrations()}
+              >
+                Use Mock Data
+              </button>
+            </div>
+          </section>
+        {:else if slackError}
+          <section class="setup-card error-card" role="alert">
+            <div class="setup-head error-head">
+              <AlertCircle size={15} />
+              <h3>Couldn't load Slack messages</h3>
+            </div>
+            <p class="setup-desc selectable">{slackError}</p>
+            <div class="setup-actions">
+              <button
+                type="button"
+                class="setup-primary-btn"
+                onclick={() => void loadSlackChannels()}
+                disabled={slackLoading}
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                class="setup-secondary-btn"
+                onclick={() => store.openSettings('integrations')}
+              >
+                <Settings size={12} />
+                <span>Check Bot Token</span>
+              </button>
+            </div>
+          </section>
         {:else if slackLoading && slackMessages.length === 0}
           <p class="panel-empty">Loading Slack messages…</p>
+        {:else if slackChannels.length === 0}
+          <p class="panel-empty">No Slack channels found.</p>
         {:else if slackMessages.length === 0}
           <p class="panel-empty">No messages in this channel.</p>
         {:else}
@@ -803,6 +1031,13 @@
     min-width: 0;
   }
 
+  .mock-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
   .mock-badge {
     align-self: flex-start;
     font-size: 10.5px;
@@ -813,13 +1048,148 @@
     color: #f59e0b;
   }
 
-  .panel-error {
-    margin: 0;
-    padding: 8px 10px;
-    border-radius: 8px;
-    background: rgba(229, 72, 77, 0.14);
+  .mock-config-btn {
+    border: none;
+    background: transparent;
+    color: var(--accent-color);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 4px;
+  }
+
+  .mock-config-btn:hover {
+    text-decoration: underline;
+  }
+
+  .setup-card {
+    padding: 12px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-medium);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .setup-card.error-card {
+    border-color: rgba(229, 72, 77, 0.45);
+    background: rgba(229, 72, 77, 0.08);
+  }
+
+  .setup-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--text-strong);
+  }
+
+  .setup-head.error-head {
     color: var(--danger);
+  }
+
+  .setup-head h3 {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .setup-desc {
+    margin: 0;
     font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .setup-desc code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: var(--bg-surface);
+    color: var(--text-primary);
+  }
+
+  .setup-form {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .setup-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .setup-input {
+    width: 100%;
+    height: 32px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    box-sizing: border-box;
+  }
+
+  .setup-input:focus {
+    outline: none;
+    border-color: var(--accent-color);
+  }
+
+  .setup-primary-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 31px;
+    padding: 0 11px;
+    border-radius: 7px;
+    border: none;
+    background: var(--accent-color);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .setup-primary-btn:hover:not(:disabled) {
+    filter: brightness(1.08);
+  }
+
+  .setup-primary-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .setup-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .setup-secondary-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .setup-secondary-btn:hover {
+    background: var(--bg-surface-hover);
   }
 
   .panel-empty {

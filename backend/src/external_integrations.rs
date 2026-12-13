@@ -405,27 +405,43 @@ impl ExternalIntegrations {
         env_flag_true("MOCK_INTEGRATIONS") || settings.mock_integrations
     }
 
+    pub fn linear_api_key(settings: &AppSettings) -> Option<String> {
+        let from_settings = settings.linear_api_key.trim();
+        if !from_settings.is_empty() {
+            return Some(from_settings.to_string());
+        }
+        env_non_empty("LINEAR_API_KEY")
+    }
+
+    pub fn slack_bot_token(settings: &AppSettings) -> Option<String> {
+        let from_settings = settings.slack_bot_token.trim();
+        if !from_settings.is_empty() {
+            return Some(from_settings.to_string());
+        }
+        env_non_empty("SLACK_BOT_TOKEN")
+    }
+
     pub fn is_linear_mock(settings: &AppSettings) -> bool {
-        Self::is_mock_global(settings) || env_non_empty("LINEAR_API_KEY").is_none()
+        Self::is_mock_global(settings)
     }
 
     pub fn is_slack_mock(settings: &AppSettings) -> bool {
-        Self::is_mock_global(settings) || env_non_empty("SLACK_BOT_TOKEN").is_none()
+        Self::is_mock_global(settings)
     }
 
     pub fn status(&self, settings: &AppSettings) -> ExternalIntegrationsStatus {
-        let linear_key = env_non_empty("LINEAR_API_KEY").is_some();
-        let slack_key = env_non_empty("SLACK_BOT_TOKEN").is_some();
+        let linear_key = Self::linear_api_key(settings).is_some();
+        let slack_key = Self::slack_bot_token(settings).is_some();
         let mock_global = Self::is_mock_global(settings);
         ExternalIntegrationsStatus {
             mock_integrations: mock_global,
             linear: ExternalServiceStatus {
                 configured: linear_key,
-                mock: mock_global || !linear_key,
+                mock: mock_global,
             },
             slack: ExternalServiceStatus {
                 configured: slack_key,
-                mock: mock_global || !slack_key,
+                mock: mock_global,
             },
             browser: BrowserServiceStatus {
                 playwright_available: find_playwright_binary().is_some(),
@@ -469,7 +485,8 @@ impl ExternalIntegrations {
             return Ok((true, filtered));
         }
 
-        let api_key = env_non_empty("LINEAR_API_KEY").ok_or("LINEAR_API_KEY not set")?;
+        let api_key = Self::linear_api_key(settings)
+            .ok_or("Linear API key is not configured. Add a Linear API key in Settings → Integrations or set LINEAR_API_KEY.")?;
         let gql = r#"
             query ListIssues {
                 issues(first: 50, orderBy: updatedAt) {
@@ -552,7 +569,8 @@ impl ExternalIntegrations {
             return Ok((true, found));
         }
 
-        let api_key = env_non_empty("LINEAR_API_KEY").ok_or("LINEAR_API_KEY not set")?;
+        let api_key = Self::linear_api_key(settings)
+            .ok_or("Linear API key is not configured. Add a Linear API key in Settings → Integrations or set LINEAR_API_KEY.")?;
         let gql = r#"
             query GetIssue($id: String!) {
                 issue(id: $id) {
@@ -627,7 +645,8 @@ impl ExternalIntegrations {
             return Ok((true, comment));
         }
 
-        let api_key = env_non_empty("LINEAR_API_KEY").ok_or("LINEAR_API_KEY not set")?;
+        let api_key = Self::linear_api_key(settings)
+            .ok_or("Linear API key is not configured. Add a Linear API key in Settings → Integrations or set LINEAR_API_KEY.")?;
         let (_, issue) = self.get_linear_issue(target, settings).await?;
         let gql = r#"
             mutation CreateComment($issueId: String!, $body: String!) {
@@ -729,7 +748,8 @@ impl ExternalIntegrations {
             return Ok((true, issue.clone()));
         }
 
-        let api_key = env_non_empty("LINEAR_API_KEY").ok_or("LINEAR_API_KEY not set")?;
+        let api_key = Self::linear_api_key(settings)
+            .ok_or("Linear API key is not configured. Add a Linear API key in Settings → Integrations or set LINEAR_API_KEY.")?;
         let (_, existing) = self.get_linear_issue(target, settings).await?;
         let mut input = serde_json::Map::new();
         if let Some(t) = req.title.filter(|s| !s.trim().is_empty()) {
@@ -806,7 +826,8 @@ impl ExternalIntegrations {
             return Ok((true, store.slack_channels.clone()));
         }
 
-        let token = env_non_empty("SLACK_BOT_TOKEN").ok_or("SLACK_BOT_TOKEN not set")?;
+        let token = Self::slack_bot_token(settings)
+            .ok_or("Slack Bot token is not configured. Add a Slack Bot token in Settings → Integrations or set SLACK_BOT_TOKEN.")?;
         let resp = self
             .http
             .get("https://slack.com/api/conversations.list")
@@ -875,7 +896,8 @@ impl ExternalIntegrations {
             return Ok((true, channel_id, msgs));
         }
 
-        let token = env_non_empty("SLACK_BOT_TOKEN").ok_or("SLACK_BOT_TOKEN not set")?;
+        let token = Self::slack_bot_token(settings)
+            .ok_or("Slack Bot token is not configured. Add a Slack Bot token in Settings → Integrations or set SLACK_BOT_TOKEN.")?;
         let url = if thread_ts.is_some_and(|s| !s.trim().is_empty()) {
             "https://slack.com/api/conversations.replies"
         } else {
@@ -974,7 +996,8 @@ impl ExternalIntegrations {
             return Ok((true, channel_id, msg));
         }
 
-        let token = env_non_empty("SLACK_BOT_TOKEN").ok_or("SLACK_BOT_TOKEN not set")?;
+        let token = Self::slack_bot_token(settings)
+            .ok_or("Slack Bot token is not configured. Add a Slack Bot token in Settings → Integrations or set SLACK_BOT_TOKEN.")?;
         let mut body = json!({
             "channel": channel,
             "text": trimmed,

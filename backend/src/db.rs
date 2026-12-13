@@ -839,6 +839,12 @@ impl Database {
         if let Some(v) = req.mock_integrations {
             s.mock_integrations = v;
         }
+        if let Some(v) = req.linear_api_key {
+            s.linear_api_key = v.trim().to_string();
+        }
+        if let Some(v) = req.slack_bot_token {
+            s.slack_bot_token = v.trim().to_string();
+        }
         self.save_settings(&s)?;
         Ok(s)
     }
