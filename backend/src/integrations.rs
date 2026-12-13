@@ -2383,6 +2383,11 @@ fn parse_acp_models_from_session_result(
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| id.clone());
+            if id.to_ascii_lowercase().contains("orchestrator")
+                || name.to_ascii_lowercase().contains("orchestrator")
+            {
+                continue;
+            }
             let is_default = current_model_id
                 .as_deref()
                 .map(|cur| cur.eq_ignore_ascii_case(&id))
@@ -3402,6 +3407,7 @@ for raw in sys.stdin:
                     "currentModelId": "gemini-4-neon-high",
                     "availableModels": [
                         { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
+                        { "modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" },
                         { "modelId": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)" },
                         { "modelId": "gemini-4-neon-high", "name": "Duplicate ignored" }
                     ]

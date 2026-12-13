@@ -1,4 +1,11 @@
 import { api, initApiBase } from '../api';
+import {
+  buildModelFamiliesForAgent,
+  findFamilyForModel,
+  parseModelEffort,
+  resolveModelForEffort,
+  type EffortLevel
+} from '../models';
 import { wsClient } from '../ws';
 import type {
   AgentStatusView,
@@ -77,8 +84,30 @@ class AppStore {
   pendingAgentId = $state<string>('agy');
   /** Model selected for the next turn / new chat */
   pendingModel = $state<string>('neon');
+  /** Reasoning effort selected in the unified model picker */
+  effort = $state<EffortLevel>(AppStore.loadInitialEffort());
   /** Project selected when starting a new chat */
   pendingProjectId = $state<string | null>(null);
+
+  private static loadInitialEffort(): EffortLevel {
+    try {
+      const saved =
+        typeof localStorage !== 'undefined' ? localStorage.getItem('clankers.effort') : null;
+      if (
+        saved === 'minimal' ||
+        saved === 'low' ||
+        saved === 'medium' ||
+        saved === 'high' ||
+        saved === 'xhigh' ||
+        saved === 'max'
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'medium';
+  }
 
   // Modals & UI state
   searchOpen = $state(false);
@@ -429,30 +458,65 @@ class AppStore {
     });
   }
 
+  setEffort(level: EffortLevel) {
+    this.effort = level;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('clankers.effort', level);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   async setAgent(agentId: string) {
     const trimmed = agentId.trim() || 'agy';
     this.pendingAgentId = trimmed;
     const found = this.agents.find((a) => a.id === trimmed);
+
+    // Intelligently preserve matching model family across subscriptions (e.g. Claude Opus/Sonnet),
+    // or pick the target subscription's default model.
+    const targetFamilies = buildModelFamiliesForAgent(trimmed, this.providerModels, this.agents);
+    const currentBase = parseModelEffort(this.activeModel).baseName.toLowerCase();
+    const matchedFamily =
+      targetFamilies.find((f) => f.label.toLowerCase() === currentBase) ??
+      targetFamilies.find((f) => {
+        if (currentBase.includes('opus')) return f.label.toLowerCase().includes('opus');
+        if (currentBase.includes('sonnet')) return f.label.toLowerCase().includes('sonnet');
+        if (currentBase.includes('haiku')) return f.label.toLowerCase().includes('haiku');
+        return false;
+      }) ??
+      findFamilyForModel(found?.default_model || '', targetFamilies);
+
+    const nextModel = matchedFamily
+      ? resolveModelForEffort(matchedFamily, this.effort)
+      : found?.default_model || this.pendingModel;
+
+    if (nextModel) {
+      this.pendingModel = nextModel;
+    }
+
     if (this.activeChatId) {
       try {
         const body: { agent_id: string; model?: string } = { agent_id: trimmed };
-        if (found?.default_model) {
-          body.model = found.default_model;
-          this.pendingModel = found.default_model;
+        if (nextModel) {
+          body.model = nextModel;
         }
         const updated = await api.updateChat(this.activeChatId, body);
         this.upsertChat(updated);
       } catch (e: any) {
-        this.showToast(e?.message || 'Failed to update agent');
+        this.showToast(e?.message || 'Failed to update subscription');
       }
-    } else if (found?.default_model) {
-      this.pendingModel = found.default_model;
     }
   }
 
   async setModel(modelId: string) {
     const trimmed = modelId.trim() || 'neon';
     this.pendingModel = trimmed;
+    const parsedEffort = parseModelEffort(trimmed).effort;
+    if (parsedEffort) {
+      this.setEffort(parsedEffort);
+    }
     if (this.activeChatId) {
       try {
         const updated = await api.updateChat(this.activeChatId, { model: trimmed });

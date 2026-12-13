@@ -13,7 +13,6 @@
     Camera,
     ExternalLink
   } from 'lucide-svelte';
-  import AgentPickerMenu from './AgentPickerMenu.svelte';
   import ApprovalCard from './ApprovalCard.svelte';
   import ChatComposer from './ChatComposer.svelte';
   import ContextDrawer from './ContextDrawer.svelte';
@@ -239,7 +238,6 @@
         </div>
 
         <div class="header-right">
-          <AgentPickerMenu compact placement="down" />
           <ModelPickerMenu compact placement="down" />
 
           <button
@@ -475,7 +473,7 @@
 
       <div class="composer-dock">
         <div class="composer-dock-inner">
-          <ChatComposer bind:this={composerRef} placeholder="Reply…" />
+          <ChatComposer bind:this={composerRef} placeholder="Reply..." />
         </div>
       </div>
     {/if}
@@ -522,10 +520,17 @@
   }
 
   .empty-top-bar {
+    min-height: 48px;
     display: flex;
+    align-items: center;
     justify-content: flex-end;
-    padding: 10px 16px 0;
+    padding: 0 14px;
     flex-shrink: 0;
+    -webkit-app-region: drag;
+  }
+
+  .empty-top-bar :global(button) {
+    -webkit-app-region: no-drag;
   }
 
   .drop-overlay {
@@ -585,7 +590,7 @@
   }
 
   .chat-header {
-    height: 48px;
+    height: 52px;
     padding: 0 14px;
     border-bottom: 1px solid var(--border-subtle);
     display: flex;
@@ -593,6 +598,14 @@
     justify-content: space-between;
     gap: 10px;
     flex-shrink: 0;
+    -webkit-app-region: drag;
+  }
+
+  .chat-header :global(button),
+  .chat-header :global(input),
+  .chat-header :global([role='menu']),
+  .chat-header .menu-anchor {
+    -webkit-app-region: no-drag;
   }
 
   .header-left,

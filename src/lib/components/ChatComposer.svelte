@@ -6,13 +6,11 @@
     X,
     Folder,
     Plus,
-    ChevronDown,
     Ticket,
     Hash,
     GitBranch,
     FileText
   } from 'lucide-svelte';
-  import AgentPickerMenu from './AgentPickerMenu.svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
   import { resolveAttachmentUrl } from '../api';
   import { store } from '../stores/app.svelte';
@@ -23,7 +21,7 @@
     autofocus?: boolean;
   }
 
-  let { placeholder = 'Message Clankers…', autofocus = false }: Props = $props();
+  let { placeholder = 'Reply...', autofocus = false }: Props = $props();
 
   let draft = $state('');
   let pendingAttachments = $state<Attachment[]>([]);
@@ -41,6 +39,27 @@
         store.pendingContextItems.length > 0)
   );
   const activeProject = $derived(store.activeProject);
+
+  // Subtle circular ring progress (uses remaining Antigravity quota when available, else a clean accent arc)
+  const ringPct = $derived.by(() => {
+    const groups = store.antigravityUsage?.groups ?? [];
+    const firstBucket = groups[0]?.buckets?.[0];
+    if (firstBucket && Number.isFinite(firstBucket.used_pct)) {
+      return Math.max(8, Math.min(100, Math.round(firstBucket.used_pct)));
+    }
+    return 18;
+  });
+
+  const ringTitle = $derived.by(() => {
+    const subName = store.activeAgent?.name ?? store.activeAgentId;
+    const firstBucket = store.antigravityUsage?.groups?.[0]?.buckets?.[0];
+    if (firstBucket && Number.isFinite(firstBucket.remaining_pct)) {
+      return `${subName} · ${Math.round(firstBucket.remaining_pct)}% quota remaining`;
+    }
+    return `Subscription: ${subName}`;
+  });
+
+  const RING_CIRCUMFERENCE = 2 * Math.PI * 7;
 
   $effect(() => {
     if (autofocus && textareaEl) {
@@ -242,41 +261,20 @@
 
   <div class="composer-bar">
     <div class="composer-left">
-      <button
-        type="button"
-        class="tool-btn"
-        onclick={() => void handleAttachClick()}
-        disabled={uploading}
-        title="Attach files or images"
-        aria-label="Attach files or images"
-      >
-        <Paperclip size={15} />
-      </button>
-
-      <AgentPickerMenu compact />
-
-      <ModelPickerMenu compact />
-
       <div class="repo-anchor">
         <button
           type="button"
           class="repo-trigger"
           aria-haspopup="menu"
           aria-expanded={repoMenuOpen}
-          aria-label={activeProject ? `Repo: ${activeProject.name}` : 'Select repo'}
+          aria-label={activeProject ? `Workspace folder: ${activeProject.name}` : 'Select workspace folder'}
           onclick={(e) => {
             e.stopPropagation();
             repoMenuOpen = !repoMenuOpen;
           }}
         >
-          {#if activeProject}
-            <span class="repo-dot" style:background={activeProject.color}></span>
-            <span class="repo-label">{activeProject.name}</span>
-          {:else}
-            <Folder size={12} />
-            <span class="repo-label">No repo</span>
-          {/if}
-          <ChevronDown size={11} />
+          <Folder size={15} class="repo-ico" />
+          <span class="repo-label">{activeProject ? activeProject.name : 'No repo'}</span>
         </button>
 
         {#if repoMenuOpen}
@@ -339,6 +337,44 @@
     </div>
 
     <div class="composer-right">
+      <span class="quota-ring" title={ringTitle} aria-label={ringTitle}>
+        <svg viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
+          <circle
+            cx="9"
+            cy="9"
+            r="7"
+            fill="none"
+            stroke="var(--border-medium)"
+            stroke-width="2"
+          />
+          <circle
+            cx="9"
+            cy="9"
+            r="7"
+            fill="none"
+            stroke="var(--accent-color)"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-dasharray={RING_CIRCUMFERENCE}
+            stroke-dashoffset={RING_CIRCUMFERENCE * (1 - ringPct / 100)}
+            transform="rotate(-90 9 9)"
+          />
+        </svg>
+      </span>
+
+      <ModelPickerMenu />
+
+      <button
+        type="button"
+        class="plus-btn"
+        onclick={() => void handleAttachClick()}
+        disabled={uploading}
+        title="Attach files or images"
+        aria-label="Attach files or images"
+      >
+        <Plus size={17} />
+      </button>
+
       {#if isStreaming}
         <button
           type="button"
@@ -347,18 +383,19 @@
           title="Stop generating"
           aria-label="Stop generating"
         >
-          <Square size={12} fill="currentColor" />
+          <Square size={11} fill="currentColor" />
         </button>
       {:else}
         <button
           type="button"
           class="send-btn"
+          class:ready={canSend}
           disabled={!canSend}
           onclick={() => void submit()}
           title="Send message"
           aria-label="Send message"
         >
-          <ArrowUp size={15} />
+          <ArrowUp size={16} />
         </button>
       {/if}
     </div>
@@ -369,20 +406,19 @@
   .composer-shell {
     background: var(--bg-composer);
     border: 1px solid var(--border-medium);
-    border-radius: 14px;
-    padding: 10px 12px 8px;
+    border-radius: 20px;
+    padding: 14px 14px 10px 16px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    transition: border-color 0.12s ease;
+    gap: 10px;
+    transition: border-color 0.14s ease, box-shadow 0.14s ease;
   }
 
   .composer-shell:focus-within {
     border-color: var(--accent-border);
   }
 
-  .ctx-strip,
-  .att-strip {
+  .ctx-strip {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
@@ -391,11 +427,12 @@
   .ctx-card {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    padding: 5px 8px;
-    border-radius: 8px;
+    gap: 6px;
+    padding: 4px 8px;
+    border-radius: 9px;
     background: var(--accent-soft);
     border: 1px solid var(--accent-border);
+    font-size: 12px;
     color: var(--text-primary);
     max-width: 260px;
   }
@@ -407,26 +444,31 @@
   }
 
   .ctx-info {
-    display: flex;
-    flex-direction: column;
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
     min-width: 0;
   }
 
   .ctx-title {
-    font-size: 11.5px;
-    font-weight: 600;
-    color: var(--text-strong);
+    font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .ctx-sub {
-    font-size: 10.5px;
+    font-size: 11px;
     color: var(--text-secondary);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .att-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
   }
 
   .att-chip {
@@ -462,7 +504,6 @@
     cursor: pointer;
     padding: 0;
     display: inline-flex;
-    flex-shrink: 0;
   }
 
   .att-remove:hover {
@@ -476,11 +517,12 @@
     background: transparent;
     color: var(--text-primary);
     font-family: inherit;
-    font-size: 14px;
+    font-size: 15px;
     line-height: 1.5;
     resize: none;
-    min-height: 24px;
+    min-height: 28px;
     max-height: 220px;
+    padding: 0 2px;
   }
 
   .composer-input::placeholder {
@@ -503,25 +545,11 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    flex-wrap: wrap;
+    min-width: 0;
   }
 
-  .tool-btn {
-    width: 28px;
-    height: 28px;
-    border-radius: 7px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-  }
-
-  .tool-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
+  .composer-right {
+    flex-shrink: 0;
   }
 
   .repo-anchor {
@@ -531,22 +559,27 @@
   .repo-trigger {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 25px;
+    gap: 7px;
+    height: 30px;
     padding: 0 8px;
-    border-radius: 7px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    font-weight: 500;
+    border-radius: 9px;
+    background: transparent;
+    border: none;
+    color: var(--text-primary);
+    font-size: 13.5px;
+    font-weight: 450;
     cursor: pointer;
-    max-width: 170px;
+    max-width: 220px;
+    transition: background 0.12s ease;
   }
 
   .repo-trigger:hover {
     background: var(--bg-surface-hover);
-    color: var(--text-primary);
+  }
+
+  .repo-trigger :global(.repo-ico) {
+    color: var(--text-secondary);
+    flex-shrink: 0;
   }
 
   .repo-dot {
@@ -565,17 +598,17 @@
 
   .repo-menu {
     position: absolute;
-    bottom: calc(100% + 6px);
+    bottom: calc(100% + 8px);
     left: 0;
-    min-width: 200px;
+    min-width: 210px;
     max-height: 260px;
     overflow-y: auto;
-    padding: 5px;
-    border-radius: 10px;
+    padding: 6px;
+    border-radius: 12px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-medium);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
-    z-index: 200;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
+    z-index: 220;
   }
 
   .repo-item {
@@ -583,12 +616,12 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 6px 8px;
-    border-radius: 7px;
+    padding: 7px 9px;
+    border-radius: 8px;
     border: none;
     background: transparent;
     color: var(--text-primary);
-    font-size: 12.5px;
+    font-size: 13px;
     cursor: pointer;
     text-align: left;
   }
@@ -598,7 +631,7 @@
   }
 
   .repo-item.active {
-    background: var(--accent-soft);
+    background: var(--bg-surface-active);
   }
 
   .repo-item.add {
@@ -611,27 +644,60 @@
     margin: 4px;
   }
 
+  .quota-ring {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    flex-shrink: 0;
+  }
+
+  .plus-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .plus-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
   .send-btn,
   .stop-btn {
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
     border: none;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: opacity 0.12s ease;
+    transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
   }
 
   .send-btn {
+    background: var(--bg-surface-active);
+    color: var(--text-secondary);
+  }
+
+  .send-btn.ready {
     background: var(--accent-color);
     color: #fff;
   }
 
   .send-btn:disabled {
-    opacity: 0.35;
-    cursor: not-allowed;
+    cursor: default;
+    opacity: 0.7;
   }
 
   .stop-btn {
