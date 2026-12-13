@@ -6,6 +6,19 @@ import {
   resolveModelForEffort,
   type EffortLevel
 } from '../models';
+import {
+  clampPanelWidth,
+  DRAWER_DEFAULT_WIDTH,
+  DRAWER_MAX_WIDTH,
+  DRAWER_MIN_WIDTH,
+  DRAWER_STORAGE_KEY,
+  loadPanelWidth,
+  savePanelWidth,
+  SIDEBAR_DEFAULT_WIDTH,
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  SIDEBAR_STORAGE_KEY
+} from '../panelResize';
 import { wsClient } from '../ws';
 import type {
   AgentStatusView,
@@ -120,6 +133,12 @@ class AppStore {
   contextDrawerOpen = $state(false);
   contextDrawerTab = $state<'linear' | 'slack' | 'diff'>('linear');
   handoffModalOpen = $state(false);
+  sidebarWidth = $state<number>(
+    loadPanelWidth(SIDEBAR_STORAGE_KEY, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+  );
+  contextDrawerWidth = $state<number>(
+    loadPanelWidth(DRAWER_STORAGE_KEY, DRAWER_DEFAULT_WIDTH, DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH)
+  );
 
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private streamAbort: AbortController | null = null;
@@ -201,6 +220,20 @@ class AppStore {
     this.toastTimer = setTimeout(() => {
       this.toastText = null;
     }, 2600);
+  }
+
+  setSidebarWidth(width: number, persist = false) {
+    this.sidebarWidth = clampPanelWidth(width, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+    if (persist) {
+      savePanelWidth(SIDEBAR_STORAGE_KEY, this.sidebarWidth);
+    }
+  }
+
+  setContextDrawerWidth(width: number, persist = false) {
+    this.contextDrawerWidth = clampPanelWidth(width, DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH);
+    if (persist) {
+      savePanelWidth(DRAWER_STORAGE_KEY, this.contextDrawerWidth);
+    }
   }
 
   private bindWsListeners() {

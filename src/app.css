@@ -903,3 +903,9 @@ button {
   from { opacity: 0; transform: scale(0.98); }
   to { opacity: 1; transform: scale(1); }
 }
+
+:root.is-resizing-col,
+:root.is-resizing-col * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}

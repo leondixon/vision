@@ -290,7 +290,11 @@
   }
 </script>
 
-<aside class="context-drawer" aria-label="Context and Diff panel">
+<aside
+  class="context-drawer"
+  style:width={`${store.contextDrawerWidth}px`}
+  aria-label="Context and Diff panel"
+>
   <header class="drawer-hdr">
     <div
       bind:this={tablistEl}
@@ -655,7 +659,8 @@
 <style>
   .context-drawer {
     width: 360px;
-    max-width: 44vw;
+    min-width: 280px;
+    max-width: calc(100% - 280px);
     flex-shrink: 0;
     height: 100%;
     border-left: 1px solid var(--border-subtle);
@@ -680,6 +685,9 @@
     display: flex;
     align-items: center;
     gap: 3px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
   }
 
   .drawer-tab {
@@ -693,6 +701,8 @@
     color: var(--text-secondary);
     font-size: 12px;
     font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
     cursor: pointer;
   }
 

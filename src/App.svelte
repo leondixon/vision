@@ -2,7 +2,17 @@
   import { onMount } from 'svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
   import ChatView from './lib/components/ChatView.svelte';
+  import ResizeHandle from './lib/components/ResizeHandle.svelte';
+  import {
+    DRAWER_MIN_WIDTH,
+    MIN_MAIN_WIDTH,
+    SIDEBAR_DEFAULT_WIDTH,
+    SIDEBAR_MAX_WIDTH,
+    SIDEBAR_MIN_WIDTH
+  } from './lib/panelResize';
   import { store } from './lib/stores/app.svelte';
+
+  let shellEl = $state<HTMLElement | null>(null);
 
   const isMacElectron =
     typeof window !== 'undefined' &&
@@ -75,8 +85,31 @@
     <span class="app-titlebar-brand">Clankers</span>
   </header>
 
-  <main class="shell">
+  <main class="shell" bind:this={shellEl}>
     <Sidebar />
+
+    <ResizeHandle
+      label="Resize sidebar"
+      side="left"
+      value={store.sidebarWidth}
+      min={SIDEBAR_MIN_WIDTH}
+      max={SIDEBAR_MAX_WIDTH}
+      defaultValue={SIDEBAR_DEFAULT_WIDTH}
+      getEffectiveMax={() => {
+        const containerW = shellEl?.clientWidth ?? window.innerWidth;
+        const drawerReserve = store.contextDrawerOpen
+          ? Math.min(store.contextDrawerWidth, DRAWER_MIN_WIDTH)
+          : 0;
+        return Math.min(
+          SIDEBAR_MAX_WIDTH,
+          Math.max(SIDEBAR_MIN_WIDTH, containerW - MIN_MAIN_WIDTH - drawerReserve)
+        );
+      }}
+      insetTop={6}
+      insetBottom={12}
+      onChange={(w) => store.setSidebarWidth(w, false)}
+      onCommit={(w) => store.setSidebarWidth(w, true)}
+    />
 
     <div class="workspace-main">
       <ChatView />

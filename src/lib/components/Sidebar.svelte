@@ -35,7 +35,7 @@
   }
 </script>
 
-<aside class="sidebar" aria-label="Sidebar">
+<aside class="sidebar" style:width={`${store.sidebarWidth}px`} aria-label="Sidebar">
   <div class="sb-top">
     <button
       type="button"
@@ -228,6 +228,8 @@
 <style>
   .sidebar {
     width: 248px;
+    min-width: 180px;
+    max-width: calc(100% - 320px);
     flex-shrink: 0;
     height: 100%;
     display: flex;
@@ -235,6 +237,7 @@
     background: var(--bg-sidebar);
     padding: 4px 10px 10px;
     gap: 10px;
+    overflow: hidden;
     user-select: none;
   }
 
@@ -266,6 +269,7 @@
 
   .sb-new-btn {
     flex: 1;
+    min-width: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -278,6 +282,8 @@
     color: var(--text-primary);
     font-size: 12.5px;
     font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
     cursor: pointer;
   }
 

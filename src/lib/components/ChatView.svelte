@@ -19,13 +19,21 @@
   import MessageItem from './MessageItem.svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
   import PermissionCard from './PermissionCard.svelte';
+  import ResizeHandle from './ResizeHandle.svelte';
   import TypingDots from './TypingDots.svelte';
   import { resolveAttachmentUrl } from '../api';
   import { formatModelLabel } from '../models';
   import { renderMarkdown, stripAcpActivityMarkers } from '../markdown';
+  import {
+    DRAWER_DEFAULT_WIDTH,
+    DRAWER_MAX_WIDTH,
+    DRAWER_MIN_WIDTH,
+    MIN_MAIN_WIDTH
+  } from '../panelResize';
   import { store } from '../stores/app.svelte';
   import type { BrowserScreenshot } from '../types';
 
+  let workspaceEl = $state<HTMLElement | null>(null);
   let scrollEl = $state<HTMLDivElement | null>(null);
   let composerRef = $state<ReturnType<typeof ChatComposer> | undefined>();
   let menuOpen = $state(false);
@@ -133,6 +141,7 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <section
+  bind:this={workspaceEl}
   class="chat-workspace"
   aria-label="Chat workspace"
   ondragover={(e) => {
@@ -480,6 +489,23 @@
   </div>
 
   {#if store.contextDrawerOpen}
+    <ResizeHandle
+      label="Resize Context and Diff panel"
+      side="right"
+      value={store.contextDrawerWidth}
+      min={DRAWER_MIN_WIDTH}
+      max={DRAWER_MAX_WIDTH}
+      defaultValue={DRAWER_DEFAULT_WIDTH}
+      getEffectiveMax={() => {
+        const containerW = workspaceEl?.clientWidth ?? window.innerWidth;
+        return Math.min(
+          DRAWER_MAX_WIDTH,
+          Math.max(DRAWER_MIN_WIDTH, containerW - MIN_MAIN_WIDTH)
+        );
+      }}
+      onChange={(w) => store.setContextDrawerWidth(w, false)}
+      onCommit={(w) => store.setContextDrawerWidth(w, true)}
+    />
     <ContextDrawer />
   {/if}
 </section>
