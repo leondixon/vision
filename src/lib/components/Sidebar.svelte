@@ -3,7 +3,6 @@
     Plus,
     Search,
     Settings,
-    MessageSquare,
     Pin,
     Trash2,
     Pencil
@@ -11,10 +10,33 @@
   import { store } from '../stores/app.svelte';
   import type { Chat } from '../types';
 
+  type ChatStatus = 'waiting' | 'responding' | 'idle';
+
   let renamingChatId = $state<string | null>(null);
   let renameDraft = $state('');
 
-  const projectById = $derived(new Map(store.projects.map((p) => [p.id, p])));
+  const waitingChatIds = $derived.by(() => {
+    const ids = new Set<string>();
+    for (const p of store.pendingPermissions) {
+      if (p.chat_id) ids.add(p.chat_id);
+    }
+    for (const a of store.pendingApprovals) {
+      if (a.status === 'pending' && a.chat_id) ids.add(a.chat_id);
+    }
+    return ids;
+  });
+
+  function getChatStatus(chatId: string): ChatStatus {
+    if (waitingChatIds.has(chatId)) return 'waiting';
+    if (store.isChatStreaming(chatId)) return 'responding';
+    return 'idle';
+  }
+
+  function getChatStatusLabel(status: ChatStatus): string {
+    if (status === 'waiting') return 'Waiting for approval';
+    if (status === 'responding') return 'Responding…';
+    return 'Idle';
+  }
 
   function startRename(chat: Chat, e: MouseEvent) {
     e.stopPropagation();
@@ -62,9 +84,9 @@
       {:else}
         <ul class="sb-list" role="list">
           {#each store.chats as chat (chat.id)}
-            {@const proj = chat.project_id ? projectById.get(chat.project_id) : null}
             {@const active = store.activeChatId === chat.id}
-            {@const streaming = store.isChatStreaming(chat.id)}
+            {@const status = getChatStatus(chat.id)}
+            {@const statusLabel = getChatStatusLabel(status)}
             <li class="sb-item" class:active>
               {#if renamingChatId === chat.id}
                 <input
@@ -82,25 +104,15 @@
                   type="button"
                   class="sb-chat-btn"
                   aria-current={active ? 'page' : undefined}
-                  aria-busy={streaming ? 'true' : undefined}
+                  aria-busy={status === 'responding' ? 'true' : undefined}
                   onclick={() => void store.selectChat(chat.id)}
                 >
-                  <MessageSquare size={13} class="sb-chat-ico" />
                   <span class="sb-chat-title">{chat.title}</span>
-                  {#if streaming}
-                    <span
-                      class="sb-stream-dot"
-                      title="Responding…"
-                      aria-label="Responding"
-                    ></span>
-                  {/if}
-                  {#if proj}
-                    <span
-                      class="sb-proj-dot"
-                      style:background={proj.color}
-                      title={proj.name}
-                    ></span>
-                  {/if}
+                  <span
+                    class="sb-status-dot {status}"
+                    title={statusLabel}
+                    aria-label={statusLabel}
+                  ></span>
                   {#if chat.pinned}
                     <Pin size={11} class="sb-pin-ico" />
                   {/if}
@@ -301,11 +313,6 @@
     cursor: pointer;
   }
 
-  .sb-chat-btn :global(.sb-chat-ico) {
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
   .sb-chat-btn :global(.sb-pin-ico) {
     color: var(--accent-color);
     flex-shrink: 0;
@@ -319,23 +326,28 @@
     white-space: nowrap;
   }
 
-  .sb-proj-dot {
+  .sb-status-dot {
     width: 7px;
     height: 7px;
     border-radius: 50%;
     flex-shrink: 0;
+    background: var(--text-muted);
+    opacity: 0.45;
   }
 
-  .sb-stream-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--accent-color);
-    flex-shrink: 0;
-    animation: sb-stream-pulse 1.2s ease-in-out infinite;
+  .sb-status-dot.responding {
+    background: #22c55e;
+    opacity: 1;
+    animation: sb-status-pulse 1.2s ease-in-out infinite;
   }
 
-  @keyframes sb-stream-pulse {
+  .sb-status-dot.waiting {
+    background: #f59e0b;
+    opacity: 1;
+    animation: sb-status-pulse 1.2s ease-in-out infinite;
+  }
+
+  @keyframes sb-status-pulse {
     0%,
     100% {
       opacity: 0.35;
