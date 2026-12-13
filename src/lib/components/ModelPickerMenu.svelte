@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ChevronDown, Check } from 'lucide-svelte';
+  import { ChevronDown, Check, Shield, Zap } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
   import {
     buildModelFamiliesForAgent,
@@ -10,6 +10,7 @@
     type EffortVariant,
     type ModelFamily
   } from '../models';
+  import { getPermissionModesForAgent, resolveActivePermissionMode } from '../permissions';
 
   interface Props {
     value?: string;
@@ -17,6 +18,7 @@
     compact?: boolean;
     placement?: 'up' | 'down';
     showSubscription?: boolean;
+    showPermissions?: boolean;
   }
 
   let {
@@ -24,7 +26,8 @@
     onChange = undefined,
     compact = false,
     placement = 'up',
-    showSubscription = true
+    showSubscription = true,
+    showPermissions = true
   }: Props = $props();
 
   let open = $state(false);
@@ -33,7 +36,10 @@
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let menuEl = $state<HTMLDivElement | null>(null);
 
-  const subSelectId = `mpm-sub-${Math.random().toString(36).slice(2, 8)}`;
+  const instanceUid = Math.random().toString(36).slice(2, 8);
+  const subSelectId = `mpm-sub-${instanceUid}`;
+  const permSelectId = `mpm-perm-${instanceUid}`;
+  const permDescId = `mpm-perm-desc-${instanceUid}`;
 
   const selectedModelId = $derived((value ?? store.activeModel ?? 'neon').trim() || 'neon');
   const activeAgentId = $derived(store.activeAgentId);
@@ -61,6 +67,14 @@
 
   const activeSubscription = $derived(
     subscriptions.find((a) => a.id === activeAgentId) ?? subscriptions[0] ?? null
+  );
+
+  const permissionModes = $derived(
+    getPermissionModesForAgent(activeAgentId, store.providerModels, store.agents)
+  );
+
+  const activePermissionMode = $derived(
+    resolveActivePermissionMode(activeAgentId, store.settings, store.providerModels, store.agents)
   );
 
   const families = $derived(
@@ -161,6 +175,11 @@
     void store.setAgent(nextAgentId);
   }
 
+  function handlePermissionChange(e: Event) {
+    const nextModeId = (e.currentTarget as HTMLSelectElement).value;
+    void store.setPermissionMode(nextModeId, activeAgentId);
+  }
+
   function toggleMenu(e: MouseEvent) {
     e.stopPropagation();
     open = !open;
@@ -196,7 +215,12 @@
       open = false;
       return;
     }
-    if (document.activeElement?.id === subSelectId) return;
+    if (
+      document.activeElement?.id === subSelectId ||
+      document.activeElement?.id === permSelectId
+    ) {
+      return;
+    }
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -233,16 +257,24 @@
     aria-haspopup="menu"
     aria-expanded={open}
     aria-label={activeEffortVariant
-      ? `Model: ${activeFamilyLabel}, ${activeEffortVariant.label} effort, ${activeSubscription?.name ?? activeAgentId}`
-      : `Model: ${activeFamilyLabel}, ${activeSubscription?.name ?? activeAgentId}`}
+      ? `Model: ${activeFamilyLabel}, ${activeEffortVariant.label} effort, ${activeSubscription?.name ?? activeAgentId}, ${activePermissionMode.name} permissions`
+      : `Model: ${activeFamilyLabel}, ${activeSubscription?.name ?? activeAgentId}, ${activePermissionMode.name} permissions`}
     title={activeEffortVariant
-      ? `${activeFamilyLabel} (${activeEffortVariant.label}) · ${activeSubscription?.name ?? activeAgentId}`
-      : `${activeFamilyLabel} · ${activeSubscription?.name ?? activeAgentId}`}
+      ? `${activeFamilyLabel} (${activeEffortVariant.label}) · ${activeSubscription?.name ?? activeAgentId} · ${activePermissionMode.name}`
+      : `${activeFamilyLabel} · ${activeSubscription?.name ?? activeAgentId} · ${activePermissionMode.name}`}
     onclick={toggleMenu}
   >
     <span class="mpm-name">{activeFamilyLabel}</span>
     {#if activeEffortVariant}
       <span class="mpm-effort">{activeEffortVariant.label}</span>
+    {/if}
+    {#if showPermissions && activePermissionMode.id !== 'default'}
+      <span class="mpm-perm-pill" class:bypass={Boolean(activePermissionMode.isBypass)}>
+        {#if activePermissionMode.isBypass}
+          <Zap size={10} aria-hidden="true" />
+        {/if}
+        <span>{activePermissionMode.shortLabel ?? activePermissionMode.name}</span>
+      </span>
     {/if}
     <ChevronDown size={13} class="mpm-caret" />
   </button>
@@ -254,7 +286,7 @@
       class="mpm-popover"
       class:down={placement === 'down'}
       role="dialog"
-      aria-label="Model, effort, and subscription selector"
+      aria-label="Model, effort, subscription, and permissions selector"
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}
       onkeydown={handleMenuKeydown}
@@ -340,36 +372,72 @@
         </div>
       {/if}
 
-      {#if showSubscription}
+      {#if showSubscription || (showPermissions && permissionModes.length > 0)}
         <div class="mpm-divider"></div>
 
         <div class="mpm-sub-section">
-          <div class="mpm-sub-row">
-            <label for={subSelectId} class="mpm-sub-label">
-              <span
-                class="mpm-sub-dot"
-                class:online={activeSubscription?.available ?? false}
-                aria-hidden="true"
-              ></span>
-              <span>Subscription</span>
-            </label>
-            <div class="mpm-sub-select-wrap">
-              <select
-                id={subSelectId}
-                class="mpm-sub-select"
-                value={activeAgentId}
-                aria-label="Subscription"
-                onchange={handleSubscriptionChange}
-              >
-                {#each subscriptions as sub (sub.id)}
-                  <option value={sub.id}>
-                    {sub.name}{sub.available ? '' : ' (unavailable)'}
-                  </option>
-                {/each}
-              </select>
-              <ChevronDown size={12} class="mpm-sub-caret" />
+          {#if showSubscription}
+            <div class="mpm-sub-row">
+              <label for={subSelectId} class="mpm-sub-label">
+                <span
+                  class="mpm-sub-dot"
+                  class:online={activeSubscription?.available ?? false}
+                  aria-hidden="true"
+                ></span>
+                <span>Subscription</span>
+              </label>
+              <div class="mpm-sub-select-wrap">
+                <select
+                  id={subSelectId}
+                  class="mpm-sub-select"
+                  value={activeAgentId}
+                  aria-label="Subscription"
+                  onchange={handleSubscriptionChange}
+                >
+                  {#each subscriptions as sub (sub.id)}
+                    <option value={sub.id}>
+                      {sub.name}{sub.available ? '' : ' (unavailable)'}
+                    </option>
+                  {/each}
+                </select>
+                <ChevronDown size={12} class="mpm-sub-caret" />
+              </div>
             </div>
-          </div>
+          {/if}
+
+          {#if showPermissions && permissionModes.length > 0}
+            <div class="mpm-perm-block">
+              <div class="mpm-sub-row">
+                <label for={permSelectId} class="mpm-sub-label">
+                  {#if activePermissionMode.isBypass}
+                    <Zap size={12} class="mpm-perm-ico bypass" aria-hidden="true" />
+                  {:else}
+                    <Shield size={12} class="mpm-perm-ico" aria-hidden="true" />
+                  {/if}
+                  <span>Permissions</span>
+                </label>
+                <div class="mpm-sub-select-wrap">
+                  <select
+                    id={permSelectId}
+                    class="mpm-sub-select"
+                    class:bypass={Boolean(activePermissionMode.isBypass)}
+                    value={activePermissionMode.id}
+                    aria-label="Permissions mode"
+                    aria-describedby={activePermissionMode.description ? permDescId : undefined}
+                    onchange={handlePermissionChange}
+                  >
+                    {#each permissionModes as mode (mode.id)}
+                      <option value={mode.id}>{mode.name}</option>
+                    {/each}
+                  </select>
+                  <ChevronDown size={12} class="mpm-sub-caret" />
+                </div>
+              </div>
+              {#if activePermissionMode.description}
+                <p id={permDescId} class="mpm-perm-desc">{activePermissionMode.description}</p>
+              {/if}
+            </div>
+          {/if}
         </div>
       {/if}
     </div>
@@ -397,7 +465,7 @@
     font-weight: 500;
     cursor: pointer;
     transition: background 0.12s ease, border-color 0.12s ease;
-    max-width: 300px;
+    max-width: 380px;
     white-space: nowrap;
   }
 
@@ -424,6 +492,27 @@
     color: var(--text-secondary);
     font-weight: 400;
     flex-shrink: 0;
+  }
+
+  .mpm-perm-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.4;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .mpm-perm-pill.bypass {
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.35);
+    color: #f59e0b;
   }
 
   .mpm-trigger :global(.mpm-caret) {
@@ -646,6 +735,31 @@
 
   .mpm-sub-section {
     padding: 4px 6px 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .mpm-perm-block {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .mpm-sub-label :global(.mpm-perm-ico) {
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .mpm-sub-label :global(.mpm-perm-ico.bypass) {
+    color: #f59e0b;
+  }
+
+  .mpm-perm-desc {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.35;
+    color: var(--text-muted);
   }
 
   .mpm-sub-row {
@@ -699,6 +813,11 @@
     outline: none;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .mpm-sub-select.bypass {
+    border-color: rgba(245, 158, 11, 0.4);
+    color: #f59e0b;
   }
 
   .mpm-sub-select:hover,

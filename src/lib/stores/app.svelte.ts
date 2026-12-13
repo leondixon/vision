@@ -7,6 +7,7 @@ import {
   resolveModelForEffort,
   type EffortLevel
 } from '../models';
+import { getPermissionSettingKeyForAgent } from '../permissions';
 import {
   clampPanelWidth,
   DRAWER_DEFAULT_WIDTH,
@@ -61,6 +62,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   claude_cli_path: '',
   claude_model: '',
   claude_permission_mode: 'default',
+  acp_permission_mode: 'default',
   claude_minimal_mode: false,
   mock_integrations: true,
   linear_api_key: '',
@@ -677,6 +679,13 @@ class AppStore {
         this.showToast(e?.message || 'Failed to update model');
       }
     }
+  }
+
+  async setPermissionMode(modeId: string, agentId: string = this.activeAgentId) {
+    const trimmed = modeId.trim() || 'default';
+    const key = getPermissionSettingKeyForAgent(agentId, this.agents);
+    this.settings = { ...this.settings, [key]: trimmed };
+    await this.patchSettings({ [key]: trimmed });
   }
 
   async setProject(projectId: string | null) {

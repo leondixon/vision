@@ -15,6 +15,7 @@
     EyeOff
   } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
+  import { getPermissionModesForAgent } from '../permissions';
   import type { AgentStatusView } from '../types';
 
   type SettingsTab = 'general' | 'agents' | 'providers' | 'integrations';
@@ -533,11 +534,9 @@
                     antigravity_permission_mode: (e.currentTarget as HTMLSelectElement).value
                   })}
               >
-                <option value="default">Default</option>
-                <option value="accept-edits">Accept edits</option>
-                <option value="auto">Auto</option>
-                <option value="plan">Plan</option>
-                <option value="bypass">Bypass</option>
+                {#each getPermissionModesForAgent('agy', store.providerModels, store.agents) as mode (mode.id)}
+                  <option value={mode.id}>{mode.name}</option>
+                {/each}
               </select>
             </div>
 
@@ -632,12 +631,9 @@
                     claude_permission_mode: (e.currentTarget as HTMLSelectElement).value
                   })}
               >
-                <option value="default">Default</option>
-                <option value="acceptEdits">Accept edits</option>
-                <option value="auto">Auto</option>
-                <option value="plan">Plan</option>
-                <option value="dontAsk">Don't ask</option>
-                <option value="bypassPermissions">Bypass permissions</option>
+                {#each getPermissionModesForAgent('claude', store.providerModels, store.agents) as mode (mode.id)}
+                  <option value={mode.id}>{mode.name}</option>
+                {/each}
               </select>
             </div>
           </section>

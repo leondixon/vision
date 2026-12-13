@@ -869,6 +869,8 @@ impl Database {
             normalize_antigravity_permission_mode(&settings.antigravity_permission_mode);
         settings.claude_permission_mode =
             normalize_claude_permission_mode(&settings.claude_permission_mode);
+        settings.acp_permission_mode =
+            normalize_acp_permission_mode(&settings.acp_permission_mode);
         Ok(settings)
     }
 
@@ -926,6 +928,9 @@ impl Database {
         }
         if let Some(v) = req.claude_permission_mode {
             s.claude_permission_mode = normalize_claude_permission_mode(&v);
+        }
+        if let Some(v) = req.acp_permission_mode {
+            s.acp_permission_mode = normalize_acp_permission_mode(&v);
         }
         if let Some(v) = req.claude_minimal_mode {
             s.claude_minimal_mode = v;
@@ -1243,5 +1248,34 @@ mod tests {
         let res2 = db.search("Refactor").unwrap();
         assert_eq!(res2.chats.len(), 1);
         assert_eq!(res2.chats[0].id, c.id);
+    }
+
+    #[test]
+    fn test_patch_settings_normalizes_turbo_and_acp_permission_modes() {
+        let db = Database::open_in_memory().unwrap();
+        let patched = db
+            .patch_settings(PatchSettingsReq {
+                antigravity_permission_mode: Some("turbo".into()),
+                claude_permission_mode: Some("turbo".into()),
+                acp_permission_mode: Some("turbo".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(patched.antigravity_permission_mode, "bypass");
+        assert_eq!(patched.claude_permission_mode, "bypassPermissions");
+        assert_eq!(patched.acp_permission_mode, "bypass");
+
+        let reloaded = db.get_settings().unwrap();
+        assert_eq!(reloaded.antigravity_permission_mode, "bypass");
+        assert_eq!(reloaded.claude_permission_mode, "bypassPermissions");
+        assert_eq!(reloaded.acp_permission_mode, "bypass");
+
+        let reset = db
+            .patch_settings(PatchSettingsReq {
+                acp_permission_mode: Some("unknown".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(reset.acp_permission_mode, "default");
     }
 }

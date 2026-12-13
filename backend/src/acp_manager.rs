@@ -3,8 +3,9 @@ use crate::git_diff;
 use crate::integrations;
 use crate::llm;
 use crate::models::{
-    AppSettings, ChatMessage, PermissionDecisionReq, PermissionOption, PermissionRequestEvent,
-    Project, ToolCallRecord,
+    normalize_acp_permission_mode, normalize_antigravity_permission_mode,
+    normalize_claude_permission_mode, AgentConfig, AppSettings, ChatMessage, PermissionDecisionReq,
+    PermissionOption, PermissionRequestEvent, Project, ToolCallRecord,
 };
 use crate::ws::{EventHub, ServerEvent};
 use chrono::Utc;
@@ -140,6 +141,28 @@ struct SessionKey {
     cwd: String,
 }
 
+pub(crate) fn resolve_effective_permission_mode(
+    agent_cfg: &AgentConfig,
+    settings: &AppSettings,
+) -> (String, bool) {
+    if settings.execution_mode.eq_ignore_ascii_case("Off") {
+        return ("bypass".to_string(), true);
+    }
+    if agent_cfg.id == "agy" {
+        let mode = normalize_antigravity_permission_mode(&settings.antigravity_permission_mode);
+        let is_bypass = mode == "bypass";
+        (mode, is_bypass)
+    } else if agent_cfg.id == "claude" || agent_cfg.transport == "claude_cli" {
+        let mode = normalize_claude_permission_mode(&settings.claude_permission_mode);
+        let is_bypass = mode == "bypassPermissions";
+        (mode, is_bypass)
+    } else {
+        let mode = normalize_acp_permission_mode(&settings.acp_permission_mode);
+        let is_bypass = mode == "bypass";
+        (mode, is_bypass)
+    }
+}
+
 #[allow(dead_code)]
 struct LiveAcpSession {
     child: Child,
@@ -150,6 +173,8 @@ struct LiveAcpSession {
     allow_always: bool,
     sent_message_ids: HashSet<String>,
     current_model: String,
+    current_permission_mode: String,
+    skip_permissions: bool,
     token: String,
     last_used: Instant,
 }
@@ -345,13 +370,27 @@ impl AcpSessionManager {
             .map(str::to_string)
             .unwrap_or_else(|| agent_cfg.default_model.clone());
 
+        let (effective_mode, is_bypass) =
+            resolve_effective_permission_mode(&agent_cfg, &req.settings);
+
         // Acquire or spawn live ACP session
         let session_arc = {
             let existing = self.sessions.lock().await.get(&key).cloned();
             let mut reuse = None;
             if let Some(arc) = existing {
-                let alive = arc.lock().await.is_alive();
-                if alive {
+                let can_reuse = {
+                    let mut guard = arc.lock().await;
+                    let alive = guard.is_alive();
+                    let flag_matches =
+                        agent_cfg.id != "agy" || guard.skip_permissions == is_bypass;
+                    if alive && flag_matches {
+                        true
+                    } else {
+                        let _ = guard.child.kill().await;
+                        false
+                    }
+                };
+                if can_reuse {
                     reuse = Some(arc);
                 } else {
                     self.sessions.lock().await.remove(&key);
@@ -371,6 +410,28 @@ impl AcpSessionManager {
 
         let mut session = session_arc.lock().await;
         session.last_used = Instant::now();
+
+        // Update permission mode if changed on a reused live session
+        if session.current_permission_mode != effective_mode {
+            if !(agent_cfg.id == "agy" && is_bypass) {
+                let mid = session.next_id();
+                let sid = session.session_id.clone();
+                let _ = session
+                    .send_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "method": "session/set_mode",
+                        "params": {
+                            "sessionId": sid,
+                            "modeId": effective_mode
+                        }
+                    }))
+                    .await;
+                let _ = Self::read_until_response(&mut session, mid, Duration::from_secs(5)).await;
+            }
+            session.current_permission_mode = effective_mode.clone();
+            session.skip_permissions = is_bypass;
+        }
 
         // Update model if requested and different from current session model
         if !effective_model.is_empty() && effective_model != session.current_model {
@@ -606,8 +667,7 @@ impl AcpSessionManager {
                             ]
                         });
 
-                    let auto_allow = req.settings.execution_mode.eq_ignore_ascii_case("Off")
-                        || session.allow_always;
+                    let auto_allow = is_bypass || session.allow_always;
 
                     let decision = if auto_allow {
                         let chosen = options
@@ -795,9 +855,20 @@ impl AcpSessionManager {
             .session_tokens
             .mint(chat_id, &agent_cfg.id, &cwd_str);
 
+        let (effective_mode, is_bypass) = resolve_effective_permission_mode(agent_cfg, settings);
+
         let mut cmd = Command::new(&bin);
-        cmd.args(&agent_cfg.args)
-            .current_dir(cwd)
+        cmd.args(&agent_cfg.args);
+        if agent_cfg.id == "agy"
+            && is_bypass
+            && !agent_cfg
+                .args
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        {
+            cmd.arg("--dangerously-skip-permissions");
+        }
+        cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -863,6 +934,8 @@ impl AcpSessionManager {
             allow_always: false,
             sent_message_ids: HashSet::new(),
             current_model: effective_model.to_string(),
+            current_permission_mode: effective_mode.clone(),
+            skip_permissions: is_bypass,
             token: token_info.token,
             last_used: Instant::now(),
         };
@@ -925,14 +998,9 @@ impl AcpSessionManager {
         session.session_id = session_id.clone();
 
         // 3. Best-effort `session/set_mode`
-        let mode_id = if settings.execution_mode.eq_ignore_ascii_case("Off") {
-            Some("bypass")
-        } else if agent_cfg.id == "agy" && settings.antigravity_permission_mode != "default" {
-            Some(settings.antigravity_permission_mode.as_str())
-        } else {
-            None
-        };
-        if let Some(mode) = mode_id {
+        // Note: `agy acp` enables bypass/Turbo via `--dangerously-skip-permissions` at spawn time
+        // and rejects `session/set_mode` with `"bypass"`.
+        if effective_mode != "default" && !(agent_cfg.id == "agy" && is_bypass) {
             let mid = session.next_id();
             let _ = session
                 .send_json(&json!({
@@ -941,7 +1009,7 @@ impl AcpSessionManager {
                     "method": "session/set_mode",
                     "params": {
                         "sessionId": session_id,
-                        "modeId": mode
+                        "modeId": effective_mode
                     }
                 }))
                 .await;
@@ -1258,5 +1326,64 @@ fn parse_tool_call_record(update: &Value, is_initial: bool) -> ToolCallRecord {
         input,
         output,
         diff,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_agent(id: &str, transport: &str) -> AgentConfig {
+        AgentConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            description: String::new(),
+            transport: transport.to_string(),
+            command: id.to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            default_model: String::new(),
+            enabled: true,
+            builtin: true,
+        }
+    }
+
+    #[test]
+    fn test_resolve_effective_permission_mode_per_subscription() {
+        let mut settings = AppSettings::default();
+        settings.execution_mode = "Ask every time".to_string();
+        settings.antigravity_permission_mode = "auto".to_string();
+        settings.claude_permission_mode = "bypassPermissions".to_string();
+        settings.acp_permission_mode = "bypass".to_string();
+
+        assert_eq!(
+            resolve_effective_permission_mode(&mk_agent("agy", "acp"), &settings),
+            ("auto".to_string(), false)
+        );
+        assert_eq!(
+            resolve_effective_permission_mode(&mk_agent("claude", "acp"), &settings),
+            ("bypassPermissions".to_string(), true)
+        );
+        assert_eq!(
+            resolve_effective_permission_mode(&mk_agent("claude-cli", "claude_cli"), &settings),
+            ("bypassPermissions".to_string(), true)
+        );
+        assert_eq!(
+            resolve_effective_permission_mode(&mk_agent("mock", "acp"), &settings),
+            ("bypass".to_string(), true)
+        );
+
+        settings.antigravity_permission_mode = "turbo".to_string();
+        assert_eq!(
+            resolve_effective_permission_mode(&mk_agent("agy", "acp"), &settings),
+            ("bypass".to_string(), true)
+        );
+
+        settings.execution_mode = "Off".to_string();
+        settings.acp_permission_mode = "default".to_string();
+        assert_eq!(
+            resolve_effective_permission_mode(&mk_agent("mock", "acp"), &settings),
+            ("bypass".to_string(), true)
+        );
     }
 }

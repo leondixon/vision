@@ -102,6 +102,7 @@ export interface AppSettings {
   claude_cli_path: string;
   claude_model: string;
   claude_permission_mode: string;
+  acp_permission_mode: string;
   claude_minimal_mode: boolean;
   mock_integrations: boolean;
   linear_api_key: string;
@@ -152,12 +153,19 @@ export interface ProviderModelOption {
   is_default?: boolean;
 }
 
+export interface ProviderPermissionModeOption {
+  id: string;
+  name: string;
+  description?: string;
+}
+
 export interface ProviderModelsGroup {
   provider: string;
   available: boolean;
   source: string;
   current_model_id: string | null;
   models: ProviderModelOption[];
+  permission_modes?: ProviderPermissionModeOption[];
   error: string | null;
 }
 

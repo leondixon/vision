@@ -32,6 +32,10 @@ fn default_claude_permission_mode() -> String {
     "default".to_string()
 }
 
+fn default_acp_permission_mode() -> String {
+    "default".to_string()
+}
+
 fn default_mock_integrations() -> bool {
     true
 }
@@ -50,7 +54,9 @@ pub fn normalize_claude_permission_mode(raw: &str) -> String {
         "auto" => "auto".to_string(),
         "plan" => "plan".to_string(),
         "dontask" | "dont-ask" | "dont_ask" => "dontAsk".to_string(),
-        "bypasspermissions" | "bypass" | "bypass-permissions" => "bypassPermissions".to_string(),
+        "bypasspermissions" | "bypass" | "bypass-permissions" | "turbo" => {
+            "bypassPermissions".to_string()
+        }
         _ => "default".to_string(),
     }
 }
@@ -60,7 +66,18 @@ pub fn normalize_antigravity_permission_mode(raw: &str) -> String {
         "accept-edits" | "acceptedits" | "accept_edits" => "accept-edits".to_string(),
         "auto" => "auto".to_string(),
         "plan" => "plan".to_string(),
-        "bypass" | "dontask" | "dont_ask" | "dangerously-skip-permissions" => "bypass".to_string(),
+        "bypass" | "turbo" | "dontask" | "dont_ask" | "dangerously-skip-permissions" => {
+            "bypass".to_string()
+        }
+        _ => "default".to_string(),
+    }
+}
+
+pub fn normalize_acp_permission_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bypass" | "turbo" | "auto-approve" | "auto_approve" | "bypasspermissions" => {
+            "bypass".to_string()
+        }
         _ => "default".to_string(),
     }
 }
@@ -95,6 +112,8 @@ pub struct AppSettings {
     pub claude_model: String,
     #[serde(default = "default_claude_permission_mode")]
     pub claude_permission_mode: String,
+    #[serde(default = "default_acp_permission_mode")]
+    pub acp_permission_mode: String,
     #[serde(default)]
     pub claude_minimal_mode: bool,
     #[serde(default = "default_mock_integrations")]
@@ -122,6 +141,7 @@ impl Default for AppSettings {
             claude_cli_path: String::new(),
             claude_model: String::new(),
             claude_permission_mode: default_claude_permission_mode(),
+            acp_permission_mode: default_acp_permission_mode(),
             claude_minimal_mode: false,
             mock_integrations: default_mock_integrations(),
             linear_api_key: String::new(),
@@ -146,6 +166,7 @@ pub struct PatchSettingsReq {
     pub claude_cli_path: Option<String>,
     pub claude_model: Option<String>,
     pub claude_permission_mode: Option<String>,
+    pub acp_permission_mode: Option<String>,
     pub claude_minimal_mode: Option<bool>,
     pub mock_integrations: Option<bool>,
     pub linear_api_key: Option<String>,
@@ -417,6 +438,14 @@ pub struct ProviderModelOption {
     pub is_default: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderPermissionModeOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderModelsGroup {
     pub provider: String,
@@ -424,6 +453,8 @@ pub struct ProviderModelsGroup {
     pub source: String,
     pub current_model_id: Option<String>,
     pub models: Vec<ProviderModelOption>,
+    #[serde(default)]
+    pub permission_modes: Vec<ProviderPermissionModeOption>,
     pub error: Option<String>,
 }
 

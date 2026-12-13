@@ -1190,3 +1190,123 @@ async fn test_project_git_branches_defaults_and_worktree_chat() {
     let _ = std::fs::remove_dir_all(&state.db.worktrees_dir);
     server_handle.abort();
 }
+
+// ============================================================================
+// 9. Per-subscription permission mode: ACP Turbo (bypass) auto-allows,
+//    switching back to default resumes interactive permission prompts
+// ============================================================================
+
+#[tokio::test]
+async fn test_acp_permission_mode_bypass_and_toggle_back_to_default() {
+    std::env::set_var("MOCK_ACP_FAST", "1");
+    let _ = clankers_cli_bin();
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Enable Turbo (bypass) for ACP agents via PATCH /api/settings
+    let patch_resp = client
+        .patch(format!("{base}/api/settings"))
+        .json(&json!({
+            "execution_mode": "Ask every time",
+            "acp_permission_mode": "turbo"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), 200);
+    let patched: Value = patch_resp.json().await.unwrap();
+    assert_eq!(patched["acp_permission_mode"], "bypass");
+
+    let chat = state
+        .db
+        .create_chat(CreateChatReq {
+            title: Some("Permission mode toggle".into()),
+            model: Some("mock-default".into()),
+            agent_id: Some("mock".into()),
+            project_id: None,
+            handoff_from_chat_id: None,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Turn 1 in Turbo (bypass): should auto-approve without waiting on /api/permissions
+    let sse1 = tokio::time::timeout(Duration::from_secs(10), async {
+        let resp = client
+            .post(format!("{base}/api/chats/{}/messages/stream", chat.id))
+            .json(&json!({
+                "content": "Please run permission check in turbo mode",
+                "agent_id": "mock"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.text().await.unwrap()
+    })
+    .await
+    .expect("Turn 1 in bypass mode should auto-allow without prompting");
+    assert!(sse1.contains("Permission decision: `selected:allow_once`"));
+
+    // Switch back to Default via PATCH /api/settings on the same live chat
+    let patch_back = client
+        .patch(format!("{base}/api/settings"))
+        .json(&json!({ "acp_permission_mode": "default" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_back.status(), 200);
+
+    // Turn 2 in Default: must prompt interactively again
+    let base2 = base.clone();
+    let cid2 = chat.id.clone();
+    let cli2 = client.clone();
+    let t2_handle = tokio::spawn(async move {
+        let resp = cli2
+            .post(format!("{base2}/api/chats/{cid2}/messages/stream"))
+            .json(&json!({
+                "content": "Please run permission check in default mode",
+                "agent_id": "mock"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.text().await.unwrap()
+    });
+
+    let perm_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending: Vec<Value> = client
+                .get(format!("{base}/api/permissions"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(p) = pending.iter().find(|p| p["chat_id"] == chat.id) {
+                return p["id"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("Turn 2 in default mode should trigger an interactive permission request");
+
+    client
+        .post(format!("{base}/api/permissions/{perm_id}/respond"))
+        .json(&json!({ "outcome": "selected", "option_id": "allow_once" }))
+        .send()
+        .await
+        .unwrap();
+
+    let sse2 = tokio::time::timeout(Duration::from_secs(10), t2_handle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sse2.contains("Permission decision: `selected:allow_once`"));
+
+    let _ = state.acp_manager.evict_chat_sessions(&chat.id).await;
+    server_handle.abort();
+}

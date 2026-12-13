@@ -1,7 +1,7 @@
 use crate::models::{
     AntigravityQuotaBucket, AntigravityQuotaGroup, AntigravityUsageResponse, AppSettings,
     IntegrationCheck, IntegrationsModelsResponse, IntegrationsStatusResponse, ProviderModelOption,
-    ProviderModelsGroup,
+    ProviderModelsGroup, ProviderPermissionModeOption,
 };
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -219,6 +219,72 @@ pub async fn check_claude_code(settings: &AppSettings) -> IntegrationCheck {
     }
 }
 
+pub fn default_antigravity_permission_modes() -> Vec<ProviderPermissionModeOption> {
+    vec![
+        ProviderPermissionModeOption {
+            id: "default".to_string(),
+            name: "Default".to_string(),
+            description: "Ask before edits and commands, per your permission settings.".to_string(),
+        },
+        ProviderPermissionModeOption {
+            id: "accept-edits".to_string(),
+            name: "Accept edits".to_string(),
+            description: "Approve file edits in the workspace without asking.".to_string(),
+        },
+        ProviderPermissionModeOption {
+            id: "auto".to_string(),
+            name: "Auto".to_string(),
+            description: "Approve edits and safe commands; ask before irreversible actions."
+                .to_string(),
+        },
+        ProviderPermissionModeOption {
+            id: "plan".to_string(),
+            name: "Plan".to_string(),
+            description: "Plan carefully before executing a task.".to_string(),
+        },
+        ProviderPermissionModeOption {
+            id: "bypass".to_string(),
+            name: "Turbo".to_string(),
+            description: "Auto-approve all edits and commands without asking.".to_string(),
+        },
+    ]
+}
+
+pub fn default_claude_permission_modes() -> Vec<ProviderPermissionModeOption> {
+    vec![
+        ProviderPermissionModeOption {
+            id: "default".to_string(),
+            name: "Default".to_string(),
+            description: "Ask before edits and commands.".to_string(),
+        },
+        ProviderPermissionModeOption {
+            id: "acceptEdits".to_string(),
+            name: "Accept edits".to_string(),
+            description: "Auto-approve file edits in the workspace.".to_string(),
+        },
+        ProviderPermissionModeOption {
+            id: "auto".to_string(),
+            name: "Auto".to_string(),
+            description: "Auto-approve safe actions; ask before risky ones.".to_string(),
+        },
+        ProviderPermissionModeOption {
+            id: "plan".to_string(),
+            name: "Plan".to_string(),
+            description: "Plan carefully without making edits.".to_string(),
+        },
+        ProviderPermissionModeOption {
+            id: "dontAsk".to_string(),
+            name: "Don't ask".to_string(),
+            description: "Deny tools that would prompt instead of asking.".to_string(),
+        },
+        ProviderPermissionModeOption {
+            id: "bypassPermissions".to_string(),
+            name: "Bypass permissions".to_string(),
+            description: "Skip all permission prompts.".to_string(),
+        },
+    ]
+}
+
 pub fn list_claude_code_models(settings: &AppSettings) -> ProviderModelsGroup {
     let configured = settings.claude_model.trim();
     let mut models: Vec<ProviderModelOption> = CLAUDE_MODEL_ALIASES
@@ -244,6 +310,7 @@ pub fn list_claude_code_models(settings: &AppSettings) -> ProviderModelsGroup {
         source: "static".to_string(),
         current_model_id: (!configured.is_empty()).then(|| configured.to_string()),
         models,
+        permission_modes: default_claude_permission_modes(),
         error: None,
     }
 }
@@ -2403,21 +2470,80 @@ fn parse_acp_models_from_session_result(
     (current_model_id, out)
 }
 
+fn parse_acp_modes_from_session_result(session_resp: &Value) -> Vec<ProviderPermissionModeOption> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(arr) = session_resp
+        .pointer("/result/modes/availableModes")
+        .and_then(|a| a.as_array())
+    {
+        for item in arr {
+            let id = match item.get("id").and_then(|v| v.as_str()) {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => continue,
+            };
+            let key = id.to_ascii_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| id.clone());
+            let description = item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            out.push(ProviderPermissionModeOption {
+                id,
+                name,
+                description,
+            });
+        }
+    }
+
+    if out.is_empty() {
+        return default_antigravity_permission_modes();
+    }
+
+    if !out
+        .iter()
+        .any(|m| m.id.eq_ignore_ascii_case("bypass") || m.id.eq_ignore_ascii_case("turbo"))
+    {
+        out.push(ProviderPermissionModeOption {
+            id: "bypass".to_string(),
+            name: "Turbo".to_string(),
+            description: "Auto-approve all edits and commands without asking.".to_string(),
+        });
+    }
+
+    out
+}
+
+fn unavailable_antigravity_models_group(error: String) -> ProviderModelsGroup {
+    ProviderModelsGroup {
+        provider: "antigravity".to_string(),
+        available: false,
+        source: "unavailable".to_string(),
+        current_model_id: None,
+        models: vec![],
+        permission_modes: default_antigravity_permission_modes(),
+        error: Some(error),
+    }
+}
+
 pub async fn list_antigravity_acp_models(settings: &AppSettings) -> ProviderModelsGroup {
     let bin = match resolve_antigravity_cli(settings) {
         Some(b) => b,
         None => {
-            return ProviderModelsGroup {
-                provider: "antigravity".to_string(),
-                available: false,
-                source: "unavailable".to_string(),
-                current_model_id: None,
-                models: vec![],
-                error: Some(
-                    "Antigravity CLI (`agy`) not found in PATH. Install `agy` to pull live ACP models."
-                        .to_string(),
-                ),
-            };
+            return unavailable_antigravity_models_group(
+                "Antigravity CLI (`agy`) not found in PATH. Install `agy` to pull live ACP models."
+                    .to_string(),
+            );
         }
     };
 
@@ -2436,14 +2562,9 @@ pub async fn list_antigravity_acp_models(settings: &AppSettings) -> ProviderMode
     {
         Ok(c) => c,
         Err(e) => {
-            return ProviderModelsGroup {
-                provider: "antigravity".to_string(),
-                available: false,
-                source: "unavailable".to_string(),
-                current_model_id: None,
-                models: vec![],
-                error: Some(format!("Failed to launch `agy acp`: {e}")),
-            };
+            return unavailable_antigravity_models_group(format!(
+                "Failed to launch `agy acp`: {e}"
+            ));
         }
     };
 
@@ -2451,28 +2572,18 @@ pub async fn list_antigravity_acp_models(settings: &AppSettings) -> ProviderMode
         Some(s) => s,
         None => {
             let _ = child.kill().await;
-            return ProviderModelsGroup {
-                provider: "antigravity".to_string(),
-                available: false,
-                source: "unavailable".to_string(),
-                current_model_id: None,
-                models: vec![],
-                error: Some("Failed to open `agy acp` stdin".to_string()),
-            };
+            return unavailable_antigravity_models_group(
+                "Failed to open `agy acp` stdin".to_string(),
+            );
         }
     };
     let stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
             let _ = child.kill().await;
-            return ProviderModelsGroup {
-                provider: "antigravity".to_string(),
-                available: false,
-                source: "unavailable".to_string(),
-                current_model_id: None,
-                models: vec![],
-                error: Some("Failed to open `agy acp` stdout".to_string()),
-            };
+            return unavailable_antigravity_models_group(
+                "Failed to open `agy acp` stdout".to_string(),
+            );
         }
     };
 
@@ -2498,14 +2609,7 @@ pub async fn list_antigravity_acp_models(settings: &AppSettings) -> ProviderMode
 
     if let Err(e) = init_ok {
         let _ = child.kill().await;
-        return ProviderModelsGroup {
-            provider: "antigravity".to_string(),
-            available: false,
-            source: "unavailable".to_string(),
-            current_model_id: None,
-            models: vec![],
-            error: Some(format!("ACP initialize write failed: {e}")),
-        };
+        return unavailable_antigravity_models_group(format!("ACP initialize write failed: {e}"));
     }
 
     match read_acp_response(&mut lines, 1, Duration::from_secs(10)).await {
@@ -2517,25 +2621,11 @@ pub async fn list_antigravity_acp_models(settings: &AppSettings) -> ProviderMode
                 .and_then(|m| m.as_str())
                 .unwrap_or("ACP initialize failed");
             let _ = child.kill().await;
-            return ProviderModelsGroup {
-                provider: "antigravity".to_string(),
-                available: false,
-                source: "unavailable".to_string(),
-                current_model_id: None,
-                models: vec![],
-                error: Some(format!("ACP initialize failed: {msg}")),
-            };
+            return unavailable_antigravity_models_group(format!("ACP initialize failed: {msg}"));
         }
         Err(e) => {
             let _ = child.kill().await;
-            return ProviderModelsGroup {
-                provider: "antigravity".to_string(),
-                available: false,
-                source: "unavailable".to_string(),
-                current_model_id: None,
-                models: vec![],
-                error: Some(e),
-            };
+            return unavailable_antigravity_models_group(e);
         }
     }
 
@@ -2554,14 +2644,7 @@ pub async fn list_antigravity_acp_models(settings: &AppSettings) -> ProviderMode
     .await
     {
         let _ = child.kill().await;
-        return ProviderModelsGroup {
-            provider: "antigravity".to_string(),
-            available: false,
-            source: "unavailable".to_string(),
-            current_model_id: None,
-            models: vec![],
-            error: Some(format!("ACP session/new write failed: {e}")),
-        };
+        return unavailable_antigravity_models_group(format!("ACP session/new write failed: {e}"));
     }
 
     let session_resp = read_acp_response(&mut lines, 2, Duration::from_secs(15)).await;
@@ -2575,35 +2658,23 @@ pub async fn list_antigravity_acp_models(settings: &AppSettings) -> ProviderMode
                     .get("message")
                     .and_then(|m| m.as_str())
                     .unwrap_or("ACP session/new failed");
-                return ProviderModelsGroup {
-                    provider: "antigravity".to_string(),
-                    available: false,
-                    source: "unavailable".to_string(),
-                    current_model_id: None,
-                    models: vec![],
-                    error: Some(format!(
-                        "ACP session/new failed: {msg}. Ensure you are signed in via `agy acp --login`."
-                    )),
-                };
+                return unavailable_antigravity_models_group(format!(
+                    "ACP session/new failed: {msg}. Ensure you are signed in via `agy acp --login`."
+                ));
             }
             let (current_model_id, models) = parse_acp_models_from_session_result(&resp);
+            let permission_modes = parse_acp_modes_from_session_result(&resp);
             ProviderModelsGroup {
                 provider: "antigravity".to_string(),
                 available: true,
                 source: "acp".to_string(),
                 current_model_id,
                 models,
+                permission_modes,
                 error: None,
             }
         }
-        Err(e) => ProviderModelsGroup {
-            provider: "antigravity".to_string(),
-            available: false,
-            source: "unavailable".to_string(),
-            current_model_id: None,
-            models: vec![],
-            error: Some(e),
-        },
+        Err(e) => unavailable_antigravity_models_group(e),
     }
 }
 
@@ -4786,6 +4857,50 @@ print(json.dumps({{
         assert_eq!(
             match_acp_available_model(&resp, "flash_lite").as_deref(),
             Some("gemini-4-hydrogen")
+        );
+    }
+
+    #[test]
+    fn test_parse_acp_modes_from_session_result_and_claude_defaults() {
+        let resp = json!({
+            "result": {
+                "modes": {
+                    "currentModeId": "default",
+                    "availableModes": [
+                        { "id": "default", "name": "Default", "description": "Ask first." },
+                        { "id": "accept-edits", "name": "Accept edits", "description": "Auto edits." },
+                        { "id": "auto", "name": "Auto", "description": "Auto safe." },
+                        { "id": "auto", "name": "Duplicate ignored", "description": "dup" },
+                        { "id": "plan", "name": "Plan", "description": "Plan first." }
+                    ]
+                }
+            }
+        });
+        let modes = parse_acp_modes_from_session_result(&resp);
+        let ids: Vec<&str> = modes.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["default", "accept-edits", "auto", "plan", "bypass"]);
+        assert_eq!(modes.last().unwrap().name, "Turbo");
+
+        let fallback = parse_acp_modes_from_session_result(&json!({ "result": {} }));
+        assert_eq!(fallback.len(), 5);
+        assert_eq!(fallback.last().unwrap().id, "bypass");
+
+        let claude = list_claude_code_models(&AppSettings::default());
+        let claude_ids: Vec<&str> = claude
+            .permission_modes
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(
+            claude_ids,
+            vec![
+                "default",
+                "acceptEdits",
+                "auto",
+                "plan",
+                "dontAsk",
+                "bypassPermissions"
+            ]
         );
     }
 }
