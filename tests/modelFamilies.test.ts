@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import {
   buildModelFamiliesForAgent,
+  formatEffortLabel,
+  parseModelEffort,
   resolveEffortForModel,
   resolveModelForEffort
 } from '../src/lib/models';
@@ -85,5 +87,39 @@ describe('model family & supported effort grouping', () => {
     const carbon = families.find((f) => f.label === 'Gemini 4 Carbon')!;
     expect(resolveModelForEffort(carbon, 'xhigh')).toBe('gemini-4-carbon-high');
     expect(resolveModelForEffort(carbon, 'low')).toBe('gemini-4-carbon-low');
+  });
+
+  test('formats all effort levels in full English and parses full-English effort names', () => {
+    expect(formatEffortLabel('minimal')).toBe('Minimal');
+    expect(formatEffortLabel('low')).toBe('Low');
+    expect(formatEffortLabel('medium')).toBe('Medium');
+    expect(formatEffortLabel('high')).toBe('High');
+    expect(formatEffortLabel('xhigh')).toBe('Extra High');
+    expect(formatEffortLabel('max')).toBe('Maximum');
+
+    const families = buildModelFamiliesForAgent('agy', liveAgyModels, []);
+    const neon = families.find((f) => f.label === 'Gemini 4 Neon')!;
+    expect(neon.supportedEfforts.map((e) => e.label)).toEqual([
+      'Low',
+      'Medium',
+      'High',
+      'Extra High'
+    ]);
+
+    const resolved = resolveEffortForModel('gemini-4-neon-xhigh', neon, 'medium');
+    expect(resolved?.label).toBe('Extra High');
+
+    expect(parseModelEffort('Gemini 4 Neon (Extra High)')).toEqual({
+      baseName: 'Gemini 4 Neon',
+      effort: 'xhigh'
+    });
+    expect(parseModelEffort('Claude Opus 5.5 (Maximum)')).toEqual({
+      baseName: 'Claude Opus 5.5',
+      effort: 'max'
+    });
+    expect(parseModelEffort('gemini-4-neon-maximum')).toEqual({
+      baseName: 'Gemini 4 Neon',
+      effort: 'max'
+    });
   });
 });

@@ -23,8 +23,8 @@ export const EFFORT_LEVELS: EffortOption[] = [
   { id: 'low', label: 'Low' },
   { id: 'medium', label: 'Medium' },
   { id: 'high', label: 'High' },
-  { id: 'xhigh', label: 'XHigh' },
-  { id: 'max', label: 'Max' }
+  { id: 'xhigh', label: 'Extra High' },
+  { id: 'max', label: 'Maximum' }
 ];
 
 const EFFORT_RANK: Record<EffortLevel, number> = {
@@ -97,7 +97,7 @@ function normalizeEffortToken(raw: string): EffortLevel | null {
   if (lower === 'medium' || lower === 'med' || lower === 'standard') return 'medium';
   if (lower === 'high') return 'high';
   if (lower === 'xhigh' || lower === 'extrahigh' || lower === 'veryhigh') return 'xhigh';
-  if (lower === 'max' || lower === 'thinking' || lower === 'deep') return 'max';
+  if (lower === 'max' || lower === 'maximum' || lower === 'thinking' || lower === 'deep') return 'max';
   return null;
 }
 
@@ -114,7 +114,7 @@ export function parseModelEffort(raw: string): { baseName: string; effort: Effor
 
   // Match parenthetical effort suffix like "Gemini 4 Neon (XHigh)", "Claude Opus 5.5 (High)"
   const parenMatch = trimmed.match(
-    /^(.+?)\s*\((minimal|min|low|medium|med|high|xhigh|extra[\s-]?high|max|thinking)\)\s*$/i
+    /^(.+?)\s*\((minimal|min|low|medium|med|high|xhigh|extra[\s-]?high|very[\s-]?high|max|maximum|thinking)\)\s*$/i
   );
   if (parenMatch) {
     const base = parenMatch[1].trim();
@@ -126,7 +126,7 @@ export function parseModelEffort(raw: string): { baseName: string; effort: Effor
 
   // Match hyphen/underscore effort suffix like "gemini-4-neon-xhigh", "claude-opus-5-5-low"
   const dashMatch = trimmed.match(
-    /^(.+?)[-_](minimal|min|low|medium|med|high|xhigh|extra[-_]?high|max)$/i
+    /^(.+?)[-_](minimal|min|low|medium|med|high|xhigh|extra[-_]?high|very[-_]?high|max|maximum)$/i
   );
   if (dashMatch) {
     const base = dashMatch[1].trim();

@@ -64,6 +64,7 @@ class AppStore {
   integrations = $state<IntegrationsStatusResponse | null>(null);
   providerModels = $state<IntegrationsModelsResponse | null>(null);
   antigravityUsage = $state<AntigravityUsageResponse | null>(null);
+  antigravityUsageLoading = $state(false);
   externalStatus = $state<ExternalIntegrationsStatus | null>(null);
 
   // ACP Agents, streaming artifacts, permissions, approvals, context & diffs
@@ -289,6 +290,9 @@ class AppStore {
             });
           }
         }
+        if (this.activeAgentId === 'agy') {
+          void this.refreshAntigravityUsage(true);
+        }
         break;
       }
       case 'chat:error': {
@@ -397,6 +401,7 @@ class AppStore {
       void this.refreshExternalStatus();
       void this.refreshIntegrations();
       void this.refreshProviderModels(false);
+      void this.refreshAntigravityUsage(false);
     } catch (e: any) {
       this.initError = e?.message || 'Failed to connect to Clankers backend';
       this.ready = true;
@@ -742,6 +747,9 @@ class AppStore {
       if (this.activeChatId === chatId) {
         void this.refreshActiveDiff();
       }
+      if (this.activeAgentId === 'agy') {
+        void this.refreshAntigravityUsage(true);
+      }
       // Refresh messages from DB if aborted mid-stream so partial saved message appears
       if (abort.signal.aborted && this.activeChatId === chatId) {
         try {
@@ -807,6 +815,9 @@ class AppStore {
       }
       if (this.activeChatId === chatId) {
         void this.refreshActiveDiff();
+      }
+      if (this.activeAgentId === 'agy') {
+        void this.refreshAntigravityUsage(true);
       }
     }
   }
@@ -1086,10 +1097,14 @@ class AppStore {
   }
 
   async refreshAntigravityUsage(refresh = false) {
+    if (this.antigravityUsageLoading && !refresh) return;
+    this.antigravityUsageLoading = true;
     try {
       this.antigravityUsage = await api.getAntigravityUsage(refresh);
     } catch {
       // ignore
+    } finally {
+      this.antigravityUsageLoading = false;
     }
   }
 }

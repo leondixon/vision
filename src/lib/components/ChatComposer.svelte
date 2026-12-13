@@ -12,6 +12,7 @@
     FileText
   } from 'lucide-svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
+  import UsagePopover from './UsagePopover.svelte';
   import { resolveAttachmentUrl } from '../api';
   import { store } from '../stores/app.svelte';
   import type { Attachment } from '../types';
@@ -39,27 +40,6 @@
         store.pendingContextItems.length > 0)
   );
   const activeProject = $derived(store.activeProject);
-
-  // Subtle circular ring progress (uses remaining Antigravity quota when available, else a clean accent arc)
-  const ringPct = $derived.by(() => {
-    const groups = store.antigravityUsage?.groups ?? [];
-    const firstBucket = groups[0]?.buckets?.[0];
-    if (firstBucket && Number.isFinite(firstBucket.used_pct)) {
-      return Math.max(8, Math.min(100, Math.round(firstBucket.used_pct)));
-    }
-    return 18;
-  });
-
-  const ringTitle = $derived.by(() => {
-    const subName = store.activeAgent?.name ?? store.activeAgentId;
-    const firstBucket = store.antigravityUsage?.groups?.[0]?.buckets?.[0];
-    if (firstBucket && Number.isFinite(firstBucket.remaining_pct)) {
-      return `${subName} · ${Math.round(firstBucket.remaining_pct)}% quota remaining`;
-    }
-    return `Subscription: ${subName}`;
-  });
-
-  const RING_CIRCUMFERENCE = 2 * Math.PI * 7;
 
   $effect(() => {
     if (autofocus && textareaEl) {
@@ -337,30 +317,7 @@
     </div>
 
     <div class="composer-right">
-      <span class="quota-ring" title={ringTitle} aria-label={ringTitle}>
-        <svg viewBox="0 0 18 18" width="18" height="18" aria-hidden="true">
-          <circle
-            cx="9"
-            cy="9"
-            r="7"
-            fill="none"
-            stroke="var(--border-medium)"
-            stroke-width="2"
-          />
-          <circle
-            cx="9"
-            cy="9"
-            r="7"
-            fill="none"
-            stroke="var(--accent-color)"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-dasharray={RING_CIRCUMFERENCE}
-            stroke-dashoffset={RING_CIRCUMFERENCE * (1 - ringPct / 100)}
-            transform="rotate(-90 9 9)"
-          />
-        </svg>
-      </span>
+      <UsagePopover />
 
       <ModelPickerMenu />
 
@@ -642,15 +599,6 @@
     height: 1px;
     background: var(--border-subtle);
     margin: 4px;
-  }
-
-  .quota-ring {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 24px;
-    height: 24px;
-    flex-shrink: 0;
   }
 
   .plus-btn {

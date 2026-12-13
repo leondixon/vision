@@ -1,0 +1,236 @@
+import { formatModelLabel } from './models';
+import type {
+  AntigravityQuotaBucket,
+  AntigravityQuotaGroup,
+  AntigravityUsageResponse,
+  IntegrationsModelsResponse
+} from './types';
+
+export interface ResolvedModelUsage {
+  supported: boolean;
+  available: boolean;
+  activeGroup: AntigravityQuotaGroup | null;
+  otherGroups: AntigravityQuotaGroup[];
+  weeklyBucket: AntigravityQuotaBucket | null;
+  fiveHourBucket: AntigravityQuotaBucket | null;
+  orderedBuckets: AntigravityQuotaBucket[];
+  primaryRingPct: number;
+  secondaryRingPct: number | null;
+  summaryText: string;
+  error: string | null;
+}
+
+export function isWeeklyBucket(bucket: AntigravityQuotaBucket): boolean {
+  const win = (bucket.window || '').trim().toLowerCase();
+  if (win === 'weekly' || win === 'week') return true;
+  return /week/i.test(bucket.id || '') || /week/i.test(bucket.name || '');
+}
+
+export function isFiveHourBucket(bucket: AntigravityQuotaBucket): boolean {
+  const win = (bucket.window || '').trim().toLowerCase();
+  if (win === '5h') return true;
+  return (
+    /5h|five[\s-]?hour/i.test(bucket.id || '') ||
+    /5h|five[\s-]?hour/i.test(bucket.name || '')
+  );
+}
+
+export function formatBucketWindowLabel(bucket: AntigravityQuotaBucket): string {
+  if (isWeeklyBucket(bucket)) return 'Weekly limit';
+  if (isFiveHourBucket(bucket)) return '5-hour limit';
+  const cleaned = (bucket.name || '')
+    .replace(/\s*remaining\s*$/i, '')
+    .trim();
+  if (cleaned) return cleaned;
+  const win = (bucket.window || '').trim();
+  return win || 'Usage limit';
+}
+
+export function formatBucketShortName(bucket: AntigravityQuotaBucket): string {
+  if (isWeeklyBucket(bucket)) return 'Weekly';
+  if (isFiveHourBucket(bucket)) return '5-hour';
+  return formatBucketWindowLabel(bucket);
+}
+
+export function formatResetCountdown(
+  resetTime: string | null | undefined,
+  nowMs = Date.now()
+): string | null {
+  if (!resetTime || !resetTime.trim()) return null;
+  const targetMs = Date.parse(resetTime);
+  if (!Number.isFinite(targetMs)) return null;
+  const diffMs = targetMs - nowMs;
+  if (diffMs <= 0) return 'Resets soon';
+  if (diffMs < 60_000) return 'Resets in <1m';
+
+  const totalMinutes = Math.round(diffMs / 60_000);
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const minutes = totalMinutes % 60;
+
+  if (days > 0) {
+    return hours > 0 ? `Resets in ${days}d ${hours}h` : `Resets in ${days}d`;
+  }
+  if (hours > 0) {
+    return minutes > 0 ? `Resets in ${hours}h ${minutes}m` : `Resets in ${hours}h`;
+  }
+  return `Resets in ${minutes}m`;
+}
+
+export function formatRelativeUpdated(
+  fetchedAt: string | null | undefined,
+  nowMs = Date.now()
+): string | null {
+  if (!fetchedAt || !fetchedAt.trim()) return null;
+  const ts = Date.parse(fetchedAt);
+  if (!Number.isFinite(ts)) return null;
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return 'Updated just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `Updated ${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `Updated ${diffHr}h ago`;
+  const diffDays = Math.floor(diffHr / 24);
+  return `Updated ${diffDays}d ago`;
+}
+
+export function findUsageGroupForModel(
+  modelId: string,
+  providerModels: IntegrationsModelsResponse | null,
+  groups: AntigravityQuotaGroup[]
+): AntigravityQuotaGroup | null {
+  if (!groups || groups.length === 0) return null;
+
+  const baseLabel = formatModelLabel(modelId, providerModels).trim().toLowerCase();
+  const rawId = (modelId || '').trim().toLowerCase();
+
+  // Pass 1: exact model family name match inside group description
+  // (e.g. "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, ...")
+  if (baseLabel) {
+    const byDescription = groups.find((g) =>
+      (g.description || '').toLowerCase().includes(baseLabel)
+    );
+    if (byDescription) return byDescription;
+  }
+
+  // Pass 2: keyword / provider family fallback
+  const combined = `${baseLabel} ${rawId}`;
+  if (/gemini|neon|carbon|hydrogen|argon/i.test(combined)) {
+    const geminiGroup = groups.find(
+      (g) =>
+        /gemini/i.test(g.name) ||
+        g.buckets.some((b) => /gemini/i.test(b.id))
+    );
+    if (geminiGroup) return geminiGroup;
+  }
+
+  if (/claude|opus|sonnet|haiku|gpt|openai|\bo[134]\b/i.test(combined)) {
+    const thirdPartyGroup = groups.find(
+      (g) =>
+        /claude|gpt|3p/i.test(g.name) ||
+        g.buckets.some((b) => /claude|gpt|3p/i.test(b.id))
+    );
+    if (thirdPartyGroup) return thirdPartyGroup;
+  }
+
+  // Pass 3: fallback to first group
+  return groups[0];
+}
+
+function clampUsedPct(raw: number | undefined): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 0;
+  return Math.max(0, Math.min(100, Math.round(raw)));
+}
+
+export function orderGroupBuckets(buckets: AntigravityQuotaBucket[]): AntigravityQuotaBucket[] {
+  const rank = (b: AntigravityQuotaBucket): number => {
+    if (isWeeklyBucket(b)) return 0;
+    if (isFiveHourBucket(b)) return 1;
+    return 2;
+  };
+  return [...buckets].sort((a, b) => rank(a) - rank(b));
+}
+
+export function resolveModelUsage(params: {
+  agentId: string;
+  modelId: string;
+  providerModels: IntegrationsModelsResponse | null;
+  usage: AntigravityUsageResponse | null;
+}): ResolvedModelUsage {
+  const normalizedAgent = (params.agentId || 'agy').trim().toLowerCase();
+  const supported = normalizedAgent === 'agy';
+
+  if (!supported) {
+    return {
+      supported: false,
+      available: false,
+      activeGroup: null,
+      otherGroups: [],
+      weeklyBucket: null,
+      fiveHourBucket: null,
+      orderedBuckets: [],
+      primaryRingPct: 0,
+      secondaryRingPct: null,
+      summaryText: 'Live usage limits unavailable for this subscription — Click for details',
+      error: null
+    };
+  }
+
+  const usage = params.usage;
+  const groups = usage?.groups ?? [];
+  const available = Boolean(usage?.available && groups.length > 0);
+
+  if (!available) {
+    return {
+      supported: true,
+      available: false,
+      activeGroup: null,
+      otherGroups: [],
+      weeklyBucket: null,
+      fiveHourBucket: null,
+      orderedBuckets: [],
+      primaryRingPct: 0,
+      secondaryRingPct: null,
+      summaryText: 'Usage unavailable — Click for details',
+      error: usage?.error ?? null
+    };
+  }
+
+  const activeGroup = findUsageGroupForModel(params.modelId, params.providerModels, groups);
+  const otherGroups = groups.filter((g) => g !== activeGroup);
+  const orderedBuckets = activeGroup ? orderGroupBuckets(activeGroup.buckets) : [];
+  const weeklyBucket = orderedBuckets.find(isWeeklyBucket) ?? null;
+  const fiveHourBucket = orderedBuckets.find(isFiveHourBucket) ?? null;
+
+  const primaryBucket = weeklyBucket ?? orderedBuckets[0] ?? null;
+  const secondaryBucket =
+    fiveHourBucket && fiveHourBucket !== primaryBucket
+      ? fiveHourBucket
+      : orderedBuckets.find((b) => b !== primaryBucket) ?? null;
+
+  const primaryRingPct = clampUsedPct(primaryBucket?.used_pct);
+  const secondaryRingPct = secondaryBucket ? clampUsedPct(secondaryBucket.used_pct) : null;
+
+  const bucketParts = orderedBuckets.map(
+    (b) => `${formatBucketShortName(b)}: ${clampUsedPct(b.used_pct)}% used`
+  );
+  const groupLabel = activeGroup?.name || 'Usage';
+  const summaryText =
+    bucketParts.length > 0
+      ? `${groupLabel} · ${bucketParts.join(' · ')} — Click for breakdown`
+      : `${groupLabel} — Click for breakdown`;
+
+  return {
+    supported: true,
+    available: true,
+    activeGroup,
+    otherGroups,
+    weeklyBucket,
+    fiveHourBucket,
+    orderedBuckets,
+    primaryRingPct,
+    secondaryRingPct,
+    summaryText,
+    error: null
+  };
+}

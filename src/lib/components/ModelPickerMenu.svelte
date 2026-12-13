@@ -165,6 +165,9 @@
     e.stopPropagation();
     open = !open;
     if (open) {
+      window.dispatchEvent(
+        new CustomEvent('clankers:close-popovers', { detail: 'model-picker' })
+      );
       search = '';
       const activeIdx = families.findIndex((f) => f.key === activeFamily?.key);
       highlightedIndex = activeIdx >= 0 ? activeIdx : 0;
@@ -175,6 +178,16 @@
   function handleWindowClick() {
     if (open) open = false;
   }
+
+  $effect(() => {
+    const onClosePopovers = (e: Event) => {
+      if ((e as CustomEvent).detail !== 'model-picker' && open) {
+        open = false;
+      }
+    };
+    window.addEventListener('clankers:close-popovers', onClosePopovers);
+    return () => window.removeEventListener('clankers:close-popovers', onClosePopovers);
+  });
 
   function handleMenuKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
@@ -384,7 +397,7 @@
     font-weight: 500;
     cursor: pointer;
     transition: background 0.12s ease, border-color 0.12s ease;
-    max-width: 260px;
+    max-width: 300px;
     white-space: nowrap;
   }
 
@@ -410,6 +423,7 @@
   .mpm-effort {
     color: var(--text-secondary);
     font-weight: 400;
+    flex-shrink: 0;
   }
 
   .mpm-trigger :global(.mpm-caret) {
