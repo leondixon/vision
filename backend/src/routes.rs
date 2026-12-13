@@ -42,10 +42,16 @@ pub enum AuthContext {
     AgentSession(SessionTokenInfo),
 }
 
+pub struct ActiveStreamEntry {
+    pub stream_id: String,
+    pub cancel_tx: Option<oneshot::Sender<()>>,
+    pub snapshot: ActiveStreamSnapshot,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
-    pub active_streams: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    pub active_streams: Arc<Mutex<HashMap<String, ActiveStreamEntry>>>,
     pub agents: AgentRegistry,
     pub acp_manager: AcpSessionManager,
     pub events: EventHub,
@@ -81,6 +87,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/ws", get(ws::ws_handler))
+        .route("/api/streams", get(list_active_streams))
         // Agents
         .route("/api/agents", get(list_agents).post(create_agent))
         .route(
@@ -502,8 +509,10 @@ async fn update_chat(
 }
 
 async fn delete_chat(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if let Some(cancel) = state.active_streams.lock().await.remove(&id) {
-        let _ = cancel.send(());
+    if let Some(entry) = state.active_streams.lock().await.remove(&id) {
+        if let Some(cancel) = entry.cancel_tx {
+            let _ = cancel.send(());
+        }
     }
     let _ = state.acp_manager.evict_chat_sessions(&id).await;
     let _ = integrations::evict_acp_sessions_by_scope_prefix(&format!("chat:{id}")).await;
@@ -710,8 +719,10 @@ async fn list_messages(State(state): State<AppState>, Path(id): Path<String>) ->
 }
 
 async fn clear_chat_messages(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    if let Some(cancel) = state.active_streams.lock().await.remove(&id) {
-        let _ = cancel.send(());
+    if let Some(entry) = state.active_streams.lock().await.remove(&id) {
+        if let Some(cancel) = entry.cancel_tx {
+            let _ = cancel.send(());
+        }
     }
     let _ = state.acp_manager.evict_chat_sessions(&id).await;
     let _ = integrations::evict_acp_sessions_by_scope_prefix(&format!("chat:{id}")).await;
@@ -741,9 +752,20 @@ async fn delete_message(State(state): State<AppState>, Path(id): Path<String>) -
     }
 }
 
+async fn list_active_streams(State(state): State<AppState>) -> Response {
+    let map = state.active_streams.lock().await;
+    let snapshots: Vec<ActiveStreamSnapshot> = map
+        .values()
+        .map(|entry| entry.snapshot.clone())
+        .collect();
+    Json(snapshots).into_response()
+}
+
 async fn stop_chat_stream(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let stopped = if let Some(cancel) = state.active_streams.lock().await.remove(&id) {
-        let _ = cancel.send(());
+    let stopped = if let Some(entry) = state.active_streams.lock().await.remove(&id) {
+        if let Some(cancel) = entry.cancel_tx {
+            let _ = cancel.send(());
+        }
         true
     } else {
         false
@@ -819,13 +841,56 @@ fn spawn_sse_chat_stream(
             }
         }
 
+        let stream_id = Uuid::new_v4().to_string();
+        let started_at_ms = Utc::now().timestamp_millis();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        {
+            let initial_snapshot = ActiveStreamSnapshot {
+                chat_id: chat.id.clone(),
+                content: String::new(),
+                thoughts: Vec::new(),
+                tool_calls: Vec::new(),
+                plan: Vec::new(),
+                started_at_ms,
+            };
+            let mut map = state.active_streams.lock().await;
+            if let Some(prev) = map.insert(
+                chat.id.clone(),
+                ActiveStreamEntry {
+                    stream_id: stream_id.clone(),
+                    cancel_tx: Some(cancel_tx),
+                    snapshot: initial_snapshot.clone(),
+                },
+            ) {
+                if let Some(prev_cancel) = prev.cancel_tx {
+                    let _ = prev_cancel.send(());
+                }
+            }
+            state
+                .events
+                .publish(ServerEvent::ChatStreamSnapshot(initial_snapshot));
+        }
+
         let history = match state.db.list_messages(&chat.id) {
             Ok(h) => h,
             Err(e) => {
-                state.events.publish(ServerEvent::ChatError {
-                    chat_id: chat.id.clone(),
-                    error: e.clone(),
-                });
+                {
+                    let mut map = state.active_streams.lock().await;
+                    let superseded = match map.get(&chat.id) {
+                        Some(entry) if entry.stream_id == stream_id => {
+                            map.remove(&chat.id);
+                            false
+                        }
+                        Some(_) => true,
+                        None => false,
+                    };
+                    if !superseded {
+                        state.events.publish(ServerEvent::ChatError {
+                            chat_id: chat.id.clone(),
+                            error: e.clone(),
+                        });
+                    }
+                }
                 let _ = sse_tx
                     .send(Ok(Event::default()
                         .event("error")
@@ -851,14 +916,6 @@ fn spawn_sse_chat_stream(
         } else {
             String::new()
         };
-
-        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
-        {
-            let mut map = state.active_streams.lock().await;
-            if let Some(prev) = map.insert(chat.id.clone(), cancel_tx) {
-                let _ = prev.send(());
-            }
-        }
 
         let (acp_tx, mut acp_rx) = mpsc::channel::<AcpStreamEvent>(128);
         let workspace_override = chat
@@ -894,6 +951,18 @@ fn spawn_sse_chat_stream(
             match ev {
                 AcpStreamEvent::Delta(text) => {
                     accumulated.push_str(&text);
+                    {
+                        let mut map = state.active_streams.lock().await;
+                        if let Some(entry) = map.get_mut(&chat.id) {
+                            if entry.stream_id == stream_id {
+                                entry.snapshot.content.push_str(&text);
+                                state.events.publish(ServerEvent::ChatDelta {
+                                    chat_id: chat.id.clone(),
+                                    text: text.clone(),
+                                });
+                            }
+                        }
+                    }
                     let payload = json!({ "text": text }).to_string();
                     let _ = sse_tx
                         .send(Ok(Event::default().event("delta").data(payload)))
@@ -901,6 +970,18 @@ fn spawn_sse_chat_stream(
                 }
                 AcpStreamEvent::Thought(text) => {
                     thoughts.push(text.clone());
+                    {
+                        let mut map = state.active_streams.lock().await;
+                        if let Some(entry) = map.get_mut(&chat.id) {
+                            if entry.stream_id == stream_id {
+                                entry.snapshot.thoughts.push(text.clone());
+                                state.events.publish(ServerEvent::ChatThought {
+                                    chat_id: chat.id.clone(),
+                                    text: text.clone(),
+                                });
+                            }
+                        }
+                    }
                     let payload = json!({ "text": text }).to_string();
                     let _ = sse_tx
                         .send(Ok(Event::default().event("thought").data(payload)))
@@ -908,6 +989,18 @@ fn spawn_sse_chat_stream(
                 }
                 AcpStreamEvent::ToolCall(tc) => {
                     upsert_tool_call(&mut tool_calls, tc.clone());
+                    {
+                        let mut map = state.active_streams.lock().await;
+                        if let Some(entry) = map.get_mut(&chat.id) {
+                            if entry.stream_id == stream_id {
+                                upsert_tool_call(&mut entry.snapshot.tool_calls, tc.clone());
+                                state.events.publish(ServerEvent::ChatToolCall {
+                                    chat_id: chat.id.clone(),
+                                    tool_call: tc.clone(),
+                                });
+                            }
+                        }
+                    }
                     if let Ok(payload) = serde_json::to_string(&tc) {
                         let _ = sse_tx
                             .send(Ok(Event::default().event("tool_call").data(payload)))
@@ -916,6 +1009,18 @@ fn spawn_sse_chat_stream(
                 }
                 AcpStreamEvent::Plan(entries) => {
                     plan = entries.clone();
+                    {
+                        let mut map = state.active_streams.lock().await;
+                        if let Some(entry) = map.get_mut(&chat.id) {
+                            if entry.stream_id == stream_id {
+                                entry.snapshot.plan = entries.clone();
+                                state.events.publish(ServerEvent::ChatPlan {
+                                    chat_id: chat.id.clone(),
+                                    entries: entries.clone(),
+                                });
+                            }
+                        }
+                    }
                     let payload = json!({ "entries": entries }).to_string();
                     let _ = sse_tx
                         .send(Ok(Event::default().event("plan").data(payload)))
@@ -931,10 +1036,6 @@ fn spawn_sse_chat_stream(
             if stream_err.is_none() {
                 stream_err = Some(err);
             }
-        }
-
-        {
-            state.active_streams.lock().await.remove(&chat.id);
         }
 
         if let Some(err) = stream_err {
@@ -955,10 +1056,23 @@ fn spawn_sse_chat_stream(
                     vec![],
                 );
             }
-            state.events.publish(ServerEvent::ChatError {
-                chat_id: chat.id.clone(),
-                error: err.clone(),
-            });
+            {
+                let mut map = state.active_streams.lock().await;
+                let superseded = match map.get(&chat.id) {
+                    Some(entry) if entry.stream_id == stream_id => {
+                        map.remove(&chat.id);
+                        false
+                    }
+                    Some(_) => true,
+                    None => false,
+                };
+                if !superseded {
+                    state.events.publish(ServerEvent::ChatError {
+                        chat_id: chat.id.clone(),
+                        error: err.clone(),
+                    });
+                }
+            }
             let _ = sse_tx
                 .send(Ok(Event::default()
                     .event("error")
@@ -985,10 +1099,23 @@ fn spawn_sse_chat_stream(
                 vec![],
             ) {
                 Ok(saved) => {
-                    state.events.publish(ServerEvent::ChatDone {
-                        chat_id: chat.id.clone(),
-                        message: Some(saved.clone()),
-                    });
+                    {
+                        let mut map = state.active_streams.lock().await;
+                        let superseded = match map.get(&chat.id) {
+                            Some(entry) if entry.stream_id == stream_id => {
+                                map.remove(&chat.id);
+                                false
+                            }
+                            Some(_) => true,
+                            None => false,
+                        };
+                        if !superseded {
+                            state.events.publish(ServerEvent::ChatDone {
+                                chat_id: chat.id.clone(),
+                                message: Some(saved.clone()),
+                            });
+                        }
+                    }
                     if let Ok(data) = serde_json::to_string(&saved) {
                         let _ = sse_tx
                             .send(Ok(Event::default().event("done").data(data)))
@@ -996,10 +1123,23 @@ fn spawn_sse_chat_stream(
                     }
                 }
                 Err(e) => {
-                    state.events.publish(ServerEvent::ChatError {
-                        chat_id: chat.id.clone(),
-                        error: e.clone(),
-                    });
+                    {
+                        let mut map = state.active_streams.lock().await;
+                        let superseded = match map.get(&chat.id) {
+                            Some(entry) if entry.stream_id == stream_id => {
+                                map.remove(&chat.id);
+                                false
+                            }
+                            Some(_) => true,
+                            None => false,
+                        };
+                        if !superseded {
+                            state.events.publish(ServerEvent::ChatError {
+                                chat_id: chat.id.clone(),
+                                error: e.clone(),
+                            });
+                        }
+                    }
                     let _ = sse_tx
                         .send(Ok(Event::default()
                             .event("error")
@@ -1008,10 +1148,23 @@ fn spawn_sse_chat_stream(
                 }
             }
         } else {
-            state.events.publish(ServerEvent::ChatDone {
-                chat_id: chat.id.clone(),
-                message: None,
-            });
+            {
+                let mut map = state.active_streams.lock().await;
+                let superseded = match map.get(&chat.id) {
+                    Some(entry) if entry.stream_id == stream_id => {
+                        map.remove(&chat.id);
+                        false
+                    }
+                    Some(_) => true,
+                    None => false,
+                };
+                if !superseded {
+                    state.events.publish(ServerEvent::ChatDone {
+                        chat_id: chat.id.clone(),
+                        message: None,
+                    });
+                }
+            }
             let _ = sse_tx
                 .send(Ok(Event::default().event("done").data("null")))
                 .await;

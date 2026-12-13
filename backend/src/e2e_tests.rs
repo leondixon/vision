@@ -3,10 +3,11 @@ use crate::agent_registry::{self, AgentRegistry};
 use crate::build_app;
 use crate::db::Database;
 use crate::models::{
-    AppSettings, AttachedContextItem, ChatMessage, CreateChatReq, CreateProjectReq,
-    PermissionDecisionReq,
+    ActiveStreamSnapshot, AppSettings, AttachedContextItem, ChatMessage, CreateChatReq,
+    CreateProjectReq, PermissionDecisionReq,
 };
 use crate::routes::AppState;
+use crate::ws::ServerEvent;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -1354,6 +1355,167 @@ async fn test_acp_permission_mode_bypass_and_toggle_back_to_default() {
         .unwrap()
         .unwrap();
     assert!(sse2.contains("Permission decision: `selected:allow_once`"));
+
+    let _ = state.acp_manager.evict_chat_sessions(&chat.id).await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_active_stream_survives_sse_disconnect_and_resumes_from_snapshot() {
+    std::env::set_var("MOCK_ACP_FAST", "1");
+    let _ = clankers_cli_bin();
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let chat = state
+        .db
+        .create_chat(CreateChatReq {
+            title: Some("Resume Test".into()),
+            model: Some("mock-default".into()),
+            agent_id: Some("mock".into()),
+            project_id: None,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Start SSE stream (triggers interactive permission request in default mode)
+    let sse_base = base.clone();
+    let sse_cid = chat.id.clone();
+    let sse_client = client.clone();
+    let sse_handle = tokio::spawn(async move {
+        let resp = sse_client
+            .post(format!("{sse_base}/api/chats/{sse_cid}/messages/stream"))
+            .json(&json!({
+                "content": "Please run permission check so we can refresh mid-stream",
+                "agent_id": "mock"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = resp.text().await;
+    });
+
+    // Wait until the stream is actively running and paused on permission
+    let perm_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending: Vec<Value> = client
+                .get(format!("{base}/api/permissions"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(p) = pending.iter().find(|p| p["chat_id"] == chat.id) {
+                return p["id"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("expected permission request while stream is active");
+
+    // Simulate a browser refresh by aborting the SSE HTTP request mid-stream
+    sse_handle.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // GET /api/streams must STILL show the running session with accumulated state
+    let active: Vec<ActiveStreamSnapshot> = client
+        .get(format!("{base}/api/streams"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let snap = active
+        .iter()
+        .find(|s| s.chat_id == chat.id)
+        .expect("expected active stream snapshot to survive SSE disconnect");
+    assert!(snap.started_at_ms > 0);
+    assert!(
+        !snap.thoughts.is_empty() || !snap.tool_calls.is_empty() || !snap.plan.is_empty(),
+        "expected snapshot to include pre-refresh stream state"
+    );
+
+    // Simulate WS reconnect: linearized snapshot + subscribe under active_streams lock
+    let (mut rx, ws_snap) = {
+        let map = state.active_streams.lock().await;
+        let rx = state.events.subscribe();
+        let snap = map.get(&chat.id).map(|e| e.snapshot.clone()).unwrap();
+        (rx, snap)
+    };
+
+    // Approve the pending permission from the refreshed client
+    let approve_resp = client
+        .post(format!("{base}/api/permissions/{perm_id}/respond"))
+        .json(&json!({ "outcome": "selected", "option_id": "allow_once" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), 200);
+
+    // Collect remaining WS deltas until ChatDone
+    let mut combined_content = ws_snap.content.clone();
+    let done_msg = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await {
+                Ok(ServerEvent::ChatDelta { chat_id, text }) if chat_id == chat.id => {
+                    combined_content.push_str(&text);
+                }
+                Ok(ServerEvent::ChatDone { chat_id, message }) if chat_id == chat.id => {
+                    break message;
+                }
+                Ok(ServerEvent::ChatError { chat_id, error }) if chat_id == chat.id => {
+                    panic!("unexpected chat error after refresh: {error}");
+                }
+                Ok(_) => {}
+                Err(e) => panic!("event hub error: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("expected ChatDone on reconnected WS")
+    .expect("expected saved assistant message in ChatDone");
+
+    assert!(
+        done_msg
+            .content
+            .contains("Permission decision: `selected:allow_once`"),
+        "unexpected final content: {}",
+        done_msg.content
+    );
+    assert_eq!(
+        combined_content.trim_end(),
+        done_msg.content,
+        "snapshot + live WS deltas should exactly match persisted assistant message without duplicates or gaps"
+    );
+
+    // Once completed, GET /api/streams must be empty and DB must contain the message
+    let remaining: Vec<ActiveStreamSnapshot> = client
+        .get(format!("{base}/api/streams"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !remaining.iter().any(|s| s.chat_id == chat.id),
+        "expected stream to be removed from /api/streams after completion"
+    );
+
+    let msgs: Vec<ChatMessage> = client
+        .get(format!("{base}/api/chats/{}/messages", chat.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(msgs.iter().any(|m| m.id == done_msg.id));
 
     let _ = state.acp_manager.evict_chat_sessions(&chat.id).await;
     server_handle.abort();

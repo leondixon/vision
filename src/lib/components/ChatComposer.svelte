@@ -18,6 +18,7 @@
   import UsagePopover from './UsagePopover.svelte';
   import { api, resolveAttachmentUrl } from '../api';
   import { store } from '../stores/app.svelte';
+  import { clearComposerDraft, loadComposerDraft, saveComposerDraft } from '../uiState';
   import type { Attachment } from '../types';
 
   interface ComposerAttachment {
@@ -36,7 +37,8 @@
 
   let { placeholder = 'Reply...', autofocus = false }: Props = $props();
 
-  let draft = $state('');
+  let draftChatId = $state<string | null>(store.activeChatId);
+  let draft = $state(loadComposerDraft(store.activeChatId));
   let pendingItems = $state<ComposerAttachment[]>([]);
   let picking = $state(false);
   let submitting = $state(false);
@@ -86,10 +88,26 @@
     }
   });
 
+  $effect(() => {
+    const nextChatId = store.activeChatId;
+    if (nextChatId !== draftChatId) {
+      draftChatId = nextChatId;
+      draft = loadComposerDraft(nextChatId);
+    }
+    if (textareaEl) {
+      requestAnimationFrame(() => autoResize());
+    }
+  });
+
   function autoResize() {
     if (!textareaEl) return;
     textareaEl.style.height = 'auto';
     textareaEl.style.height = Math.min(textareaEl.scrollHeight, 220) + 'px';
+  }
+
+  function handleInput() {
+    saveComposerDraft(store.activeChatId, draft);
+    autoResize();
   }
 
   function nextAttachmentKey(): string {
@@ -269,6 +287,7 @@
 
   async function submit() {
     if (!canSend || submitting) return;
+    const submitChatId = store.activeChatId;
     const text = draft;
     const itemsSnapshot = [...pendingItems];
     const atts = [...readyAttachments];
@@ -279,6 +298,8 @@
         for (const item of itemsSnapshot) {
           if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
         }
+        clearComposerDraft(submitChatId);
+        draftChatId = store.activeChatId;
         draft = '';
         pendingItems = [];
         if (textareaEl) {
@@ -380,7 +401,7 @@
     rows={1}
     {placeholder}
     aria-label="Chat message"
-    oninput={autoResize}
+    oninput={handleInput}
     onkeydown={handleKeydown}
     onpaste={handlePaste}
   ></textarea>

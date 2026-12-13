@@ -1,4 +1,5 @@
 import type {
+  ActiveStreamSnapshot,
   AgentStatusView,
   AntigravityUsageResponse,
   AppSettings,
@@ -224,6 +225,7 @@ async function readSseStream(
 
 export const api = {
   // Chats
+  listActiveStreams: () => req<ActiveStreamSnapshot[]>('/api/streams'),
   listChats: () => req<Chat[]>('/api/chats'),
   createChat: (body: {
     title?: string;

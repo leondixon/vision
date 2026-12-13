@@ -324,6 +324,20 @@ pub struct RegenerateReq {
     pub model: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveStreamSnapshot {
+    pub chat_id: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub thoughts: Vec<String>,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCallRecord>,
+    #[serde(default)]
+    pub plan: Vec<PlanEntry>,
+    pub started_at_ms: i64,
+}
+
 // ============================================================================
 // Projects (Local Repo Folders)
 // ============================================================================

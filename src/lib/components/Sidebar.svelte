@@ -367,7 +367,7 @@
   }
 
   .sb-item:hover .sb-row-actions,
-  .sb-item:focus-within .sb-row-actions {
+  .sb-item:has(:focus-visible) .sb-row-actions {
     display: flex;
   }
 

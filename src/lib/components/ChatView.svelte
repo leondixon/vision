@@ -156,7 +156,9 @@
       </div>
     {/if}
 
-    {#if !chat}
+    {#if !chat && store.restoringChat}
+      <div class="restoring-shell" role="status" aria-live="polite" aria-label="Loading chat"></div>
+    {:else if !chat}
       <div class="empty-top-bar">
         <button
           type="button"
@@ -502,6 +504,11 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+
+  .restoring-shell {
+    flex: 1;
+    min-height: 0;
   }
 
   .empty-top-bar {

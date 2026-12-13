@@ -1,0 +1,198 @@
+import {
+  ACTIVE_CHAT_STORAGE_KEY,
+  loadActiveChatId,
+  saveActiveChatId
+} from './chatStreams';
+
+export const UI_STATE_STORAGE_KEY = 'clankers.uiState';
+export const COMPOSER_DRAFTS_STORAGE_KEY = 'clankers.composerDrafts';
+export const NEW_CHAT_DRAFT_KEY = '__new__';
+
+const MAX_STORED_DRAFTS = 50;
+
+export type ContextDrawerTab = 'linear' | 'slack' | 'diff';
+export type SettingsTab = 'general' | 'agents' | 'providers' | 'integrations';
+
+export interface PersistedUiState {
+  activeChatId: string | null;
+  contextDrawerOpen: boolean;
+  contextDrawerTab: ContextDrawerTab;
+  settingsOpen: boolean;
+  settingsTab: SettingsTab;
+}
+
+export const DEFAULT_UI_STATE: PersistedUiState = {
+  activeChatId: null,
+  contextDrawerOpen: false,
+  contextDrawerTab: 'linear',
+  settingsOpen: false,
+  settingsTab: 'general'
+};
+
+function isContextDrawerTab(value: unknown): value is ContextDrawerTab {
+  return value === 'linear' || value === 'slack' || value === 'diff';
+}
+
+function isSettingsTab(value: unknown): value is SettingsTab {
+  return (
+    value === 'general' ||
+    value === 'agents' ||
+    value === 'providers' ||
+    value === 'integrations'
+  );
+}
+
+function normalizeChatId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function getInitialThreadIdFromLocation(): string | null {
+  try {
+    if (typeof window === 'undefined' || !window.location?.search) return null;
+    const raw = new URLSearchParams(window.location.search).get('threadId');
+    return normalizeChatId(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function loadUiState(
+  storageKey = UI_STATE_STORAGE_KEY,
+  legacyActiveChatKey = ACTIVE_CHAT_STORAGE_KEY
+): PersistedUiState {
+  const legacyActiveChatId = loadActiveChatId(legacyActiveChatKey);
+  try {
+    if (typeof localStorage === 'undefined') {
+      return { ...DEFAULT_UI_STATE, activeChatId: legacyActiveChatId };
+    }
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) {
+      return { ...DEFAULT_UI_STATE, activeChatId: legacyActiveChatId };
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') {
+      return { ...DEFAULT_UI_STATE, activeChatId: legacyActiveChatId };
+    }
+
+    const activeChatId =
+      'activeChatId' in parsed
+        ? normalizeChatId((parsed as Record<string, unknown>).activeChatId)
+        : legacyActiveChatId;
+
+    return {
+      activeChatId,
+      contextDrawerOpen: Boolean((parsed as Record<string, unknown>).contextDrawerOpen),
+      contextDrawerTab: isContextDrawerTab((parsed as Record<string, unknown>).contextDrawerTab)
+        ? ((parsed as Record<string, unknown>).contextDrawerTab as ContextDrawerTab)
+        : DEFAULT_UI_STATE.contextDrawerTab,
+      settingsOpen: Boolean((parsed as Record<string, unknown>).settingsOpen),
+      settingsTab: isSettingsTab((parsed as Record<string, unknown>).settingsTab)
+        ? ((parsed as Record<string, unknown>).settingsTab as SettingsTab)
+        : DEFAULT_UI_STATE.settingsTab
+    };
+  } catch {
+    return { ...DEFAULT_UI_STATE, activeChatId: legacyActiveChatId };
+  }
+}
+
+export function saveUiState(
+  state: PersistedUiState,
+  storageKey = UI_STATE_STORAGE_KEY,
+  legacyActiveChatKey = ACTIVE_CHAT_STORAGE_KEY
+): void {
+  const normalized: PersistedUiState = {
+    activeChatId: normalizeChatId(state.activeChatId),
+    contextDrawerOpen: Boolean(state.contextDrawerOpen),
+    contextDrawerTab: isContextDrawerTab(state.contextDrawerTab)
+      ? state.contextDrawerTab
+      : DEFAULT_UI_STATE.contextDrawerTab,
+    settingsOpen: Boolean(state.settingsOpen),
+    settingsTab: isSettingsTab(state.settingsTab)
+      ? state.settingsTab
+      : DEFAULT_UI_STATE.settingsTab
+  };
+  saveActiveChatId(normalized.activeChatId, legacyActiveChatKey);
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(storageKey, JSON.stringify(normalized));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getComposerDraftKey(chatId: string | null | undefined): string {
+  return normalizeChatId(chatId) ?? NEW_CHAT_DRAFT_KEY;
+}
+
+function loadDraftMap(storageKey: string): Record<string, string> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const result: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'string' && value.length > 0) {
+        result[key] = value;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function saveDraftMap(map: Record<string, string>, storageKey: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const entries = Object.entries(map);
+    if (entries.length === 0) {
+      localStorage.removeItem(storageKey);
+      return;
+    }
+    const trimmed =
+      entries.length > MAX_STORED_DRAFTS
+        ? Object.fromEntries(entries.slice(entries.length - MAX_STORED_DRAFTS))
+        : map;
+    localStorage.setItem(storageKey, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadComposerDraft(
+  chatId: string | null | undefined,
+  storageKey = COMPOSER_DRAFTS_STORAGE_KEY
+): string {
+  const key = getComposerDraftKey(chatId);
+  const map = loadDraftMap(storageKey);
+  return map[key] ?? '';
+}
+
+export function saveComposerDraft(
+  chatId: string | null | undefined,
+  draft: string,
+  storageKey = COMPOSER_DRAFTS_STORAGE_KEY
+): void {
+  const key = getComposerDraftKey(chatId);
+  const map = loadDraftMap(storageKey);
+  if (draft.length === 0) {
+    if (!(key in map)) return;
+    delete map[key];
+  } else {
+    // Re-insert so the most recently edited drafts stay at the end when trimming.
+    delete map[key];
+    map[key] = draft;
+  }
+  saveDraftMap(map, storageKey);
+}
+
+export function clearComposerDraft(
+  chatId: string | null | undefined,
+  storageKey = COMPOSER_DRAFTS_STORAGE_KEY
+): void {
+  saveComposerDraft(chatId, '', storageKey);
+}

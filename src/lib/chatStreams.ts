@@ -1,4 +1,6 @@
-import type { ChatMessage, PlanEntry, ToolCallRecord } from './types';
+import type { ActiveStreamSnapshot, ChatMessage, PlanEntry, ToolCallRecord } from './types';
+
+export const ACTIVE_CHAT_STORAGE_KEY = 'clankers.activeChatId';
 
 export type StreamSource = 'sse' | 'ws';
 
@@ -531,6 +533,67 @@ export function deriveLiveStatusLabel(
   }
 
   return stream.content.trim() ? 'Responding' : 'Thinking';
+}
+
+export function hydrateChatStreamSnapshot(
+  streams: ChatStreamMap,
+  snapshot: ActiveStreamSnapshot,
+  now = Date.now()
+): ChatStreamMap {
+  const startedAt =
+    typeof snapshot.started_at_ms === 'number' &&
+    Number.isFinite(snapshot.started_at_ms) &&
+    snapshot.started_at_ms > 0
+      ? snapshot.started_at_ms
+      : now;
+  return {
+    ...streams,
+    [snapshot.chat_id]: {
+      chatId: snapshot.chat_id,
+      content: snapshot.content ?? '',
+      thoughts: Array.isArray(snapshot.thoughts) ? [...snapshot.thoughts] : [],
+      toolCalls: Array.isArray(snapshot.tool_calls) ? [...snapshot.tool_calls] : [],
+      plan: Array.isArray(snapshot.plan) ? [...snapshot.plan] : [],
+      source: 'ws',
+      startedAt
+    }
+  };
+}
+
+export function loadActiveChatId(storageKey = ACTIVE_CHAT_STORAGE_KEY): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const saved = localStorage.getItem(storageKey);
+    if (!saved) return null;
+    const trimmed = saved.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveActiveChatId(
+  chatId: string | null,
+  storageKey = ACTIVE_CHAT_STORAGE_KEY
+): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (chatId && chatId.trim().length > 0) {
+      localStorage.setItem(storageKey, chatId.trim());
+    } else {
+      localStorage.removeItem(storageKey);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function resolveRestoredActiveChatId(
+  savedChatId: string | null,
+  chats: Array<{ id: string }>
+): string | null {
+  if (!savedChatId) return null;
+  return chats.some((c) => c.id === savedChatId) ? savedChatId : null;
 }
 
 export function mergeLoadedMessages(

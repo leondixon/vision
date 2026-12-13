@@ -553,10 +553,6 @@ impl AcpSessionManager {
                         "agent_message_chunk" => {
                             if let Some(text) = extract_content_text(update) {
                                 if !text.is_empty() {
-                                    self.events.publish(ServerEvent::ChatDelta {
-                                        chat_id: req.chat_id.clone(),
-                                        text: text.clone(),
-                                    });
                                     let _ = tx.send(AcpStreamEvent::Delta(text)).await;
                                 }
                             }
@@ -564,27 +560,15 @@ impl AcpSessionManager {
                         "agent_thought_chunk" => {
                             if let Some(text) = extract_content_text(update) {
                                 if !text.is_empty() {
-                                    self.events.publish(ServerEvent::ChatThought {
-                                        chat_id: req.chat_id.clone(),
-                                        text: text.clone(),
-                                    });
                                     let _ = tx.send(AcpStreamEvent::Thought(text)).await;
                                 }
                             }
                         }
                         "plan" | "plan_update" => {
                             let entries = parse_plan_entries(update);
-                            self.events.publish(ServerEvent::ChatPlan {
-                                chat_id: req.chat_id.clone(),
-                                entries: entries.clone(),
-                            });
                             let _ = tx.send(AcpStreamEvent::Plan(entries)).await;
                         }
                         "plan_removed" => {
-                            self.events.publish(ServerEvent::ChatPlan {
-                                chat_id: req.chat_id.clone(),
-                                entries: Vec::new(),
-                            });
                             let _ = tx.send(AcpStreamEvent::Plan(Vec::new())).await;
                         }
                         "tool_call" | "tool_call_update" => {
@@ -595,16 +579,8 @@ impl AcpSessionManager {
                                     "edit" | "write" | "delete" | "execute" | "bash" | "shell" | ""
                                 );
                             if let Some(entries) = extract_plan_entries_from_tool_call(update) {
-                                self.events.publish(ServerEvent::ChatPlan {
-                                    chat_id: req.chat_id.clone(),
-                                    entries: entries.clone(),
-                                });
                                 let _ = tx.send(AcpStreamEvent::Plan(entries)).await;
                             }
-                            self.events.publish(ServerEvent::ChatToolCall {
-                                chat_id: req.chat_id.clone(),
-                                tool_call: tc.clone(),
-                            });
                             let _ = tx.send(AcpStreamEvent::ToolCall(tc)).await;
 
                             if is_mutating_complete {
@@ -1136,18 +1112,12 @@ impl AcpSessionManager {
         };
 
         let (raw_tx, mut raw_rx) = mpsc::channel::<Result<String, String>>(64);
-        let events = self.events.clone();
-        let chat_id = req.chat_id.clone();
         let tx_forward = tx.clone();
 
         let forward_handle = tokio::spawn(async move {
             while let Some(chunk) = raw_rx.recv().await {
                 match chunk {
                     Ok(text) => {
-                        events.publish(ServerEvent::ChatDelta {
-                            chat_id: chat_id.clone(),
-                            text: text.clone(),
-                        });
                         let _ = tx_forward.send(AcpStreamEvent::Delta(text)).await;
                     }
                     Err(e) => {

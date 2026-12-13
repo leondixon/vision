@@ -8,7 +8,11 @@ import {
   extractStatusHeadline,
   formatElapsedDuration,
   getLatestToolCall,
+  hydrateChatStreamSnapshot,
+  loadActiveChatId,
   mergeLoadedMessages,
+  resolveRestoredActiveChatId,
+  saveActiveChatId,
   setChatStreamPlan,
   startChatStream,
   summarizeToolCall,
@@ -300,5 +304,89 @@ describe('chatStreams per-chat state helpers', () => {
   test('records startedAt timestamp when stream begins', () => {
     const streams = startChatStream({}, 'chat-1', 'sse', 123456);
     expect(streams['chat-1']?.startedAt).toBe(123456);
+  });
+
+  test('hydrateChatStreamSnapshot restores an in-progress session and continues with live WS deltas', () => {
+    let streams: ChatStreamMap = {};
+    streams = hydrateChatStreamSnapshot(streams, {
+      chat_id: 'chat-1',
+      content: 'Partial answer ',
+      thoughts: ['Checking files'],
+      tool_calls: [
+        {
+          id: 'tc-1',
+          title: 'Read src/app.ts',
+          kind: 'read',
+          status: 'in_progress'
+        }
+      ],
+      plan: [{ content: 'Inspect code', status: 'in_progress' }],
+      started_at_ms: 1700000000000
+    });
+
+    expect(streams['chat-1']).toEqual({
+      chatId: 'chat-1',
+      content: 'Partial answer ',
+      thoughts: ['Checking files'],
+      toolCalls: [
+        {
+          id: 'tc-1',
+          title: 'Read src/app.ts',
+          kind: 'read',
+          status: 'in_progress'
+        }
+      ],
+      plan: [{ content: 'Inspect code', status: 'in_progress' }],
+      source: 'ws',
+      startedAt: 1700000000000
+    });
+
+    streams = appendChatStreamDelta(streams, 'chat-1', 'continued.', 'ws');
+    streams = upsertChatStreamToolCall(
+      streams,
+      'chat-1',
+      { id: 'tc-1', title: '', kind: '', status: 'completed', output: 'ok' },
+      'ws'
+    );
+
+    expect(streams['chat-1']?.content).toBe('Partial answer continued.');
+    expect(streams['chat-1']?.toolCalls[0]?.status).toBe('completed');
+    expect(streams['chat-1']?.startedAt).toBe(1700000000000);
+  });
+
+  test('persists and restores activeChatId only when the chat still exists', () => {
+    const storage = new Map<string, string>();
+    const prevStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storage.set(k, v);
+        },
+        removeItem: (k: string) => {
+          storage.delete(k);
+        }
+      }
+    });
+    const key = 'test.activeChatId';
+    try {
+      expect(loadActiveChatId(key)).toBeNull();
+
+      saveActiveChatId('chat-42', key);
+      expect(loadActiveChatId(key)).toBe('chat-42');
+      expect(resolveRestoredActiveChatId(loadActiveChatId(key), [{ id: 'chat-42' }])).toBe(
+        'chat-42'
+      );
+      expect(resolveRestoredActiveChatId(loadActiveChatId(key), [{ id: 'other' }])).toBeNull();
+
+      saveActiveChatId(null, key);
+      expect(loadActiveChatId(key)).toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: prevStorage
+      });
+    }
   });
 });

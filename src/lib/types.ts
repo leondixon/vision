@@ -389,9 +389,19 @@ export interface SlackHistoryResponse {
   messages: SlackMessage[];
 }
 
+export interface ActiveStreamSnapshot {
+  chat_id: string;
+  content: string;
+  thoughts: string[];
+  tool_calls: ToolCallRecord[];
+  plan: PlanEntry[];
+  started_at_ms: number;
+}
+
 export type ServerWsEvent =
   | { type: 'chat:user_message'; payload: ChatMessage }
   | { type: 'chat:updated'; payload: Chat }
+  | { type: 'chat:stream_snapshot'; payload: ActiveStreamSnapshot }
   | { type: 'chat:delta'; payload: { chat_id: string; text: string } }
   | { type: 'chat:thought'; payload: { chat_id: string; text: string } }
   | { type: 'chat:tool_call'; payload: { chat_id: string; tool_call: ToolCallRecord } }

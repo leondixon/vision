@@ -1,6 +1,7 @@
 use crate::models::{
-    ApprovalDecisionReq, ApprovalRequestRecord, BrowserScreenshot, Chat, ChatMessage,
-    GitDiffResponse, PermissionDecisionReq, PermissionRequestEvent, PlanEntry, ToolCallRecord,
+    ActiveStreamSnapshot, ApprovalDecisionReq, ApprovalRequestRecord, BrowserScreenshot, Chat,
+    ChatMessage, GitDiffResponse, PermissionDecisionReq, PermissionRequestEvent, PlanEntry,
+    ToolCallRecord,
 };
 use crate::routes::AppState;
 use axum::{
@@ -22,6 +23,8 @@ pub enum ServerEvent {
     ChatUserMessage(ChatMessage),
     #[serde(rename = "chat:updated")]
     ChatUpdated(Chat),
+    #[serde(rename = "chat:stream_snapshot")]
+    ChatStreamSnapshot(ActiveStreamSnapshot),
     #[serde(rename = "chat:delta")]
     ChatDelta { chat_id: String, text: String },
     #[serde(rename = "chat:thought")]
@@ -110,9 +113,27 @@ pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> 
 
 async fn handle_socket(socket: WebSocket, state: AppState) {
     let (mut sender, mut receiver) = socket.split();
-    let mut rx = state.events.subscribe();
 
-    // Send initial pending permissions & approvals snapshot on connect
+    // Linearize snapshot + broadcast subscription under active_streams lock so reconnecting
+    // clients never miss or duplicate events between the snapshot and live stream.
+    let (mut rx, active_snapshots) = {
+        let map = state.active_streams.lock().await;
+        let rx = state.events.subscribe();
+        let snapshots: Vec<ActiveStreamSnapshot> = map
+            .values()
+            .map(|entry| entry.snapshot.clone())
+            .collect();
+        (rx, snapshots)
+    };
+
+    // Send initial active streams, pending permissions & approvals snapshots on connect
+    for snap in active_snapshots {
+        if let Ok(txt) = serde_json::to_string(&ServerEvent::ChatStreamSnapshot(snap)) {
+            if sender.send(Message::Text(txt.into())).await.is_err() {
+                return;
+            }
+        }
+    }
     let pending_perms = state.acp_manager.list_pending_permissions().await;
     for perm in pending_perms {
         if let Ok(txt) = serde_json::to_string(&ServerEvent::PermissionRequested(perm)) {

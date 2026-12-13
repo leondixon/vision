@@ -14,7 +14,10 @@ import {
   deriveLiveStatusLabel,
   endChatStream,
   getLatestToolCall,
+  hydrateChatStreamSnapshot,
+  loadActiveChatId,
   mergeLoadedMessages,
+  resolveRestoredActiveChatId,
   setChatStreamPlan,
   startChatStream,
   upsertChatStreamToolCall,
@@ -43,6 +46,14 @@ import {
   SIDEBAR_MIN_WIDTH,
   SIDEBAR_STORAGE_KEY
 } from '../panelResize';
+import {
+  clearComposerDraft,
+  getInitialThreadIdFromLocation,
+  loadUiState,
+  saveUiState,
+  type ContextDrawerTab,
+  type SettingsTab
+} from '../uiState';
 import { wsClient } from '../ws';
 import type {
   AgentStatusView,
@@ -92,12 +103,16 @@ const DEFAULT_SETTINGS: AppSettings = {
 };
 
 class AppStore {
+  private static initialUiState = loadUiState();
+
   ready = $state(false);
   initError = $state<string | null>(null);
   wsConnected = $state(false);
 
   chats = $state<Chat[]>([]);
-  activeChatId = $state<string | null>(null);
+  activeChatId = $state<string | null>(
+    getInitialThreadIdFromLocation() ?? AppStore.initialUiState.activeChatId
+  );
   messages = $state<ChatMessage[]>([]);
   projects = $state<Project[]>([]);
   settings = $state<AppSettings>({ ...DEFAULT_SETTINGS });
@@ -159,15 +174,15 @@ class AppStore {
 
   // Modals & UI state
   searchOpen = $state(false);
-  settingsOpen = $state(false);
-  settingsTab = $state<'general' | 'agents' | 'providers' | 'integrations'>('general');
+  settingsOpen = $state(AppStore.initialUiState.settingsOpen);
+  settingsTab = $state<SettingsTab>(AppStore.initialUiState.settingsTab);
   externalConfigVersion = $state(0);
   projectModalOpen = $state(false);
   editingProject = $state<Project | null>(null);
   lightboxAttachment = $state<Attachment | null>(null);
   toastText = $state<string | null>(null);
-  contextDrawerOpen = $state(false);
-  contextDrawerTab = $state<'linear' | 'slack' | 'diff'>('linear');
+  contextDrawerOpen = $state(AppStore.initialUiState.contextDrawerOpen);
+  contextDrawerTab = $state<ContextDrawerTab>(AppStore.initialUiState.contextDrawerTab);
   handoffModalOpen = $state(false);
   sidebarWidth = $state<number>(
     loadPanelWidth(SIDEBAR_STORAGE_KEY, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
@@ -181,10 +196,25 @@ class AppStore {
   private sseStreamingChatIds = new Set<string>();
   private initPromise: Promise<void> | null = null;
   private wsListenersBound = false;
+  private hasConnectedWsOnce = false;
 
   get activeChat(): Chat | null {
     if (!this.activeChatId) return null;
     return this.chats.find((c) => c.id === this.activeChatId) ?? null;
+  }
+
+  get restoringChat(): boolean {
+    return !this.ready && this.activeChatId !== null;
+  }
+
+  persistUiState() {
+    saveUiState({
+      activeChatId: this.activeChatId,
+      contextDrawerOpen: this.contextDrawerOpen,
+      contextDrawerTab: this.contextDrawerTab,
+      settingsOpen: this.settingsOpen,
+      settingsTab: this.settingsTab
+    });
   }
 
   get activeAgentId(): string {
@@ -328,11 +358,33 @@ class AppStore {
       this.wsConnected = connected;
       if (!connected) {
         this.activeStreams = clearStreamsBySource(this.activeStreams, 'ws');
+      } else {
+        if (this.hasConnectedWsOnce) {
+          void this.refreshPermissions();
+          void this.refreshApprovals();
+          const chatId = this.activeChatId;
+          if (chatId && !this.sseStreamingChatIds.has(chatId)) {
+            void this.refreshActiveChatMessages(chatId);
+          }
+        }
+        this.hasConnectedWsOnce = true;
       }
     });
     wsClient.onEvent((event) => {
       this.handleWsEvent(event);
     });
+  }
+
+  private async refreshActiveChatMessages(chatId: string) {
+    try {
+      const msgs = await api.listMessages(chatId);
+      if (this.activeChatId === chatId) {
+        this.messages = mergeLoadedMessages(msgs, this.messages, chatId);
+        void this.refreshActiveDiff();
+      }
+    } catch {
+      // ignore reconnect refresh error
+    }
   }
 
   private handleWsEvent(event: ServerWsEvent) {
@@ -349,6 +401,12 @@ class AppStore {
         this.upsertChat(event.payload);
         break;
       }
+      case 'chat:stream_snapshot': {
+        const snapshot = event.payload;
+        if (this.sseStreamingChatIds.has(snapshot.chat_id)) return;
+        this.activeStreams = hydrateChatStreamSnapshot(this.activeStreams, snapshot);
+        break;
+      }
       case 'chat:delta': {
         const { chat_id, text } = event.payload;
         // Dedupe with active SSE stream for this chat
@@ -359,12 +417,7 @@ class AppStore {
       case 'chat:thought': {
         const { chat_id, text } = event.payload;
         if (!text || this.sseStreamingChatIds.has(chat_id)) return;
-        this.activeStreams = appendChatStreamThought(
-          this.activeStreams,
-          chat_id,
-          text,
-          this.activeChatId === chat_id ? 'ws' : undefined
-        );
+        this.activeStreams = appendChatStreamThought(this.activeStreams, chat_id, text, 'ws');
         break;
       }
       case 'chat:tool_call': {
@@ -374,19 +427,14 @@ class AppStore {
           this.activeStreams,
           chat_id,
           tool_call,
-          this.activeChatId === chat_id ? 'ws' : undefined
+          'ws'
         );
         break;
       }
       case 'chat:plan': {
         const { chat_id, entries } = event.payload;
         if (this.sseStreamingChatIds.has(chat_id)) return;
-        this.activeStreams = setChatStreamPlan(
-          this.activeStreams,
-          chat_id,
-          entries,
-          this.activeChatId === chat_id ? 'ws' : undefined
-        );
+        this.activeStreams = setChatStreamPlan(this.activeStreams, chat_id, entries, 'ws');
         break;
       }
       case 'chat:diff': {
@@ -405,6 +453,9 @@ class AppStore {
           }
         }
         this.activeStreams = endChatStream(this.activeStreams, chat_id);
+        if (this.activeChatId === chat_id) {
+          void this.refreshActiveDiff();
+        }
         if (message) {
           const existing = this.chats.find((c) => c.id === chat_id);
           if (existing) {
@@ -425,6 +476,9 @@ class AppStore {
         const { chat_id, error } = event.payload;
         if (this.sseStreamingChatIds.has(chat_id)) return;
         this.activeStreams = endChatStream(this.activeStreams, chat_id);
+        if (this.activeChatId === chat_id) {
+          void this.refreshActiveDiff();
+        }
         if (error) {
           this.showToast(error, 5000);
         }
@@ -481,14 +535,30 @@ class AppStore {
         this.bindWsListeners();
         wsClient.connect();
 
-        const [chats, projects, settings] = await Promise.all([
-          api.listChats(),
-          api.listProjects(),
-          api.getSettings()
-        ]);
+        const targetChatId = this.activeChatId ?? loadActiveChatId();
+        const [chats, projects, settings, activeSnapshots, restoredMessages, restoredScreenshots] =
+          await Promise.all([
+            api.listChats(),
+            api.listProjects(),
+            api.getSettings(),
+            api.listActiveStreams().catch(() => []),
+            targetChatId ? api.listMessages(targetChatId).catch(() => null) : Promise.resolve(null),
+            targetChatId
+              ? api.listBrowserScreenshots(targetChatId).catch(() => [] as BrowserScreenshot[])
+              : Promise.resolve([] as BrowserScreenshot[])
+          ]);
         this.chats = chats;
         this.projects = projects;
         this.settings = { ...DEFAULT_SETTINGS, ...settings };
+        if (!this.wsConnected && activeSnapshots.length > 0) {
+          let nextStreams = this.activeStreams;
+          for (const snapshot of activeSnapshots) {
+            if (!this.sseStreamingChatIds.has(snapshot.chat_id) && !nextStreams[snapshot.chat_id]) {
+              nextStreams = hydrateChatStreamSnapshot(nextStreams, snapshot);
+            }
+          }
+          this.activeStreams = nextStreams;
+        }
         const initialDefaults = resolveInitialChatDefaults({
           savedDefaults: loadLastChatDefaults(),
           chats,
@@ -499,6 +569,25 @@ class AppStore {
         this.applyPendingDefaults(initialDefaults);
         if (initialDefaults.projectId) {
           void this.refreshProjectBranches(initialDefaults.projectId);
+        }
+        if (this.activeChatId === targetChatId) {
+          const restoredChatId = resolveRestoredActiveChatId(targetChatId, chats);
+          if (restoredChatId) {
+            this.activeChatId = restoredChatId;
+            if (restoredMessages !== null) {
+              this.messages = mergeLoadedMessages(restoredMessages, this.messages, restoredChatId);
+              this.screenshots = restoredScreenshots;
+              void this.refreshActiveDiff();
+            } else {
+              void this.selectChat(restoredChatId);
+            }
+            this.persistUiState();
+          } else if (targetChatId) {
+            this.activeChatId = null;
+            this.messages = [];
+            this.screenshots = [];
+            this.persistUiState();
+          }
         }
         this.ready = true;
 
@@ -579,6 +668,7 @@ class AppStore {
       fallbackModel: this.settings.antigravity_model || 'neon'
     });
     this.activeChatId = null;
+    this.persistUiState();
     this.messages = [];
     this.activeGitDiff = null;
     this.applyPendingDefaults(next);
@@ -685,6 +775,7 @@ class AppStore {
     if (this.activeChatId === chatId && this.messages.length > 0) return;
     const switchingChat = this.activeChatId !== chatId;
     this.activeChatId = chatId;
+    this.persistUiState();
     if (switchingChat) {
       this.messages = [];
     }
@@ -856,6 +947,7 @@ class AppStore {
       const deletedGitDiffBranch =
         this.activeChatId === chatId ? (this.activeGitDiff?.branch ?? null) : null;
       await api.deleteChat(chatId);
+      clearComposerDraft(chatId);
       this.chats = this.chats.filter((c) => c.id !== chatId);
       if (this.activeChatId === chatId) {
         if (deletedChat) {
@@ -870,6 +962,7 @@ class AppStore {
           this.applyPendingDefaults(inherited);
         }
         this.activeChatId = null;
+        this.persistUiState();
         this.messages = [];
         this.activeGitDiff = null;
         this.persistLastChatDefaults();
@@ -974,6 +1067,7 @@ class AppStore {
         this.upsertChat(created);
         if (this.activeChatId === null) {
           this.activeChatId = created.id;
+          this.persistUiState();
           this.messages = [];
         }
         chatId = created.id;
@@ -1337,17 +1431,19 @@ class AppStore {
     }
   }
 
-  openContextDrawer(tab?: 'linear' | 'slack' | 'diff') {
+  openContextDrawer(tab?: ContextDrawerTab) {
     if (tab) this.contextDrawerTab = tab;
     this.contextDrawerOpen = true;
+    this.persistUiState();
     if (this.contextDrawerTab === 'diff') {
       void this.refreshActiveDiff();
     }
   }
 
-  toggleContextDrawer(tab?: 'linear' | 'slack' | 'diff') {
+  toggleContextDrawer(tab?: ContextDrawerTab) {
     if (tab && this.contextDrawerOpen && this.contextDrawerTab !== tab) {
       this.contextDrawerTab = tab;
+      this.persistUiState();
       if (tab === 'diff') void this.refreshActiveDiff();
       return;
     }
@@ -1356,6 +1452,7 @@ class AppStore {
       if (tab) this.contextDrawerTab = tab;
       if (this.contextDrawerTab === 'diff') void this.refreshActiveDiff();
     }
+    this.persistUiState();
   }
 
   // Projects
@@ -1415,11 +1512,12 @@ class AppStore {
     this.showToast('Repo removed');
   }
 
-  openSettings(tab?: 'general' | 'agents' | 'providers' | 'integrations') {
+  openSettings(tab?: SettingsTab) {
     if (tab) {
       this.settingsTab = tab;
     }
     this.settingsOpen = true;
+    this.persistUiState();
   }
 
   // Settings & Integrations

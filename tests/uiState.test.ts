@@ -1,0 +1,133 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import {
+  clearComposerDraft,
+  COMPOSER_DRAFTS_STORAGE_KEY,
+  DEFAULT_UI_STATE,
+  loadComposerDraft,
+  loadUiState,
+  saveComposerDraft,
+  saveUiState,
+  UI_STATE_STORAGE_KEY
+} from '../src/lib/uiState';
+import { ACTIVE_CHAT_STORAGE_KEY, saveActiveChatId } from '../src/lib/chatStreams';
+
+class MemoryStorage {
+  private map = new Map<string, string>();
+  getItem(key: string): string | null {
+    return this.map.has(key) ? this.map.get(key)! : null;
+  }
+  setItem(key: string, value: string): void {
+    this.map.set(key, String(value));
+  }
+  removeItem(key: string): void {
+    this.map.delete(key);
+  }
+  clear(): void {
+    this.map.clear();
+  }
+}
+
+const originalLocalStorage = globalThis.localStorage;
+
+beforeEach(() => {
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: new MemoryStorage()
+  });
+});
+
+afterEach(() => {
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: originalLocalStorage
+  });
+});
+
+describe('uiState persistence helpers', () => {
+  test('saves and restores full UI state and keeps legacy activeChatId in sync', () => {
+    saveUiState({
+      activeChatId: 'chat-42',
+      contextDrawerOpen: true,
+      contextDrawerTab: 'diff',
+      settingsOpen: true,
+      settingsTab: 'providers'
+    });
+
+    expect(loadUiState()).toEqual({
+      activeChatId: 'chat-42',
+      contextDrawerOpen: true,
+      contextDrawerTab: 'diff',
+      settingsOpen: true,
+      settingsTab: 'providers'
+    });
+    expect(localStorage.getItem(ACTIVE_CHAT_STORAGE_KEY)).toBe('chat-42');
+
+    // Explicitly returning to new chat clears activeChatId in both keys
+    saveUiState({
+      activeChatId: null,
+      contextDrawerOpen: false,
+      contextDrawerTab: 'slack',
+      settingsOpen: false,
+      settingsTab: 'agents'
+    });
+
+    expect(loadUiState()).toEqual({
+      activeChatId: null,
+      contextDrawerOpen: false,
+      contextDrawerTab: 'slack',
+      settingsOpen: false,
+      settingsTab: 'agents'
+    });
+    expect(localStorage.getItem(ACTIVE_CHAT_STORAGE_KEY)).toBeNull();
+  });
+
+  test('falls back to legacy activeChatId when uiState has not been saved yet', () => {
+    saveActiveChatId('legacy-chat-1');
+    expect(loadUiState()).toEqual({
+      ...DEFAULT_UI_STATE,
+      activeChatId: 'legacy-chat-1'
+    });
+  });
+
+  test('guards against malformed JSON and invalid enum values', () => {
+    localStorage.setItem(UI_STATE_STORAGE_KEY, '{not-json');
+    expect(loadUiState()).toEqual(DEFAULT_UI_STATE);
+
+    localStorage.setItem(
+      UI_STATE_STORAGE_KEY,
+      JSON.stringify({
+        activeChatId: '  chat-9  ',
+        contextDrawerOpen: 1,
+        contextDrawerTab: 'invalid-tab',
+        settingsOpen: false,
+        settingsTab: 'unknown'
+      })
+    );
+    expect(loadUiState()).toEqual({
+      activeChatId: 'chat-9',
+      contextDrawerOpen: true,
+      contextDrawerTab: 'linear',
+      settingsOpen: false,
+      settingsTab: 'general'
+    });
+  });
+
+  test('persists, isolates, and clears composer drafts per chat and for new chat', () => {
+    saveComposerDraft(null, 'Draft for new chat');
+    saveComposerDraft('chat-a', 'Draft for A');
+    saveComposerDraft('chat-b', 'Draft for B');
+
+    expect(loadComposerDraft(null)).toBe('Draft for new chat');
+    expect(loadComposerDraft('chat-a')).toBe('Draft for A');
+    expect(loadComposerDraft('chat-b')).toBe('Draft for B');
+
+    clearComposerDraft('chat-a');
+    expect(loadComposerDraft('chat-a')).toBe('');
+    expect(loadComposerDraft(null)).toBe('Draft for new chat');
+    expect(loadComposerDraft('chat-b')).toBe('Draft for B');
+
+    clearComposerDraft(null);
+    clearComposerDraft('chat-b');
+    expect(localStorage.getItem(COMPOSER_DRAFTS_STORAGE_KEY)).toBeNull();
+  });
+});

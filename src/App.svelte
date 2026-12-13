@@ -23,6 +23,15 @@
   });
 
   $effect(() => {
+    void store.activeChatId;
+    void store.contextDrawerOpen;
+    void store.contextDrawerTab;
+    void store.settingsOpen;
+    void store.settingsTab;
+    store.persistUiState();
+  });
+
+  $effect(() => {
     const themeSetting = store.settings.theme;
     const accentSetting = store.settings.accent;
     document.documentElement.dataset.accent = accentSetting;
