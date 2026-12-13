@@ -1,5 +1,13 @@
 import { api, initApiBase } from '../api';
 import {
+  extractChatDefaults,
+  loadLastChatDefaults,
+  resolveInitialChatDefaults,
+  resolveNewChatDefaults,
+  saveLastChatDefaults,
+  type ChatDefaults
+} from '../chatDefaults';
+import {
   appendChatStreamDelta,
   appendChatStreamThought,
   clearStreamsBySource,
@@ -467,7 +475,17 @@ class AppStore {
         this.chats = chats;
         this.projects = projects;
         this.settings = { ...DEFAULT_SETTINGS, ...settings };
-        this.pendingModel = settings.antigravity_model || 'neon';
+        const initialDefaults = resolveInitialChatDefaults({
+          savedDefaults: loadLastChatDefaults(),
+          chats,
+          projects,
+          fallbackAgentId: 'agy',
+          fallbackModel: settings.antigravity_model || 'neon'
+        });
+        this.applyPendingDefaults(initialDefaults);
+        if (initialDefaults.projectId) {
+          void this.refreshProjectBranches(initialDefaults.projectId);
+        }
         this.ready = true;
 
         // Load agents, pending permissions/approvals, integrations & models in background
@@ -497,12 +515,63 @@ class AppStore {
     await this.init();
   }
 
-  newChat(presetProjectId: string | null = null) {
+  private applyPendingDefaults(defaults: ChatDefaults) {
+    this.pendingAgentId = defaults.agentId;
+    this.pendingModel = defaults.model;
+    this.pendingProjectId = defaults.projectId;
+    this.pendingBranch = defaults.branch;
+    this.pendingUseWorktree = defaults.useWorktree;
+    const parsedEffort = parseModelEffort(defaults.model).effort;
+    if (parsedEffort) {
+      this.setEffort(parsedEffort);
+    }
+  }
+
+  private persistLastChatDefaults() {
+    const defaults: ChatDefaults = this.activeChat
+      ? extractChatDefaults(
+          this.activeChat,
+          this.projects,
+          this.projectBranches,
+          this.activeGitDiff?.branch ?? null,
+          'agy',
+          this.settings.antigravity_model || 'neon'
+        )
+      : {
+          agentId: this.pendingAgentId || 'agy',
+          model: this.pendingModel || this.settings.antigravity_model || 'neon',
+          projectId: this.pendingProjectId,
+          branch: this.pendingBranch,
+          useWorktree: this.pendingUseWorktree
+        };
+    saveLastChatDefaults(defaults);
+  }
+
+  newChat(presetProjectId?: string | null) {
+    const next = resolveNewChatDefaults({
+      presetProjectId,
+      activeChat: this.activeChat,
+      activeGitDiffBranch: this.activeGitDiff?.branch ?? null,
+      currentPending: {
+        agentId: this.pendingAgentId,
+        model: this.pendingModel,
+        projectId: this.pendingProjectId,
+        branch: this.pendingBranch,
+        useWorktree: this.pendingUseWorktree
+      },
+      projects: this.projects,
+      projectBranches: this.projectBranches,
+      fallbackAgentId: 'agy',
+      fallbackModel: this.settings.antigravity_model || 'neon'
+    });
     this.activeChatId = null;
     this.messages = [];
     this.activeGitDiff = null;
-    this.pendingProjectId = presetProjectId;
-    this.syncPendingGitStateForProject(presetProjectId);
+    this.applyPendingDefaults(next);
+    this.persistLastChatDefaults();
+    if (next.projectId) {
+      void this.refreshProjectBranches(next.projectId);
+    }
   }
 
   syncPendingGitStateForProject(projectId: string | null) {
@@ -527,6 +596,7 @@ class AppStore {
       const res = await api.getProjectBranches(projectId);
       this.projectBranches = { ...this.projectBranches, [projectId]: res };
       if (!this.activeChatId && this.pendingProjectId === projectId) {
+        const prevBranch = this.pendingBranch;
         if (!res.is_git_repo) {
           this.pendingBranch = null;
         } else {
@@ -537,6 +607,9 @@ class AppStore {
             const proj = this.projects.find((p) => p.id === projectId) ?? null;
             this.pendingBranch = resolveInitialBranch(res, proj?.default_branch);
           }
+        }
+        if (this.pendingBranch !== prevBranch) {
+          this.persistLastChatDefaults();
         }
       }
       return res;
@@ -578,6 +651,7 @@ class AppStore {
     const trimmed = branch.trim();
     if (!trimmed) return;
     this.pendingBranch = trimmed;
+    this.persistLastChatDefaults();
     if (!this.activeChatId && this.pendingProjectId) {
       await this.saveProjectGitDefaults(this.pendingProjectId, { default_branch: trimmed });
     }
@@ -585,6 +659,7 @@ class AppStore {
 
   async setPendingUseWorktree(useWorktree: boolean) {
     this.pendingUseWorktree = useWorktree;
+    this.persistLastChatDefaults();
     if (!this.activeChatId && this.pendingProjectId) {
       await this.saveProjectGitDefaults(this.pendingProjectId, {
         default_use_worktree: useWorktree
@@ -680,9 +755,12 @@ class AppStore {
         }
         const updated = await api.updateChat(this.activeChatId, body);
         this.upsertChat(updated);
+        this.persistLastChatDefaults();
       } catch (e: any) {
         this.showToast(e?.message || 'Failed to update subscription');
       }
+    } else {
+      this.persistLastChatDefaults();
     }
   }
 
@@ -697,9 +775,12 @@ class AppStore {
       try {
         const updated = await api.updateChat(this.activeChatId, { model: trimmed });
         this.upsertChat(updated);
+        this.persistLastChatDefaults();
       } catch (e: any) {
         this.showToast(e?.message || 'Failed to update model');
       }
+    } else {
+      this.persistLastChatDefaults();
     }
   }
 
@@ -714,6 +795,7 @@ class AppStore {
     if (!this.activeChatId) {
       this.pendingProjectId = projectId;
       this.syncPendingGitStateForProject(projectId);
+      this.persistLastChatDefaults();
       return;
     }
     try {
@@ -721,6 +803,8 @@ class AppStore {
         project_id: projectId ?? ''
       });
       this.upsertChat(updated);
+      this.pendingProjectId = updated.project_id;
+      this.persistLastChatDefaults();
       void this.refreshActiveDiff();
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to update repo');
@@ -754,13 +838,30 @@ class AppStore {
       if (this.isChatStreaming(chatId)) {
         await this.stopGeneration(chatId);
       }
+      const deletedChat = this.chats.find((c) => c.id === chatId) ?? null;
+      const deletedGitDiffBranch =
+        this.activeChatId === chatId ? (this.activeGitDiff?.branch ?? null) : null;
       await api.deleteChat(chatId);
       this.chats = this.chats.filter((c) => c.id !== chatId);
       if (this.activeChatId === chatId) {
+        if (deletedChat) {
+          const inherited = extractChatDefaults(
+            deletedChat,
+            this.projects,
+            this.projectBranches,
+            deletedGitDiffBranch,
+            'agy',
+            this.settings.antigravity_model || 'neon'
+          );
+          this.applyPendingDefaults(inherited);
+        }
         this.activeChatId = null;
         this.messages = [];
         this.activeGitDiff = null;
-        this.syncPendingGitStateForProject(this.pendingProjectId);
+        this.persistLastChatDefaults();
+        if (this.pendingProjectId) {
+          void this.refreshProjectBranches(this.pendingProjectId);
+        }
       }
       this.showToast('Chat deleted');
     } catch (e: any) {
@@ -869,6 +970,8 @@ class AppStore {
         this.creatingChat = false;
       }
     }
+
+    this.persistLastChatDefaults();
 
     if (!contextItems) {
       this.pendingContextItems = [];
@@ -1287,7 +1390,12 @@ class AppStore {
     await api.deleteProject(id);
     this.projects = this.projects.filter((p) => p.id !== id);
     this.chats = this.chats.map((c) => (c.project_id === id ? { ...c, project_id: null } : c));
-    if (this.pendingProjectId === id) this.pendingProjectId = null;
+    if (this.pendingProjectId === id) {
+      this.pendingProjectId = null;
+      this.pendingBranch = null;
+      this.pendingUseWorktree = false;
+      this.persistLastChatDefaults();
+    }
     this.projectModalOpen = false;
     this.editingProject = null;
     this.showToast('Repo removed');

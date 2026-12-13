@@ -45,7 +45,12 @@
       return branchInfo.is_git_repo;
     }
     if (loading) {
-      return Boolean(activeProject.default_branch || activeProject.default_use_worktree);
+      return Boolean(
+        store.pendingBranch ||
+          store.pendingUseWorktree ||
+          activeProject.default_branch ||
+          activeProject.default_use_worktree
+      );
     }
     return false;
   });
