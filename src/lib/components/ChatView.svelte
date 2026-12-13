@@ -8,8 +8,6 @@
     Upload,
     ArrowRightLeft,
     PanelRight,
-    Brain,
-    Wrench,
     Camera,
     ExternalLink,
     GitBranch,
@@ -18,15 +16,13 @@
   import ApprovalCard from './ApprovalCard.svelte';
   import ChatComposer from './ChatComposer.svelte';
   import ContextDrawer from './ContextDrawer.svelte';
-  import GitDiffView from './GitDiffView.svelte';
   import MessageItem from './MessageItem.svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
   import PermissionCard from './PermissionCard.svelte';
   import ResizeHandle from './ResizeHandle.svelte';
+  import StreamingStatusRow from './StreamingStatusRow.svelte';
   import TaskPlanCard from './TaskPlanCard.svelte';
-  import TypingDots from './TypingDots.svelte';
   import { resolveAttachmentUrl } from '../api';
-  import { isUnifiedDiff } from '../diff';
   import { renderMarkdown, stripAcpActivityMarkers } from '../markdown';
   import {
     DRAWER_DEFAULT_WIDTH,
@@ -49,7 +45,6 @@
   const chat = $derived(store.activeChat);
   const activeProject = $derived(store.activeProject);
   const isStreaming = $derived(store.isActiveChatStreaming);
-  const latestToolCall = $derived(store.latestStreamingToolCall);
   const streamHtml = $derived(
     store.streamingContent ? renderMarkdown(stripAcpActivityMarkers(store.streamingContent)) : ''
   );
@@ -72,9 +67,9 @@
     // Auto-scroll when messages, streaming content, thoughts, tools, or cards grow
     void store.messages.length;
     void store.streamingContent;
-    void store.streamingThoughts.length;
     void store.streamingPlan;
-    void store.latestStreamingToolCall;
+    void store.streamingStatusLabel;
+    void store.streamingToolCalls.length;
     void store.activeChatPermissions.length;
     void store.activeChatApprovals.length;
     if (isNearBottom && scrollEl) {
@@ -111,22 +106,6 @@
     if (files && files.length > 0) {
       void composerRef?.addFiles(files);
     }
-  }
-
-  function formatJson(val: unknown): string {
-    if (typeof val === 'string') return val;
-    try {
-      return JSON.stringify(val, null, 2);
-    } catch {
-      return String(val);
-    }
-  }
-
-  function statusClass(status: string): string {
-    const s = status.toLowerCase();
-    if (s === 'completed' || s === 'done' || s === 'ok') return 'ok';
-    if (s === 'failed' || s === 'error' || s === 'cancelled') return 'err';
-    return 'pending';
   }
 
   function openScreenshotLightbox(shot: BrowserScreenshot) {
@@ -381,62 +360,19 @@
 
           {#if isStreaming}
             <article class="streaming-row" aria-label="Assistant responding">
+              <StreamingStatusRow
+                label={store.streamingStatusLabel}
+                startedAt={store.streamingStartedAt ?? Date.now()}
+                toolCalls={store.streamingToolCalls}
+                thoughts={store.streamingThoughts}
+              />
+
               {#if store.streamingPlan.length > 0}
                 <TaskPlanCard entries={store.streamingPlan} live />
               {/if}
 
-              {#if store.streamingThoughts.length > 0}
-                <details class="live-details" open>
-                  <summary>
-                    <Brain size={13} />
-                    <span>Thinking ({store.streamingThoughts.length})</span>
-                  </summary>
-                  <div class="live-thoughts selectable">
-                    {#each store.streamingThoughts as thought, idx (idx)}
-                      <p>{thought}</p>
-                    {/each}
-                  </div>
-                </details>
-              {/if}
-
-              {#if latestToolCall}
-                <div class="live-tools" aria-label="Most recent tool call">
-                  <details class="live-details">
-                    <summary>
-                      <Wrench size={12} aria-hidden="true" />
-                      <span class="live-tool-title">{latestToolCall.title || latestToolCall.id}</span>
-                      {#if latestToolCall.kind}
-                        <span class="live-tool-kind">{latestToolCall.kind}</span>
-                      {/if}
-                      {#if latestToolCall.status}
-                        <span class={`live-tool-status ${statusClass(latestToolCall.status)}`}>
-                          {latestToolCall.status}
-                        </span>
-                      {/if}
-                    </summary>
-                    <div class="live-tool-body selectable">
-                      {#if latestToolCall.input !== undefined && latestToolCall.input !== null}
-                        <pre>{formatJson(latestToolCall.input)}</pre>
-                      {/if}
-                      {#if latestToolCall.output !== undefined && latestToolCall.output !== null}
-                        <pre>{formatJson(latestToolCall.output)}</pre>
-                      {/if}
-                      {#if latestToolCall.diff}
-                        {#if isUnifiedDiff(latestToolCall.diff)}
-                          <GitDiffView rawDiff={latestToolCall.diff} compact maxHeight="280px" />
-                        {:else}
-                          <pre>{latestToolCall.diff}</pre>
-                        {/if}
-                      {/if}
-                    </div>
-                  </details>
-                </div>
-              {/if}
-
               {#if streamHtml}
                 <div class="md-content streaming-content selectable">{@html streamHtml}</div>
-              {:else}
-                <div class="streaming-dots"><TypingDots /></div>
               {/if}
             </article>
           {/if}
@@ -880,113 +816,10 @@
     gap: 8px;
   }
 
-  .live-details {
-    border: 1px solid var(--border-subtle);
-    border-radius: 10px;
-    background: var(--bg-surface);
-    padding: 7px 10px;
-    font-size: 12px;
-  }
-
-  .live-details summary {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    color: var(--text-secondary);
-    font-weight: 500;
-  }
-
-  .live-thoughts {
-    margin-top: 6px;
-    padding-top: 6px;
-    border-top: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .live-thoughts p {
-    margin: 0;
-    white-space: pre-wrap;
-    line-height: 1.45;
-  }
-
-  .live-tools {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-
-  .live-tool-title {
-    color: var(--text-primary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .live-tool-kind {
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: var(--bg-surface-hover);
-    color: var(--text-secondary);
-  }
-
-  .live-tool-status {
-    margin-left: auto;
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: 999px;
-  }
-
-  .live-tool-status.ok {
-    background: rgba(34, 197, 94, 0.14);
-    color: #22c55e;
-  }
-
-  .live-tool-status.err {
-    background: rgba(229, 72, 77, 0.14);
-    color: var(--danger);
-  }
-
-  .live-tool-status.pending {
-    background: var(--accent-soft);
-    color: var(--accent-color);
-  }
-
-  .live-tool-body {
-    margin-top: 6px;
-    padding-top: 6px;
-    border-top: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .live-tool-body pre {
-    margin: 0;
-    padding: 7px 8px;
-    border-radius: 7px;
-    background: var(--bg-chat);
-    border: 1px solid var(--border-subtle);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    overflow-x: auto;
-    max-height: 180px;
-  }
-
   .streaming-content {
     font-size: 14px;
     line-height: 1.6;
     color: var(--text-primary);
-  }
-
-  .streaming-dots {
-    padding: 6px 0;
   }
 
   .inline-cards {

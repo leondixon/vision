@@ -11,13 +11,15 @@ import {
   appendChatStreamDelta,
   appendChatStreamThought,
   clearStreamsBySource,
+  deriveLiveStatusLabel,
   endChatStream,
   getLatestToolCall,
   mergeLoadedMessages,
   setChatStreamPlan,
   startChatStream,
   upsertChatStreamToolCall,
-  type ChatStreamMap
+  type ChatStreamMap,
+  type ChatStreamState
 } from '../chatStreams';
 import { buildWorktreeHint, resolveInitialBranch } from '../gitBranches';
 import {
@@ -232,16 +234,20 @@ class AppStore {
     return this.isChatStreaming(this.activeChatId);
   }
 
+  get activeStream(): ChatStreamState | null {
+    return this.activeChatId ? (this.activeStreams[this.activeChatId] ?? null) : null;
+  }
+
   get streamingContent(): string {
-    return this.activeChatId ? (this.activeStreams[this.activeChatId]?.content ?? '') : '';
+    return this.activeStream?.content ?? '';
   }
 
   get streamingThoughts(): string[] {
-    return this.activeChatId ? (this.activeStreams[this.activeChatId]?.thoughts ?? []) : [];
+    return this.activeStream?.thoughts ?? [];
   }
 
   get streamingToolCalls(): ToolCallRecord[] {
-    return this.activeChatId ? (this.activeStreams[this.activeChatId]?.toolCalls ?? []) : [];
+    return this.activeStream?.toolCalls ?? [];
   }
 
   get latestStreamingToolCall(): ToolCallRecord | null {
@@ -249,7 +255,15 @@ class AppStore {
   }
 
   get streamingPlan(): PlanEntry[] {
-    return this.activeChatId ? (this.activeStreams[this.activeChatId]?.plan ?? []) : [];
+    return this.activeStream?.plan ?? [];
+  }
+
+  get streamingStartedAt(): number | null {
+    return this.activeStream?.startedAt ?? null;
+  }
+
+  get streamingStatusLabel(): string {
+    return this.activeStream ? deriveLiveStatusLabel(this.activeStream) : 'Thinking';
   }
 
   get activeChatPermissions(): PermissionRequestEvent[] {

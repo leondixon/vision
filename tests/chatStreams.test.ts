@@ -3,7 +3,10 @@ import {
   appendChatStreamDelta,
   appendChatStreamThought,
   clearStreamsBySource,
+  deriveLiveStatusLabel,
   endChatStream,
+  extractStatusHeadline,
+  formatElapsedDuration,
   getLatestToolCall,
   mergeLoadedMessages,
   setChatStreamPlan,
@@ -155,5 +158,70 @@ describe('chatStreams per-chat state helpers', () => {
     // When multiple tool calls are active, returns the newest active one
     const tc4 = { id: 'tc-4', title: 'Check git status', kind: 'execute', status: 'in_progress' };
     expect(getLatestToolCall([tc1, tc2, tc4])).toEqual(tc4);
+  });
+
+  test('formatElapsedDuration formats seconds, minutes, and hours concisely', () => {
+    expect(formatElapsedDuration(-500)).toBe('0s');
+    expect(formatElapsedDuration(0)).toBe('0s');
+    expect(formatElapsedDuration(19_400)).toBe('19s');
+    expect(formatElapsedDuration(60_000)).toBe('1m');
+    expect(formatElapsedDuration(65_000)).toBe('1m 5s');
+    expect(formatElapsedDuration(12 * 60_000 + 25_000)).toBe('12m');
+    expect(formatElapsedDuration(60 * 60_000)).toBe('1h');
+    expect(formatElapsedDuration(75 * 60_000)).toBe('1h 15m');
+  });
+
+  test('extractStatusHeadline strips markdown formatting and truncates long lines', () => {
+    expect(extractStatusHeadline('\n## **Auditing** `step_sheet` and interface\nMore details')).toBe(
+      'Auditing step_sheet and interface'
+    );
+    expect(extractStatusHeadline('   \n  ')).toBeNull();
+    const long = extractStatusHeadline('a'.repeat(120), 20);
+    expect(long).toBe(`${'a'.repeat(19)}…`);
+  });
+
+  test('deriveLiveStatusLabel prioritizes active tool, active plan, thought, last tool, then fallback', () => {
+    expect(
+      deriveLiveStatusLabel({ toolCalls: [], plan: [], thoughts: [], content: '' })
+    ).toBe('Thinking');
+
+    expect(
+      deriveLiveStatusLabel({ toolCalls: [], plan: [], thoughts: [], content: 'Hello' })
+    ).toBe('Responding');
+
+    expect(
+      deriveLiveStatusLabel({
+        toolCalls: [{ id: 't1', title: 'Read package.json', kind: 'read', status: 'completed' }],
+        plan: [],
+        thoughts: ['**Auditing** villager-v2 Step 3'],
+        content: ''
+      })
+    ).toBe('Auditing villager-v2 Step 3');
+
+    expect(
+      deriveLiveStatusLabel({
+        toolCalls: [{ id: 't1', title: 'Read package.json', kind: 'read', status: 'completed' }],
+        plan: [{ content: 'Verify build output', status: 'in_progress' }],
+        thoughts: ['Earlier thought'],
+        content: ''
+      })
+    ).toBe('Verify build output');
+
+    expect(
+      deriveLiveStatusLabel({
+        toolCalls: [
+          { id: 't1', title: 'Read package.json', kind: 'read', status: 'completed' },
+          { id: 't2', title: 'Running bun test', kind: 'execute', status: 'in_progress' }
+        ],
+        plan: [{ content: 'Verify build output', status: 'in_progress' }],
+        thoughts: ['Earlier thought'],
+        content: ''
+      })
+    ).toBe('Running bun test');
+  });
+
+  test('records startedAt timestamp when stream begins', () => {
+    const streams = startChatStream({}, 'chat-1', 'sse', 123456);
+    expect(streams['chat-1']?.startedAt).toBe(123456);
   });
 });
