@@ -11,6 +11,7 @@ import {
   mergeLoadedMessages,
   setChatStreamPlan,
   startChatStream,
+  summarizeToolCall,
   upsertChatStreamToolCall,
   type ChatStreamMap
 } from '../src/lib/chatStreams';
@@ -218,6 +219,82 @@ describe('chatStreams per-chat state helpers', () => {
         content: ''
       })
     ).toBe('Running bun test');
+  });
+
+  test('summarizeToolCall turns raw shell commands and file paths into concise summaries', () => {
+    expect(
+      summarizeToolCall({
+        id: 't1',
+        title:
+          'git commit -m "feat(ui): remove repos list from sidebar and add edit action to repo dropdown" && export PATH="$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" && bun run check',
+        kind: 'execute',
+        status: 'completed'
+      })
+    ).toBe('Committing changes & running checks');
+
+    expect(
+      summarizeToolCall({
+        id: 't2',
+        title: 'cd /repo && export NODE_ENV=test && bun test tests/chatStreams.test.ts',
+        kind: 'execute',
+        status: 'in_progress'
+      })
+    ).toBe('Running tests');
+
+    expect(
+      summarizeToolCall({
+        id: 't3',
+        title: 'Read /Users/leon/Documents/coding/clankers/src/lib/components/ChatView.svelte',
+        kind: 'read',
+        status: 'in_progress'
+      })
+    ).toBe('Reading ChatView.svelte');
+
+    expect(
+      summarizeToolCall({
+        id: 't4',
+        title: 'Edit src/lib/chatStreams.ts',
+        kind: 'edit',
+        status: 'in_progress'
+      })
+    ).toBe('Editing chatStreams.ts');
+
+    expect(
+      summarizeToolCall({
+        id: 't5',
+        title: 'rg -n "TypingDots" src/',
+        kind: 'execute',
+        status: 'in_progress'
+      })
+    ).toBe('Searching codebase');
+
+    expect(
+      summarizeToolCall({
+        id: 't6',
+        title: 'export PATH="/usr/local/bin:$PATH"',
+        kind: 'execute',
+        status: 'in_progress'
+      })
+    ).toBe('Running command');
+  });
+
+  test('deriveLiveStatusLabel summarizes raw shell tool calls when active or completed', () => {
+    expect(
+      deriveLiveStatusLabel({
+        toolCalls: [
+          {
+            id: 't1',
+            title:
+              'git commit -m "feat(ui): remove repos list from sidebar" && export PATH="$HOME/.bun/bin:$PATH" && bun run check',
+            kind: 'execute',
+            status: 'completed'
+          }
+        ],
+        plan: [],
+        thoughts: [],
+        content: ''
+      })
+    ).toBe('Committing changes & running checks');
   });
 
   test('records startedAt timestamp when stream begins', () => {
