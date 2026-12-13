@@ -21,6 +21,46 @@
   let open = $state(false);
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let popoverEl = $state<HTMLDivElement | null>(null);
+  let popoverStyle = $state('');
+
+  const POPOVER_WIDTH = 316;
+  const EDGE_PAD = 10;
+
+  function updatePopoverPosition() {
+    if (!triggerEl || typeof window === 'undefined') return;
+    const rect = triggerEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const width = Math.min(POPOVER_WIDTH, Math.max(220, vw - EDGE_PAD * 2));
+
+    const container = triggerEl.closest('.chat-column, .workspace-main') as HTMLElement | null;
+    const containerRect = container?.getBoundingClientRect();
+
+    let left = rect.right - width;
+    if (containerRect && containerRect.width > 0) {
+      if (containerRect.width >= width + EDGE_PAD * 2) {
+        left = Math.max(
+          containerRect.left + EDGE_PAD,
+          Math.min(containerRect.right - width - EDGE_PAD, left)
+        );
+      } else {
+        left = containerRect.left + (containerRect.width - width) / 2;
+      }
+    }
+    left = Math.max(EDGE_PAD, Math.min(vw - width - EDGE_PAD, left));
+
+    const parts = [`left: ${Math.round(left)}px`, `width: ${Math.round(width)}px`];
+    if (placement === 'down') {
+      const top = Math.round(rect.bottom + 8);
+      const maxHeight = Math.max(160, Math.floor(vh - top - EDGE_PAD));
+      parts.push(`top: ${top}px`, `max-height: ${maxHeight}px`);
+    } else {
+      const bottom = Math.round(vh - rect.top + 10);
+      const maxHeight = Math.max(160, Math.floor(rect.top - 10 - EDGE_PAD));
+      parts.push(`bottom: ${bottom}px`, `max-height: ${maxHeight}px`);
+    }
+    popoverStyle = parts.join('; ');
+  }
 
   const OUTER_R = 8;
   const OUTER_CIRC = 2 * Math.PI * OUTER_R;
@@ -83,6 +123,7 @@
     e.stopPropagation();
     open = !open;
     if (open) {
+      updatePopoverPosition();
       window.dispatchEvent(
         new CustomEvent('clankers:close-popovers', { detail: 'usage-popover' })
       );
@@ -95,7 +136,10 @@
           void store.refreshAntigravityUsage(false);
         }
       }
-      requestAnimationFrame(() => popoverEl?.focus());
+      requestAnimationFrame(() => {
+        updatePopoverPosition();
+        popoverEl?.focus();
+      });
     }
   }
 
@@ -127,6 +171,25 @@
     };
     window.addEventListener('clankers:close-popovers', onClosePopovers);
     return () => window.removeEventListener('clankers:close-popovers', onClosePopovers);
+  });
+
+  $effect(() => {
+    if (!open || !triggerEl) return;
+    updatePopoverPosition();
+    const onViewportChange = () => updatePopoverPosition();
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('scroll', onViewportChange, true);
+    const container = triggerEl.closest('.chat-column, .workspace-main') as HTMLElement | null;
+    const ro =
+      typeof ResizeObserver !== 'undefined' && container
+        ? new ResizeObserver(() => updatePopoverPosition())
+        : null;
+    if (ro && container) ro.observe(container);
+    return () => {
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('scroll', onViewportChange, true);
+      ro?.disconnect();
+    };
   });
 </script>
 
@@ -236,6 +299,7 @@
       bind:this={popoverEl}
       class="usage-popover"
       class:down={placement === 'down'}
+      style={popoverStyle}
       role="dialog"
       aria-label="Model usage breakdown"
       tabindex="-1"
@@ -419,9 +483,7 @@
   }
 
   .usage-popover {
-    position: absolute;
-    bottom: calc(100% + 10px);
-    right: 0;
+    position: fixed;
     width: 316px;
     padding: 12px;
     border-radius: 16px;
@@ -430,14 +492,10 @@
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
     z-index: 260;
     outline: none;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 10px;
-  }
-
-  .usage-popover.down {
-    bottom: auto;
-    top: calc(100% + 8px);
   }
 
   .usage-hdr {
