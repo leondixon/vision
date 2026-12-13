@@ -470,47 +470,184 @@ ipcMain.handle('notify', (_event, { title, body }) => {
   return false;
 });
 
-ipcMain.handle('pick-files', async () => {
+const MIME_BY_EXT = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  svg: 'image/svg+xml',
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  json: 'application/json',
+  csv: 'text/csv',
+  ts: 'text/typescript',
+  js: 'text/javascript',
+  rs: 'text/x-rust',
+  py: 'text/x-python',
+  go: 'text/x-go',
+  html: 'text/html',
+  css: 'text/css',
+  yaml: 'text/yaml',
+  yml: 'text/yaml',
+  toml: 'text/toml',
+  xml: 'application/xml',
+  log: 'text/plain',
+  sh: 'text/x-shellscript',
+  zip: 'application/zip'
+};
+
+const PICKED_FILE_TTL_MS = 5 * 60 * 1000;
+const pickedFileAllowlist = new Map();
+
+function prunePickedFileAllowlist() {
+  const now = Date.now();
+  for (const [token, entry] of pickedFileAllowlist.entries()) {
+    if (entry.expiresAt <= now) {
+      pickedFileAllowlist.delete(token);
+    }
+  }
+}
+
+function resolveMimeForPath(fp) {
+  const ext = path.extname(fp).slice(1).toLowerCase();
+  return MIME_BY_EXT[ext] || 'application/octet-stream';
+}
+
+function uploadLocalFileToBackend(filePath, name, mime, size) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const target = new URL(
+      `/api/attachments/raw?name=${encodeURIComponent(name)}&mime=${encodeURIComponent(mime)}`,
+      BACKEND_URL
+    );
+
+    const headers = {
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(size)
+    };
+    if (AUTH_TOKEN) {
+      headers['Authorization'] = `Bearer ${AUTH_TOKEN}`;
+    }
+
+    const req = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: `${target.pathname}${target.search}`,
+        method: 'POST',
+        headers
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('error', (err) => finish(err));
+        res.on('end', () => {
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+            try {
+              finish(null, JSON.parse(rawBody));
+            } catch (err) {
+              finish(new Error(`Invalid upload response: ${err.message}`));
+            }
+          } else {
+            let msg = `Upload failed (${res.statusCode || 500})`;
+            try {
+              const parsed = JSON.parse(rawBody);
+              if (parsed?.error) msg = parsed.error;
+            } catch {
+              // ignore non-JSON error body
+            }
+            finish(new Error(msg));
+          }
+        });
+      }
+    );
+
+    req.on('error', (err) => finish(err));
+
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', (err) => {
+      req.destroy();
+      finish(err);
+    });
+    stream.pipe(req);
+  });
+}
+
+ipcMain.handle('pick-file-refs', async () => {
+  prunePickedFileAllowlist();
   const res = await dialog.showOpenDialog({
-    properties: ['openFile', 'multiSelections'],
-    filters: [
-      { name: 'All Supported', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'pdf', 'txt', 'md', 'json', 'csv', 'ts', 'js', 'rs'] },
-      { name: 'All Files', extensions: ['*'] }
-    ]
+    properties: ['openFile', 'multiSelections']
   });
   if (res.canceled || !res.filePaths.length) return [];
-  const mimeMap = {
-    png: 'image/png',
-    jpg: 'image/jpeg',
-    jpeg: 'image/jpeg',
-    gif: 'image/gif',
-    webp: 'image/webp',
-    svg: 'image/svg+xml',
-    pdf: 'application/pdf',
-    txt: 'text/plain',
-    md: 'text/markdown',
-    json: 'application/json',
-    csv: 'text/csv',
-    ts: 'text/typescript',
-    js: 'text/javascript',
-    rs: 'text/x-rust'
-  };
-  const results = [];
-  for (const fp of res.filePaths) {
-    const stat = await fs.promises.stat(fp);
-    if (stat.size > MAX_PICK_FILE_BYTES) {
-      throw new Error(`File "${path.basename(fp)}" exceeds the 25MB size limit.`);
-    }
-    const buf = await fs.promises.readFile(fp);
-    const ext = path.extname(fp).slice(1).toLowerCase();
-    results.push({
-      name: path.basename(fp),
-      mime: mimeMap[ext] || 'application/octet-stream',
-      size: buf.length,
-      base64: buf.toString('base64')
-    });
+
+  const refs = await Promise.all(
+    res.filePaths.map(async (fp) => {
+      const stat = await fs.promises.stat(fp);
+      const name = path.basename(fp);
+      if (stat.size > MAX_PICK_FILE_BYTES) {
+        throw new Error(`File "${name}" exceeds the 25MB size limit.`);
+      }
+      const mime = resolveMimeForPath(fp);
+      const token = crypto.randomUUID();
+      pickedFileAllowlist.set(token, {
+        filePath: fp,
+        name,
+        mime,
+        size: stat.size,
+        expiresAt: Date.now() + PICKED_FILE_TTL_MS
+      });
+      return {
+        token,
+        name,
+        mime,
+        size: stat.size,
+        isImage: mime.startsWith('image/')
+      };
+    })
+  );
+  return refs;
+});
+
+ipcMain.handle('upload-picked-file', async (_event, token) => {
+  const key = String(token || '');
+  const entry = pickedFileAllowlist.get(key);
+  pickedFileAllowlist.delete(key);
+  if (!entry || entry.expiresAt <= Date.now()) {
+    throw new Error('Selected file reference expired or invalid.');
   }
-  return results;
+  return uploadLocalFileToBackend(entry.filePath, entry.name, entry.mime, entry.size);
+});
+
+ipcMain.handle('pick-files', async () => {
+  const res = await dialog.showOpenDialog({
+    properties: ['openFile', 'multiSelections']
+  });
+  if (res.canceled || !res.filePaths.length) return [];
+  return Promise.all(
+    res.filePaths.map(async (fp) => {
+      const stat = await fs.promises.stat(fp);
+      if (stat.size > MAX_PICK_FILE_BYTES) {
+        throw new Error(`File "${path.basename(fp)}" exceeds the 25MB size limit.`);
+      }
+      const buf = await fs.promises.readFile(fp);
+      return {
+        name: path.basename(fp),
+        mime: resolveMimeForPath(fp),
+        size: buf.length,
+        base64: buf.toString('base64')
+      };
+    })
+  );
 });
 
 ipcMain.handle('pick-directory', async () => {

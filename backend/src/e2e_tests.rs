@@ -964,3 +964,61 @@ async fn test_multiturn_reused_acp_session_skips_prior_assistant_reply() {
     let _ = state.acp_manager.evict_chat_sessions(&chat.id).await;
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_raw_attachment_upload_and_auth() {
+    let ui_token = "test-ui-secret-token";
+    let (addr, state, server_handle) = spawn_test_server(ui_token).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let payload: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+
+    // Upload raw binary bytes with UI bearer token
+    let upload_resp = client
+        .post(format!(
+            "{base}/api/attachments/raw?name=fast%20shot.png&mime=image%2Fpng"
+        ))
+        .bearer_auth(ui_token)
+        .header("Content-Type", "application/octet-stream")
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload_resp.status(), 201);
+
+    let att: Value = upload_resp.json().await.unwrap();
+    assert_eq!(att["original_name"], "fast shot.png");
+    assert_eq!(att["mime"], "image/png");
+    assert_eq!(att["is_image"], true);
+    assert_eq!(att["size"], payload.len() as u64);
+    let filename = att["filename"].as_str().unwrap();
+    assert!(filename.ends_with(".png"));
+
+    // Fetch uploaded attachment and verify exact raw bytes
+    let get_resp = client
+        .get(format!("{base}/api/attachments/{filename}"))
+        .bearer_auth(ui_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), 200);
+    let downloaded = get_resp.bytes().await.unwrap();
+    assert_eq!(downloaded.as_ref(), payload.as_slice());
+
+    // AgentSession token must be rejected with 403 Forbidden
+    let session_tok = state.session_tokens.mint("chat-att-raw", "mock", "/tmp");
+    let forbidden_resp = client
+        .post(format!(
+            "{base}/api/attachments/raw?name=blocked.png&mime=image%2Fpng"
+        ))
+        .bearer_auth(&session_tok.token)
+        .header("Content-Type", "application/octet-stream")
+        .body(payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_resp.status(), 403);
+
+    server_handle.abort();
+}

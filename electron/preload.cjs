@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('clankers', {
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
   openNewWindow: (target) => ipcRenderer.invoke('open-new-window', target),
   pickFiles: () => ipcRenderer.invoke('pick-files'),
+  pickFileRefs: () => ipcRenderer.invoke('pick-file-refs'),
+  uploadPickedFile: (token) => ipcRenderer.invoke('upload-picked-file', token),
   pickDirectory: () => ipcRenderer.invoke('pick-directory'),
   copyText: (text) => ipcRenderer.invoke('copy-text', text),
   notify: (title, body) => ipcRenderer.invoke('notify', { title, body }),

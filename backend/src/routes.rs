@@ -10,7 +10,8 @@ use crate::integrations;
 use crate::models::*;
 use crate::ws::{self, EventHub, ServerEvent};
 use axum::{
-    extract::{Extension, Path, Query, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Extension, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -116,7 +117,15 @@ pub fn build_router(state: AppState) -> Router {
             patch(update_message).delete(delete_message),
         )
         // Attachments
-        .route("/api/attachments", post(upload_attachment))
+        .route(
+            "/api/attachments",
+            post(upload_attachment).layer(DefaultBodyLimit::max(36 * 1024 * 1024)),
+        )
+        .route(
+            "/api/attachments/raw",
+            post(upload_attachment_raw)
+                .layer(DefaultBodyLimit::max(MAX_ATTACHMENT_BYTES + 64 * 1024)),
+        )
         .route(
             "/api/attachments/{filename}",
             get(serve_attachment).delete(delete_attachment),
@@ -1476,6 +1485,55 @@ fn sanitize_attachment_filename(filename: &str) -> Result<&str, String> {
     Ok(filename)
 }
 
+#[derive(Deserialize)]
+struct RawAttachmentQuery {
+    name: Option<String>,
+    mime: Option<String>,
+}
+
+async fn save_attachment_bytes(
+    state: &AppState,
+    name: String,
+    mime: String,
+    bytes: &[u8],
+) -> Response {
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return err_resp(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "Attachment exceeds maximum allowed size of {} MB",
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ),
+        );
+    }
+    let ext = name
+        .rsplit('.')
+        .next()
+        .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("bin");
+    let id = format!("att-{}", Uuid::new_v4());
+    let filename = format!("{id}.{ext}");
+    let path = state.db.attachments_dir.join(&filename);
+    if let Err(e) = tokio::fs::write(&path, bytes).await {
+        return err_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Write failed: {e}"),
+        );
+    }
+    let is_image = mime.starts_with("image/");
+    let att = Attachment {
+        id,
+        filename: filename.clone(),
+        original_name: name,
+        mime,
+        size: bytes.len() as u64,
+        url: format!("/api/attachments/{filename}"),
+        is_image,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    (StatusCode::CREATED, Json(att)).into_response()
+}
+
 async fn upload_attachment(
     State(state): State<AppState>,
     Json(req): Json<UploadAttachmentReq>,
@@ -1486,39 +1544,37 @@ async fn upload_attachment(
         Ok(Err(e)) => return err_resp(StatusCode::BAD_REQUEST, format!("Invalid base64: {e}")),
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Decode failed: {e}")),
     };
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return err_resp(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!(
-                "Attachment exceeds maximum allowed size of {} MB",
-                MAX_ATTACHMENT_BYTES / (1024 * 1024)
-            ),
-        );
-    }
-    let ext = req
+    save_attachment_bytes(&state, req.name, req.mime, &bytes).await
+}
+
+async fn upload_attachment_raw(
+    State(state): State<AppState>,
+    Query(q): Query<RawAttachmentQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let name = q
         .name
-        .rsplit('.')
-        .next()
-        .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-        .unwrap_or("bin");
-    let id = format!("att-{}", Uuid::new_v4());
-    let filename = format!("{id}.{ext}");
-    let path = state.db.attachments_dir.join(&filename);
-    if let Err(e) = tokio::fs::write(&path, &bytes).await {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Write failed: {e}"));
-    }
-    let is_image = req.mime.starts_with("image/");
-    let att = Attachment {
-        id,
-        filename: filename.clone(),
-        original_name: req.name,
-        mime: req.mime,
-        size: bytes.len() as u64,
-        url: format!("/api/attachments/{filename}"),
-        is_image,
-        created_at: Utc::now().to_rfc3339(),
-    };
-    (StatusCode::CREATED, Json(att)).into_response()
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment")
+        .to_string();
+    let mime = q
+        .mime
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    save_attachment_bytes(&state, name, mime, &body).await
 }
 
 async fn serve_attachment(

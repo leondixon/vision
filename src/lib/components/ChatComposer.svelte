@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import {
     Paperclip,
     ArrowUp,
@@ -13,9 +14,18 @@
   } from 'lucide-svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
   import UsagePopover from './UsagePopover.svelte';
-  import { resolveAttachmentUrl } from '../api';
+  import { api, resolveAttachmentUrl } from '../api';
   import { store } from '../stores/app.svelte';
   import type { Attachment } from '../types';
+
+  interface ComposerAttachment {
+    key: string;
+    name: string;
+    isImage: boolean;
+    previewUrl?: string;
+    uploading: boolean;
+    attachment: Attachment | null;
+  }
 
   interface Props {
     placeholder?: string;
@@ -25,21 +35,34 @@
   let { placeholder = 'Reply...', autofocus = false }: Props = $props();
 
   let draft = $state('');
-  let pendingAttachments = $state<Attachment[]>([]);
-  let uploading = $state(false);
+  let pendingItems = $state<ComposerAttachment[]>([]);
+  let picking = $state(false);
   let repoMenuOpen = $state(false);
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
+  let nextAttSeq = 0;
 
+  const uploading = $derived(pendingItems.some((item) => item.uploading));
+  const readyAttachments = $derived(
+    pendingItems
+      .map((item) => item.attachment)
+      .filter((a): a is Attachment => a !== null)
+  );
   const isStreaming = $derived(store.isActiveChatStreaming);
   const canSend = $derived(
     !isStreaming &&
       !uploading &&
       (draft.trim().length > 0 ||
-        pendingAttachments.length > 0 ||
+        readyAttachments.length > 0 ||
         store.pendingContextItems.length > 0)
   );
   const activeProject = $derived(store.activeProject);
+
+  onDestroy(() => {
+    for (const item of pendingItems) {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    }
+  });
 
   $effect(() => {
     if (autofocus && textareaEl) {
@@ -53,60 +76,156 @@
     textareaEl.style.height = Math.min(textareaEl.scrollHeight, 220) + 'px';
   }
 
-  function fileToBase64(file: File): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const result = String(reader.result || '');
-        const comma = result.indexOf(',');
-        resolve(comma >= 0 ? result.slice(comma + 1) : result);
-      };
-      reader.onerror = () => reject(new Error('Failed to read file'));
-      reader.readAsDataURL(file);
-    });
+  function nextAttachmentKey(): string {
+    nextAttSeq += 1;
+    return `att-pending-${Date.now()}-${nextAttSeq}`;
+  }
+
+  function finishPendingUpload(key: string, uploaded: Attachment) {
+    const exists = pendingItems.some((item) => item.key === key);
+    if (!exists) {
+      void api.deleteAttachment(uploaded.filename).catch(() => {});
+      return;
+    }
+    pendingItems = pendingItems.map((item) =>
+      item.key === key
+        ? {
+            ...item,
+            name: uploaded.original_name || item.name,
+            isImage: uploaded.is_image,
+            uploading: false,
+            attachment: uploaded
+          }
+        : item
+    );
+  }
+
+  function failPendingUpload(key: string, message: string) {
+    const target = pendingItems.find((item) => item.key === key);
+    if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+    pendingItems = pendingItems.filter((item) => item.key !== key);
+    store.showToast(message);
   }
 
   export async function addFiles(files: FileList | File[]) {
     const list = Array.from(files);
     if (list.length === 0) return;
-    uploading = true;
-    try {
-      for (const file of list) {
-        const base64 = await fileToBase64(file);
-        const uploaded = await store.uploadAttachment({
+
+    const entries = list.map((file) => {
+      const isImage = file.type.startsWith('image/');
+      const key = nextAttachmentKey();
+      const previewUrl = isImage ? URL.createObjectURL(file) : undefined;
+      return {
+        file,
+        item: {
+          key,
           name: file.name || 'attachment',
-          mime: file.type || 'application/octet-stream',
-          base64
-        });
-        pendingAttachments = [...pendingAttachments, uploaded];
-      }
-    } catch (e: any) {
-      store.showToast(e?.message || 'Upload failed');
-    } finally {
-      uploading = false;
-    }
+          isImage,
+          previewUrl,
+          uploading: true,
+          attachment: null
+        } satisfies ComposerAttachment
+      };
+    });
+
+    pendingItems = [...pendingItems, ...entries.map((e) => e.item)];
+
+    await Promise.all(
+      entries.map(async ({ file, item }) => {
+        try {
+          const uploaded = await store.uploadAttachmentRaw(file);
+          finishPendingUpload(item.key, uploaded);
+        } catch (e: any) {
+          failPendingUpload(item.key, e?.message || 'Upload failed');
+        }
+      })
+    );
   }
 
   async function handleAttachClick() {
-    if (window.clankers?.pickFiles) {
-      uploading = true;
+    if (picking) return;
+
+    if (window.clankers?.pickFileRefs && window.clankers?.uploadPickedFile) {
+      picking = true;
+      let refs;
       try {
-        const picked = await window.clankers.pickFiles();
-        for (const f of picked) {
-          const uploaded = await store.uploadAttachment({
-            name: f.name,
-            mime: f.mime,
-            base64: f.base64
-          });
-          pendingAttachments = [...pendingAttachments, uploaded];
-        }
+        refs = await window.clankers.pickFileRefs();
       } catch (e: any) {
-        store.showToast(e?.message || 'Upload failed');
+        store.showToast(e?.message || 'Failed to select files');
+        return;
       } finally {
-        uploading = false;
+        picking = false;
       }
+      if (!refs || refs.length === 0) return;
+
+      const entries = refs.map((ref) => ({
+        ref,
+        item: {
+          key: nextAttachmentKey(),
+          name: ref.name,
+          isImage: ref.isImage,
+          uploading: true,
+          attachment: null
+        } satisfies ComposerAttachment
+      }));
+
+      pendingItems = [...pendingItems, ...entries.map((e) => e.item)];
+
+      await Promise.all(
+        entries.map(async ({ ref, item }) => {
+          try {
+            const uploaded = await window.clankers!.uploadPickedFile!(ref.token);
+            finishPendingUpload(item.key, uploaded);
+          } catch (e: any) {
+            failPendingUpload(item.key, e?.message || 'Upload failed');
+          }
+        })
+      );
       return;
     }
+
+    if (window.clankers?.pickFiles) {
+      picking = true;
+      let picked;
+      try {
+        picked = await window.clankers.pickFiles();
+      } catch (e: any) {
+        store.showToast(e?.message || 'Upload failed');
+        return;
+      } finally {
+        picking = false;
+      }
+      if (!picked || picked.length === 0) return;
+
+      const entries = picked.map((f) => ({
+        file: f,
+        item: {
+          key: nextAttachmentKey(),
+          name: f.name,
+          isImage: f.mime.startsWith('image/'),
+          uploading: true,
+          attachment: null
+        } satisfies ComposerAttachment
+      }));
+      pendingItems = [...pendingItems, ...entries.map((e) => e.item)];
+
+      await Promise.all(
+        entries.map(async ({ file, item }) => {
+          try {
+            const uploaded = await store.uploadAttachment({
+              name: file.name,
+              mime: file.mime,
+              base64: file.base64
+            });
+            finishPendingUpload(item.key, uploaded);
+          } catch (e: any) {
+            failPendingUpload(item.key, e?.message || 'Upload failed');
+          }
+        })
+      );
+      return;
+    }
+
     fileInputEl?.click();
   }
 
@@ -126,16 +245,21 @@
     }
   }
 
-  function removeAttachment(id: string) {
-    pendingAttachments = pendingAttachments.filter((a) => a.id !== id);
+  function removeAttachment(key: string) {
+    const target = pendingItems.find((item) => item.key === key);
+    if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+    pendingItems = pendingItems.filter((item) => item.key !== key);
   }
 
   async function submit() {
     if (!canSend) return;
     const text = draft;
-    const atts = [...pendingAttachments];
+    const atts = [...readyAttachments];
+    for (const item of pendingItems) {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    }
     draft = '';
-    pendingAttachments = [];
+    pendingItems = [];
     if (textareaEl) {
       textareaEl.style.height = 'auto';
     }
@@ -194,21 +318,29 @@
     </div>
   {/if}
 
-  {#if pendingAttachments.length > 0}
+  {#if pendingItems.length > 0}
     <div class="att-strip" aria-label="Pending attachments">
-      {#each pendingAttachments as att (att.id)}
-        <div class="att-chip">
-          {#if att.is_image}
-            <img src={resolveAttachmentUrl(att.url)} alt={att.original_name} class="att-thumb" />
+      {#each pendingItems as item (item.key)}
+        {@const thumbSrc =
+          item.previewUrl ?? (item.attachment ? resolveAttachmentUrl(item.attachment.url) : null)}
+        <div
+          class="att-chip"
+          class:uploading={item.uploading}
+          aria-busy={item.uploading ? 'true' : undefined}
+        >
+          {#if item.isImage && thumbSrc}
+            <img src={thumbSrc} alt={item.name} class="att-thumb" />
+          {:else if item.uploading}
+            <span class="att-spinner" aria-hidden="true"></span>
           {:else}
             <Paperclip size={12} />
           {/if}
-          <span class="att-name">{att.original_name}</span>
+          <span class="att-name">{item.name}</span>
           <button
             type="button"
             class="att-remove"
-            onclick={() => removeAttachment(att.id)}
-            aria-label={`Remove ${att.original_name}`}
+            onclick={() => removeAttachment(item.key)}
+            aria-label={`Remove ${item.name}`}
           >
             <X size={12} />
           </button>
@@ -324,8 +456,10 @@
       <button
         type="button"
         class="plus-btn"
+        class:picking
         onclick={() => void handleAttachClick()}
-        disabled={uploading}
+        disabled={picking}
+        aria-busy={picking || uploading ? 'true' : undefined}
         title="Attach files or images"
         aria-label="Attach files or images"
       >
@@ -438,6 +572,27 @@
     border: 1px solid var(--border-subtle);
     font-size: 12px;
     color: var(--text-primary);
+    transition: opacity 0.12s ease;
+  }
+
+  .att-chip.uploading {
+    opacity: 0.72;
+  }
+
+  .att-spinner {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 1.5px solid var(--border-medium);
+    border-top-color: var(--text-strong);
+    animation: att-spin 0.65s linear infinite;
+    flex-shrink: 0;
+  }
+
+  @keyframes att-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   .att-thumb {
@@ -612,10 +767,21 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: background 0.12s ease, color 0.12s ease;
+    transition: background 0.1s ease, color 0.1s ease, transform 0.08s ease;
   }
 
   .plus-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .plus-btn:active {
+    transform: scale(0.92);
+    background: var(--bg-surface-active);
+    color: var(--text-strong);
+  }
+
+  .plus-btn.picking {
     background: var(--bg-surface-hover);
     color: var(--text-strong);
   }

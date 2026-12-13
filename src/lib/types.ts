@@ -382,6 +382,14 @@ export interface PickedFile {
   base64: string;
 }
 
+export interface PickedFileRef {
+  token: string;
+  name: string;
+  mime: string;
+  size: number;
+  isImage: boolean;
+}
+
 declare global {
   interface Window {
     clankers?: {
@@ -390,6 +398,8 @@ declare global {
       getAuthToken?: () => Promise<string>;
       openExternal: (url: string) => Promise<void>;
       pickFiles: () => Promise<PickedFile[]>;
+      pickFileRefs?: () => Promise<PickedFileRef[]>;
+      uploadPickedFile?: (token: string) => Promise<Attachment>;
       pickDirectory: () => Promise<string | null>;
       copyText: (text: string) => Promise<void>;
       platform: string;

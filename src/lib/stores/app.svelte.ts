@@ -888,6 +888,10 @@ class AppStore {
     return api.uploadAttachment(file);
   }
 
+  async uploadAttachmentRaw(file: File): Promise<Attachment> {
+    return api.uploadAttachmentRaw(file);
+  }
+
   // Agents Registry
   async refreshAgents() {
     try {

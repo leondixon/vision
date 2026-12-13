@@ -320,6 +320,15 @@ export const api = {
   // Attachments
   uploadAttachment: (body: { name: string; mime: string; base64: string }) =>
     req<Attachment>('/api/attachments', { method: 'POST', body: JSON.stringify(body) }),
+  uploadAttachmentRaw: (file: File) =>
+    req<Attachment>(
+      `/api/attachments/raw?name=${encodeURIComponent(file.name || 'attachment')}&mime=${encodeURIComponent(file.type || 'application/octet-stream')}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file
+      }
+    ),
   deleteAttachment: (filename: string) =>
     req<{ deleted: boolean }>(`/api/attachments/${encodeURIComponent(filename)}`, {
       method: 'DELETE'
