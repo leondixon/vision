@@ -1,14 +1,29 @@
 import type {
+  AgentStatusView,
   AntigravityUsageResponse,
   AppSettings,
+  ApprovalRequestRecord,
+  AttachedContextItem,
   Attachment,
+  BrowserScreenshot,
   Chat,
   ChatMessage,
+  ExternalIntegrationsStatus,
+  GitDiffResponse,
+  HandoffPreviewResponse,
+  HandoffRequest,
+  HandoffResponse,
   IntegrationCheck,
   IntegrationsModelsResponse,
   IntegrationsStatusResponse,
+  LinearIssueDetailResponse,
+  LinearIssuesResponse,
+  PermissionRequestEvent,
   Project,
-  SearchResults
+  SearchResults,
+  SlackChannelsResponse,
+  SlackHistoryResponse,
+  UpsertAgentRequest
 } from './types';
 
 let baseUrl = 'http://127.0.0.1:47821';
@@ -25,6 +40,10 @@ export async function initApiBase(): Promise<string> {
         baseUrl = `http://127.0.0.1:${port}`;
       }
     }
+    const rawToken = new URLSearchParams(window.location.search).get('token');
+    if (rawToken) {
+      authToken = rawToken;
+    }
   }
   if (window.clankers?.getAuthToken) {
     try {
@@ -38,6 +57,17 @@ export async function initApiBase(): Promise<string> {
 
 export function getApiBase(): string {
   return baseUrl;
+}
+
+export function getAuthToken(): string {
+  return authToken;
+}
+
+export function getWsUrl(): string {
+  const wsBase = baseUrl.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
+  const url = `${wsBase}/api/ws`;
+  if (!authToken) return url;
+  return `${url}?token=${encodeURIComponent(authToken)}`;
 }
 
 export function resolveAttachmentUrl(url: string): string {
@@ -177,11 +207,22 @@ async function readSseStream(
 export const api = {
   // Chats
   listChats: () => req<Chat[]>('/api/chats'),
-  createChat: (body: { title?: string; model?: string; project_id?: string | null }) =>
-    req<Chat>('/api/chats', { method: 'POST', body: JSON.stringify(body) }),
+  createChat: (body: {
+    title?: string;
+    model?: string;
+    agent_id?: string;
+    project_id?: string | null;
+    handoff_from_chat_id?: string | null;
+  }) => req<Chat>('/api/chats', { method: 'POST', body: JSON.stringify(body) }),
   updateChat: (
     id: string,
-    body: { title?: string; model?: string; project_id?: string; pinned?: boolean }
+    body: {
+      title?: string;
+      model?: string;
+      agent_id?: string;
+      project_id?: string;
+      pinned?: boolean;
+    }
   ) => req<Chat>(`/api/chats/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteChat: (id: string) => req<{ deleted: boolean }>(`/api/chats/${id}`, { method: 'DELETE' }),
 
@@ -203,7 +244,13 @@ export const api = {
 
   streamMessage: (
     chatId: string,
-    body: { content: string; model?: string; attachments?: Attachment[] },
+    body: {
+      content: string;
+      model?: string;
+      agent_id?: string;
+      attachments?: Attachment[];
+      context_items?: AttachedContextItem[];
+    },
     handlers: ChatStreamHandlers,
     signal?: AbortSignal
   ) => readSseStream(`${baseUrl}/api/chats/${chatId}/messages/stream`, body, handlers, signal),
@@ -220,6 +267,55 @@ export const api = {
       handlers,
       signal
     ),
+
+  // Git Diff & Handoff
+  getChatDiff: (chatId: string) => req<GitDiffResponse>(`/api/chats/${chatId}/diff`),
+  previewHandoff: (chatId: string) =>
+    req<HandoffPreviewResponse>(`/api/chats/${chatId}/handoff/preview`, {
+      method: 'POST',
+      body: JSON.stringify({})
+    }),
+  createHandoff: (chatId: string, body: HandoffRequest) =>
+    req<HandoffResponse>(`/api/chats/${chatId}/handoff`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+
+  // Agents Registry
+  listAgents: () => req<AgentStatusView[]>('/api/agents'),
+  createAgent: (body: UpsertAgentRequest) =>
+    req<AgentStatusView>('/api/agents', { method: 'POST', body: JSON.stringify(body) }),
+  updateAgent: (id: string, body: UpsertAgentRequest) =>
+    req<AgentStatusView>(`/api/agents/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body)
+    }),
+  deleteAgent: (id: string) =>
+    req<{ deleted: boolean }>(`/api/agents/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    }),
+
+  // Permissions (ACP request_permission)
+  listPermissions: () => req<PermissionRequestEvent[]>('/api/permissions'),
+  respondPermission: (
+    id: string,
+    body: { outcome: 'selected' | 'cancelled'; option_id?: string }
+  ) =>
+    req<{ resolved: boolean }>(`/api/permissions/${encodeURIComponent(id)}/respond`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
+
+  // Approvals (Linear / Slack mutation gate)
+  listApprovals: () => req<ApprovalRequestRecord[]>('/api/approvals'),
+  respondApproval: (
+    id: string,
+    body: { decision: 'approve' | 'reject'; edited_payload?: any; reason?: string }
+  ) =>
+    req<ApprovalRequestRecord>(`/api/approvals/${encodeURIComponent(id)}/respond`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }),
 
   // Attachments
   uploadAttachment: (body: { name: string; mime: string; base64: string }) =>
@@ -264,5 +360,31 @@ export const api = {
   getAntigravityUsage: (refresh = false) =>
     req<AntigravityUsageResponse>(
       `/api/integrations/antigravity/usage?refresh=${refresh ? 'true' : 'false'}`
-    )
+    ),
+
+  // External Integrations (Linear, Slack, Browser)
+  getExternalStatus: () => req<ExternalIntegrationsStatus>('/api/integrations/external/status'),
+  listLinearIssues: (params?: { q?: string; status?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.q) qs.set('q', params.q);
+    if (params?.status) qs.set('status', params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return req<LinearIssuesResponse>(`/api/integrations/linear/issues${suffix}`);
+  },
+  getLinearIssue: (id: string) =>
+    req<LinearIssueDetailResponse>(`/api/integrations/linear/issues/${encodeURIComponent(id)}`),
+  listSlackChannels: () => req<SlackChannelsResponse>('/api/integrations/slack/channels'),
+  getSlackHistory: (channel: string, params?: { thread_ts?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.thread_ts) qs.set('thread_ts', params.thread_ts);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return req<SlackHistoryResponse>(
+      `/api/integrations/slack/channels/${encodeURIComponent(channel)}/history${suffix}`
+    );
+  },
+  listBrowserScreenshots: (chatId?: string) => {
+    const suffix = chatId ? `?chat_id=${encodeURIComponent(chatId)}` : '';
+    return req<BrowserScreenshot[]>(`/api/integrations/browser/screenshots${suffix}`);
+  }
 };

@@ -7,9 +7,15 @@
     value?: string;
     onChange?: (modelId: string) => void;
     compact?: boolean;
+    placement?: 'up' | 'down';
   }
 
-  let { value = undefined, onChange = undefined, compact = false }: Props = $props();
+  let {
+    value = undefined,
+    onChange = undefined,
+    compact = false,
+    placement = 'up'
+  }: Props = $props();
 
   let open = $state(false);
   let menuEl = $state<HTMLDivElement | null>(null);
@@ -125,6 +131,7 @@
     <div
       bind:this={menuEl}
       class="mpm-menu"
+      class:down={placement === 'down'}
       role="menu"
       aria-label="Select model"
       tabindex="-1"
@@ -270,6 +277,13 @@
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
     z-index: 200;
     outline: none;
+  }
+
+  .mpm-menu.down {
+    bottom: auto;
+    top: calc(100% + 6px);
+    left: auto;
+    right: 0;
   }
 
   .mpm-section-title {

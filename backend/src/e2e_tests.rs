@@ -1,0 +1,966 @@
+use crate::acp_manager::{AcpStreamEvent, AcpTurnRequest};
+use crate::agent_registry::{self, AgentRegistry};
+use crate::build_app;
+use crate::db::Database;
+use crate::models::{
+    AppSettings, AttachedContextItem, ChatMessage, CreateChatReq, CreateProjectReq,
+    PermissionDecisionReq,
+};
+use crate::routes::AppState;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot};
+
+async fn spawn_test_server(auth_token: &str) -> (SocketAddr, AppState, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let agents = AgentRegistry::open_in_temp().unwrap();
+    let state = AppState::new(db, agents, addr.port());
+    let app = build_app(state.clone(), Arc::new(auth_token.to_string()));
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, state, handle)
+}
+
+fn clankers_cli_bin() -> PathBuf {
+    let dir = agent_registry::resolve_clankers_cli_dir()
+        .expect("resolve_clankers_cli_dir should find target/debug");
+    let bin = dir.join("clankers");
+    assert!(
+        bin.is_file(),
+        "Expected compiled `clankers` binary at {} — run `cargo build --bins` first",
+        bin.display()
+    );
+    bin
+}
+
+fn mock_user_message(id: &str, chat_id: &str, content: &str) -> ChatMessage {
+    ChatMessage {
+        id: id.into(),
+        chat_id: chat_id.into(),
+        role: "user".into(),
+        content: content.into(),
+        model: None,
+        attachments: vec![],
+        thoughts: vec![],
+        tool_calls: vec![],
+        context_items: vec![],
+        created_at: chrono::Utc::now().to_rfc3339(),
+    }
+}
+
+// ============================================================================
+// 1. ACP Lifecycle: streaming thoughts, tool calls, interactive permissions,
+//    session reuse, and env credential stripping
+// ============================================================================
+
+#[tokio::test]
+async fn test_acp_lifecycle_thoughts_tools_permissions_reuse_and_env_stripping() {
+    let (_addr, state, server_handle) = spawn_test_server("").await;
+
+    // Ensure raw keys exist in parent env to prove AcpSessionManager strips them
+    std::env::set_var("LINEAR_API_KEY", "lin_secret_should_be_stripped");
+    std::env::set_var("SLACK_BOT_TOKEN", "xoxb-secret-should-be-stripped");
+    std::env::set_var("MOCK_ACP_FAST", "1");
+
+    let cwd = std::env::temp_dir();
+    let cwd_str = cwd.to_string_lossy().to_string();
+    let mut settings = AppSettings::default();
+    settings.execution_mode = "Ask every time".into();
+    settings.antigravity_working_dir = cwd_str.clone();
+
+    let chat_id = "chat-acp-e2e".to_string();
+
+    // Turn 1: envcheck + permission approve (allow_once)
+    let (tx1, mut rx1) = mpsc::channel::<AcpStreamEvent>(64);
+    let (_cancel_tx1, cancel_rx1) = oneshot::channel::<()>();
+    let mgr1 = state.acp_manager.clone();
+    let req1 = AcpTurnRequest {
+        chat_id: chat_id.clone(),
+        agent_id: "mock".into(),
+        model: Some("mock-default".into()),
+        project: None,
+        history: vec![mock_user_message(
+            "m1",
+            &chat_id,
+            "Please run envcheck with permission",
+        )],
+        context_block: String::new(),
+        settings: settings.clone(),
+        attachments_dir: state.db.attachments_dir.clone(),
+    };
+    let turn1_handle = tokio::spawn(async move { mgr1.stream_turn(req1, tx1, cancel_rx1).await });
+
+    // Wait for interactive permission request and approve it with allow_once
+    let perm_id = loop {
+        let pending = state.acp_manager.list_pending_permissions().await;
+        if let Some(p) = pending.first() {
+            assert_eq!(p.chat_id, chat_id);
+            assert_eq!(p.agent_id, "mock");
+            assert!(p.options.iter().any(|o| o.option_id == "allow_once"));
+            break p.id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    state
+        .acp_manager
+        .resolve_permission(
+            &perm_id,
+            PermissionDecisionReq {
+                outcome: "selected".into(),
+                option_id: Some("allow_once".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut deltas1 = String::new();
+    let mut thoughts1 = Vec::new();
+    let mut tools1 = Vec::new();
+    while let Some(ev) = rx1.recv().await {
+        match ev {
+            AcpStreamEvent::Delta(t) => deltas1.push_str(&t),
+            AcpStreamEvent::Thought(t) => thoughts1.push(t),
+            AcpStreamEvent::ToolCall(tc) => tools1.push(tc),
+            AcpStreamEvent::Error(e) => panic!("unexpected stream error: {e}"),
+        }
+    }
+    turn1_handle.await.unwrap().unwrap();
+
+    assert!(!thoughts1.is_empty(), "expected agent_thought_chunk events");
+    assert!(
+        tools1.iter().any(|t| t.status == "completed"),
+        "expected completed tool calls"
+    );
+    assert!(
+        deltas1.contains("Permission decision: `selected:allow_once`"),
+        "expected allow_once decision in output, got: {deltas1}"
+    );
+    assert!(
+        deltas1.contains(
+            "Env check: session_token=true, api_url=true, linear_stripped=true, slack_stripped=true"
+        ),
+        "expected credentials stripped & session token injected, got: {deltas1}"
+    );
+
+    let sid_after_turn1 = state
+        .acp_manager
+        .get_live_session_id(&chat_id, "mock", &cwd_str)
+        .await
+        .expect("live ACP session should be cached after turn 1");
+
+    // Turn 2: same session reused + permission DENY (reject_once)
+    let (tx2, mut rx2) = mpsc::channel::<AcpStreamEvent>(64);
+    let (_cancel_tx2, cancel_rx2) = oneshot::channel::<()>();
+    let mgr2 = state.acp_manager.clone();
+    let req2 = AcpTurnRequest {
+        chat_id: chat_id.clone(),
+        agent_id: "mock".into(),
+        model: Some("mock-default".into()),
+        project: None,
+        history: vec![
+            mock_user_message("m1", &chat_id, "Please run envcheck with permission"),
+            mock_user_message("m2", &chat_id, "Please run another permission action"),
+        ],
+        context_block: String::new(),
+        settings: settings.clone(),
+        attachments_dir: state.db.attachments_dir.clone(),
+    };
+    let turn2_handle = tokio::spawn(async move { mgr2.stream_turn(req2, tx2, cancel_rx2).await });
+
+    let perm_id2 = loop {
+        let pending = state.acp_manager.list_pending_permissions().await;
+        if let Some(p) = pending.first() {
+            break p.id.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    state
+        .acp_manager
+        .resolve_permission(
+            &perm_id2,
+            PermissionDecisionReq {
+                outcome: "selected".into(),
+                option_id: Some("reject_once".into()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut deltas2 = String::new();
+    let mut tools2 = Vec::new();
+    while let Some(ev) = rx2.recv().await {
+        match ev {
+            AcpStreamEvent::Delta(t) => deltas2.push_str(&t),
+            AcpStreamEvent::ToolCall(tc) => tools2.push(tc),
+            AcpStreamEvent::Error(e) => panic!("unexpected stream error: {e}"),
+            _ => {}
+        }
+    }
+    turn2_handle.await.unwrap().unwrap();
+
+    assert!(
+        deltas2.contains("Permission decision: `selected:reject_once`"),
+        "expected reject_once in output, got: {deltas2}"
+    );
+    assert!(
+        tools2.iter().any(|t| t.status == "failed"),
+        "denied tool call should report failed status"
+    );
+
+    let sid_after_turn2 = state
+        .acp_manager
+        .get_live_session_id(&chat_id, "mock", &cwd_str)
+        .await
+        .expect("live ACP session should still be cached");
+    assert_eq!(
+        sid_after_turn1, sid_after_turn2,
+        "ACP sessionId should be reused across turns"
+    );
+
+    let evicted = state.acp_manager.evict_chat_sessions(&chat_id).await;
+    assert_eq!(evicted, 1);
+    server_handle.abort();
+}
+
+// ============================================================================
+// 2. Thread Handoff & Git Diff
+// ============================================================================
+
+#[tokio::test]
+async fn test_git_diff_and_thread_handoff_endpoints() {
+    let (addr, state, server_handle) = spawn_test_server("ui-secret").await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Create a temp git repo with a committed file and local edits
+    let repo_dir =
+        std::env::temp_dir().join(format!("clankers-handoff-repo-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+    };
+    assert!(run_git(&["init"]).status.success());
+    run_git(&["config", "user.email", "test@clankers.local"]);
+    run_git(&["config", "user.name", "Clankers Test"]);
+    std::fs::write(repo_dir.join("app.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+    assert!(run_git(&["add", "."]).status.success());
+    assert!(run_git(&["commit", "-m", "initial"]).status.success());
+    std::fs::write(repo_dir.join("app.rs"), "fn main() { println!(\"v2\"); }\n").unwrap();
+
+    let proj = state
+        .db
+        .create_project(CreateProjectReq {
+            name: "HandoffRepo".into(),
+            description: "Test repo".into(),
+            path: Some(repo_dir.to_string_lossy().to_string()),
+            color: "#1884fc".into(),
+        })
+        .unwrap();
+
+    // Set execution_mode="Off" so any permission check triggered by attached ENG-101 text
+    // ("permission prompts") exercises the auto-approve path cleanly without blocking.
+    let mut settings = state.db.get_settings().unwrap();
+    settings.execution_mode = "Off".into();
+    state.db.save_settings(&settings).unwrap();
+
+    let chat = state
+        .db
+        .create_chat(CreateChatReq {
+            title: Some("Refactor parser".into()),
+            model: Some("neon".into()),
+            agent_id: Some("agy".into()),
+            project_id: Some(proj.id.clone()),
+            handoff_from_chat_id: None,
+        })
+        .unwrap();
+    state
+        .db
+        .create_message(&chat.id, "user", "Update app.rs to v2", None, vec![])
+        .unwrap();
+    state
+        .db
+        .create_message(
+            &chat.id,
+            "assistant",
+            "Updated app.rs to print v2.",
+            Some("neon"),
+            vec![],
+        )
+        .unwrap();
+
+    // GET /api/chats/{id}/diff
+    let diff_resp: Value = client
+        .get(format!("{base}/api/chats/{}/diff", chat.id))
+        .bearer_auth("ui-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(diff_resp["available"], true);
+    assert_eq!(diff_resp["files"].as_array().unwrap().len(), 1);
+    assert!(diff_resp["raw_diff"].as_str().unwrap().contains("v2"));
+
+    // POST /api/chats/{id}/handoff/preview
+    let preview: Value = client
+        .post(format!("{base}/api/chats/{}/handoff/preview", chat.id))
+        .bearer_auth("ui-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview["source_chat_id"], chat.id);
+    assert!(preview["summary"]
+        .as_str()
+        .unwrap()
+        .contains("Refactor parser"));
+    assert_eq!(preview["git_diff"]["available"], true);
+
+    // POST /api/chats/{id}/handoff
+    let handoff_resp = client
+        .post(format!("{base}/api/chats/{}/handoff", chat.id))
+        .bearer_auth("ui-secret")
+        .json(&json!({
+            "target_agent_id": "mock",
+            "instructions": "Write unit tests for v2.",
+            "include_git_diff": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(handoff_resp.status(), 201);
+    let body: Value = handoff_resp.json().await.unwrap();
+    assert_eq!(body["chat"]["agent_id"], "mock");
+    assert_eq!(body["chat"]["project_id"], proj.id);
+    assert_eq!(body["chat"]["handoff_from_chat_id"], chat.id);
+    let prompt = body["initial_prompt"].as_str().unwrap();
+    assert!(prompt.contains("Refactor parser"));
+    assert!(prompt.contains("Write unit tests for v2."));
+    assert!(prompt.contains("app.rs"));
+
+    let _ = std::fs::remove_dir_all(&repo_dir);
+    server_handle.abort();
+}
+
+// ============================================================================
+// 3. Linear / Slack / Browser endpoints + Session Token Least-Privilege 403
+// ============================================================================
+
+#[tokio::test]
+async fn test_external_integrations_and_session_token_least_privilege() {
+    // Use EMPTY CLANKERS_AUTH_TOKEN to prove AgentSession tokens are STILL
+    // strictly enforced and blocked from non-integration endpoints!
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Status endpoint
+    let status: Value = client
+        .get(format!("{base}/api/integrations/external/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["linear"]["mock"], true);
+    assert_eq!(status["slack"]["mock"], true);
+
+    // Mint scoped agent session token
+    let session_tok = state.session_tokens.mint("chat-sec", "mock", "/tmp");
+
+    // Allowed: Linear list & get
+    let issues_resp = client
+        .get(format!("{base}/api/integrations/linear/issues?q=ENG-101"))
+        .bearer_auth(&session_tok.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issues_resp.status(), 200);
+    let issues_val: Value = issues_resp.json().await.unwrap();
+    assert_eq!(issues_val["mock"], true);
+    assert_eq!(issues_val["issues"][0]["identifier"], "ENG-101");
+
+    // Allowed: Slack channels & history
+    let ch_resp = client
+        .get(format!("{base}/api/integrations/slack/channels"))
+        .bearer_auth(&session_tok.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ch_resp.status(), 200);
+
+    // Allowed: Browser capture (automatically inherits chat_id from AgentSession!)
+    let cap_resp = client
+        .post(format!("{base}/api/integrations/browser/capture"))
+        .bearer_auth(&session_tok.token)
+        .json(&json!({ "url": "https://example.org", "title": "Example Org" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_resp.status(), 201);
+    let shot: Value = cap_resp.json().await.unwrap();
+    assert_eq!(shot["chat_id"], "chat-sec");
+    let shot_filename = shot["filename"].as_str().unwrap().to_string();
+
+    // Allowed: GET /api/attachments/{filename}
+    let att_get = client
+        .get(format!("{base}/api/attachments/{shot_filename}"))
+        .bearer_auth(&session_tok.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(att_get.status(), 200);
+
+    // Forbidden (403) for AgentSession:
+    for (method, path) in [
+        ("GET", "/api/chats"),
+        ("GET", "/api/settings"),
+        ("GET", "/api/agents"),
+        ("GET", "/api/approvals"),
+        ("POST", "/api/approvals/appr-1/respond"),
+        ("DELETE", &format!("/api/attachments/{shot_filename}")),
+    ] {
+        let req = match method {
+            "GET" => client.get(format!("{base}{path}")),
+            "POST" => client.post(format!("{base}{path}")).json(&json!({})),
+            "DELETE" => client.delete(format!("{base}{path}")),
+            _ => unreachable!(),
+        };
+        let resp = req.bearer_auth(&session_tok.token).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            403,
+            "AgentSession must get 403 on {method} {path}"
+        );
+    }
+
+    server_handle.abort();
+}
+
+// ============================================================================
+// 4. Approval Gate Pause/Resume with Real `clankers` CLI Binary
+//    (Approve with Edited Payload + Reject)
+// ============================================================================
+
+#[tokio::test]
+async fn test_real_clankers_cli_approval_gate_edit_approve_and_reject() {
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+    let cli = clankers_cli_bin();
+    let session_tok = state.session_tokens.mint("chat-cli-appr", "mock", "/tmp");
+
+    // 4a. Spawn `clankers slack post` -> pauses at approval gate -> UI approves with edited text
+    let child1 = Command::new(&cli)
+        .args([
+            "slack",
+            "post",
+            "C01-ENG",
+            "--text",
+            "Draft from agent",
+            "--json",
+        ])
+        .env("CLANKERS_API_URL", &base)
+        .env("CLANKERS_SESSION_TOKEN", &session_tok.token)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Poll UI endpoint GET /api/approvals until pending approval appears
+    let appr_id = loop {
+        let pending: Vec<Value> = client
+            .get(format!("{base}/api/approvals"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(first) = pending.first() {
+            assert_eq!(first["source"], "slack");
+            assert_eq!(first["action"], "slack.post");
+            assert_eq!(first["chat_id"], "chat-cli-appr");
+            assert_eq!(first["payload"]["text"], "Draft from agent");
+            break first["id"].as_str().unwrap().to_string();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    // Approve with edited payload
+    let approve_resp = client
+        .post(format!("{base}/api/approvals/{appr_id}/respond"))
+        .json(&json!({
+            "decision": "approve",
+            "edited_payload": {
+                "channel": "C01-ENG",
+                "text": "Approved and edited by human!"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), 200);
+
+    let out1 = child1.wait_with_output().await.unwrap();
+    assert!(
+        out1.status.success(),
+        "clankers CLI should succeed after approval; stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let cli_json: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(cli_json["approved"], true);
+    assert_eq!(cli_json["edited"], true);
+    assert_eq!(cli_json["message"]["text"], "Approved and edited by human!");
+
+    // Confirm Slack history contains the edited message
+    let hist: Value = client
+        .get(format!("{base}/api/integrations/slack/channels/C01-ENG/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hist["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["text"] == "Approved and edited by human!"));
+
+    // 4b. Spawn `clankers linear comment` -> UI rejects -> CLI exits non-zero
+    let child2 = Command::new(&cli)
+        .args([
+            "linear",
+            "comment",
+            "ENG-101",
+            "--body",
+            "Premature comment",
+            "--json",
+        ])
+        .env("CLANKERS_API_URL", &base)
+        .env("CLANKERS_SESSION_TOKEN", &session_tok.token)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let appr_id2 = loop {
+        let pending: Vec<Value> = client
+            .get(format!("{base}/api/approvals"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(first) = pending.first() {
+            assert_eq!(first["action"], "linear.comment");
+            break first["id"].as_str().unwrap().to_string();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    let reject_resp = client
+        .post(format!("{base}/api/approvals/{appr_id2}/respond"))
+        .json(&json!({
+            "decision": "reject",
+            "reason": "Wait for CI green"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reject_resp.status(), 200);
+
+    let out2 = child2.wait_with_output().await.unwrap();
+    assert!(!out2.status.success(), "rejected CLI call must exit non-zero");
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        stderr2.contains("403") || stderr2.to_lowercase().contains("reject"),
+        "stderr should report rejection, got: {stderr2}"
+    );
+
+    // Ensure comment was NOT added to ENG-101
+    let issue: Value = client
+        .get(format!("{base}/api/integrations/linear/issues/ENG-101"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!issue["issue"]["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["body"] == "Premature comment"));
+
+    server_handle.abort();
+}
+
+// ============================================================================
+// 5. Context Pre-Fetch & Injection + Persisted Thoughts/ToolCalls/ContextItems
+// ============================================================================
+
+#[tokio::test]
+async fn test_stream_chat_with_context_prefetch_and_persistence() {
+    std::env::set_var("MOCK_ACP_FAST", "1");
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Set execution_mode="Off" so any permission check triggered by attached ENG-101 text
+    // ("permission prompts") exercises the auto-approve path cleanly without blocking.
+    let mut settings = state.db.get_settings().unwrap();
+    settings.execution_mode = "Off".into();
+    state.db.save_settings(&settings).unwrap();
+
+    let chat = state
+        .db
+        .create_chat(CreateChatReq {
+            title: Some("New Chat".into()),
+            model: Some("mock-default".into()),
+            agent_id: Some("mock".into()),
+            project_id: None,
+            handoff_from_chat_id: None,
+        })
+        .unwrap();
+
+    let ctx_item = AttachedContextItem {
+        id: "ctx-eng-101".into(),
+        kind: "linear".into(),
+        ref_id: "ENG-101".into(),
+        title: "ENG-101: ACP persistence".into(),
+        subtitle: "In Progress".into(),
+        url: Some("https://linear.app/clankers/issue/ENG-101".into()),
+        snippet: "Keep ACP stdio sessions warm".into(),
+        metadata: None,
+    };
+
+    let resp = client
+        .post(format!("{base}/api/chats/{}/messages/stream", chat.id))
+        .json(&json!({
+            "content": "Summarize the attached issue",
+            "agent_id": "mock",
+            "context_items": [ctx_item]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let sse_text = resp.text().await.unwrap();
+
+    assert!(sse_text.contains("event: user_message"));
+    assert!(sse_text.contains("event: thought"));
+    assert!(sse_text.contains("event: tool_call"));
+    assert!(sse_text.contains("event: delta"));
+    assert!(sse_text.contains("event: done"));
+    assert!(
+        sse_text.contains("Attached context block detected and included"),
+        "expected mock ACP to receive <attached_context>, got SSE:\n{sse_text}"
+    );
+
+    let msgs = state.db.list_messages(&chat.id).unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].role, "user");
+    assert_eq!(msgs[0].context_items.len(), 1);
+    assert_eq!(msgs[0].context_items[0].ref_id, "ENG-101");
+
+    assert_eq!(msgs[1].role, "assistant");
+    assert!(!msgs[1].thoughts.is_empty());
+    assert!(!msgs[1].tool_calls.is_empty());
+    assert!(msgs[1]
+        .content
+        .contains("Attached context block detected and included"));
+
+    let _ = state.acp_manager.evict_chat_sessions(&chat.id).await;
+    server_handle.abort();
+}
+
+// ============================================================================
+// 6. Full End-to-End Loop:
+//    POST /messages/stream -> clankers-mock-acp -> `clankers` CLI -> Approval Gate -> UI Approve -> SSE Done
+// ============================================================================
+
+#[tokio::test]
+async fn test_full_mock_acp_to_clankers_cli_to_approval_gate_loop() {
+    std::env::set_var("MOCK_ACP_FAST", "1");
+    let _ = clankers_cli_bin(); // assert binary is built
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Set execution_mode="Off" so any permission check triggered by attached ENG-101 text
+    // ("permission prompts") exercises the auto-approve path cleanly without blocking.
+    let mut settings = state.db.get_settings().unwrap();
+    settings.execution_mode = "Off".into();
+    state.db.save_settings(&settings).unwrap();
+
+    let chat = state
+        .db
+        .create_chat(CreateChatReq {
+            title: Some("Full CLI Approval Loop".into()),
+            model: Some("mock-default".into()),
+            agent_id: Some("mock".into()),
+            project_id: None,
+            handoff_from_chat_id: None,
+        })
+        .unwrap();
+
+    // Launch streaming chat turn where mock ACP invokes `clankers slack post ...`
+    let base_for_stream = base.clone();
+    let chat_id_for_stream = chat.id.clone();
+    let client_for_stream = client.clone();
+    let stream_handle = tokio::spawn(async move {
+        let resp = client_for_stream
+            .post(format!(
+                "{base_for_stream}/api/chats/{chat_id_for_stream}/messages/stream"
+            ))
+            .json(&json!({
+                "content": "cli: slack post C01-ENG --text \"Hello from mock ACP via CLI\" --json",
+                "agent_id": "mock"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.text().await.unwrap()
+    });
+
+    // Wait for the approval request triggered by `clankers-mock-acp` -> `clankers` CLI
+    let appr_id = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let pending: Vec<Value> = client
+                .get(format!("{base}/api/approvals"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(found) = pending
+                .iter()
+                .find(|a| a["chat_id"] == chat.id && a["action"] == "slack.post")
+            {
+                return found["id"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Timed out waiting for approval request from mock ACP -> clankers CLI");
+
+    // Approve with edited text from the UI
+    let approve_resp = client
+        .post(format!("{base}/api/approvals/{appr_id}/respond"))
+        .json(&json!({
+            "decision": "approve",
+            "edited_payload": {
+                "channel": "C01-ENG",
+                "text": "Hello from mock ACP (human approved)"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), 200);
+
+    let sse_text = tokio::time::timeout(Duration::from_secs(15), stream_handle)
+        .await
+        .expect("Timed out waiting for SSE turn to complete")
+        .unwrap();
+    assert!(sse_text.contains("event: done"));
+    assert!(
+        sse_text.contains("Hello from mock ACP (human approved)"),
+        "expected approved CLI output in assistant response, got:\n{sse_text}"
+    );
+
+    // Verify Slack history persisted the approved message
+    let hist: Value = client
+        .get(format!("{base}/api/integrations/slack/channels/C01-ENG/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hist["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["text"] == "Hello from mock ACP (human approved)"));
+
+    let _ = state.acp_manager.evict_chat_sessions(&chat.id).await;
+    server_handle.abort();
+}
+
+// ============================================================================
+// 7. Regression test: Multi-turn reused ACP session does not resend prior
+//    assistant reply (which would spuriously re-trigger permissions on turn 2)
+// ============================================================================
+
+#[tokio::test]
+async fn test_multiturn_reused_acp_session_skips_prior_assistant_reply() {
+    std::env::set_var("MOCK_ACP_FAST", "1");
+    let _ = clankers_cli_bin();
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Ensure execution_mode is "Ask every time" so a spurious permission would block!
+    let mut settings = state.db.get_settings().unwrap();
+    settings.execution_mode = "Ask every time".into();
+    state.db.save_settings(&settings).unwrap();
+
+    let chat = state
+        .db
+        .create_chat(CreateChatReq {
+            title: Some("Multi-turn regression".into()),
+            model: Some("mock-default".into()),
+            agent_id: Some("mock".into()),
+            project_id: None,
+            handoff_from_chat_id: None,
+        })
+        .unwrap();
+
+    // Turn 1: triggers permission prompt -> approve once -> assistant message saved with "Permission decision"
+    let base1 = base.clone();
+    let cid1 = chat.id.clone();
+    let cli1 = client.clone();
+    let t1_handle = tokio::spawn(async move {
+        let resp = cli1
+            .post(format!("{base1}/api/chats/{cid1}/messages/stream"))
+            .json(&json!({
+                "content": "Please run permission check",
+                "agent_id": "mock"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.text().await.unwrap()
+    });
+
+    let perm_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let pending: Vec<Value> = client
+                .get(format!("{base}/api/permissions"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(p) = pending.iter().find(|p| p["chat_id"] == chat.id) {
+                return p["id"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("Turn 1 should request permission");
+
+    client
+        .post(format!("{base}/api/permissions/{perm_id}/respond"))
+        .json(&json!({ "outcome": "selected", "option_id": "allow_once" }))
+        .send()
+        .await
+        .unwrap();
+
+    let sse1 = tokio::time::timeout(Duration::from_secs(10), t1_handle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sse1.contains("Permission decision: `selected:allow_once`"));
+
+    // Turn 2 on SAME reused session: CLI slack post (does NOT contain "permission")
+    // Must NOT trigger a spurious ACP permission request, only the Slack approval gate!
+    let base2 = base.clone();
+    let cid2 = chat.id.clone();
+    let cli2 = client.clone();
+    let t2_handle = tokio::spawn(async move {
+        let resp = cli2
+            .post(format!("{base2}/api/chats/{cid2}/messages/stream"))
+            .json(&json!({
+                "content": "cli: slack post C01-ENG --text \"Turn 2 clean\" --json",
+                "agent_id": "mock"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.text().await.unwrap()
+    });
+
+    let appr_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let perms: Vec<Value> = client
+                .get(format!("{base}/api/permissions"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(
+                perms.is_empty(),
+                "Turn 2 must NOT trigger spurious permission request, got: {perms:?}"
+            );
+
+            let pending: Vec<Value> = client
+                .get(format!("{base}/api/approvals"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(a) = pending
+                .iter()
+                .find(|a| a["chat_id"] == chat.id && a["action"] == "slack.post")
+            {
+                return a["id"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Turn 2 should reach Slack approval gate without hanging on permission");
+
+    client
+        .post(format!("{base}/api/approvals/{appr_id}/respond"))
+        .json(&json!({ "decision": "approve" }))
+        .send()
+        .await
+        .unwrap();
+
+    let sse2 = tokio::time::timeout(Duration::from_secs(10), t2_handle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(sse2.contains("event: done"));
+    assert!(sse2.contains("Turn 2 clean"));
+    assert!(
+        !sse2.contains("Permission decision"),
+        "Turn 2 must not contain spurious permission decision: {sse2}"
+    );
+
+    let _ = state.acp_manager.evict_chat_sessions(&chat.id).await;
+    server_handle.abort();
+}

@@ -1,10 +1,17 @@
+use crate::acp_manager::{AcpSessionManager, AcpStreamEvent, AcpTurnRequest, SessionTokenInfo, SessionTokenStore};
+use crate::agent_registry::AgentRegistry;
+use crate::approval_gate::{ApprovalGate, ApprovalOutcome};
 use crate::db::Database;
+use crate::external_integrations::{
+    BrowserCaptureReq, ExternalIntegrations, LinearCommentReq, LinearUpdateReq, SlackPostReq,
+};
+use crate::git_diff;
 use crate::integrations;
-use crate::llm;
 use crate::models::*;
+use crate::ws::{self, EventHub, ServerEvent};
 use axum::{
-    extract::{Path, Query, State},
-    http::{header, StatusCode},
+    extract::{Extension, Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -16,9 +23,10 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::Utc;
 use futures_util::stream::Stream;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -27,17 +35,43 @@ use uuid::Uuid;
 
 const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
 
+#[derive(Debug, Clone)]
+pub enum AuthContext {
+    UiClient,
+    AgentSession(SessionTokenInfo),
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
     pub active_streams: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    pub agents: AgentRegistry,
+    pub acp_manager: AcpSessionManager,
+    pub events: EventHub,
+    pub session_tokens: SessionTokenStore,
+    pub external: ExternalIntegrations,
+    pub approval_gate: ApprovalGate,
+    pub port: u16,
 }
 
 impl AppState {
-    pub fn new(db: Database) -> Self {
+    pub fn new(db: Database, agents: AgentRegistry, port: u16) -> Self {
+        let events = EventHub::new();
+        let session_tokens = SessionTokenStore::new();
+        let acp_manager =
+            AcpSessionManager::new(agents.clone(), session_tokens.clone(), events.clone(), port);
+        let external = ExternalIntegrations::new();
+        let approval_gate = ApprovalGate::new();
         Self {
             db,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
+            agents,
+            acp_manager,
+            events,
+            session_tokens,
+            external,
+            approval_gate,
+            port,
         }
     }
 }
@@ -45,11 +79,27 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/ws", get(ws::ws_handler))
+        // Agents
+        .route("/api/agents", get(list_agents).post(create_agent))
+        .route(
+            "/api/agents/{id}",
+            patch(update_agent).delete(delete_agent),
+        )
+        // Permissions & Approvals
+        .route("/api/permissions", get(list_permissions))
+        .route("/api/permissions/{id}/respond", post(respond_permission))
+        .route("/api/approvals", get(list_approvals))
+        .route("/api/approvals/{id}/respond", post(respond_approval))
+        // Chats, Messages, Diff & Handoff
         .route("/api/chats", get(list_chats).post(create_chat))
         .route(
             "/api/chats/{id}",
             get(get_chat).patch(update_chat).delete(delete_chat),
         )
+        .route("/api/chats/{id}/diff", get(get_chat_diff))
+        .route("/api/chats/{id}/handoff/preview", post(preview_handoff))
+        .route("/api/chats/{id}/handoff", post(execute_handoff))
         .route(
             "/api/chats/{id}/messages",
             get(list_messages).delete(clear_chat_messages),
@@ -65,11 +115,13 @@ pub fn build_router(state: AppState) -> Router {
             "/api/messages/{id}",
             patch(update_message).delete(delete_message),
         )
+        // Attachments
         .route("/api/attachments", post(upload_attachment))
         .route(
             "/api/attachments/{filename}",
             get(serve_attachment).delete(delete_attachment),
         )
+        // Projects
         .route("/api/projects", get(list_projects).post(create_project))
         .route(
             "/api/projects/{id}",
@@ -77,12 +129,42 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(update_project)
                 .delete(delete_project),
         )
+        // Settings & Search
         .route("/api/settings", get(get_settings).patch(patch_settings))
         .route("/api/search", get(search))
+        // Provider Integrations (Antigravity & Claude Code)
         .route("/api/integrations/status", get(integrations_status))
         .route("/api/integrations/models", get(integrations_models))
         .route("/api/integrations/test", post(test_integration))
         .route("/api/integrations/antigravity/usage", get(antigravity_usage))
+        // External Integrations (Linear, Slack, Browser)
+        .route(
+            "/api/integrations/external/status",
+            get(external_integrations_status),
+        )
+        .route("/api/integrations/linear/issues", get(list_linear_issues))
+        .route(
+            "/api/integrations/linear/issues/{id}",
+            get(get_linear_issue).patch(update_linear_issue),
+        )
+        .route(
+            "/api/integrations/linear/issues/{id}/comments",
+            post(add_linear_comment),
+        )
+        .route("/api/integrations/slack/channels", get(list_slack_channels))
+        .route(
+            "/api/integrations/slack/channels/{channel}/history",
+            get(get_slack_history),
+        )
+        .route("/api/integrations/slack/messages", post(post_slack_message))
+        .route(
+            "/api/integrations/browser/capture",
+            post(capture_browser_screenshot),
+        )
+        .route(
+            "/api/integrations/browser/screenshots",
+            get(list_browser_screenshots),
+        )
         .with_state(state)
 }
 
@@ -113,12 +195,167 @@ fn derive_chat_title(content: &str, attachments: &[Attachment]) -> String {
     }
 }
 
+fn resolve_chat_workspace(state: &AppState, chat: &Chat, settings: &AppSettings) -> PathBuf {
+    if let Some(pid) = chat.project_id.as_deref() {
+        if let Ok(Some(proj)) = state.db.get_project(pid) {
+            let p = proj.path.trim();
+            if !p.is_empty() && std::path::Path::new(p).is_dir() {
+                return PathBuf::from(p);
+            }
+        }
+    }
+    let cfg_dir = settings.antigravity_working_dir.trim();
+    if !cfg_dir.is_empty() && std::path::Path::new(cfg_dir).is_dir() {
+        return PathBuf::from(cfg_dir);
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
 async fn health() -> impl IntoResponse {
     Json(json!({ "ok": true, "service": "clankers-backend" }))
 }
 
 // ============================================================================
-// Chats
+// Agents Registry
+// ============================================================================
+
+async fn list_agents(State(state): State<AppState>) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    let list = state.agents.list_with_status(&settings);
+    Json(list).into_response()
+}
+
+async fn create_agent(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertAgentReq>,
+) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    match state.agents.upsert(req) {
+        Ok(cfg) => {
+            let resolved = AgentRegistry::resolve_command(&cfg, &settings);
+            let available = cfg.enabled && resolved.is_some();
+            let view = AgentStatusView {
+                config: cfg,
+                available,
+                resolved_command: resolved.map(|p| p.to_string_lossy().to_string()),
+            };
+            (StatusCode::CREATED, Json(view)).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PatchAgentReq {
+    name: Option<String>,
+    description: Option<String>,
+    transport: Option<String>,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    default_model: Option<String>,
+    enabled: Option<bool>,
+}
+
+async fn update_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(patch): Json<PatchAgentReq>,
+) -> Response {
+    let Some(existing) = state.agents.get(&id) else {
+        return err_resp(StatusCode::NOT_FOUND, format!("Agent '{id}' not found"));
+    };
+    let merged = UpsertAgentReq {
+        id: existing.id,
+        name: patch.name.unwrap_or(existing.name),
+        description: patch.description.unwrap_or(existing.description),
+        transport: patch.transport.unwrap_or(existing.transport),
+        command: patch.command.unwrap_or(existing.command),
+        args: patch.args.unwrap_or(existing.args),
+        env: patch.env.unwrap_or(existing.env),
+        default_model: patch.default_model.unwrap_or(existing.default_model),
+        enabled: patch.enabled.unwrap_or(existing.enabled),
+    };
+    let settings = state.db.get_settings().unwrap_or_default();
+    match state.agents.upsert(merged) {
+        Ok(cfg) => {
+            let resolved = AgentRegistry::resolve_command(&cfg, &settings);
+            let available = cfg.enabled && resolved.is_some();
+            let view = AgentStatusView {
+                config: cfg,
+                available,
+                resolved_command: resolved.map(|p| p.to_string_lossy().to_string()),
+            };
+            Json(view).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.agents.delete(&id) {
+        Ok(true) => Json(json!({ "deleted": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Agent not found".into()),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+// ============================================================================
+// Permissions & Approvals
+// ============================================================================
+
+async fn list_permissions(State(state): State<AppState>) -> Response {
+    let pending = state.acp_manager.list_pending_permissions().await;
+    Json(pending).into_response()
+}
+
+async fn respond_permission(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PermissionDecisionReq>,
+) -> Response {
+    match state.acp_manager.resolve_permission(&id, req).await {
+        Ok(perm) => Json(json!({ "ok": true, "permission": perm })).into_response(),
+        Err(e) => err_resp(StatusCode::NOT_FOUND, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ApprovalsQuery {
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    status: String,
+}
+
+async fn list_approvals(
+    State(state): State<AppState>,
+    Query(q): Query<ApprovalsQuery>,
+) -> Response {
+    if q.all || q.status.eq_ignore_ascii_case("all") {
+        match state.db.list_approval_records(100) {
+            Ok(records) => Json(records).into_response(),
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+    } else {
+        let pending = state.approval_gate.list_pending().await;
+        Json(pending).into_response()
+    }
+}
+
+async fn respond_approval(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ApprovalDecisionReq>,
+) -> Response {
+    match state.approval_gate.resolve(&id, req).await {
+        Ok(record) => Json(json!({ "ok": true, "approval": record })).into_response(),
+        Err(e) => err_resp(StatusCode::NOT_FOUND, e),
+    }
+}
+
+// ============================================================================
+// Chats, Diff & Handoff
 // ============================================================================
 
 async fn list_chats(State(state): State<AppState>) -> Response {
@@ -151,12 +388,14 @@ async fn update_chat(
     Path(id): Path<String>,
     Json(req): Json<UpdateChatReq>,
 ) -> Response {
-    let project_changed = req.project_id.is_some();
+    let should_evict = req.project_id.is_some() || req.agent_id.is_some();
     match state.db.update_chat(&id, req) {
         Ok(Some(chat)) => {
-            if project_changed {
+            if should_evict {
+                let _ = state.acp_manager.evict_chat_sessions(&id).await;
                 let _ = integrations::evict_acp_sessions_by_scope_prefix(&format!("chat:{id}")).await;
             }
+            state.events.publish(ServerEvent::ChatUpdated(chat.clone()));
             Json(chat).into_response()
         }
         Ok(None) => err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
@@ -168,12 +407,188 @@ async fn delete_chat(State(state): State<AppState>, Path(id): Path<String>) -> R
     if let Some(cancel) = state.active_streams.lock().await.remove(&id) {
         let _ = cancel.send(());
     }
+    let _ = state.acp_manager.evict_chat_sessions(&id).await;
     let _ = integrations::evict_acp_sessions_by_scope_prefix(&format!("chat:{id}")).await;
     match state.db.delete_chat(&id) {
         Ok(true) => Json(json!({ "deleted": true })).into_response(),
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+async fn get_chat_diff(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let chat = match state.db.get_chat(&id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = state.db.get_settings().unwrap_or_default();
+    let workspace = resolve_chat_workspace(&state, &chat, &settings);
+    let diff = git_diff::capture_git_diff(&workspace).await;
+    Json(diff).into_response()
+}
+
+fn build_handoff_summary(chat: &Chat, messages: &[ChatMessage]) -> String {
+    let mut lines = vec![
+        format!("Source thread: \"{}\" (agent: {}, model: {})", chat.title, chat.agent_id, chat.model),
+        format!("Messages exchanged: {}", messages.len()),
+    ];
+    if messages.is_empty() {
+        lines.push("No prior messages yet.".to_string());
+        return lines.join("\n");
+    }
+
+    lines.push("\nKey recent turns:".to_string());
+    let start = messages.len().saturating_sub(8);
+    for msg in &messages[start..] {
+        let role = if msg.role == "user" { "User" } else { "Assistant" };
+        let clean: String = msg.content.split_whitespace().collect::<Vec<_>>().join(" ");
+        let truncated: String = if clean.chars().count() > 280 {
+            let mut s: String = clean.chars().take(279).collect();
+            s.push('…');
+            s
+        } else {
+            clean
+        };
+        if !truncated.is_empty() {
+            lines.push(format!("- **{role}**: {truncated}"));
+        }
+        if !msg.tool_calls.is_empty() {
+            let tc_names: Vec<&str> = msg.tool_calls.iter().map(|t| t.title.as_str()).collect();
+            lines.push(format!("  (Tools used: {})", tc_names.join(", ")));
+        }
+    }
+    lines.join("\n")
+}
+
+async fn preview_handoff(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let chat = match state.db.get_chat(&id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let messages = state.db.list_messages(&id).unwrap_or_default();
+    let settings = state.db.get_settings().unwrap_or_default();
+    let workspace = resolve_chat_workspace(&state, &chat, &settings);
+    let git_diff = git_diff::capture_git_diff(&workspace).await;
+    let summary = build_handoff_summary(&chat, &messages);
+
+    Json(HandoffPreviewResponse {
+        source_chat_id: chat.id,
+        summary,
+        git_diff,
+    })
+    .into_response()
+}
+
+async fn execute_handoff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<HandoffReq>,
+) -> Response {
+    let source_chat = match state.db.get_chat(&id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let target_agent_id = req.target_agent_id.trim();
+    if target_agent_id.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "target_agent_id is required".into());
+    }
+    let target_agent = state.agents.get(target_agent_id);
+    let target_model = req
+        .target_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            target_agent
+                .as_ref()
+                .map(|a| a.default_model.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| source_chat.model.clone());
+
+    let messages = state.db.list_messages(&id).unwrap_or_default();
+    let settings = state.db.get_settings().unwrap_or_default();
+    let workspace = resolve_chat_workspace(&state, &source_chat, &settings);
+
+    let summary = req
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| build_handoff_summary(&source_chat, &messages));
+
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Handoff: {}", source_chat.title));
+
+    let new_chat = match state.db.create_chat(CreateChatReq {
+        title: Some(title),
+        model: Some(target_model),
+        agent_id: Some(target_agent_id.to_string()),
+        project_id: source_chat.project_id.clone(),
+        handoff_from_chat_id: Some(source_chat.id.clone()),
+    }) {
+        Ok(c) => c,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let mut prompt_sections = vec![
+        format!(
+            "You are taking over a thread handed off from `{}` (chat `{}`).",
+            source_chat.agent_id, source_chat.id
+        ),
+        format!("## Handoff Summary\n{summary}"),
+    ];
+
+    if req.include_git_diff {
+        let diff = git_diff::capture_git_diff(&workspace).await;
+        if diff.available && !diff.files.is_empty() {
+            let mut diff_section = format!(
+                "## Current Git Working Tree ({})\n{}\n",
+                diff.branch.as_deref().unwrap_or("detached"),
+                diff.summary
+            );
+            for f in &diff.files {
+                diff_section.push_str(&format!(
+                    "- [{}] {} (+{}/-{})\n",
+                    f.status, f.path, f.additions, f.deletions
+                ));
+            }
+            if !diff.raw_diff.trim().is_empty() {
+                let trimmed: String = diff.raw_diff.chars().take(12_000).collect();
+                diff_section.push_str(&format!("\n```diff\n{trimmed}\n```"));
+            }
+            prompt_sections.push(diff_section);
+        }
+    }
+
+    if let Some(instr) = req.instructions.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        prompt_sections.push(format!("## Next Instructions\n{instr}"));
+    } else {
+        prompt_sections.push(
+            "## Next Instructions\nReview the handoff context above and continue the task.".to_string(),
+        );
+    }
+
+    let initial_prompt = prompt_sections.join("\n\n");
+
+    (
+        StatusCode::CREATED,
+        Json(HandoffResponse {
+            chat: new_chat,
+            initial_prompt,
+        }),
+    )
+        .into_response()
 }
 
 // ============================================================================
@@ -196,6 +611,7 @@ async fn clear_chat_messages(State(state): State<AppState>, Path(id): Path<Strin
     if let Some(cancel) = state.active_streams.lock().await.remove(&id) {
         let _ = cancel.send(());
     }
+    let _ = state.acp_manager.evict_chat_sessions(&id).await;
     let _ = integrations::evict_acp_sessions_by_scope_prefix(&format!("chat:{id}")).await;
     match state.db.clear_chat_messages(&id) {
         Ok(()) => Json(json!({ "cleared": true })).into_response(),
@@ -239,8 +655,35 @@ async fn reset_chat_context(State(state): State<AppState>, Path(id): Path<String
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-    let evicted = integrations::evict_acp_sessions_by_scope_prefix(&format!("chat:{id}")).await;
-    Json(json!({ "reset": true, "evicted": evicted })).into_response()
+    let acp_evicted = state.acp_manager.evict_chat_sessions(&id).await;
+    let legacy_evicted =
+        integrations::evict_acp_sessions_by_scope_prefix(&format!("chat:{id}")).await;
+    Json(json!({ "reset": true, "evicted": acp_evicted + legacy_evicted })).into_response()
+}
+
+fn upsert_tool_call(list: &mut Vec<ToolCallRecord>, incoming: ToolCallRecord) {
+    if let Some(existing) = list.iter_mut().find(|tc| tc.id == incoming.id) {
+        if !incoming.title.is_empty() && incoming.title != "Tool call" {
+            existing.title = incoming.title;
+        }
+        if !incoming.kind.is_empty() {
+            existing.kind = incoming.kind;
+        }
+        if !incoming.status.is_empty() {
+            existing.status = incoming.status;
+        }
+        if incoming.input.is_some() {
+            existing.input = incoming.input;
+        }
+        if incoming.output.is_some() {
+            existing.output = incoming.output;
+        }
+        if incoming.diff.is_some() {
+            existing.diff = incoming.diff;
+        }
+    } else {
+        list.push(incoming);
+    }
 }
 
 fn spawn_sse_chat_stream(
@@ -249,11 +692,16 @@ fn spawn_sse_chat_stream(
     initial_user_msg: Option<ChatMessage>,
     updated_chat: Option<Chat>,
     effective_model: String,
+    effective_agent_id: String,
+    attached_context_items: Vec<AttachedContextItem>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(128);
 
     tokio::spawn(async move {
         if let Some(ref umsg) = initial_user_msg {
+            state
+                .events
+                .publish(ServerEvent::ChatUserMessage(umsg.clone()));
             if let Ok(data) = serde_json::to_string(umsg) {
                 let _ = sse_tx
                     .send(Ok(Event::default().event("user_message").data(data)))
@@ -261,6 +709,7 @@ fn spawn_sse_chat_stream(
             }
         }
         if let Some(ref c) = updated_chat {
+            state.events.publish(ServerEvent::ChatUpdated(c.clone()));
             if let Ok(data) = serde_json::to_string(c) {
                 let _ = sse_tx
                     .send(Ok(Event::default().event("chat_updated").data(data)))
@@ -271,6 +720,10 @@ fn spawn_sse_chat_stream(
         let history = match state.db.list_messages(&chat.id) {
             Ok(h) => h,
             Err(e) => {
+                state.events.publish(ServerEvent::ChatError {
+                    chat_id: chat.id.clone(),
+                    error: e.clone(),
+                });
                 let _ = sse_tx
                     .send(Ok(Event::default()
                         .event("error")
@@ -285,8 +738,19 @@ fn spawn_sse_chat_stream(
             .project_id
             .as_deref()
             .and_then(|pid| state.db.get_project(pid).ok().flatten());
+        let workspace = resolve_chat_workspace(&state, &chat, &settings);
 
-        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        // Pre-fetch attached context items into a clean prompt block
+        let context_block = if !attached_context_items.is_empty() {
+            state
+                .external
+                .fetch_context_prompt_block(&attached_context_items, Some(&workspace), &settings)
+                .await
+        } else {
+            String::new()
+        };
+
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         {
             let mut map = state.active_streams.lock().await;
             if let Some(prev) = map.insert(chat.id.clone(), cancel_tx) {
@@ -294,39 +758,60 @@ fn spawn_sse_chat_stream(
             }
         }
 
-        let mut llm_rx = llm::stream_chat_reply(
-            chat.id.clone(),
-            Some(effective_model.clone()),
+        let (acp_tx, mut acp_rx) = mpsc::channel::<AcpStreamEvent>(128);
+        let turn_req = AcpTurnRequest {
+            chat_id: chat.id.clone(),
+            agent_id: effective_agent_id,
+            model: Some(effective_model.clone()),
             project,
             history,
+            context_block,
             settings,
-            state.db.attachments_dir.clone(),
-        );
+            attachments_dir: state.db.attachments_dir.clone(),
+        };
+
+        let acp_mgr = state.acp_manager.clone();
+        let turn_handle =
+            tokio::spawn(async move { acp_mgr.stream_turn(turn_req, acp_tx, cancel_rx).await });
 
         let mut accumulated = String::new();
+        let mut thoughts: Vec<String> = Vec::new();
+        let mut tool_calls: Vec<ToolCallRecord> = Vec::new();
         let mut stream_err: Option<String> = None;
 
-        loop {
-            tokio::select! {
-                _ = &mut cancel_rx => {
-                    break;
+        while let Some(ev) = acp_rx.recv().await {
+            match ev {
+                AcpStreamEvent::Delta(text) => {
+                    accumulated.push_str(&text);
+                    let payload = json!({ "text": text }).to_string();
+                    let _ = sse_tx
+                        .send(Ok(Event::default().event("delta").data(payload)))
+                        .await;
                 }
-                chunk = llm_rx.recv() => {
-                    match chunk {
-                        Some(Ok(text)) => {
-                            accumulated.push_str(&text);
-                            let payload = json!({ "text": text }).to_string();
-                            if sse_tx.send(Ok(Event::default().event("delta").data(payload))).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(Err(err)) => {
-                            stream_err = Some(err);
-                            break;
-                        }
-                        None => break,
+                AcpStreamEvent::Thought(text) => {
+                    thoughts.push(text.clone());
+                    let payload = json!({ "text": text }).to_string();
+                    let _ = sse_tx
+                        .send(Ok(Event::default().event("thought").data(payload)))
+                        .await;
+                }
+                AcpStreamEvent::ToolCall(tc) => {
+                    upsert_tool_call(&mut tool_calls, tc.clone());
+                    if let Ok(payload) = serde_json::to_string(&tc) {
+                        let _ = sse_tx
+                            .send(Ok(Event::default().event("tool_call").data(payload)))
+                            .await;
                     }
                 }
+                AcpStreamEvent::Error(err) => {
+                    stream_err = Some(err);
+                }
+            }
+        }
+
+        if let Ok(Err(err)) = turn_handle.await {
+            if stream_err.is_none() {
+                stream_err = Some(err);
             }
         }
 
@@ -335,15 +820,22 @@ fn spawn_sse_chat_stream(
         }
 
         if let Some(err) = stream_err {
-            if !accumulated.trim().is_empty() {
-                let _ = state.db.create_message(
+            if !accumulated.trim().is_empty() || !thoughts.is_empty() || !tool_calls.is_empty() {
+                let _ = state.db.create_message_full(
                     &chat.id,
                     "assistant",
                     &accumulated,
                     Some(&effective_model),
                     vec![],
+                    thoughts,
+                    tool_calls,
+                    vec![],
                 );
             }
+            state.events.publish(ServerEvent::ChatError {
+                chat_id: chat.id.clone(),
+                error: err.clone(),
+            });
             let _ = sse_tx
                 .send(Ok(Event::default()
                     .event("error")
@@ -353,15 +845,22 @@ fn spawn_sse_chat_stream(
         }
 
         let final_content = accumulated.trim_end().to_string();
-        if !final_content.is_empty() {
-            match state.db.create_message(
+        if !final_content.is_empty() || !thoughts.is_empty() || !tool_calls.is_empty() {
+            match state.db.create_message_full(
                 &chat.id,
                 "assistant",
                 &final_content,
                 Some(&effective_model),
                 vec![],
+                thoughts,
+                tool_calls,
+                vec![],
             ) {
                 Ok(saved) => {
+                    state.events.publish(ServerEvent::ChatDone {
+                        chat_id: chat.id.clone(),
+                        message: Some(saved.clone()),
+                    });
                     if let Ok(data) = serde_json::to_string(&saved) {
                         let _ = sse_tx
                             .send(Ok(Event::default().event("done").data(data)))
@@ -369,6 +868,10 @@ fn spawn_sse_chat_stream(
                     }
                 }
                 Err(e) => {
+                    state.events.publish(ServerEvent::ChatError {
+                        chat_id: chat.id.clone(),
+                        error: e.clone(),
+                    });
                     let _ = sse_tx
                         .send(Ok(Event::default()
                             .event("error")
@@ -377,6 +880,10 @@ fn spawn_sse_chat_stream(
                 }
             }
         } else {
+            state.events.publish(ServerEvent::ChatDone {
+                chat_id: chat.id.clone(),
+                message: None,
+            });
             let _ = sse_tx
                 .send(Ok(Event::default().event("done").data("null")))
                 .await;
@@ -392,7 +899,10 @@ async fn stream_chat_message(
     Path(id): Path<String>,
     Json(req): Json<SendChatMessageReq>,
 ) -> Response {
-    if req.content.trim().is_empty() && req.attachments.is_empty() {
+    if req.content.trim().is_empty()
+        && req.attachments.is_empty()
+        && req.context_items.is_empty()
+    {
         return err_resp(
             StatusCode::BAD_REQUEST,
             "Message content or attachment is required".into(),
@@ -415,11 +925,24 @@ async fn stream_chat_message(
         .clone()
         .unwrap_or_else(|| chat.model.clone());
 
+    let requested_agent = req
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let effective_agent_id = requested_agent
+        .clone()
+        .unwrap_or_else(|| chat.agent_id.clone());
+
     let needs_title = chat.title.trim().is_empty() || chat.title == "New Chat";
     let needs_model_update = requested_model.as_deref().is_some_and(|m| m != chat.model);
+    let needs_agent_update = requested_agent
+        .as_deref()
+        .is_some_and(|a| a != chat.agent_id);
     let mut updated_chat: Option<Chat> = None;
 
-    if needs_title || needs_model_update {
+    if needs_title || needs_model_update || needs_agent_update {
         let new_title = if needs_title {
             Some(derive_chat_title(&req.content, &req.attachments))
         } else {
@@ -434,6 +957,11 @@ async fn stream_chat_message(
                 } else {
                     None
                 },
+                agent_id: if needs_agent_update {
+                    Some(effective_agent_id.clone())
+                } else {
+                    None
+                },
                 project_id: None,
                 pinned: None,
             },
@@ -443,19 +971,31 @@ async fn stream_chat_message(
         }
     }
 
-    let user_msg = match state.db.create_message(
+    let context_items = req.context_items.clone();
+    let user_msg = match state.db.create_message_full(
         &chat.id,
         "user",
         &req.content,
         None,
         req.attachments,
+        vec![],
+        vec![],
+        context_items.clone(),
     ) {
         Ok(m) => m,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
-    spawn_sse_chat_stream(state, chat, Some(user_msg), updated_chat, effective_model)
-        .into_response()
+    spawn_sse_chat_stream(
+        state,
+        chat,
+        Some(user_msg),
+        updated_chat,
+        effective_model,
+        effective_agent_id,
+        context_items,
+    )
+    .into_response()
 }
 
 async fn regenerate_chat_message(
@@ -499,7 +1039,418 @@ async fn regenerate_chat_message(
         }
     }
 
-    spawn_sse_chat_stream(state, chat, None, updated_chat, effective_model).into_response()
+    let effective_agent_id = chat.agent_id.clone();
+    spawn_sse_chat_stream(
+        state,
+        chat,
+        None,
+        updated_chat,
+        effective_model,
+        effective_agent_id,
+        vec![],
+    )
+    .into_response()
+}
+
+// ============================================================================
+// External Integrations (Linear, Slack, Browser) + Approval Gate
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+struct ApprovalFlagQuery {
+    #[serde(default)]
+    require_approval: bool,
+}
+
+fn should_require_approval(
+    auth: &AuthContext,
+    headers: &HeaderMap,
+    query_flag: bool,
+) -> bool {
+    if matches!(auth, AuthContext::AgentSession(_)) {
+        return true;
+    }
+    if query_flag {
+        return true;
+    }
+    headers
+        .get("x-require-approval")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let l = s.trim().to_ascii_lowercase();
+            l == "true" || l == "1" || l == "yes"
+        })
+        .unwrap_or(false)
+}
+
+fn auth_chat_id(auth: &AuthContext) -> Option<String> {
+    match auth {
+        AuthContext::AgentSession(info) => Some(info.chat_id.clone()),
+        AuthContext::UiClient => None,
+    }
+}
+
+async fn external_integrations_status(State(state): State<AppState>) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    let status = state.external.status(&settings);
+    Json(status).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct LinearIssuesQuery {
+    q: Option<String>,
+    status: Option<String>,
+}
+
+async fn list_linear_issues(
+    State(state): State<AppState>,
+    Query(q): Query<LinearIssuesQuery>,
+) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    match state
+        .external
+        .list_linear_issues(q.q.as_deref(), q.status.as_deref(), &settings)
+        .await
+    {
+        Ok((mock, issues)) => Json(json!({ "mock": mock, "issues": issues })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn get_linear_issue(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    match state.external.get_linear_issue(&id, &settings).await {
+        Ok((mock, issue)) => Json(json!({ "mock": mock, "issue": issue })).into_response(),
+        Err(e) if e.contains("not found") => err_resp(StatusCode::NOT_FOUND, e),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn add_linear_comment(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Query(flag): Query<ApprovalFlagQuery>,
+    Path(id): Path<String>,
+    Json(req): Json<LinearCommentReq>,
+) -> Response {
+    let auth = auth_ext
+        .map(|Extension(a)| a)
+        .unwrap_or(AuthContext::UiClient);
+    let settings = state.db.get_settings().unwrap_or_default();
+
+    let (body_to_send, edited) = if should_require_approval(&auth, &headers, flag.require_approval) {
+        let payload = json!({
+            "issue_id": id,
+            "body": req.body,
+        });
+        let summary = format!("Add comment to Linear issue {id}");
+        match state
+            .approval_gate
+            .request_approval(
+                &state.db,
+                &state.events,
+                auth_chat_id(&auth),
+                "linear",
+                "linear.comment",
+                summary,
+                payload,
+            )
+            .await
+        {
+            Ok(ApprovalOutcome::Approved {
+                edited, payload, ..
+            }) => {
+                let final_body = payload
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&req.body)
+                    .to_string();
+                (final_body, edited)
+            }
+            Ok(ApprovalOutcome::Rejected { reason, .. }) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "Rejected by user", "reason": reason })),
+                )
+                    .into_response();
+            }
+            Ok(ApprovalOutcome::TimedOut { .. }) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "Approval request timed out", "reason": "Timed out" })),
+                )
+                    .into_response();
+            }
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+    } else {
+        (req.body, false)
+    };
+
+    match state
+        .external
+        .add_linear_comment(&id, &body_to_send, &settings)
+        .await
+    {
+        Ok((mock, comment)) => Json(json!({
+            "mock": mock,
+            "approved": true,
+            "edited": edited,
+            "issue_id": id,
+            "comment": comment,
+        }))
+        .into_response(),
+        Err(e) if e.contains("not found") => err_resp(StatusCode::NOT_FOUND, e),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn update_linear_issue(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Query(flag): Query<ApprovalFlagQuery>,
+    Path(id): Path<String>,
+    Json(req): Json<LinearUpdateReq>,
+) -> Response {
+    let auth = auth_ext
+        .map(|Extension(a)| a)
+        .unwrap_or(AuthContext::UiClient);
+    let settings = state.db.get_settings().unwrap_or_default();
+
+    let (update_to_apply, edited) =
+        if should_require_approval(&auth, &headers, flag.require_approval) {
+            let payload = json!({
+                "issue_id": id,
+                "title": req.title,
+                "status": req.status,
+                "priority": req.priority,
+                "description": req.description,
+            });
+            let summary = format!("Update Linear issue {id}");
+            match state
+                .approval_gate
+                .request_approval(
+                    &state.db,
+                    &state.events,
+                    auth_chat_id(&auth),
+                    "linear",
+                    "linear.update",
+                    summary,
+                    payload,
+                )
+                .await
+            {
+                Ok(ApprovalOutcome::Approved {
+                    edited, payload, ..
+                }) => {
+                    let parsed =
+                        serde_json::from_value::<LinearUpdateReq>(payload).unwrap_or(req);
+                    (parsed, edited)
+                }
+                Ok(ApprovalOutcome::Rejected { reason, .. }) => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "Rejected by user", "reason": reason })),
+                    )
+                        .into_response();
+                }
+                Ok(ApprovalOutcome::TimedOut { .. }) => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "Approval request timed out", "reason": "Timed out" })),
+                    )
+                        .into_response();
+                }
+                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+            }
+        } else {
+            (req, false)
+        };
+
+    match state
+        .external
+        .update_linear_issue(&id, update_to_apply, &settings)
+        .await
+    {
+        Ok((mock, issue)) => Json(json!({
+            "mock": mock,
+            "approved": true,
+            "edited": edited,
+            "issue": issue,
+        }))
+        .into_response(),
+        Err(e) if e.contains("not found") => err_resp(StatusCode::NOT_FOUND, e),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn list_slack_channels(State(state): State<AppState>) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    match state.external.list_slack_channels(&settings).await {
+        Ok((mock, channels)) => Json(json!({ "mock": mock, "channels": channels })).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SlackHistoryQuery {
+    thread_ts: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn get_slack_history(
+    State(state): State<AppState>,
+    Path(channel): Path<String>,
+    Query(q): Query<SlackHistoryQuery>,
+) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+    match state
+        .external
+        .get_slack_history(&channel, q.thread_ts.as_deref(), q.limit.unwrap_or(50), &settings)
+        .await
+    {
+        Ok((mock, channel_id, messages)) => Json(json!({
+            "mock": mock,
+            "channel": channel_id,
+            "messages": messages,
+        }))
+        .into_response(),
+        Err(e) if e.contains("not found") => err_resp(StatusCode::NOT_FOUND, e),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+async fn post_slack_message(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Query(flag): Query<ApprovalFlagQuery>,
+    Json(req): Json<SlackPostReq>,
+) -> Response {
+    let auth = auth_ext
+        .map(|Extension(a)| a)
+        .unwrap_or(AuthContext::UiClient);
+    let settings = state.db.get_settings().unwrap_or_default();
+
+    let (channel_to_send, text_to_send, thread_to_send, edited) =
+        if should_require_approval(&auth, &headers, flag.require_approval) {
+            let payload = json!({
+                "channel": req.channel,
+                "text": req.text,
+                "thread_ts": req.thread_ts,
+            });
+            let summary = format!("Post message to Slack channel {}", req.channel);
+            match state
+                .approval_gate
+                .request_approval(
+                    &state.db,
+                    &state.events,
+                    auth_chat_id(&auth),
+                    "slack",
+                    "slack.post",
+                    summary,
+                    payload,
+                )
+                .await
+            {
+                Ok(ApprovalOutcome::Approved {
+                    edited, payload, ..
+                }) => {
+                    let ch = payload
+                        .get("channel")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&req.channel)
+                        .to_string();
+                    let txt = payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&req.text)
+                        .to_string();
+                    let th = payload
+                        .get("thread_ts")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or(req.thread_ts);
+                    (ch, txt, th, edited)
+                }
+                Ok(ApprovalOutcome::Rejected { reason, .. }) => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "Rejected by user", "reason": reason })),
+                    )
+                        .into_response();
+                }
+                Ok(ApprovalOutcome::TimedOut { .. }) => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "Approval request timed out", "reason": "Timed out" })),
+                    )
+                        .into_response();
+                }
+                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+            }
+        } else {
+            (req.channel, req.text, req.thread_ts, false)
+        };
+
+    match state
+        .external
+        .post_slack_message(
+            &channel_to_send,
+            &text_to_send,
+            thread_to_send.as_deref(),
+            &settings,
+        )
+        .await
+    {
+        Ok((mock, channel_id, message)) => Json(json!({
+            "mock": mock,
+            "approved": true,
+            "edited": edited,
+            "channel": channel_id,
+            "message": message,
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn capture_browser_screenshot(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(mut req): Json<BrowserCaptureReq>,
+) -> Response {
+    if req.chat_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        if let Some(Extension(AuthContext::AgentSession(info))) = auth_ext {
+            req.chat_id = Some(info.chat_id);
+        }
+    }
+    let settings = state.db.get_settings().unwrap_or_default();
+    match state
+        .external
+        .capture_browser_screenshot(&state.db, &state.events, req, &settings)
+        .await
+    {
+        Ok(shot) => (StatusCode::CREATED, Json(shot)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ScreenshotsQuery {
+    chat_id: Option<String>,
+}
+
+async fn list_browser_screenshots(
+    State(state): State<AppState>,
+    Query(q): Query<ScreenshotsQuery>,
+) -> Response {
+    match state.db.list_screenshots(q.chat_id.as_deref()) {
+        Ok(shots) => Json(shots).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 // ============================================================================

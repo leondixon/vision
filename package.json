@@ -30,6 +30,10 @@
       {
         "from": "backend/target/release/clankers-backend",
         "to": "bin/clankers-backend"
+      },
+      {
+        "from": "backend/target/release/clankers",
+        "to": "bin/clankers"
       }
     ],
     "mac": {

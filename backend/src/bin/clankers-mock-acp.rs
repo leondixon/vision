@@ -1,0 +1,469 @@
+use serde_json::{json, Value};
+use std::env;
+use std::io::{self, BufRead, Write};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+fn send_json(out: &mut impl Write, val: &Value) {
+    if let Ok(line) = serde_json::to_string(val) {
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    }
+}
+
+fn send_update(out: &mut impl Write, session_id: &str, update: Value) {
+    send_json(
+        out,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": update
+            }
+        }),
+    );
+}
+
+fn extract_prompt_text(params: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(arr) = params.get("prompt").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(t) = item.get("text").and_then(Value::as_str) {
+                parts.push(t.to_string());
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if ch.is_whitespace() && !in_single && !in_double {
+            if !current.is_empty() {
+                args.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+fn main() {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut reader = stdin.lock();
+
+    let fast = env::var("MOCK_ACP_FAST")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let require_perm_env = env::var("MOCK_ACP_REQUIRE_PERMISSION")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let mut session_counter: u64 = 0;
+    let mut server_req_counter: u64 = 1000;
+    let mut current_cwd = env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+    let mut current_model = "mock-default".to_string();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let bytes = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if bytes == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let id = msg.get("id").cloned();
+        let method = msg
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        match method {
+            "initialize" => {
+                if let Some(req_id) = id {
+                    send_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentInfo": {
+                                    "name": "clankers-mock-acp",
+                                    "version": "0.1.0"
+                                },
+                                "agentCapabilities": {
+                                    "loadSession": false
+                                }
+                            }
+                        }),
+                    );
+                }
+            }
+            "session/new" => {
+                session_counter += 1;
+                if let Some(cwd) = params.get("cwd").and_then(Value::as_str) {
+                    if !cwd.trim().is_empty() {
+                        current_cwd = cwd.trim().to_string();
+                    }
+                }
+                let sid = format!("mock-sess-{session_counter}");
+                if let Some(req_id) = id {
+                    send_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "sessionId": sid,
+                                "models": {
+                                    "currentModelId": current_model,
+                                    "availableModels": [
+                                        { "modelId": "mock-default", "name": "Mock ACP Agent" },
+                                        { "modelId": "mock-fast", "name": "Mock Fast" }
+                                    ]
+                                }
+                            }
+                        }),
+                    );
+                }
+            }
+            "session/set_mode" => {
+                if let Some(req_id) = id {
+                    send_json(&mut out, &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }));
+                }
+            }
+            "session/set_model" => {
+                if let Some(m) = params.get("modelId").and_then(Value::as_str) {
+                    current_model = m.to_string();
+                }
+                if let Some(req_id) = id {
+                    send_json(&mut out, &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }));
+                }
+            }
+            "session/prompt" => {
+                let sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("mock-sess-1")
+                    .to_string();
+                let prompt_text = extract_prompt_text(&params);
+                let lower = prompt_text.to_lowercase();
+
+                // 1. Emit thought chunk
+                send_update(
+                    &mut out,
+                    &sid,
+                    json!({
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": format!("Inspecting request in workspace `{current_cwd}` using model `{current_model}`.")
+                        }
+                    }),
+                );
+
+                // 2. Emit tool_call + tool_call_update
+                let tc_id = format!("tc-inspect-{session_counter}-{server_req_counter}");
+                send_update(
+                    &mut out,
+                    &sid,
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tc_id,
+                        "title": "Inspect workspace context",
+                        "kind": "read",
+                        "status": "in_progress",
+                        "rawInput": { "cwd": current_cwd }
+                    }),
+                );
+                if !fast {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                send_update(
+                    &mut out,
+                    &sid,
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tc_id,
+                        "title": "Inspect workspace context",
+                        "kind": "read",
+                        "status": "completed",
+                        "rawOutput": { "cwd": current_cwd, "ok": true }
+                    }),
+                );
+
+                let mut extra_notes: Vec<String> = Vec::new();
+
+                // 3. Optional interactive permission handshake
+                let needs_perm = require_perm_env
+                    || lower.contains("permission")
+                    || lower.contains("approve")
+                    || lower.contains("run ");
+                if needs_perm {
+                    server_req_counter += 1;
+                    let perm_rpc_id = server_req_counter;
+                    let perm_tc_id = format!("tc-perm-{perm_rpc_id}");
+                    send_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": perm_rpc_id,
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": sid,
+                                "toolCall": {
+                                    "toolCallId": perm_tc_id,
+                                    "title": "Execute workspace action",
+                                    "kind": "execute"
+                                },
+                                "options": [
+                                    { "optionId": "allow_once", "name": "Allow Once", "kind": "allow_once" },
+                                    { "optionId": "allow_always", "name": "Always Allow", "kind": "allow_always" },
+                                    { "optionId": "reject_once", "name": "Deny", "kind": "reject_once" }
+                                ]
+                            }
+                        }),
+                    );
+
+                    // Wait for JSON-RPC response matching perm_rpc_id
+                    let mut perm_resp_line = String::new();
+                    let mut perm_outcome_desc = "cancelled".to_string();
+                    loop {
+                        perm_resp_line.clear();
+                        let n = match reader.read_line(&mut perm_resp_line) {
+                            Ok(n) => n,
+                            Err(_) => 0,
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let Ok(rv) = serde_json::from_str::<Value>(perm_resp_line.trim()) else {
+                            continue;
+                        };
+                        if rv.get("id").and_then(Value::as_u64) == Some(perm_rpc_id) {
+                            let outcome = rv
+                                .pointer("/result/outcome/outcome")
+                                .and_then(Value::as_str)
+                                .unwrap_or("cancelled");
+                            let opt_id = rv
+                                .pointer("/result/outcome/optionId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            perm_outcome_desc = if outcome == "selected" && !opt_id.is_empty() {
+                                format!("selected:{opt_id}")
+                            } else {
+                                outcome.to_string()
+                            };
+                            break;
+                        }
+                    }
+
+                    let status = if perm_outcome_desc.starts_with("selected:allow") {
+                        "completed"
+                    } else {
+                        "failed"
+                    };
+                    send_update(
+                        &mut out,
+                        &sid,
+                        json!({
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": perm_tc_id,
+                            "title": "Execute workspace action",
+                            "kind": "execute",
+                            "status": status,
+                            "rawOutput": { "permission": perm_outcome_desc }
+                        }),
+                    );
+                    extra_notes.push(format!("Permission decision: `{perm_outcome_desc}`."));
+                }
+
+                // 4. Optional environment check (never prints secret values)
+                if lower.contains("envcheck") {
+                    let has_session_token = env::var("CLANKERS_SESSION_TOKEN")
+                        .map(|v| !v.trim().is_empty())
+                        .unwrap_or(false);
+                    let has_api_url = env::var("CLANKERS_API_URL")
+                        .map(|v| !v.trim().is_empty())
+                        .unwrap_or(false);
+                    let linear_stripped = env::var("LINEAR_API_KEY").is_err();
+                    let slack_stripped = env::var("SLACK_BOT_TOKEN").is_err();
+                    extra_notes.push(format!(
+                        "Env check: session_token={has_session_token}, api_url={has_api_url}, linear_stripped={linear_stripped}, slack_stripped={slack_stripped}."
+                    ));
+                }
+
+                // 5. Optional CLI invocation (`cli: linear list --json`)
+                if let Some(pos) = lower.find("cli:") {
+                    let raw_cli = prompt_text[pos + 4..].lines().next().unwrap_or("").trim();
+                    let mut cli_args = split_shell_words(raw_cli);
+                    if cli_args.first().map(|s| s.as_str()) == Some("clankers") {
+                        cli_args.remove(0);
+                    }
+                    if !cli_args.is_empty() {
+                        server_req_counter += 1;
+                        let cli_tc_id = format!("tc-cli-{server_req_counter}");
+                        send_update(
+                            &mut out,
+                            &sid,
+                            json!({
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": cli_tc_id,
+                                "title": format!("Run clankers {}", cli_args.join(" ")),
+                                "kind": "execute",
+                                "status": "in_progress",
+                                "rawInput": { "args": cli_args }
+                            }),
+                        );
+                        match Command::new("clankers").args(&cli_args).output() {
+                            Ok(output) => {
+                                let stdout_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                                let stderr_str = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                                let ok = output.status.success();
+                                send_update(
+                                    &mut out,
+                                    &sid,
+                                    json!({
+                                        "sessionUpdate": "tool_call_update",
+                                        "toolCallId": cli_tc_id,
+                                        "title": format!("Run clankers {}", cli_args.join(" ")),
+                                        "kind": "execute",
+                                        "status": if ok { "completed" } else { "failed" },
+                                        "rawOutput": {
+                                            "ok": ok,
+                                            "stdout": stdout_str,
+                                            "stderr": stderr_str
+                                        }
+                                    }),
+                                );
+                                if ok {
+                                    extra_notes.push(format!("CLI output:\n```json\n{stdout_str}\n```"));
+                                } else {
+                                    extra_notes.push(format!("CLI error: {stderr_str}"));
+                                }
+                            }
+                            Err(err) => {
+                                send_update(
+                                    &mut out,
+                                    &sid,
+                                    json!({
+                                        "sessionUpdate": "tool_call_update",
+                                        "toolCallId": cli_tc_id,
+                                        "title": "Run clankers CLI",
+                                        "kind": "execute",
+                                        "status": "failed",
+                                        "rawOutput": { "error": err.to_string() }
+                                    }),
+                                );
+                                extra_notes.push(format!("CLI spawn failed: {err}"));
+                            }
+                        }
+                    }
+                }
+
+                // 6. Stream agent_message_chunk response
+                let has_attached_ctx = prompt_text.contains("<attached_context>");
+                let summary_line = prompt_text
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("(empty prompt)");
+
+                let mut chunks = vec![
+                    format!("Mock ACP (`{current_model}`) processed your prompt.\n\n"),
+                    format!("- Workspace: `{current_cwd}`\n"),
+                    format!("- Prompt summary: {summary_line}\n"),
+                ];
+                if has_attached_ctx {
+                    chunks.push("- Attached context block detected and included.\n".to_string());
+                }
+                for note in extra_notes {
+                    chunks.push(format!("\n{note}\n"));
+                }
+
+                for chunk in chunks {
+                    send_update(
+                        &mut out,
+                        &sid,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": chunk }
+                        }),
+                    );
+                    if !fast {
+                        thread::sleep(Duration::from_millis(12));
+                    }
+                }
+
+                if let Some(req_id) = id {
+                    send_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                    );
+                }
+            }
+            _ => {
+                if let Some(req_id) = id {
+                    send_json(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": { "code": -32601, "message": format!("Method not found: {method}") }
+                        }),
+                    );
+                }
+            }
+        }
+    }
+}

@@ -1,14 +1,27 @@
 import { api, initApiBase } from '../api';
+import { wsClient } from '../ws';
 import type {
+  AgentStatusView,
   AntigravityUsageResponse,
   AppSettings,
+  ApprovalRequestRecord,
+  AttachedContextItem,
   Attachment,
+  BrowserScreenshot,
   Chat,
   ChatMessage,
+  ExternalIntegrationsStatus,
+  GitDiffResponse,
+  HandoffRequest,
+  HandoffResponse,
   IntegrationCheck,
   IntegrationsModelsResponse,
   IntegrationsStatusResponse,
-  Project
+  PermissionRequestEvent,
+  Project,
+  ServerWsEvent,
+  ToolCallRecord,
+  UpsertAgentRequest
 } from '../types';
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -26,12 +39,14 @@ const DEFAULT_SETTINGS: AppSettings = {
   claude_cli_path: '',
   claude_model: '',
   claude_permission_mode: 'default',
-  claude_minimal_mode: false
+  claude_minimal_mode: false,
+  mock_integrations: true
 };
 
 class AppStore {
   ready = $state(false);
   initError = $state<string | null>(null);
+  wsConnected = $state(false);
 
   chats = $state<Chat[]>([]);
   activeChatId = $state<string | null>(null);
@@ -42,10 +57,24 @@ class AppStore {
   integrations = $state<IntegrationsStatusResponse | null>(null);
   providerModels = $state<IntegrationsModelsResponse | null>(null);
   antigravityUsage = $state<AntigravityUsageResponse | null>(null);
+  externalStatus = $state<ExternalIntegrationsStatus | null>(null);
 
+  // ACP Agents, streaming artifacts, permissions, approvals, context & diffs
+  agents = $state<AgentStatusView[]>([]);
   streamingChatId = $state<string | null>(null);
   streamingContent = $state('');
+  streamingThoughts = $state<string[]>([]);
+  streamingToolCalls = $state<ToolCallRecord[]>([]);
 
+  pendingPermissions = $state<PermissionRequestEvent[]>([]);
+  pendingApprovals = $state<ApprovalRequestRecord[]>([]);
+  pendingContextItems = $state<AttachedContextItem[]>([]);
+  activeGitDiff = $state<GitDiffResponse | null>(null);
+  loadingGitDiff = $state(false);
+  screenshots = $state<BrowserScreenshot[]>([]);
+
+  /** Agent selected for the next turn / new chat */
+  pendingAgentId = $state<string>('agy');
   /** Model selected for the next turn / new chat */
   pendingModel = $state<string>('neon');
   /** Project selected when starting a new chat */
@@ -58,13 +87,27 @@ class AppStore {
   editingProject = $state<Project | null>(null);
   lightboxAttachment = $state<Attachment | null>(null);
   toastText = $state<string | null>(null);
+  contextDrawerOpen = $state(false);
+  contextDrawerTab = $state<'linear' | 'slack' | 'diff'>('linear');
+  handoffModalOpen = $state(false);
 
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private streamAbort: AbortController | null = null;
+  private sseStreamingChatId: string | null = null;
+  private wsListenersBound = false;
 
   get activeChat(): Chat | null {
     if (!this.activeChatId) return null;
     return this.chats.find((c) => c.id === this.activeChatId) ?? null;
+  }
+
+  get activeAgentId(): string {
+    return this.activeChat?.agent_id || this.pendingAgentId || 'agy';
+  }
+
+  get activeAgent(): AgentStatusView | null {
+    const id = this.activeAgentId;
+    return this.agents.find((a) => a.id === id) ?? null;
   }
 
   get activeModel(): string {
@@ -89,9 +132,36 @@ class AppStore {
     return this.streamingChatId !== null && this.streamingChatId === this.activeChatId;
   }
 
+  get activeChatPermissions(): PermissionRequestEvent[] {
+    if (!this.activeChatId) return [];
+    return this.pendingPermissions.filter((p) => p.chat_id === this.activeChatId);
+  }
+
+  get activeChatApprovals(): ApprovalRequestRecord[] {
+    if (!this.activeChatId) return [];
+    return this.pendingApprovals.filter(
+      (a) => a.status === 'pending' && a.chat_id === this.activeChatId
+    );
+  }
+
+  get otherPendingApprovals(): ApprovalRequestRecord[] {
+    return this.pendingApprovals.filter(
+      (a) => a.status === 'pending' && (!this.activeChatId || a.chat_id !== this.activeChatId)
+    );
+  }
+
+  get activeChatScreenshots(): BrowserScreenshot[] {
+    if (!this.activeChatId) return [];
+    return this.screenshots.filter(
+      (s) => s.chat_id === this.activeChatId || s.chat_id === null
+    );
+  }
+
   get anyProviderAvailable(): boolean {
     return Boolean(
-      this.integrations?.antigravity?.available || this.integrations?.claude_code?.available
+      this.integrations?.antigravity?.available ||
+        this.integrations?.claude_code?.available ||
+        this.agents.some((a) => a.available)
     );
   }
 
@@ -103,10 +173,183 @@ class AppStore {
     }, 2600);
   }
 
+  private bindWsListeners() {
+    if (this.wsListenersBound) return;
+    this.wsListenersBound = true;
+    wsClient.onStatus((connected) => {
+      this.wsConnected = connected;
+    });
+    wsClient.onEvent((event) => {
+      this.handleWsEvent(event);
+    });
+  }
+
+  private handleWsEvent(event: ServerWsEvent) {
+    switch (event.type) {
+      case 'chat:user_message': {
+        const msg = event.payload;
+        if (this.sseStreamingChatId === msg.chat_id) return;
+        if (this.activeChatId === msg.chat_id && !this.messages.some((m) => m.id === msg.id)) {
+          this.messages = [...this.messages, msg];
+        }
+        break;
+      }
+      case 'chat:updated': {
+        this.upsertChat(event.payload);
+        break;
+      }
+      case 'chat:delta': {
+        const { chat_id, text } = event.payload;
+        // Dedupe with active SSE stream for this chat
+        if (this.sseStreamingChatId === chat_id) return;
+        if (this.activeChatId === chat_id) {
+          if (this.streamingChatId !== chat_id) {
+            this.streamingChatId = chat_id;
+            this.streamingContent = '';
+            this.streamingThoughts = [];
+            this.streamingToolCalls = [];
+          }
+          this.streamingContent += text;
+        }
+        break;
+      }
+      case 'chat:thought': {
+        const { chat_id, text } = event.payload;
+        if (!text) return;
+        if (this.streamingChatId === chat_id || this.activeChatId === chat_id) {
+          this.streamingThoughts = [...this.streamingThoughts, text];
+        }
+        break;
+      }
+      case 'chat:tool_call': {
+        const { chat_id, tool_call } = event.payload;
+        if (this.streamingChatId === chat_id || this.activeChatId === chat_id) {
+          this.upsertStreamingToolCall(tool_call);
+        }
+        break;
+      }
+      case 'chat:diff': {
+        const { chat_id, diff } = event.payload;
+        if (this.activeChatId === chat_id) {
+          this.activeGitDiff = diff;
+        }
+        break;
+      }
+      case 'chat:done': {
+        const { chat_id, message } = event.payload;
+        if (this.sseStreamingChatId === chat_id) return;
+        if (message && this.activeChatId === chat_id) {
+          if (!this.messages.some((m) => m.id === message.id)) {
+            this.messages = [...this.messages, message];
+          }
+        }
+        if (this.streamingChatId === chat_id) {
+          this.streamingChatId = null;
+          this.streamingContent = '';
+          this.streamingThoughts = [];
+          this.streamingToolCalls = [];
+        }
+        if (message) {
+          const existing = this.chats.find((c) => c.id === chat_id);
+          if (existing) {
+            this.upsertChat({
+              ...existing,
+              last_message_preview: message.content.slice(0, 120),
+              last_message_at: message.created_at,
+              updated_at: message.created_at
+            });
+          }
+        }
+        break;
+      }
+      case 'chat:error': {
+        const { chat_id, error } = event.payload;
+        if (this.sseStreamingChatId === chat_id) return;
+        if (this.streamingChatId === chat_id) {
+          this.streamingChatId = null;
+          this.streamingContent = '';
+          this.streamingThoughts = [];
+          this.streamingToolCalls = [];
+        }
+        if (error) {
+          this.showToast(error);
+        }
+        break;
+      }
+      case 'permission:requested': {
+        const req = event.payload;
+        if (!this.pendingPermissions.some((p) => p.id === req.id)) {
+          this.pendingPermissions = [...this.pendingPermissions, req];
+        }
+        break;
+      }
+      case 'permission:resolved': {
+        const { id } = event.payload;
+        this.pendingPermissions = this.pendingPermissions.filter((p) => p.id !== id);
+        break;
+      }
+      case 'approval:requested': {
+        const req = event.payload;
+        if (req.status === 'pending') {
+          const idx = this.pendingApprovals.findIndex((a) => a.id === req.id);
+          if (idx >= 0) {
+            this.pendingApprovals = [
+              ...this.pendingApprovals.slice(0, idx),
+              req,
+              ...this.pendingApprovals.slice(idx + 1)
+            ];
+          } else {
+            this.pendingApprovals = [...this.pendingApprovals, req];
+          }
+        }
+        break;
+      }
+      case 'approval:resolved': {
+        const resolved = event.payload;
+        this.pendingApprovals = this.pendingApprovals.filter((a) => a.id !== resolved.id);
+        break;
+      }
+      case 'browser:screenshot': {
+        const shot = event.payload;
+        if (!this.screenshots.some((s) => s.id === shot.id)) {
+          this.screenshots = [shot, ...this.screenshots];
+        }
+        break;
+      }
+    }
+  }
+
+  private upsertStreamingToolCall(tc: ToolCallRecord) {
+    const idx = this.streamingToolCalls.findIndex((existing) => existing.id === tc.id);
+    if (idx >= 0) {
+      const prev = this.streamingToolCalls[idx];
+      const merged: ToolCallRecord = {
+        ...prev,
+        ...tc,
+        title: tc.title || prev.title,
+        kind: tc.kind || prev.kind,
+        status: tc.status || prev.status,
+        input: tc.input !== undefined ? tc.input : prev.input,
+        output: tc.output !== undefined ? tc.output : prev.output,
+        diff: tc.diff !== undefined && tc.diff !== null ? tc.diff : prev.diff
+      };
+      this.streamingToolCalls = [
+        ...this.streamingToolCalls.slice(0, idx),
+        merged,
+        ...this.streamingToolCalls.slice(idx + 1)
+      ];
+    } else {
+      this.streamingToolCalls = [...this.streamingToolCalls, tc];
+    }
+  }
+
   async init() {
     this.initError = null;
     try {
       await initApiBase();
+      this.bindWsListeners();
+      wsClient.connect();
+
       const [chats, projects, settings] = await Promise.all([
         api.listChats(),
         api.listProjects(),
@@ -114,11 +357,15 @@ class AppStore {
       ]);
       this.chats = chats;
       this.projects = projects;
-      this.settings = settings;
+      this.settings = { ...DEFAULT_SETTINGS, ...settings };
       this.pendingModel = settings.antigravity_model || 'neon';
       this.ready = true;
 
-      // Load integrations & models in background so initial render is instant
+      // Load agents, pending permissions/approvals, integrations & models in background
+      void this.refreshAgents();
+      void this.refreshPermissions();
+      void this.refreshApprovals();
+      void this.refreshExternalStatus();
       void this.refreshIntegrations();
       void this.refreshProviderModels(false);
     } catch (e: any) {
@@ -134,16 +381,29 @@ class AppStore {
   newChat(presetProjectId: string | null = null) {
     this.activeChatId = null;
     this.messages = [];
+    this.activeGitDiff = null;
+    this.streamingThoughts = [];
+    this.streamingToolCalls = [];
     this.pendingProjectId = presetProjectId;
   }
 
   async selectChat(chatId: string) {
     if (this.activeChatId === chatId && this.messages.length > 0) return;
     this.activeChatId = chatId;
+    this.activeGitDiff = null;
+    if (this.streamingChatId !== chatId) {
+      this.streamingThoughts = [];
+      this.streamingToolCalls = [];
+    }
     try {
-      const msgs = await api.listMessages(chatId);
+      const [msgs, shots] = await Promise.all([
+        api.listMessages(chatId),
+        api.listBrowserScreenshots(chatId).catch(() => [] as BrowserScreenshot[])
+      ]);
       if (this.activeChatId === chatId) {
         this.messages = msgs;
+        this.screenshots = shots;
+        void this.refreshActiveDiff();
       }
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to load messages');
@@ -169,6 +429,27 @@ class AppStore {
     });
   }
 
+  async setAgent(agentId: string) {
+    const trimmed = agentId.trim() || 'agy';
+    this.pendingAgentId = trimmed;
+    const found = this.agents.find((a) => a.id === trimmed);
+    if (this.activeChatId) {
+      try {
+        const body: { agent_id: string; model?: string } = { agent_id: trimmed };
+        if (found?.default_model) {
+          body.model = found.default_model;
+          this.pendingModel = found.default_model;
+        }
+        const updated = await api.updateChat(this.activeChatId, body);
+        this.upsertChat(updated);
+      } catch (e: any) {
+        this.showToast(e?.message || 'Failed to update agent');
+      }
+    } else if (found?.default_model) {
+      this.pendingModel = found.default_model;
+    }
+  }
+
   async setModel(modelId: string) {
     const trimmed = modelId.trim() || 'neon';
     this.pendingModel = trimmed;
@@ -192,6 +473,7 @@ class AppStore {
         project_id: projectId ?? ''
       });
       this.upsertChat(updated);
+      void this.refreshActiveDiff();
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to update repo');
     }
@@ -229,6 +511,7 @@ class AppStore {
       if (this.activeChatId === chatId) {
         this.activeChatId = null;
         this.messages = [];
+        this.activeGitDiff = null;
       }
       this.showToast('Chat deleted');
     } catch (e: any) {
@@ -264,19 +547,47 @@ class AppStore {
     }
   }
 
-  async sendMessage(content: string, attachments: Attachment[] = []) {
+  // Context items attached to the next prompt
+  attachContextItem(item: AttachedContextItem) {
+    const exists = this.pendingContextItems.some(
+      (c) => c.id === item.id || (c.kind === item.kind && c.ref_id === item.ref_id)
+    );
+    if (exists) {
+      this.showToast(`"${item.title}" is already attached`);
+      return;
+    }
+    this.pendingContextItems = [...this.pendingContextItems, item];
+    this.showToast(`Attached ${item.title}`);
+  }
+
+  removeContextItem(id: string) {
+    this.pendingContextItems = this.pendingContextItems.filter((c) => c.id !== id);
+  }
+
+  clearContextItems() {
+    this.pendingContextItems = [];
+  }
+
+  async sendMessage(
+    content: string,
+    attachments: Attachment[] = [],
+    contextItems?: AttachedContextItem[]
+  ) {
     const trimmed = content.trim();
-    if (!trimmed && attachments.length === 0) return;
+    const itemsToSend = contextItems ?? [...this.pendingContextItems];
+    if (!trimmed && attachments.length === 0 && itemsToSend.length === 0) return;
     if (this.streamingChatId) return;
 
     let chatId = this.activeChatId;
     const model = this.activeModel;
+    const agentId = this.activeAgentId;
 
     if (!chatId) {
       try {
         const created = await api.createChat({
           title: 'New Chat',
           model,
+          agent_id: agentId,
           project_id: this.pendingProjectId
         });
         this.upsertChat(created);
@@ -289,18 +600,31 @@ class AppStore {
       }
     }
 
+    if (!contextItems) {
+      this.pendingContextItems = [];
+    }
+
     this.streamingChatId = chatId;
+    this.sseStreamingChatId = chatId;
     this.streamingContent = '';
+    this.streamingThoughts = [];
+    this.streamingToolCalls = [];
     const abort = new AbortController();
     this.streamAbort = abort;
 
     try {
       await api.streamMessage(
         chatId,
-        { content, model, attachments },
+        {
+          content,
+          model,
+          agent_id: agentId,
+          attachments,
+          context_items: itemsToSend
+        },
         {
           onUserMessage: (msg) => {
-            if (this.activeChatId === chatId) {
+            if (this.activeChatId === chatId && !this.messages.some((m) => m.id === msg.id)) {
               this.messages = [...this.messages, msg];
             }
           },
@@ -314,7 +638,9 @@ class AppStore {
           },
           onDone: (assistantMsg) => {
             if (assistantMsg && this.activeChatId === chatId) {
-              this.messages = [...this.messages, assistantMsg];
+              if (!this.messages.some((m) => m.id === assistantMsg.id)) {
+                this.messages = [...this.messages, assistantMsg];
+              }
             }
             const existing = this.chats.find((c) => c.id === chatId);
             if (existing && assistantMsg) {
@@ -340,9 +666,17 @@ class AppStore {
       if (this.streamAbort === abort) {
         this.streamAbort = null;
       }
+      if (this.sseStreamingChatId === chatId) {
+        this.sseStreamingChatId = null;
+      }
       if (this.streamingChatId === chatId) {
         this.streamingChatId = null;
         this.streamingContent = '';
+        this.streamingThoughts = [];
+        this.streamingToolCalls = [];
+      }
+      if (this.activeChatId === chatId) {
+        void this.refreshActiveDiff();
       }
       // Refresh messages from DB if aborted mid-stream so partial saved message appears
       if (abort.signal.aborted && this.activeChatId === chatId) {
@@ -365,7 +699,10 @@ class AppStore {
     }
 
     this.streamingChatId = chatId;
+    this.sseStreamingChatId = chatId;
     this.streamingContent = '';
+    this.streamingThoughts = [];
+    this.streamingToolCalls = [];
     const abort = new AbortController();
     this.streamAbort = abort;
 
@@ -382,7 +719,9 @@ class AppStore {
           },
           onDone: (assistantMsg) => {
             if (assistantMsg && this.activeChatId === chatId) {
-              this.messages = [...this.messages, assistantMsg];
+              if (!this.messages.some((m) => m.id === assistantMsg.id)) {
+                this.messages = [...this.messages, assistantMsg];
+              }
             }
           },
           onError: (err) => this.showToast(err)
@@ -395,9 +734,15 @@ class AppStore {
       }
     } finally {
       if (this.streamAbort === abort) this.streamAbort = null;
+      if (this.sseStreamingChatId === chatId) this.sseStreamingChatId = null;
       if (this.streamingChatId === chatId) {
         this.streamingChatId = null;
         this.streamingContent = '';
+        this.streamingThoughts = [];
+        this.streamingToolCalls = [];
+      }
+      if (this.activeChatId === chatId) {
+        void this.refreshActiveDiff();
       }
     }
   }
@@ -433,6 +778,149 @@ class AppStore {
 
   async uploadAttachment(file: { name: string; mime: string; base64: string }): Promise<Attachment> {
     return api.uploadAttachment(file);
+  }
+
+  // Agents Registry
+  async refreshAgents() {
+    try {
+      const list = await api.listAgents();
+      this.agents = list;
+      if (!list.some((a) => a.id === this.pendingAgentId) && list.length > 0) {
+        this.pendingAgentId = list[0].id;
+      }
+    } catch {
+      // ignore background error
+    }
+  }
+
+  async upsertAgent(req: UpsertAgentRequest): Promise<AgentStatusView> {
+    const exists = this.agents.some((a) => a.id === req.id);
+    const saved = exists
+      ? await api.updateAgent(req.id, req)
+      : await api.createAgent(req);
+    await this.refreshAgents();
+    this.showToast(`Saved agent "${saved.name}"`);
+    return saved;
+  }
+
+  async deleteAgent(id: string) {
+    await api.deleteAgent(id);
+    this.agents = this.agents.filter((a) => a.id !== id);
+    if (this.pendingAgentId === id) {
+      this.pendingAgentId = this.agents[0]?.id || 'agy';
+    }
+    this.showToast('Agent deleted');
+  }
+
+  // Permissions (ACP request_permission)
+  async refreshPermissions() {
+    try {
+      this.pendingPermissions = await api.listPermissions();
+    } catch {
+      // ignore background error
+    }
+  }
+
+  async respondPermission(
+    id: string,
+    outcome: 'selected' | 'cancelled',
+    optionId?: string
+  ) {
+    try {
+      await api.respondPermission(id, { outcome, option_id: optionId });
+      this.pendingPermissions = this.pendingPermissions.filter((p) => p.id !== id);
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to send permission response');
+    }
+  }
+
+  // Approvals (Linear / Slack mutation gate)
+  async refreshApprovals() {
+    try {
+      const list = await api.listApprovals();
+      this.pendingApprovals = list.filter((a) => a.status === 'pending');
+    } catch {
+      // ignore background error
+    }
+  }
+
+  async respondApproval(
+    id: string,
+    decision: 'approve' | 'reject',
+    editedPayload?: any,
+    reason?: string
+  ) {
+    try {
+      await api.respondApproval(id, {
+        decision,
+        edited_payload: editedPayload,
+        reason
+      });
+      this.pendingApprovals = this.pendingApprovals.filter((a) => a.id !== id);
+      this.showToast(decision === 'approve' ? 'Action approved' : 'Action rejected');
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to respond to approval');
+    }
+  }
+
+  // Git diff & Handoff
+  async refreshActiveDiff() {
+    const chatId = this.activeChatId;
+    if (!chatId) {
+      this.activeGitDiff = null;
+      return;
+    }
+    this.loadingGitDiff = true;
+    try {
+      const diff = await api.getChatDiff(chatId);
+      if (this.activeChatId === chatId) {
+        this.activeGitDiff = diff;
+      }
+    } catch {
+      // ignore
+    } finally {
+      this.loadingGitDiff = false;
+    }
+  }
+
+  async handoffChat(req: HandoffRequest, autoSend = true): Promise<HandoffResponse | null> {
+    const sourceId = this.activeChatId;
+    if (!sourceId) return null;
+    try {
+      const res = await api.createHandoff(sourceId, req);
+      this.upsertChat(res.chat);
+      this.handoffModalOpen = false;
+      await this.selectChat(res.chat.id);
+      this.showToast(`Handed off to ${res.chat.agent_id}`);
+      if (autoSend && res.initial_prompt.trim()) {
+        void this.sendMessage(res.initial_prompt);
+      }
+      return res;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to create handoff thread');
+      return null;
+    }
+  }
+
+  openContextDrawer(tab?: 'linear' | 'slack' | 'diff') {
+    if (tab) this.contextDrawerTab = tab;
+    this.contextDrawerOpen = true;
+    if (this.contextDrawerTab === 'diff') {
+      void this.refreshActiveDiff();
+    }
+  }
+
+  toggleContextDrawer(tab?: 'linear' | 'slack' | 'diff') {
+    if (tab && this.contextDrawerOpen && this.contextDrawerTab !== tab) {
+      this.contextDrawerTab = tab;
+      if (tab === 'diff') void this.refreshActiveDiff();
+      return;
+    }
+    this.contextDrawerOpen = !this.contextDrawerOpen;
+    if (this.contextDrawerOpen) {
+      if (tab) this.contextDrawerTab = tab;
+      if (this.contextDrawerTab === 'diff') void this.refreshActiveDiff();
+    }
   }
 
   // Projects
@@ -487,7 +975,10 @@ class AppStore {
   // Settings & Integrations
   async patchSettings(patch: Partial<AppSettings>) {
     try {
-      this.settings = await api.patchSettings(patch);
+      this.settings = { ...DEFAULT_SETTINGS, ...(await api.patchSettings(patch)) };
+      if (patch.mock_integrations !== undefined) {
+        void this.refreshExternalStatus();
+      }
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to save settings');
     }
@@ -496,6 +987,14 @@ class AppStore {
   async refreshIntegrations() {
     try {
       this.integrations = await api.getIntegrationsStatus();
+    } catch {
+      // ignore background error
+    }
+  }
+
+  async refreshExternalStatus() {
+    try {
+      this.externalStatus = await api.getExternalStatus();
     } catch {
       // ignore background error
     }

@@ -1,0 +1,167 @@
+use crate::models::{
+    ApprovalDecisionReq, ApprovalRequestRecord, BrowserScreenshot, Chat, ChatMessage,
+    GitDiffResponse, PermissionDecisionReq, PermissionRequestEvent, ToolCallRecord,
+};
+use crate::routes::AppState;
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    response::IntoResponse,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::broadcast;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", content = "payload")]
+pub enum ServerEvent {
+    #[serde(rename = "chat:user_message")]
+    ChatUserMessage(ChatMessage),
+    #[serde(rename = "chat:updated")]
+    ChatUpdated(Chat),
+    #[serde(rename = "chat:delta")]
+    ChatDelta { chat_id: String, text: String },
+    #[serde(rename = "chat:thought")]
+    ChatThought { chat_id: String, text: String },
+    #[serde(rename = "chat:tool_call")]
+    ChatToolCall {
+        chat_id: String,
+        tool_call: ToolCallRecord,
+    },
+    #[serde(rename = "chat:diff")]
+    ChatDiff {
+        chat_id: String,
+        diff: GitDiffResponse,
+    },
+    #[serde(rename = "chat:done")]
+    ChatDone {
+        chat_id: String,
+        message: Option<ChatMessage>,
+    },
+    #[serde(rename = "chat:error")]
+    ChatError { chat_id: String, error: String },
+    #[serde(rename = "permission:requested")]
+    PermissionRequested(PermissionRequestEvent),
+    #[serde(rename = "permission:resolved")]
+    PermissionResolved {
+        id: String,
+        chat_id: String,
+        outcome: String,
+        option_id: Option<String>,
+    },
+    #[serde(rename = "approval:requested")]
+    ApprovalRequested(ApprovalRequestRecord),
+    #[serde(rename = "approval:resolved")]
+    ApprovalResolved(ApprovalRequestRecord),
+    #[serde(rename = "browser:screenshot")]
+    BrowserScreenshot(BrowserScreenshot),
+}
+
+#[derive(Clone)]
+pub struct EventHub {
+    tx: broadcast::Sender<ServerEvent>,
+}
+
+impl EventHub {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(512);
+        Self { tx }
+    }
+
+    pub fn publish(&self, event: ServerEvent) {
+        let _ = self.tx.send(event);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
+        self.tx.subscribe()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", content = "payload")]
+enum ClientWsMessage {
+    #[serde(rename = "ping")]
+    Ping,
+    #[serde(rename = "permission:respond")]
+    PermissionRespond {
+        id: String,
+        #[serde(flatten)]
+        decision: PermissionDecisionReq,
+    },
+    #[serde(rename = "approval:respond")]
+    ApprovalRespond {
+        id: String,
+        #[serde(flatten)]
+        decision: ApprovalDecisionReq,
+    },
+}
+
+pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+async fn handle_socket(socket: WebSocket, state: AppState) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut rx = state.events.subscribe();
+
+    // Send initial pending permissions & approvals snapshot on connect
+    let pending_perms = state.acp_manager.list_pending_permissions().await;
+    for perm in pending_perms {
+        if let Ok(txt) = serde_json::to_string(&ServerEvent::PermissionRequested(perm)) {
+            if sender.send(Message::Text(txt.into())).await.is_err() {
+                return;
+            }
+        }
+    }
+    let pending_approvals = state.approval_gate.list_pending().await;
+    for appr in pending_approvals {
+        if let Ok(txt) = serde_json::to_string(&ServerEvent::ApprovalRequested(appr)) {
+            if sender.send(Message::Text(txt.into())).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    let send_task = tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if let Ok(txt) = serde_json::to_string(&ev) {
+                        if sender.send(Message::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = receiver.next().await {
+        match msg {
+            Message::Text(text) => {
+                if let Ok(parsed) = serde_json::from_str::<ClientWsMessage>(&text) {
+                    match parsed {
+                        ClientWsMessage::Ping => {
+                            let _ = json!({ "type": "pong" });
+                        }
+                        ClientWsMessage::PermissionRespond { id, decision } => {
+                            let _ = state.acp_manager.resolve_permission(&id, decision).await;
+                        }
+                        ClientWsMessage::ApprovalRespond { id, decision } => {
+                            let _ = state.approval_gate.resolve(&id, decision).await;
+                        }
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    send_task.abort();
+}

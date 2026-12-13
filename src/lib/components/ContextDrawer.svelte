@@ -1,0 +1,1148 @@
+<script lang="ts">
+  import {
+    X,
+    RefreshCw,
+    Search,
+    Paperclip,
+    GitBranch,
+    Hash,
+    Ticket,
+    MessageSquare,
+    ExternalLink
+  } from 'lucide-svelte';
+  import { api } from '../api';
+  import { store } from '../stores/app.svelte';
+  import type {
+    LinearIssue,
+    SlackChannel,
+    SlackMessage
+  } from '../types';
+
+  type DrawerTab = 'linear' | 'slack' | 'diff';
+  const TABS: { id: DrawerTab; label: string }[] = [
+    { id: 'linear', label: 'Linear' },
+    { id: 'slack', label: 'Slack' },
+    { id: 'diff', label: 'Git Diff' }
+  ];
+
+  let tablistEl = $state<HTMLDivElement | null>(null);
+
+  // Linear state
+  let linearQuery = $state('');
+  let linearStatus = $state('');
+  let linearLoading = $state(false);
+  let linearMock = $state(false);
+  let linearIssues = $state<LinearIssue[]>([]);
+  let linearError = $state<string | null>(null);
+  let selectedIssue = $state<LinearIssue | null>(null);
+  let loadingIssueDetail = $state(false);
+
+  // Slack state
+  let slackLoading = $state(false);
+  let slackMock = $state(false);
+  let slackChannels = $state<SlackChannel[]>([]);
+  let selectedChannel = $state('');
+  let slackMessages = $state<SlackMessage[]>([]);
+  let slackError = $state<string | null>(null);
+  let selectedThreadTs = $state<string | null>(null);
+  let threadMessages = $state<SlackMessage[]>([]);
+  let loadingThread = $state(false);
+
+  const activeTab = $derived(store.contextDrawerTab);
+
+  $effect(() => {
+    if (!store.contextDrawerOpen) return;
+    if (activeTab === 'linear' && linearIssues.length === 0 && !linearLoading) {
+      void loadLinear();
+    } else if (activeTab === 'slack' && slackChannels.length === 0 && !slackLoading) {
+      void loadSlackChannels();
+    } else if (activeTab === 'diff') {
+      void store.refreshActiveDiff();
+    }
+  });
+
+  function selectTab(tab: DrawerTab) {
+    store.contextDrawerTab = tab;
+  }
+
+  function handleTabKeydown(e: KeyboardEvent, idx: number) {
+    let nextIdx = idx;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % TABS.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + TABS.length) % TABS.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = TABS.length - 1;
+    else return;
+
+    e.preventDefault();
+    selectTab(TABS[nextIdx].id);
+    const tabs = tablistEl?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    tabs?.[nextIdx]?.focus();
+  }
+
+  function issueCode(issue: LinearIssue): string {
+    return issue.identifier || issue.id;
+  }
+
+  function issueStateText(issue: LinearIssue): string {
+    if (typeof issue.status === 'string' && issue.status) return issue.status;
+    if (typeof issue.state === 'string' && issue.state) return issue.state;
+    if (issue.state && typeof issue.state === 'object' && issue.state.name) return issue.state.name;
+    return '';
+  }
+
+  function issueAssigneeText(issue: LinearIssue): string {
+    if (!issue.assignee) return '';
+    if (typeof issue.assignee === 'string') return issue.assignee;
+    return issue.assignee.name || '';
+  }
+
+  async function loadLinear() {
+    linearLoading = true;
+    linearError = null;
+    try {
+      const res = await api.listLinearIssues({
+        q: linearQuery.trim() || undefined,
+        status: linearStatus || undefined
+      });
+      linearMock = res.mock;
+      linearIssues = res.issues ?? [];
+    } catch (e: any) {
+      linearError = e?.message || 'Failed to load Linear issues';
+    } finally {
+      linearLoading = false;
+    }
+  }
+
+  async function openIssueDetail(issue: LinearIssue) {
+    const code = issueCode(issue);
+    if (selectedIssue && issueCode(selectedIssue) === code) {
+      selectedIssue = null;
+      return;
+    }
+    selectedIssue = issue;
+    loadingIssueDetail = true;
+    try {
+      const detail = await api.getLinearIssue(code);
+      selectedIssue = detail.issue;
+    } catch {
+      // keep summary view
+    } finally {
+      loadingIssueDetail = false;
+    }
+  }
+
+  function attachLinearIssue(issue: LinearIssue) {
+    const code = issueCode(issue);
+    const state = issueStateText(issue);
+    const commentsSnippet = (issue.comments ?? [])
+      .slice(-3)
+      .map((c) => `${c.author || c.user || 'User'}: ${c.body}`)
+      .join('\n');
+    const snippetParts = [
+      `${code}: ${issue.title}`,
+      state ? `Status: ${state}` : '',
+      issue.description ? issue.description : '',
+      commentsSnippet ? `Recent comments:\n${commentsSnippet}` : ''
+    ].filter(Boolean);
+
+    store.attachContextItem({
+      id: `linear:${code}`,
+      kind: 'linear',
+      ref_id: code,
+      title: `${code} ${issue.title}`,
+      subtitle: state || 'Linear issue',
+      url: issue.url ?? null,
+      snippet: snippetParts.join('\n\n'),
+      metadata: {
+        status: state,
+        priority: issue.priority_label ?? issue.priority,
+        assignee: issueAssigneeText(issue)
+      }
+    });
+  }
+
+  async function loadSlackChannels() {
+    slackLoading = true;
+    slackError = null;
+    try {
+      const res = await api.listSlackChannels();
+      slackMock = res.mock;
+      slackChannels = res.channels ?? [];
+      if (!selectedChannel && slackChannels.length > 0) {
+        selectedChannel = slackChannels[0].id || slackChannels[0].name;
+      }
+      if (selectedChannel) {
+        await loadSlackHistory(selectedChannel);
+      }
+    } catch (e: any) {
+      slackError = e?.message || 'Failed to load Slack channels';
+    } finally {
+      slackLoading = false;
+    }
+  }
+
+  async function loadSlackHistory(channel: string) {
+    selectedChannel = channel;
+    selectedThreadTs = null;
+    threadMessages = [];
+    if (!channel) return;
+    slackLoading = true;
+    slackError = null;
+    try {
+      const res = await api.getSlackHistory(channel, { limit: 25 });
+      slackMock = res.mock;
+      slackMessages = res.messages ?? [];
+    } catch (e: any) {
+      slackError = e?.message || 'Failed to load Slack history';
+    } finally {
+      slackLoading = false;
+    }
+  }
+
+  async function loadSlackThread(msg: SlackMessage) {
+    const ts = msg.thread_ts || msg.ts;
+    if (selectedThreadTs === ts) {
+      selectedThreadTs = null;
+      threadMessages = [];
+      return;
+    }
+    selectedThreadTs = ts;
+    loadingThread = true;
+    try {
+      const res = await api.getSlackHistory(selectedChannel, { thread_ts: ts, limit: 25 });
+      threadMessages = res.messages ?? [];
+    } catch {
+      threadMessages = [msg];
+    } finally {
+      loadingThread = false;
+    }
+  }
+
+  function channelLabel(idOrName: string): string {
+    const ch = slackChannels.find((c) => c.id === idOrName || c.name === idOrName);
+    return ch ? `#${ch.name}` : `#${idOrName}`;
+  }
+
+  function attachSlackChannel() {
+    if (!selectedChannel) return;
+    const label = channelLabel(selectedChannel);
+    const snippet = slackMessages
+      .slice(0, 10)
+      .map((m) => `${m.username || m.author || m.user || 'user'}: ${m.text}`)
+      .join('\n');
+
+    store.attachContextItem({
+      id: `slack:${selectedChannel}`,
+      kind: 'slack',
+      ref_id: selectedChannel,
+      title: `Slack ${label}`,
+      subtitle: `${slackMessages.length} recent messages`,
+      url: null,
+      snippet: snippet || `Channel ${label}`,
+      metadata: { channel: selectedChannel }
+    });
+  }
+
+  function attachSlackMessage(msg: SlackMessage, replies?: SlackMessage[]) {
+    const label = channelLabel(selectedChannel);
+    const ts = msg.thread_ts || msg.ts;
+    const list = replies && replies.length > 0 ? replies : [msg];
+    const snippet = list
+      .map((m) => `${m.username || m.author || m.user || 'user'}: ${m.text}`)
+      .join('\n');
+
+    store.attachContextItem({
+      id: `slack:${selectedChannel}:${ts}`,
+      kind: 'slack',
+      ref_id: `${selectedChannel}:${ts}`,
+      title: `${label} thread`,
+      subtitle: msg.text.slice(0, 60),
+      url: null,
+      snippet,
+      metadata: { channel: selectedChannel, thread_ts: ts }
+    });
+  }
+
+  function attachGitDiff() {
+    const diff = store.activeGitDiff;
+    if (!diff || !diff.available) return;
+    const branch = diff.branch || 'working-tree';
+    store.attachContextItem({
+      id: `diff:${branch}:${diff.files.length}`,
+      kind: 'diff',
+      ref_id: branch,
+      title: `Git diff (${branch})`,
+      subtitle: `${diff.files.length} changed ${diff.files.length === 1 ? 'file' : 'files'}`,
+      url: null,
+      snippet: `${diff.summary}\n\n${diff.raw_diff.slice(0, 6000)}`,
+      metadata: { branch, file_count: diff.files.length }
+    });
+  }
+
+  function diffLineClass(line: string): string {
+    if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git')) {
+      return 'diff-hdr';
+    }
+    if (line.startsWith('@@')) return 'diff-hunk';
+    if (line.startsWith('+')) return 'diff-add';
+    if (line.startsWith('-')) return 'diff-del';
+    return '';
+  }
+</script>
+
+<aside class="context-drawer" aria-label="Context and Diff panel">
+  <header class="drawer-hdr">
+    <div
+      bind:this={tablistEl}
+      class="drawer-tabs"
+      role="tablist"
+      aria-label="Context sources"
+    >
+      {#each TABS as tab, idx (tab.id)}
+        {@const selected = activeTab === tab.id}
+        <button
+          type="button"
+          role="tab"
+          id={`ctx-tab-${tab.id}`}
+          aria-selected={selected}
+          aria-controls={`ctx-panel-${tab.id}`}
+          tabindex={selected ? 0 : -1}
+          class="drawer-tab"
+          class:active={selected}
+          onclick={() => selectTab(tab.id)}
+          onkeydown={(e) => handleTabKeydown(e, idx)}
+        >
+          {#if tab.id === 'linear'}
+            <Ticket size={12} />
+          {:else if tab.id === 'slack'}
+            <Hash size={12} />
+          {:else}
+            <GitBranch size={12} />
+          {/if}
+          <span>{tab.label}</span>
+          {#if tab.id === 'diff' && store.activeGitDiff?.files?.length}
+            <span class="tab-badge">{store.activeGitDiff.files.length}</span>
+          {/if}
+        </button>
+      {/each}
+    </div>
+
+    <button
+      type="button"
+      class="drawer-close"
+      onclick={() => (store.contextDrawerOpen = false)}
+      aria-label="Close context panel"
+      title="Close panel"
+    >
+      <X size={15} />
+    </button>
+  </header>
+
+  <div class="drawer-body">
+    {#if activeTab === 'linear'}
+      <div
+        id="ctx-panel-linear"
+        role="tabpanel"
+        aria-labelledby="ctx-tab-linear"
+        class="tab-panel"
+      >
+        <form
+          class="search-bar"
+          onsubmit={(e) => {
+            e.preventDefault();
+            void loadLinear();
+          }}
+        >
+          <div class="search-input-wrap">
+            <Search size={13} />
+            <input
+              type="search"
+              placeholder="Search Linear issues…"
+              aria-label="Search Linear issues"
+              bind:value={linearQuery}
+            />
+          </div>
+          <select
+            aria-label="Filter by Linear status"
+            bind:value={linearStatus}
+            onchange={() => void loadLinear()}
+          >
+            <option value="">All</option>
+            <option value="Todo">Todo</option>
+            <option value="In Progress">In Progress</option>
+            <option value="In Review">In Review</option>
+            <option value="Done">Done</option>
+          </select>
+          <button
+            type="button"
+            class="icon-action"
+            onclick={() => void loadLinear()}
+            disabled={linearLoading}
+            aria-label="Refresh Linear issues"
+            title="Refresh"
+          >
+            <RefreshCw size={13} />
+          </button>
+        </form>
+
+        {#if linearMock}
+          <div class="mock-badge">Mock Linear data</div>
+        {/if}
+
+        {#if linearError}
+          <p class="panel-error" role="alert">{linearError}</p>
+        {:else if linearLoading && linearIssues.length === 0}
+          <p class="panel-empty">Loading issues…</p>
+        {:else if linearIssues.length === 0}
+          <p class="panel-empty">No Linear issues found.</p>
+        {:else}
+          <ul class="item-list" role="list">
+            {#each linearIssues as issue (issue.id)}
+              {@const code = issueCode(issue)}
+              {@const state = issueStateText(issue)}
+              {@const expanded = selectedIssue !== null && issueCode(selectedIssue) === code}
+              <li class="list-card" class:expanded>
+                <div class="card-top">
+                  <button
+                    type="button"
+                    class="card-main-btn"
+                    aria-expanded={expanded}
+                    onclick={() => void openIssueDetail(issue)}
+                  >
+                    <span class="card-meta">
+                      <span class="code-pill">{code}</span>
+                      {#if state}
+                        <span class="state-pill">{state}</span>
+                      {/if}
+                    </span>
+                    <span class="card-title">{issue.title}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="attach-btn"
+                    onclick={() => attachLinearIssue(expanded && selectedIssue ? selectedIssue : issue)}
+                    aria-label={`Attach ${code} to chat`}
+                    title="Attach to next message"
+                  >
+                    <Paperclip size={12} />
+                    <span>Attach</span>
+                  </button>
+                </div>
+
+                {#if expanded && selectedIssue}
+                  <div class="card-detail">
+                    {#if selectedIssue.description}
+                      <p class="detail-desc selectable">{selectedIssue.description}</p>
+                    {/if}
+                    {#if selectedIssue.url}
+                      <a
+                        class="ext-link"
+                        href={selectedIssue.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <ExternalLink size={11} />
+                        <span>Open in Linear</span>
+                      </a>
+                    {/if}
+                    {#if loadingIssueDetail}
+                      <p class="detail-muted">Loading comments…</p>
+                    {:else if selectedIssue.comments && selectedIssue.comments.length > 0}
+                      <div class="comments-box">
+                        <div class="comments-title">
+                          Comments ({selectedIssue.comments.length})
+                        </div>
+                        {#each selectedIssue.comments as c (c.id)}
+                          <div class="comment-item">
+                            <span class="comment-author">{c.author || c.user || 'User'}</span>
+                            <p class="comment-body selectable">{c.body}</p>
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+    {:else if activeTab === 'slack'}
+      <div
+        id="ctx-panel-slack"
+        role="tabpanel"
+        aria-labelledby="ctx-tab-slack"
+        class="tab-panel"
+      >
+        <div class="slack-bar">
+          <label for="drawer-slack-channel" class="sr-only">Slack channel</label>
+          <select
+            id="drawer-slack-channel"
+            value={selectedChannel}
+            onchange={(e) => void loadSlackHistory((e.currentTarget as HTMLSelectElement).value)}
+          >
+            {#each slackChannels as ch (ch.id)}
+              <option value={ch.id}>#{ch.name}</option>
+            {/each}
+          </select>
+
+          <button
+            type="button"
+            class="attach-btn"
+            disabled={!selectedChannel || slackMessages.length === 0}
+            onclick={attachSlackChannel}
+            title="Attach channel messages to chat"
+          >
+            <Paperclip size={12} />
+            <span>Attach channel</span>
+          </button>
+
+          <button
+            type="button"
+            class="icon-action"
+            onclick={() => void loadSlackChannels()}
+            disabled={slackLoading}
+            aria-label="Refresh Slack channels"
+            title="Refresh"
+          >
+            <RefreshCw size={13} />
+          </button>
+        </div>
+
+        {#if slackMock}
+          <div class="mock-badge">Mock Slack data</div>
+        {/if}
+
+        {#if slackError}
+          <p class="panel-error" role="alert">{slackError}</p>
+        {:else if slackLoading && slackMessages.length === 0}
+          <p class="panel-empty">Loading Slack messages…</p>
+        {:else if slackMessages.length === 0}
+          <p class="panel-empty">No messages in this channel.</p>
+        {:else}
+          <ul class="item-list" role="list">
+            {#each slackMessages as msg (msg.ts)}
+              {@const ts = msg.thread_ts || msg.ts}
+              {@const isThreadOpen = selectedThreadTs === ts}
+              <li class="list-card" class:expanded={isThreadOpen}>
+                <div class="slack-msg-head">
+                  <span class="slack-author">{msg.username || msg.author || msg.user || 'user'}</span>
+                  <div class="slack-msg-actions">
+                    {#if (msg.reply_count ?? 0) > 0}
+                      <button
+                        type="button"
+                        class="thread-btn"
+                        aria-expanded={isThreadOpen}
+                        onclick={() => void loadSlackThread(msg)}
+                      >
+                        <MessageSquare size={11} />
+                        <span>{msg.reply_count}</span>
+                      </button>
+                    {/if}
+                    <button
+                      type="button"
+                      class="attach-btn"
+                      onclick={() => attachSlackMessage(msg, isThreadOpen ? threadMessages : undefined)}
+                      aria-label="Attach Slack message"
+                    >
+                      <Paperclip size={11} />
+                      <span>Attach</span>
+                    </button>
+                  </div>
+                </div>
+                <p class="slack-text selectable">{msg.text}</p>
+
+                {#if isThreadOpen}
+                  <div class="thread-replies">
+                    {#if loadingThread}
+                      <p class="detail-muted">Loading thread…</p>
+                    {:else}
+                      {#each threadMessages as reply (reply.ts)}
+                        <div class="comment-item">
+                          <span class="comment-author">
+                            {reply.username || reply.author || reply.user || 'user'}
+                          </span>
+                          <p class="comment-body selectable">{reply.text}</p>
+                        </div>
+                      {/each}
+                    {/if}
+                  </div>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+    {:else}
+      <div
+        id="ctx-panel-diff"
+        role="tabpanel"
+        aria-labelledby="ctx-tab-diff"
+        class="tab-panel"
+      >
+        <div class="diff-toolbar">
+          <div class="diff-branch-info">
+            <GitBranch size={13} />
+            <span class="diff-branch-name">
+              {store.activeGitDiff?.branch || 'No active git repo'}
+            </span>
+          </div>
+          <div class="diff-toolbar-actions">
+            {#if store.activeGitDiff?.available && store.activeGitDiff.files.length > 0}
+              <button
+                type="button"
+                class="attach-btn"
+                onclick={attachGitDiff}
+                title="Attach git diff to chat"
+              >
+                <Paperclip size={12} />
+                <span>Attach</span>
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="icon-action"
+              onclick={() => void store.refreshActiveDiff()}
+              disabled={store.loadingGitDiff}
+              aria-label="Refresh git diff"
+              title="Refresh diff"
+            >
+              <RefreshCw size={13} />
+            </button>
+          </div>
+        </div>
+
+        {#if !store.activeChatId}
+          <p class="panel-empty">Open or start a chat to inspect git diff.</p>
+        {:else if store.loadingGitDiff && !store.activeGitDiff}
+          <p class="panel-empty">Loading git diff…</p>
+        {:else if !store.activeGitDiff || !store.activeGitDiff.available}
+          <p class="panel-empty">
+            {store.activeGitDiff?.error || 'No git repository detected for this chat.'}
+          </p>
+        {:else if store.activeGitDiff.files.length === 0}
+          <p class="panel-empty">Working tree is clean — no uncommitted changes.</p>
+        {:else}
+          {#if store.activeGitDiff.summary}
+            <p class="diff-summary">{store.activeGitDiff.summary}</p>
+          {/if}
+
+          <ul class="diff-file-list" role="list">
+            {#each store.activeGitDiff.files as file (file.path)}
+              <li class="diff-file-row">
+                <span class="diff-status">{file.status}</span>
+                <span class="diff-path selectable" title={file.path}>{file.path}</span>
+                <span class="diff-stat add">+{file.additions}</span>
+                <span class="diff-stat del">-{file.deletions}</span>
+              </li>
+            {/each}
+          </ul>
+
+          {#if store.activeGitDiff.raw_diff}
+            <pre class="diff-pre selectable">{#each store.activeGitDiff.raw_diff.split('\n') as line}<span class={diffLineClass(line)}>{line}</span>
+{/each}</pre>
+          {/if}
+
+          {#if store.activeGitDiff.truncated}
+            <p class="detail-muted">Diff output was truncated for display.</p>
+          {/if}
+        {/if}
+      </div>
+    {/if}
+  </div>
+</aside>
+
+<style>
+  .context-drawer {
+    width: 360px;
+    max-width: 44vw;
+    flex-shrink: 0;
+    height: 100%;
+    border-left: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .drawer-hdr {
+    height: 48px;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .drawer-tabs {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .drawer-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 9px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .drawer-tab:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .drawer-tab.active {
+    background: var(--accent-soft);
+    color: var(--accent-color);
+  }
+
+  .tab-badge {
+    font-size: 10px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--accent-color);
+    color: #fff;
+  }
+
+  .drawer-close,
+  .icon-action {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .drawer-close:hover,
+  .icon-action:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .drawer-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px;
+  }
+
+  .tab-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .search-bar,
+  .slack-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .search-input-wrap {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8px;
+    height: 30px;
+    border-radius: 7px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-medium);
+    color: var(--text-secondary);
+  }
+
+  .search-input-wrap input {
+    width: 100%;
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12.5px;
+  }
+
+  .search-bar select,
+  .slack-bar select {
+    height: 30px;
+    padding: 0 8px;
+    border-radius: 7px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-medium);
+    color: var(--text-primary);
+    font-size: 12px;
+  }
+
+  .slack-bar select {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .mock-badge {
+    align-self: flex-start;
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.14);
+    color: #f59e0b;
+  }
+
+  .panel-error {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(229, 72, 77, 0.14);
+    color: var(--danger);
+    font-size: 12px;
+  }
+
+  .panel-empty {
+    margin: 12px 0;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    text-align: center;
+  }
+
+  .item-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .list-card {
+    padding: 9px 10px;
+    border-radius: 9px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .list-card.expanded {
+    border-color: var(--accent-border);
+  }
+
+  .card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .card-main-btn {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    text-align: left;
+    background: transparent;
+    border: none;
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .card-meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .code-pill {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--accent-color);
+  }
+
+  .state-pill {
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+  }
+
+  .card-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-strong);
+    line-height: 1.35;
+  }
+
+  .attach-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
+    color: var(--text-primary);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .attach-btn:hover:not(:disabled) {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
+  }
+
+  .attach-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .card-detail,
+  .thread-replies {
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .detail-desc {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    line-height: 1.45;
+  }
+
+  .ext-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11.5px;
+    color: var(--accent-color);
+    text-decoration: none;
+  }
+
+  .ext-link:hover {
+    text-decoration: underline;
+  }
+
+  .comments-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .comments-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+
+  .comment-item {
+    padding: 6px 8px;
+    border-radius: 7px;
+    background: var(--bg-surface);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .comment-author,
+  .slack-author {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .comment-body,
+  .slack-text {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.4;
+  }
+
+  .slack-msg-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .slack-msg-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .thread-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px 6px;
+    border-radius: 6px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .thread-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .diff-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .diff-branch-info {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    min-width: 0;
+  }
+
+  .diff-branch-name {
+    font-family: var(--font-mono);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .diff-toolbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .diff-summary {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .diff-file-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .diff-file-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 7px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+
+  .diff-status {
+    width: 18px;
+    text-align: center;
+    border-radius: 4px;
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+  }
+
+  .diff-path {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-primary);
+  }
+
+  .diff-stat.add {
+    color: #22c55e;
+  }
+
+  .diff-stat.del {
+    color: var(--danger);
+  }
+
+  .diff-pre {
+    margin: 0;
+    padding: 10px;
+    border-radius: 9px;
+    background: var(--bg-chat);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.45;
+    overflow-x: auto;
+    max-height: 54vh;
+  }
+
+  .diff-pre .diff-add {
+    color: #4ade80;
+  }
+
+  .diff-pre .diff-del {
+    color: #f87171;
+  }
+
+  .diff-pre .diff-hunk {
+    color: #818cf8;
+  }
+
+  .diff-pre .diff-hdr {
+    color: var(--text-strong);
+    font-weight: 600;
+  }
+
+  .detail-muted {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+</style>

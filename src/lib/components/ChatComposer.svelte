@@ -1,5 +1,18 @@
 <script lang="ts">
-  import { Paperclip, ArrowUp, Square, X, Folder, Plus, ChevronDown } from 'lucide-svelte';
+  import {
+    Paperclip,
+    ArrowUp,
+    Square,
+    X,
+    Folder,
+    Plus,
+    ChevronDown,
+    Ticket,
+    Hash,
+    GitBranch,
+    FileText
+  } from 'lucide-svelte';
+  import AgentPickerMenu from './AgentPickerMenu.svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
   import { resolveAttachmentUrl } from '../api';
   import { store } from '../stores/app.svelte';
@@ -21,7 +34,11 @@
 
   const isStreaming = $derived(store.isActiveChatStreaming);
   const canSend = $derived(
-    !isStreaming && !uploading && (draft.trim().length > 0 || pendingAttachments.length > 0)
+    !isStreaming &&
+      !uploading &&
+      (draft.trim().length > 0 ||
+        pendingAttachments.length > 0 ||
+        store.pendingContextItems.length > 0)
   );
   const activeProject = $derived(store.activeProject);
 
@@ -144,6 +161,40 @@
 <svelte:window onclick={() => (repoMenuOpen = false)} />
 
 <div class="composer-shell">
+  {#if store.pendingContextItems.length > 0}
+    <div class="ctx-strip" aria-label="Attached context items">
+      {#each store.pendingContextItems as item (item.id)}
+        <div class="ctx-card" title={item.snippet}>
+          <span class="ctx-icon" aria-hidden="true">
+            {#if item.kind === 'linear'}
+              <Ticket size={12} />
+            {:else if item.kind === 'slack'}
+              <Hash size={12} />
+            {:else if item.kind === 'diff'}
+              <GitBranch size={12} />
+            {:else}
+              <FileText size={12} />
+            {/if}
+          </span>
+          <span class="ctx-info">
+            <span class="ctx-title">{item.title}</span>
+            {#if item.subtitle}
+              <span class="ctx-sub">{item.subtitle}</span>
+            {/if}
+          </span>
+          <button
+            type="button"
+            class="att-remove"
+            onclick={() => store.removeContextItem(item.id)}
+            aria-label={`Remove context ${item.title}`}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
   {#if pendingAttachments.length > 0}
     <div class="att-strip" aria-label="Pending attachments">
       {#each pendingAttachments as att (att.id)}
@@ -201,6 +252,8 @@
       >
         <Paperclip size={15} />
       </button>
+
+      <AgentPickerMenu compact />
 
       <ModelPickerMenu compact />
 
@@ -328,10 +381,52 @@
     border-color: var(--accent-border);
   }
 
+  .ctx-strip,
   .att-strip {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
+  }
+
+  .ctx-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 8px;
+    border-radius: 8px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--text-primary);
+    max-width: 260px;
+  }
+
+  .ctx-icon {
+    color: var(--accent-color);
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .ctx-info {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .ctx-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ctx-sub {
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .att-chip {
@@ -367,6 +462,7 @@
     cursor: pointer;
     padding: 0;
     display: inline-flex;
+    flex-shrink: 0;
   }
 
   .att-remove:hover {
@@ -407,6 +503,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-wrap: wrap;
   }
 
   .tool-btn {

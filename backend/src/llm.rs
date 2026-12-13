@@ -273,6 +273,9 @@ mod tests {
                 is_image: true,
                 created_at: String::new(),
             }],
+            thoughts: vec![],
+            tool_calls: vec![],
+            context_items: vec![],
             created_at: String::new(),
         }];
         let turns = build_chat_history_turns(&msgs, Path::new("/tmp/att"));

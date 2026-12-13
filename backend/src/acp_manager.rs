@@ -1,0 +1,1235 @@
+use crate::agent_registry::{self, AgentRegistry};
+use crate::git_diff;
+use crate::integrations;
+use crate::llm;
+use crate::models::{
+    AppSettings, ChatMessage, PermissionDecisionReq, PermissionOption, PermissionRequestEvent,
+    Project, ToolCallRecord,
+};
+use crate::ws::{EventHub, ServerEvent};
+use chrono::Utc;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot, Mutex};
+use uuid::Uuid;
+
+const STRIPPED_CREDENTIAL_ENV_VARS: [&str; 4] = [
+    "LINEAR_API_KEY",
+    "SLACK_BOT_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+];
+
+const PERMISSION_TIMEOUT_SECS: u64 = 300;
+const HANDSHAKE_TIMEOUT_SECS: u64 = 30;
+
+// ============================================================================
+// Scoped Agent Session Tokens
+// ============================================================================
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct SessionTokenInfo {
+    pub token: String,
+    pub chat_id: String,
+    pub agent_id: String,
+    pub workspace_dir: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Default)]
+pub struct SessionTokenStore {
+    tokens: Arc<RwLock<HashMap<String, SessionTokenInfo>>>,
+}
+
+impl SessionTokenStore {
+    pub fn new() -> Self {
+        Self {
+            tokens: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub fn mint(&self, chat_id: &str, agent_id: &str, workspace_dir: &str) -> SessionTokenInfo {
+        let mut bytes = [0u8; 24];
+        let rng = SystemRandom::new();
+        let token = if rng.fill(&mut bytes).is_ok() {
+            let mut hex = String::with_capacity(5 + bytes.len() * 2);
+            hex.push_str("clks_");
+            for b in bytes {
+                hex.push_str(&format!("{b:02x}"));
+            }
+            hex
+        } else {
+            format!("clks_{}", Uuid::new_v4().simple())
+        };
+
+        let info = SessionTokenInfo {
+            token: token.clone(),
+            chat_id: chat_id.to_string(),
+            agent_id: agent_id.to_string(),
+            workspace_dir: workspace_dir.to_string(),
+            created_at: Utc::now().to_rfc3339(),
+        };
+
+        if let Ok(mut guard) = self.tokens.write() {
+            guard.insert(token, info.clone());
+        }
+        info
+    }
+
+    pub fn lookup(&self, token: &str) -> Option<SessionTokenInfo> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.tokens
+            .read()
+            .ok()
+            .and_then(|g| g.get(trimmed).cloned())
+    }
+
+    pub fn revoke_for_chat(&self, chat_id: &str) {
+        if let Ok(mut guard) = self.tokens.write() {
+            guard.retain(|_, info| info.chat_id != chat_id);
+        }
+    }
+}
+
+// ============================================================================
+// ACP Stream Events & Turn Request
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub enum AcpStreamEvent {
+    Delta(String),
+    Thought(String),
+    ToolCall(ToolCallRecord),
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct AcpTurnRequest {
+    pub chat_id: String,
+    pub agent_id: String,
+    pub model: Option<String>,
+    pub project: Option<Project>,
+    pub history: Vec<ChatMessage>,
+    pub context_block: String,
+    pub settings: AppSettings,
+    pub attachments_dir: PathBuf,
+}
+
+// ============================================================================
+// Live ACP Session & Manager
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SessionKey {
+    chat_id: String,
+    agent_id: String,
+    cwd: String,
+}
+
+#[allow(dead_code)]
+struct LiveAcpSession {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+    session_id: String,
+    next_rpc_id: u64,
+    allow_always: bool,
+    sent_message_ids: HashSet<String>,
+    current_model: String,
+    token: String,
+    last_used: Instant,
+}
+
+impl LiveAcpSession {
+    fn next_id(&mut self) -> u64 {
+        self.next_rpc_id += 1;
+        self.next_rpc_id
+    }
+
+    async fn send_json(&mut self, value: &Value) -> Result<(), String> {
+        let mut line = serde_json::to_string(value).map_err(|e| format!("JSON encode error: {e}"))?;
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("Failed writing to ACP agent stdin: {e}"))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| format!("Failed flushing ACP agent stdin: {e}"))?;
+        Ok(())
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+struct PendingPermission {
+    event: PermissionRequestEvent,
+    tx: oneshot::Sender<PermissionDecisionReq>,
+}
+
+#[derive(Clone)]
+pub struct AcpSessionManager {
+    registry: AgentRegistry,
+    session_tokens: SessionTokenStore,
+    events: EventHub,
+    port: u16,
+    sessions: Arc<Mutex<HashMap<SessionKey, Arc<Mutex<LiveAcpSession>>>>>,
+    pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+}
+
+impl AcpSessionManager {
+    pub fn new(
+        registry: AgentRegistry,
+        session_tokens: SessionTokenStore,
+        events: EventHub,
+        port: u16,
+    ) -> Self {
+        Self {
+            registry,
+            session_tokens,
+            events,
+            port,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            pending_permissions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub async fn list_pending_permissions(&self) -> Vec<PermissionRequestEvent> {
+        let guard = self.pending_permissions.lock().await;
+        let mut list: Vec<PermissionRequestEvent> =
+            guard.values().map(|p| p.event.clone()).collect();
+        list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        list
+    }
+
+    pub async fn resolve_permission(
+        &self,
+        id: &str,
+        decision: PermissionDecisionReq,
+    ) -> Result<PermissionRequestEvent, String> {
+        let pending = {
+            let mut guard = self.pending_permissions.lock().await;
+            guard.remove(id)
+        };
+        let Some(entry) = pending else {
+            return Err(format!("No pending permission request found for id '{id}'"));
+        };
+        let ev = entry.event.clone();
+        let _ = entry.tx.send(decision);
+        Ok(ev)
+    }
+
+    pub async fn evict_chat_sessions(&self, chat_id: &str) -> usize {
+        let removed: Vec<Arc<Mutex<LiveAcpSession>>> = {
+            let mut guard = self.sessions.lock().await;
+            let keys: Vec<SessionKey> = guard
+                .keys()
+                .filter(|k| k.chat_id == chat_id)
+                .cloned()
+                .collect();
+            let mut list = Vec::new();
+            for k in keys {
+                if let Some(sess) = guard.remove(&k) {
+                    list.push(sess);
+                }
+            }
+            list
+        };
+        let count = removed.len();
+        for sess in removed {
+            let mut guard = sess.lock().await;
+            let _ = guard.child.kill().await;
+        }
+        self.session_tokens.revoke_for_chat(chat_id);
+        count
+    }
+
+    #[cfg(test)]
+    pub async fn get_live_session_id(
+        &self,
+        chat_id: &str,
+        agent_id: &str,
+        cwd: &str,
+    ) -> Option<String> {
+        let key = SessionKey {
+            chat_id: chat_id.to_string(),
+            agent_id: agent_id.to_string(),
+            cwd: cwd.to_string(),
+        };
+        let sess_arc = self.sessions.lock().await.get(&key).cloned()?;
+        let guard = sess_arc.lock().await;
+        Some(guard.session_id.clone())
+    }
+
+    fn resolve_workspace_dir(project: Option<&Project>, settings: &AppSettings) -> PathBuf {
+        if let Some(p) = project {
+            let trimmed = p.path.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_dir() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        let configured = settings.antigravity_working_dir.trim();
+        if !configured.is_empty() && Path::new(configured).is_dir() {
+            return PathBuf::from(configured);
+        }
+        env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    pub async fn stream_turn(
+        &self,
+        req: AcpTurnRequest,
+        tx: mpsc::Sender<AcpStreamEvent>,
+        mut cancel_rx: oneshot::Receiver<()>,
+    ) -> Result<(), String> {
+        let agent_cfg = self
+            .registry
+            .get(&req.agent_id)
+            .or_else(|| self.registry.get("agy"))
+            .ok_or_else(|| format!("Unknown agent '{}'", req.agent_id))?;
+
+        if !agent_cfg.enabled {
+            return Err(format!("Agent '{}' is disabled", agent_cfg.name));
+        }
+
+        let cwd_path = Self::resolve_workspace_dir(req.project.as_ref(), &req.settings);
+        let cwd_str = cwd_path.to_string_lossy().to_string();
+
+        // Fallback transport: direct headless Claude CLI (`claude -p`)
+        if agent_cfg.transport == "claude_cli" {
+            return self
+                .stream_claude_cli_turn(req, &agent_cfg.default_model, &cwd_path, tx, cancel_rx)
+                .await;
+        }
+
+        let key = SessionKey {
+            chat_id: req.chat_id.clone(),
+            agent_id: agent_cfg.id.clone(),
+            cwd: cwd_str.clone(),
+        };
+
+        let effective_model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| agent_cfg.default_model.clone());
+
+        // Acquire or spawn live ACP session
+        let session_arc = {
+            let existing = self.sessions.lock().await.get(&key).cloned();
+            let mut reuse = None;
+            if let Some(arc) = existing {
+                let alive = arc.lock().await.is_alive();
+                if alive {
+                    reuse = Some(arc);
+                } else {
+                    self.sessions.lock().await.remove(&key);
+                }
+            }
+            if let Some(arc) = reuse {
+                arc
+            } else {
+                let spawned = self
+                    .spawn_session(&agent_cfg, &req.chat_id, &cwd_path, &effective_model, &req.settings)
+                    .await?;
+                let arc = Arc::new(Mutex::new(spawned));
+                self.sessions.lock().await.insert(key.clone(), arc.clone());
+                arc
+            }
+        };
+
+        let mut session = session_arc.lock().await;
+        session.last_used = Instant::now();
+
+        // Update model if requested and different from current session model
+        if !effective_model.is_empty() && effective_model != session.current_model {
+            let set_id = session.next_id();
+            let sid = session.session_id.clone();
+            let _ = session
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": set_id,
+                    "method": "session/set_model",
+                    "params": {
+                        "sessionId": sid,
+                        "modelId": effective_model
+                    }
+                }))
+                .await;
+            let _ = Self::read_until_response(&mut session, set_id, Duration::from_secs(5)).await;
+            session.current_model = effective_model.clone();
+        }
+
+        let prompt_text = build_acp_prompt(
+            &req.history,
+            &session.sent_message_ids,
+            &req.context_block,
+            &req.attachments_dir,
+            req.project.as_ref(),
+        );
+
+        let prompt_rpc_id = session.next_id();
+        let sid = session.session_id.clone();
+        session
+            .send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": prompt_rpc_id,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [
+                        {
+                            "type": "text",
+                            "text": prompt_text
+                        }
+                    ]
+                }
+            }))
+            .await?;
+
+        let mut turn_result: Result<(), String> = Ok(());
+        let mut saw_error_or_eof = false;
+
+        loop {
+            let next_line = tokio::select! {
+                _ = &mut cancel_rx => {
+                    let cancel_sid = session.session_id.clone();
+                    let _ = session.send_json(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": { "sessionId": cancel_sid }
+                    })).await;
+                    let _ = session.child.kill().await;
+                    saw_error_or_eof = true;
+                    break;
+                }
+                res = session.stdout.next_line() => res,
+            };
+
+            let line = match next_line {
+                Ok(Some(l)) => l,
+                Ok(None) => {
+                    saw_error_or_eof = true;
+                    turn_result = Err("ACP agent process exited unexpectedly".to_string());
+                    break;
+                }
+                Err(e) => {
+                    saw_error_or_eof = true;
+                    turn_result = Err(format!("Failed reading ACP output: {e}"));
+                    break;
+                }
+            };
+
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+
+            // 1. Check if this is the final response to our `session/prompt` request
+            if msg.get("id").and_then(Value::as_u64) == Some(prompt_rpc_id)
+                && msg.get("method").is_none()
+            {
+                if let Some(err) = msg.get("error") {
+                    let emsg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ACP session/prompt error")
+                        .to_string();
+                    turn_result = Err(emsg);
+                }
+                break;
+            }
+
+            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+            match method {
+                "session/update" => {
+                    let update = params.get("update").unwrap_or(&params);
+                    let kind = update
+                        .get("sessionUpdate")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+
+                    match kind {
+                        "agent_message_chunk" => {
+                            if let Some(text) = extract_content_text(update) {
+                                if !text.is_empty() {
+                                    self.events.publish(ServerEvent::ChatDelta {
+                                        chat_id: req.chat_id.clone(),
+                                        text: text.clone(),
+                                    });
+                                    let _ = tx.send(AcpStreamEvent::Delta(text)).await;
+                                }
+                            }
+                        }
+                        "agent_thought_chunk" => {
+                            if let Some(text) = extract_content_text(update) {
+                                if !text.is_empty() {
+                                    self.events.publish(ServerEvent::ChatThought {
+                                        chat_id: req.chat_id.clone(),
+                                        text: text.clone(),
+                                    });
+                                    let _ = tx.send(AcpStreamEvent::Thought(text)).await;
+                                }
+                            }
+                        }
+                        "tool_call" | "tool_call_update" => {
+                            let tc = parse_tool_call_record(update, kind == "tool_call");
+                            let is_mutating_complete = tc.status == "completed"
+                                && matches!(
+                                    tc.kind.to_ascii_lowercase().as_str(),
+                                    "edit" | "write" | "delete" | "execute" | "bash" | "shell" | ""
+                                );
+                            self.events.publish(ServerEvent::ChatToolCall {
+                                chat_id: req.chat_id.clone(),
+                                tool_call: tc.clone(),
+                            });
+                            let _ = tx.send(AcpStreamEvent::ToolCall(tc)).await;
+
+                            if is_mutating_complete {
+                                let events_c = self.events.clone();
+                                let chat_id_c = req.chat_id.clone();
+                                let cwd_c = cwd_path.clone();
+                                tokio::spawn(async move {
+                                    let diff = git_diff::capture_git_diff(&cwd_c).await;
+                                    if diff.available {
+                                        events_c.publish(ServerEvent::ChatDiff {
+                                            chat_id: chat_id_c,
+                                            diff,
+                                        });
+                                    }
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "session/request_permission" => {
+                    let Some(rpc_id) = msg.get("id").cloned() else {
+                        continue;
+                    };
+                    let tool_call_val = params.get("toolCall").cloned().unwrap_or_else(|| json!({}));
+                    let tool_call_id = tool_call_val
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tc-unknown")
+                        .to_string();
+                    let title = tool_call_val
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Agent action")
+                        .to_string();
+                    let tc_kind = tool_call_val
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("execute")
+                        .to_string();
+
+                    let options: Vec<PermissionOption> = params
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|o| {
+                                    let option_id = o
+                                        .get("optionId")
+                                        .or_else(|| o.get("option_id"))
+                                        .and_then(Value::as_str)?
+                                        .to_string();
+                                    let name = o
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(&option_id)
+                                        .to_string();
+                                    let kind = o
+                                        .get("kind")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("allow_once")
+                                        .to_string();
+                                    Some(PermissionOption {
+                                        option_id,
+                                        name,
+                                        kind,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_else(|| {
+                            vec![
+                                PermissionOption {
+                                    option_id: "allow_once".into(),
+                                    name: "Allow Once".into(),
+                                    kind: "allow_once".into(),
+                                },
+                                PermissionOption {
+                                    option_id: "reject_once".into(),
+                                    name: "Deny".into(),
+                                    kind: "reject_once".into(),
+                                },
+                            ]
+                        });
+
+                    let auto_allow = req.settings.execution_mode.eq_ignore_ascii_case("Off")
+                        || session.allow_always;
+
+                    let decision = if auto_allow {
+                        let chosen = options
+                            .iter()
+                            .find(|o| o.kind == "allow_once" || o.kind == "allow_always")
+                            .or_else(|| options.first())
+                            .map(|o| o.option_id.clone());
+                        PermissionDecisionReq {
+                            outcome: if chosen.is_some() {
+                                "selected".to_string()
+                            } else {
+                                "cancelled".to_string()
+                            },
+                            option_id: chosen,
+                        }
+                    } else {
+                        let perm_id = format!("perm-{}", Uuid::new_v4());
+                        let perm_event = PermissionRequestEvent {
+                            id: perm_id.clone(),
+                            chat_id: req.chat_id.clone(),
+                            agent_id: agent_cfg.id.clone(),
+                            tool_call_id,
+                            title,
+                            kind: tc_kind,
+                            options: options.clone(),
+                            created_at: Utc::now().to_rfc3339(),
+                        };
+
+                        let (perm_tx, perm_rx) = oneshot::channel::<PermissionDecisionReq>();
+                        {
+                            let mut guard = self.pending_permissions.lock().await;
+                            guard.insert(
+                                perm_id.clone(),
+                                PendingPermission {
+                                    event: perm_event.clone(),
+                                    tx: perm_tx,
+                                },
+                            );
+                        }
+                        self.events
+                            .publish(ServerEvent::PermissionRequested(perm_event));
+
+                        let resolved = tokio::select! {
+                            res = perm_rx => {
+                                res.unwrap_or(PermissionDecisionReq {
+                                    outcome: "cancelled".into(),
+                                    option_id: None,
+                                })
+                            }
+                            _ = &mut cancel_rx => {
+                                self.pending_permissions.lock().await.remove(&perm_id);
+                                saw_error_or_eof = true;
+                                PermissionDecisionReq {
+                                    outcome: "cancelled".into(),
+                                    option_id: None,
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_secs(PERMISSION_TIMEOUT_SECS)) => {
+                                self.pending_permissions.lock().await.remove(&perm_id);
+                                PermissionDecisionReq {
+                                    outcome: "cancelled".into(),
+                                    option_id: None,
+                                }
+                            }
+                        };
+
+                        self.pending_permissions.lock().await.remove(&perm_id);
+                        self.events.publish(ServerEvent::PermissionResolved {
+                            id: perm_id,
+                            chat_id: req.chat_id.clone(),
+                            outcome: resolved.outcome.clone(),
+                            option_id: resolved.option_id.clone(),
+                        });
+                        resolved
+                    };
+
+                    // Track session-level `allow_always`
+                    if decision.outcome == "selected" {
+                        if let Some(ref opt_id) = decision.option_id {
+                            let is_always = opt_id == "allow_always"
+                                || options
+                                    .iter()
+                                    .any(|o| &o.option_id == opt_id && o.kind == "allow_always");
+                            if is_always {
+                                session.allow_always = true;
+                            }
+                        }
+                    }
+
+                    let rpc_response = if decision.outcome == "selected" {
+                        if let Some(ref opt_id) = decision.option_id {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "result": {
+                                    "outcome": {
+                                        "outcome": "selected",
+                                        "optionId": opt_id
+                                    }
+                                }
+                            })
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "result": { "outcome": { "outcome": "cancelled" } }
+                            })
+                        }
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": { "outcome": { "outcome": "cancelled" } }
+                        })
+                    };
+
+                    if let Err(e) = session.send_json(&rpc_response).await {
+                        saw_error_or_eof = true;
+                        turn_result = Err(e);
+                        break;
+                    }
+
+                    if saw_error_or_eof {
+                        let _ = session.child.kill().await;
+                        break;
+                    }
+                }
+                _ => {
+                    // If server sent an unknown request with an `id`, reply method-not-found so it doesn't hang
+                    if !method.is_empty() {
+                        if let Some(rpc_id) = msg.get("id") {
+                            let _ = session
+                                .send_json(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": rpc_id,
+                                    "error": { "code": -32601, "message": format!("Unsupported client method: {method}") }
+                                }))
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+
+        if turn_result.is_ok() && !saw_error_or_eof {
+            for m in &req.history {
+                session.sent_message_ids.insert(m.id.clone());
+            }
+            session.last_used = Instant::now();
+        } else {
+            let _ = session.child.kill().await;
+            drop(session);
+            self.sessions.lock().await.remove(&key);
+        }
+
+        // Refresh git diff at turn end
+        let diff = git_diff::capture_git_diff(&cwd_path).await;
+        if diff.available {
+            self.events.publish(ServerEvent::ChatDiff {
+                chat_id: req.chat_id.clone(),
+                diff,
+            });
+        }
+
+        turn_result
+    }
+
+    async fn spawn_session(
+        &self,
+        agent_cfg: &crate::models::AgentConfig,
+        chat_id: &str,
+        cwd: &Path,
+        effective_model: &str,
+        settings: &AppSettings,
+    ) -> Result<LiveAcpSession, String> {
+        let bin = AgentRegistry::resolve_command(agent_cfg, settings).ok_or_else(|| {
+            format!(
+                "Agent '{}' binary '{}' could not be found in PATH",
+                agent_cfg.name, agent_cfg.command
+            )
+        })?;
+
+        let cwd_str = cwd.to_string_lossy().to_string();
+        let token_info = self
+            .session_tokens
+            .mint(chat_id, &agent_cfg.id, &cwd_str);
+
+        let mut cmd = Command::new(&bin);
+        cmd.args(&agent_cfg.args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        // Strip raw external API credentials from subprocess environment
+        for var in STRIPPED_CREDENTIAL_ENV_VARS {
+            cmd.env_remove(var);
+        }
+
+        // Inject Clankers scoped session environment
+        cmd.env("CLANKERS_API_URL", format!("http://127.0.0.1:{}", self.port));
+        cmd.env("CLANKERS_SESSION_TOKEN", &token_info.token);
+        cmd.env("CLANKERS_CHAT_ID", chat_id);
+
+        // Prepend directory containing `clankers` CLI binary to PATH
+        if let Some(cli_dir) = agent_registry::resolve_clankers_cli_dir() {
+            let mut paths = vec![cli_dir];
+            if let Some(existing) = env::var_os("PATH") {
+                paths.extend(env::split_paths(&existing));
+            }
+            if let Ok(joined) = env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
+        }
+
+        // Apply explicit per-agent environment overrides last
+        for (k, v) in &agent_cfg.env {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "Failed to spawn ACP agent '{}' ({}): {e}",
+                agent_cfg.name,
+                bin.display()
+            )
+        })?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "ACP child stdin unavailable".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ACP child stdout unavailable".to_string())?;
+
+        // Drain stderr in background so subprocess never blocks on stderr pipe buffer
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut err_lines = BufReader::new(stderr).lines();
+                while let Ok(Some(_)) = err_lines.next_line().await {}
+            });
+        }
+
+        let mut session = LiveAcpSession {
+            child,
+            stdin,
+            stdout: BufReader::new(stdout).lines(),
+            session_id: String::new(),
+            next_rpc_id: 0,
+            allow_always: false,
+            sent_message_ids: HashSet::new(),
+            current_model: effective_model.to_string(),
+            token: token_info.token,
+            last_used: Instant::now(),
+        };
+
+        // 1. ACP `initialize`
+        let init_id = session.next_id();
+        session
+            .send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": init_id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": false, "writeTextFile": false },
+                        "terminal": false
+                    },
+                    "clientInfo": {
+                        "name": "clankers",
+                        "version": "0.1.0"
+                    }
+                }
+            }))
+            .await?;
+
+        let init_resp =
+            Self::read_until_response(&mut session, init_id, Duration::from_secs(HANDSHAKE_TIMEOUT_SECS))
+                .await?;
+        if let Some(err) = init_resp.get("error") {
+            let _ = session.child.kill().await;
+            return Err(format!("ACP initialize error: {err}"));
+        }
+
+        // 2. ACP `session/new`
+        let new_id = session.next_id();
+        session
+            .send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": new_id,
+                "method": "session/new",
+                "params": {
+                    "cwd": cwd_str,
+                    "mcpServers": []
+                }
+            }))
+            .await?;
+
+        let new_resp =
+            Self::read_until_response(&mut session, new_id, Duration::from_secs(HANDSHAKE_TIMEOUT_SECS))
+                .await?;
+        if let Some(err) = new_resp.get("error") {
+            let _ = session.child.kill().await;
+            return Err(format!("ACP session/new error: {err}"));
+        }
+        let session_id = new_resp
+            .pointer("/result/sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "ACP session/new response missing sessionId".to_string())?
+            .to_string();
+        session.session_id = session_id.clone();
+
+        // 3. Best-effort `session/set_mode`
+        let mode_id = if settings.execution_mode.eq_ignore_ascii_case("Off") {
+            Some("bypass")
+        } else if agent_cfg.id == "agy" && settings.antigravity_permission_mode != "default" {
+            Some(settings.antigravity_permission_mode.as_str())
+        } else {
+            None
+        };
+        if let Some(mode) = mode_id {
+            let mid = session.next_id();
+            let _ = session
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "method": "session/set_mode",
+                    "params": {
+                        "sessionId": session_id,
+                        "modeId": mode
+                    }
+                }))
+                .await;
+            let _ = Self::read_until_response(&mut session, mid, Duration::from_secs(5)).await;
+        }
+
+        // 4. Best-effort `session/set_model`
+        if !effective_model.is_empty() {
+            let model_rpc = session.next_id();
+            let _ = session
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": model_rpc,
+                    "method": "session/set_model",
+                    "params": {
+                        "sessionId": session_id,
+                        "modelId": effective_model
+                    }
+                }))
+                .await;
+            let _ =
+                Self::read_until_response(&mut session, model_rpc, Duration::from_secs(5)).await;
+        }
+
+        Ok(session)
+    }
+
+    async fn read_until_response(
+        session: &mut LiveAcpSession,
+        target_id: u64,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let fut = async {
+            while let Ok(Some(line)) = session.stdout.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if val.get("id").and_then(Value::as_u64) == Some(target_id)
+                        && val.get("method").is_none()
+                    {
+                        return Ok(val);
+                    }
+                }
+            }
+            Err("ACP process closed stdout before responding".to_string())
+        };
+        tokio::time::timeout(timeout, fut)
+            .await
+            .map_err(|_| "Timed out waiting for ACP JSON-RPC response".to_string())?
+    }
+
+    async fn stream_claude_cli_turn(
+        &self,
+        req: AcpTurnRequest,
+        default_model: &str,
+        cwd: &Path,
+        tx: mpsc::Sender<AcpStreamEvent>,
+        mut cancel_rx: oneshot::Receiver<()>,
+    ) -> Result<(), String> {
+        let sys = llm::build_system_prompt(req.project.as_ref());
+        let turns = llm::build_chat_history_turns(&req.history, &req.attachments_dir);
+        let mut prompt = if turns.len() == 1 {
+            turns[0].formatted.clone()
+        } else {
+            turns
+                .iter()
+                .map(|t| {
+                    if t.is_self_assistant {
+                        t.formatted.clone()
+                    } else {
+                        format!("User: {}", t.formatted)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        if !req.context_block.trim().is_empty() {
+            prompt = format!("{}\n\n{prompt}", req.context_block.trim());
+        }
+
+        let resolved_model = req
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_model);
+        let model_opt = (!resolved_model.is_empty()).then_some(resolved_model);
+        let cwd_str = cwd.to_string_lossy().to_string();
+        let extra_dirs: Vec<String> = Vec::new();
+        let session_req = integrations::ClaudeSessionRequest {
+            scope: format!("chat:{}", req.chat_id),
+            history_turns: turns,
+            delta_suffix: (!req.context_block.trim().is_empty())
+                .then(|| req.context_block.clone()),
+        };
+
+        let (raw_tx, mut raw_rx) = mpsc::channel::<Result<String, String>>(64);
+        let events = self.events.clone();
+        let chat_id = req.chat_id.clone();
+        let tx_forward = tx.clone();
+
+        let forward_handle = tokio::spawn(async move {
+            while let Some(chunk) = raw_rx.recv().await {
+                match chunk {
+                    Ok(text) => {
+                        events.publish(ServerEvent::ChatDelta {
+                            chat_id: chat_id.clone(),
+                            text: text.clone(),
+                        });
+                        let _ = tx_forward.send(AcpStreamEvent::Delta(text)).await;
+                    }
+                    Err(e) => {
+                        let _ = tx_forward.send(AcpStreamEvent::Error(e)).await;
+                    }
+                }
+            }
+        });
+
+        let run_fut = integrations::stream_claude_code_with_session(
+            &sys,
+            &prompt,
+            model_opt,
+            Some(&cwd_str),
+            &extra_dirs,
+            &req.settings,
+            Some(&session_req),
+            &raw_tx,
+        );
+
+        let res = tokio::select! {
+            _ = &mut cancel_rx => Ok(()),
+            r = run_fut => r,
+        };
+        drop(raw_tx);
+        let _ = forward_handle.await;
+
+        let diff = git_diff::capture_git_diff(cwd).await;
+        if diff.available {
+            self.events.publish(ServerEvent::ChatDiff {
+                chat_id: req.chat_id,
+                diff,
+            });
+        }
+        res
+    }
+}
+
+fn build_acp_prompt(
+    history: &[ChatMessage],
+    sent_message_ids: &HashSet<String>,
+    context_block: &str,
+    attachments_dir: &Path,
+    project: Option<&Project>,
+) -> String {
+    let turns = llm::build_chat_history_turns(history, attachments_dir);
+    let body = if sent_message_ids.is_empty() {
+        let mut parts = Vec::new();
+        if let Some(proj) = project {
+            let p = proj.path.trim();
+            if !p.is_empty() {
+                parts.push(format!("Working repository: {} ({})", proj.name, p));
+            }
+        }
+        if turns.len() <= 1 {
+            if let Some(t) = turns.first() {
+                parts.push(t.formatted.clone());
+            }
+        } else {
+            let convo = turns
+                .iter()
+                .map(|t| {
+                    if t.is_self_assistant {
+                        t.formatted.clone()
+                    } else {
+                        format!("User: {}", t.formatted)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            parts.push(convo);
+        }
+        parts.join("\n\n")
+    } else {
+        // Live session already has prior turns (including its own previous assistant replies);
+        // send only newly added user turns.
+        let new_turns: Vec<&integrations::AcpHistoryTurn> = turns
+            .iter()
+            .filter(|t| !sent_message_ids.contains(&t.id) && !t.is_self_assistant)
+            .collect();
+        if new_turns.is_empty() {
+            turns
+                .iter()
+                .rev()
+                .find(|t| !t.is_self_assistant)
+                .or_else(|| turns.last())
+                .map(|t| t.formatted.clone())
+                .unwrap_or_default()
+        } else {
+            new_turns
+                .iter()
+                .map(|t| t.formatted.clone())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+    };
+
+    if context_block.trim().is_empty() {
+        body
+    } else if body.trim().is_empty() {
+        context_block.trim().to_string()
+    } else {
+        format!("{}\n\n{body}", context_block.trim())
+    }
+}
+
+fn extract_content_text(update: &Value) -> Option<String> {
+    if let Some(content) = update.get("content") {
+        if let Some(text) = content.get("text").and_then(Value::as_str) {
+            return Some(text.to_string());
+        }
+        if let Some(arr) = content.as_array() {
+            let mut out = String::new();
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(Value::as_str) {
+                    out.push_str(t);
+                } else if let Some(t) = item.pointer("/content/text").and_then(Value::as_str) {
+                    out.push_str(t);
+                }
+            }
+            if !out.is_empty() {
+                return Some(out);
+            }
+        }
+        if let Some(s) = content.as_str() {
+            return Some(s.to_string());
+        }
+    }
+    update
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn parse_tool_call_record(update: &Value, is_initial: bool) -> ToolCallRecord {
+    let id = update
+        .get("toolCallId")
+        .or_else(|| update.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("tc-unknown")
+        .to_string();
+    let title = update
+        .get("title")
+        .or_else(|| update.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("Tool call")
+        .to_string();
+    let kind = update
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let status = update
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or(if is_initial {
+            "in_progress"
+        } else {
+            "completed"
+        })
+        .to_string();
+    let input = update
+        .get("rawInput")
+        .or_else(|| update.get("input"))
+        .cloned();
+    let output = update
+        .get("rawOutput")
+        .or_else(|| update.get("output"))
+        .cloned();
+    let diff = update
+        .get("diff")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            update.get("content").and_then(Value::as_array).and_then(|arr| {
+                arr.iter().find_map(|c| {
+                    if c.get("type").and_then(Value::as_str) == Some("diff") {
+                        let path = c.get("path").and_then(Value::as_str).unwrap_or("");
+                        let new_text = c.get("newText").and_then(Value::as_str).unwrap_or("");
+                        Some(format!("--- {path}\n{new_text}"))
+                    } else {
+                        None
+                    }
+                })
+            })
+        });
+
+    ToolCallRecord {
+        id,
+        title,
+        kind,
+        status,
+        input,
+        output,
+        diff,
+    }
+}

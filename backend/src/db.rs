@@ -132,7 +132,9 @@ impl Database {
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
                 model TEXT NOT NULL DEFAULT 'neon',
+                agent_id TEXT NOT NULL DEFAULT 'agy',
                 project_id TEXT,
+                handoff_from_chat_id TEXT,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 last_message_preview TEXT NOT NULL DEFAULT '',
                 last_message_at TEXT NOT NULL DEFAULT '',
@@ -147,7 +149,34 @@ impl Database {
                 content TEXT NOT NULL DEFAULT '',
                 model TEXT,
                 attachments_json TEXT NOT NULL DEFAULT '[]',
+                thoughts_json TEXT NOT NULL DEFAULT '[]',
+                tool_calls_json TEXT NOT NULL DEFAULT '[]',
+                context_items_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS screenshots (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT,
+                page_url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                filename TEXT NOT NULL,
+                path TEXT NOT NULL,
+                url TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS approval_requests (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT,
+                source TEXT NOT NULL,
+                action TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                reason TEXT,
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
             );
 
             CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_created
@@ -155,6 +184,51 @@ impl Database {
             ",
         )
         .map_err(|e| format!("init schema: {e}"))?;
+
+        Self::ensure_column(&conn, "chats", "agent_id", "TEXT NOT NULL DEFAULT 'agy'")?;
+        Self::ensure_column(&conn, "chats", "handoff_from_chat_id", "TEXT")?;
+        Self::ensure_column(
+            &conn,
+            "chat_messages",
+            "thoughts_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "chat_messages",
+            "tool_calls_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "chat_messages",
+            "context_items_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        Ok(())
+    }
+
+    fn ensure_column(
+        conn: &Connection,
+        table: &str,
+        column: &str,
+        definition: &str,
+    ) -> Result<(), String> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|e| format!("pragma table_info({table}): {e}"))?;
+        let existing: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        if !existing.iter().any(|c| c == column) {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+                [],
+            )
+            .map_err(|e| format!("alter table {table} add {column}: {e}"))?;
+        }
         Ok(())
     }
 
@@ -166,7 +240,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, model, project_id, pinned, last_message_preview, last_message_at, created_at, updated_at
+                "SELECT id, title, model, agent_id, project_id, handoff_from_chat_id, pinned, last_message_preview, last_message_at, created_at, updated_at
                  FROM chats
                  ORDER BY pinned DESC, COALESCE(NULLIF(last_message_at, ''), updated_at) DESC",
             )
@@ -177,12 +251,14 @@ impl Database {
                     id: r.get(0)?,
                     title: r.get(1)?,
                     model: r.get(2)?,
-                    project_id: r.get(3)?,
-                    pinned: r.get::<_, i64>(4)? != 0,
-                    last_message_preview: r.get(5)?,
-                    last_message_at: r.get(6)?,
-                    created_at: r.get(7)?,
-                    updated_at: r.get(8)?,
+                    agent_id: r.get::<_, String>(3).unwrap_or_else(|_| "agy".to_string()),
+                    project_id: r.get(4)?,
+                    handoff_from_chat_id: r.get(5)?,
+                    pinned: r.get::<_, i64>(6)? != 0,
+                    last_message_preview: r.get(7)?,
+                    last_message_at: r.get(8)?,
+                    created_at: r.get(9)?,
+                    updated_at: r.get(10)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -196,7 +272,7 @@ impl Database {
     pub fn get_chat(&self, id: &str) -> Result<Option<Chat>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, title, model, project_id, pinned, last_message_preview, last_message_at, created_at, updated_at
+            "SELECT id, title, model, agent_id, project_id, handoff_from_chat_id, pinned, last_message_preview, last_message_at, created_at, updated_at
              FROM chats WHERE id = ?1",
             params![id],
             |r| {
@@ -204,12 +280,14 @@ impl Database {
                     id: r.get(0)?,
                     title: r.get(1)?,
                     model: r.get(2)?,
-                    project_id: r.get(3)?,
-                    pinned: r.get::<_, i64>(4)? != 0,
-                    last_message_preview: r.get(5)?,
-                    last_message_at: r.get(6)?,
-                    created_at: r.get(7)?,
-                    updated_at: r.get(8)?,
+                    agent_id: r.get::<_, String>(3).unwrap_or_else(|_| "agy".to_string()),
+                    project_id: r.get(4)?,
+                    handoff_from_chat_id: r.get(5)?,
+                    pinned: r.get::<_, i64>(6)? != 0,
+                    last_message_preview: r.get(7)?,
+                    last_message_at: r.get(8)?,
+                    created_at: r.get(9)?,
+                    updated_at: r.get(10)?,
                 })
             },
         )
@@ -234,8 +312,21 @@ impl Database {
             .filter(|s| !s.is_empty())
             .unwrap_or("neon")
             .to_string();
+        let agent_id = req
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("agy")
+            .to_string();
         let project_id = req
             .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let handoff_from_chat_id = req
+            .handoff_from_chat_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -243,9 +334,9 @@ impl Database {
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO chats (id, title, model, project_id, pinned, last_message_preview, last_message_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 0, '', '', ?5, ?5)",
-            params![id, title, model, project_id, now],
+            "INSERT INTO chats (id, title, model, agent_id, project_id, handoff_from_chat_id, pinned, last_message_preview, last_message_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, '', '', ?7, ?7)",
+            params![id, title, model, agent_id, project_id, handoff_from_chat_id, now],
         )
         .map_err(|e| e.to_string())?;
 
@@ -253,7 +344,9 @@ impl Database {
             id,
             title,
             model,
+            agent_id,
             project_id,
+            handoff_from_chat_id,
             pinned: false,
             last_message_preview: String::new(),
             last_message_at: String::new(),
@@ -278,6 +371,12 @@ impl Database {
                 chat.model = m.to_string();
             }
         }
+        if let Some(agent_id) = req.agent_id {
+            let a = agent_id.trim();
+            if !a.is_empty() {
+                chat.agent_id = a.to_string();
+            }
+        }
         if let Some(pid) = req.project_id {
             let p = pid.trim();
             chat.project_id = if p.is_empty() {
@@ -293,10 +392,11 @@ impl Database {
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE chats SET title = ?1, model = ?2, project_id = ?3, pinned = ?4, updated_at = ?5 WHERE id = ?6",
+            "UPDATE chats SET title = ?1, model = ?2, agent_id = ?3, project_id = ?4, pinned = ?5, updated_at = ?6 WHERE id = ?7",
             params![
                 chat.title,
                 chat.model,
+                chat.agent_id,
                 chat.project_id,
                 if chat.pinned { 1 } else { 0 },
                 chat.updated_at,
@@ -340,7 +440,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, chat_id, role, content, model, attachments_json, created_at
+                "SELECT id, chat_id, role, content, model, attachments_json, thoughts_json, tool_calls_json, context_items_json, created_at
                  FROM chat_messages
                  WHERE chat_id = ?1
                  ORDER BY created_at ASC, rowid ASC",
@@ -349,16 +449,20 @@ impl Database {
         let rows = stmt
             .query_map(params![chat_id], |r| {
                 let att_json: String = r.get(5)?;
-                let attachments: Vec<Attachment> =
-                    serde_json::from_str(&att_json).unwrap_or_default();
+                let thoughts_json: String = r.get(6)?;
+                let tools_json: String = r.get(7)?;
+                let ctx_json: String = r.get(8)?;
                 Ok(ChatMessage {
                     id: r.get(0)?,
                     chat_id: r.get(1)?,
                     role: r.get(2)?,
                     content: r.get(3)?,
                     model: r.get(4)?,
-                    attachments,
-                    created_at: r.get(6)?,
+                    attachments: serde_json::from_str(&att_json).unwrap_or_default(),
+                    thoughts: serde_json::from_str(&thoughts_json).unwrap_or_default(),
+                    tool_calls: serde_json::from_str(&tools_json).unwrap_or_default(),
+                    context_items: serde_json::from_str(&ctx_json).unwrap_or_default(),
+                    created_at: r.get(9)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -372,21 +476,25 @@ impl Database {
     pub fn get_message(&self, id: &str) -> Result<Option<ChatMessage>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, chat_id, role, content, model, attachments_json, created_at
+            "SELECT id, chat_id, role, content, model, attachments_json, thoughts_json, tool_calls_json, context_items_json, created_at
              FROM chat_messages WHERE id = ?1",
             params![id],
             |r| {
                 let att_json: String = r.get(5)?;
-                let attachments: Vec<Attachment> =
-                    serde_json::from_str(&att_json).unwrap_or_default();
+                let thoughts_json: String = r.get(6)?;
+                let tools_json: String = r.get(7)?;
+                let ctx_json: String = r.get(8)?;
                 Ok(ChatMessage {
                     id: r.get(0)?,
                     chat_id: r.get(1)?,
                     role: r.get(2)?,
                     content: r.get(3)?,
                     model: r.get(4)?,
-                    attachments,
-                    created_at: r.get(6)?,
+                    attachments: serde_json::from_str(&att_json).unwrap_or_default(),
+                    thoughts: serde_json::from_str(&thoughts_json).unwrap_or_default(),
+                    tool_calls: serde_json::from_str(&tools_json).unwrap_or_default(),
+                    context_items: serde_json::from_str(&ctx_json).unwrap_or_default(),
+                    created_at: r.get(9)?,
                 })
             },
         )
@@ -402,15 +510,33 @@ impl Database {
         model: Option<&str>,
         attachments: Vec<Attachment>,
     ) -> Result<ChatMessage, String> {
+        self.create_message_full(chat_id, role, content, model, attachments, vec![], vec![], vec![])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_message_full(
+        &self,
+        chat_id: &str,
+        role: &str,
+        content: &str,
+        model: Option<&str>,
+        attachments: Vec<Attachment>,
+        thoughts: Vec<String>,
+        tool_calls: Vec<ToolCallRecord>,
+        context_items: Vec<AttachedContextItem>,
+    ) -> Result<ChatMessage, String> {
         let id = format!("msg-{}", Uuid::new_v4());
         let now = Utc::now().to_rfc3339();
         let att_json = serde_json::to_string(&attachments).map_err(|e| e.to_string())?;
+        let thoughts_json = serde_json::to_string(&thoughts).map_err(|e| e.to_string())?;
+        let tools_json = serde_json::to_string(&tool_calls).map_err(|e| e.to_string())?;
+        let ctx_json = serde_json::to_string(&context_items).map_err(|e| e.to_string())?;
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.execute(
-                "INSERT INTO chat_messages (id, chat_id, role, content, model, attachments_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![id, chat_id, role, content, model, att_json, now],
+                "INSERT INTO chat_messages (id, chat_id, role, content, model, attachments_json, thoughts_json, tool_calls_json, context_items_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![id, chat_id, role, content, model, att_json, thoughts_json, tools_json, ctx_json, now],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -422,6 +548,9 @@ impl Database {
             content: content.to_string(),
             model: model.map(str::to_string),
             attachments,
+            thoughts,
+            tool_calls,
+            context_items,
             created_at: now,
         })
     }
@@ -707,8 +836,136 @@ impl Database {
         if let Some(v) = req.claude_minimal_mode {
             s.claude_minimal_mode = v;
         }
+        if let Some(v) = req.mock_integrations {
+            s.mock_integrations = v;
+        }
         self.save_settings(&s)?;
         Ok(s)
+    }
+
+    // ========================================================================
+    // Browser Screenshots & Approval Audit Log
+    // ========================================================================
+
+    pub fn save_screenshot(&self, s: &BrowserScreenshot) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO screenshots (id, chat_id, page_url, title, filename, path, url, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![s.id, s.chat_id, s.page_url, s.title, s.filename, s.path, s.url, s.created_at],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_screenshots(&self, chat_id: Option<&str>) -> Result<Vec<BrowserScreenshot>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        if let Some(cid) = chat_id.filter(|s| !s.trim().is_empty()) {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, chat_id, page_url, title, filename, path, url, created_at
+                     FROM screenshots WHERE chat_id = ?1 ORDER BY created_at DESC LIMIT 50",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![cid], |r| {
+                    Ok(BrowserScreenshot {
+                        id: r.get(0)?,
+                        chat_id: r.get(1)?,
+                        page_url: r.get(2)?,
+                        title: r.get(3)?,
+                        filename: r.get(4)?,
+                        path: r.get(5)?,
+                        url: r.get(6)?,
+                        created_at: r.get(7)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, chat_id, page_url, title, filename, path, url, created_at
+                     FROM screenshots ORDER BY created_at DESC LIMIT 50",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(BrowserScreenshot {
+                        id: r.get(0)?,
+                        chat_id: r.get(1)?,
+                        page_url: r.get(2)?,
+                        title: r.get(3)?,
+                        filename: r.get(4)?,
+                        path: r.get(5)?,
+                        url: r.get(6)?,
+                        created_at: r.get(7)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_approval_record(&self, rec: &ApprovalRequestRecord) -> Result<(), String> {
+        let payload_json = serde_json::to_string(&rec.payload).map_err(|e| e.to_string())?;
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO approval_requests (id, chat_id, source, action, summary, payload_json, status, reason, created_at, resolved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                rec.id,
+                rec.chat_id,
+                rec.source,
+                rec.action,
+                rec.summary,
+                payload_json,
+                rec.status,
+                rec.reason,
+                rec.created_at,
+                rec.resolved_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_approval_records(&self, limit: usize) -> Result<Vec<ApprovalRequestRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, chat_id, source, action, summary, payload_json, status, reason, created_at, resolved_at
+                 FROM approval_requests ORDER BY created_at DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                let payload_str: String = r.get(5)?;
+                Ok(ApprovalRequestRecord {
+                    id: r.get(0)?,
+                    chat_id: r.get(1)?,
+                    source: r.get(2)?,
+                    action: r.get(3)?,
+                    summary: r.get(4)?,
+                    payload: serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null),
+                    status: r.get(6)?,
+                    reason: r.get(7)?,
+                    created_at: r.get(8)?,
+                    resolved_at: r.get(9)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
     }
 
     // ========================================================================
@@ -791,6 +1048,7 @@ mod tests {
                 title: Some("Hello World".into()),
                 model: Some("neon".into()),
                 project_id: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(chat.title, "Hello World");
@@ -836,6 +1094,7 @@ mod tests {
                 title: Some("Repo chat".into()),
                 model: None,
                 project_id: Some(proj.id.clone()),
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(chat.project_id.as_deref(), Some(proj.id.as_str()));
@@ -871,6 +1130,7 @@ mod tests {
                 title: Some("Rust Refactor".into()),
                 model: None,
                 project_id: None,
+                ..Default::default()
             })
             .unwrap();
         db.create_message(&c.id, "user", "Let's simplify the axum router", None, vec![])

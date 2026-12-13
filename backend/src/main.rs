@@ -1,17 +1,27 @@
+mod acp_manager;
+mod agent_registry;
+mod approval_gate;
 mod db;
+#[cfg(test)]
+mod e2e_tests;
+mod external_integrations;
+mod git_diff;
 mod integrations;
 mod llm;
 mod models;
 mod routes;
+mod ws;
 
+use crate::acp_manager::SessionTokenStore;
+use crate::agent_registry::AgentRegistry;
 use crate::db::Database;
-use crate::routes::{build_router, AppState};
+use crate::routes::{build_router, AppState, AuthContext};
 use axum::{
     extract::Request,
-    http::{header, HeaderValue, Method, StatusCode},
+    http::{header, HeaderName, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    Json,
+    Json, Router,
 };
 use serde_json::json;
 use std::env;
@@ -31,6 +41,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn extract_bearer(auth_header: Option<&str>) -> Option<&str> {
+    let h = auth_header?;
+    h.strip_prefix("Bearer ")
+        .or_else(|| h.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 pub(crate) fn check_auth_token(
     expected: &str,
     auth_header: Option<&str>,
@@ -40,14 +58,9 @@ pub(crate) fn check_auth_token(
         return true;
     }
     let expected_bytes = expected.as_bytes();
-    if let Some(h) = auth_header {
-        if let Some(bearer) = h
-            .strip_prefix("Bearer ")
-            .or_else(|| h.strip_prefix("bearer "))
-        {
-            if constant_time_eq(bearer.trim().as_bytes(), expected_bytes) {
-                return true;
-            }
+    if let Some(bearer) = extract_bearer(auth_header) {
+        if constant_time_eq(bearer.as_bytes(), expected_bytes) {
+            return true;
         }
     }
     if let Some(q) = query {
@@ -62,29 +75,77 @@ pub(crate) fn check_auth_token(
     false
 }
 
+fn is_agent_session_allowed_route(method: &Method, path: &str) -> bool {
+    if path == "/api/health" {
+        return true;
+    }
+    if path.starts_with("/api/integrations/linear")
+        || path.starts_with("/api/integrations/slack")
+        || path.starts_with("/api/integrations/browser")
+    {
+        return true;
+    }
+    if *method == Method::GET && path.starts_with("/api/attachments/") {
+        return true;
+    }
+    false
+}
+
+#[derive(Clone)]
+struct AuthMiddlewareState {
+    expected_token: Arc<String>,
+    session_tokens: SessionTokenStore,
+}
+
 async fn auth_middleware(
-    axum::extract::State(expected_token): axum::extract::State<Arc<String>>,
-    req: Request,
+    axum::extract::State(auth_state): axum::extract::State<AuthMiddlewareState>,
+    mut req: Request,
     next: Next,
 ) -> Response {
-    if expected_token.is_empty() {
-        return next.run(req).await;
-    }
     if req.method() == Method::OPTIONS {
-        return next.run(req).await;
-    }
-    let path = req.uri().path();
-    if path == "/api/health" || !path.starts_with("/api/") {
+        req.extensions_mut().insert(AuthContext::UiClient);
         return next.run(req).await;
     }
 
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
     let auth_header = req
         .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    let query = req.uri().query();
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
 
-    if check_auth_token(&expected_token, auth_header, query) {
+    // ALWAYS check scoped agent session tokens FIRST — even when CLANKERS_AUTH_TOKEN is empty —
+    // so CLI invocations from ACP agents are strictly identified as AgentSession and least-privileged.
+    if let Some(bearer) = extract_bearer(auth_header.as_deref()) {
+        if let Some(info) = auth_state.session_tokens.lookup(bearer) {
+            if !path.starts_with("/api/") || is_agent_session_allowed_route(&method, &path) {
+                req.extensions_mut().insert(AuthContext::AgentSession(info));
+                return next.run(req).await;
+            }
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "Forbidden: agent session tokens may only access integration endpoints"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    if path == "/api/health" || !path.starts_with("/api/") {
+        req.extensions_mut().insert(AuthContext::UiClient);
+        return next.run(req).await;
+    }
+
+    if auth_state.expected_token.is_empty() {
+        req.extensions_mut().insert(AuthContext::UiClient);
+        return next.run(req).await;
+    }
+
+    let query = req.uri().query();
+    if check_auth_token(&auth_state.expected_token, auth_header.as_deref(), query) {
+        req.extensions_mut().insert(AuthContext::UiClient);
         next.run(req).await
     } else {
         (
@@ -117,7 +178,19 @@ fn build_cors_layer(port: u16) -> CorsLayer {
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
             header::ACCEPT,
+            HeaderName::from_static("x-require-approval"),
         ])
+}
+
+pub(crate) fn build_app(state: AppState, auth_token: Arc<String>) -> Router {
+    let port = state.port;
+    let auth_state = AuthMiddlewareState {
+        expected_token: auth_token,
+        session_tokens: state.session_tokens.clone(),
+    };
+    build_router(state)
+        .layer(middleware::from_fn_with_state(auth_state, auth_middleware))
+        .layer(build_cors_layer(port))
 }
 
 async fn shutdown_signal() {
@@ -165,13 +238,11 @@ async fn main() {
     );
 
     let db = Database::open(&data_dir).expect("Failed to initialize SQLite database");
+    let agents = AgentRegistry::open(&data_dir).expect("Failed to initialize AgentRegistry");
     integrations::spawn_acp_prewarm(db.get_settings().unwrap_or_default());
 
-    let cors = build_cors_layer(port);
-
-    let app = build_router(AppState::new(db))
-        .layer(middleware::from_fn_with_state(auth_token, auth_middleware))
-        .layer(cors);
+    let state = AppState::new(db, agents, port);
+    let app = build_app(state, auth_token);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     println!("clankers-backend listening on http://{addr}");
@@ -202,5 +273,36 @@ mod auth_tests {
             Some("foo=1&token=secret123&bar=2")
         ));
         assert!(!check_auth_token("secret123", None, Some("token=wrong")));
+    }
+
+    #[test]
+    fn test_agent_session_allowed_routes() {
+        assert!(is_agent_session_allowed_route(&Method::GET, "/api/health"));
+        assert!(is_agent_session_allowed_route(
+            &Method::GET,
+            "/api/integrations/linear/issues"
+        ));
+        assert!(is_agent_session_allowed_route(
+            &Method::POST,
+            "/api/integrations/slack/messages"
+        ));
+        assert!(is_agent_session_allowed_route(
+            &Method::POST,
+            "/api/integrations/browser/capture"
+        ));
+        assert!(is_agent_session_allowed_route(
+            &Method::GET,
+            "/api/attachments/shot-1.png"
+        ));
+        assert!(!is_agent_session_allowed_route(
+            &Method::DELETE,
+            "/api/attachments/shot-1.png"
+        ));
+        assert!(!is_agent_session_allowed_route(&Method::GET, "/api/chats"));
+        assert!(!is_agent_session_allowed_route(&Method::GET, "/api/settings"));
+        assert!(!is_agent_session_allowed_route(
+            &Method::POST,
+            "/api/approvals/123/respond"
+        ));
     }
 }

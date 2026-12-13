@@ -32,6 +32,14 @@ fn default_claude_permission_mode() -> String {
     "default".to_string()
 }
 
+fn default_mock_integrations() -> bool {
+    true
+}
+
+fn default_agent_id() -> String {
+    "agy".to_string()
+}
+
 fn default_project_color() -> String {
     "#1884fc".to_string()
 }
@@ -89,6 +97,8 @@ pub struct AppSettings {
     pub claude_permission_mode: String,
     #[serde(default)]
     pub claude_minimal_mode: bool,
+    #[serde(default = "default_mock_integrations")]
+    pub mock_integrations: bool,
 }
 
 impl Default for AppSettings {
@@ -109,6 +119,7 @@ impl Default for AppSettings {
             claude_model: String::new(),
             claude_permission_mode: default_claude_permission_mode(),
             claude_minimal_mode: false,
+            mock_integrations: default_mock_integrations(),
         }
     }
 }
@@ -130,6 +141,7 @@ pub struct PatchSettingsReq {
     pub claude_model: Option<String>,
     pub claude_permission_mode: Option<String>,
     pub claude_minimal_mode: Option<bool>,
+    pub mock_integrations: Option<bool>,
 }
 
 // ============================================================================
@@ -141,7 +153,11 @@ pub struct Chat {
     pub id: String,
     pub title: String,
     pub model: String,
+    #[serde(default = "default_agent_id")]
+    pub agent_id: String,
     pub project_id: Option<String>,
+    #[serde(default)]
+    pub handoff_from_chat_id: Option<String>,
     pub pinned: bool,
     pub last_message_preview: String,
     pub last_message_at: String,
@@ -153,13 +169,16 @@ pub struct Chat {
 pub struct CreateChatReq {
     pub title: Option<String>,
     pub model: Option<String>,
+    pub agent_id: Option<String>,
     pub project_id: Option<String>,
+    pub handoff_from_chat_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct UpdateChatReq {
     pub title: Option<String>,
     pub model: Option<String>,
+    pub agent_id: Option<String>,
     /// Pass `Some("")` to clear `project_id` to `None`.
     pub project_id: Option<String>,
     pub pinned: Option<bool>,
@@ -185,6 +204,38 @@ pub struct UploadAttachmentReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallRecord {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub input: Option<serde_json::Value>,
+    #[serde(default)]
+    pub output: Option<serde_json::Value>,
+    #[serde(default)]
+    pub diff: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachedContextItem {
+    pub id: String,
+    pub kind: String, // "linear" | "slack" | "diff" | "custom"
+    pub ref_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub snippet: String,
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
     pub chat_id: String,
@@ -193,6 +244,12 @@ pub struct ChatMessage {
     pub model: Option<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub thoughts: Vec<String>,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCallRecord>,
+    #[serde(default)]
+    pub context_items: Vec<AttachedContextItem>,
     pub created_at: String,
 }
 
@@ -201,8 +258,11 @@ pub struct SendChatMessageReq {
     #[serde(default)]
     pub content: String,
     pub model: Option<String>,
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub context_items: Vec<AttachedContextItem>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -356,4 +416,166 @@ pub struct AntigravityUsageResponse {
     pub groups: Vec<AntigravityQuotaGroup>,
     pub fetched_at: String,
     pub error: Option<String>,
+}
+
+// ============================================================================
+// ACP Agent Registry, Permissions, Git Diff, Handoff, Approvals & Screenshots
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_acp_transport")]
+    pub transport: String, // "acp" | "claude_cli"
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+fn default_acp_transport() -> String {
+    "acp".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStatusView {
+    #[serde(flatten)]
+    pub config: AgentConfig,
+    pub available: bool,
+    pub resolved_command: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpsertAgentReq {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_acp_transport")]
+    pub transport: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub default_model: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: String, // "allow_once" | "allow_always" | "reject_once" | "reject_always"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionRequestEvent {
+    pub id: String,
+    pub chat_id: String,
+    pub agent_id: String,
+    pub tool_call_id: String,
+    pub title: String,
+    pub kind: String,
+    pub options: Vec<PermissionOption>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionDecisionReq {
+    pub outcome: String, // "selected" | "cancelled"
+    pub option_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitDiffFile {
+    pub path: String,
+    pub status: String,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitDiffResponse {
+    pub available: bool,
+    pub repo_root: Option<String>,
+    pub branch: Option<String>,
+    pub files: Vec<GitDiffFile>,
+    pub raw_diff: String,
+    pub truncated: bool,
+    pub summary: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffPreviewResponse {
+    pub source_chat_id: String,
+    pub summary: String,
+    pub git_diff: GitDiffResponse,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HandoffReq {
+    pub target_agent_id: String,
+    pub target_model: Option<String>,
+    pub title: Option<String>,
+    pub summary: Option<String>,
+    pub instructions: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_git_diff: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffResponse {
+    pub chat: Chat,
+    pub initial_prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRequestRecord {
+    pub id: String,
+    pub chat_id: Option<String>,
+    pub source: String, // "linear" | "slack"
+    pub action: String, // "slack.post" | "linear.comment" | "linear.update"
+    pub summary: String,
+    pub payload: serde_json::Value,
+    pub status: String, // "pending" | "approved" | "rejected" | "timed_out"
+    pub reason: Option<String>,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalDecisionReq {
+    pub decision: String, // "approve" | "reject"
+    pub edited_payload: Option<serde_json::Value>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserScreenshot {
+    pub id: String,
+    pub chat_id: Option<String>,
+    pub page_url: String,
+    pub title: String,
+    pub filename: String,
+    pub path: String,
+    pub url: String,
+    pub created_at: String,
 }

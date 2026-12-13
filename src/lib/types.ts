@@ -9,11 +9,36 @@ export interface Attachment {
   created_at: string;
 }
 
+export interface ToolCallRecord {
+  id: string;
+  title: string;
+  kind: string;
+  status: string;
+  input?: unknown;
+  output?: unknown;
+  diff?: string | null;
+}
+
+export type ContextItemKind = 'linear' | 'slack' | 'diff' | 'custom';
+
+export interface AttachedContextItem {
+  id: string;
+  kind: ContextItemKind;
+  ref_id: string;
+  title: string;
+  subtitle: string;
+  url?: string | null;
+  snippet: string;
+  metadata?: unknown;
+}
+
 export interface Chat {
   id: string;
   title: string;
   model: string;
+  agent_id: string;
   project_id: string | null;
+  handoff_from_chat_id: string | null;
   pinned: boolean;
   last_message_preview: string;
   last_message_at: string;
@@ -28,6 +53,9 @@ export interface ChatMessage {
   content: string;
   model: string | null;
   attachments: Attachment[];
+  thoughts: string[];
+  tool_calls: ToolCallRecord[];
+  context_items: AttachedContextItem[];
   created_at: string;
 }
 
@@ -57,6 +85,7 @@ export interface AppSettings {
   claude_model: string;
   claude_permission_mode: string;
   claude_minimal_mode: boolean;
+  mock_integrations: boolean;
 }
 
 export interface SearchChatHit {
@@ -142,6 +171,209 @@ export interface AntigravityUsageResponse {
   fetched_at: string;
   error: string | null;
 }
+
+export interface AgentStatusView {
+  id: string;
+  name: string;
+  description: string;
+  transport: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  default_model: string;
+  enabled: boolean;
+  builtin: boolean;
+  available: boolean;
+  resolved_command: string | null;
+}
+
+export interface UpsertAgentRequest {
+  id: string;
+  name: string;
+  description?: string;
+  transport?: string;
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+  default_model?: string;
+  enabled?: boolean;
+}
+
+export interface PermissionOption {
+  option_id: string;
+  name: string;
+  kind: string;
+}
+
+export interface PermissionRequestEvent {
+  id: string;
+  chat_id: string;
+  agent_id: string;
+  tool_call_id: string;
+  title: string;
+  kind: string;
+  options: PermissionOption[];
+  created_at: string;
+}
+
+export interface PermissionResolvedEvent {
+  id: string;
+  chat_id: string;
+  outcome: string;
+  option_id: string | null;
+}
+
+export interface ApprovalRequestRecord {
+  id: string;
+  chat_id: string | null;
+  source: 'linear' | 'slack';
+  action: string;
+  summary: string;
+  payload: Record<string, any>;
+  status: 'pending' | 'approved' | 'rejected' | 'timed_out';
+  reason?: string | null;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface GitDiffFile {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface GitDiffResponse {
+  available: boolean;
+  repo_root: string | null;
+  branch: string | null;
+  files: GitDiffFile[];
+  raw_diff: string;
+  truncated: boolean;
+  summary: string;
+  error: string | null;
+}
+
+export interface HandoffPreviewResponse {
+  source_chat_id: string;
+  summary: string;
+  git_diff: GitDiffResponse;
+}
+
+export interface HandoffRequest {
+  target_agent_id: string;
+  target_model?: string;
+  title?: string;
+  summary?: string;
+  instructions?: string;
+  include_git_diff?: boolean;
+}
+
+export interface HandoffResponse {
+  chat: Chat;
+  initial_prompt: string;
+}
+
+export interface BrowserScreenshot {
+  id: string;
+  chat_id: string | null;
+  page_url: string;
+  title: string;
+  filename: string;
+  path: string;
+  url: string;
+  created_at: string;
+}
+
+export interface ExternalIntegrationsStatus {
+  mock_integrations: boolean;
+  linear: { configured: boolean; mock: boolean };
+  slack: { configured: boolean; mock: boolean };
+  browser: { playwright_available: boolean };
+}
+
+export interface LinearComment {
+  id: string;
+  author?: string;
+  user?: string;
+  body: string;
+  created_at?: string;
+  createdAt?: string;
+}
+
+export interface LinearIssue {
+  id: string;
+  identifier?: string;
+  title: string;
+  description?: string;
+  status?: string;
+  state?: string | { name?: string };
+  priority?: string | number;
+  priority_label?: string;
+  assignee?: string | { name?: string } | null;
+  team?: string;
+  labels?: string[];
+  url?: string | null;
+  updated_at?: string;
+  created_at?: string;
+  comments?: LinearComment[];
+}
+
+export interface LinearIssuesResponse {
+  mock: boolean;
+  issues: LinearIssue[];
+}
+
+export interface LinearIssueDetailResponse {
+  mock: boolean;
+  issue: LinearIssue;
+}
+
+export interface SlackChannel {
+  id: string;
+  name: string;
+  topic?: string;
+  purpose?: string;
+  is_private?: boolean;
+  member_count?: number;
+}
+
+export interface SlackChannelsResponse {
+  mock: boolean;
+  channels: SlackChannel[];
+}
+
+export interface SlackMessage {
+  ts: string;
+  thread_ts?: string | null;
+  user?: string;
+  username?: string;
+  author?: string;
+  text: string;
+  reply_count?: number;
+  created_at?: string;
+}
+
+export interface SlackHistoryResponse {
+  mock: boolean;
+  channel: string;
+  messages: SlackMessage[];
+}
+
+export type ServerWsEvent =
+  | { type: 'chat:user_message'; payload: ChatMessage }
+  | { type: 'chat:updated'; payload: Chat }
+  | { type: 'chat:delta'; payload: { chat_id: string; text: string } }
+  | { type: 'chat:thought'; payload: { chat_id: string; text: string } }
+  | { type: 'chat:tool_call'; payload: { chat_id: string; tool_call: ToolCallRecord } }
+  | { type: 'chat:diff'; payload: { chat_id: string; diff: GitDiffResponse } }
+  | { type: 'chat:done'; payload: { chat_id: string; message: ChatMessage | null } }
+  | { type: 'chat:error'; payload: { chat_id: string; error: string } }
+  | { type: 'permission:requested'; payload: PermissionRequestEvent }
+  | { type: 'permission:resolved'; payload: PermissionResolvedEvent }
+  | { type: 'approval:requested'; payload: ApprovalRequestRecord }
+  | { type: 'approval:resolved'; payload: ApprovalRequestRecord }
+  | { type: 'browser:screenshot'; payload: BrowserScreenshot };
 
 export interface PickedFile {
   name: string;

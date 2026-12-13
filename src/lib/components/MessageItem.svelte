@@ -1,5 +1,19 @@
 <script lang="ts">
-  import { Copy, Check, Pencil, Trash2, RefreshCw, Paperclip, Download } from 'lucide-svelte';
+  import {
+    Copy,
+    Check,
+    Pencil,
+    Trash2,
+    RefreshCw,
+    Paperclip,
+    Download,
+    Brain,
+    Wrench,
+    Ticket,
+    Hash,
+    GitBranch,
+    FileText
+  } from 'lucide-svelte';
   import { resolveAttachmentUrl } from '../api';
   import { formatModelLabel } from '../models';
   import {
@@ -30,11 +44,30 @@
   const modelLabel = $derived(
     message.model ? formatModelLabel(message.model, store.providerModels) : ''
   );
+  const thoughts = $derived(message.thoughts ?? []);
+  const toolCalls = $derived(message.tool_calls ?? []);
+  const contextItems = $derived(message.context_items ?? []);
 
   function formatBytes(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function formatJson(val: unknown): string {
+    if (typeof val === 'string') return val;
+    try {
+      return JSON.stringify(val, null, 2);
+    } catch {
+      return String(val);
+    }
+  }
+
+  function statusClass(status: string): string {
+    const s = status.toLowerCase();
+    if (s === 'completed' || s === 'done' || s === 'ok') return 'ok';
+    if (s === 'failed' || s === 'error' || s === 'cancelled') return 'err';
+    return 'pending';
   }
 
   async function copyContent() {
@@ -95,6 +128,25 @@
       <span class="msg-time">{formatMessageTimestamp(message.created_at)}</span>
     </div>
 
+    {#if contextItems.length > 0}
+      <div class="msg-ctx-pills" aria-label="Attached context">
+        {#each contextItems as ctx (ctx.id)}
+          <span class="msg-ctx-pill" title={ctx.snippet || ctx.title}>
+            {#if ctx.kind === 'linear'}
+              <Ticket size={11} />
+            {:else if ctx.kind === 'slack'}
+              <Hash size={11} />
+            {:else if ctx.kind === 'diff'}
+              <GitBranch size={11} />
+            {:else}
+              <FileText size={11} />
+            {/if}
+            <span>{ctx.title}</span>
+          </span>
+        {/each}
+      </div>
+    {/if}
+
     {#if message.attachments.length > 0}
       <div class="msg-attachments">
         {#each message.attachments as att (att.id)}
@@ -121,6 +173,59 @@
               <Download size={12} />
             </a>
           {/if}
+        {/each}
+      </div>
+    {/if}
+
+    {#if !isUser && thoughts.length > 0}
+      <details class="acp-details thoughts-box">
+        <summary>
+          <Brain size={13} />
+          <span>Thinking ({thoughts.length})</span>
+        </summary>
+        <div class="thoughts-body selectable">
+          {#each thoughts as thought, i (i)}
+            <p class="thought-line">{thought}</p>
+          {/each}
+        </div>
+      </details>
+    {/if}
+
+    {#if !isUser && toolCalls.length > 0}
+      <div class="tool-calls-list" aria-label="Tool calls">
+        {#each toolCalls as tc (tc.id)}
+          <details class="acp-details tool-box">
+            <summary>
+              <Wrench size={12} />
+              <span class="tool-title">{tc.title || tc.id}</span>
+              {#if tc.kind}
+                <span class="tool-kind">{tc.kind}</span>
+              {/if}
+              {#if tc.status}
+                <span class={`tool-status ${statusClass(tc.status)}`}>{tc.status}</span>
+              {/if}
+            </summary>
+            <div class="tool-body selectable">
+              {#if tc.input !== undefined && tc.input !== null}
+                <div class="tool-section">
+                  <div class="tool-section-lbl">Input</div>
+                  <pre>{formatJson(tc.input)}</pre>
+                </div>
+              {/if}
+              {#if tc.output !== undefined && tc.output !== null}
+                <div class="tool-section">
+                  <div class="tool-section-lbl">Output</div>
+                  <pre>{formatJson(tc.output)}</pre>
+                </div>
+              {/if}
+              {#if tc.diff}
+                <div class="tool-section">
+                  <div class="tool-section-lbl">Diff</div>
+                  <pre class="tool-diff">{tc.diff}</pre>
+                </div>
+              {/if}
+            </div>
+          </details>
         {/each}
       </div>
     {/if}
@@ -153,11 +258,11 @@
       </div>
     {:else if displayContent.trim()}
       {#if isUser}
-        <div class="user-bubble">{displayContent}</div>
+        <div class="user-bubble selectable">{displayContent}</div>
       {:else}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class="md-content assistant-content" onclick={handleMarkdownClick}>
+        <div class="md-content assistant-content selectable" onclick={handleMarkdownClick}>
           {@html renderedHtml}
         </div>
       {/if}
@@ -251,6 +356,141 @@
   .msg-author {
     font-weight: 600;
     color: var(--text-secondary);
+  }
+
+  .msg-ctx-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .msg-ctx-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent-color);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .acp-details {
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    background: var(--bg-surface);
+    padding: 7px 10px;
+    font-size: 12px;
+  }
+
+  .acp-details summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    color: var(--text-secondary);
+    font-weight: 500;
+    list-style: none;
+  }
+
+  .acp-details summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .thoughts-body {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .thought-line {
+    margin: 0;
+    white-space: pre-wrap;
+  }
+
+  .tool-calls-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .tool-title {
+    color: var(--text-primary);
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tool-kind {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+  }
+
+  .tool-status {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+  }
+
+  .tool-status.ok {
+    background: rgba(34, 197, 94, 0.14);
+    color: #22c55e;
+  }
+
+  .tool-status.err {
+    background: rgba(229, 72, 77, 0.14);
+    color: var(--danger);
+  }
+
+  .tool-status.pending {
+    background: var(--accent-soft);
+    color: var(--accent-color);
+  }
+
+  .tool-body {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .tool-section-lbl {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    margin-bottom: 3px;
+  }
+
+  .tool-body pre {
+    margin: 0;
+    padding: 8px;
+    border-radius: 7px;
+    background: var(--bg-chat);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    overflow-x: auto;
+    max-height: 220px;
+    color: var(--text-primary);
   }
 
   .user-bubble {

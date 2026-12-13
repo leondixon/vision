@@ -49,11 +49,13 @@
     } else if (e.key === 'Escape') {
       if (e.defaultPrevented) return;
       if (store.lightboxAttachment) store.lightboxAttachment = null;
+      else if (store.handoffModalOpen) store.handoffModalOpen = false;
       else if (store.projectModalOpen) {
         store.projectModalOpen = false;
         store.editingProject = null;
       } else if (store.searchOpen) store.searchOpen = false;
       else if (store.settingsOpen) store.settingsOpen = false;
+      else if (store.contextDrawerOpen) store.contextDrawerOpen = false;
     }
   }
 </script>
@@ -83,6 +85,12 @@
 {#if store.searchOpen}
   {#await import('./lib/components/SearchModal.svelte') then { default: SearchModal }}
     <SearchModal />
+  {/await}
+{/if}
+
+{#if store.handoffModalOpen}
+  {#await import('./lib/components/HandoffModal.svelte') then { default: HandoffModal }}
+    <HandoffModal />
   {/await}
 {/if}
 
