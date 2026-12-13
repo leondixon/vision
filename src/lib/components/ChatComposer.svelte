@@ -38,6 +38,7 @@
   let draft = $state('');
   let pendingItems = $state<ComposerAttachment[]>([]);
   let picking = $state(false);
+  let submitting = $state(false);
   let repoMenuOpen = $state(false);
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
@@ -50,8 +51,11 @@
       .filter((a): a is Attachment => a !== null)
   );
   const isStreaming = $derived(store.isActiveChatStreaming);
+  const isCreating = $derived(!store.activeChatId && store.creatingChat);
+  const isBusy = $derived(isCreating || submitting);
   const canSend = $derived(
     !isStreaming &&
+      !isBusy &&
       !uploading &&
       (draft.trim().length > 0 ||
         readyAttachments.length > 0 ||
@@ -263,18 +267,26 @@
   }
 
   async function submit() {
-    if (!canSend) return;
+    if (!canSend || submitting) return;
     const text = draft;
+    const itemsSnapshot = [...pendingItems];
     const atts = [...readyAttachments];
-    for (const item of pendingItems) {
-      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    submitting = true;
+    try {
+      const started = await store.sendMessage(text, atts);
+      if (started) {
+        for (const item of itemsSnapshot) {
+          if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+        }
+        draft = '';
+        pendingItems = [];
+        if (textareaEl) {
+          textareaEl.style.height = 'auto';
+        }
+      }
+    } finally {
+      submitting = false;
     }
-    draft = '';
-    pendingItems = [];
-    if (textareaEl) {
-      textareaEl.style.height = 'auto';
-    }
-    await store.sendMessage(text, atts);
   }
 
   function handleKeydown(e: KeyboardEvent) {
@@ -500,11 +512,16 @@
           class="send-btn"
           class:ready={canSend}
           disabled={!canSend}
+          aria-busy={isBusy ? 'true' : undefined}
           onclick={() => void submit()}
-          title="Send message"
-          aria-label="Send message"
+          title={isBusy ? 'Creating chat…' : 'Send message'}
+          aria-label={isBusy ? 'Creating chat…' : 'Send message'}
         >
-          <ArrowUp size={16} />
+          {#if isBusy}
+            <span class="send-spinner" aria-hidden="true"></span>
+          {:else}
+            <ArrowUp size={16} />
+          {/if}
         </button>
       {/if}
     </div>
@@ -830,6 +847,15 @@
   .send-btn:disabled {
     cursor: default;
     opacity: 0.7;
+  }
+
+  .send-spinner {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid var(--border-medium);
+    border-top-color: var(--text-strong);
+    animation: att-spin 0.65s linear infinite;
   }
 
   .stop-btn {

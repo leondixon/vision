@@ -68,6 +68,7 @@
           {#each store.chats as chat (chat.id)}
             {@const proj = chat.project_id ? projectById.get(chat.project_id) : null}
             {@const active = store.activeChatId === chat.id}
+            {@const streaming = store.isChatStreaming(chat.id)}
             <li class="sb-item" class:active>
               {#if renamingChatId === chat.id}
                 <input
@@ -85,10 +86,18 @@
                   type="button"
                   class="sb-chat-btn"
                   aria-current={active ? 'page' : undefined}
+                  aria-busy={streaming ? 'true' : undefined}
                   onclick={() => void store.selectChat(chat.id)}
                 >
                   <MessageSquare size={13} class="sb-chat-ico" />
                   <span class="sb-chat-title">{chat.title}</span>
+                  {#if streaming}
+                    <span
+                      class="sb-stream-dot"
+                      title="Responding…"
+                      aria-label="Responding"
+                    ></span>
+                  {/if}
                   {#if proj}
                     <span
                       class="sb-proj-dot"
@@ -409,6 +418,27 @@
     height: 7px;
     border-radius: 50%;
     flex-shrink: 0;
+  }
+
+  .sb-stream-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent-color);
+    flex-shrink: 0;
+    animation: sb-stream-pulse 1.2s ease-in-out infinite;
+  }
+
+  @keyframes sb-stream-pulse {
+    0%,
+    100% {
+      opacity: 0.35;
+      transform: scale(0.85);
+    }
+    50% {
+      opacity: 1;
+      transform: scale(1.1);
+    }
   }
 
   .sb-row-actions {

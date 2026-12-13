@@ -1,4 +1,14 @@
 import { api, initApiBase } from '../api';
+import {
+  appendChatStreamDelta,
+  appendChatStreamThought,
+  clearStreamsBySource,
+  endChatStream,
+  mergeLoadedMessages,
+  startChatStream,
+  upsertChatStreamToolCall,
+  type ChatStreamMap
+} from '../chatStreams';
 import { buildWorktreeHint, resolveInitialBranch } from '../gitBranches';
 import {
   buildModelFamiliesForAgent,
@@ -88,10 +98,8 @@ class AppStore {
 
   // ACP Agents, streaming artifacts, permissions, approvals, context & diffs
   agents = $state<AgentStatusView[]>([]);
-  streamingChatId = $state<string | null>(null);
-  streamingContent = $state('');
-  streamingThoughts = $state<string[]>([]);
-  streamingToolCalls = $state<ToolCallRecord[]>([]);
+  activeStreams = $state<ChatStreamMap>({});
+  creatingChat = $state(false);
 
   pendingPermissions = $state<PermissionRequestEvent[]>([]);
   pendingApprovals = $state<ApprovalRequestRecord[]>([]);
@@ -157,8 +165,9 @@ class AppStore {
   );
 
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
-  private streamAbort: AbortController | null = null;
-  private sseStreamingChatId: string | null = null;
+  private streamAborts = new Map<string, AbortController>();
+  private sseStreamingChatIds = new Set<string>();
+  private initPromise: Promise<void> | null = null;
   private wsListenersBound = false;
 
   get activeChat(): Chat | null {
@@ -201,12 +210,28 @@ class AppStore {
     return Boolean(this.projectBranchesLoading[pid]);
   }
 
+  isChatStreaming(chatId: string | null | undefined): boolean {
+    return Boolean(chatId && this.activeStreams[chatId]);
+  }
+
   get isStreaming(): boolean {
-    return this.streamingChatId !== null;
+    return Object.keys(this.activeStreams).length > 0;
   }
 
   get isActiveChatStreaming(): boolean {
-    return this.streamingChatId !== null && this.streamingChatId === this.activeChatId;
+    return this.isChatStreaming(this.activeChatId);
+  }
+
+  get streamingContent(): string {
+    return this.activeChatId ? (this.activeStreams[this.activeChatId]?.content ?? '') : '';
+  }
+
+  get streamingThoughts(): string[] {
+    return this.activeChatId ? (this.activeStreams[this.activeChatId]?.thoughts ?? []) : [];
+  }
+
+  get streamingToolCalls(): ToolCallRecord[] {
+    return this.activeChatId ? (this.activeStreams[this.activeChatId]?.toolCalls ?? []) : [];
   }
 
   get activeChatPermissions(): PermissionRequestEvent[] {
@@ -242,12 +267,12 @@ class AppStore {
     );
   }
 
-  showToast(text: string) {
+  showToast(text: string, durationMs = 2600) {
     this.toastText = text;
     if (this.toastTimer) clearTimeout(this.toastTimer);
     this.toastTimer = setTimeout(() => {
       this.toastText = null;
-    }, 2600);
+    }, durationMs);
   }
 
   setSidebarWidth(width: number, persist = false) {
@@ -269,6 +294,9 @@ class AppStore {
     this.wsListenersBound = true;
     wsClient.onStatus((connected) => {
       this.wsConnected = connected;
+      if (!connected) {
+        this.activeStreams = clearStreamsBySource(this.activeStreams, 'ws');
+      }
     });
     wsClient.onEvent((event) => {
       this.handleWsEvent(event);
@@ -279,7 +307,7 @@ class AppStore {
     switch (event.type) {
       case 'chat:user_message': {
         const msg = event.payload;
-        if (this.sseStreamingChatId === msg.chat_id) return;
+        if (this.sseStreamingChatIds.has(msg.chat_id)) return;
         if (this.activeChatId === msg.chat_id && !this.messages.some((m) => m.id === msg.id)) {
           this.messages = [...this.messages, msg];
         }
@@ -292,31 +320,29 @@ class AppStore {
       case 'chat:delta': {
         const { chat_id, text } = event.payload;
         // Dedupe with active SSE stream for this chat
-        if (this.sseStreamingChatId === chat_id) return;
-        if (this.activeChatId === chat_id) {
-          if (this.streamingChatId !== chat_id) {
-            this.streamingChatId = chat_id;
-            this.streamingContent = '';
-            this.streamingThoughts = [];
-            this.streamingToolCalls = [];
-          }
-          this.streamingContent += text;
-        }
+        if (this.sseStreamingChatIds.has(chat_id)) return;
+        this.activeStreams = appendChatStreamDelta(this.activeStreams, chat_id, text, 'ws');
         break;
       }
       case 'chat:thought': {
         const { chat_id, text } = event.payload;
         if (!text) return;
-        if (this.streamingChatId === chat_id || this.activeChatId === chat_id) {
-          this.streamingThoughts = [...this.streamingThoughts, text];
-        }
+        this.activeStreams = appendChatStreamThought(
+          this.activeStreams,
+          chat_id,
+          text,
+          this.activeChatId === chat_id ? 'ws' : undefined
+        );
         break;
       }
       case 'chat:tool_call': {
         const { chat_id, tool_call } = event.payload;
-        if (this.streamingChatId === chat_id || this.activeChatId === chat_id) {
-          this.upsertStreamingToolCall(tool_call);
-        }
+        this.activeStreams = upsertChatStreamToolCall(
+          this.activeStreams,
+          chat_id,
+          tool_call,
+          this.activeChatId === chat_id ? 'ws' : undefined
+        );
         break;
       }
       case 'chat:diff': {
@@ -328,18 +354,13 @@ class AppStore {
       }
       case 'chat:done': {
         const { chat_id, message } = event.payload;
-        if (this.sseStreamingChatId === chat_id) return;
+        if (this.sseStreamingChatIds.has(chat_id)) return;
         if (message && this.activeChatId === chat_id) {
           if (!this.messages.some((m) => m.id === message.id)) {
             this.messages = [...this.messages, message];
           }
         }
-        if (this.streamingChatId === chat_id) {
-          this.streamingChatId = null;
-          this.streamingContent = '';
-          this.streamingThoughts = [];
-          this.streamingToolCalls = [];
-        }
+        this.activeStreams = endChatStream(this.activeStreams, chat_id);
         if (message) {
           const existing = this.chats.find((c) => c.id === chat_id);
           if (existing) {
@@ -358,15 +379,10 @@ class AppStore {
       }
       case 'chat:error': {
         const { chat_id, error } = event.payload;
-        if (this.sseStreamingChatId === chat_id) return;
-        if (this.streamingChatId === chat_id) {
-          this.streamingChatId = null;
-          this.streamingContent = '';
-          this.streamingThoughts = [];
-          this.streamingToolCalls = [];
-        }
+        if (this.sseStreamingChatIds.has(chat_id)) return;
+        this.activeStreams = endChatStream(this.activeStreams, chat_id);
         if (error) {
-          this.showToast(error);
+          this.showToast(error, 5000);
         }
         break;
       }
@@ -413,59 +429,45 @@ class AppStore {
     }
   }
 
-  private upsertStreamingToolCall(tc: ToolCallRecord) {
-    const idx = this.streamingToolCalls.findIndex((existing) => existing.id === tc.id);
-    if (idx >= 0) {
-      const prev = this.streamingToolCalls[idx];
-      const merged: ToolCallRecord = {
-        ...prev,
-        ...tc,
-        title: tc.title || prev.title,
-        kind: tc.kind || prev.kind,
-        status: tc.status || prev.status,
-        input: tc.input !== undefined ? tc.input : prev.input,
-        output: tc.output !== undefined ? tc.output : prev.output,
-        diff: tc.diff !== undefined && tc.diff !== null ? tc.diff : prev.diff
-      };
-      this.streamingToolCalls = [
-        ...this.streamingToolCalls.slice(0, idx),
-        merged,
-        ...this.streamingToolCalls.slice(idx + 1)
-      ];
-    } else {
-      this.streamingToolCalls = [...this.streamingToolCalls, tc];
-    }
-  }
-
   async init() {
     this.initError = null;
+    const run = (async () => {
+      try {
+        await initApiBase();
+        this.bindWsListeners();
+        wsClient.connect();
+
+        const [chats, projects, settings] = await Promise.all([
+          api.listChats(),
+          api.listProjects(),
+          api.getSettings()
+        ]);
+        this.chats = chats;
+        this.projects = projects;
+        this.settings = { ...DEFAULT_SETTINGS, ...settings };
+        this.pendingModel = settings.antigravity_model || 'neon';
+        this.ready = true;
+
+        // Load agents, pending permissions/approvals, integrations & models in background
+        void this.refreshAgents();
+        void this.refreshPermissions();
+        void this.refreshApprovals();
+        void this.refreshExternalStatus();
+        void this.refreshIntegrations();
+        void this.refreshProviderModels(false);
+        void this.refreshAntigravityUsage(false);
+      } catch (e: any) {
+        this.initError = e?.message || 'Failed to connect to Clankers backend';
+        this.ready = true;
+      }
+    })();
+    this.initPromise = run;
     try {
-      await initApiBase();
-      this.bindWsListeners();
-      wsClient.connect();
-
-      const [chats, projects, settings] = await Promise.all([
-        api.listChats(),
-        api.listProjects(),
-        api.getSettings()
-      ]);
-      this.chats = chats;
-      this.projects = projects;
-      this.settings = { ...DEFAULT_SETTINGS, ...settings };
-      this.pendingModel = settings.antigravity_model || 'neon';
-      this.ready = true;
-
-      // Load agents, pending permissions/approvals, integrations & models in background
-      void this.refreshAgents();
-      void this.refreshPermissions();
-      void this.refreshApprovals();
-      void this.refreshExternalStatus();
-      void this.refreshIntegrations();
-      void this.refreshProviderModels(false);
-      void this.refreshAntigravityUsage(false);
-    } catch (e: any) {
-      this.initError = e?.message || 'Failed to connect to Clankers backend';
-      this.ready = true;
+      await run;
+    } finally {
+      if (this.initPromise === run) {
+        this.initPromise = null;
+      }
     }
   }
 
@@ -477,8 +479,6 @@ class AppStore {
     this.activeChatId = null;
     this.messages = [];
     this.activeGitDiff = null;
-    this.streamingThoughts = [];
-    this.streamingToolCalls = [];
     this.pendingProjectId = presetProjectId;
     this.syncPendingGitStateForProject(presetProjectId);
   }
@@ -572,19 +572,19 @@ class AppStore {
 
   async selectChat(chatId: string) {
     if (this.activeChatId === chatId && this.messages.length > 0) return;
+    const switchingChat = this.activeChatId !== chatId;
     this.activeChatId = chatId;
-    this.activeGitDiff = null;
-    if (this.streamingChatId !== chatId) {
-      this.streamingThoughts = [];
-      this.streamingToolCalls = [];
+    if (switchingChat) {
+      this.messages = [];
     }
+    this.activeGitDiff = null;
     try {
       const [msgs, shots] = await Promise.all([
         api.listMessages(chatId),
         api.listBrowserScreenshots(chatId).catch(() => [] as BrowserScreenshot[])
       ]);
       if (this.activeChatId === chatId) {
-        this.messages = msgs;
+        this.messages = mergeLoadedMessages(msgs, this.messages, chatId);
         this.screenshots = shots;
         void this.refreshActiveDiff();
       }
@@ -729,8 +729,8 @@ class AppStore {
 
   async deleteChat(chatId: string) {
     try {
-      if (this.streamingChatId === chatId) {
-        await this.stopGeneration();
+      if (this.isChatStreaming(chatId)) {
+        await this.stopGeneration(chatId);
       }
       await api.deleteChat(chatId);
       this.chats = this.chats.filter((c) => c.id !== chatId);
@@ -748,8 +748,8 @@ class AppStore {
 
   async clearChat(chatId: string) {
     try {
-      if (this.streamingChatId === chatId) {
-        await this.stopGeneration();
+      if (this.isChatStreaming(chatId)) {
+        await this.stopGeneration(chatId);
       }
       await api.clearMessages(chatId);
       if (this.activeChatId === chatId) {
@@ -799,38 +799,52 @@ class AppStore {
     content: string,
     attachments: Attachment[] = [],
     contextItems?: AttachedContextItem[]
-  ) {
+  ): Promise<boolean> {
+    if (!this.ready && this.initPromise) {
+      await this.initPromise;
+    }
+
     const trimmed = content.trim();
     const itemsToSend = contextItems ?? [...this.pendingContextItems];
-    if (!trimmed && attachments.length === 0 && itemsToSend.length === 0) return;
-    if (this.streamingChatId) return;
+    if (!trimmed && attachments.length === 0 && itemsToSend.length === 0) return false;
 
     let chatId = this.activeChatId;
+    if (chatId && this.isChatStreaming(chatId)) return false;
+    if (!chatId && this.creatingChat) return false;
+
     const model = this.activeModel;
     const agentId = this.activeAgentId;
 
     if (!chatId) {
+      const pendingProjectId = this.pendingProjectId;
+      const pendingBranch = this.pendingBranch;
+      const pendingUseWorktree = this.pendingUseWorktree;
       const hasGitProject = Boolean(
-        this.pendingProjectId &&
-          (this.projectBranches[this.pendingProjectId]?.is_git_repo ?? true)
+        pendingProjectId &&
+          (this.projectBranches[pendingProjectId]?.is_git_repo ?? true)
       );
+      this.creatingChat = true;
       try {
         const created = await api.createChat({
           title: 'New Chat',
           model,
           agent_id: agentId,
-          project_id: this.pendingProjectId,
-          branch: hasGitProject ? this.pendingBranch : null,
-          use_worktree: hasGitProject ? this.pendingUseWorktree : false,
+          project_id: pendingProjectId,
+          branch: hasGitProject ? pendingBranch : null,
+          use_worktree: hasGitProject ? pendingUseWorktree : false,
           worktree_hint: hasGitProject ? buildWorktreeHint(trimmed) : null
         });
         this.upsertChat(created);
-        this.activeChatId = created.id;
-        this.messages = [];
+        if (this.activeChatId === null) {
+          this.activeChatId = created.id;
+          this.messages = [];
+        }
         chatId = created.id;
       } catch (e: any) {
-        this.showToast(e?.message || 'Failed to create chat');
-        return;
+        this.showToast(e?.message || 'Failed to create chat', 5000);
+        return false;
+      } finally {
+        this.creatingChat = false;
       }
     }
 
@@ -838,23 +852,46 @@ class AppStore {
       this.pendingContextItems = [];
     }
 
-    this.streamingChatId = chatId;
-    this.sseStreamingChatId = chatId;
-    this.streamingContent = '';
-    this.streamingThoughts = [];
-    this.streamingToolCalls = [];
     const abort = new AbortController();
-    this.streamAbort = abort;
+    this.streamAborts.set(chatId, abort);
+    this.sseStreamingChatIds.add(chatId);
+    this.activeStreams = startChatStream(this.activeStreams, chatId, 'sse');
 
+    void this.runMessageStream(
+      chatId,
+      {
+        content,
+        model,
+        agentId,
+        attachments,
+        contextItems: itemsToSend
+      },
+      abort
+    );
+
+    return true;
+  }
+
+  private async runMessageStream(
+    chatId: string,
+    payload: {
+      content: string;
+      model: string;
+      agentId: string;
+      attachments: Attachment[];
+      contextItems: AttachedContextItem[];
+    },
+    abort: AbortController
+  ) {
     try {
       await api.streamMessage(
         chatId,
         {
-          content,
-          model,
-          agent_id: agentId,
-          attachments,
-          context_items: itemsToSend
+          content: payload.content,
+          model: payload.model,
+          agent_id: payload.agentId,
+          attachments: payload.attachments,
+          context_items: payload.contextItems
         },
         {
           onUserMessage: (msg) => {
@@ -866,9 +903,7 @@ class AppStore {
             this.upsertChat(updated);
           },
           onDelta: (text) => {
-            if (this.streamingChatId === chatId) {
-              this.streamingContent += text;
-            }
+            this.activeStreams = appendChatStreamDelta(this.activeStreams, chatId, text);
           },
           onDone: (assistantMsg) => {
             if (assistantMsg && this.activeChatId === chatId) {
@@ -887,32 +922,25 @@ class AppStore {
             }
           },
           onError: (err) => {
-            this.showToast(err);
+            this.showToast(err, 5000);
           }
         },
         abort.signal
       );
     } catch (e: any) {
       if (e?.name !== 'AbortError') {
-        this.showToast(e?.message || 'Streaming failed');
+        this.showToast(e?.message || 'Streaming failed', 5000);
       }
     } finally {
-      if (this.streamAbort === abort) {
-        this.streamAbort = null;
-      }
-      if (this.sseStreamingChatId === chatId) {
-        this.sseStreamingChatId = null;
-      }
-      if (this.streamingChatId === chatId) {
-        this.streamingChatId = null;
-        this.streamingContent = '';
-        this.streamingThoughts = [];
-        this.streamingToolCalls = [];
+      if (this.streamAborts.get(chatId) === abort) {
+        this.streamAborts.delete(chatId);
+        this.sseStreamingChatIds.delete(chatId);
+        this.activeStreams = endChatStream(this.activeStreams, chatId);
       }
       if (this.activeChatId === chatId) {
         void this.refreshActiveDiff();
       }
-      if (this.activeAgentId === 'agy') {
+      if (payload.agentId === 'agy') {
         void this.refreshAntigravityUsage(true);
       }
       // Refresh messages from DB if aborted mid-stream so partial saved message appears
@@ -928,20 +956,17 @@ class AppStore {
 
   async regenerateLastMessage() {
     const chatId = this.activeChatId;
-    if (!chatId || this.streamingChatId) return;
+    if (!chatId || this.isChatStreaming(chatId)) return;
 
     // Optimistically drop last assistant message
     if (this.messages.length > 0 && this.messages[this.messages.length - 1].role === 'assistant') {
       this.messages = this.messages.slice(0, -1);
     }
 
-    this.streamingChatId = chatId;
-    this.sseStreamingChatId = chatId;
-    this.streamingContent = '';
-    this.streamingThoughts = [];
-    this.streamingToolCalls = [];
     const abort = new AbortController();
-    this.streamAbort = abort;
+    this.streamAborts.set(chatId, abort);
+    this.sseStreamingChatIds.add(chatId);
+    this.activeStreams = startChatStream(this.activeStreams, chatId, 'sse');
 
     try {
       await api.regenerateMessage(
@@ -950,9 +975,7 @@ class AppStore {
         {
           onChatUpdated: (updated) => this.upsertChat(updated),
           onDelta: (text) => {
-            if (this.streamingChatId === chatId) {
-              this.streamingContent += text;
-            }
+            this.activeStreams = appendChatStreamDelta(this.activeStreams, chatId, text);
           },
           onDone: (assistantMsg) => {
             if (assistantMsg && this.activeChatId === chatId) {
@@ -961,22 +984,19 @@ class AppStore {
               }
             }
           },
-          onError: (err) => this.showToast(err)
+          onError: (err) => this.showToast(err, 5000)
         },
         abort.signal
       );
     } catch (e: any) {
       if (e?.name !== 'AbortError') {
-        this.showToast(e?.message || 'Regeneration failed');
+        this.showToast(e?.message || 'Regeneration failed', 5000);
       }
     } finally {
-      if (this.streamAbort === abort) this.streamAbort = null;
-      if (this.sseStreamingChatId === chatId) this.sseStreamingChatId = null;
-      if (this.streamingChatId === chatId) {
-        this.streamingChatId = null;
-        this.streamingContent = '';
-        this.streamingThoughts = [];
-        this.streamingToolCalls = [];
+      if (this.streamAborts.get(chatId) === abort) {
+        this.streamAborts.delete(chatId);
+        this.sseStreamingChatIds.delete(chatId);
+        this.activeStreams = endChatStream(this.activeStreams, chatId);
       }
       if (this.activeChatId === chatId) {
         void this.refreshActiveDiff();
@@ -987,15 +1007,18 @@ class AppStore {
     }
   }
 
-  async stopGeneration() {
-    const chatId = this.streamingChatId;
-    if (!chatId) return;
+  async stopGeneration(targetChatId?: string) {
+    const chatId = targetChatId ?? this.activeChatId;
+    if (!chatId || !this.isChatStreaming(chatId)) return;
     try {
       await api.stopChat(chatId);
     } catch {
       // ignore
     }
-    this.streamAbort?.abort();
+    this.streamAborts.get(chatId)?.abort();
+    if (!this.sseStreamingChatIds.has(chatId)) {
+      this.activeStreams = endChatStream(this.activeStreams, chatId);
+    }
   }
 
   async editMessage(messageId: string, content: string) {
