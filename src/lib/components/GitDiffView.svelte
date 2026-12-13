@@ -8,7 +8,7 @@
     files?: GitDiffFile[];
     compact?: boolean;
     maxHeight?: string;
-    scrollToFilePath?: string | null;
+    reviewable?: boolean;
   }
 
   let {
@@ -16,30 +16,36 @@
     files = [],
     compact = false,
     maxHeight = '',
-    scrollToFilePath = null
+    reviewable = false
   }: Props = $props();
 
   const parsedFiles = $derived(parseUnifiedDiff(rawDiff, files));
 
   let collapsedIds = $state<Record<string, boolean>>({});
+  let reviewedKeys = $state<Record<string, boolean>>({});
   let copiedPath = $state<string | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
-  let containerEl = $state<HTMLDivElement | null>(null);
 
-  $effect(() => {
-    if (!scrollToFilePath || !containerEl) return;
-    const target = parsedFiles.find(
-      (f) => f.newPath === scrollToFilePath || f.oldPath === scrollToFilePath
-    );
-    if (!target) return;
-    if (collapsedIds[target.id]) {
-      collapsedIds = { ...collapsedIds, [target.id]: false };
-    }
-    const card = containerEl.querySelector<HTMLElement>(
-      `[data-diff-file-id="${CSS.escape(target.id)}"]`
-    );
-    card?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  });
+  function fileReviewKey(file: ParsedDiffFile): string {
+    return file.newPath || file.displayPath;
+  }
+
+  function isReviewed(file: ParsedDiffFile): boolean {
+    return Boolean(reviewedKeys[fileReviewKey(file)]);
+  }
+
+  function toggleReviewed(file: ParsedDiffFile) {
+    const key = fileReviewKey(file);
+    const nextReviewed = !reviewedKeys[key];
+    reviewedKeys = {
+      ...reviewedKeys,
+      [key]: nextReviewed
+    };
+    collapsedIds = {
+      ...collapsedIds,
+      [file.id]: nextReviewed
+    };
+  }
 
   function isCollapsed(fileId: string): boolean {
     return Boolean(collapsedIds[fileId]);
@@ -95,20 +101,22 @@
 <div
   class="gh-diff-root"
   class:compact
-  bind:this={containerEl}
   style={maxHeight ? `max-height: ${maxHeight}; overflow-y: auto;` : undefined}
 >
   {#each parsedFiles as file (file.id)}
     {@const collapsed = isCollapsed(file.id)}
+    {@const reviewed = reviewable && isReviewed(file)}
     {@const badge = statusBadge(file)}
     {@const blocks = computeDiffStatBlocks(file.additions, file.deletions)}
     {@const parts = splitDirAndName(file.displayPath)}
     <section
       class="gh-file-card"
+      class:reviewed
+      class:collapsed
       data-diff-file-id={file.id}
       aria-label={`Diff for ${file.displayPath}`}
     >
-      <header class="gh-file-header">
+      <header class="gh-file-header" class:collapsed>
         <button
           type="button"
           class="gh-file-toggle"
@@ -157,6 +165,23 @@
                 {/each}
               </span>
             </span>
+          {/if}
+
+          {#if reviewable}
+            <label
+              class="gh-reviewed-toggle"
+              class:checked={reviewed}
+              title={reviewed ? 'Marked as reviewed' : 'Mark file as reviewed'}
+            >
+              <input
+                type="checkbox"
+                class="gh-reviewed-checkbox"
+                checked={reviewed}
+                onchange={() => toggleReviewed(file)}
+                aria-label={`Mark ${file.displayPath} as reviewed`}
+              />
+              <span>Reviewed</span>
+            </label>
           {/if}
 
           <button
@@ -293,6 +318,18 @@
     min-height: 32px;
   }
 
+  .gh-file-header.collapsed {
+    border-bottom-color: transparent;
+  }
+
+  .gh-file-card.reviewed .gh-file-header {
+    opacity: 0.78;
+  }
+
+  .gh-file-card.reviewed .gh-file-header:hover {
+    opacity: 1;
+  }
+
   .gh-file-toggle {
     display: flex;
     align-items: center;
@@ -416,6 +453,47 @@
     background: rgba(255, 255, 255, 0.14);
   }
 
+  .gh-reviewed-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--diff-border);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.2;
+    cursor: pointer;
+    user-select: none;
+    transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+
+  .gh-reviewed-toggle:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .gh-reviewed-toggle.checked {
+    background: rgba(46, 160, 67, 0.16);
+    border-color: rgba(63, 185, 80, 0.45);
+    color: #56d364;
+  }
+
+  .gh-reviewed-toggle:has(:focus-visible) {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+  }
+
+  .gh-reviewed-checkbox {
+    margin: 0;
+    width: 12px;
+    height: 12px;
+    accent-color: #3fb950;
+    cursor: pointer;
+  }
+
   .gh-copy-btn {
     display: inline-flex;
     align-items: center;
@@ -440,14 +518,13 @@
   }
 
   .gh-table-scroll {
-    overflow-x: auto;
-    overflow-y: hidden;
+    overflow: hidden;
     background: var(--diff-bg);
   }
 
   .gh-diff-table {
-    width: max-content;
-    min-width: 100%;
+    width: 100%;
+    table-layout: fixed;
     border-collapse: collapse;
     font-family: var(--font-mono);
     font-size: 11.5px;
@@ -461,11 +538,11 @@
   }
 
   .gh-col-ln {
-    width: 1%;
+    width: 38px;
   }
 
   .gh-col-sign {
-    width: 1%;
+    width: 18px;
   }
 
   .gh-col-code {
@@ -502,7 +579,9 @@
   .gh-code {
     padding: 0 12px 0 4px;
     vertical-align: top;
-    white-space: pre;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
     color: var(--diff-code-color);
   }
 
@@ -710,6 +789,16 @@
   :global(:root[data-theme='light']) .gh-status-pill.ren {
     background: #ddf4ff;
     color: #0550ae;
+  }
+
+  :global(:root[data-theme='light']) .gh-reviewed-toggle.checked {
+    background: #dafbe1;
+    border-color: rgba(26, 127, 55, 0.35);
+    color: #116329;
+  }
+
+  :global(:root[data-theme='light']) .gh-reviewed-checkbox {
+    accent-color: #1a7f37;
   }
 
   :global(:root[data-theme='light']) .gh-code :global(.hljs-keyword),

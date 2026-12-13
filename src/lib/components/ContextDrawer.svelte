@@ -56,9 +56,6 @@
   let slackTokenInput = $state('');
   let savingSlackToken = $state(false);
 
-  // Diff state
-  let selectedDiffFile = $state<string | null>(null);
-
   const activeTab = $derived(store.contextDrawerTab);
 
   const linearNeedsSetup = $derived(
@@ -334,14 +331,6 @@
       url: null,
       snippet: `${diff.summary}\n\n${diff.raw_diff.slice(0, 6000)}`,
       metadata: { branch, file_count: diff.files.length }
-    });
-  }
-
-  function jumpToDiffFile(path: string) {
-    // Toggle through null so clicking the same file twice still scrolls
-    selectedDiffFile = null;
-    queueMicrotask(() => {
-      selectedDiffFile = path;
     });
   }
 </script>
@@ -807,30 +796,10 @@
             </div>
           {/if}
 
-          <ul class="diff-file-list" role="list" aria-label="Changed files">
-            {#each store.activeGitDiff.files as file (file.path)}
-              <li class="diff-file-item">
-                <button
-                  type="button"
-                  class="diff-file-row"
-                  onclick={() => jumpToDiffFile(file.path)}
-                  aria-label={`Jump to diff for ${file.path}`}
-                >
-                  <span class={`diff-status ${file.status === 'A' || file.status === '??' ? 'add' : file.status === 'D' ? 'del' : 'mod'}`}>
-                    {file.status}
-                  </span>
-                  <span class="diff-path" title={file.path}>{file.path}</span>
-                  <span class="diff-stat add">+{file.additions}</span>
-                  <span class="diff-stat del">−{file.deletions}</span>
-                </button>
-              </li>
-            {/each}
-          </ul>
-
           <GitDiffView
             rawDiff={store.activeGitDiff.raw_diff}
             files={store.activeGitDiff.files}
-            scrollToFilePath={selectedDiffFile}
+            reviewable
           />
 
           {#if store.activeGitDiff.truncated}
@@ -1364,89 +1333,6 @@
     margin: 0;
     font-size: 12px;
     color: var(--text-secondary);
-  }
-
-  .diff-file-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .diff-file-item {
-    margin: 0;
-    padding: 0;
-  }
-
-  .diff-file-row {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 8px;
-    border-radius: 7px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    text-align: left;
-    transition: background 120ms ease, border-color 120ms ease;
-  }
-
-  .diff-file-row:hover {
-    background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
-  }
-
-  .diff-file-row:focus-visible {
-    outline: 2px solid var(--accent-color);
-    outline-offset: 1px;
-  }
-
-  .diff-status {
-    min-width: 18px;
-    padding: 0 3px;
-    text-align: center;
-    border-radius: 4px;
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    font-weight: 600;
-    font-size: 10px;
-  }
-
-  .diff-status.add {
-    background: rgba(46, 160, 67, 0.18);
-    color: #3fb950;
-  }
-
-  .diff-status.del {
-    background: rgba(248, 81, 73, 0.18);
-    color: #f85149;
-  }
-
-  .diff-status.mod {
-    background: rgba(210, 153, 34, 0.18);
-    color: #d29922;
-  }
-
-  .diff-path {
-    flex: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text-primary);
-  }
-
-  .diff-stat.add {
-    color: #3fb950;
-    font-weight: 600;
-  }
-
-  .diff-stat.del {
-    color: #f85149;
-    font-weight: 600;
   }
 
   .detail-muted {
