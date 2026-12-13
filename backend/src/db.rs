@@ -935,9 +935,6 @@ impl Database {
         if let Some(v) = req.claude_minimal_mode {
             s.claude_minimal_mode = v;
         }
-        if let Some(v) = req.mock_integrations {
-            s.mock_integrations = v;
-        }
         if let Some(v) = req.linear_api_key {
             s.linear_api_key = v.trim().to_string();
         }

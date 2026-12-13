@@ -74,7 +74,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   claude_permission_mode: 'default',
   acp_permission_mode: 'default',
   claude_minimal_mode: false,
-  mock_integrations: true,
   linear_api_key: '',
   slack_bot_token: ''
 };
@@ -1265,7 +1264,6 @@ class AppStore {
     try {
       this.settings = { ...DEFAULT_SETTINGS, ...(await api.patchSettings(patch)) };
       if (
-        patch.mock_integrations !== undefined ||
         patch.linear_api_key !== undefined ||
         patch.slack_bot_token !== undefined
       ) {

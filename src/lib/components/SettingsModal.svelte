@@ -93,19 +93,11 @@
     try {
       const linearKey = linearKeyDraft.trim();
       const slackToken = slackTokenDraft.trim();
-      const patch: Partial<typeof store.settings> = {
+      await store.patchSettings({
         linear_api_key: linearKey,
         slack_bot_token: slackToken
-      };
-      if ((linearKey || slackToken) && store.settings.mock_integrations) {
-        patch.mock_integrations = false;
-      }
-      await store.patchSettings(patch);
-      store.showToast(
-        patch.mock_integrations === false
-          ? 'API credentials saved (switched to live mode)'
-          : 'API credentials saved'
-      );
+      });
+      store.showToast('API credentials saved');
     } finally {
       savingExternalKeys = false;
     }
@@ -653,26 +645,6 @@
             </button>
           </div>
 
-          <section class="provider-card" aria-label="Mock integrations setting">
-            <div class="field-row">
-              <div class="toggle-desc">
-                <label for="setting-mock-integrations"><strong>Mock Integrations</strong></label>
-                <span class="hint">
-                  Use built-in mock Linear &amp; Slack fixtures instead of live API requests.
-                </span>
-              </div>
-              <input
-                id="setting-mock-integrations"
-                type="checkbox"
-                checked={store.settings.mock_integrations}
-                onchange={(e) =>
-                  void store.patchSettings({
-                    mock_integrations: (e.currentTarget as HTMLInputElement).checked
-                  })}
-              />
-            </div>
-          </section>
-
           <form class="provider-card" aria-label="API credentials" onsubmit={(e) => void saveExternalCredentials(e)}>
             <div class="provider-title">
               <KeyRound size={14} />
@@ -760,9 +732,6 @@
                   {:else}
                     <span class="status-pill"><AlertCircle size={11} /> Not configured</span>
                   {/if}
-                  {#if store.externalStatus?.linear.mock}
-                    <span class="status-pill warn">Mock active</span>
-                  {/if}
                 </div>
               </div>
 
@@ -776,9 +745,6 @@
                     <span class="status-pill ok"><CheckCircle2 size={11} /> Configured</span>
                   {:else}
                     <span class="status-pill"><AlertCircle size={11} /> Not configured</span>
-                  {/if}
-                  {#if store.externalStatus?.slack.mock}
-                    <span class="status-pill warn">Mock active</span>
                   {/if}
                 </div>
               </div>
@@ -905,12 +871,6 @@
     gap: 12px;
     font-size: 13.5px;
     color: var(--text-primary);
-  }
-
-  .toggle-desc {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
   }
 
   .field-row select,
@@ -1044,11 +1004,6 @@
   .status-pill.ok {
     background: rgba(34, 197, 94, 0.14);
     color: #22c55e;
-  }
-
-  .status-pill.warn {
-    background: rgba(245, 158, 11, 0.16);
-    color: #f59e0b;
   }
 
   .provider-detail {

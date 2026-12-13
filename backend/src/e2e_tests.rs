@@ -29,6 +29,32 @@ async fn spawn_test_server(auth_token: &str) -> (SocketAddr, AppState, tokio::ta
     (addr, state, handle)
 }
 
+async fn spawn_test_server_with_external_stub(
+    auth_token: &str,
+) -> (
+    SocketAddr,
+    AppState,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let db = Database::open_in_memory().unwrap();
+    let mut settings = db.get_settings().unwrap();
+    settings.linear_api_key = "lin_test_key".into();
+    settings.slack_bot_token = "xoxb-test-token".into();
+    db.save_settings(&settings).unwrap();
+    let agents = AgentRegistry::open_in_temp().unwrap();
+    let (ext, stub_handle) = crate::external_integrations::test_stub::spawn_external_api_stub().await;
+    let mut state = AppState::new(db, agents, addr.port());
+    state.external = ext;
+    let app = build_app(state.clone(), Arc::new(auth_token.to_string()));
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, state, handle, stub_handle)
+}
+
 fn clankers_cli_bin() -> PathBuf {
     let dir = agent_registry::resolve_clankers_cli_dir()
         .expect("resolve_clankers_cli_dir should find target/debug");
@@ -370,7 +396,8 @@ async fn test_git_diff_and_thread_handoff_endpoints() {
 async fn test_external_integrations_and_session_token_least_privilege() {
     // Use EMPTY CLANKERS_AUTH_TOKEN to prove AgentSession tokens are STILL
     // strictly enforced and blocked from non-integration endpoints!
-    let (addr, state, server_handle) = spawn_test_server("").await;
+    let (addr, state, server_handle, stub_handle) =
+        spawn_test_server_with_external_stub("").await;
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
@@ -383,8 +410,9 @@ async fn test_external_integrations_and_session_token_least_privilege() {
         .json()
         .await
         .unwrap();
-    assert_eq!(status["linear"]["mock"], true);
-    assert_eq!(status["slack"]["mock"], true);
+    assert_eq!(status["linear"]["configured"], true);
+    assert_eq!(status["slack"]["configured"], true);
+    assert!(status.get("mock_integrations").is_none());
 
     // Mint scoped agent session token
     let session_tok = state.session_tokens.mint("chat-sec", "mock", "/tmp");
@@ -398,7 +426,7 @@ async fn test_external_integrations_and_session_token_least_privilege() {
         .unwrap();
     assert_eq!(issues_resp.status(), 200);
     let issues_val: Value = issues_resp.json().await.unwrap();
-    assert_eq!(issues_val["mock"], true);
+    assert!(issues_val.get("mock").is_none());
     assert_eq!(issues_val["issues"][0]["identifier"], "ENG-101");
 
     // Allowed: Slack channels & history
@@ -456,6 +484,7 @@ async fn test_external_integrations_and_session_token_least_privilege() {
     }
 
     server_handle.abort();
+    stub_handle.abort();
 }
 
 // ============================================================================
@@ -465,7 +494,8 @@ async fn test_external_integrations_and_session_token_least_privilege() {
 
 #[tokio::test]
 async fn test_real_clankers_cli_approval_gate_edit_approve_and_reject() {
-    let (addr, state, server_handle) = spawn_test_server("").await;
+    let (addr, state, server_handle, stub_handle) =
+        spawn_test_server_with_external_stub("").await;
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
     let cli = clankers_cli_bin();
@@ -617,6 +647,7 @@ async fn test_real_clankers_cli_approval_gate_edit_approve_and_reject() {
         .any(|c| c["body"] == "Premature comment"));
 
     server_handle.abort();
+    stub_handle.abort();
 }
 
 // ============================================================================
@@ -708,7 +739,8 @@ async fn test_stream_chat_with_context_prefetch_and_persistence() {
 async fn test_full_mock_acp_to_clankers_cli_to_approval_gate_loop() {
     std::env::set_var("MOCK_ACP_FAST", "1");
     let _ = clankers_cli_bin(); // assert binary is built
-    let (addr, state, server_handle) = spawn_test_server("").await;
+    let (addr, state, server_handle, stub_handle) =
+        spawn_test_server_with_external_stub("").await;
     let client = reqwest::Client::new();
     let base = format!("http://{addr}");
 
@@ -815,6 +847,7 @@ async fn test_full_mock_acp_to_clankers_cli_to_approval_gate_loop() {
 
     let _ = state.acp_manager.evict_chat_sessions(&chat.id).await;
     server_handle.abort();
+    stub_handle.abort();
 }
 
 // ============================================================================

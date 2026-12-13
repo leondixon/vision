@@ -5,16 +5,14 @@ use crate::ws::{EventHub, ServerEvent};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::process::Command;
 use uuid::Uuid;
 
-// Valid 1x1 PNG (transparent/indigo pixel) for offline/mock browser capture fallback
+// Valid 1x1 PNG (transparent/indigo pixel) for offline browser capture fallback
 const MINIMAL_PNG_BYTES: &[u8] = &[
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
     0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, // IHDR chunk
@@ -116,7 +114,6 @@ pub struct BrowserCaptureReq {
 #[derive(Debug, Clone, Serialize)]
 pub struct ExternalServiceStatus {
     pub configured: bool,
-    pub mock: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,236 +123,9 @@ pub struct BrowserServiceStatus {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExternalIntegrationsStatus {
-    pub mock_integrations: bool,
     pub linear: ExternalServiceStatus,
     pub slack: ExternalServiceStatus,
     pub browser: BrowserServiceStatus,
-}
-
-struct MockStore {
-    linear_issues: Vec<LinearIssue>,
-    slack_channels: Vec<SlackChannel>,
-    slack_messages: HashMap<String, Vec<SlackMessage>>,
-    msg_seq: u64,
-}
-
-impl MockStore {
-    fn seeded() -> Self {
-        let linear_issues = vec![
-            LinearIssue {
-                id: "lin-eng-101".into(),
-                identifier: "ENG-101".into(),
-                title: "Implement ACP multi-agent session persistence".into(),
-                description: "Keep ACP stdio sessions warm per (chat_id, agent_id, cwd) and forward interactive tool permission prompts to the Clankers UI over WebSocket.".into(),
-                status: "In Progress".into(),
-                priority: "High".into(),
-                assignee: "Alice Chen".into(),
-                labels: vec!["backend".into(), "acp".into(), "milestone-1".into()],
-                url: "https://linear.app/clankers/issue/ENG-101".into(),
-                comments: vec![
-                    LinearComment {
-                        id: "c-101-1".into(),
-                        author: "Alice Chen".into(),
-                        body: "Drafted AcpSessionManager with per-chat session reuse and token minting.".into(),
-                        created_at: "2026-04-12T09:15:00Z".into(),
-                    },
-                    LinearComment {
-                        id: "c-101-2".into(),
-                        author: "Bob Patel".into(),
-                        body: "Make sure raw LINEAR_API_KEY and SLACK_BOT_TOKEN are stripped from agent subprocesses.".into(),
-                        created_at: "2026-04-12T10:40:00Z".into(),
-                    },
-                ],
-                updated_at: "2026-04-12T10:40:00Z".into(),
-            },
-            LinearIssue {
-                id: "lin-eng-102".into(),
-                identifier: "ENG-102".into(),
-                title: "Add human-in-the-loop approval gate for external writes".into(),
-                description: "All mutating Linear and Slack endpoints invoked by agent sessions must pause until the user approves, edits, or rejects the action in the UI.".into(),
-                status: "In Review".into(),
-                priority: "Urgent".into(),
-                assignee: "Bob Patel".into(),
-                labels: vec!["security".into(), "integrations".into()],
-                url: "https://linear.app/clankers/issue/ENG-102".into(),
-                comments: vec![LinearComment {
-                    id: "c-102-1".into(),
-                    author: "Carol Wu".into(),
-                    body: "Verified that editing the Slack message body in ApprovalCard sends the modified text.".into(),
-                    created_at: "2026-04-13T14:20:00Z".into(),
-                }],
-                updated_at: "2026-04-13T14:20:00Z".into(),
-            },
-            LinearIssue {
-                id: "lin-eng-103".into(),
-                identifier: "ENG-103".into(),
-                title: "Support thread handoff with live git diff preview".into(),
-                description: "Allow handing off a chat thread from one ACP agent to another with an editable summary and current working tree diff.".into(),
-                status: "Todo".into(),
-                priority: "Medium".into(),
-                assignee: "Carol Wu".into(),
-                labels: vec!["workflow".into(), "git".into()],
-                url: "https://linear.app/clankers/issue/ENG-103".into(),
-                comments: vec![],
-                updated_at: "2026-04-14T08:00:00Z".into(),
-            },
-            LinearIssue {
-                id: "lin-eng-104".into(),
-                identifier: "ENG-104".into(),
-                title: "Add accessibility keyboard navigation to Context Drawer".into(),
-                description: "Ensure role=tablist, arrow keys, and aria-selected work across Linear, Slack, and Git Diff tabs.".into(),
-                status: "Backlog".into(),
-                priority: "Low".into(),
-                assignee: "Dave Kim".into(),
-                labels: vec!["ui".into(), "a11y".into()],
-                url: "https://linear.app/clankers/issue/ENG-104".into(),
-                comments: vec![LinearComment {
-                    id: "c-104-1".into(),
-                    author: "Dave Kim".into(),
-                    body: "Follow AGENTS.md accessibility-first defaults for every drawer tab and attach button.".into(),
-                    created_at: "2026-04-14T11:30:00Z".into(),
-                }],
-                updated_at: "2026-04-14T11:30:00Z".into(),
-            },
-        ];
-
-        let slack_channels = vec![
-            SlackChannel {
-                id: "C01-ENG".into(),
-                name: "engineering".into(),
-                topic: "Core Clankers backend, ACP protocol, and desktop app".into(),
-                member_count: 14,
-            },
-            SlackChannel {
-                id: "C02-PROD".into(),
-                name: "product".into(),
-                topic: "Product roadmap, user feedback, and release milestones".into(),
-                member_count: 9,
-            },
-            SlackChannel {
-                id: "C03-INC".into(),
-                name: "incidents".into(),
-                topic: "Production incidents, alerts, and postmortems".into(),
-                member_count: 18,
-            },
-        ];
-
-        let mut slack_messages: HashMap<String, Vec<SlackMessage>> = HashMap::new();
-        slack_messages.insert(
-            "C01-ENG".into(),
-            vec![
-                SlackMessage {
-                    ts: "1713000100.000100".into(),
-                    channel: "C01-ENG".into(),
-                    user: "alice".into(),
-                    text: "Heads up: ENG-101 ACP session reuse is ready for testing with clankers-mock-acp.".into(),
-                    thread_ts: None,
-                    reply_count: 2,
-                    created_at: "2026-04-13T16:00:00Z".into(),
-                },
-                SlackMessage {
-                    ts: "1713000120.000200".into(),
-                    channel: "C01-ENG".into(),
-                    user: "bob".into(),
-                    text: "Nice! Does it strip LINEAR_API_KEY and SLACK_BOT_TOKEN before spawning?".into(),
-                    thread_ts: Some("1713000100.000100".into()),
-                    reply_count: 0,
-                    created_at: "2026-04-13T16:02:00Z".into(),
-                },
-                SlackMessage {
-                    ts: "1713000150.000300".into(),
-                    channel: "C01-ENG".into(),
-                    user: "alice".into(),
-                    text: "Yes, only scoped CLANKERS_SESSION_TOKEN is injected so agents go through the approval gate.".into(),
-                    thread_ts: Some("1713000100.000100".into()),
-                    reply_count: 0,
-                    created_at: "2026-04-13T16:05:00Z".into(),
-                },
-                SlackMessage {
-                    ts: "1713004000.000400".into(),
-                    channel: "C01-ENG".into(),
-                    user: "carol".into(),
-                    text: "Updated the Context Drawer to attach Linear issues and Slack threads directly into prompts.".into(),
-                    thread_ts: None,
-                    reply_count: 0,
-                    created_at: "2026-04-14T09:10:00Z".into(),
-                },
-            ],
-        );
-        slack_messages.insert(
-            "C02-PROD".into(),
-            vec![
-                SlackMessage {
-                    ts: "1713010100.000100".into(),
-                    channel: "C02-PROD".into(),
-                    user: "pm-maya".into(),
-                    text: "Milestone 2 demo checklist: attach ENG-101, run agent, approve Slack summary post.".into(),
-                    thread_ts: None,
-                    reply_count: 1,
-                    created_at: "2026-04-14T10:00:00Z".into(),
-                },
-                SlackMessage {
-                    ts: "1713010200.000200".into(),
-                    channel: "C02-PROD".into(),
-                    user: "dave".into(),
-                    text: "Also showing thread handoff from Antigravity to Claude Code with git diff preview!".into(),
-                    thread_ts: Some("1713010100.000100".into()),
-                    reply_count: 0,
-                    created_at: "2026-04-14T10:05:00Z".into(),
-                },
-            ],
-        );
-        slack_messages.insert(
-            "C03-INC".into(),
-            vec![
-                SlackMessage {
-                    ts: "1713020100.000100".into(),
-                    channel: "C03-INC".into(),
-                    user: "oncall-bot".into(),
-                    text: "[RESOLVED] Elevated WebSocket reconnect rate during local server restart — fixed with exponential backoff.".into(),
-                    thread_ts: None,
-                    reply_count: 1,
-                    created_at: "2026-04-14T12:00:00Z".into(),
-                },
-                SlackMessage {
-                    ts: "1713020200.000200".into(),
-                    channel: "C03-INC".into(),
-                    user: "alice".into(),
-                    text: "Postmortem linked to ENG-103; zero data loss observed.".into(),
-                    thread_ts: Some("1713020100.000100".into()),
-                    reply_count: 0,
-                    created_at: "2026-04-14T12:12:00Z".into(),
-                },
-            ],
-        );
-
-        Self {
-            linear_issues,
-            slack_channels,
-            slack_messages,
-            msg_seq: 1713090000,
-        }
-    }
-
-    fn resolve_channel_id(&self, input: &str) -> String {
-        let trimmed = input.trim().trim_start_matches('#');
-        if let Some(ch) = self.slack_channels.iter().find(|c| {
-            c.id.eq_ignore_ascii_case(trimmed) || c.name.eq_ignore_ascii_case(trimmed)
-        }) {
-            ch.id.clone()
-        } else {
-            trimmed.to_string()
-        }
-    }
-}
-
-fn env_flag_true(name: &str) -> bool {
-    env::var(name)
-        .map(|v| {
-            let l = v.trim().to_ascii_lowercase();
-            l == "1" || l == "true" || l == "yes"
-        })
-        .unwrap_or(false)
 }
 
 fn env_non_empty(name: &str) -> Option<String> {
@@ -379,8 +149,9 @@ fn find_playwright_binary() -> Option<PathBuf> {
 
 #[derive(Clone)]
 pub struct ExternalIntegrations {
-    mock: Arc<RwLock<MockStore>>,
     http: reqwest::Client,
+    linear_graphql_url: String,
+    slack_api_base: String,
 }
 
 impl Default for ExternalIntegrations {
@@ -391,18 +162,22 @@ impl Default for ExternalIntegrations {
 
 impl ExternalIntegrations {
     pub fn new() -> Self {
+        Self::with_base_urls("https://api.linear.app/graphql", "https://slack.com/api")
+    }
+
+    pub fn with_base_urls(
+        linear_graphql_url: impl Into<String>,
+        slack_api_base: impl Into<String>,
+    ) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            mock: Arc::new(RwLock::new(MockStore::seeded())),
             http,
+            linear_graphql_url: linear_graphql_url.into(),
+            slack_api_base: slack_api_base.into().trim_end_matches('/').to_string(),
         }
-    }
-
-    pub fn is_mock_global(settings: &AppSettings) -> bool {
-        env_flag_true("MOCK_INTEGRATIONS") || settings.mock_integrations
     }
 
     pub fn linear_api_key(settings: &AppSettings) -> Option<String> {
@@ -421,27 +196,15 @@ impl ExternalIntegrations {
         env_non_empty("SLACK_BOT_TOKEN")
     }
 
-    pub fn is_linear_mock(settings: &AppSettings) -> bool {
-        Self::is_mock_global(settings)
-    }
-
-    pub fn is_slack_mock(settings: &AppSettings) -> bool {
-        Self::is_mock_global(settings)
-    }
-
     pub fn status(&self, settings: &AppSettings) -> ExternalIntegrationsStatus {
         let linear_key = Self::linear_api_key(settings).is_some();
         let slack_key = Self::slack_bot_token(settings).is_some();
-        let mock_global = Self::is_mock_global(settings);
         ExternalIntegrationsStatus {
-            mock_integrations: mock_global,
             linear: ExternalServiceStatus {
                 configured: linear_key,
-                mock: mock_global,
             },
             slack: ExternalServiceStatus {
                 configured: slack_key,
-                mock: mock_global,
             },
             browser: BrowserServiceStatus {
                 playwright_available: find_playwright_binary().is_some(),
@@ -458,33 +221,7 @@ impl ExternalIntegrations {
         query: Option<&str>,
         status: Option<&str>,
         settings: &AppSettings,
-    ) -> Result<(bool, Vec<LinearIssue>), String> {
-        if Self::is_linear_mock(settings) {
-            let store = self.mock.read().map_err(|e| e.to_string())?;
-            let q = query.unwrap_or("").trim().to_ascii_lowercase();
-            let st = status.unwrap_or("").trim().to_ascii_lowercase();
-            let filtered = store
-                .linear_issues
-                .iter()
-                .filter(|issue| {
-                    let matches_q = q.is_empty()
-                        || issue.identifier.to_ascii_lowercase().contains(&q)
-                        || issue.title.to_ascii_lowercase().contains(&q)
-                        || issue.description.to_ascii_lowercase().contains(&q)
-                        || issue.assignee.to_ascii_lowercase().contains(&q)
-                        || issue
-                            .labels
-                            .iter()
-                            .any(|l| l.to_ascii_lowercase().contains(&q));
-                    let matches_st =
-                        st.is_empty() || issue.status.to_ascii_lowercase().contains(&st);
-                    matches_q && matches_st
-                })
-                .cloned()
-                .collect();
-            return Ok((true, filtered));
-        }
-
+    ) -> Result<Vec<LinearIssue>, String> {
         let api_key = Self::linear_api_key(settings)
             .ok_or("Linear API key is not configured. Add a Linear API key in Settings → Integrations or set LINEAR_API_KEY.")?;
         let gql = r#"
@@ -515,7 +252,7 @@ impl ExternalIntegrations {
         "#;
         let resp = self
             .http
-            .post("https://api.linear.app/graphql")
+            .post(&self.linear_graphql_url)
             .header("Authorization", api_key)
             .json(&json!({ "query": gql }))
             .send()
@@ -547,28 +284,15 @@ impl ExternalIntegrations {
                 matches_q && matches_st
             })
             .collect();
-        Ok((false, issues))
+        Ok(issues)
     }
 
     pub async fn get_linear_issue(
         &self,
         id_or_identifier: &str,
         settings: &AppSettings,
-    ) -> Result<(bool, LinearIssue), String> {
+    ) -> Result<LinearIssue, String> {
         let target = id_or_identifier.trim();
-        if Self::is_linear_mock(settings) {
-            let store = self.mock.read().map_err(|e| e.to_string())?;
-            let found = store
-                .linear_issues
-                .iter()
-                .find(|i| {
-                    i.id.eq_ignore_ascii_case(target) || i.identifier.eq_ignore_ascii_case(target)
-                })
-                .cloned()
-                .ok_or_else(|| format!("Linear issue '{target}' not found"))?;
-            return Ok((true, found));
-        }
-
         let api_key = Self::linear_api_key(settings)
             .ok_or("Linear API key is not configured. Add a Linear API key in Settings → Integrations or set LINEAR_API_KEY.")?;
         let gql = r#"
@@ -597,7 +321,7 @@ impl ExternalIntegrations {
         "#;
         let resp = self
             .http
-            .post("https://api.linear.app/graphql")
+            .post(&self.linear_graphql_url)
             .header("Authorization", api_key)
             .json(&json!({ "query": gql, "variables": { "id": target } }))
             .send()
@@ -608,7 +332,7 @@ impl ExternalIntegrations {
             .await
             .map_err(|e| format!("Invalid Linear response: {e}"))?;
         if let Some(node) = body.pointer("/data/issue").filter(|v| !v.is_null()) {
-            return Ok((false, parse_linear_issue_node(node)));
+            return Ok(parse_linear_issue_node(node));
         }
         Err(format!("Linear issue '{target}' not found"))
     }
@@ -618,36 +342,15 @@ impl ExternalIntegrations {
         id_or_identifier: &str,
         body_text: &str,
         settings: &AppSettings,
-    ) -> Result<(bool, LinearComment), String> {
+    ) -> Result<LinearComment, String> {
         let trimmed = body_text.trim();
         if trimmed.is_empty() {
             return Err("Comment body cannot be empty".to_string());
         }
         let target = id_or_identifier.trim();
-        if Self::is_linear_mock(settings) {
-            let mut store = self.mock.write().map_err(|e| e.to_string())?;
-            let issue = store
-                .linear_issues
-                .iter_mut()
-                .find(|i| {
-                    i.id.eq_ignore_ascii_case(target) || i.identifier.eq_ignore_ascii_case(target)
-                })
-                .ok_or_else(|| format!("Linear issue '{target}' not found"))?;
-            let now = Utc::now().to_rfc3339();
-            let comment = LinearComment {
-                id: format!("c-{}", Uuid::new_v4()),
-                author: settings.user_name.clone(),
-                body: trimmed.to_string(),
-                created_at: now.clone(),
-            };
-            issue.comments.push(comment.clone());
-            issue.updated_at = now;
-            return Ok((true, comment));
-        }
-
         let api_key = Self::linear_api_key(settings)
             .ok_or("Linear API key is not configured. Add a Linear API key in Settings → Integrations or set LINEAR_API_KEY.")?;
-        let (_, issue) = self.get_linear_issue(target, settings).await?;
+        let issue = self.get_linear_issue(target, settings).await?;
         let gql = r#"
             mutation CreateComment($issueId: String!, $body: String!) {
                 commentCreate(input: { issueId: $issueId, body: $body }) {
@@ -663,7 +366,7 @@ impl ExternalIntegrations {
         "#;
         let resp = self
             .http
-            .post("https://api.linear.app/graphql")
+            .post(&self.linear_graphql_url)
             .header("Authorization", api_key)
             .json(&json!({
                 "query": gql,
@@ -679,31 +382,28 @@ impl ExternalIntegrations {
         let node = val
             .pointer("/data/commentCreate/comment")
             .ok_or_else(|| format!("Failed to create Linear comment: {val}"))?;
-        Ok((
-            false,
-            LinearComment {
-                id: node
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                author: node
-                    .pointer("/user/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Unknown")
-                    .to_string(),
-                body: node
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .unwrap_or(trimmed)
-                    .to_string(),
-                created_at: node
-                    .get("createdAt")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            },
-        ))
+        Ok(LinearComment {
+            id: node
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            author: node
+                .pointer("/user/name")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown")
+                .to_string(),
+            body: node
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or(trimmed)
+                .to_string(),
+            created_at: node
+                .get("createdAt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        })
     }
 
     pub async fn update_linear_issue(
@@ -711,46 +411,11 @@ impl ExternalIntegrations {
         id_or_identifier: &str,
         req: LinearUpdateReq,
         settings: &AppSettings,
-    ) -> Result<(bool, LinearIssue), String> {
+    ) -> Result<LinearIssue, String> {
         let target = id_or_identifier.trim();
-        if Self::is_linear_mock(settings) {
-            let mut store = self.mock.write().map_err(|e| e.to_string())?;
-            let issue = store
-                .linear_issues
-                .iter_mut()
-                .find(|i| {
-                    i.id.eq_ignore_ascii_case(target) || i.identifier.eq_ignore_ascii_case(target)
-                })
-                .ok_or_else(|| format!("Linear issue '{target}' not found"))?;
-            if let Some(title) = req.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                issue.title = title.to_string();
-            }
-            if let Some(status) = req
-                .status
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                issue.status = status.to_string();
-            }
-            if let Some(priority) = req
-                .priority
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                issue.priority = priority.to_string();
-            }
-            if let Some(desc) = req.description {
-                issue.description = desc;
-            }
-            issue.updated_at = Utc::now().to_rfc3339();
-            return Ok((true, issue.clone()));
-        }
-
         let api_key = Self::linear_api_key(settings)
             .ok_or("Linear API key is not configured. Add a Linear API key in Settings → Integrations or set LINEAR_API_KEY.")?;
-        let (_, existing) = self.get_linear_issue(target, settings).await?;
+        let existing = self.get_linear_issue(target, settings).await?;
         let mut input = serde_json::Map::new();
         if let Some(t) = req.title.filter(|s| !s.trim().is_empty()) {
             input.insert("title".into(), Value::String(t));
@@ -794,7 +459,7 @@ impl ExternalIntegrations {
         "#;
         let resp = self
             .http
-            .post("https://api.linear.app/graphql")
+            .post(&self.linear_graphql_url)
             .header("Authorization", api_key)
             .json(&json!({
                 "query": gql,
@@ -810,7 +475,7 @@ impl ExternalIntegrations {
         let node = val
             .pointer("/data/issueUpdate/issue")
             .ok_or_else(|| format!("Linear update error: {val}"))?;
-        Ok((false, parse_linear_issue_node(node)))
+        Ok(parse_linear_issue_node(node))
     }
 
     // ========================================================================
@@ -820,17 +485,12 @@ impl ExternalIntegrations {
     pub async fn list_slack_channels(
         &self,
         settings: &AppSettings,
-    ) -> Result<(bool, Vec<SlackChannel>), String> {
-        if Self::is_slack_mock(settings) {
-            let store = self.mock.read().map_err(|e| e.to_string())?;
-            return Ok((true, store.slack_channels.clone()));
-        }
-
+    ) -> Result<Vec<SlackChannel>, String> {
         let token = Self::slack_bot_token(settings)
             .ok_or("Slack Bot token is not configured. Add a Slack Bot token in Settings → Integrations or set SLACK_BOT_TOKEN.")?;
         let resp = self
             .http
-            .get("https://slack.com/api/conversations.list")
+            .get(format!("{}/conversations.list", self.slack_api_base))
             .bearer_auth(token)
             .query(&[("types", "public_channel,private_channel"), ("limit", "100")])
             .send()
@@ -863,7 +523,7 @@ impl ExternalIntegrations {
                 member_count: c.get("num_members").and_then(Value::as_u64).unwrap_or(0) as usize,
             })
             .collect();
-        Ok((false, channels))
+        Ok(channels)
     }
 
     pub async fn get_slack_history(
@@ -872,36 +532,14 @@ impl ExternalIntegrations {
         thread_ts: Option<&str>,
         limit: usize,
         settings: &AppSettings,
-    ) -> Result<(bool, String, Vec<SlackMessage>), String> {
+    ) -> Result<(String, Vec<SlackMessage>), String> {
         let cap = limit.clamp(1, 200);
-        if Self::is_slack_mock(settings) {
-            let store = self.mock.read().map_err(|e| e.to_string())?;
-            let channel_id = store.resolve_channel_id(channel);
-            let all = store
-                .slack_messages
-                .get(&channel_id)
-                .cloned()
-                .ok_or_else(|| format!("Slack channel '{channel}' not found"))?;
-            let msgs: Vec<SlackMessage> = if let Some(ts) = thread_ts
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                all.into_iter()
-                    .filter(|m| m.ts == ts || m.thread_ts.as_deref() == Some(ts))
-                    .take(cap)
-                    .collect()
-            } else {
-                all.into_iter().take(cap).collect()
-            };
-            return Ok((true, channel_id, msgs));
-        }
-
         let token = Self::slack_bot_token(settings)
             .ok_or("Slack Bot token is not configured. Add a Slack Bot token in Settings → Integrations or set SLACK_BOT_TOKEN.")?;
         let url = if thread_ts.is_some_and(|s| !s.trim().is_empty()) {
-            "https://slack.com/api/conversations.replies"
+            format!("{}/conversations.replies", self.slack_api_base)
         } else {
-            "https://slack.com/api/conversations.history"
+            format!("{}/conversations.history", self.slack_api_base)
         };
         let mut params = vec![
             ("channel", channel.to_string()),
@@ -954,7 +592,7 @@ impl ExternalIntegrations {
                 }
             })
             .collect();
-        Ok((false, channel.to_string(), msgs))
+        Ok((channel.to_string(), msgs))
     }
 
     pub async fn post_slack_message(
@@ -963,39 +601,11 @@ impl ExternalIntegrations {
         text: &str,
         thread_ts: Option<&str>,
         settings: &AppSettings,
-    ) -> Result<(bool, String, SlackMessage), String> {
+    ) -> Result<(String, SlackMessage), String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Err("Slack message text cannot be empty".to_string());
         }
-        if Self::is_slack_mock(settings) {
-            let mut store = self.mock.write().map_err(|e| e.to_string())?;
-            let channel_id = store.resolve_channel_id(channel);
-            store.msg_seq += 1;
-            let ts = format!("{}.000100", store.msg_seq);
-            let clean_thread = thread_ts
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let msg = SlackMessage {
-                ts,
-                channel: channel_id.clone(),
-                user: settings.user_name.clone(),
-                text: trimmed.to_string(),
-                thread_ts: clean_thread.clone(),
-                reply_count: 0,
-                created_at: Utc::now().to_rfc3339(),
-            };
-            let entry = store.slack_messages.entry(channel_id.clone()).or_default();
-            if let Some(ref parent_ts) = clean_thread {
-                if let Some(parent) = entry.iter_mut().find(|m| &m.ts == parent_ts) {
-                    parent.reply_count += 1;
-                }
-            }
-            entry.push(msg.clone());
-            return Ok((true, channel_id, msg));
-        }
-
         let token = Self::slack_bot_token(settings)
             .ok_or("Slack Bot token is not configured. Add a Slack Bot token in Settings → Integrations or set SLACK_BOT_TOKEN.")?;
         let mut body = json!({
@@ -1007,7 +617,7 @@ impl ExternalIntegrations {
         }
         let resp = self
             .http
-            .post("https://slack.com/api/chat.postMessage")
+            .post(format!("{}/chat.postMessage", self.slack_api_base))
             .bearer_auth(token)
             .json(&body)
             .send()
@@ -1034,7 +644,6 @@ impl ExternalIntegrations {
             .unwrap_or(channel)
             .to_string();
         Ok((
-            false,
             ch.clone(),
             SlackMessage {
                 ts,
@@ -1057,7 +666,6 @@ impl ExternalIntegrations {
         db: &Database,
         events: &EventHub,
         req: BrowserCaptureReq,
-        settings: &AppSettings,
     ) -> Result<BrowserScreenshot, String> {
         let page_url = req.url.trim().to_string();
         if page_url.is_empty() {
@@ -1091,7 +699,7 @@ impl ExternalIntegrations {
             }
         }
 
-        if !captured && !Self::is_mock_global(settings) {
+        if !captured {
             if let Some(pw) = find_playwright_binary() {
                 let mut cmd = Command::new(pw);
                 cmd.args(["screenshot", &page_url])
@@ -1153,7 +761,7 @@ impl ExternalIntegrations {
         for item in items {
             match item.kind.trim().to_ascii_lowercase().as_str() {
                 "linear" => {
-                    if let Ok((_, issue)) = self.get_linear_issue(&item.ref_id, settings).await {
+                    if let Ok(issue) = self.get_linear_issue(&item.ref_id, settings).await {
                         let mut lines = vec![
                             format!("### Linear Issue: {} — {}", issue.identifier, issue.title),
                             format!(
@@ -1197,7 +805,7 @@ impl ExternalIntegrations {
                     } else {
                         (item.ref_id.as_str(), thread_ts_meta.as_deref())
                     };
-                    if let Ok((_, ch_id, msgs)) = self
+                    if let Ok((ch_id, msgs)) = self
                         .get_slack_history(channel_ref, thread_ts, 30, settings)
                         .await
                     {
@@ -1334,35 +942,214 @@ fn parse_linear_issue_node(node: &Value) -> LinearIssue {
 }
 
 #[cfg(test)]
+pub mod test_stub {
+    use super::*;
+    use axum::{
+        extract::{Query, State},
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::collections::HashMap;
+    use std::sync::{Arc, RwLock};
+    use tokio::net::TcpListener;
+
+    #[derive(Default)]
+    struct StubState {
+        comments: Vec<Value>,
+        messages: Vec<Value>,
+    }
+
+    async fn linear_graphql(
+        State(state): State<Arc<RwLock<StubState>>>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let query = body.get("query").and_then(Value::as_str).unwrap_or("");
+        let vars = body.get("variables").cloned().unwrap_or_else(|| json!({}));
+
+        if query.contains("commentCreate") {
+            let text = vars
+                .pointer("/body")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let comment = json!({
+                "id": format!("c-{}", Uuid::new_v4()),
+                "body": text,
+                "createdAt": Utc::now().to_rfc3339(),
+                "user": { "name": "Test User" }
+            });
+            state.write().unwrap().comments.push(comment.clone());
+            return Json(json!({
+                "data": { "commentCreate": { "success": true, "comment": comment } }
+            }));
+        }
+
+        let mut comments = vec![json!({
+            "id": "c-1",
+            "body": "Initial comment",
+            "createdAt": "2026-04-12T09:15:00Z",
+            "user": { "name": "Alice" }
+        })];
+        comments.extend(state.read().unwrap().comments.clone());
+
+        let issue = json!({
+            "id": "lin-eng-101",
+            "identifier": "ENG-101",
+            "title": "Test Linear Issue",
+            "description": "Issue description",
+            "priorityLabel": "High",
+            "url": "https://linear.app/test/issue/ENG-101",
+            "updatedAt": "2026-04-12T10:00:00Z",
+            "state": { "name": "In Progress" },
+            "assignee": { "name": "Alice" },
+            "labels": { "nodes": [{ "name": "backend" }] },
+            "comments": { "nodes": comments }
+        });
+
+        if query.contains("query GetIssue") {
+            let id = vars.get("id").and_then(Value::as_str).unwrap_or("");
+            if id.eq_ignore_ascii_case("ENG-101") || id.eq_ignore_ascii_case("lin-eng-101") {
+                return Json(json!({ "data": { "issue": issue } }));
+            }
+            return Json(json!({ "data": { "issue": Value::Null } }));
+        }
+
+        Json(json!({ "data": { "issues": { "nodes": [issue] } } }))
+    }
+
+    async fn slack_channels() -> Json<Value> {
+        Json(json!({
+            "ok": true,
+            "channels": [
+                {
+                    "id": "C01-ENG",
+                    "name": "engineering",
+                    "topic": { "value": "Engineering" },
+                    "num_members": 10
+                }
+            ]
+        }))
+    }
+
+    async fn slack_history(
+        State(state): State<Arc<RwLock<StubState>>>,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> Json<Value> {
+        let mut msgs = vec![json!({
+            "ts": "1713000100.000100",
+            "user": "alice",
+            "text": "Hello from stub Slack",
+            "reply_count": 0
+        })];
+        msgs.extend(state.read().unwrap().messages.clone());
+        if let Some(ts) = params.get("ts") {
+            msgs.retain(|m| {
+                m.get("ts").and_then(Value::as_str) == Some(ts.as_str())
+                    || m.get("thread_ts").and_then(Value::as_str) == Some(ts.as_str())
+            });
+        }
+        Json(json!({ "ok": true, "messages": msgs }))
+    }
+
+    async fn slack_post(
+        State(state): State<Arc<RwLock<StubState>>>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let ch = body
+            .get("channel")
+            .and_then(Value::as_str)
+            .unwrap_or("C01-ENG")
+            .to_string();
+        let text = body
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let thread_ts = body
+            .get("thread_ts")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let ts = "1713090001.000100".to_string();
+        let mut msg = json!({
+            "ts": ts,
+            "user": "test-bot",
+            "text": text,
+            "reply_count": 0
+        });
+        if let Some(ref th) = thread_ts {
+            msg["thread_ts"] = Value::String(th.clone());
+        }
+        state.write().unwrap().messages.push(msg);
+        Json(json!({ "ok": true, "ts": ts, "channel": ch }))
+    }
+
+    pub async fn spawn_external_api_stub() -> (ExternalIntegrations, tokio::task::JoinHandle<()>) {
+        let state = Arc::new(RwLock::new(StubState::default()));
+        let app = Router::new()
+            .route("/graphql", post(linear_graphql))
+            .route("/slack/conversations.list", get(slack_channels))
+            .route("/slack/conversations.history", get(slack_history))
+            .route("/slack/conversations.replies", get(slack_history))
+            .route("/slack/chat.postMessage", post(slack_post))
+            .with_state(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let ext = ExternalIntegrations::with_base_urls(
+            format!("http://{addr}/graphql"),
+            format!("http://{addr}/slack"),
+        );
+        (ext, handle)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_mock_linear_slack_and_context_prefetch() {
+    async fn test_unconfigured_linear_and_slack_return_errors() {
         let ext = ExternalIntegrations::new();
+        let settings = AppSettings::default();
+        if env_non_empty("LINEAR_API_KEY").is_none() {
+            let err = ext.list_linear_issues(None, None, &settings).await.unwrap_err();
+            assert!(err.contains("not configured"));
+        }
+        if env_non_empty("SLACK_BOT_TOKEN").is_none() {
+            let err = ext.list_slack_channels(&settings).await.unwrap_err();
+            assert!(err.contains("not configured"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_linear_slack_and_context_prefetch() {
+        let (ext, stub_handle) = test_stub::spawn_external_api_stub().await;
         let mut settings = AppSettings::default();
-        settings.mock_integrations = true;
+        settings.linear_api_key = "lin_test_key".into();
+        settings.slack_bot_token = "xoxb-test-token".into();
 
-        let (mock, issues) = ext.list_linear_issues(None, None, &settings).await.unwrap();
-        assert!(mock);
-        assert!(issues.len() >= 4);
-        assert!(issues.iter().any(|i| i.identifier == "ENG-101"));
+        let issues = ext.list_linear_issues(None, None, &settings).await.unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].identifier, "ENG-101");
 
-        let (_, eng101) = ext.get_linear_issue("ENG-101", &settings).await.unwrap();
+        let eng101 = ext.get_linear_issue("ENG-101", &settings).await.unwrap();
         assert_eq!(eng101.identifier, "ENG-101");
         assert!(!eng101.comments.is_empty());
 
-        let (_, comment) = ext
+        let comment = ext
             .add_linear_comment("ENG-101", "Looks great!", &settings)
             .await
             .unwrap();
         assert_eq!(comment.body, "Looks great!");
 
-        let (_, channels) = ext.list_slack_channels(&settings).await.unwrap();
-        assert_eq!(channels.len(), 3);
+        let channels = ext.list_slack_channels(&settings).await.unwrap();
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].id, "C01-ENG");
 
-        let (_, ch_id, msgs) = ext
-            .get_slack_history("engineering", None, 20, &settings)
+        let (ch_id, msgs) = ext
+            .get_slack_history("C01-ENG", None, 20, &settings)
             .await
             .unwrap();
         assert_eq!(ch_id, "C01-ENG");
@@ -1401,15 +1188,15 @@ mod tests {
         assert!(block.contains("Looks great!"));
         assert!(block.contains("1713000100.000100"));
         assert!(block.contains("</attached_context>"));
+
+        stub_handle.abort();
     }
 
     #[tokio::test]
-    async fn test_mock_browser_capture_writes_png_and_persists() {
+    async fn test_browser_capture_writes_png_and_persists() {
         let ext = ExternalIntegrations::new();
         let db = Database::open_in_memory().unwrap();
         let events = EventHub::new();
-        let mut settings = AppSettings::default();
-        settings.mock_integrations = true;
 
         let shot = ext
             .capture_browser_screenshot(
@@ -1421,7 +1208,6 @@ mod tests {
                     source_path: None,
                     chat_id: Some("chat-99".into()),
                 },
-                &settings,
             )
             .await
             .unwrap();

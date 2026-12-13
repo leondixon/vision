@@ -1223,7 +1223,7 @@ async fn list_linear_issues(
         .list_linear_issues(q.q.as_deref(), q.status.as_deref(), &settings)
         .await
     {
-        Ok((mock, issues)) => Json(json!({ "mock": mock, "issues": issues })).into_response(),
+        Ok(issues) => Json(json!({ "issues": issues })).into_response(),
         Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
     }
 }
@@ -1231,7 +1231,7 @@ async fn list_linear_issues(
 async fn get_linear_issue(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let settings = state.db.get_settings().unwrap_or_default();
     match state.external.get_linear_issue(&id, &settings).await {
-        Ok((mock, issue)) => Json(json!({ "mock": mock, "issue": issue })).into_response(),
+        Ok(issue) => Json(json!({ "issue": issue })).into_response(),
         Err(e) if e.contains("not found") => err_resp(StatusCode::NOT_FOUND, e),
         Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
     }
@@ -1304,8 +1304,7 @@ async fn add_linear_comment(
         .add_linear_comment(&id, &body_to_send, &settings)
         .await
     {
-        Ok((mock, comment)) => Json(json!({
-            "mock": mock,
+        Ok(comment) => Json(json!({
             "approved": true,
             "edited": edited,
             "issue_id": id,
@@ -1385,8 +1384,7 @@ async fn update_linear_issue(
         .update_linear_issue(&id, update_to_apply, &settings)
         .await
     {
-        Ok((mock, issue)) => Json(json!({
-            "mock": mock,
+        Ok(issue) => Json(json!({
             "approved": true,
             "edited": edited,
             "issue": issue,
@@ -1400,7 +1398,7 @@ async fn update_linear_issue(
 async fn list_slack_channels(State(state): State<AppState>) -> Response {
     let settings = state.db.get_settings().unwrap_or_default();
     match state.external.list_slack_channels(&settings).await {
-        Ok((mock, channels)) => Json(json!({ "mock": mock, "channels": channels })).into_response(),
+        Ok(channels) => Json(json!({ "channels": channels })).into_response(),
         Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
     }
 }
@@ -1422,8 +1420,7 @@ async fn get_slack_history(
         .get_slack_history(&channel, q.thread_ts.as_deref(), q.limit.unwrap_or(50), &settings)
         .await
     {
-        Ok((mock, channel_id, messages)) => Json(json!({
-            "mock": mock,
+        Ok((channel_id, messages)) => Json(json!({
             "channel": channel_id,
             "messages": messages,
         }))
@@ -1516,8 +1513,7 @@ async fn post_slack_message(
         )
         .await
     {
-        Ok((mock, channel_id, message)) => Json(json!({
-            "mock": mock,
+        Ok((channel_id, message)) => Json(json!({
             "approved": true,
             "edited": edited,
             "channel": channel_id,
@@ -1538,10 +1534,9 @@ async fn capture_browser_screenshot(
             req.chat_id = Some(info.chat_id);
         }
     }
-    let settings = state.db.get_settings().unwrap_or_default();
     match state
         .external
-        .capture_browser_screenshot(&state.db, &state.events, req, &settings)
+        .capture_browser_screenshot(&state.db, &state.events, req)
         .await
     {
         Ok(shot) => (StatusCode::CREATED, Json(shot)).into_response(),

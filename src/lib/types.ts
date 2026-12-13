@@ -104,7 +104,6 @@ export interface AppSettings {
   claude_permission_mode: string;
   acp_permission_mode: string;
   claude_minimal_mode: boolean;
-  mock_integrations: boolean;
   linear_api_key: string;
   slack_bot_token: string;
 }
@@ -314,9 +313,8 @@ export interface BrowserScreenshot {
 }
 
 export interface ExternalIntegrationsStatus {
-  mock_integrations: boolean;
-  linear: { configured: boolean; mock: boolean };
-  slack: { configured: boolean; mock: boolean };
+  linear: { configured: boolean };
+  slack: { configured: boolean };
   browser: { playwright_available: boolean };
 }
 
@@ -348,12 +346,10 @@ export interface LinearIssue {
 }
 
 export interface LinearIssuesResponse {
-  mock: boolean;
   issues: LinearIssue[];
 }
 
 export interface LinearIssueDetailResponse {
-  mock: boolean;
   issue: LinearIssue;
 }
 
@@ -367,7 +363,6 @@ export interface SlackChannel {
 }
 
 export interface SlackChannelsResponse {
-  mock: boolean;
   channels: SlackChannel[];
 }
 
@@ -383,7 +378,6 @@ export interface SlackMessage {
 }
 
 export interface SlackHistoryResponse {
-  mock: boolean;
   channel: string;
   messages: SlackMessage[];
 }

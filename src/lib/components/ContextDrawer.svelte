@@ -35,7 +35,6 @@
   let linearQuery = $state('');
   let linearStatus = $state('');
   let linearLoading = $state(false);
-  let linearMock = $state(false);
   let linearIssues = $state<LinearIssue[]>([]);
   let linearError = $state<string | null>(null);
   let selectedIssue = $state<LinearIssue | null>(null);
@@ -46,7 +45,6 @@
 
   // Slack state
   let slackLoading = $state(false);
-  let slackMock = $state(false);
   let slackChannels = $state<SlackChannel[]>([]);
   let selectedChannel = $state('');
   let slackMessages = $state<SlackMessage[]>([]);
@@ -65,18 +63,14 @@
 
   const linearNeedsSetup = $derived(
     Boolean(
-      (store.externalStatus &&
-        !store.externalStatus.linear.mock &&
-        !store.externalStatus.linear.configured) ||
+      (store.externalStatus && !store.externalStatus.linear.configured) ||
         (linearError && /not configured|LINEAR_API_KEY/i.test(linearError))
     )
   );
 
   const slackNeedsSetup = $derived(
     Boolean(
-      (store.externalStatus &&
-        !store.externalStatus.slack.mock &&
-        !store.externalStatus.slack.configured) ||
+      (store.externalStatus && !store.externalStatus.slack.configured) ||
         (slackError && /not configured|SLACK_BOT_TOKEN/i.test(slackError))
     )
   );
@@ -138,10 +132,8 @@
         q: linearQuery.trim() || undefined,
         status: linearStatus || undefined
       });
-      linearMock = res.mock;
       linearIssues = res.issues ?? [];
     } catch (e: any) {
-      linearMock = false;
       linearIssues = [];
       selectedIssue = null;
       linearError = e?.message || 'Failed to load Linear issues';
@@ -156,7 +148,7 @@
     if (!key) return;
     savingLinearKey = true;
     try {
-      await store.patchSettings({ linear_api_key: key, mock_integrations: false });
+      await store.patchSettings({ linear_api_key: key });
       linearKeyInput = '';
       store.showToast('Linear API key saved');
     } finally {
@@ -170,17 +162,12 @@
     if (!token) return;
     savingSlackToken = true;
     try {
-      await store.patchSettings({ slack_bot_token: token, mock_integrations: false });
+      await store.patchSettings({ slack_bot_token: token });
       slackTokenInput = '';
       store.showToast('Slack Bot token saved');
     } finally {
       savingSlackToken = false;
     }
-  }
-
-  async function enableMockIntegrations() {
-    await store.patchSettings({ mock_integrations: true });
-    store.showToast('Mock integrations enabled');
   }
 
   async function openIssueDetail(issue: LinearIssue) {
@@ -236,7 +223,6 @@
     slackError = null;
     try {
       const res = await api.listSlackChannels();
-      slackMock = res.mock;
       slackChannels = res.channels ?? [];
       if (!selectedChannel && slackChannels.length > 0) {
         selectedChannel = slackChannels[0].id || slackChannels[0].name;
@@ -245,7 +231,6 @@
         await loadSlackHistory(selectedChannel);
       }
     } catch (e: any) {
-      slackMock = false;
       slackChannels = [];
       selectedChannel = '';
       slackMessages = [];
@@ -264,7 +249,6 @@
     slackError = null;
     try {
       const res = await api.getSlackHistory(channel, { limit: 25 });
-      slackMock = res.mock;
       slackMessages = res.messages ?? [];
     } catch (e: any) {
       slackError = e?.message || 'Failed to load Slack history';
@@ -461,19 +445,6 @@
           </button>
         </form>
 
-        {#if linearMock}
-          <div class="mock-bar">
-            <span class="mock-badge">Mock Linear data</span>
-            <button
-              type="button"
-              class="mock-config-btn"
-              onclick={() => store.openSettings('integrations')}
-            >
-              Configure API key
-            </button>
-          </div>
-        {/if}
-
         {#if linearNeedsSetup}
           <section class="setup-card" aria-label="Configure Linear integration">
             <div class="setup-head">
@@ -481,7 +452,7 @@
               <h3>Linear API key not configured</h3>
             </div>
             <p class="setup-desc">
-              Add your Linear personal API key to load and attach live issues, or enable mock data to preview.
+              Add your Linear personal API key to load and attach live issues.
             </p>
             <form class="setup-form" onsubmit={saveInlineLinearKey}>
               <label for="drawer-linear-key" class="setup-label">Linear API Key</label>
@@ -509,13 +480,6 @@
               >
                 <Settings size={12} />
                 <span>Open Settings</span>
-              </button>
-              <button
-                type="button"
-                class="setup-secondary-btn"
-                onclick={() => void enableMockIntegrations()}
-              >
-                Use Mock Data
               </button>
             </div>
           </section>
@@ -663,19 +627,6 @@
           </button>
         </div>
 
-        {#if slackMock}
-          <div class="mock-bar">
-            <span class="mock-badge">Mock Slack data</span>
-            <button
-              type="button"
-              class="mock-config-btn"
-              onclick={() => store.openSettings('integrations')}
-            >
-              Configure Bot token
-            </button>
-          </div>
-        {/if}
-
         {#if slackNeedsSetup}
           <section class="setup-card" aria-label="Configure Slack integration">
             <div class="setup-head">
@@ -683,7 +634,7 @@
               <h3>Slack Bot token not configured</h3>
             </div>
             <p class="setup-desc">
-              Add your Slack Bot User OAuth token (<code>xoxb-...</code>) to browse channels and attach messages, or enable mock data.
+              Add your Slack Bot User OAuth token (<code>xoxb-...</code>) to browse channels and attach messages.
             </p>
             <form class="setup-form" onsubmit={saveInlineSlackToken}>
               <label for="drawer-slack-token" class="setup-label">Slack Bot Token</label>
@@ -711,13 +662,6 @@
               >
                 <Settings size={12} />
                 <span>Open Settings</span>
-              </button>
-              <button
-                type="button"
-                class="setup-secondary-btn"
-                onclick={() => void enableMockIntegrations()}
-              >
-                Use Mock Data
               </button>
             </div>
           </section>
@@ -1043,38 +987,6 @@
   .slack-bar select {
     flex: 1;
     min-width: 0;
-  }
-
-  .mock-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .mock-badge {
-    align-self: flex-start;
-    font-size: 10.5px;
-    font-weight: 500;
-    padding: 2px 7px;
-    border-radius: 999px;
-    background: rgba(245, 158, 11, 0.14);
-    color: #f59e0b;
-  }
-
-  .mock-config-btn {
-    border: none;
-    background: transparent;
-    color: var(--accent-color);
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-    padding: 2px 4px;
-    border-radius: 4px;
-  }
-
-  .mock-config-btn:hover {
-    text-decoration: underline;
   }
 
   .setup-card {

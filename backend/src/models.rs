@@ -36,10 +36,6 @@ fn default_acp_permission_mode() -> String {
     "default".to_string()
 }
 
-fn default_mock_integrations() -> bool {
-    true
-}
-
 fn default_agent_id() -> String {
     "agy".to_string()
 }
@@ -116,8 +112,6 @@ pub struct AppSettings {
     pub acp_permission_mode: String,
     #[serde(default)]
     pub claude_minimal_mode: bool,
-    #[serde(default = "default_mock_integrations")]
-    pub mock_integrations: bool,
     #[serde(default)]
     pub linear_api_key: String,
     #[serde(default)]
@@ -143,7 +137,6 @@ impl Default for AppSettings {
             claude_permission_mode: default_claude_permission_mode(),
             acp_permission_mode: default_acp_permission_mode(),
             claude_minimal_mode: false,
-            mock_integrations: default_mock_integrations(),
             linear_api_key: String::new(),
             slack_bot_token: String::new(),
         }
@@ -168,7 +161,6 @@ pub struct PatchSettingsReq {
     pub claude_permission_mode: Option<String>,
     pub acp_permission_mode: Option<String>,
     pub claude_minimal_mode: Option<bool>,
-    pub mock_integrations: Option<bool>,
     pub linear_api_key: Option<String>,
     pub slack_bot_token: Option<String>,
 }
