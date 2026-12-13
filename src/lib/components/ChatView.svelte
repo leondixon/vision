@@ -23,6 +23,7 @@
   import ModelPickerMenu from './ModelPickerMenu.svelte';
   import PermissionCard from './PermissionCard.svelte';
   import ResizeHandle from './ResizeHandle.svelte';
+  import TaskPlanCard from './TaskPlanCard.svelte';
   import TypingDots from './TypingDots.svelte';
   import { resolveAttachmentUrl } from '../api';
   import { isUnifiedDiff } from '../diff';
@@ -48,6 +49,7 @@
   const chat = $derived(store.activeChat);
   const activeProject = $derived(store.activeProject);
   const isStreaming = $derived(store.isActiveChatStreaming);
+  const latestToolCall = $derived(store.latestStreamingToolCall);
   const streamHtml = $derived(
     store.streamingContent ? renderMarkdown(stripAcpActivityMarkers(store.streamingContent)) : ''
   );
@@ -71,7 +73,8 @@
     void store.messages.length;
     void store.streamingContent;
     void store.streamingThoughts.length;
-    void store.streamingToolCalls.length;
+    void store.streamingPlan;
+    void store.latestStreamingToolCall;
     void store.activeChatPermissions.length;
     void store.activeChatApprovals.length;
     if (isNearBottom && scrollEl) {
@@ -378,6 +381,10 @@
 
           {#if isStreaming}
             <article class="streaming-row" aria-label="Assistant responding">
+              {#if store.streamingPlan.length > 0}
+                <TaskPlanCard entries={store.streamingPlan} live />
+              {/if}
+
               {#if store.streamingThoughts.length > 0}
                 <details class="live-details" open>
                   <summary>
@@ -392,39 +399,37 @@
                 </details>
               {/if}
 
-              {#if store.streamingToolCalls.length > 0}
-                <div class="live-tools" aria-label="Live tool calls">
-                  {#each store.streamingToolCalls as tc (tc.id)}
-                    <details class="live-details">
-                      <summary>
-                        <Wrench size={12} />
-                        <span class="live-tool-title">{tc.title || tc.id}</span>
-                        {#if tc.kind}
-                          <span class="live-tool-kind">{tc.kind}</span>
+              {#if latestToolCall}
+                <div class="live-tools" aria-label="Most recent tool call">
+                  <details class="live-details">
+                    <summary>
+                      <Wrench size={12} aria-hidden="true" />
+                      <span class="live-tool-title">{latestToolCall.title || latestToolCall.id}</span>
+                      {#if latestToolCall.kind}
+                        <span class="live-tool-kind">{latestToolCall.kind}</span>
+                      {/if}
+                      {#if latestToolCall.status}
+                        <span class={`live-tool-status ${statusClass(latestToolCall.status)}`}>
+                          {latestToolCall.status}
+                        </span>
+                      {/if}
+                    </summary>
+                    <div class="live-tool-body selectable">
+                      {#if latestToolCall.input !== undefined && latestToolCall.input !== null}
+                        <pre>{formatJson(latestToolCall.input)}</pre>
+                      {/if}
+                      {#if latestToolCall.output !== undefined && latestToolCall.output !== null}
+                        <pre>{formatJson(latestToolCall.output)}</pre>
+                      {/if}
+                      {#if latestToolCall.diff}
+                        {#if isUnifiedDiff(latestToolCall.diff)}
+                          <GitDiffView rawDiff={latestToolCall.diff} compact maxHeight="280px" />
+                        {:else}
+                          <pre>{latestToolCall.diff}</pre>
                         {/if}
-                        {#if tc.status}
-                          <span class={`live-tool-status ${statusClass(tc.status)}`}>
-                            {tc.status}
-                          </span>
-                        {/if}
-                      </summary>
-                      <div class="live-tool-body selectable">
-                        {#if tc.input !== undefined && tc.input !== null}
-                          <pre>{formatJson(tc.input)}</pre>
-                        {/if}
-                        {#if tc.output !== undefined && tc.output !== null}
-                          <pre>{formatJson(tc.output)}</pre>
-                        {/if}
-                        {#if tc.diff}
-                          {#if isUnifiedDiff(tc.diff)}
-                            <GitDiffView rawDiff={tc.diff} compact maxHeight="280px" />
-                          {:else}
-                            <pre>{tc.diff}</pre>
-                          {/if}
-                        {/if}
-                      </div>
-                    </details>
-                  {/each}
+                      {/if}
+                    </div>
+                  </details>
                 </div>
               {/if}
 

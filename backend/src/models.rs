@@ -237,6 +237,19 @@ pub struct UploadAttachmentReq {
     pub base64: String,
 }
 
+fn default_plan_status() -> String {
+    "pending".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlanEntry {
+    pub content: String,
+    #[serde(default = "default_plan_status")]
+    pub status: String, // "pending" | "in_progress" | "completed" | "skipped" | "failed"
+    #[serde(default)]
+    pub priority: Option<String>, // "high" | "medium" | "low"
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallRecord {
     pub id: String,
@@ -282,6 +295,8 @@ pub struct ChatMessage {
     pub thoughts: Vec<String>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallRecord>,
+    #[serde(default)]
+    pub plan: Vec<PlanEntry>,
     #[serde(default)]
     pub context_items: Vec<AttachedContextItem>,
     pub created_at: String,

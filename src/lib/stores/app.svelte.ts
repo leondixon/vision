@@ -4,7 +4,9 @@ import {
   appendChatStreamThought,
   clearStreamsBySource,
   endChatStream,
+  getLatestToolCall,
   mergeLoadedMessages,
+  setChatStreamPlan,
   startChatStream,
   upsertChatStreamToolCall,
   type ChatStreamMap
@@ -50,6 +52,7 @@ import type {
   IntegrationsModelsResponse,
   IntegrationsStatusResponse,
   PermissionRequestEvent,
+  PlanEntry,
   Project,
   ProjectGitBranchesResponse,
   ServerWsEvent,
@@ -233,6 +236,14 @@ class AppStore {
     return this.activeChatId ? (this.activeStreams[this.activeChatId]?.toolCalls ?? []) : [];
   }
 
+  get latestStreamingToolCall(): ToolCallRecord | null {
+    return getLatestToolCall(this.streamingToolCalls);
+  }
+
+  get streamingPlan(): PlanEntry[] {
+    return this.activeChatId ? (this.activeStreams[this.activeChatId]?.plan ?? []) : [];
+  }
+
   get activeChatPermissions(): PermissionRequestEvent[] {
     if (!this.activeChatId) return [];
     return this.pendingPermissions.filter((p) => p.chat_id === this.activeChatId);
@@ -325,7 +336,7 @@ class AppStore {
       }
       case 'chat:thought': {
         const { chat_id, text } = event.payload;
-        if (!text) return;
+        if (!text || this.sseStreamingChatIds.has(chat_id)) return;
         this.activeStreams = appendChatStreamThought(
           this.activeStreams,
           chat_id,
@@ -336,10 +347,22 @@ class AppStore {
       }
       case 'chat:tool_call': {
         const { chat_id, tool_call } = event.payload;
+        if (this.sseStreamingChatIds.has(chat_id)) return;
         this.activeStreams = upsertChatStreamToolCall(
           this.activeStreams,
           chat_id,
           tool_call,
+          this.activeChatId === chat_id ? 'ws' : undefined
+        );
+        break;
+      }
+      case 'chat:plan': {
+        const { chat_id, entries } = event.payload;
+        if (this.sseStreamingChatIds.has(chat_id)) return;
+        this.activeStreams = setChatStreamPlan(
+          this.activeStreams,
+          chat_id,
+          entries,
           this.activeChatId === chat_id ? 'ws' : undefined
         );
         break;
@@ -904,6 +927,15 @@ class AppStore {
           onDelta: (text) => {
             this.activeStreams = appendChatStreamDelta(this.activeStreams, chatId, text);
           },
+          onThought: (text) => {
+            this.activeStreams = appendChatStreamThought(this.activeStreams, chatId, text);
+          },
+          onToolCall: (toolCall) => {
+            this.activeStreams = upsertChatStreamToolCall(this.activeStreams, chatId, toolCall);
+          },
+          onPlan: (entries) => {
+            this.activeStreams = setChatStreamPlan(this.activeStreams, chatId, entries);
+          },
           onDone: (assistantMsg) => {
             if (assistantMsg && this.activeChatId === chatId) {
               if (!this.messages.some((m) => m.id === assistantMsg.id)) {
@@ -975,6 +1007,15 @@ class AppStore {
           onChatUpdated: (updated) => this.upsertChat(updated),
           onDelta: (text) => {
             this.activeStreams = appendChatStreamDelta(this.activeStreams, chatId, text);
+          },
+          onThought: (text) => {
+            this.activeStreams = appendChatStreamThought(this.activeStreams, chatId, text);
+          },
+          onToolCall: (toolCall) => {
+            this.activeStreams = upsertChatStreamToolCall(this.activeStreams, chatId, toolCall);
+          },
+          onPlan: (entries) => {
+            this.activeStreams = setChatStreamPlan(this.activeStreams, chatId, entries);
           },
           onDone: (assistantMsg) => {
             if (assistantMsg && this.activeChatId === chatId) {

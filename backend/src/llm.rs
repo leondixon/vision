@@ -293,6 +293,7 @@ mod tests {
             }],
             thoughts: vec![],
             tool_calls: vec![],
+            plan: vec![],
             context_items: vec![],
             created_at: String::new(),
         }];

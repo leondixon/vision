@@ -4,7 +4,9 @@ import {
   appendChatStreamThought,
   clearStreamsBySource,
   endChatStream,
+  getLatestToolCall,
   mergeLoadedMessages,
+  setChatStreamPlan,
   startChatStream,
   upsertChatStreamToolCall,
   type ChatStreamMap
@@ -108,5 +110,50 @@ describe('chatStreams per-chat state helpers', () => {
     const merged = mergeLoadedMessages([m1, m2], [m2, m3, otherChat], 'chat-1');
 
     expect(merged.map((m) => m.id)).toEqual(['m1', 'm2', 'm3']);
+  });
+
+  test('setChatStreamPlan tracks and replaces ACP task breakdowns per chat', () => {
+    let streams: ChatStreamMap = startChatStream({}, 'chat-1', 'sse');
+    streams = setChatStreamPlan(streams, 'chat-1', [
+      { content: 'Inspect repo', status: 'in_progress', priority: 'high' },
+      { content: 'Run tests', status: 'pending' }
+    ]);
+
+    expect(streams['chat-1']?.plan).toHaveLength(2);
+    expect(streams['chat-1']?.plan[0].status).toBe('in_progress');
+
+    streams = setChatStreamPlan(streams, 'chat-1', [
+      { content: 'Inspect repo', status: 'completed', priority: 'high' },
+      { content: 'Run tests', status: 'completed' }
+    ]);
+
+    expect(streams['chat-1']?.plan.every((p) => p.status === 'completed')).toBe(true);
+
+    // WS-originated plan creates stream entry when createSource is provided
+    streams = setChatStreamPlan(
+      streams,
+      'chat-2',
+      [{ content: 'Remote step', status: 'in_progress' }],
+      'ws'
+    );
+    expect(streams['chat-2']?.plan).toEqual([{ content: 'Remote step', status: 'in_progress' }]);
+  });
+
+  test('getLatestToolCall returns only the most recent active or last completed tool call', () => {
+    expect(getLatestToolCall([])).toBeNull();
+
+    const tc1 = { id: 'tc-1', title: 'Read file', kind: 'read', status: 'completed' };
+    const tc2 = { id: 'tc-2', title: 'Edit file', kind: 'edit', status: 'in_progress' };
+    const tc3 = { id: 'tc-3', title: 'Run tests', kind: 'execute', status: 'completed' };
+
+    // Prefers the newest in-progress tool call even if another completed after it
+    expect(getLatestToolCall([tc1, tc2, tc3])).toEqual(tc2);
+
+    // When all tool calls are finished, returns the last one
+    expect(getLatestToolCall([tc1, { ...tc2, status: 'completed' }, tc3])).toEqual(tc3);
+
+    // When multiple tool calls are active, returns the newest active one
+    const tc4 = { id: 'tc-4', title: 'Check git status', kind: 'execute', status: 'in_progress' };
+    expect(getLatestToolCall([tc1, tc2, tc4])).toEqual(tc4);
   });
 });

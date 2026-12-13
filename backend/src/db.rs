@@ -165,6 +165,7 @@ impl Database {
                 attachments_json TEXT NOT NULL DEFAULT '[]',
                 thoughts_json TEXT NOT NULL DEFAULT '[]',
                 tool_calls_json TEXT NOT NULL DEFAULT '[]',
+                plan_json TEXT NOT NULL DEFAULT '[]',
                 context_items_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL
             );
@@ -220,6 +221,12 @@ impl Database {
             &conn,
             "chat_messages",
             "tool_calls_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        Self::ensure_column(
+            &conn,
+            "chat_messages",
+            "plan_json",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
         Self::ensure_column(
@@ -508,7 +515,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, chat_id, role, content, model, attachments_json, thoughts_json, tool_calls_json, context_items_json, created_at
+                "SELECT id, chat_id, role, content, model, attachments_json, thoughts_json, tool_calls_json, plan_json, context_items_json, created_at
                  FROM chat_messages
                  WHERE chat_id = ?1
                  ORDER BY created_at ASC, rowid ASC",
@@ -519,7 +526,8 @@ impl Database {
                 let att_json: String = r.get(5)?;
                 let thoughts_json: String = r.get(6)?;
                 let tools_json: String = r.get(7)?;
-                let ctx_json: String = r.get(8)?;
+                let plan_json: String = r.get(8)?;
+                let ctx_json: String = r.get(9)?;
                 Ok(ChatMessage {
                     id: r.get(0)?,
                     chat_id: r.get(1)?,
@@ -529,8 +537,9 @@ impl Database {
                     attachments: serde_json::from_str(&att_json).unwrap_or_default(),
                     thoughts: serde_json::from_str(&thoughts_json).unwrap_or_default(),
                     tool_calls: serde_json::from_str(&tools_json).unwrap_or_default(),
+                    plan: serde_json::from_str(&plan_json).unwrap_or_default(),
                     context_items: serde_json::from_str(&ctx_json).unwrap_or_default(),
-                    created_at: r.get(9)?,
+                    created_at: r.get(10)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -544,14 +553,15 @@ impl Database {
     pub fn get_message(&self, id: &str) -> Result<Option<ChatMessage>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, chat_id, role, content, model, attachments_json, thoughts_json, tool_calls_json, context_items_json, created_at
+            "SELECT id, chat_id, role, content, model, attachments_json, thoughts_json, tool_calls_json, plan_json, context_items_json, created_at
              FROM chat_messages WHERE id = ?1",
             params![id],
             |r| {
                 let att_json: String = r.get(5)?;
                 let thoughts_json: String = r.get(6)?;
                 let tools_json: String = r.get(7)?;
-                let ctx_json: String = r.get(8)?;
+                let plan_json: String = r.get(8)?;
+                let ctx_json: String = r.get(9)?;
                 Ok(ChatMessage {
                     id: r.get(0)?,
                     chat_id: r.get(1)?,
@@ -561,8 +571,9 @@ impl Database {
                     attachments: serde_json::from_str(&att_json).unwrap_or_default(),
                     thoughts: serde_json::from_str(&thoughts_json).unwrap_or_default(),
                     tool_calls: serde_json::from_str(&tools_json).unwrap_or_default(),
+                    plan: serde_json::from_str(&plan_json).unwrap_or_default(),
                     context_items: serde_json::from_str(&ctx_json).unwrap_or_default(),
-                    created_at: r.get(9)?,
+                    created_at: r.get(10)?,
                 })
             },
         )
@@ -578,7 +589,17 @@ impl Database {
         model: Option<&str>,
         attachments: Vec<Attachment>,
     ) -> Result<ChatMessage, String> {
-        self.create_message_full(chat_id, role, content, model, attachments, vec![], vec![], vec![])
+        self.create_message_full(
+            chat_id,
+            role,
+            content,
+            model,
+            attachments,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -591,6 +612,7 @@ impl Database {
         attachments: Vec<Attachment>,
         thoughts: Vec<String>,
         tool_calls: Vec<ToolCallRecord>,
+        plan: Vec<PlanEntry>,
         context_items: Vec<AttachedContextItem>,
     ) -> Result<ChatMessage, String> {
         let id = format!("msg-{}", Uuid::new_v4());
@@ -598,13 +620,14 @@ impl Database {
         let att_json = serde_json::to_string(&attachments).map_err(|e| e.to_string())?;
         let thoughts_json = serde_json::to_string(&thoughts).map_err(|e| e.to_string())?;
         let tools_json = serde_json::to_string(&tool_calls).map_err(|e| e.to_string())?;
+        let plan_json = serde_json::to_string(&plan).map_err(|e| e.to_string())?;
         let ctx_json = serde_json::to_string(&context_items).map_err(|e| e.to_string())?;
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.execute(
-                "INSERT INTO chat_messages (id, chat_id, role, content, model, attachments_json, thoughts_json, tool_calls_json, context_items_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![id, chat_id, role, content, model, att_json, thoughts_json, tools_json, ctx_json, now],
+                "INSERT INTO chat_messages (id, chat_id, role, content, model, attachments_json, thoughts_json, tool_calls_json, plan_json, context_items_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![id, chat_id, role, content, model, att_json, thoughts_json, tools_json, plan_json, ctx_json, now],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -618,6 +641,7 @@ impl Database {
             attachments,
             thoughts,
             tool_calls,
+            plan,
             context_items,
             created_at: now,
         })

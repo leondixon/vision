@@ -9,6 +9,12 @@ export interface Attachment {
   created_at: string;
 }
 
+export interface PlanEntry {
+  content: string;
+  status: string;
+  priority?: string | null;
+}
+
 export interface ToolCallRecord {
   id: string;
   title: string;
@@ -57,6 +63,7 @@ export interface ChatMessage {
   attachments: Attachment[];
   thoughts: string[];
   tool_calls: ToolCallRecord[];
+  plan?: PlanEntry[];
   context_items: AttachedContextItem[];
   created_at: string;
 }
@@ -388,6 +395,7 @@ export type ServerWsEvent =
   | { type: 'chat:delta'; payload: { chat_id: string; text: string } }
   | { type: 'chat:thought'; payload: { chat_id: string; text: string } }
   | { type: 'chat:tool_call'; payload: { chat_id: string; tool_call: ToolCallRecord } }
+  | { type: 'chat:plan'; payload: { chat_id: string; entries: PlanEntry[] } }
   | { type: 'chat:diff'; payload: { chat_id: string; diff: GitDiffResponse } }
   | { type: 'chat:done'; payload: { chat_id: string; message: ChatMessage | null } }
   | { type: 'chat:error'; payload: { chat_id: string; error: string } }

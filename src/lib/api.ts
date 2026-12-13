@@ -19,11 +19,13 @@ import type {
   LinearIssueDetailResponse,
   LinearIssuesResponse,
   PermissionRequestEvent,
+  PlanEntry,
   Project,
   ProjectGitBranchesResponse,
   SearchResults,
   SlackChannelsResponse,
   SlackHistoryResponse,
+  ToolCallRecord,
   UpsertAgentRequest
 } from './types';
 
@@ -122,6 +124,9 @@ export interface ChatStreamHandlers {
   onUserMessage?: (msg: ChatMessage) => void;
   onChatUpdated?: (chat: Chat) => void;
   onDelta?: (text: string) => void;
+  onThought?: (text: string) => void;
+  onToolCall?: (toolCall: ToolCallRecord) => void;
+  onPlan?: (entries: PlanEntry[]) => void;
   onDone?: (msg: ChatMessage | null) => void;
   onError?: (err: string) => void;
 }
@@ -178,6 +183,18 @@ async function readSseStream(
       } else if (eventName === 'delta') {
         if (typeof parsed?.text === 'string') {
           handlers.onDelta?.(parsed.text);
+        }
+      } else if (eventName === 'thought') {
+        if (typeof parsed?.text === 'string') {
+          handlers.onThought?.(parsed.text);
+        }
+      } else if (eventName === 'tool_call') {
+        if (parsed && typeof parsed === 'object') {
+          handlers.onToolCall?.(parsed as ToolCallRecord);
+        }
+      } else if (eventName === 'plan') {
+        if (Array.isArray(parsed?.entries)) {
+          handlers.onPlan?.(parsed.entries as PlanEntry[]);
         }
       } else if (eventName === 'done') {
         handlers.onDone?.(parsed as ChatMessage | null);

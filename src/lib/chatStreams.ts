@@ -1,4 +1,4 @@
-import type { ChatMessage, ToolCallRecord } from './types';
+import type { ChatMessage, PlanEntry, ToolCallRecord } from './types';
 
 export type StreamSource = 'sse' | 'ws';
 
@@ -7,6 +7,7 @@ export interface ChatStreamState {
   content: string;
   thoughts: string[];
   toolCalls: ToolCallRecord[];
+  plan: PlanEntry[];
   source: StreamSource;
 }
 
@@ -24,6 +25,7 @@ export function startChatStream(
       content: '',
       thoughts: [],
       toolCalls: [],
+      plan: [],
       source
     }
   };
@@ -45,6 +47,7 @@ export function appendChatStreamDelta(
         content: text,
         thoughts: [],
         toolCalls: [],
+        plan: [],
         source: createSource
       }
     };
@@ -75,6 +78,7 @@ export function appendChatStreamThought(
         content: '',
         thoughts: [text],
         toolCalls: [],
+        plan: [],
         source: createSource
       }
     };
@@ -84,6 +88,36 @@ export function appendChatStreamThought(
     [chatId]: {
       ...existing,
       thoughts: [...existing.thoughts, text]
+    }
+  };
+}
+
+export function setChatStreamPlan(
+  streams: ChatStreamMap,
+  chatId: string,
+  entries: PlanEntry[],
+  createSource?: StreamSource
+): ChatStreamMap {
+  const existing = streams[chatId];
+  if (!existing) {
+    if (!createSource) return streams;
+    return {
+      ...streams,
+      [chatId]: {
+        chatId,
+        content: '',
+        thoughts: [],
+        toolCalls: [],
+        plan: entries,
+        source: createSource
+      }
+    };
+  }
+  return {
+    ...streams,
+    [chatId]: {
+      ...existing,
+      plan: entries
     }
   };
 }
@@ -104,6 +138,7 @@ export function upsertChatStreamToolCall(
         content: '',
         thoughts: [],
         toolCalls: [toolCall],
+        plan: [],
         source: createSource
       }
     };
@@ -162,6 +197,17 @@ export function clearStreamsBySource(
     }
   }
   return changed ? next : streams;
+}
+
+export function getLatestToolCall(toolCalls: ToolCallRecord[]): ToolCallRecord | null {
+  if (toolCalls.length === 0) return null;
+  for (let i = toolCalls.length - 1; i >= 0; i--) {
+    const s = (toolCalls[i].status || '').toLowerCase();
+    if (s !== 'completed' && s !== 'done' && s !== 'ok' && s !== 'failed' && s !== 'error' && s !== 'cancelled') {
+      return toolCalls[i];
+    }
+  }
+  return toolCalls[toolCalls.length - 1];
 }
 
 export function mergeLoadedMessages(

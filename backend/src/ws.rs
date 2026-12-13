@@ -1,6 +1,6 @@
 use crate::models::{
     ApprovalDecisionReq, ApprovalRequestRecord, BrowserScreenshot, Chat, ChatMessage,
-    GitDiffResponse, PermissionDecisionReq, PermissionRequestEvent, ToolCallRecord,
+    GitDiffResponse, PermissionDecisionReq, PermissionRequestEvent, PlanEntry, ToolCallRecord,
 };
 use crate::routes::AppState;
 use axum::{
@@ -30,6 +30,11 @@ pub enum ServerEvent {
     ChatToolCall {
         chat_id: String,
         tool_call: ToolCallRecord,
+    },
+    #[serde(rename = "chat:plan")]
+    ChatPlan {
+        chat_id: String,
+        entries: Vec<PlanEntry>,
     },
     #[serde(rename = "chat:diff")]
     ChatDiff {

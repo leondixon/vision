@@ -5,7 +5,7 @@ use crate::llm;
 use crate::models::{
     normalize_acp_permission_mode, normalize_antigravity_permission_mode,
     normalize_claude_permission_mode, AgentConfig, AppSettings, ChatMessage, PermissionDecisionReq,
-    PermissionOption, PermissionRequestEvent, Project, ToolCallRecord,
+    PermissionOption, PermissionRequestEvent, PlanEntry, Project, ToolCallRecord,
 };
 use crate::ws::{EventHub, ServerEvent};
 use chrono::Utc;
@@ -113,6 +113,7 @@ pub enum AcpStreamEvent {
     Delta(String),
     Thought(String),
     ToolCall(ToolCallRecord),
+    Plan(Vec<PlanEntry>),
     Error(String),
 }
 
@@ -571,6 +572,21 @@ impl AcpSessionManager {
                                 }
                             }
                         }
+                        "plan" | "plan_update" => {
+                            let entries = parse_plan_entries(update);
+                            self.events.publish(ServerEvent::ChatPlan {
+                                chat_id: req.chat_id.clone(),
+                                entries: entries.clone(),
+                            });
+                            let _ = tx.send(AcpStreamEvent::Plan(entries)).await;
+                        }
+                        "plan_removed" => {
+                            self.events.publish(ServerEvent::ChatPlan {
+                                chat_id: req.chat_id.clone(),
+                                entries: Vec::new(),
+                            });
+                            let _ = tx.send(AcpStreamEvent::Plan(Vec::new())).await;
+                        }
                         "tool_call" | "tool_call_update" => {
                             let tc = parse_tool_call_record(update, kind == "tool_call");
                             let is_mutating_complete = tc.status == "completed"
@@ -578,6 +594,13 @@ impl AcpSessionManager {
                                     tc.kind.to_ascii_lowercase().as_str(),
                                     "edit" | "write" | "delete" | "execute" | "bash" | "shell" | ""
                                 );
+                            if let Some(entries) = extract_plan_entries_from_tool_call(update) {
+                                self.events.publish(ServerEvent::ChatPlan {
+                                    chat_id: req.chat_id.clone(),
+                                    entries: entries.clone(),
+                                });
+                                let _ = tx.send(AcpStreamEvent::Plan(entries)).await;
+                            }
                             self.events.publish(ServerEvent::ChatToolCall {
                                 chat_id: req.chat_id.clone(),
                                 tool_call: tc.clone(),
@@ -1329,6 +1352,105 @@ fn parse_tool_call_record(update: &Value, is_initial: bool) -> ToolCallRecord {
     }
 }
 
+fn normalize_plan_status(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "completed" | "complete" | "done" | "finished" | "ok" | "success" => {
+            "completed".to_string()
+        }
+        "in_progress" | "in-progress" | "inprogress" | "running" | "active" | "working" => {
+            "in_progress".to_string()
+        }
+        "failed" | "error" => "failed".to_string(),
+        "skipped" | "cancelled" | "canceled" => "skipped".to_string(),
+        _ => "pending".to_string(),
+    }
+}
+
+fn parse_plan_entry(item: &Value) -> Option<PlanEntry> {
+    let content = item
+        .get("content")
+        .or_else(|| item.get("title"))
+        .or_else(|| item.get("text"))
+        .or_else(|| item.get("description"))
+        .or_else(|| item.get("label"))
+        .or_else(|| item.get("activeForm"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let status = item
+        .get("status")
+        .or_else(|| item.get("state"))
+        .and_then(Value::as_str)
+        .map(normalize_plan_status)
+        .unwrap_or_else(|| "pending".to_string());
+
+    let priority = item
+        .get("priority")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    Some(PlanEntry {
+        content,
+        status,
+        priority,
+    })
+}
+
+pub(crate) fn parse_plan_entries(update: &Value) -> Vec<PlanEntry> {
+    let arr = update
+        .get("entries")
+        .or_else(|| update.pointer("/plan/entries"))
+        .or_else(|| update.get("steps"))
+        .or_else(|| update.get("items"))
+        .or_else(|| update.get("todos"))
+        .and_then(Value::as_array);
+
+    let Some(arr) = arr else {
+        return Vec::new();
+    };
+
+    arr.iter().filter_map(parse_plan_entry).collect()
+}
+
+pub(crate) fn extract_plan_entries_from_tool_call(update: &Value) -> Option<Vec<PlanEntry>> {
+    let input = update.get("rawInput").or_else(|| update.get("input"))?;
+    let arr = input
+        .get("steps")
+        .or_else(|| input.get("todos"))
+        .or_else(|| input.get("entries"))
+        .and_then(Value::as_array)?;
+
+    if arr.is_empty() {
+        return None;
+    }
+
+    // Require items to look like task entries (have a status/state alongside title/content)
+    let looks_like_plan = arr.iter().all(|item| {
+        let has_text = item
+            .get("content")
+            .or_else(|| item.get("title"))
+            .or_else(|| item.get("text"))
+            .and_then(Value::as_str)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let has_status = item
+            .get("status")
+            .or_else(|| item.get("state"))
+            .and_then(Value::as_str)
+            .is_some();
+        has_text && has_status
+    });
+    if !looks_like_plan {
+        return None;
+    }
+
+    let entries: Vec<PlanEntry> = arr.iter().filter_map(parse_plan_entry).collect();
+    (!entries.is_empty()).then_some(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1385,5 +1507,97 @@ mod tests {
             resolve_effective_permission_mode(&mk_agent("mock", "acp"), &settings),
             ("bypass".to_string(), true)
         );
+    }
+
+    #[test]
+    fn test_parse_plan_entries_acp_v1_and_v2() {
+        let v1 = json!({
+            "sessionUpdate": "plan",
+            "entries": [
+                { "content": "Inspect codebase", "priority": "HIGH", "status": "done" },
+                { "content": "Update UI", "priority": "medium", "status": "in_progress" },
+                { "content": "Run tests", "status": "pending" }
+            ]
+        });
+        let entries = parse_plan_entries(&v1);
+        assert_eq!(
+            entries,
+            vec![
+                PlanEntry {
+                    content: "Inspect codebase".into(),
+                    status: "completed".into(),
+                    priority: Some("high".into()),
+                },
+                PlanEntry {
+                    content: "Update UI".into(),
+                    status: "in_progress".into(),
+                    priority: Some("medium".into()),
+                },
+                PlanEntry {
+                    content: "Run tests".into(),
+                    status: "pending".into(),
+                    priority: None,
+                },
+            ]
+        );
+
+        let v2 = json!({
+            "sessionUpdate": "plan_update",
+            "plan": {
+                "type": "items",
+                "planId": "p1",
+                "entries": [
+                    { "content": "Refactor handler", "status": "failed" },
+                    { "content": "Skip legacy step", "status": "cancelled" }
+                ]
+            }
+        });
+        let entries_v2 = parse_plan_entries(&v2);
+        assert_eq!(entries_v2.len(), 2);
+        assert_eq!(entries_v2[0].status, "failed");
+        assert_eq!(entries_v2[1].status, "skipped");
+    }
+
+    #[test]
+    fn test_extract_plan_entries_from_tool_call() {
+        let update_steps = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-1",
+            "title": "update_steps",
+            "rawInput": {
+                "steps": [
+                    { "title": "Read backend code", "status": "done" },
+                    { "title": "Wire ACP plan", "status": "in_progress" }
+                ]
+            }
+        });
+        let parsed = extract_plan_entries_from_tool_call(&update_steps).expect("steps parsed");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].content, "Read backend code");
+        assert_eq!(parsed[0].status, "completed");
+        assert_eq!(parsed[1].status, "in_progress");
+
+        let todo_write = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-2",
+            "title": "TodoWrite",
+            "rawInput": {
+                "todos": [
+                    { "content": "Verify build", "status": "pending", "priority": "low" }
+                ]
+            }
+        });
+        let parsed_todos = extract_plan_entries_from_tool_call(&todo_write).expect("todos parsed");
+        assert_eq!(parsed_todos.len(), 1);
+        assert_eq!(parsed_todos[0].content, "Verify build");
+        assert_eq!(parsed_todos[0].priority.as_deref(), Some("low"));
+
+        let unrelated = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-3",
+            "title": "Read file",
+            "rawInput": { "path": "src/main.rs" }
+        });
+        assert!(extract_plan_entries_from_tool_call(&unrelated).is_none());
     }
 }

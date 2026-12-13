@@ -8,21 +8,19 @@
     Paperclip,
     Download,
     Brain,
-    Wrench,
     Ticket,
     Hash,
     GitBranch,
     FileText
   } from 'lucide-svelte';
   import { resolveAttachmentUrl } from '../api';
-  import { isUnifiedDiff } from '../diff';
   import {
     handleMarkdownClickEvent,
     renderMarkdown,
     stripAcpActivityMarkers
   } from '../markdown';
   import { store } from '../stores/app.svelte';
-  import GitDiffView from './GitDiffView.svelte';
+  import TaskPlanCard from './TaskPlanCard.svelte';
   import type { ChatMessage } from '../types';
 
   interface Props {
@@ -42,29 +40,13 @@
   );
   const renderedHtml = $derived(isUser ? '' : renderMarkdown(displayContent));
   const thoughts = $derived(message.thoughts ?? []);
-  const toolCalls = $derived(message.tool_calls ?? []);
+  const planEntries = $derived(message.plan ?? []);
   const contextItems = $derived(message.context_items ?? []);
 
   function formatBytes(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-
-  function formatJson(val: unknown): string {
-    if (typeof val === 'string') return val;
-    try {
-      return JSON.stringify(val, null, 2);
-    } catch {
-      return String(val);
-    }
-  }
-
-  function statusClass(status: string): string {
-    const s = status.toLowerCase();
-    if (s === 'completed' || s === 'done' || s === 'ok') return 'ok';
-    if (s === 'failed' || s === 'error' || s === 'cancelled') return 'err';
-    return 'pending';
   }
 
   async function copyContent() {
@@ -169,6 +151,10 @@
       </div>
     {/if}
 
+    {#if !isUser && planEntries.length > 0}
+      <TaskPlanCard entries={planEntries} />
+    {/if}
+
     {#if !isUser && thoughts.length > 0}
       <details class="acp-details thoughts-box">
         <summary>
@@ -181,49 +167,6 @@
           {/each}
         </div>
       </details>
-    {/if}
-
-    {#if !isUser && toolCalls.length > 0}
-      <div class="tool-calls-list" aria-label="Tool calls">
-        {#each toolCalls as tc (tc.id)}
-          <details class="acp-details tool-box">
-            <summary>
-              <Wrench size={12} />
-              <span class="tool-title">{tc.title || tc.id}</span>
-              {#if tc.kind}
-                <span class="tool-kind">{tc.kind}</span>
-              {/if}
-              {#if tc.status}
-                <span class={`tool-status ${statusClass(tc.status)}`}>{tc.status}</span>
-              {/if}
-            </summary>
-            <div class="tool-body selectable">
-              {#if tc.input !== undefined && tc.input !== null}
-                <div class="tool-section">
-                  <div class="tool-section-lbl">Input</div>
-                  <pre>{formatJson(tc.input)}</pre>
-                </div>
-              {/if}
-              {#if tc.output !== undefined && tc.output !== null}
-                <div class="tool-section">
-                  <div class="tool-section-lbl">Output</div>
-                  <pre>{formatJson(tc.output)}</pre>
-                </div>
-              {/if}
-              {#if tc.diff}
-                <div class="tool-section">
-                  <div class="tool-section-lbl">Diff</div>
-                  {#if isUnifiedDiff(tc.diff)}
-                    <GitDiffView rawDiff={tc.diff} compact maxHeight="320px" />
-                  {:else}
-                    <pre class="tool-diff">{tc.diff}</pre>
-                  {/if}
-                </div>
-              {/if}
-            </div>
-          </details>
-        {/each}
-      </div>
     {/if}
 
     {#if editing}
@@ -397,83 +340,6 @@
   .thought-line {
     margin: 0;
     white-space: pre-wrap;
-  }
-
-  .tool-calls-list {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-
-  .tool-title {
-    color: var(--text-primary);
-    font-weight: 500;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .tool-kind {
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: var(--bg-surface-hover);
-    color: var(--text-secondary);
-  }
-
-  .tool-status {
-    margin-left: auto;
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: 999px;
-  }
-
-  .tool-status.ok {
-    background: rgba(34, 197, 94, 0.14);
-    color: #22c55e;
-  }
-
-  .tool-status.err {
-    background: rgba(229, 72, 77, 0.14);
-    color: var(--danger);
-  }
-
-  .tool-status.pending {
-    background: var(--accent-soft);
-    color: var(--accent-color);
-  }
-
-  .tool-body {
-    margin-top: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .tool-section-lbl {
-    font-size: 10.5px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-muted);
-    margin-bottom: 3px;
-  }
-
-  .tool-body pre {
-    margin: 0;
-    padding: 8px;
-    border-radius: 7px;
-    background: var(--bg-chat);
-    border: 1px solid var(--border-subtle);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    overflow-x: auto;
-    max-height: 220px;
-    color: var(--text-primary);
   }
 
   .user-bubble {

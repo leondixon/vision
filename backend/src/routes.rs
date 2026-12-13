@@ -887,6 +887,7 @@ fn spawn_sse_chat_stream(
         let mut accumulated = String::new();
         let mut thoughts: Vec<String> = Vec::new();
         let mut tool_calls: Vec<ToolCallRecord> = Vec::new();
+        let mut plan: Vec<PlanEntry> = Vec::new();
         let mut stream_err: Option<String> = None;
 
         while let Some(ev) = acp_rx.recv().await {
@@ -913,6 +914,13 @@ fn spawn_sse_chat_stream(
                             .await;
                     }
                 }
+                AcpStreamEvent::Plan(entries) => {
+                    plan = entries.clone();
+                    let payload = json!({ "entries": entries }).to_string();
+                    let _ = sse_tx
+                        .send(Ok(Event::default().event("plan").data(payload)))
+                        .await;
+                }
                 AcpStreamEvent::Error(err) => {
                     stream_err = Some(err);
                 }
@@ -930,7 +938,11 @@ fn spawn_sse_chat_stream(
         }
 
         if let Some(err) = stream_err {
-            if !accumulated.trim().is_empty() || !thoughts.is_empty() || !tool_calls.is_empty() {
+            if !accumulated.trim().is_empty()
+                || !thoughts.is_empty()
+                || !tool_calls.is_empty()
+                || !plan.is_empty()
+            {
                 let _ = state.db.create_message_full(
                     &chat.id,
                     "assistant",
@@ -939,6 +951,7 @@ fn spawn_sse_chat_stream(
                     vec![],
                     thoughts,
                     tool_calls,
+                    plan,
                     vec![],
                 );
             }
@@ -955,7 +968,11 @@ fn spawn_sse_chat_stream(
         }
 
         let final_content = accumulated.trim_end().to_string();
-        if !final_content.is_empty() || !thoughts.is_empty() || !tool_calls.is_empty() {
+        if !final_content.is_empty()
+            || !thoughts.is_empty()
+            || !tool_calls.is_empty()
+            || !plan.is_empty()
+        {
             match state.db.create_message_full(
                 &chat.id,
                 "assistant",
@@ -964,6 +981,7 @@ fn spawn_sse_chat_stream(
                 vec![],
                 thoughts,
                 tool_calls,
+                plan,
                 vec![],
             ) {
                 Ok(saved) => {
@@ -1089,6 +1107,7 @@ async fn stream_chat_message(
         &req.content,
         None,
         req.attachments,
+        vec![],
         vec![],
         vec![],
         context_items.clone(),

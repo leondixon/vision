@@ -77,6 +77,7 @@ fn mock_user_message(id: &str, chat_id: &str, content: &str) -> ChatMessage {
         attachments: vec![],
         thoughts: vec![],
         tool_calls: vec![],
+        plan: vec![],
         context_items: vec![],
         created_at: chrono::Utc::now().to_rfc3339(),
     }
@@ -152,17 +153,28 @@ async fn test_acp_lifecycle_thoughts_tools_permissions_reuse_and_env_stripping()
     let mut deltas1 = String::new();
     let mut thoughts1 = Vec::new();
     let mut tools1 = Vec::new();
+    let mut plans1 = Vec::new();
     while let Some(ev) = rx1.recv().await {
         match ev {
             AcpStreamEvent::Delta(t) => deltas1.push_str(&t),
             AcpStreamEvent::Thought(t) => thoughts1.push(t),
             AcpStreamEvent::ToolCall(tc) => tools1.push(tc),
+            AcpStreamEvent::Plan(entries) => plans1.push(entries),
             AcpStreamEvent::Error(e) => panic!("unexpected stream error: {e}"),
         }
     }
     turn1_handle.await.unwrap().unwrap();
 
     assert!(!thoughts1.is_empty(), "expected agent_thought_chunk events");
+    assert!(!plans1.is_empty(), "expected ACP plan updates");
+    assert!(
+        plans1
+            .last()
+            .unwrap()
+            .iter()
+            .all(|e| e.status == "completed"),
+        "expected final mock ACP plan entries to be completed"
+    );
     assert!(
         tools1.iter().any(|t| t.status == "completed"),
         "expected completed tool calls"
@@ -706,6 +718,7 @@ async fn test_stream_chat_with_context_prefetch_and_persistence() {
     assert!(sse_text.contains("event: user_message"));
     assert!(sse_text.contains("event: thought"));
     assert!(sse_text.contains("event: tool_call"));
+    assert!(sse_text.contains("event: plan"));
     assert!(sse_text.contains("event: delta"));
     assert!(sse_text.contains("event: done"));
     assert!(
@@ -722,6 +735,8 @@ async fn test_stream_chat_with_context_prefetch_and_persistence() {
     assert_eq!(msgs[1].role, "assistant");
     assert!(!msgs[1].thoughts.is_empty());
     assert!(!msgs[1].tool_calls.is_empty());
+    assert_eq!(msgs[1].plan.len(), 2);
+    assert!(msgs[1].plan.iter().all(|e| e.status == "completed"));
     assert!(msgs[1]
         .content
         .contains("Attached context block detected and included"));

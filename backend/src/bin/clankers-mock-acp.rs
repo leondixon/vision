@@ -194,7 +194,28 @@ fn main() {
                 let prompt_text = extract_prompt_text(&params);
                 let lower = prompt_text.to_lowercase();
 
-                // 1. Emit thought chunk
+                // 1. Emit initial ACP plan (task breakdown)
+                send_update(
+                    &mut out,
+                    &sid,
+                    json!({
+                        "sessionUpdate": "plan",
+                        "entries": [
+                            {
+                                "content": "Inspect workspace context",
+                                "priority": "high",
+                                "status": "in_progress"
+                            },
+                            {
+                                "content": "Prepare response summary",
+                                "priority": "medium",
+                                "status": "pending"
+                            }
+                        ]
+                    }),
+                );
+
+                // 2. Emit thought chunk
                 send_update(
                     &mut out,
                     &sid,
@@ -234,6 +255,26 @@ fn main() {
                         "kind": "read",
                         "status": "completed",
                         "rawOutput": { "cwd": current_cwd, "ok": true }
+                    }),
+                );
+
+                send_update(
+                    &mut out,
+                    &sid,
+                    json!({
+                        "sessionUpdate": "plan",
+                        "entries": [
+                            {
+                                "content": "Inspect workspace context",
+                                "priority": "high",
+                                "status": "completed"
+                            },
+                            {
+                                "content": "Prepare response summary",
+                                "priority": "medium",
+                                "status": "in_progress"
+                            }
+                        ]
                     }),
                 );
 
@@ -440,6 +481,26 @@ fn main() {
                         thread::sleep(Duration::from_millis(12));
                     }
                 }
+
+                send_update(
+                    &mut out,
+                    &sid,
+                    json!({
+                        "sessionUpdate": "plan",
+                        "entries": [
+                            {
+                                "content": "Inspect workspace context",
+                                "priority": "high",
+                                "status": "completed"
+                            },
+                            {
+                                "content": "Prepare response summary",
+                                "priority": "medium",
+                                "status": "completed"
+                            }
+                        ]
+                    }),
+                );
 
                 if let Some(req_id) = id {
                     send_json(
