@@ -86,6 +86,7 @@ import type {
   Project,
   ProjectGitBranchesResponse,
   ServerWsEvent,
+  SkillInfo,
   ToolCallRecord,
   UpsertAgentRequest
 } from '../types';
@@ -161,6 +162,10 @@ class AppStore {
   projectBranches = $state<Record<string, ProjectGitBranchesResponse>>({});
   /** In-flight branch fetch flags keyed by project ID */
   projectBranchesLoading = $state<Record<string, boolean>>({});
+  /** Skills discovered for the active workspace and agent */
+  skills = $state<SkillInfo[]>([]);
+  skillsLoading = $state(false);
+  private skillsFetchSeq = 0;
 
   private static loadInitialEffort(): EffortLevel {
     try {
@@ -544,6 +549,13 @@ class AppStore {
         }
         break;
       }
+      case 'skills:updated': {
+        const { agent_id, skills } = event.payload;
+        if (agent_id === this.activeAgentId) {
+          this.skills = skills;
+        }
+        break;
+      }
     }
   }
 
@@ -619,6 +631,7 @@ class AppStore {
         void this.refreshIntegrations();
         void this.refreshProviderModels(false);
         void this.refreshAntigravityUsage(false);
+        void this.refreshSkills();
       } catch (e: any) {
         this.initError = e?.message || 'Failed to connect to Clankers backend';
         this.ready = true;
@@ -696,6 +709,7 @@ class AppStore {
     if (next.projectId) {
       void this.refreshProjectBranches(next.projectId);
     }
+    void this.refreshSkills();
   }
 
   syncPendingGitStateForProject(projectId: string | null) {
@@ -800,6 +814,7 @@ class AppStore {
       this.messages = [];
     }
     this.activeGitDiff = null;
+    void this.refreshSkills();
     try {
       const [msgs, shots] = await Promise.all([
         api.listMessages(chatId),
@@ -887,6 +902,7 @@ class AppStore {
     } else {
       this.persistLastChatDefaults();
     }
+    void this.refreshSkills();
   }
 
   async setModel(modelId: string) {
@@ -921,6 +937,7 @@ class AppStore {
       this.pendingProjectId = projectId;
       this.syncPendingGitStateForProject(projectId);
       this.persistLastChatDefaults();
+      void this.refreshSkills();
       return;
     }
     try {
@@ -931,8 +948,30 @@ class AppStore {
       this.pendingProjectId = updated.project_id;
       this.persistLastChatDefaults();
       void this.refreshActiveDiff();
+      void this.refreshSkills();
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to update repo');
+    }
+  }
+
+  async refreshSkills() {
+    const seq = ++this.skillsFetchSeq;
+    this.skillsLoading = true;
+    try {
+      const res = await api.listSkills({
+        chatId: this.activeChatId,
+        projectId: this.activeProjectId,
+        agentId: this.activeAgentId
+      });
+      if (seq === this.skillsFetchSeq) {
+        this.skills = res.skills;
+      }
+    } catch {
+      // ignore transient skill fetch errors
+    } finally {
+      if (seq === this.skillsFetchSeq) {
+        this.skillsLoading = false;
+      }
     }
   }
 

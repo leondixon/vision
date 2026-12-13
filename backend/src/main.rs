@@ -10,6 +10,7 @@ mod integrations;
 mod llm;
 mod models;
 mod routes;
+mod skills;
 mod ws;
 
 use crate::acp_manager::SessionTokenStore;

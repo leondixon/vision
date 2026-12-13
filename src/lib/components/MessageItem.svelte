@@ -19,6 +19,7 @@
     renderMarkdown,
     stripAcpActivityMarkers
   } from '../markdown';
+  import { tokenizeSlashSkills } from '../slashSkills';
   import { store } from '../stores/app.svelte';
   import TaskPlanCard from './TaskPlanCard.svelte';
   import type { ChatMessage } from '../types';
@@ -39,6 +40,9 @@
     isUser ? message.content : stripAcpActivityMarkers(message.content)
   );
   const renderedHtml = $derived(isUser ? '' : renderMarkdown(displayContent));
+  const userSegments = $derived(
+    isUser ? tokenizeSlashSkills(displayContent, store.skills) : []
+  );
   const thoughts = $derived(message.thoughts ?? []);
   const planEntries = $derived(message.plan ?? []);
   const contextItems = $derived(message.context_items ?? []);
@@ -197,7 +201,10 @@
       </div>
     {:else if displayContent.trim()}
       {#if isUser}
-        <div class="user-bubble selectable">{displayContent}</div>
+        <div class="user-bubble selectable">{#each userSegments as seg}{#if seg.skill}<span
+              class="skill-token"
+              title={seg.skill.description || `Skill: /${seg.skill.name}`}
+            >{seg.text}</span>{:else}{seg.text}{/if}{/each}</div>
       {:else}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -353,6 +360,19 @@
     white-space: pre-wrap;
     word-break: break-word;
     max-width: min(620px, 90%);
+  }
+
+  .skill-token {
+    display: inline;
+    padding: 3px 9px;
+    margin: 0 2px;
+    border-radius: 7px;
+    background: var(--skill-blue-bg);
+    border: 1px solid var(--skill-blue-border);
+    color: var(--skill-blue);
+    font-weight: 500;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
   }
 
   .assistant-content {

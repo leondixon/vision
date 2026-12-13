@@ -137,6 +137,19 @@ export interface SearchResults {
   messages: SearchMessageHit[];
 }
 
+export interface SkillInfo {
+  name: string;
+  description: string;
+  argument_hint?: string | null;
+  source: 'acp' | 'project' | 'user' | string;
+  path?: string | null;
+}
+
+export interface SkillsResponse {
+  skills: SkillInfo[];
+  workspace_dir: string | null;
+}
+
 export interface IntegrationCheck {
   id: string;
   name: string;
@@ -413,7 +426,11 @@ export type ServerWsEvent =
   | { type: 'permission:resolved'; payload: PermissionResolvedEvent }
   | { type: 'approval:requested'; payload: ApprovalRequestRecord }
   | { type: 'approval:resolved'; payload: ApprovalRequestRecord }
-  | { type: 'browser:screenshot'; payload: BrowserScreenshot };
+  | { type: 'browser:screenshot'; payload: BrowserScreenshot }
+  | {
+      type: 'skills:updated';
+      payload: { agent_id: string; workspace_dir: string; skills: SkillInfo[] };
+    };
 
 export interface PickedFile {
   name: string;

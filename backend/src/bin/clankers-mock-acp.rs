@@ -170,6 +170,24 @@ fn main() {
                             }
                         }),
                     );
+                    send_update(
+                        &mut out,
+                        &sid,
+                        json!({
+                            "sessionUpdate": "available_commands_update",
+                            "availableCommands": [
+                                {
+                                    "name": "plan",
+                                    "description": "Plan carefully before executing a task."
+                                },
+                                {
+                                    "name": "review",
+                                    "description": "Review changes in the current workspace.",
+                                    "input": { "hint": "[branch]" }
+                                }
+                            ]
+                        }),
+                    );
                 }
             }
             "session/set_mode" => {

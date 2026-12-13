@@ -7,6 +7,7 @@ use crate::models::{
     normalize_claude_permission_mode, AgentConfig, AppSettings, ChatMessage, PermissionDecisionReq,
     PermissionOption, PermissionRequestEvent, PlanEntry, Project, ToolCallRecord,
 };
+use crate::skills::{self, SkillInfo, SkillsResponse};
 use crate::ws::{EventHub, ServerEvent};
 use chrono::Utc;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -218,6 +219,8 @@ pub struct AcpSessionManager {
     port: u16,
     sessions: Arc<Mutex<HashMap<SessionKey, Arc<Mutex<LiveAcpSession>>>>>,
     pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    available_commands: Arc<RwLock<HashMap<(String, String), Vec<SkillInfo>>>>,
+    command_probe_locks: Arc<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>>,
 }
 
 impl AcpSessionManager {
@@ -234,7 +237,250 @@ impl AcpSessionManager {
             port,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
+            available_commands: Arc::new(RwLock::new(HashMap::new())),
+            command_probe_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn record_available_commands(&self, agent_id: &str, cwd: &str, update: &Value) -> Vec<SkillInfo> {
+        let parsed = skills::parse_available_commands(update);
+        if let Ok(mut guard) = self.available_commands.write() {
+            guard.insert((agent_id.to_string(), cwd.to_string()), parsed.clone());
+        }
+        self.events.publish(ServerEvent::SkillsUpdated {
+            agent_id: agent_id.to_string(),
+            workspace_dir: cwd.to_string(),
+            skills: parsed.clone(),
+        });
+        parsed
+    }
+
+    pub async fn get_available_commands(
+        &self,
+        agent_id: Option<&str>,
+        cwd: &Path,
+        settings: &AppSettings,
+        refresh: bool,
+    ) -> SkillsResponse {
+        let resolved_id = agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("agy");
+        let Some(agent_cfg) = self
+            .registry
+            .get(resolved_id)
+            .or_else(|| self.registry.get("agy"))
+        else {
+            return SkillsResponse {
+                skills: Vec::new(),
+                workspace_dir: Some(cwd.to_string_lossy().to_string()),
+            };
+        };
+
+        let cwd_str = cwd.to_string_lossy().to_string();
+        if agent_cfg.transport != "acp" || !agent_cfg.enabled {
+            return SkillsResponse {
+                skills: Vec::new(),
+                workspace_dir: Some(cwd_str),
+            };
+        }
+
+        let cache_key = (agent_cfg.id.clone(), cwd_str.clone());
+        if !refresh {
+            if let Ok(guard) = self.available_commands.read() {
+                if let Some(cached) = guard.get(&cache_key) {
+                    return SkillsResponse {
+                        skills: cached.clone(),
+                        workspace_dir: Some(cwd_str),
+                    };
+                }
+            }
+        }
+
+        let probe_lock = {
+            let mut locks = self.command_probe_locks.lock().await;
+            locks
+                .entry(cache_key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _probe_guard = probe_lock.lock().await;
+
+        if !refresh {
+            if let Ok(guard) = self.available_commands.read() {
+                if let Some(cached) = guard.get(&cache_key) {
+                    return SkillsResponse {
+                        skills: cached.clone(),
+                        workspace_dir: Some(cwd_str),
+                    };
+                }
+            }
+        }
+
+        let probed = match self.probe_available_commands(&agent_cfg, cwd, settings).await {
+            Ok(cmds) => {
+                if !cmds.is_empty() {
+                    if let Ok(mut guard) = self.available_commands.write() {
+                        guard.insert(cache_key, cmds.clone());
+                    }
+                }
+                cmds
+            }
+            Err(_) => Vec::new(),
+        };
+
+        SkillsResponse {
+            skills: probed,
+            workspace_dir: Some(cwd_str),
+        }
+    }
+
+    async fn probe_available_commands(
+        &self,
+        agent_cfg: &AgentConfig,
+        cwd: &Path,
+        settings: &AppSettings,
+    ) -> Result<Vec<SkillInfo>, String> {
+        let bin = AgentRegistry::resolve_command(agent_cfg, settings).ok_or_else(|| {
+            format!(
+                "Agent '{}' binary '{}' could not be found in PATH",
+                agent_cfg.name, agent_cfg.command
+            )
+        })?;
+
+        let cwd_str = cwd.to_string_lossy().to_string();
+        let mut cmd = Command::new(&bin);
+        cmd.args(&agent_cfg.args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        for var in STRIPPED_CREDENTIAL_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        for (k, v) in &agent_cfg.env {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn ACP probe for '{}': {e}", agent_cfg.id))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "ACP probe stdin unavailable".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ACP probe stdout unavailable".to_string())?;
+
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(async move {
+                let mut err_lines = BufReader::new(stderr).lines();
+                while let Ok(Some(_)) = err_lines.next_line().await {}
+            });
+        }
+
+        let mut lines = BufReader::new(stdout).lines();
+
+        async fn write_rpc_line(stdin: &mut ChildStdin, val: &Value) -> Result<(), String> {
+            let mut s = serde_json::to_string(val).map_err(|e| e.to_string())?;
+            s.push('\n');
+            stdin
+                .write_all(s.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            stdin.flush().await.map_err(|e| e.to_string())?;
+            Ok(())
+        }
+
+        write_rpc_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": false, "writeTextFile": false },
+                        "terminal": false
+                    },
+                    "clientInfo": {
+                        "name": "clankers",
+                        "version": "0.1.0"
+                    }
+                }
+            }),
+        )
+        .await?;
+
+        write_rpc_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {
+                    "cwd": cwd_str,
+                    "mcpServers": []
+                }
+            }),
+        )
+        .await?;
+
+        let mut discovered: Option<Vec<SkillInfo>> = None;
+        let mut session_new_done = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+
+        loop {
+            let wait_until = if session_new_done {
+                let post_session = tokio::time::Instant::now() + Duration::from_secs(4);
+                std::cmp::min(deadline, post_session)
+            } else {
+                deadline
+            };
+
+            let next = tokio::time::timeout_at(wait_until, lines.next_line()).await;
+            let Ok(Ok(Some(line))) = next else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+
+            if msg.get("id").and_then(Value::as_u64) == Some(2) && msg.get("method").is_none() {
+                if msg.get("error").is_some() {
+                    break;
+                }
+                session_new_done = true;
+                if discovered.is_some() {
+                    break;
+                }
+                continue;
+            }
+
+            if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+                let params = msg.get("params").unwrap_or(&Value::Null);
+                let update = params.get("update").unwrap_or(params);
+                if update.get("sessionUpdate").and_then(Value::as_str)
+                    == Some("available_commands_update")
+                {
+                    discovered = Some(skills::parse_available_commands(update));
+                    break;
+                }
+            }
+        }
+
+        let _ = child.kill().await;
+        Ok(discovered.unwrap_or_default())
     }
 
     pub async fn list_pending_permissions(&self) -> Vec<PermissionRequestEvent> {
@@ -336,6 +582,13 @@ impl AcpSessionManager {
         let agent_cfg = self
             .registry
             .get(&req.agent_id)
+            .or_else(|| {
+                if req.agent_id == "claude-cli" {
+                    self.registry.get("claude")
+                } else {
+                    None
+                }
+            })
             .or_else(|| self.registry.get("agy"))
             .ok_or_else(|| format!("Unknown agent '{}'", req.agent_id))?;
 
@@ -428,7 +681,15 @@ impl AcpSessionManager {
                         }
                     }))
                     .await;
-                let _ = Self::read_until_response(&mut session, mid, Duration::from_secs(5)).await;
+                let _ = self
+                    .read_until_response(
+                        &mut session,
+                        mid,
+                        Duration::from_secs(5),
+                        &agent_cfg.id,
+                        &cwd_str,
+                    )
+                    .await;
             }
             session.current_permission_mode = effective_mode.clone();
             session.skip_permissions = is_bypass;
@@ -449,7 +710,15 @@ impl AcpSessionManager {
                     }
                 }))
                 .await;
-            let _ = Self::read_until_response(&mut session, set_id, Duration::from_secs(5)).await;
+            let _ = self
+                .read_until_response(
+                    &mut session,
+                    set_id,
+                    Duration::from_secs(5),
+                    &agent_cfg.id,
+                    &cwd_str,
+                )
+                .await;
             session.current_model = effective_model.clone();
         }
 
@@ -570,6 +839,9 @@ impl AcpSessionManager {
                         }
                         "plan_removed" => {
                             let _ = tx.send(AcpStreamEvent::Plan(Vec::new())).await;
+                        }
+                        "available_commands_update" => {
+                            self.record_available_commands(&agent_cfg.id, &cwd_str, update);
                         }
                         "tool_call" | "tool_call_update" => {
                             let tc = parse_tool_call_record(update, kind == "tool_call");
@@ -960,9 +1232,15 @@ impl AcpSessionManager {
             }))
             .await?;
 
-        let init_resp =
-            Self::read_until_response(&mut session, init_id, Duration::from_secs(HANDSHAKE_TIMEOUT_SECS))
-                .await?;
+        let init_resp = self
+            .read_until_response(
+                &mut session,
+                init_id,
+                Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+                &agent_cfg.id,
+                &cwd_str,
+            )
+            .await?;
         if let Some(err) = init_resp.get("error") {
             let _ = session.child.kill().await;
             return Err(format!("ACP initialize error: {err}"));
@@ -982,9 +1260,15 @@ impl AcpSessionManager {
             }))
             .await?;
 
-        let new_resp =
-            Self::read_until_response(&mut session, new_id, Duration::from_secs(HANDSHAKE_TIMEOUT_SECS))
-                .await?;
+        let new_resp = self
+            .read_until_response(
+                &mut session,
+                new_id,
+                Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+                &agent_cfg.id,
+                &cwd_str,
+            )
+            .await?;
         if let Some(err) = new_resp.get("error") {
             let _ = session.child.kill().await;
             return Err(format!("ACP session/new error: {err}"));
@@ -1012,7 +1296,15 @@ impl AcpSessionManager {
                     }
                 }))
                 .await;
-            let _ = Self::read_until_response(&mut session, mid, Duration::from_secs(5)).await;
+            let _ = self
+                .read_until_response(
+                    &mut session,
+                    mid,
+                    Duration::from_secs(5),
+                    &agent_cfg.id,
+                    &cwd_str,
+                )
+                .await;
         }
 
         // 4. Best-effort `session/set_model`
@@ -1029,17 +1321,27 @@ impl AcpSessionManager {
                     }
                 }))
                 .await;
-            let _ =
-                Self::read_until_response(&mut session, model_rpc, Duration::from_secs(5)).await;
+            let _ = self
+                .read_until_response(
+                    &mut session,
+                    model_rpc,
+                    Duration::from_secs(5),
+                    &agent_cfg.id,
+                    &cwd_str,
+                )
+                .await;
         }
 
         Ok(session)
     }
 
     async fn read_until_response(
+        &self,
         session: &mut LiveAcpSession,
         target_id: u64,
         timeout: Duration,
+        agent_id: &str,
+        cwd_str: &str,
     ) -> Result<Value, String> {
         let fut = async {
             while let Ok(Some(line)) = session.stdout.next_line().await {
@@ -1048,6 +1350,15 @@ impl AcpSessionManager {
                     continue;
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if val.get("method").and_then(Value::as_str) == Some("session/update") {
+                        let params = val.get("params").unwrap_or(&Value::Null);
+                        let update = params.get("update").unwrap_or(params);
+                        if update.get("sessionUpdate").and_then(Value::as_str)
+                            == Some("available_commands_update")
+                        {
+                            self.record_available_commands(agent_id, cwd_str, update);
+                        }
+                    }
                     if val.get("id").and_then(Value::as_u64) == Some(target_id)
                         && val.get("method").is_none()
                     {

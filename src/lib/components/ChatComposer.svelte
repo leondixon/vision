@@ -12,16 +12,23 @@
     Hash,
     GitBranch,
     FileText,
-    Clock
+    Clock,
+    Sparkles
   } from 'lucide-svelte';
   import BranchPickerMenu from './BranchPickerMenu.svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
   import UsagePopover from './UsagePopover.svelte';
   import { api, resolveAttachmentUrl } from '../api';
   import { summarizeQueuedMessage, type QueuedMessage } from '../messageQueue';
+  import {
+    applySlashSkillSelection,
+    filterSlashSkills,
+    matchSlashTrigger,
+    tokenizeSlashSkills
+  } from '../slashSkills';
   import { store } from '../stores/app.svelte';
   import { clearComposerDraft, loadComposerDraft, saveComposerDraft } from '../uiState';
-  import type { Attachment } from '../types';
+  import type { Attachment, SkillInfo } from '../types';
 
   interface ComposerAttachment {
     key: string;
@@ -46,7 +53,13 @@
   let submitting = $state(false);
   let repoMenuOpen = $state(false);
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
+  let highlightBackdropEl = $state<HTMLDivElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
+  let slashMenuEl = $state<HTMLDivElement | null>(null);
+  let slashCursorPos = $state(0);
+  let slashSelectedIndex = $state(0);
+  let slashDismissedKey = $state<string | null>(null);
+  let wasSlashMenuOpen = false;
   let nextAttSeq = 0;
 
   const uploading = $derived(pendingItems.some((item) => item.uploading));
@@ -68,6 +81,18 @@
   const effectivePlaceholder = $derived(isStreaming ? 'Queue a follow-up…' : placeholder);
   const activeProject = $derived(store.activeProject);
 
+  const slashMatch = $derived(matchSlashTrigger(draft, slashCursorPos));
+  const slashMatchKey = $derived(slashMatch ? `${slashMatch.start}:${slashMatch.query}` : null);
+  const slashMenuOpen = $derived(slashMatch !== null && slashMatchKey !== slashDismissedKey);
+  const filteredSlashSkills = $derived(
+    slashMatch ? filterSlashSkills(store.skills, slashMatch.query) : []
+  );
+  const activeSlashSkill = $derived(
+    filteredSlashSkills[slashSelectedIndex] ?? filteredSlashSkills[0] ?? null
+  );
+  const draftSegments = $derived(tokenizeSlashSkills(draft, store.skills));
+  const hasUsedSkills = $derived(draftSegments.some((seg) => Boolean(seg.skill)));
+
   onDestroy(() => {
     for (const item of pendingItems) {
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
@@ -76,12 +101,46 @@
 
   $effect(() => {
     const onClosePopovers = (e: Event) => {
-      if ((e as CustomEvent).detail !== 'repo-picker' && repoMenuOpen) {
+      const detail = (e as CustomEvent).detail;
+      if (detail !== 'repo-picker' && repoMenuOpen) {
         repoMenuOpen = false;
+      }
+      if (detail !== 'slash-skills' && slashMatchKey) {
+        slashDismissedKey = slashMatchKey;
       }
     };
     window.addEventListener('clankers:close-popovers', onClosePopovers);
     return () => window.removeEventListener('clankers:close-popovers', onClosePopovers);
+  });
+
+  $effect(() => {
+    if (slashMenuOpen && !wasSlashMenuOpen) {
+      window.dispatchEvent(new CustomEvent('clankers:close-popovers', { detail: 'slash-skills' }));
+      if (store.skills.length === 0 && !store.skillsLoading) {
+        void store.refreshSkills();
+      }
+    }
+    wasSlashMenuOpen = slashMenuOpen;
+  });
+
+  $effect(() => {
+    // Reset selection when query changes and keep index in bounds
+    void slashMatch?.query;
+    slashSelectedIndex = 0;
+  });
+
+  $effect(() => {
+    if (slashSelectedIndex >= filteredSlashSkills.length && filteredSlashSkills.length > 0) {
+      slashSelectedIndex = filteredSlashSkills.length - 1;
+    }
+  });
+
+  $effect(() => {
+    if (!slashMenuOpen || !slashMenuEl) return;
+    const activeBtn = slashMenuEl.querySelector<HTMLElement>(
+      `#slash-skill-option-${slashSelectedIndex}`
+    );
+    activeBtn?.scrollIntoView({ block: 'nearest' });
   });
 
   $effect(() => {
@@ -101,15 +160,45 @@
     }
   });
 
+  function syncHighlightScroll() {
+    if (!textareaEl || !highlightBackdropEl) return;
+    highlightBackdropEl.scrollTop = textareaEl.scrollTop;
+    highlightBackdropEl.scrollLeft = textareaEl.scrollLeft;
+  }
+
   function autoResize() {
     if (!textareaEl) return;
     textareaEl.style.height = 'auto';
     textareaEl.style.height = Math.min(textareaEl.scrollHeight, 220) + 'px';
+    syncHighlightScroll();
+  }
+
+  function syncSlashCursor() {
+    if (!textareaEl) return;
+    slashCursorPos = textareaEl.selectionStart ?? draft.length;
   }
 
   function handleInput() {
+    slashDismissedKey = null;
+    syncSlashCursor();
     saveComposerDraft(store.activeChatId, draft);
     autoResize();
+  }
+
+  function selectSlashSkill(skill: SkillInfo) {
+    if (!slashMatch) return;
+    const applied = applySlashSkillSelection(draft, slashMatch, skill.name);
+    draft = applied.text;
+    slashCursorPos = applied.cursorPos;
+    slashDismissedKey = null;
+    saveComposerDraft(store.activeChatId, draft);
+    requestAnimationFrame(() => {
+      autoResize();
+      if (textareaEl) {
+        textareaEl.focus();
+        textareaEl.setSelectionRange(applied.cursorPos, applied.cursorPos);
+      }
+    });
   }
 
   function nextAttachmentKey(): string {
@@ -329,6 +418,8 @@
         clearComposerDraft(submitChatId);
         draftChatId = store.activeChatId;
         draft = '';
+        slashCursorPos = 0;
+        slashDismissedKey = null;
         pendingItems = [];
         if (textareaEl) {
           textareaEl.style.height = 'auto';
@@ -340,6 +431,34 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    if (slashMenuOpen && !e.isComposing) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        slashDismissedKey = slashMatchKey;
+        return;
+      }
+      if (filteredSlashSkills.length > 0) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          slashSelectedIndex = (slashSelectedIndex + 1) % filteredSlashSkills.length;
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          slashSelectedIndex =
+            (slashSelectedIndex - 1 + filteredSlashSkills.length) % filteredSlashSkills.length;
+          return;
+        }
+        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey)) {
+          if (activeSlashSkill) {
+            e.preventDefault();
+            selectSlashSkill(activeSlashSkill);
+            return;
+          }
+        }
+      }
+    }
+
     if (e.key !== 'Enter') return;
     const useCmdEnter = store.settings.send_with_cmd_enter;
     if (useCmdEnter) {
@@ -354,7 +473,14 @@
   }
 </script>
 
-<svelte:window onclick={() => (repoMenuOpen = false)} />
+<svelte:window
+  onclick={() => {
+    repoMenuOpen = false;
+    if (slashMatchKey) {
+      slashDismissedKey = slashMatchKey;
+    }
+  }}
+/>
 
 <div class="composer-wrap">
   {#if queuedMessages.length > 0 && store.activeChatId}
@@ -391,10 +517,19 @@
       <div class="queue-list" role="list">
         {#each queuedMessages as item (item.id)}
           {@const preview = summarizeQueuedMessage(item)}
+          {@const previewSegments = tokenizeSlashSkills(preview, store.skills)}
           {@const hasText = item.content.trim().length > 0}
           <div class="queue-item" role="listitem">
             <div class="queue-item-body">
-              <span class="queue-item-text" title={item.content || preview}>{preview}</span>
+              <span class="queue-item-text" title={item.content || preview}>
+                {#each previewSegments as seg}
+                  {#if seg.skill}
+                    <span class="skill-token">{seg.text}</span>
+                  {:else}
+                    {seg.text}
+                  {/if}
+                {/each}
+              </span>
               {#if hasText && (item.attachments.length > 0 || item.contextItems.length > 0)}
                 <span class="queue-item-meta">
                   {#if item.attachments.length > 0}
@@ -447,7 +582,7 @@
     </div>
   {/if}
 
-<div class="composer-shell">
+<div class="composer-shell" class:has-skill={hasUsedSkills}>
   {#if store.pendingContextItems.length > 0}
     <div class="ctx-strip" aria-label="Attached context items">
       {#each store.pendingContextItems as item (item.id)}
@@ -513,17 +648,120 @@
     </div>
   {/if}
 
-  <textarea
-    bind:this={textareaEl}
-    class="composer-input"
-    bind:value={draft}
-    rows={1}
-    placeholder={effectivePlaceholder}
-    aria-label="Chat message"
-    oninput={handleInput}
-    onkeydown={handleKeydown}
-    onpaste={handlePaste}
-  ></textarea>
+  {#if slashMenuOpen}
+    <div
+      bind:this={slashMenuEl}
+      id="slash-skills-listbox"
+      class="slash-menu"
+      role="listbox"
+      aria-label="Loaded skills"
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+      onmousedown={(e) => e.preventDefault()}
+      onkeydown={(e) => {
+        if (e.key === 'Escape') slashDismissedKey = slashMatchKey;
+      }}
+    >
+      <div class="slash-menu-header">
+        <span class="slash-menu-title">
+          <Sparkles size={12} aria-hidden="true" />
+          <span>Skills</span>
+        </span>
+        <span class="slash-menu-count">
+          {#if store.skillsLoading && store.skills.length === 0}
+            Loading…
+          {:else}
+            {filteredSlashSkills.length} {filteredSlashSkills.length === 1 ? 'skill' : 'skills'}
+          {/if}
+        </span>
+      </div>
+
+      {#if filteredSlashSkills.length === 0}
+        <div class="slash-menu-empty" role="status">
+          {#if store.skillsLoading && store.skills.length === 0}
+            Loading skills…
+          {:else if slashMatch?.query}
+            No matching skills for "/{slashMatch.query}"
+          {:else}
+            No skills loaded
+          {/if}
+        </div>
+      {:else}
+        <div class="slash-menu-list">
+          {#each filteredSlashSkills as skill, idx (skill.name)}
+            <button
+              type="button"
+              id={`slash-skill-option-${idx}`}
+              class="slash-item"
+              class:selected={idx === slashSelectedIndex}
+              role="option"
+              aria-selected={idx === slashSelectedIndex}
+              onmouseenter={() => (slashSelectedIndex = idx)}
+              onclick={() => selectSlashSkill(skill)}
+            >
+              <div class="slash-item-top">
+                <span class="slash-item-name">/{skill.name}</span>
+                {#if skill.argument_hint}
+                  <span class="slash-item-hint">{skill.argument_hint}</span>
+                {/if}
+                {#if skill.source === 'project'}
+                  <span class="slash-item-badge">project</span>
+                {/if}
+              </div>
+              {#if skill.description}
+                <span class="slash-item-desc">{skill.description}</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  <div class="composer-input-wrap">
+    {#if hasUsedSkills}
+      <div
+        bind:this={highlightBackdropEl}
+        class="composer-highlight-backdrop"
+        aria-hidden="true"
+      >{#each draftSegments as seg}{#if seg.skill}<mark class="composer-skill-mark">{seg.text}</mark>{:else}{seg.text}{/if}{/each}{'\u200b'}</div>
+    {/if}
+
+    <textarea
+      bind:this={textareaEl}
+      class="composer-input"
+      class:has-skill-highlight={hasUsedSkills}
+      bind:value={draft}
+      rows={1}
+      placeholder={effectivePlaceholder}
+      role="combobox"
+      aria-label="Chat message"
+      aria-autocomplete="list"
+      aria-expanded={slashMenuOpen}
+      aria-controls={slashMenuOpen ? 'slash-skills-listbox' : undefined}
+      aria-activedescendant={slashMenuOpen && activeSlashSkill
+        ? `slash-skill-option-${slashSelectedIndex}`
+        : undefined}
+      oninput={handleInput}
+      onscroll={syncHighlightScroll}
+      onclick={(e) => {
+        e.stopPropagation();
+        syncSlashCursor();
+      }}
+      onkeyup={(e) => {
+        if (
+          e.key === 'ArrowLeft' ||
+          e.key === 'ArrowRight' ||
+          e.key === 'Home' ||
+          e.key === 'End'
+        ) {
+          syncSlashCursor();
+        }
+      }}
+      onkeydown={handleKeydown}
+      onpaste={handlePaste}
+    ></textarea>
+  </div>
 
   <input
     bind:this={fileInputEl}
@@ -831,6 +1069,7 @@
   }
 
   .composer-shell {
+    position: relative;
     background: var(--bg-composer);
     border: 1px solid var(--border-medium);
     border-radius: 20px;
@@ -841,8 +1080,142 @@
     transition: border-color 0.14s ease, box-shadow 0.14s ease;
   }
 
+  .slash-menu {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 0;
+    right: 0;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-medium);
+    border-radius: 14px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
+    z-index: 230;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .slash-menu-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px 6px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .slash-menu-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .slash-menu-count {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .slash-menu-list {
+    max-height: 280px;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .slash-menu-empty {
+    padding: 14px 12px;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    text-align: center;
+  }
+
+  .slash-item {
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    text-align: left;
+    padding: 7px 10px;
+    border-radius: 9px;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    transition: background 0.1s ease;
+  }
+
+  .slash-item:hover,
+  .slash-item.selected {
+    background: var(--bg-surface-hover);
+  }
+
+  .slash-item-top {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .slash-item-name {
+    font-size: 13px;
+    font-weight: 550;
+    color: var(--skill-blue);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .slash-item-hint {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .slash-item-badge {
+    margin-left: auto;
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent-color);
+    border: 1px solid var(--accent-border);
+    flex-shrink: 0;
+  }
+
+  .slash-item-desc {
+    font-size: 12px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .composer-shell:focus-within {
     border-color: var(--accent-border);
+  }
+
+  .composer-shell.has-skill {
+    border-color: var(--skill-blue-border);
+  }
+
+  .skill-token {
+    display: inline;
+    padding: 3px 8px;
+    margin: 0 2px;
+    border-radius: 6px;
+    background: var(--skill-blue-bg);
+    border: 1px solid var(--skill-blue-border);
+    color: var(--skill-blue);
+    font-weight: 500;
   }
 
   .ctx-strip {
@@ -958,7 +1331,42 @@
     color: var(--text-primary);
   }
 
+  .composer-input-wrap {
+    position: relative;
+    width: 100%;
+  }
+
+  .composer-highlight-backdrop {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    overflow: hidden;
+    color: var(--text-primary);
+    font-family: inherit;
+    font-size: 15px;
+    line-height: 1.5;
+    padding: 4px 6px;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    overflow-wrap: break-word;
+    box-sizing: border-box;
+    border: none;
+  }
+
+  .composer-skill-mark {
+    background: var(--skill-blue-bg);
+    color: var(--skill-blue);
+    border-radius: 6px;
+    box-shadow: inset 0 0 0 1px var(--skill-blue-border);
+    padding: 3px 5px;
+    margin: 0 -5px;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+
   .composer-input {
+    position: relative;
+    display: block;
     width: 100%;
     border: none;
     outline: none;
@@ -968,13 +1376,25 @@
     font-size: 15px;
     line-height: 1.5;
     resize: none;
-    min-height: 28px;
+    min-height: 36px;
     max-height: 220px;
-    padding: 0 2px;
+    padding: 4px 6px;
+    box-sizing: border-box;
+  }
+
+  .composer-input.has-skill-highlight {
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+    caret-color: var(--text-primary);
+  }
+
+  .composer-input.has-skill-highlight::selection {
+    background: rgba(59, 130, 246, 0.32);
   }
 
   .composer-input::placeholder {
     color: var(--text-muted);
+    -webkit-text-fill-color: var(--text-muted);
   }
 
   .sr-file-input {

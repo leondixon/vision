@@ -24,6 +24,7 @@ import type {
   Project,
   ProjectGitBranchesResponse,
   SearchResults,
+  SkillsResponse,
   SlackChannelsResponse,
   SlackHistoryResponse,
   ToolCallRecord,
@@ -388,8 +389,16 @@ export const api = {
   patchSettings: (body: Partial<AppSettings>) =>
     req<AppSettings>('/api/settings', { method: 'PATCH', body: JSON.stringify(body) }),
 
-  // Search
+  // Search & Skills
   search: (q: string) => req<SearchResults>(`/api/search?q=${encodeURIComponent(q)}`),
+  listSkills: (params?: { chatId?: string | null; projectId?: string | null; agentId?: string | null }) => {
+    const qs = new URLSearchParams();
+    if (params?.chatId) qs.set('chat_id', params.chatId);
+    if (params?.projectId) qs.set('project_id', params.projectId);
+    if (params?.agentId) qs.set('agent_id', params.agentId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return req<SkillsResponse>(`/api/skills${suffix}`);
+  },
 
   // Integrations
   getIntegrationsStatus: () => req<IntegrationsStatusResponse>('/api/integrations/status'),

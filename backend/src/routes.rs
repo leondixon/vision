@@ -149,9 +149,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/projects/{id}/git/branches",
             get(get_project_git_branches),
         )
-        // Settings & Search
+        // Settings, Search & Skills
         .route("/api/settings", get(get_settings).patch(patch_settings))
         .route("/api/search", get(search))
+        .route("/api/skills", get(list_skills))
         // Provider Integrations (Antigravity & Claude Code)
         .route("/api/integrations/status", get(integrations_status))
         .route("/api/integrations/models", get(integrations_models))
@@ -2064,5 +2065,87 @@ async fn antigravity_usage(
 ) -> Response {
     let settings = state.db.get_settings().unwrap_or_default();
     let res = integrations::fetch_antigravity_usage(&settings, q.refresh).await;
+    Json(res).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ListSkillsQuery {
+    #[serde(default)]
+    chat_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    refresh: bool,
+}
+
+async fn list_skills(
+    State(state): State<AppState>,
+    Query(q): Query<ListSkillsQuery>,
+) -> Response {
+    let settings = state.db.get_settings().unwrap_or_default();
+
+    let chat = q
+        .chat_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|id| state.db.get_chat(id).ok().flatten());
+
+    let effective_project_id = q
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| chat.as_ref().and_then(|c| c.project_id.clone()));
+
+    let project = effective_project_id
+        .as_deref()
+        .and_then(|id| state.db.get_project(id).ok().flatten());
+
+    let effective_agent_id = q
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| chat.as_ref().map(|c| c.agent_id.clone()));
+
+    let workspace_dir = chat
+        .as_ref()
+        .and_then(|c| c.worktree_path.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            project
+                .as_ref()
+                .map(|p| p.path.trim())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+        })
+        .or_else(|| {
+            let configured = settings.antigravity_working_dir.trim();
+            (!configured.is_empty())
+                .then(|| PathBuf::from(configured))
+                .filter(|p| p.is_dir())
+        })
+        .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir()))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let res = state
+        .acp_manager
+        .get_available_commands(
+            effective_agent_id.as_deref(),
+            &workspace_dir,
+            &settings,
+            q.refresh,
+        )
+        .await;
+
     Json(res).into_response()
 }

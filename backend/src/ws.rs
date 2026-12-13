@@ -4,6 +4,7 @@ use crate::models::{
     ToolCallRecord,
 };
 use crate::routes::AppState;
+use crate::skills::SkillInfo;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -66,6 +67,12 @@ pub enum ServerEvent {
     ApprovalResolved(ApprovalRequestRecord),
     #[serde(rename = "browser:screenshot")]
     BrowserScreenshot(BrowserScreenshot),
+    #[serde(rename = "skills:updated")]
+    SkillsUpdated {
+        agent_id: String,
+        workspace_dir: String,
+        skills: Vec<SkillInfo>,
+    },
 }
 
 #[derive(Clone)]

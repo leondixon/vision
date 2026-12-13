@@ -1520,3 +1520,29 @@ async fn test_active_stream_survives_sse_disconnect_and_resumes_from_snapshot() 
     let _ = state.acp_manager.evict_chat_sessions(&chat.id).await;
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_acp_skills_endpoint_returns_available_commands() {
+    let _ = clankers_cli_bin();
+    let (addr, _state, server_handle) = spawn_test_server("").await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let resp = client
+        .get(format!("{base}/api/skills?agent_id=mock"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    let skills = body["skills"].as_array().expect("skills array");
+    let names: Vec<&str> = skills
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["plan", "review"]);
+    assert_eq!(skills[0]["source"], "acp");
+    assert_eq!(skills[1]["argument_hint"], "[branch]");
+
+    server_handle.abort();
+}
