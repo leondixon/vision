@@ -26,6 +26,15 @@ import {
 } from '../chatStreams';
 import { buildWorktreeHint, resolveInitialBranch } from '../gitBranches';
 import {
+  clearChatQueue,
+  dequeueChatMessage,
+  enqueueChatMessage,
+  getChatQueue,
+  removeQueuedMessage,
+  type MessageQueueMap,
+  type QueuedMessage
+} from '../messageQueue';
+import {
   buildModelFamiliesForAgent,
   findFamilyForModel,
   parseModelEffort,
@@ -126,6 +135,7 @@ class AppStore {
   // ACP Agents, streaming artifacts, permissions, approvals, context & diffs
   agents = $state<AgentStatusView[]>([]);
   activeStreams = $state<ChatStreamMap>({});
+  queuedMessagesByChat = $state<MessageQueueMap>({});
   creatingChat = $state(false);
 
   pendingPermissions = $state<PermissionRequestEvent[]>([]);
@@ -197,6 +207,7 @@ class AppStore {
   private initPromise: Promise<void> | null = null;
   private wsListenersBound = false;
   private hasConnectedWsOnce = false;
+  private nextQueueSeq = 0;
 
   get activeChat(): Chat | null {
     if (!this.activeChatId) return null;
@@ -262,6 +273,14 @@ class AppStore {
 
   get isActiveChatStreaming(): boolean {
     return this.isChatStreaming(this.activeChatId);
+  }
+
+  getQueuedMessages(chatId: string | null | undefined): QueuedMessage[] {
+    return getChatQueue(this.queuedMessagesByChat, chatId);
+  }
+
+  get activeChatQueuedMessages(): QueuedMessage[] {
+    return this.getQueuedMessages(this.activeChatId);
   }
 
   get activeStream(): ChatStreamState | null {
@@ -470,6 +489,7 @@ class AppStore {
         if (this.activeAgentId === 'agy') {
           void this.refreshAntigravityUsage(true);
         }
+        this.drainNextQueuedMessage(chat_id);
         break;
       }
       case 'chat:error': {
@@ -943,6 +963,7 @@ class AppStore {
       if (this.isChatStreaming(chatId)) {
         await this.stopGeneration(chatId);
       }
+      this.clearQueuedMessages(chatId);
       const deletedChat = this.chats.find((c) => c.id === chatId) ?? null;
       const deletedGitDiffBranch =
         this.activeChatId === chatId ? (this.activeGitDiff?.branch ?? null) : null;
@@ -981,6 +1002,7 @@ class AppStore {
       if (this.isChatStreaming(chatId)) {
         await this.stopGeneration(chatId);
       }
+      this.clearQueuedMessages(chatId);
       await api.clearMessages(chatId);
       if (this.activeChatId === chatId) {
         this.messages = [];
@@ -1025,6 +1047,91 @@ class AppStore {
     this.pendingContextItems = [];
   }
 
+  restoreContextItems(items: AttachedContextItem[]) {
+    if (items.length === 0) return;
+    const merged = [...this.pendingContextItems];
+    for (const item of items) {
+      const exists = merged.some(
+        (c) => c.id === item.id || (c.kind === item.kind && c.ref_id === item.ref_id)
+      );
+      if (!exists) {
+        merged.push(item);
+      }
+    }
+    this.pendingContextItems = merged;
+  }
+
+  removeQueuedMessage(chatId: string, messageId: string): QueuedMessage | null {
+    const res = removeQueuedMessage(this.queuedMessagesByChat, chatId, messageId);
+    this.queuedMessagesByChat = res.queues;
+    return res.removed;
+  }
+
+  clearQueuedMessages(chatId: string) {
+    this.queuedMessagesByChat = clearChatQueue(this.queuedMessagesByChat, chatId);
+  }
+
+  sendQueuedMessageNow(chatId: string, messageId?: string): boolean {
+    if (!chatId || this.isChatStreaming(chatId)) return false;
+    let target: QueuedMessage | null = null;
+    if (messageId) {
+      const res = removeQueuedMessage(this.queuedMessagesByChat, chatId, messageId);
+      this.queuedMessagesByChat = res.queues;
+      target = res.removed;
+    } else {
+      const res = dequeueChatMessage(this.queuedMessagesByChat, chatId);
+      this.queuedMessagesByChat = res.queues;
+      target = res.next;
+    }
+    if (!target) return false;
+    const chat = this.chats.find((c) => c.id === chatId);
+    this.startMessageStream(chatId, {
+      content: target.content,
+      model: chat?.model || target.model,
+      agentId: chat?.agent_id || target.agentId,
+      attachments: target.attachments,
+      contextItems: target.contextItems
+    });
+    return true;
+  }
+
+  private drainNextQueuedMessage(chatId: string) {
+    if (!chatId || this.isChatStreaming(chatId)) return;
+    if (!this.chats.some((c) => c.id === chatId)) {
+      this.clearQueuedMessages(chatId);
+      return;
+    }
+    const { next, queues } = dequeueChatMessage(this.queuedMessagesByChat, chatId);
+    if (!next) return;
+    this.queuedMessagesByChat = queues;
+    const chat = this.chats.find((c) => c.id === chatId);
+    this.startMessageStream(chatId, {
+      content: next.content,
+      model: chat?.model || next.model,
+      agentId: chat?.agent_id || next.agentId,
+      attachments: next.attachments,
+      contextItems: next.contextItems
+    });
+  }
+
+  private startMessageStream(
+    chatId: string,
+    payload: {
+      content: string;
+      model: string;
+      agentId: string;
+      attachments: Attachment[];
+      contextItems: AttachedContextItem[];
+    }
+  ) {
+    const abort = new AbortController();
+    this.streamAborts.set(chatId, abort);
+    this.sseStreamingChatIds.add(chatId);
+    this.activeStreams = startChatStream(this.activeStreams, chatId, 'sse');
+
+    void this.runMessageStream(chatId, payload, abort);
+  }
+
   async sendMessage(
     content: string,
     attachments: Attachment[] = [],
@@ -1039,11 +1146,29 @@ class AppStore {
     if (!trimmed && attachments.length === 0 && itemsToSend.length === 0) return false;
 
     let chatId = this.activeChatId;
-    if (chatId && this.isChatStreaming(chatId)) return false;
     if (!chatId && this.creatingChat) return false;
 
     const model = this.activeModel;
     const agentId = this.activeAgentId;
+
+    if (chatId && this.isChatStreaming(chatId)) {
+      this.nextQueueSeq += 1;
+      const queued: QueuedMessage = {
+        id: `q-${Date.now()}-${this.nextQueueSeq}`,
+        chatId,
+        content,
+        attachments: [...attachments],
+        contextItems: [...itemsToSend],
+        model,
+        agentId,
+        createdAt: Date.now()
+      };
+      this.queuedMessagesByChat = enqueueChatMessage(this.queuedMessagesByChat, queued);
+      if (!contextItems) {
+        this.pendingContextItems = [];
+      }
+      return true;
+    }
 
     if (!chatId) {
       const pendingProjectId = this.pendingProjectId;
@@ -1085,22 +1210,13 @@ class AppStore {
       this.pendingContextItems = [];
     }
 
-    const abort = new AbortController();
-    this.streamAborts.set(chatId, abort);
-    this.sseStreamingChatIds.add(chatId);
-    this.activeStreams = startChatStream(this.activeStreams, chatId, 'sse');
-
-    void this.runMessageStream(
-      chatId,
-      {
-        content,
-        model,
-        agentId,
-        attachments,
-        contextItems: itemsToSend
-      },
-      abort
-    );
+    this.startMessageStream(chatId, {
+      content,
+      model,
+      agentId,
+      attachments,
+      contextItems: itemsToSend
+    });
 
     return true;
   }
@@ -1116,6 +1232,7 @@ class AppStore {
     },
     abort: AbortController
   ) {
+    let streamErrored = false;
     try {
       await api.streamMessage(
         chatId,
@@ -1164,6 +1281,7 @@ class AppStore {
             }
           },
           onError: (err) => {
+            streamErrored = true;
             this.showToast(err, 5000);
           }
         },
@@ -1171,10 +1289,12 @@ class AppStore {
       );
     } catch (e: any) {
       if (e?.name !== 'AbortError') {
+        streamErrored = true;
         this.showToast(e?.message || 'Streaming failed', 5000);
       }
     } finally {
-      if (this.streamAborts.get(chatId) === abort) {
+      const isCurrentStream = this.streamAborts.get(chatId) === abort;
+      if (isCurrentStream) {
         this.streamAborts.delete(chatId);
         this.sseStreamingChatIds.delete(chatId);
         this.activeStreams = endChatStream(this.activeStreams, chatId);
@@ -1193,6 +1313,9 @@ class AppStore {
           // ignore
         }
       }
+      if (isCurrentStream && !abort.signal.aborted && !streamErrored) {
+        this.drainNextQueuedMessage(chatId);
+      }
     }
   }
 
@@ -1210,6 +1333,7 @@ class AppStore {
     this.sseStreamingChatIds.add(chatId);
     this.activeStreams = startChatStream(this.activeStreams, chatId, 'sse');
 
+    let streamErrored = false;
     try {
       await api.regenerateMessage(
         chatId,
@@ -1235,16 +1359,21 @@ class AppStore {
               }
             }
           },
-          onError: (err) => this.showToast(err, 5000)
+          onError: (err) => {
+            streamErrored = true;
+            this.showToast(err, 5000);
+          }
         },
         abort.signal
       );
     } catch (e: any) {
       if (e?.name !== 'AbortError') {
+        streamErrored = true;
         this.showToast(e?.message || 'Regeneration failed', 5000);
       }
     } finally {
-      if (this.streamAborts.get(chatId) === abort) {
+      const isCurrentStream = this.streamAborts.get(chatId) === abort;
+      if (isCurrentStream) {
         this.streamAborts.delete(chatId);
         this.sseStreamingChatIds.delete(chatId);
         this.activeStreams = endChatStream(this.activeStreams, chatId);
@@ -1254,6 +1383,9 @@ class AppStore {
       }
       if (this.activeAgentId === 'agy') {
         void this.refreshAntigravityUsage(true);
+      }
+      if (isCurrentStream && !abort.signal.aborted && !streamErrored) {
+        this.drainNextQueuedMessage(chatId);
       }
     }
   }

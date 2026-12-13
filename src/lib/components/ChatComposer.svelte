@@ -11,12 +11,14 @@
     Ticket,
     Hash,
     GitBranch,
-    FileText
+    FileText,
+    Clock
   } from 'lucide-svelte';
   import BranchPickerMenu from './BranchPickerMenu.svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
   import UsagePopover from './UsagePopover.svelte';
   import { api, resolveAttachmentUrl } from '../api';
+  import { summarizeQueuedMessage, type QueuedMessage } from '../messageQueue';
   import { store } from '../stores/app.svelte';
   import { clearComposerDraft, loadComposerDraft, saveComposerDraft } from '../uiState';
   import type { Attachment } from '../types';
@@ -56,14 +58,14 @@
   const isStreaming = $derived(store.isActiveChatStreaming);
   const isCreating = $derived(!store.activeChatId && store.creatingChat);
   const isBusy = $derived(isCreating || submitting);
-  const canSend = $derived(
-    !isStreaming &&
-      !isBusy &&
-      !uploading &&
-      (draft.trim().length > 0 ||
-        readyAttachments.length > 0 ||
-        store.pendingContextItems.length > 0)
+  const hasContent = $derived(
+    draft.trim().length > 0 ||
+      readyAttachments.length > 0 ||
+      store.pendingContextItems.length > 0
   );
+  const canSend = $derived(!isBusy && !uploading && hasContent);
+  const queuedMessages = $derived(store.activeChatQueuedMessages);
+  const effectivePlaceholder = $derived(isStreaming ? 'Queue a follow-up…' : placeholder);
   const activeProject = $derived(store.activeProject);
 
   onDestroy(() => {
@@ -285,6 +287,32 @@
     pendingItems = pendingItems.filter((item) => item.key !== key);
   }
 
+  function editQueuedMessage(item: QueuedMessage) {
+    const removed = store.removeQueuedMessage(item.chatId, item.id);
+    if (!removed) return;
+    if (removed.content) {
+      draft = draft.trim().length > 0 ? `${draft}\n\n${removed.content}` : removed.content;
+      saveComposerDraft(store.activeChatId, draft);
+    }
+    if (removed.attachments.length > 0) {
+      const restored: ComposerAttachment[] = removed.attachments.map((att) => ({
+        key: nextAttachmentKey(),
+        name: att.original_name || att.filename,
+        isImage: att.is_image,
+        uploading: false,
+        attachment: att
+      }));
+      pendingItems = [...pendingItems, ...restored];
+    }
+    if (removed.contextItems.length > 0) {
+      store.restoreContextItems(removed.contextItems);
+    }
+    requestAnimationFrame(() => {
+      autoResize();
+      textareaEl?.focus();
+    });
+  }
+
   async function submit() {
     if (!canSend || submitting) return;
     const submitChatId = store.activeChatId;
@@ -327,6 +355,97 @@
 </script>
 
 <svelte:window onclick={() => (repoMenuOpen = false)} />
+
+<div class="composer-wrap">
+  {#if queuedMessages.length > 0 && store.activeChatId}
+    {@const activeChatId = store.activeChatId}
+    <div class="queue-tray" role="region" aria-label="Queued messages" aria-live="polite">
+      <div class="queue-header">
+        <span class="queue-title">
+          <Clock size={12} aria-hidden="true" />
+          <span>Queued ({queuedMessages.length})</span>
+        </span>
+        <div class="queue-header-actions">
+          {#if !isStreaming}
+            <button
+              type="button"
+              class="queue-hdr-btn send"
+              onclick={() => store.sendQueuedMessageNow(activeChatId)}
+              aria-label="Send next queued message"
+            >
+              Send next
+            </button>
+          {/if}
+          {#if queuedMessages.length > 1}
+            <button
+              type="button"
+              class="queue-hdr-btn"
+              onclick={() => store.clearQueuedMessages(activeChatId)}
+              aria-label="Clear queued messages"
+            >
+              Clear
+            </button>
+          {/if}
+        </div>
+      </div>
+      <div class="queue-list" role="list">
+        {#each queuedMessages as item (item.id)}
+          {@const preview = summarizeQueuedMessage(item)}
+          {@const hasText = item.content.trim().length > 0}
+          <div class="queue-item" role="listitem">
+            <div class="queue-item-body">
+              <span class="queue-item-text" title={item.content || preview}>{preview}</span>
+              {#if hasText && (item.attachments.length > 0 || item.contextItems.length > 0)}
+                <span class="queue-item-meta">
+                  {#if item.attachments.length > 0}
+                    <span>
+                      {item.attachments.length === 1
+                        ? '1 file'
+                        : `${item.attachments.length} files`}
+                    </span>
+                  {/if}
+                  {#if item.contextItems.length > 0}
+                    <span>{item.contextItems.length} ctx</span>
+                  {/if}
+                </span>
+              {/if}
+            </div>
+            <div class="queue-item-actions">
+              {#if !isStreaming}
+                <button
+                  type="button"
+                  class="queue-action-btn"
+                  onclick={() => store.sendQueuedMessageNow(item.chatId, item.id)}
+                  title="Send now"
+                  aria-label={`Send queued message: ${preview}`}
+                >
+                  <ArrowUp size={12} />
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="queue-action-btn"
+                onclick={() => editQueuedMessage(item)}
+                title="Edit queued message"
+                aria-label={`Edit queued message: ${preview}`}
+              >
+                <Pencil size={12} />
+              </button>
+              <button
+                type="button"
+                class="queue-action-btn"
+                onclick={() => store.removeQueuedMessage(item.chatId, item.id)}
+                title="Remove queued message"
+                aria-label={`Remove queued message: ${preview}`}
+              >
+                <X size={12} />
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
 
 <div class="composer-shell">
   {#if store.pendingContextItems.length > 0}
@@ -399,7 +518,7 @@
     class="composer-input"
     bind:value={draft}
     rows={1}
-    {placeholder}
+    placeholder={effectivePlaceholder}
     aria-label="Chat message"
     oninput={handleInput}
     onkeydown={handleKeydown}
@@ -542,6 +661,17 @@
         >
           <Square size={11} fill="currentColor" />
         </button>
+        <button
+          type="button"
+          class="send-btn"
+          class:ready={canSend}
+          disabled={!canSend}
+          onclick={() => void submit()}
+          title="Queue message"
+          aria-label="Queue message"
+        >
+          <ArrowUp size={16} />
+        </button>
       {:else}
         <button
           type="button"
@@ -563,8 +693,143 @@
     </div>
   </div>
 </div>
+</div>
 
 <style>
+  .composer-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .queue-tray {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 14px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .queue-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 2px;
+  }
+
+  .queue-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .queue-header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .queue-hdr-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 2px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background 0.1s ease, color 0.1s ease;
+  }
+
+  .queue-hdr-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .queue-hdr-btn.send {
+    color: var(--accent-color);
+  }
+
+  .queue-hdr-btn.send:hover {
+    background: var(--accent-soft);
+  }
+
+  .queue-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 150px;
+    overflow-y: auto;
+  }
+
+  .queue-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 9px;
+    background: var(--bg-composer);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .queue-item-body {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .queue-item-text {
+    font-size: 13px;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .queue-item-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .queue-item-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .queue-action-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.1s ease, color 0.1s ease;
+  }
+
+  .queue-action-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
   .composer-shell {
     background: var(--bg-composer);
     border: 1px solid var(--border-medium);
