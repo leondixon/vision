@@ -15,6 +15,7 @@
   } from 'lucide-svelte';
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
+  import GitDiffView from './GitDiffView.svelte';
   import type {
     LinearIssue,
     SlackChannel,
@@ -56,6 +57,9 @@
   let slackLoadedVersion = $state(-1);
   let slackTokenInput = $state('');
   let savingSlackToken = $state(false);
+
+  // Diff state
+  let selectedDiffFile = $state<string | null>(null);
 
   const activeTab = $derived(store.contextDrawerTab);
 
@@ -349,14 +353,12 @@
     });
   }
 
-  function diffLineClass(line: string): string {
-    if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git')) {
-      return 'diff-hdr';
-    }
-    if (line.startsWith('@@')) return 'diff-hunk';
-    if (line.startsWith('+')) return 'diff-add';
-    if (line.startsWith('-')) return 'diff-del';
-    return '';
+  function jumpToDiffFile(path: string) {
+    // Toggle through null so clicking the same file twice still scrolls
+    selectedDiffFile = null;
+    queueMicrotask(() => {
+      selectedDiffFile = path;
+    });
   }
 </script>
 
@@ -856,24 +858,36 @@
           <p class="panel-empty">Working tree is clean — no uncommitted changes.</p>
         {:else}
           {#if store.activeGitDiff.summary}
-            <p class="diff-summary">{store.activeGitDiff.summary}</p>
+            <div class="diff-summary-bar">
+              <span class="diff-summary">{store.activeGitDiff.summary}</span>
+            </div>
           {/if}
 
-          <ul class="diff-file-list" role="list">
+          <ul class="diff-file-list" role="list" aria-label="Changed files">
             {#each store.activeGitDiff.files as file (file.path)}
-              <li class="diff-file-row">
-                <span class="diff-status">{file.status}</span>
-                <span class="diff-path selectable" title={file.path}>{file.path}</span>
-                <span class="diff-stat add">+{file.additions}</span>
-                <span class="diff-stat del">-{file.deletions}</span>
+              <li class="diff-file-item">
+                <button
+                  type="button"
+                  class="diff-file-row"
+                  onclick={() => jumpToDiffFile(file.path)}
+                  aria-label={`Jump to diff for ${file.path}`}
+                >
+                  <span class={`diff-status ${file.status === 'A' || file.status === '??' ? 'add' : file.status === 'D' ? 'del' : 'mod'}`}>
+                    {file.status}
+                  </span>
+                  <span class="diff-path" title={file.path}>{file.path}</span>
+                  <span class="diff-stat add">+{file.additions}</span>
+                  <span class="diff-stat del">−{file.deletions}</span>
+                </button>
               </li>
             {/each}
           </ul>
 
-          {#if store.activeGitDiff.raw_diff}
-            <pre class="diff-pre selectable">{#each store.activeGitDiff.raw_diff.split('\n') as line}<span class={diffLineClass(line)}>{line}</span>
-{/each}</pre>
-          {/if}
+          <GitDiffView
+            rawDiff={store.activeGitDiff.raw_diff}
+            files={store.activeGitDiff.files}
+            scrollToFilePath={selectedDiffFile}
+          />
 
           {#if store.activeGitDiff.truncated}
             <p class="detail-muted">Diff output was truncated for display.</p>
@@ -1427,6 +1441,13 @@
     gap: 4px;
   }
 
+  .diff-summary-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
   .diff-summary {
     margin: 0;
     font-size: 12px;
@@ -1442,7 +1463,13 @@
     gap: 4px;
   }
 
+  .diff-file-item {
+    margin: 0;
+    padding: 0;
+  }
+
   .diff-file-row {
+    width: 100%;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -1452,14 +1479,44 @@
     border: 1px solid var(--border-subtle);
     font-family: var(--font-mono);
     font-size: 11px;
+    text-align: left;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+
+  .diff-file-row:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+  }
+
+  .diff-file-row:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
   }
 
   .diff-status {
-    width: 18px;
+    min-width: 18px;
+    padding: 0 3px;
     text-align: center;
     border-radius: 4px;
     background: var(--bg-surface);
     color: var(--text-secondary);
+    font-weight: 600;
+    font-size: 10px;
+  }
+
+  .diff-status.add {
+    background: rgba(46, 160, 67, 0.18);
+    color: #3fb950;
+  }
+
+  .diff-status.del {
+    background: rgba(248, 81, 73, 0.18);
+    color: #f85149;
+  }
+
+  .diff-status.mod {
+    background: rgba(210, 153, 34, 0.18);
+    color: #d29922;
   }
 
   .diff-path {
@@ -1471,40 +1528,12 @@
   }
 
   .diff-stat.add {
-    color: #22c55e;
+    color: #3fb950;
+    font-weight: 600;
   }
 
   .diff-stat.del {
-    color: var(--danger);
-  }
-
-  .diff-pre {
-    margin: 0;
-    padding: 10px;
-    border-radius: 9px;
-    background: var(--bg-chat);
-    border: 1px solid var(--border-subtle);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    line-height: 1.45;
-    overflow-x: auto;
-    max-height: 54vh;
-  }
-
-  .diff-pre .diff-add {
-    color: #4ade80;
-  }
-
-  .diff-pre .diff-del {
-    color: #f87171;
-  }
-
-  .diff-pre .diff-hunk {
-    color: #818cf8;
-  }
-
-  .diff-pre .diff-hdr {
-    color: var(--text-strong);
+    color: #f85149;
     font-weight: 600;
   }
 

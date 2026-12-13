@@ -18,12 +18,14 @@
   import ApprovalCard from './ApprovalCard.svelte';
   import ChatComposer from './ChatComposer.svelte';
   import ContextDrawer from './ContextDrawer.svelte';
+  import GitDiffView from './GitDiffView.svelte';
   import MessageItem from './MessageItem.svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
   import PermissionCard from './PermissionCard.svelte';
   import ResizeHandle from './ResizeHandle.svelte';
   import TypingDots from './TypingDots.svelte';
   import { resolveAttachmentUrl } from '../api';
+  import { isUnifiedDiff } from '../diff';
   import { renderMarkdown, stripAcpActivityMarkers } from '../markdown';
   import {
     DRAWER_DEFAULT_WIDTH,
@@ -414,7 +416,11 @@
                           <pre>{formatJson(tc.output)}</pre>
                         {/if}
                         {#if tc.diff}
-                          <pre>{tc.diff}</pre>
+                          {#if isUnifiedDiff(tc.diff)}
+                            <GitDiffView rawDiff={tc.diff} compact maxHeight="280px" />
+                          {:else}
+                            <pre>{tc.diff}</pre>
+                          {/if}
                         {/if}
                       </div>
                     </details>

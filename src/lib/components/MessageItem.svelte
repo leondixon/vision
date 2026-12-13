@@ -15,12 +15,14 @@
     FileText
   } from 'lucide-svelte';
   import { resolveAttachmentUrl } from '../api';
+  import { isUnifiedDiff } from '../diff';
   import {
     handleMarkdownClickEvent,
     renderMarkdown,
     stripAcpActivityMarkers
   } from '../markdown';
   import { store } from '../stores/app.svelte';
+  import GitDiffView from './GitDiffView.svelte';
   import type { ChatMessage } from '../types';
 
   interface Props {
@@ -211,7 +213,11 @@
               {#if tc.diff}
                 <div class="tool-section">
                   <div class="tool-section-lbl">Diff</div>
-                  <pre class="tool-diff">{tc.diff}</pre>
+                  {#if isUnifiedDiff(tc.diff)}
+                    <GitDiffView rawDiff={tc.diff} compact maxHeight="320px" />
+                  {:else}
+                    <pre class="tool-diff">{tc.diff}</pre>
+                  {/if}
                 </div>
               {/if}
             </div>
