@@ -6,15 +6,11 @@
     MessageSquare,
     Pin,
     Trash2,
-    Pencil,
-    Folder,
-    ChevronDown,
-    ChevronRight
+    Pencil
   } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
   import type { Chat } from '../types';
 
-  let reposExpanded = $state(true);
   let renamingChatId = $state<string | null>(null);
   let renameDraft = $state('');
 
@@ -150,70 +146,6 @@
         </ul>
       {/if}
     </div>
-
-    <div class="sb-section">
-      <div class="sb-section-hdr">
-        <button
-          type="button"
-          class="sb-collapse-btn"
-          aria-expanded={reposExpanded}
-          onclick={() => (reposExpanded = !reposExpanded)}
-        >
-          {#if reposExpanded}
-            <ChevronDown size={12} />
-          {:else}
-            <ChevronRight size={12} />
-          {/if}
-          <span>Repos ({store.projects.length})</span>
-        </button>
-        <button
-          type="button"
-          class="sb-mini-btn"
-          title="Add repo folder"
-          aria-label="Add repo folder"
-          onclick={() => store.openCreateProject()}
-        >
-          <Plus size={13} />
-        </button>
-      </div>
-
-      {#if reposExpanded}
-        {#if store.projects.length === 0}
-          <div class="sb-empty">No repos added</div>
-        {:else}
-          <ul class="sb-list" role="list">
-            {#each store.projects as proj (proj.id)}
-              <li class="sb-item">
-                <button
-                  type="button"
-                  class="sb-chat-btn"
-                  title={proj.path || proj.name}
-                  onclick={() => store.newChat(proj.id)}
-                >
-                  <span class="sb-proj-dot" style:background={proj.color}></span>
-                  <Folder size={13} class="sb-chat-ico" />
-                  <span class="sb-chat-title">{proj.name}</span>
-                </button>
-                <div class="sb-row-actions">
-                  <button
-                    type="button"
-                    class="sb-mini-btn"
-                    title="Edit repo"
-                    aria-label={`Edit ${proj.name}`}
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      store.openEditProject(proj);
-                    }}
-                  >
-                    <Pencil size={12} />
-                  </button>
-                </div>
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      {/if}
-    </div>
   </div>
 
   <div class="sb-footer">
@@ -322,32 +254,6 @@
     text-transform: uppercase;
     letter-spacing: 0.04em;
     padding: 4px 8px 2px;
-  }
-
-  .sb-section-hdr {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 2px 4px;
-  }
-
-  .sb-collapse-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    cursor: pointer;
-    padding: 2px 4px;
-  }
-
-  .sb-collapse-btn:hover {
-    color: var(--text-secondary);
   }
 
   .sb-empty {

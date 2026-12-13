@@ -7,6 +7,7 @@
     X,
     Folder,
     Plus,
+    Pencil,
     Ticket,
     Hash,
     GitBranch,
@@ -443,20 +444,34 @@
               <span>No repo</span>
             </button>
             {#each store.projects as proj (proj.id)}
-              <button
-                type="button"
-                class="repo-item"
-                class:active={activeProject?.id === proj.id}
-                role="menuitemradio"
-                aria-checked={activeProject?.id === proj.id}
-                onclick={() => {
-                  void store.setProject(proj.id);
-                  repoMenuOpen = false;
-                }}
-              >
-                <span class="repo-dot" style:background={proj.color}></span>
-                <span class="repo-item-name">{proj.name}</span>
-              </button>
+              <div class="repo-row" class:active={activeProject?.id === proj.id}>
+                <button
+                  type="button"
+                  class="repo-item"
+                  role="menuitemradio"
+                  aria-checked={activeProject?.id === proj.id}
+                  onclick={() => {
+                    void store.setProject(proj.id);
+                    repoMenuOpen = false;
+                  }}
+                >
+                  <span class="repo-dot" style:background={proj.color}></span>
+                  <span class="repo-item-name">{proj.name}</span>
+                </button>
+                <button
+                  type="button"
+                  class="repo-edit-btn"
+                  title="Edit repo"
+                  aria-label={`Edit ${proj.name}`}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    repoMenuOpen = false;
+                    store.openEditProject(proj);
+                  }}
+                >
+                  <Pencil size={12} />
+                </button>
+              </div>
             {/each}
             <div class="repo-sep"></div>
             <button
@@ -756,6 +771,54 @@
     border: 1px solid var(--border-medium);
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
     z-index: 220;
+  }
+
+  .repo-row {
+    display: flex;
+    align-items: center;
+    border-radius: 8px;
+  }
+
+  .repo-row:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .repo-row.active {
+    background: var(--bg-selected);
+  }
+
+  .repo-row .repo-item {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .repo-row .repo-item:hover {
+    background: transparent;
+  }
+
+  .repo-edit-btn {
+    width: 24px;
+    height: 24px;
+    margin-right: 4px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .repo-row:hover .repo-edit-btn,
+  .repo-row:focus-within .repo-edit-btn {
+    display: inline-flex;
+  }
+
+  .repo-edit-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
   }
 
   .repo-item {
