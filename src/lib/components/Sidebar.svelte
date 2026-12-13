@@ -37,28 +37,25 @@
 
 <aside class="sidebar" aria-label="Sidebar">
   <div class="sb-top">
-    <div class="sb-brand">Clankers</div>
-    <div class="sb-top-actions">
-      <button
-        type="button"
-        class="sb-icon-btn"
-        onclick={() => (store.searchOpen = true)}
-        title="Search chats (Cmd+K)"
-        aria-label="Search chats"
-      >
-        <Search size={15} />
-      </button>
-      <button
-        type="button"
-        class="sb-new-btn"
-        onclick={() => store.newChat()}
-        title="New Chat (Cmd+N)"
-        aria-label="New Chat"
-      >
-        <Plus size={14} />
-        <span>New Chat</span>
-      </button>
-    </div>
+    <button
+      type="button"
+      class="sb-new-btn"
+      onclick={() => store.newChat()}
+      title="New Chat (Cmd+N)"
+      aria-label="New Chat"
+    >
+      <Plus size={14} />
+      <span>New Chat</span>
+    </button>
+    <button
+      type="button"
+      class="sb-icon-btn"
+      onclick={() => (store.searchOpen = true)}
+      title="Search chats (Cmd+K)"
+      aria-label="Search chats"
+    >
+      <Search size={15} />
+    </button>
   </div>
 
   <div class="sb-scroll">
@@ -236,7 +233,7 @@
     display: flex;
     flex-direction: column;
     background: var(--bg-sidebar);
-    padding: 12px 10px 10px;
+    padding: 4px 10px 10px;
     gap: 10px;
     user-select: none;
   }
@@ -244,22 +241,9 @@
   .sb-top {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 0 4px;
-  }
-
-  .sb-brand {
-    font-size: 14px;
-    font-weight: 700;
-    color: var(--text-strong);
-    letter-spacing: -0.02em;
-  }
-
-  .sb-top-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
+    gap: 6px;
+    padding: 0 2px;
+    -webkit-app-region: no-drag;
   }
 
   .sb-icon-btn {
@@ -281,16 +265,18 @@
   }
 
   .sb-new-btn {
+    flex: 1;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    height: 28px;
-    padding: 0 9px;
+    justify-content: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 10px;
     border-radius: 7px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 500;
     cursor: pointer;
   }

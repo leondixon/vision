@@ -4,6 +4,10 @@
   import ChatView from './lib/components/ChatView.svelte';
   import { store } from './lib/stores/app.svelte';
 
+  const isMacElectron =
+    typeof window !== 'undefined' &&
+    Boolean(window.clankers?.isElectron && window.clankers?.platform === 'darwin');
+
   onMount(() => {
     void store.init();
   });
@@ -62,13 +66,23 @@
 
 <svelte:window onkeydown={handleGlobalKeydown} />
 
-<main class="shell">
-  <Sidebar />
+<div class="app-frame">
+  <header
+    class="app-titlebar"
+    class:mac-inset={isMacElectron}
+    aria-label="Application title bar"
+  >
+    <span class="app-titlebar-brand">Clankers</span>
+  </header>
 
-  <div class="workspace-main">
-    <ChatView />
-  </div>
-</main>
+  <main class="shell">
+    <Sidebar />
+
+    <div class="workspace-main">
+      <ChatView />
+    </div>
+  </main>
+</div>
 
 {#if store.settingsOpen}
   {#await import('./lib/components/SettingsModal.svelte') then { default: SettingsModal }}
@@ -117,9 +131,41 @@
 {/if}
 
 <style>
-  .shell {
+  .app-frame {
     width: 100%;
     height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--bg-sidebar);
+  }
+
+  .app-titlebar {
+    height: 44px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    padding: 0 16px;
+    background: var(--bg-sidebar);
+    user-select: none;
+    -webkit-app-region: drag;
+  }
+
+  .app-titlebar.mac-inset {
+    padding-left: 88px;
+  }
+
+  .app-titlebar-brand {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--text-strong);
+    letter-spacing: -0.02em;
+  }
+
+  .shell {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
     display: flex;
     overflow: hidden;
     background: var(--bg-sidebar);
@@ -128,8 +174,8 @@
   .workspace-main {
     flex: 1;
     min-width: 0;
-    height: calc(100% - 12px);
-    margin: 6px 6px 6px 0;
+    height: calc(100% - 6px);
+    margin: 0 6px 6px 0;
     border-radius: 8px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-chat);
