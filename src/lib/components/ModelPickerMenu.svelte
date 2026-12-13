@@ -14,7 +14,7 @@
   let open = $state(false);
   let menuEl = $state<HTMLDivElement | null>(null);
 
-  const selectedValue = $derived((value ?? store.composerModelOverride ?? 'neon').trim() || 'neon');
+  const selectedValue = $derived((value ?? store.activeModel ?? 'neon').trim() || 'neon');
 
   interface ModelChoice {
     id: string;
@@ -24,8 +24,8 @@
   }
 
   const tierChoices: ModelChoice[] = [
-    { id: 'neon', label: 'Neon', sub: 'Coding & autonomous builds', group: 'tier' },
-    { id: 'hydrogen', label: 'Hydrogen', sub: 'Very easy & fast tasks', group: 'tier' }
+    { id: 'neon', label: 'Neon', sub: 'Coding & deep reasoning', group: 'tier' },
+    { id: 'hydrogen', label: 'Hydrogen', sub: 'Fast & lightweight', group: 'tier' }
   ];
 
   const agyChoices = $derived.by((): ModelChoice[] => {
@@ -77,7 +77,7 @@
     if (onChange) {
       onChange(id);
     } else {
-      store.setComposerModelOverride(id);
+      void store.setModel(id);
     }
     open = false;
   }
@@ -106,7 +106,7 @@
     aria-haspopup="menu"
     aria-expanded={open}
     aria-label={`Model: ${activeLabel}`}
-    title={`Model for next turn: ${activeLabel}`}
+    title={`Model: ${activeLabel}`}
     onclick={(e) => {
       e.stopPropagation();
       open = !open;
@@ -115,66 +115,61 @@
       }
     }}
   >
-    <Sparkles size={11.5} class="mpm-ico" />
+    <Sparkles size={12} class="mpm-ico" />
     <span class="mpm-label">{activeLabel}</span>
     <ChevronDown size={11} class="mpm-caret" />
   </button>
 
   {#if open}
-    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <div
       bind:this={menuEl}
       class="mpm-menu"
       role="menu"
-      aria-label="Select model for this turn"
+      aria-label="Select model"
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}
       onkeydown={handleMenuKeydown}
     >
-      <div class="mpm-group-hdr">Recommended Tiers</div>
-      {#each tierChoices as choice (choice.id)}
-        {@const checked = selectedValue.toLowerCase() === choice.id}
+      <div class="mpm-section-title">Quick Tiers</div>
+      {#each tierChoices as c (c.id)}
         <button
           type="button"
-          role="menuitemradio"
-          aria-checked={checked}
           class="mpm-item"
-          class:selected={checked}
-          onclick={() => pick(choice.id)}
+          class:active={selectedValue.toLowerCase() === c.id}
+          role="menuitemradio"
+          aria-checked={selectedValue.toLowerCase() === c.id}
+          onclick={() => pick(c.id)}
         >
           <span class="mpm-item-main">
-            <span class="mpm-item-title">{choice.label}</span>
-            <span class="mpm-item-sub">{choice.sub}</span>
+            <span class="mpm-item-label">{c.label}</span>
+            <span class="mpm-item-sub">{c.sub}</span>
           </span>
-          {#if checked}
+          {#if selectedValue.toLowerCase() === c.id}
             <Check size={13} class="mpm-check" />
           {/if}
         </button>
       {/each}
 
       {#if agyChoices.length > 0}
-        <div class="mpm-divider"></div>
-        <div class="mpm-group-hdr">
-          <Cpu size={10.5} />
-          <span>Antigravity Models</span>
+        <div class="mpm-sep"></div>
+        <div class="mpm-section-title">
+          <Sparkles size={10} /> Antigravity ACP
         </div>
-        {#each agyChoices as choice (choice.id)}
-          {@const checked = selectedValue === choice.id}
+        {#each agyChoices as c (c.id)}
           <button
             type="button"
-            role="menuitemradio"
-            aria-checked={checked}
             class="mpm-item"
-            class:selected={checked}
-            onclick={() => pick(choice.id)}
+            class:active={selectedValue === c.id}
+            role="menuitemradio"
+            aria-checked={selectedValue === c.id}
+            onclick={() => pick(c.id)}
           >
             <span class="mpm-item-main">
-              <span class="mpm-item-title">{choice.label}</span>
-              {#if choice.sub}
-                <span class="mpm-item-sub">{choice.sub}</span>
-              {/if}
+              <span class="mpm-item-label">{c.label}</span>
+              <span class="mpm-item-sub">{c.sub}</span>
             </span>
-            {#if checked}
+            {#if selectedValue === c.id}
               <Check size={13} class="mpm-check" />
             {/if}
           </button>
@@ -182,28 +177,24 @@
       {/if}
 
       {#if claudeChoices.length > 0}
-        <div class="mpm-divider"></div>
-        <div class="mpm-group-hdr">
-          <Cpu size={10.5} />
-          <span>Claude Models</span>
+        <div class="mpm-sep"></div>
+        <div class="mpm-section-title">
+          <Cpu size={10} /> Claude Code
         </div>
-        {#each claudeChoices as choice (choice.id)}
-          {@const checked = selectedValue === choice.id}
+        {#each claudeChoices as c (c.id)}
           <button
             type="button"
-            role="menuitemradio"
-            aria-checked={checked}
             class="mpm-item"
-            class:selected={checked}
-            onclick={() => pick(choice.id)}
+            class:active={selectedValue === c.id}
+            role="menuitemradio"
+            aria-checked={selectedValue === c.id}
+            onclick={() => pick(c.id)}
           >
             <span class="mpm-item-main">
-              <span class="mpm-item-title">{choice.label}</span>
-              {#if choice.sub}
-                <span class="mpm-item-sub">{choice.sub}</span>
-              {/if}
+              <span class="mpm-item-label">{c.label}</span>
+              <span class="mpm-item-sub">{c.sub}</span>
             </span>
-            {#if checked}
+            {#if selectedValue === c.id}
               <Check size={13} class="mpm-check" />
             {/if}
           </button>
@@ -217,52 +208,50 @@
   .mpm-anchor {
     position: relative;
     display: inline-flex;
-    flex-shrink: 0;
   }
 
   .mpm-trigger {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 26px;
-    padding: 0 8px;
-    border-radius: 6px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 11.5px;
+    color: var(--text-primary);
+    font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+    transition: background 0.12s ease, border-color 0.12s ease;
+    max-width: 210px;
   }
 
   .mpm-trigger.compact {
-    height: 24px;
-    padding: 0 7px;
-    font-size: 11px;
+    height: 25px;
+    padding: 0 8px;
+    font-size: 11.5px;
   }
 
   .mpm-trigger:hover,
   .mpm-trigger.open {
     background: var(--bg-surface-hover);
     border-color: var(--border-medium);
-    color: var(--text-strong);
-  }
-
-  .mpm-trigger :global(.mpm-ico) {
-    color: var(--accent-color, #5e6ad2);
-    flex-shrink: 0;
   }
 
   .mpm-label {
-    max-width: 130px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
+  .mpm-trigger :global(.mpm-ico) {
+    color: var(--accent-color);
+    flex-shrink: 0;
+  }
+
   .mpm-trigger :global(.mpm-caret) {
-    opacity: 0.65;
+    color: var(--text-muted);
     flex-shrink: 0;
   }
 
@@ -270,34 +259,35 @@
     position: absolute;
     bottom: calc(100% + 6px);
     left: 0;
-    width: 264px;
-    max-height: 320px;
+    min-width: 250px;
+    max-width: 310px;
+    max-height: 360px;
     overflow-y: auto;
-    padding: 5px;
-    border-radius: 9px;
-    background: var(--bg-elevated, var(--bg-surface));
+    padding: 6px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
     border: 1px solid var(--border-medium);
-    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.45);
-    z-index: 420;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    z-index: 200;
     outline: none;
   }
 
-  .mpm-group-hdr {
+  .mpm-section-title {
     display: flex;
     align-items: center;
     gap: 5px;
-    padding: 5px 8px 3px;
-    font-size: 10px;
+    padding: 4px 8px 3px;
+    font-size: 10.5px;
     font-weight: 600;
+    letter-spacing: 0.04em;
     text-transform: uppercase;
-    letter-spacing: 0.05em;
     color: var(--text-muted);
   }
 
-  .mpm-divider {
+  .mpm-sep {
     height: 1px;
     background: var(--border-subtle);
-    margin: 4px 4px;
+    margin: 5px 4px;
   }
 
   .mpm-item {
@@ -307,44 +297,48 @@
     justify-content: space-between;
     gap: 8px;
     padding: 6px 8px;
-    border-radius: 6px;
-    border: none;
+    border-radius: 7px;
     background: transparent;
+    border: none;
     color: var(--text-primary);
     text-align: left;
     cursor: pointer;
+    transition: background 0.1s ease;
   }
 
-  .mpm-item:hover,
-  .mpm-item.selected {
+  .mpm-item:hover {
     background: var(--bg-surface-hover);
+  }
+
+  .mpm-item.active {
+    background: var(--accent-soft);
   }
 
   .mpm-item-main {
     display: flex;
     flex-direction: column;
     min-width: 0;
+    gap: 1px;
   }
 
-  .mpm-item-title {
-    font-size: 12px;
-    font-weight: 550;
-    color: var(--text-strong);
+  .mpm-item-label {
+    font-size: 12.5px;
+    font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .mpm-item-sub {
-    font-size: 10.5px;
-    color: var(--text-muted);
+    font-size: 11px;
+    color: var(--text-secondary);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .mpm-item :global(.mpm-check) {
-    color: var(--accent-color, #5e6ad2);
+    color: var(--accent-color);
     flex-shrink: 0;
   }
 </style>

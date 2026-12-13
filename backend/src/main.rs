@@ -1,26 +1,11 @@
-mod artifacts;
-mod bot_code;
-mod computer;
 mod db;
-mod feedback;
-mod guide_store;
 mod integrations;
-mod linear;
 mod llm;
-mod lsp;
-mod macos;
 mod models;
-mod orchestrator;
-mod pr_guide;
 mod routes;
-mod runs;
-mod scheduler;
-mod teach;
-mod worktrees;
 
 use crate::db::Database;
 use crate::routes::{build_router, AppState};
-use crate::runs::RunManager;
 use axum::{
     extract::Request,
     http::{header, HeaderValue, Method, StatusCode},
@@ -56,7 +41,10 @@ pub(crate) fn check_auth_token(
     }
     let expected_bytes = expected.as_bytes();
     if let Some(h) = auth_header {
-        if let Some(bearer) = h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")) {
+        if let Some(bearer) = h
+            .strip_prefix("Bearer ")
+            .or_else(|| h.strip_prefix("bearer "))
+        {
             if constant_time_eq(bearer.trim().as_bytes(), expected_bytes) {
                 return true;
             }
@@ -86,11 +74,7 @@ async fn auth_middleware(
         return next.run(req).await;
     }
     let path = req.uri().path();
-    if path == "/api/health"
-        || path == "/api/webhooks/linear"
-        || path.starts_with("/api/webhooks/bot/")
-        || !path.starts_with("/api/")
-    {
+    if path == "/api/health" || !path.starts_with("/api/") {
         return next.run(req).await;
     }
 
@@ -103,7 +87,11 @@ async fn auth_middleware(
     if check_auth_token(&expected_token, auth_header, query) {
         next.run(req).await
     } else {
-        (StatusCode::UNAUTHORIZED, Json(json!({ "error": "Unauthorized" }))).into_response()
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized" })),
+        )
+            .into_response()
     }
 }
 
@@ -132,7 +120,7 @@ fn build_cors_layer(port: u16) -> CorsLayer {
         ])
 }
 
-async fn shutdown_signal(runs: RunManager) {
+async fn shutdown_signal() {
     #[cfg(unix)]
     let terminate = async {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
@@ -151,8 +139,6 @@ async fn shutdown_signal(runs: RunManager) {
         _ = tokio::signal::ctrl_c() => {}
         _ = terminate => {}
     }
-    println!("[runs] Shutting down cleanly; preserving active runs for restart...");
-    runs.shutdown_for_restart().await;
 }
 
 #[tokio::main]
@@ -179,32 +165,22 @@ async fn main() {
     );
 
     let db = Database::open(&data_dir).expect("Failed to initialize SQLite database");
-    scheduler::spawn_scheduler(db.clone());
-    let runs = RunManager::new(db.clone());
-    routes::spawn_linear_awaiting_poller(db.clone(), runs.clone());
     integrations::spawn_acp_prewarm(db.get_settings().unwrap_or_default());
-    let resumed = runs.resume_interrupted_runs().await;
-    if resumed > 0 {
-        println!("[runs] Resumed {resumed} interrupted agent run(s)");
-    }
 
     let cors = build_cors_layer(port);
 
-    let app = build_router(AppState {
-        db,
-        runs: runs.clone(),
-    })
-    .layer(middleware::from_fn_with_state(auth_token, auth_middleware))
-    .layer(cors);
+    let app = build_router(AppState::new(db))
+        .layer(middleware::from_fn_with_state(auth_token, auth_middleware))
+        .layer(cors);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    println!("clankers-backend listening on http://{}", addr);
+    println!("clankers-backend listening on http://{addr}");
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("Failed to bind TCP listener");
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(runs))
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("Server error");
 }
@@ -220,7 +196,11 @@ mod auth_tests {
         assert!(!check_auth_token("secret123", Some("Bearer wrong"), None));
         assert!(check_auth_token("secret123", Some("Bearer secret123"), None));
         assert!(check_auth_token("secret123", Some("bearer secret123"), None));
-        assert!(check_auth_token("secret123", None, Some("foo=1&token=secret123&bar=2")));
+        assert!(check_auth_token(
+            "secret123",
+            None,
+            Some("foo=1&token=secret123&bar=2")
+        ));
         assert!(!check_auth_token("secret123", None, Some("token=wrong")));
     }
 }

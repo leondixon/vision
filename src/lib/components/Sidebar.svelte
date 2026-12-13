@@ -1,3996 +1,504 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
   import {
-    Search,
     Plus,
-    LayoutGrid,
-    Pin,
-    FolderPlus,
-    Bell,
-    AppWindow,
-    Pencil,
-    Copy,
-    CopyPlus,
-    EyeOff,
-    Trash2,
-    Gauge,
-    Users,
+    Search,
     Settings,
-    SlidersHorizontal,
-    Keyboard,
-    MoreHorizontal,
-    Archive,
-    ArchiveRestore,
-    Hash,
-    CheckCircle2,
-    CircleDot,
-    RotateCcw,
-    GitBranch,
+    MessageSquare,
+    Pin,
+    Trash2,
+    Pencil,
     Folder,
-    Sparkles,
-    Zap,
-    ChevronLeft,
-    ChevronRight,
     ChevronDown,
-    Layers,
-    Bot as BotIcon,
-    AlertTriangle,
-    Circle,
-    ArrowRight,
-    Cloud,
-    Laptop,
-    Inbox,
-    ListChecks,
-    FolderGit2,
-    RefreshCw,
-    Kanban,
-    SquarePen,
-    CircleDashed
+    ChevronRight
   } from 'lucide-svelte';
-  import BotAvatar from './BotAvatar.svelte';
-  import TypingDots from './TypingDots.svelte';
-  import { navHistory } from '../navigation.svelte';
-  import { stripAcpActivityMarkers } from '../markdown';
   import { store } from '../stores/app.svelte';
-  import {
-    findQuotaBucket,
-    formatQuotaPct,
-    formatResetCountdown,
-    quotaFillColor,
-    shortQuotaGroupName
-  } from '../usage';
-  import type { Bot, Project, Thread } from '../types';
+  import type { Chat } from '../types';
 
-  let {
-    onNavBack,
-    onNavForward
-  }: {
-    onNavBack?: () => void;
-    onNavForward?: () => void;
-  } = $props();
+  let reposExpanded = $state(true);
+  let renamingChatId = $state<string | null>(null);
+  let renameDraft = $state('');
 
-  let hoveredAgentId = $state<string | null>(null);
-  let hoverPos = $state<{ top: number; left: number }>({ top: 160, left: 244 });
-  let hoverLeaveTimer: ReturnType<typeof setTimeout> | null = null;
-  let localWorkspaceOpen = $state(false);
+  const projectById = $derived(new Map(store.projects.map((p) => [p.id, p])));
 
-  const runningSwarmThreads = $derived.by(() =>
-    store.threads
-      .filter(
-        (t) =>
-          !t.parent_thread_id &&
-          t.status !== 'archived' &&
-          (store.isThreadStreaming(t.id) || store.getThreadWorkingBots(t.id).length > 0)
-      )
-      .slice(0, 10)
-  );
-
-  function openAgentHover(botId: string, el: HTMLElement | null) {
-    if (hoverLeaveTimer) {
-      clearTimeout(hoverLeaveTimer);
-      hoverLeaveTimer = null;
-    }
-    hoveredAgentId = botId;
-    if (el) {
-      const rect = el.getBoundingClientRect();
-      const maxTop = typeof window !== 'undefined' ? window.innerHeight - 280 : 520;
-      const maxLeft = typeof window !== 'undefined' ? window.innerWidth - 312 : 800;
-      hoverPos = {
-        top: Math.max(58, Math.min(rect.top - 12, maxTop)),
-        left: Math.min(rect.right + 10, maxLeft)
-      };
-    }
-  }
-
-  function scheduleCloseHover() {
-    if (hoverLeaveTimer) clearTimeout(hoverLeaveTimer);
-    hoverLeaveTimer = setTimeout(() => {
-      hoveredAgentId = null;
-      hoverLeaveTimer = null;
-    }, 150);
-  }
-
-  function cancelCloseHover() {
-    if (hoverLeaveTimer) {
-      clearTimeout(hoverLeaveTimer);
-      hoverLeaveTimer = null;
-    }
-  }
-
-  onDestroy(() => {
-    if (hoverLeaveTimer) clearTimeout(hoverLeaveTimer);
-  });
-
-  let plusMenuOpen = $state(false);
-  let userMenuOpen = $state(false);
-  let botContextMenu = $state<{ bot: Bot; x: number; y: number } | null>(null);
-  let threadContextMenu = $state<{ thread: Thread; x: number; y: number } | null>(null);
-  let projectContextMenu = $state<{ project: Project; x: number; y: number } | null>(null);
-
-  let renamingBotId = $state<string | null>(null);
-  let renameBotValue = $state('');
-
-  let renamingThreadId = $state<string | null>(null);
-  let renameThreadValue = $state('');
-
-  let sectionPopover = $state<{ bot: Bot; x: number; y: number } | null>(null);
-  let sectionDraft = $state('');
-  let confirmDeleteProjectId = $state<string | null>(null);
-
-  function focusOnMount(node: HTMLElement) {
-    node.focus();
-  }
-
-  let showArchivedThreads = $state(false);
-  let startingQuickTask = $state(false);
-
-  async function runQuickTask() {
-    if (startingQuickTask) return;
-    closeMenus();
-    startingQuickTask = true;
-    try {
-      await store.startQuickTeamTask();
-    } catch (e: any) {
-      store.showToast(e?.message || 'Failed to start quick task');
-    } finally {
-      startingQuickTask = false;
-    }
-  }
-
-  const specialistBuckets = $derived.by(() => {
-    const pinned: Bot[] = [];
-    const unsectioned: Bot[] = [];
-    const groups = new Map<string, Bot[]>();
-    for (const bot of store.bots) {
-      if (bot.pinned) {
-        pinned.push(bot);
-        continue;
-      }
-      const sec = bot.section?.trim();
-      if (!sec) {
-        unsectioned.push(bot);
-      } else {
-        const existing = groups.get(sec);
-        if (existing) existing.push(bot);
-        else groups.set(sec, [bot]);
-      }
-    }
-    return {
-      pinned,
-      unsectioned,
-      sectioned: Array.from(groups.entries()).map(([name, bots]) => ({ name, bots }))
-    };
-  });
-  const pinnedSpecialists = $derived(specialistBuckets.pinned);
-  const unsectionedSpecialists = $derived(specialistBuckets.unsectioned);
-  const sectionedSpecialists = $derived(specialistBuckets.sectioned);
-
-  const threadBuckets = $derived.by(() => {
-    const active: Thread[] = [];
-    const archived: Thread[] = [];
-    for (const t of store.threads) {
-      if (t.parent_thread_id) continue;
-      if (t.status === 'archived') archived.push(t);
-      else active.push(t);
-    }
-    return { active, archived };
-  });
-  const activeThreads = $derived(threadBuckets.active);
-  const archivedThreads = $derived(threadBuckets.archived);
-  const visibleThreads = $derived(showArchivedThreads ? archivedThreads : activeThreads);
-  const antigravityGroups = $derived(store.antigravityUsage?.groups ?? []);
-
-  const cloudProvider = $derived(store.settings.cloud_computer_provider || 'none');
-  const cloudStatus = $derived(store.cloudComputerStatus);
-  const cloudLabel = $derived(cloudProvider === 'gcp_vm' ? 'GCP VM' : 'Home Mac');
-  const cloudState = $derived(cloudStatus?.state || 'asleep');
-  const cloudStateLabel = $derived(
-    cloudState === 'awake'
-      ? 'Awake'
-      : cloudState === 'unreachable'
-        ? 'Offline'
-        : cloudState === 'unconfigured'
-          ? 'Setup'
-          : 'Asleep'
-  );
-  const cloudMonthHours = $derived(cloudStatus?.usage?.month_hours ?? 0);
-  const cloudEstimatedCost = $derived(cloudStatus?.usage?.estimated_cost_usd ?? 0);
-  const cloudBudget = $derived(
-    cloudStatus?.usage?.budget_usd ?? store.settings.cloud_monthly_budget_usd ?? 40
-  );
-  const cloudBudgetPct = $derived(
-    cloudBudget > 0 ? Math.min(100, Math.max(0, (cloudEstimatedCost / cloudBudget) * 100)) : 0
-  );
-  const cloudBarColor = $derived(
-    cloudProvider === 'remote_host'
-      ? cloudState === 'awake'
-        ? '#3be08d'
-        : 'rgba(255,255,255,0.22)'
-      : cloudBudgetPct >= 85
-        ? '#f04d58'
-        : cloudBudgetPct >= 60
-          ? '#fbbf24'
-          : '#3be08d'
-  );
-
-  function openCloudComputerSettings() {
-    closeMenus();
-    store.settingsTab = 'computer';
-    store.settingsOpen = true;
-  }
-
-  function clampMenuPos(rawX: number, rawY: number, menuW = 230, menuH = 340) {
-    const maxW = typeof window !== 'undefined' ? window.innerWidth : 1200;
-    const maxH = typeof window !== 'undefined' ? window.innerHeight : 800;
-    return {
-      x: Math.max(8, Math.min(rawX, maxW - menuW)),
-      y: Math.max(8, Math.min(rawY, maxH - menuH))
-    };
-  }
-
-  function openBotContextAt(rawX: number, rawY: number, bot: Bot) {
-    closeMenus();
-    const { x, y } = clampMenuPos(rawX, rawY, 230, 390);
-    botContextMenu = { bot, x, y };
-  }
-
-  function openBotContext(e: MouseEvent, bot: Bot) {
-    e.preventDefault();
-    openBotContextAt(e.clientX, e.clientY, bot);
-  }
-
-  function openBotContextFromButton(e: MouseEvent, bot: Bot) {
+  function startRename(chat: Chat, e: MouseEvent) {
     e.stopPropagation();
-    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    openBotContextAt(rect.right - 214, rect.bottom + 4, bot);
+    renamingChatId = chat.id;
+    renameDraft = chat.title;
   }
 
-  function openThreadContext(e: MouseEvent, thread: Thread) {
-    e.preventDefault();
-    closeMenus();
-    const { x, y } = clampMenuPos(e.clientX, e.clientY, 230, 320);
-    threadContextMenu = { thread, x, y };
-  }
-
-  function openProjectContext(e: MouseEvent, project: Project) {
-    e.preventDefault();
-    closeMenus();
-    const { x, y } = clampMenuPos(e.clientX, e.clientY, 224, 190);
-    projectContextMenu = { project, x, y };
-  }
-
-  function closeMenus() {
-    plusMenuOpen = false;
-    userMenuOpen = false;
-    botContextMenu = null;
-    threadContextMenu = null;
-    projectContextMenu = null;
-    sectionPopover = null;
-    confirmDeleteProjectId = null;
-  }
-
-  function hasOpenMenu(): boolean {
-    return Boolean(
-      plusMenuOpen ||
-        userMenuOpen ||
-        botContextMenu ||
-        threadContextMenu ||
-        projectContextMenu ||
-        sectionPopover
-    );
-  }
-
-  function handleWindowKeydownCapture(e: KeyboardEvent) {
-    if (e.key === 'Escape' && hasOpenMenu()) {
-      e.preventDefault();
-      e.stopPropagation();
-      closeMenus();
+  async function commitRename(chatId: string) {
+    const val = renameDraft.trim();
+    renamingChatId = null;
+    if (val) {
+      await store.renameChat(chatId, val);
     }
-  }
-
-  function shortenPath(rawPath: string): string {
-    const clean = (rawPath || '').trim();
-    if (!clean) return '';
-    return clean.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~');
-  }
-
-  function getPathBasename(rawPath: string): string {
-    const clean = (rawPath || '').trim().replace(/[\\/]+$/, '');
-    if (!clean) {
-      return (rawPath || '').trim() ? '/' : '';
-    }
-    const parts = clean.split(/[\\/]/).filter(Boolean);
-    return parts[parts.length - 1] ?? clean;
-  }
-
-  function getThreadProjectLabel(
-    thread: Thread
-  ): { label: string; title: string; extraCount: number } | null {
-    const projects = thread.projects ?? [];
-    if (projects.length > 0) {
-      const primary = projects[0];
-      const label = primary.name?.trim() || getPathBasename(primary.path);
-      if (!label) return null;
-      const extraCount = projects.length - 1;
-      const title = projects
-        .map((p) => {
-          const pName = p.name?.trim() || getPathBasename(p.path);
-          const pPath = (p.path || '').trim();
-          return pPath ? `${pName}: ${pPath}` : pName;
-        })
-        .join('\n');
-      return { label, title, extraCount };
-    }
-
-    const workingDir = thread.acp_working_dir?.trim();
-    if (workingDir) {
-      const basename = getPathBasename(workingDir);
-      if (!basename) return null;
-      return {
-        label: basename,
-        title: workingDir,
-        extraCount: 0
-      };
-    }
-
-    return null;
-  }
-
-  function startRenameBot(bot: Bot) {
-    botContextMenu = null;
-    renamingBotId = bot.id;
-    renameBotValue = bot.name;
-  }
-
-  async function commitRenameBot(bot: Bot) {
-    const trimmed = renameBotValue.trim();
-    renamingBotId = null;
-    if (trimmed && trimmed !== bot.name) {
-      await store.updateBot(bot.id, { name: trimmed });
-    }
-  }
-
-  function startRenameThread(thread: Thread) {
-    threadContextMenu = null;
-    renamingThreadId = thread.id;
-    renameThreadValue = thread.title;
-  }
-
-  async function commitRenameThread(thread: Thread) {
-    const trimmed = renameThreadValue.trim();
-    renamingThreadId = null;
-    if (trimmed && trimmed !== thread.title) {
-      await store.updateThread(thread.id, { title: trimmed });
-    }
-  }
-
-  function openSectionPopover(bot: Bot) {
-    const rawX = botContextMenu ? botContextMenu.x : 24;
-    const rawY = botContextMenu ? botContextMenu.y : 120;
-    botContextMenu = null;
-    const { x, y } = clampMenuPos(rawX, rawY, 260, 170);
-    sectionDraft = bot.section || '';
-    sectionPopover = { bot, x, y };
-  }
-
-  async function saveSection(bot: Bot, value: string) {
-    sectionPopover = null;
-    await store.updateBot(bot.id, { section: value.trim() || null });
-  }
-
-  function openManageBots() {
-    closeMenus();
-    store.settingsTab = 'bots';
-    store.settingsOpen = true;
-  }
-
-  async function openBotSettings(bot: Bot) {
-    botContextMenu = null;
-    if (store.activeView !== 'bot' || store.activeBot?.id !== bot.id) {
-      await store.selectBot(bot.id);
-    }
-    store.botSettingsTab = 'general';
-    store.botSettingsOpen = true;
   }
 </script>
 
-<svelte:window onclick={closeMenus} onkeydowncapture={handleWindowKeydownCapture} />
-
-<aside class="sidebar">
-  <!-- Top macOS traffic-light safe drag strip -->
-  <div class="sidebar-header">
-    <div class="history-nav" role="group" aria-label="Navigation history">
+<aside class="sidebar" aria-label="Sidebar">
+  <div class="sb-top">
+    <div class="sb-brand">Clankers</div>
+    <div class="sb-top-actions">
       <button
         type="button"
-        class="hist-btn"
-        title="Back (Mouse Back / ⌘[)"
-        aria-label="Go back"
-        disabled={!navHistory.canGoBack}
-        onclick={() => onNavBack?.()}
+        class="sb-icon-btn"
+        onclick={() => (store.searchOpen = true)}
+        title="Search chats (Cmd+K)"
+        aria-label="Search chats"
       >
-        <ChevronLeft size={13} strokeWidth={2} />
+        <Search size={15} />
       </button>
       <button
         type="button"
-        class="hist-btn"
-        title="Forward (Mouse Forward / ⌘])"
-        aria-label="Go forward"
-        disabled={!navHistory.canGoForward}
-        onclick={() => onNavForward?.()}
-      >
-        <ChevronRight size={13} strokeWidth={2} />
-      </button>
-    </div>
-  </div>
-
-  <!-- Linear Workspace Switcher & Compact Action Row -->
-  <div class="linear-ws-row">
-    <div class="plus-wrap ws-left-wrap">
-      <button
-        type="button"
-        class="ws-switcher-btn"
-        title="Workspace menu & Quick actions"
-        aria-label="Workspace menu"
-        aria-haspopup="menu"
-        aria-expanded={plusMenuOpen}
-        onclick={(e) => {
-          e.stopPropagation();
-          const next = !plusMenuOpen;
-          closeMenus();
-          plusMenuOpen = next;
-        }}
-      >
-        <span class="ws-org-badge" aria-hidden="true">
-          {(store.linearWorkspace?.organization?.name || 'Clankers').slice(0, 1).toUpperCase()}
-        </span>
-        <span class="ws-org-name">
-          {store.linearWorkspace?.organization?.name || 'Clankers'}
-        </span>
-        <ChevronDown size={12} class="ws-org-chev" />
-      </button>
-
-      {#if plusMenuOpen}
-        <div
-          class="dropdown-menu plus-dropdown"
-          role="menu"
-          tabindex="-1"
-          onclick={(e) => e.stopPropagation()}
-          onkeydown={(e) => e.key === 'Escape' && closeMenus()}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            class="menu-item"
-            onclick={() => {
-              plusMenuOpen = false;
-              store.openCreateThread();
-            }}
-          >
-            <SquarePen size={14} />
-            <span>New Chat (C)</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="menu-item"
-            disabled={startingQuickTask}
-            onclick={() => {
-              plusMenuOpen = false;
-              runQuickTask();
-            }}
-          >
-            <Zap size={14} />
-            <span>{startingQuickTask ? 'Starting Quick Task…' : 'Quick Task (All Agents)'}</span>
-          </button>
-          <div class="menu-divider"></div>
-          <button
-            type="button"
-            role="menuitem"
-            class="menu-item"
-            onclick={() => {
-              plusMenuOpen = false;
-              store.openCreateProject();
-            }}
-          >
-            <Folder size={14} />
-            <span>New Project</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="menu-item"
-            onclick={() => {
-              plusMenuOpen = false;
-              store.createBotOpen = true;
-            }}
-          >
-            <Plus size={14} />
-            <span>Create a Bot</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="menu-item"
-            onclick={openManageBots}
-          >
-            <SlidersHorizontal size={14} />
-            <span>Manage Bots</span>
-          </button>
-          <div class="menu-divider"></div>
-          <button
-            type="button"
-            role="menuitem"
-            class="menu-item"
-            onclick={() => {
-              plusMenuOpen = false;
-              store.settingsTab = 'general';
-              store.settingsOpen = true;
-            }}
-          >
-            <Settings size={14} />
-            <span>Preferences</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            class="menu-item"
-            onclick={() => {
-              plusMenuOpen = false;
-              store.connectAppsOpen = true;
-            }}
-          >
-            <LayoutGrid size={14} />
-            <span>Connect Apps &amp; Integrations</span>
-          </button>
-        </div>
-      {/if}
-    </div>
-
-    <div class="ws-right-actions">
-      <button
-        type="button"
-        class="ws-icon-btn"
-        title="Search (⌘K)"
-        aria-label="Search"
-        onclick={(e) => {
-          e.stopPropagation();
-          closeMenus();
-          store.searchOpen = true;
-        }}
-      >
-        <Search size={14} strokeWidth={1.85} />
-      </button>
-
-      <button
-        type="button"
-        class="ws-icon-btn compose"
-        title="New Chat (C)"
+        class="sb-new-btn"
+        onclick={() => store.newChat()}
+        title="New Chat (Cmd+N)"
         aria-label="New Chat"
-        onclick={(e) => {
-          e.stopPropagation();
-          closeMenus();
-          store.openCreateThread();
-        }}
       >
-        <SquarePen size={14} strokeWidth={1.85} />
+        <Plus size={14} />
+        <span>New Chat</span>
       </button>
     </div>
   </div>
 
-  <!-- Main Scrollable Navigation (Headless Linear + Universal @ Chat Harness) -->
-  <div class="bot-list">
-    <!-- Needs You / Running -->
-    <div class="linear-primary-nav">
-      <button
-        type="button"
-        class="lnav-row"
-        class:selected={store.activeView === 'action_cards' && !store.botSettingsOpen}
-        onclick={() => store.openActionCards()}
-      >
-        <span class="lnav-ico"><Inbox size={14} strokeWidth={1.8} /></span>
-        <span class="lnav-label">Inbox</span>
-        {#if store.openGlobalActionCards.length + store.unreadLinearNotifications.length > 0}
-          <span class="lnav-badge is-indigo">
-            {store.openGlobalActionCards.length + store.unreadLinearNotifications.length}
-          </span>
-        {/if}
-      </button>
-    </div>
-
-    {#if runningSwarmThreads.length > 0}
-      <div class="linear-sec-hdr">
-        <span class="linear-sec-label">Active swarms</span>
-        <span class="lnav-count">{runningSwarmThreads.length}</span>
-      </div>
-
-      <div class="linear-swarms-list">
-        {#each runningSwarmThreads as st (st.id)}
-          <button
-            type="button"
-            class="lnav-row compact linear-swarm-row"
-            class:selected={store.activeView === 'thread' &&
-              !store.botSettingsOpen &&
-              store.activeThread?.id === st.id}
-            onclick={() => store.selectThread(st.id)}
-          >
-            <TypingDots size={3.2} color="#f59e0b" />
-            {#if st.linear_issue_identifier}
-              <span class="swarm-id-mono">{st.linear_issue_identifier}</span>
-            {/if}
-            <span class="lnav-label">{st.title.replace(/^[^:]+:\s*/, '') || st.slug}</span>
-          </button>
-        {/each}
-      </div>
-    {/if}
-
-    <!-- Primary Chats List -->
-    <div class="section-header-row threads-hdr">
-      <span class="section-label">
-        {showArchivedThreads ? 'Archived chats' : 'Chats'}
-      </span>
-      <div class="section-hdr-actions">
-        {#if archivedThreads.length > 0 || showArchivedThreads}
-          <button
-            class="archive-filter-btn"
-            class:active={showArchivedThreads}
-            title={showArchivedThreads ? 'Show active chats' : `Show archived chats (${archivedThreads.length})`}
-            onclick={() => (showArchivedThreads = !showArchivedThreads)}
-          >
-            <Archive size={11} />
-            <span>{showArchivedThreads ? 'Active' : archivedThreads.length}</span>
-          </button>
-        {/if}
-        <button
-          class="section-plus"
-          class:active={store.activeView === 'new_thread' && !store.botSettingsOpen}
-          aria-pressed={store.activeView === 'new_thread' && !store.botSettingsOpen}
-          title="New Chat (C)"
-          onclick={() => store.openCreateThread()}
-          aria-label="Start new chat"
-        >
-          <Plus size={13} strokeWidth={2.2} />
-        </button>
-      </div>
-    </div>
-
-    {#if activeThreads.length === 0 && archivedThreads.length === 0}
-      <button class="empty-threads-btn" onclick={() => store.openCreateThread()}>
-        <Hash size={13} />
-        <span>Start your first chat</span>
-      </button>
-    {:else if visibleThreads.length === 0}
-      <div class="empty-filter-note">
-        {showArchivedThreads ? 'No archived chats.' : 'All chats are archived.'}
-      </div>
-    {:else}
-      {#each visibleThreads as thread (thread.id)}
-        {@const tWorking = store.getThreadWorkingBots(thread.id)}
-        {@const tBusy = store.isThreadStreaming(thread.id) || tWorking.length > 0}
-        {@const tProject = getThreadProjectLabel(thread)}
-        {@const tAwaitingLinear = store.hasWaitingLinearInput(thread.id)}
-        <div
-          class="thread-row"
-          class:selected={store.activeView === 'thread' && !store.botSettingsOpen && store.activeThread?.id === thread.id}
-          class:resolved={thread.status === 'resolved' || thread.status === 'archived'}
-          class:working={tBusy}
-          role="button"
-          tabindex="0"
-          onclick={() => store.selectThread(thread.id)}
-          oncontextmenu={(e) => openThreadContext(e, thread)}
-          onkeydown={(e) => {
-            if (renamingThreadId === thread.id) return;
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              store.selectThread(thread.id);
-            }
-          }}
-        >
-          <div class="thread-top">
-            <span class="thread-hash"><Hash size={12.5} strokeWidth={2} /></span>
-            {#if renamingThreadId === thread.id}
-              <!-- svelte-ignore a11y_autofocus -->
-              <input
-                class="rename-input"
-                autofocus
-                bind:value={renameThreadValue}
-                onclick={(e) => e.stopPropagation()}
-                onblur={() => commitRenameThread(thread)}
-                onkeydown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    commitRenameThread(thread);
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    renamingThreadId = null;
-                  }
-                }}
-              />
-            {:else}
-              <span class="thread-slug-text" title={`#${thread.slug}`}>{thread.slug}</span>
-            {/if}
-
-            <div class="thread-top-right">
-              {#if tBusy}
-                <span
-                  class="thread-working-indicator"
-                  class:multi={tWorking.length > 1}
-                  title={tWorking.length > 0
-                    ? `Working: ${tWorking.map((b) => b.name).join(', ')}`
-                    : 'Working…'}
-                >
-                  {#if tWorking.length > 1}
-                    <span class="twi-count">{tWorking.length}</span>
-                  {/if}
-                  <TypingDots size={3.5} color="#f59e0b" />
-                </span>
-              {:else if (thread.open_decision_count ?? 0) > 0}
-                <span
-                  class="decision-count-pill"
-                  title="{thread.open_decision_count} {thread.open_decision_count === 1 ? 'decision needs' : 'decisions need'} your input"
-                >
-                  <CircleDot size={10} />
-                  <span>{thread.open_decision_count}</span>
-                </span>
-              {:else if thread.worktree_branch}
-                <span class="swarm-status-dot ready" title={`Worktree ready: ${thread.worktree_branch}`}></span>
-              {:else if thread.status === 'resolved'}
-                <span class="resolved-pill" title="Resolved">
-                  <CheckCircle2 size={12} />
-                </span>
-              {:else if thread.status === 'archived'}
-                <span class="archived-pill" title="Archived">
-                  <Archive size={12} />
-                </span>
-              {/if}
-
-              {#if thread.unread_count > 0 && !(store.activeView === 'thread' && store.activeThread?.id === thread.id)}
-                <span class="unread-dot"></span>
-              {/if}
-            </div>
-          </div>
-
-          {#if thread.linear_issue_identifier || tAwaitingLinear || tProject}
-            <div class="thread-project-row">
-              {#if thread.linear_issue_identifier}
-                <span
-                  class="chat-ticket-chip"
-                  title={`Linked Linear ticket ${thread.linear_issue_identifier}`}
-                >
-                  @{thread.linear_issue_identifier}
-                </span>
-              {/if}
-
-              {#if tAwaitingLinear}
-                <span
-                  class="chat-awaiting-chip"
-                  title="Waiting for a teammate reply on Linear"
-                >
-                  <span class="await-dot" aria-hidden="true"></span>
-                  <span>Awaiting Linear</span>
-                </span>
-              {/if}
-
-              {#if tProject}
-                <span
-                  class="thread-project-tag"
-                  title={tProject.title}
-                  aria-label={tProject.extraCount > 0
-                    ? `Project: ${tProject.label} and ${tProject.extraCount} more`
-                    : `Project: ${tProject.label}`}
-                >
-                  <span class="thread-project-name">@{tProject.label}</span>
-                  {#if tProject.extraCount > 0}
-                    <span class="thread-project-extra">+{tProject.extraCount}</span>
-                  {/if}
-                </span>
-              {/if}
-            </div>
-          {/if}
-        </div>
-      {/each}
-    {/if}
-
-    <!-- Tucked Bots & Repos Drawer -->
-    <button
-      type="button"
-      class="local-ws-toggle"
-      aria-expanded={localWorkspaceOpen}
-      onclick={() => (localWorkspaceOpen = !localWorkspaceOpen)}
-    >
-      {#if localWorkspaceOpen}
-        <ChevronDown size={12} />
+  <div class="sb-scroll">
+    <div class="sb-section">
+      <div class="sb-section-label">Chats</div>
+      {#if store.chats.length === 0}
+        <div class="sb-empty">No chats yet</div>
       {:else}
-        <ChevronRight size={12} />
+        <ul class="sb-list" role="list">
+          {#each store.chats as chat (chat.id)}
+            {@const proj = chat.project_id ? projectById.get(chat.project_id) : null}
+            {@const active = store.activeChatId === chat.id}
+            <li class="sb-item" class:active>
+              {#if renamingChatId === chat.id}
+                <input
+                  class="sb-rename-input"
+                  bind:value={renameDraft}
+                  aria-label="Rename chat"
+                  onblur={() => void commitRename(chat.id)}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter') void commitRename(chat.id);
+                    else if (e.key === 'Escape') renamingChatId = null;
+                  }}
+                />
+              {:else}
+                <button
+                  type="button"
+                  class="sb-chat-btn"
+                  aria-current={active ? 'page' : undefined}
+                  onclick={() => void store.selectChat(chat.id)}
+                >
+                  <MessageSquare size={13} class="sb-chat-ico" />
+                  <span class="sb-chat-title">{chat.title}</span>
+                  {#if proj}
+                    <span
+                      class="sb-proj-dot"
+                      style:background={proj.color}
+                      title={proj.name}
+                    ></span>
+                  {/if}
+                  {#if chat.pinned}
+                    <Pin size={11} class="sb-pin-ico" />
+                  {/if}
+                </button>
+                <div class="sb-row-actions">
+                  <button
+                    type="button"
+                    class="sb-mini-btn"
+                    title={chat.pinned ? 'Unpin' : 'Pin'}
+                    aria-label={chat.pinned ? `Unpin ${chat.title}` : `Pin ${chat.title}`}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void store.togglePinChat(chat.id);
+                    }}
+                  >
+                    <Pin size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    class="sb-mini-btn"
+                    title="Rename"
+                    aria-label={`Rename ${chat.title}`}
+                    onclick={(e) => startRename(chat, e)}
+                  >
+                    <Pencil size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    class="sb-mini-btn danger"
+                    title="Delete"
+                    aria-label={`Delete ${chat.title}`}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      void store.deleteChat(chat.id);
+                    }}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              {/if}
+            </li>
+          {/each}
+        </ul>
       {/if}
-      <span>Bots &amp; Repos</span>
-    </button>
-
-    {#if localWorkspaceOpen}
-    <button
-      type="button"
-      class="global-nav-row"
-      class:selected={(store.activeView === 'all_agents' || (store.botSettingsOpen && store.botSettingsReturnView === 'all_agents'))}
-      onclick={() => store.openAllAgents(null)}
-    >
-      <span class="global-nav-ico is-agents"><BotIcon size={14} /></span>
-      <span class="global-nav-label">Autonomous Bots</span>
-      <span class="global-nav-right">
-        {#if store.isAnyBotWorking}
-          <TypingDots size={4} color="#f59e0b" />
-        {/if}
-        <span class="global-count-muted">{store.bots.length}</span>
-      </span>
-    </button>
-
-    <!-- Projects Section -->
-    <div class="section-header-row teams-hdr">
-      <span class="section-label">Projects</span>
-      <div class="section-hdr-actions">
-        <button
-          class="section-plus"
-          title="New Project"
-          onclick={() => store.openCreateProject()}
-          aria-label="Create new project"
-        >
-          <Plus size={13} strokeWidth={2.2} />
-        </button>
-      </div>
     </div>
 
-    {#if store.projects.length === 0}
-      <button class="empty-threads-btn" onclick={() => store.openCreateProject()}>
-        <Folder size={13} />
-        <span>Add a project folder</span>
-      </button>
-    {:else}
-      {#each store.projects as project (project.id)}
-        <div
-          class="team-row"
-          role="group"
-          oncontextmenu={(e) => openProjectContext(e, project)}
-        >
-          <button
-            type="button"
-            class="team-row-main"
-            title={`Start thread with ${project.name} (${project.path})`}
-            onclick={() => store.openCreateThread(project.id)}
-          >
-            <span class="proj-row-ico" style:color={project.color}><Folder size={13} /></span>
-            <div class="proj-row-copy">
-              <span class="team-name">{project.name}</span>
-              <span class="proj-row-path">{shortenPath(project.path)}</span>
-            </div>
-          </button>
-          <button
-            type="button"
-            class="team-edit-btn"
-            title="Edit project"
-            aria-label="Edit {project.name}"
-            onclick={(e) => {
-              e.stopPropagation();
-              store.openEditProject(project);
-            }}
-          >
-            <Pencil size={12} />
-          </button>
-        </div>
-      {/each}
-    {/if}
-
-    <!-- Bots Section (All Workspace Bots) -->
-    <div class="section-header-row bots-hdr">
-      <span class="section-label">Bots</span>
-      <div class="section-hdr-actions">
+    <div class="sb-section">
+      <div class="sb-section-hdr">
         <button
-          class="section-plus"
-          title="Manage Bots"
-          onclick={openManageBots}
-          aria-label="Manage bots"
+          type="button"
+          class="sb-collapse-btn"
+          aria-expanded={reposExpanded}
+          onclick={() => (reposExpanded = !reposExpanded)}
         >
-          <SlidersHorizontal size={12} strokeWidth={2.1} />
-        </button>
-        <button
-          class="section-plus"
-          title="Create a Bot"
-          onclick={() => (store.createBotOpen = true)}
-          aria-label="Create new bot"
-        >
-          <Plus size={13} strokeWidth={2.2} />
-        </button>
-      </div>
-    </div>
-
-    {#if store.bots.length === 0}
-      <div class="empty-bots-box">
-        <div class="empty-bots-text">No bots yet</div>
-        <div class="empty-bots-actions">
-          <button class="empty-bots-btn primary" onclick={() => (store.createBotOpen = true)}>
-            <Plus size={13} />
-            <span>Create a Bot</span>
-          </button>
-        </div>
-      </div>
-    {:else}
-      {#if pinnedSpecialists.length > 0}
-        {#each pinnedSpecialists as bot (bot.id)}
-          {@render botRow(bot)}
-        {/each}
-      {/if}
-
-      {#each unsectionedSpecialists as bot (bot.id)}
-        {@render botRow(bot)}
-      {/each}
-
-      {#each sectionedSpecialists as group (group.name)}
-        <div class="section-label sub-sec">{group.name}</div>
-        {#each group.bots as bot (bot.id)}
-          {@render botRow(bot)}
-        {/each}
-      {/each}
-    {/if}
-    {/if}
-  </div>
-
-  <!-- Antigravity 5h & Weekly Quota Strip (tucked when drawer collapsed) -->
-  {#if localWorkspaceOpen}
-  <div class="ag-usage-strip">
-    {#if store.antigravityUsage?.available && antigravityGroups.length > 0}
-      <button
-        type="button"
-        class="ag-usage-card"
-        title="Open Antigravity 5h & Weekly usage details"
-        onclick={() => {
-          closeMenus();
-          store.settingsTab = 'usage';
-          store.settingsOpen = true;
-        }}
-      >
-        <div class="ag-usage-head">
-          <span class="ag-usage-brand"><Sparkles size={11} /> Antigravity</span>
-          <span class="ag-usage-sub">5h · Weekly</span>
-        </div>
-        {#each antigravityGroups as group (group.name)}
-          {@const b5h = findQuotaBucket(group, '5h')}
-          {@const bWeekly = findQuotaBucket(group, 'weekly')}
-          <div class="ag-usage-row">
-            <span class="ag-usage-grp">{shortQuotaGroupName(group.name)}</span>
-            <div class="ag-usage-pills">
-              {#if b5h}
-                {@const r5h = formatResetCountdown(b5h.reset_time)}
-                <span
-                  class="ag-pill"
-                  title="{group.name} 5h: {formatQuotaPct(b5h.remaining_pct)} remaining{r5h ? ` (resets in ${r5h})` : ''}"
-                >
-                  <span class="ag-win">5h</span>
-                  <span class="ag-mini-bar">
-                    <span
-                      class="ag-mini-fill"
-                      style:width="{b5h.remaining_pct}%"
-                      style:background={quotaFillColor(b5h.remaining_pct)}
-                    ></span>
-                  </span>
-                  <span class="ag-pct">{formatQuotaPct(b5h.remaining_pct)}</span>
-                </span>
-              {/if}
-              {#if bWeekly}
-                {@const rWk = formatResetCountdown(bWeekly.reset_time)}
-                <span
-                  class="ag-pill"
-                  title="{group.name} Weekly: {formatQuotaPct(bWeekly.remaining_pct)} remaining{rWk ? ` (resets in ${rWk})` : ''}"
-                >
-                  <span class="ag-win">7d</span>
-                  <span class="ag-mini-bar">
-                    <span
-                      class="ag-mini-fill"
-                      style:width="{bWeekly.remaining_pct}%"
-                      style:background={quotaFillColor(bWeekly.remaining_pct)}
-                    ></span>
-                  </span>
-                  <span class="ag-pct">{formatQuotaPct(bWeekly.remaining_pct)}</span>
-                </span>
-              {/if}
-            </div>
-          </div>
-        {/each}
-      </button>
-    {:else if store.antigravityUsageLoading}
-      <div class="ag-usage-muted">Loading Antigravity usage…</div>
-    {:else if store.antigravityUsage?.error}
-      <button
-        type="button"
-        class="ag-usage-muted clickable"
-        title={store.antigravityUsage.error}
-        onclick={() => {
-          closeMenus();
-          store.settingsTab = 'usage';
-          store.settingsOpen = true;
-        }}
-      >
-        Antigravity quota unavailable
-      </button>
-    {/if}
-
-    {#if cloudProvider !== 'none'}
-      <button
-        type="button"
-        class="ag-usage-card cloud-usage-card"
-        aria-label="{cloudLabel} computer status: {cloudStateLabel}. {cloudProvider === 'gcp_vm'
-          ? `${cloudMonthHours.toFixed(1)} hours, $${cloudEstimatedCost.toFixed(2)} of $${cloudBudget.toFixed(0)} monthly budget used.`
-          : 'Home Mac remote host, $0.'} Open Computer settings."
-        title="Open Cloud / Remote Computer settings"
-        onclick={openCloudComputerSettings}
-      >
-        <div class="ag-usage-head">
-          <span class="ag-usage-brand">
-            {#if cloudProvider === 'gcp_vm'}
-              <Cloud size={11} />
-            {:else}
-              <Laptop size={11} />
-            {/if}
-            <span>{cloudLabel}</span>
-          </span>
-          <span class="cloud-state-pill state-{cloudState}">
-            <span class="cloud-dot" aria-hidden="true"></span>
-            <span>{cloudStateLabel}</span>
-          </span>
-        </div>
-        <div class="cloud-metric-row">
-          {#if cloudProvider === 'gcp_vm'}
-            <span class="cloud-metric-text">
-              {cloudMonthHours.toFixed(1)}h · ${cloudEstimatedCost.toFixed(2)} / ${cloudBudget.toFixed(0)}
-            </span>
+          {#if reposExpanded}
+            <ChevronDown size={12} />
           {:else}
-            <span class="cloud-metric-text">
-              Home Mac · $0{cloudMonthHours > 0 ? ` · ${cloudMonthHours.toFixed(1)}h` : ''}
-            </span>
+            <ChevronRight size={12} />
           {/if}
-        </div>
-        <div
-          class="cloud-progress-track"
-          role="progressbar"
-          aria-label={cloudProvider === 'gcp_vm' ? 'Monthly GCP VM credit used' : 'Home Mac status'}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={Math.round(cloudProvider === 'gcp_vm' ? cloudBudgetPct : cloudState === 'awake' ? 100 : 0)}
+          <span>Repos ({store.projects.length})</span>
+        </button>
+        <button
+          type="button"
+          class="sb-mini-btn"
+          title="Add repo folder"
+          aria-label="Add repo folder"
+          onclick={() => store.openCreateProject()}
         >
-          <span
-            class="cloud-progress-fill"
-            style:width="{cloudProvider === 'gcp_vm' ? Math.max(cloudEstimatedCost > 0 ? 4 : 0, cloudBudgetPct) : cloudState === 'awake' ? 100 : 12}%"
-            style:background={cloudBarColor}
-          ></span>
-        </div>
-      </button>
-    {:else}
-      <button
-        type="button"
-        class="cloud-setup-pill"
-        aria-label="Set up Cloud or Remote Computer in Settings"
-        title="Configure Shared GCP VM or Home MacBook remote computer"
-        onclick={openCloudComputerSettings}
-      >
-        <span class="cloud-setup-left">
-          <Cloud size={11} />
-          <span>Cloud Computer</span>
-        </span>
-        <span class="cloud-setup-cta">Set up</span>
-      </button>
-    {/if}
-  </div>
-  {/if}
+          <Plus size={13} />
+        </button>
+      </div>
 
-  <!-- Compact Bottom Utility Strip: Linear (Headless), Repos, Settings -->
-  <div class="headless-utility-strip" role="region" aria-label="Workspace utilities">
-    <button
-      type="button"
-      class="util-pill linear-pill"
-      class:connected={store.linearConnected}
-      title={store.linearConnected
-        ? 'Headless Linear connected — click to manage'
-        : 'Connect Linear API key for headless @ticket & @person context'}
-      onclick={() => (store.linearConnectModalOpen = true)}
-    >
-      <span class="util-dot" aria-hidden="true"></span>
-      <span>{store.linearConnected ? 'Linear' : 'Connect Linear'}</span>
-    </button>
-
-    <button
-      type="button"
-      class="util-pill"
-      title="Add or manage local git repositories"
-      onclick={() => store.openCreateProject()}
-    >
-      <FolderGit2 size={11.5} />
-      <span>Repos{#if store.projects.length > 0} ({store.projects.length}){/if}</span>
-    </button>
-
-    <button
-      type="button"
-      class="util-icon-btn"
-      title="Settings (⌘,)"
-      aria-label="Open Settings"
-      onclick={() => {
-        closeMenus();
-        store.settingsTab = 'general';
-        store.settingsOpen = true;
-      }}
-    >
-      <Settings size={13} />
-    </button>
-  </div>
-
-  <!-- Bottom User & Apps Bar (slim Linear-style 36px footer) -->
-  <div class="sidebar-footer">
-    <div class="user-wrap">
-      <button
-        class="user-btn"
-        onclick={(e) => {
-          e.stopPropagation();
-          const next = !userMenuOpen;
-          closeMenus();
-          userMenuOpen = next;
-          if (userMenuOpen) {
-            void store.refreshAntigravityUsage(false);
-          }
-        }}
-      >
-        <span class="user-avatar">{store.settings.user_initials}</span>
-        <span class="user-name">{store.settings.user_name}</span>
-      </button>
-
-      {#if userMenuOpen}
-        <div
-          class="dropdown-menu user-popover"
-          role="menu"
-          tabindex="-1"
-          onclick={(e) => e.stopPropagation()}
-          onkeydown={(e) => e.key === 'Escape' && closeMenus()}
-        >
-          <div class="pop-usage-wrap">
-            <div class="pop-usage-head">
-              <span class="item-left"><Gauge size={14} /> Antigravity quota</span>
-              <button
-                type="button"
-                class="pop-refresh-btn"
-                title="Refresh Antigravity usage"
-                disabled={store.antigravityUsageLoading}
-                onclick={(e) => {
-                  e.stopPropagation();
-                  void store.refreshAntigravityUsage(true);
-                }}
-              >
-                <span class:spin={store.antigravityUsageLoading}><RotateCcw size={12} /></span>
-              </button>
-            </div>
-
-            {#if store.antigravityUsage?.available && antigravityGroups.length > 0}
-              <div class="pop-usage-groups">
-                {#each antigravityGroups as group (group.name)}
-                  <div class="pop-usage-group">
-                    <div class="pop-usage-gname">{group.name}</div>
-                    {#each ['5h', 'weekly'] as const as win (win)}
-                      {@const bucket = findQuotaBucket(group, win)}
-                      {#if bucket}
-                        {@const resetLabel = formatResetCountdown(bucket.reset_time)}
-                        <div class="pop-bucket">
-                          <div class="pop-bucket-top">
-                            <span>{win === '5h' ? '5h limit' : 'Weekly limit'}</span>
-                            <span class="pop-bucket-val">
-                              {formatQuotaPct(bucket.remaining_pct)} left
-                              {#if resetLabel}
-                                · {resetLabel}
-                              {/if}
-                            </span>
-                          </div>
-                          <div class="pop-bar-bg">
-                            <div
-                              class="pop-bar-fill"
-                              style:width="{bucket.remaining_pct}%"
-                              style:background={quotaFillColor(bucket.remaining_pct)}
-                            ></div>
-                          </div>
-                        </div>
-                      {/if}
-                    {/each}
-                  </div>
-                {/each}
-              </div>
-            {:else if store.antigravityUsageLoading}
-              <div class="pop-usage-empty">Checking Antigravity quota…</div>
-            {:else}
-              <div class="pop-usage-empty">
-                {store.antigravityUsage?.error || 'Antigravity quota unavailable'}
-              </div>
-            {/if}
-
-            <button
-              type="button"
-              class="menu-item between pop-usage-link"
-              onclick={() => {
-                userMenuOpen = false;
-                store.settingsTab = 'usage';
-                store.settingsOpen = true;
-              }}
-            >
-              <span>Usage &amp; billing</span>
-              <span class="item-meta">{store.settings.messages_sent} msgs</span>
-            </button>
-          </div>
-
-          <div class="menu-divider"></div>
-
-          <button class="menu-item" onclick={openManageBots}>
-            <SlidersHorizontal size={15} />
-            <span>Manage Bots</span>
-          </button>
-          <button
-            class="menu-item"
-            onclick={() => {
-              userMenuOpen = false;
-              store.shortcutsOpen = true;
-            }}
-          >
-            <Keyboard size={15} />
-            <span>Keyboard Shortcuts</span>
-          </button>
-          <button
-            class="menu-item"
-            onclick={() => {
-              userMenuOpen = false;
-              store.settingsTab = 'general';
-              store.settingsOpen = true;
-            }}
-          >
-            <Settings size={15} />
-            <span>Settings</span>
-          </button>
-          {#if store.hiddenBots.length > 0}
-            <button
-              class="menu-item"
-              onclick={openManageBots}
-            >
-              <EyeOff size={15} />
-              <span>Hidden Bots ({store.hiddenBots.length})</span>
-            </button>
-          {/if}
-
-          <div class="menu-divider"></div>
-
-          <button
-            class="menu-item"
-            onclick={() => {
-              userMenuOpen = false;
-              store.connectAppsOpen = true;
-            }}
-          >
-            <LayoutGrid size={15} />
-            <span>Connect Apps & Integrations</span>
-          </button>
-        </div>
+      {#if reposExpanded}
+        {#if store.projects.length === 0}
+          <div class="sb-empty">No repos added</div>
+        {:else}
+          <ul class="sb-list" role="list">
+            {#each store.projects as proj (proj.id)}
+              <li class="sb-item">
+                <button
+                  type="button"
+                  class="sb-chat-btn"
+                  title={proj.path || proj.name}
+                  onclick={() => store.newChat(proj.id)}
+                >
+                  <span class="sb-proj-dot" style:background={proj.color}></span>
+                  <Folder size={13} class="sb-chat-ico" />
+                  <span class="sb-chat-title">{proj.name}</span>
+                </button>
+                <div class="sb-row-actions">
+                  <button
+                    type="button"
+                    class="sb-mini-btn"
+                    title="Edit repo"
+                    aria-label={`Edit ${proj.name}`}
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      store.openEditProject(proj);
+                    }}
+                  >
+                    <Pencil size={12} />
+                  </button>
+                </div>
+              </li>
+            {/each}
+          </ul>
+        {/if}
       {/if}
     </div>
+  </div>
 
+  <div class="sb-footer">
     <button
-      class="icon-circle"
-      title="Connect apps & integrations"
-      onclick={(e) => {
-        e.stopPropagation();
-        closeMenus();
-        store.connectAppsOpen = true;
-      }}
+      type="button"
+      class="sb-settings-btn"
+      onclick={() => (store.settingsOpen = true)}
+      aria-label="Settings"
     >
-      <LayoutGrid size={16} strokeWidth={1.85} />
+      <Settings size={15} />
+      <span>Settings</span>
+      <span
+        class="status-dot"
+        class:online={store.anyProviderAvailable}
+        title={store.anyProviderAvailable ? 'Provider connected' : 'Check provider setup'}
+      ></span>
     </button>
   </div>
 </aside>
 
-<!-- Right-click / Actions Bot Context Menu -->
-{#if botContextMenu}
-  {@const bot = botContextMenu.bot}
-  <div
-    class="dropdown-menu ctx-menu"
-    role="menu"
-    tabindex="-1"
-    use:focusOnMount
-    style:left="{botContextMenu.x}px"
-    style:top="{botContextMenu.y}px"
-    onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        closeMenus();
-      }
-    }}
-  >
-    <button class="menu-item" onclick={() => startRenameBot(bot)}>
-      <Pencil size={15} />
-      <span>Rename</span>
-    </button>
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = bot;
-        botContextMenu = null;
-        store.updateBot(target.id, { pinned: !target.pinned });
-      }}
-    >
-      <Pin size={15} />
-      <span>{bot.pinned ? 'Unpin' : 'Pin'}</span>
-    </button>
-    <button class="menu-item" onclick={() => openSectionPopover(bot)}>
-      <FolderPlus size={15} />
-      <span>Move to section</span>
-    </button>
-    <button class="menu-item" onclick={() => openBotSettings(bot)}>
-      <Settings size={15} />
-      <span>Bot settings</span>
-    </button>
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = bot;
-        botContextMenu = null;
-        store.duplicateBot(target);
-      }}
-    >
-      <CopyPlus size={15} />
-      <span>Duplicate</span>
-    </button>
-
-    <div class="menu-divider"></div>
-
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = bot;
-        botContextMenu = null;
-        store.updateBot(target.id, { unread_count: target.unread_count > 0 ? 0 : 1 });
-      }}
-    >
-      <Bell size={15} />
-      <span>{bot.unread_count > 0 ? 'Mark as read' : 'Mark as unread'}</span>
-    </button>
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = bot;
-        botContextMenu = null;
-        if (window.clankers?.openNewWindow) {
-          window.clankers.openNewWindow(target.id);
-        } else {
-          window.open(`?botId=${encodeURIComponent(target.id)}`, '_blank');
-        }
-      }}
-    >
-      <AppWindow size={15} />
-      <span>New window</span>
-    </button>
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = bot;
-        botContextMenu = null;
-        store.copyText(target.id, 'Conversation ID copied');
-      }}
-    >
-      <Copy size={15} />
-      <span>Copy conversation ID</span>
-    </button>
-
-    <div class="menu-divider"></div>
-
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = bot;
-        botContextMenu = null;
-        store.updateBot(target.id, { hidden: true });
-      }}
-    >
-      <EyeOff size={15} />
-      <span>Hide from sidebar</span>
-    </button>
-    <button
-      class="menu-item danger"
-      onclick={() => {
-        const target = bot;
-        botContextMenu = null;
-        store.deleteTarget = target;
-      }}
-    >
-      <Trash2 size={15} />
-      <span>Delete</span>
-    </button>
-  </div>
-{/if}
-
-<!-- Inline Section Popover -->
-{#if sectionPopover}
-  {@const bot = sectionPopover.bot}
-  <div
-    class="dropdown-menu section-popover"
-    role="dialog"
-    tabindex="-1"
-    style:left="{sectionPopover.x}px"
-    style:top="{sectionPopover.y}px"
-    onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => e.key === 'Escape' && (sectionPopover = null)}
-  >
-    <div class="sec-pop-title">Move "{bot.name}" to section</div>
-    <!-- svelte-ignore a11y_autofocus -->
-    <input
-      class="sec-pop-input selectable"
-      autofocus
-      placeholder="Section name (empty to clear)"
-      bind:value={sectionDraft}
-      onkeydown={(e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          e.stopPropagation();
-          saveSection(bot, sectionDraft);
-        } else if (e.key === 'Escape') {
-          e.preventDefault();
-          e.stopPropagation();
-          sectionPopover = null;
-        }
-      }}
-    />
-    <div class="sec-pop-actions">
-      {#if bot.section}
-        <button class="sec-btn ghost" onclick={() => saveSection(bot, '')}>Clear</button>
-      {/if}
-      <button class="sec-btn ghost" onclick={() => (sectionPopover = null)}>Cancel</button>
-      <button class="sec-btn primary" onclick={() => saveSection(bot, sectionDraft)}>Save</button>
-    </div>
-  </div>
-{/if}
-
-<!-- Right-click Thread Context Menu -->
-{#if threadContextMenu}
-  {@const thread = threadContextMenu.thread}
-  <div
-    class="dropdown-menu ctx-menu"
-    role="menu"
-    tabindex="-1"
-    use:focusOnMount
-    style:left="{threadContextMenu.x}px"
-    style:top="{threadContextMenu.y}px"
-    onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        closeMenus();
-      }
-    }}
-  >
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = thread;
-        threadContextMenu = null;
-        store.updateThread(target.id, { pinned: !target.pinned });
-      }}
-    >
-      <Pin size={15} />
-      <span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
-    </button>
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = thread;
-        threadContextMenu = null;
-        store.updateThread(target.id, { unread_count: target.unread_count > 0 ? 0 : 1 });
-      }}
-    >
-      <Bell size={15} />
-      <span>{thread.unread_count > 0 ? 'Mark as read' : 'Mark as unread'}</span>
-    </button>
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = thread;
-        threadContextMenu = null;
-        const nextStatus = target.status === 'resolved' ? 'active' : 'resolved';
-        store.updateThread(target.id, { status: nextStatus });
-      }}
-    >
-      {#if thread.status === 'resolved'}
-        <RotateCcw size={15} />
-        <span>Reopen thread</span>
-      {:else}
-        <CheckCircle2 size={15} />
-        <span>Mark resolved</span>
-      {/if}
-    </button>
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = thread;
-        threadContextMenu = null;
-        const nextStatus = target.status === 'archived' ? 'active' : 'archived';
-        store.updateThread(target.id, { status: nextStatus });
-      }}
-    >
-      {#if thread.status === 'archived'}
-        <ArchiveRestore size={15} />
-        <span>Unarchive thread</span>
-      {:else}
-        <Archive size={15} />
-        <span>Archive thread</span>
-      {/if}
-    </button>
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = thread;
-        threadContextMenu = null;
-        if (window.clankers?.openNewWindow) {
-          window.clankers.openNewWindow({ threadId: target.id });
-        } else {
-          window.open(`?threadId=${encodeURIComponent(target.id)}`, '_blank');
-        }
-      }}
-    >
-      <AppWindow size={15} />
-      <span>Open in new window</span>
-    </button>
-
-    <div class="menu-divider"></div>
-
-    <button class="menu-item" onclick={() => startRenameThread(thread)}>
-      <Pencil size={15} />
-      <span>Rename thread</span>
-    </button>
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = thread;
-        threadContextMenu = null;
-        store.copyText(target.id, 'Thread ID copied');
-      }}
-    >
-      <Copy size={15} />
-      <span>Copy thread ID</span>
-    </button>
-
-    <div class="menu-divider"></div>
-
-    <button
-      class="menu-item danger"
-      onclick={() => {
-        const target = thread;
-        threadContextMenu = null;
-        store.deleteThreadTarget = target;
-      }}
-    >
-      <Trash2 size={15} />
-      <span>Delete</span>
-    </button>
-  </div>
-{/if}
-
-{#if projectContextMenu}
-  {@const project = projectContextMenu.project}
-  <div
-    class="dropdown-menu ctx-menu"
-    role="menu"
-    tabindex="-1"
-    use:focusOnMount
-    style:left="{projectContextMenu.x}px"
-    style:top="{projectContextMenu.y}px"
-    onclick={(e) => e.stopPropagation()}
-    onkeydown={(e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        closeMenus();
-      }
-    }}
-  >
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = project;
-        projectContextMenu = null;
-        store.openCreateThread(target.id);
-      }}
-    >
-      <Hash size={15} />
-      <span>Start thread with project</span>
-    </button>
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = project;
-        projectContextMenu = null;
-        store.openEditProject(target);
-      }}
-    >
-      <Pencil size={15} />
-      <span>Edit project</span>
-    </button>
-    <button
-      class="menu-item"
-      onclick={() => {
-        const target = project;
-        projectContextMenu = null;
-        store.copyText(target.path, 'Folder path copied');
-      }}
-    >
-      <Copy size={15} />
-      <span>Copy folder path</span>
-    </button>
-
-    <div class="menu-divider"></div>
-
-    <button
-      class="menu-item danger"
-      onclick={() => {
-        const target = project;
-        if (confirmDeleteProjectId !== target.id) {
-          confirmDeleteProjectId = target.id;
-          return;
-        }
-        closeMenus();
-        store.deleteProject(target.id);
-      }}
-    >
-      <Trash2 size={15} />
-      <span>{confirmDeleteProjectId === project.id ? 'Click again to remove' : 'Remove project'}</span>
-    </button>
-  </div>
-{/if}
-
-{#snippet botRow(bot: Bot)}
-  {@const workCtx = store.getBotWorkingContext(bot.id)}
-  {@const isWorking = workCtx !== null}
-  <div
-    class="bot-row"
-    class:selected={store.activeView === 'bot' && !store.botSettingsOpen && store.activeBot?.id === bot.id}
-    class:working={isWorking}
-    role="group"
-    oncontextmenu={(e) => openBotContext(e, bot)}
-  >
-    {#if renamingBotId === bot.id}
-      <div class="bot-row-main is-renaming">
-        <div class="avatar-col">
-          <BotAvatar
-            shape={bot.shape}
-            color={bot.color}
-            size={34}
-            pulsing={store.onboardingBotId === bot.id}
-            animate={isWorking && store.onboardingBotId !== bot.id ? 'think' : 'none'}
-            expression={store.happyBotId === bot.id ? 'happy' : 'neutral'}
-          />
-        </div>
-        <div class="bot-meta">
-          <!-- svelte-ignore a11y_autofocus -->
-          <input
-            class="rename-input"
-            autofocus
-            bind:value={renameBotValue}
-            onclick={(e) => e.stopPropagation()}
-            onblur={() => commitRenameBot(bot)}
-            onkeydown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                e.stopPropagation();
-                commitRenameBot(bot);
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                e.stopPropagation();
-                renamingBotId = null;
-              }
-            }}
-          />
-        </div>
-      </div>
-    {:else}
-      <button
-        type="button"
-        class="bot-row-main"
-        onclick={() => store.selectBot(bot.id)}
-      >
-        <div class="avatar-col">
-          <BotAvatar
-            shape={bot.shape}
-            color={bot.color}
-            size={34}
-            pulsing={store.onboardingBotId === bot.id}
-            animate={isWorking && store.onboardingBotId !== bot.id ? 'think' : 'none'}
-            expression={store.happyBotId === bot.id ? 'happy' : 'neutral'}
-          />
-          {#if isWorking}
-            <span class="bot-working-badge" title={workCtx.activity || workCtx.label}></span>
-          {/if}
-        </div>
-
-        <div class="bot-meta">
-          <div class="name-line">
-            <span class="bot-name">{bot.name}</span>
-            {#if isWorking}
-              <span class="bot-working-pill" title={workCtx.activity || workCtx.label}>Working</span>
-            {/if}
-          </div>
-          {#if isWorking}
-            <div class="bot-preview is-working-preview" title={workCtx.activity || workCtx.label}>
-              {workCtx.label}
-            </div>
-          {:else if bot.last_message_preview}
-            <div class="bot-preview">{bot.last_message_preview}</div>
-          {/if}
-        </div>
-      </button>
-    {/if}
-
-    <button
-      type="button"
-      class="row-more-btn"
-      title="Bot actions"
-      aria-label="Actions for {bot.name}"
-      onclick={(e) => openBotContextFromButton(e, bot)}
-    >
-      <MoreHorizontal size={15} />
-    </button>
-
-    {#if bot.unread_count > 0 && !(store.activeView === 'bot' && store.activeBot?.id === bot.id)}
-      <span class="unread-dot"></span>
-    {/if}
-  </div>
-{/snippet}
-
-{#if hoveredAgentId}
-  {@const hoverBot = store.bots.find((b) => b.id === hoveredAgentId) ?? null}
-  {#if hoverBot}
-    {@const hoverWorkCtx = store.getBotWorkingContext(hoverBot.id)}
-    {@const activeThreadTasks = store.activeThread
-      ? store.globalAgentTasks.filter(
-          (t) => t.bot_id === hoverBot.id && t.thread_id === store.activeThread?.id
-        )
-      : []}
-    {@const hoverTasks = (activeThreadTasks.length > 0
-      ? activeThreadTasks
-      : store.globalAgentTasks.filter((t) => t.bot_id === hoverBot.id)
-    ).slice(0, 4)}
-    <div
-      class="agent-hover-card"
-      role="dialog"
-      aria-label="{hoverBot.name} tasks"
-      tabindex="-1"
-      style:top="{hoverPos.top}px"
-      style:left="{hoverPos.left}px"
-      onmouseenter={cancelCloseHover}
-      onmouseleave={scheduleCloseHover}
-    >
-      <div class="ahc-head">
-        <BotAvatar
-          shape={hoverBot.shape}
-          color={hoverBot.color}
-          size={28}
-          animate={hoverWorkCtx ? 'think' : 'none'}
-        />
-        <div class="ahc-title-col">
-          <div class="ahc-name-row">
-            <span class="ahc-name">{hoverBot.name}</span>
-            {#if hoverWorkCtx}
-              <span class="ahc-status is-working">
-                <TypingDots size={4} color="#f59e0b" />
-                <span>Working</span>
-              </span>
-            {:else}
-              <span class="ahc-status is-idle">Idle</span>
-            {/if}
-          </div>
-          <span class="ahc-role">Specialist</span>
-        </div>
-      </div>
-
-      {#if hoverWorkCtx}
-        <div class="ahc-live-box">
-          <span class="ahc-live-label">Current focus</span>
-          <span class="ahc-live-text">
-            {stripAcpActivityMarkers(hoverWorkCtx.activity || hoverWorkCtx.label)}
-          </span>
-        </div>
-      {/if}
-
-      <div class="ahc-tasks">
-        <div class="ahc-tasks-hdr">Recent Tasks</div>
-        {#if hoverTasks.length === 0}
-          <div class="ahc-empty">No recent tasks recorded in this thread yet.</div>
-        {:else}
-          {#each hoverTasks as task (task.id)}
-            <div class="ahc-task-row">
-              <span class="ahc-task-ico is-{task.status}">
-                {#if task.status === 'working' || task.status === 'in_progress'}
-                  <TypingDots size={3} color="#f59e0b" />
-                {:else if task.status === 'blocked' || task.status === 'needs_input'}
-                  <AlertTriangle size={12} />
-                {:else if task.status === 'done'}
-                  <CheckCircle2 size={12} />
-                {:else}
-                  <Circle size={11} />
-                {/if}
-              </span>
-              <div class="ahc-task-body">
-                <div class="ahc-task-title">{stripAcpActivityMarkers(task.title)}</div>
-                <div class="ahc-task-meta">#{task.thread_slug} · {task.status.replace('_', ' ')}</div>
-              </div>
-            </div>
-          {/each}
-        {/if}
-      </div>
-
-      <div class="ahc-footer">
-        <button
-          type="button"
-          class="ahc-btn"
-          onclick={() => {
-            const id = hoverBot.id;
-            hoveredAgentId = null;
-            store.openAllAgents(id);
-          }}
-        >
-          <span>All Agents</span>
-          <ArrowRight size={12} />
-        </button>
-        <button
-          type="button"
-          class="ahc-btn is-settings"
-          onclick={() => {
-            const id = hoverBot.id;
-            hoveredAgentId = null;
-            store.openBotSettingsFrom(id, store.activeView === 'thread' ? 'thread' : 'bot');
-          }}
-        >
-          <Settings size={12} />
-          <span>Settings</span>
-        </button>
-      </div>
-    </div>
-  {/if}
-{/if}
-
 <style>
   .sidebar {
-    width: 236px;
-    min-width: 236px;
+    width: 248px;
+    flex-shrink: 0;
     height: 100%;
+    display: flex;
+    flex-direction: column;
     background: var(--bg-sidebar);
-    border-right: none;
-    padding: 0 2px;
-    display: flex;
-    flex-direction: column;
-    position: relative;
-    z-index: 20;
-  }
-
-  .sidebar-header {
-    height: 36px;
-    padding: 0 8px 0 72px;
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 4px;
-    -webkit-app-region: drag;
-    flex-shrink: 0;
-  }
-
-  .linear-ws-row {
-    height: 32px;
-    padding: 0 8px 4px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-
-  .ws-left-wrap {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .ws-switcher-btn {
-    max-width: 100%;
-    height: 26px;
-    padding: 0 6px 0 4px;
-    border-radius: 5px;
-    border: none;
-    background: transparent;
-    color: var(--text-strong);
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 13px;
-    font-weight: 550;
-    cursor: pointer;
-    transition: background 0.12s ease;
-  }
-
-  .ws-switcher-btn:hover {
-    background: var(--sidebar-row-hover);
-  }
-
-  .ws-org-badge {
-    width: 18px;
-    height: 18px;
-    border-radius: 4px;
-    background: var(--accent-color, #5e6ad2);
-    color: #ffffff;
-    font-size: 10.5px;
-    font-weight: 700;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-
-  .ws-org-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  :global(.ws-org-chev) {
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .ws-right-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    flex-shrink: 0;
-  }
-
-  .ws-icon-btn {
-    width: 26px;
-    height: 26px;
-    border-radius: 6px;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
-  }
-
-  .ws-icon-btn:hover {
-    background: var(--sidebar-row-hover);
-    color: var(--text-strong);
-  }
-
-  .ws-icon-btn.compose {
-    background: var(--bg-surface);
-    border-color: var(--border-subtle);
-    color: var(--text-primary);
-  }
-
-  .ws-icon-btn.compose:hover {
-    background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
-  }
-
-  .history-nav {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    -webkit-app-region: no-drag;
-    flex-shrink: 0;
-  }
-
-  .hist-btn {
-    width: 22px;
-    height: 22px;
-    border-radius: 50%;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
-  }
-
-  .hist-btn:hover:not(:disabled) {
-    background: var(--sidebar-row-hover);
-    border-color: var(--border-subtle);
-    color: var(--text-strong);
-  }
-
-  .hist-btn:disabled {
-    opacity: 0.3;
-    cursor: default;
-  }
-
-  .header-actions {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    flex-shrink: 0;
-    -webkit-app-region: no-drag;
-  }
-
-  .quick-task-btn {
-    height: 28px;
-    padding: 0 8.5px;
-    border-radius: 999px;
-    background: rgba(99, 102, 241, 0.14);
-    border: 1px solid rgba(129, 140, 248, 0.28);
-    color: #c7d2fe;
-    display: inline-flex;
-    align-items: center;
-    gap: 3.5px;
-    font-size: 11px;
-    font-weight: 500;
-    white-space: nowrap;
-    flex-shrink: 0;
-    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-  }
-
-  .quick-task-btn:hover:not(:disabled) {
-    background: rgba(99, 102, 241, 0.24);
-    border-color: rgba(129, 140, 248, 0.45);
-    color: #ffffff;
-  }
-
-  .quick-task-btn:disabled {
-    opacity: 0.6;
-    cursor: default;
-  }
-
-  :global([data-theme='light']) .quick-task-btn {
-    background: rgba(79, 70, 229, 0.1);
-    border-color: rgba(79, 70, 229, 0.24);
-    color: #4338ca;
-  }
-
-  :global([data-theme='light']) .quick-task-btn:hover:not(:disabled) {
-    background: rgba(79, 70, 229, 0.18);
-    border-color: rgba(79, 70, 229, 0.38);
-    color: #312e81;
-  }
-
-  .icon-circle {
-    width: 28px;
-    height: 28px;
-    border-radius: 50%;
-    background: var(--glass-pill-bg);
-    backdrop-filter: blur(12px);
-    border: 1px solid var(--glass-pill-border);
-    color: var(--text-primary);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-  }
-
-  .icon-circle:hover {
-    background: var(--glass-pill-hover);
-    border-color: var(--border-medium);
-    color: var(--text-strong);
-  }
-
-  .plus-wrap,
-  .user-wrap {
-    position: relative;
-  }
-
-  .bot-list {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding: 4px 10px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .section-header-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 13px 10px 5px 10px;
-  }
-
-  .section-header-row.threads-hdr {
-    padding-top: 10px;
-  }
-
-  .section-header-row.teams-hdr,
-  .section-header-row.bots-hdr {
-    padding-top: 13px;
-  }
-
-  .lead-slot {
-    width: 24px;
-    height: 24px;
-    border-radius: 7px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-
-  .section-label {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--text-muted);
-    letter-spacing: 0.03em;
-    text-transform: uppercase;
-  }
-
-  .section-label.sub-sec {
-    padding: 8px 10px 3px;
-    text-transform: none;
-    font-weight: 500;
-  }
-
-  .section-hdr-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .archive-filter-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 20px;
-    padding: 0 6px;
-    border-radius: 6px;
-    font-size: 10.5px;
-    font-weight: 500;
-    color: var(--text-muted);
-    background: rgba(255, 255, 255, 0.05);
-    transition: background 0.12s ease, color 0.12s ease;
-  }
-
-  .archive-filter-btn:hover,
-  .archive-filter-btn.active {
-    background: rgba(255, 255, 255, 0.11);
-    color: var(--text-strong);
-  }
-
-  .archived-pill {
-    color: var(--text-muted);
-    display: inline-flex;
-    flex-shrink: 0;
-  }
-
-  .empty-filter-note {
-    padding: 8px 10px;
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
-  .empty-bots-box {
-    margin: 4px 2px 8px;
-    padding: 12px;
-    border-radius: 12px;
-    border: 1px dashed rgba(255, 255, 255, 0.12);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .empty-bots-text {
-    font-size: 12.5px;
-    color: var(--text-secondary);
-  }
-
-  .empty-bots-actions {
-    display: flex;
-    gap: 6px;
-  }
-
-  .empty-bots-btn {
-    flex: 1;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    height: 30px;
-    padding: 0 8px;
-    border-radius: 8px;
-    font-size: 12px;
-    font-weight: 500;
-    background: rgba(255, 255, 255, 0.06);
-    color: var(--text-primary);
-    transition: background 0.12s ease;
-  }
-
-  .empty-bots-btn:hover {
-    background: rgba(255, 255, 255, 0.11);
-  }
-
-  .empty-bots-btn.primary {
-    background: rgba(24, 132, 252, 0.2);
-    color: #7cc0ff;
-  }
-
-  .empty-bots-btn.primary:hover {
-    background: rgba(24, 132, 252, 0.3);
-  }
-
-  .row-more-btn {
-    width: 24px;
-    height: 24px;
-    border-radius: 7px;
-    color: var(--text-secondary);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    opacity: 0;
-    transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
-  }
-
-  .bot-row:hover .row-more-btn,
-  .bot-row:focus-within .row-more-btn,
-  .row-more-btn:focus-visible {
-    opacity: 1;
-  }
-
-  .row-more-btn:hover {
-    background: rgba(255, 255, 255, 0.1);
-    color: var(--text-strong);
-  }
-
-  .section-plus {
-    width: 20px;
-    height: 20px;
-    border-radius: 6px;
-    color: var(--text-muted);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    transition: background 0.12s ease, color 0.12s ease;
-  }
-
-  .section-plus:hover {
-    background: rgba(255, 255, 255, 0.08);
-    color: #ffffff;
-  }
-
-  .section-plus.active {
-    background: var(--accent-soft, rgba(77, 155, 255, 0.16));
-    color: var(--accent-color, #4d9bff);
-  }
-
-  .team-row {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 0 6px 0 0;
-    border-radius: 12px;
-    transition: background 0.12s ease;
-    position: relative;
-  }
-
-  .team-row-main {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    padding: 7px 4px 7px 10px;
-    border-radius: 12px;
-    text-align: left;
-    color: inherit;
-    cursor: pointer;
-  }
-
-  .team-row:hover {
-    background: var(--sidebar-row-hover);
-  }
-
-  .team-dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.06);
-  }
-
-  .team-name {
-    font-size: 13.2px;
-    font-weight: 500;
-    color: var(--text-strong);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    flex: 1;
-    min-width: 0;
-  }
-
-  .team-stack {
-    margin-right: 2px;
-  }
-
-  .team-count {
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--text-muted);
-    min-width: 14px;
-    text-align: right;
-    flex-shrink: 0;
-  }
-
-  .team-edit-btn {
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
-    color: var(--text-secondary);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    opacity: 0;
-    transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
-  }
-
-  .team-row:hover .team-edit-btn,
-  .team-row:focus-within .team-edit-btn,
-  .team-edit-btn:focus-visible {
-    opacity: 1;
-  }
-
-  .team-edit-btn:hover {
-    background: var(--bg-surface-active);
-    color: var(--text-strong);
-  }
-
-  .empty-threads-btn {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 10px;
-    border-radius: 12px;
-    border: 1px dashed rgba(255, 255, 255, 0.1);
-    color: var(--text-secondary);
-    font-size: 12.5px;
-    transition: background 0.12s ease, color 0.12s ease;
-  }
-
-  .empty-threads-btn:hover {
-    background: var(--sidebar-row-hover);
-    color: var(--text-primary);
-  }
-
-  .thread-row {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    padding: 7px 10px;
-    border-radius: 12px;
-    cursor: pointer;
-    transition: background 0.12s ease, box-shadow 0.12s ease;
-  }
-
-  .thread-row:hover {
-    background: var(--sidebar-row-hover);
-  }
-
-  .thread-row.selected {
-    background: var(--bg-selected);
-    box-shadow: inset 0 0 0 1px var(--border-subtle);
-  }
-
-  .thread-row.resolved {
-    opacity: 0.72;
-  }
-
-  .thread-top {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    min-width: 0;
-  }
-
-  .thread-hash {
-    width: 24px;
-    height: 24px;
-    border-radius: 7px;
-    background: var(--sidebar-slot-bg);
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-
-  .thread-row.selected .thread-hash {
-    color: var(--accent-color);
-    background: var(--accent-soft);
-  }
-
-  .thread-slug-text {
-    font-size: 13.5px;
-    font-weight: 500;
-    color: var(--text-strong);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    flex: 1;
-    min-width: 0;
-  }
-
-  .thread-top-right {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    flex-shrink: 0;
-  }
-
-  .thread-project-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding-left: 33px;
-    margin-top: 2px;
-    min-width: 0;
-  }
-
-  .thread-project-tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 3.5px;
-    max-width: 100%;
-    min-width: 0;
-    flex: 0 1 auto;
-    padding: 0;
-    border-radius: 0;
-    background: transparent;
-    border: none;
-    color: var(--text-muted);
-    font-size: 10.5px;
-    font-weight: 400;
-    line-height: 1.25;
-  }
-
-  .thread-row.selected .thread-project-tag {
-    color: var(--text-muted);
-  }
-
-  .thread-project-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-  }
-
-  .thread-project-extra {
-    flex-shrink: 0;
-    font-size: 10px;
-    font-weight: 400;
-    color: var(--text-muted);
-    opacity: 0.85;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .thread-subtext-sep {
-    flex-shrink: 0;
-    color: var(--text-muted);
-    opacity: 0.55;
-    font-size: 10.5px;
-    line-height: 1;
+    padding: 12px 10px 10px;
+    gap: 10px;
     user-select: none;
   }
 
-  .thread-team-working-dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: #f59e0b;
-    flex-shrink: 0;
-    margin-left: 1px;
-    animation: sidebar-work-pulse 1.3s ease-in-out infinite;
-  }
-
-  .thread-sub {
+  .sb-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding-left: 33px;
-    min-width: 0;
+    padding: 0 4px;
   }
 
-  .thread-meta-right {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    flex-shrink: 0;
+  .sb-brand {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text-strong);
+    letter-spacing: -0.02em;
   }
 
-  .resolved-pill {
-    color: #5ce07f;
-    display: inline-flex;
-    flex-shrink: 0;
-  }
-
-  .mini-stack {
-    display: flex;
-    align-items: center;
-    flex-shrink: 0;
-  }
-
-  .mini-av {
-    display: inline-flex;
-    margin-left: -5px;
-  }
-
-  .mini-av:first-child {
-    margin-left: 0;
-  }
-
-  .thread-preview {
-    flex: 1;
-    min-width: 0;
-    font-size: 12px;
-    color: var(--text-secondary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .bot-row {
+  .sb-top-actions {
     display: flex;
     align-items: center;
     gap: 4px;
-    padding: 0 6px 0 0;
-    border-radius: 12px;
-    transition: background 0.12s ease, box-shadow 0.12s ease;
-    position: relative;
   }
 
-  .bot-row-main {
-    flex: 1;
-    min-width: 0;
-    display: flex;
+  .sb-icon-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
     align-items: center;
-    gap: 10px;
-    padding: 7px 4px 7px 10px;
-    border-radius: 12px;
-    text-align: left;
-    color: inherit;
+    justify-content: center;
     cursor: pointer;
   }
 
-  .bot-row-main.is-renaming {
-    cursor: default;
-  }
-
-  .bot-row:hover {
+  .sb-icon-btn:hover {
     background: var(--sidebar-row-hover);
+    color: var(--text-primary);
   }
 
-  .bot-row.selected {
-    background: var(--bg-selected);
-    box-shadow: inset 0 0 0 1px var(--border-subtle);
-  }
-
-  .avatar-col {
-    position: relative;
-    flex-shrink: 0;
-    display: flex;
+  .sb-new-btn {
+    display: inline-flex;
     align-items: center;
-    justify-content: center;
+    gap: 4px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
   }
 
-  .bot-meta {
+  .sb-new-btn:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .sb-scroll {
     flex: 1;
-    min-width: 0;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 14px;
+    padding-right: 2px;
   }
 
-  .name-line {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .bot-name {
-    font-size: 13.8px;
-    font-weight: 500;
-    color: var(--text-strong);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    line-height: 1.3;
-  }
-
-  .bot-preview {
-    font-size: 12px;
-    color: var(--text-secondary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    line-height: 1.35;
-  }
-
-  .rename-input {
-    width: 100%;
-    background: #141414;
-    border: 1px solid rgba(255, 255, 255, 0.2);
-    border-radius: 6px;
-    padding: 2px 6px;
-    font-size: 13px;
-    color: #ffffff;
-    outline: none;
-  }
-
-  .unread-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--unread-dot);
-    flex-shrink: 0;
-    margin-left: 4px;
-  }
-
-  .ag-usage-strip {
-    padding: 8px 10px 6px;
-    flex-shrink: 0;
-    background: var(--bg-sidebar);
-    border-top: 1px solid var(--border-sidebar);
-    position: relative;
-    z-index: 2;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .ag-usage-strip:empty {
-    display: none;
-  }
-
-  .ag-usage-card {
-    width: 100%;
-    text-align: left;
-    padding: 9px 11px;
-    border-radius: 14px;
-    background: var(--glass-card-bg);
-    border: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    transition: background 0.12s ease, border-color 0.12s ease;
-  }
-
-  .ag-usage-card:hover {
-    background: var(--glass-card-hover);
-    border-color: var(--border-medium);
-  }
-
-  .ag-usage-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 10.5px;
-    color: var(--text-muted);
-  }
-
-  .ag-usage-brand {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    color: var(--text-secondary);
-    font-weight: 500;
-  }
-
-  .ag-usage-sub {
-    font-size: 10px;
-  }
-
-  .ag-usage-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    font-size: 11px;
-  }
-
-  .ag-usage-grp {
-    color: var(--text-secondary);
-    font-weight: 500;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    min-width: 0;
-  }
-
-  .ag-usage-pills {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-
-  .ag-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .ag-win {
-    color: var(--text-muted);
-    font-size: 10px;
-  }
-
-  .ag-mini-bar {
-    width: 24px;
-    height: 4px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.1);
-    overflow: hidden;
-    display: inline-flex;
-  }
-
-  .ag-mini-fill {
-    height: 100%;
-    border-radius: 999px;
-  }
-
-  .ag-pct {
-    color: var(--text-primary);
-    font-size: 10.5px;
-    font-variant-numeric: tabular-nums;
-    min-width: 26px;
-    text-align: right;
-  }
-
-  .ag-usage-muted {
-    font-size: 11px;
-    color: var(--text-muted);
-    padding: 4px 6px;
-    text-align: left;
-    width: 100%;
-  }
-
-  .ag-usage-muted.clickable:hover {
-    color: var(--text-secondary);
-  }
-
-  .cloud-usage-card {
-    gap: 5px;
-    padding: 8px 11px;
-  }
-
-  .cloud-usage-card:focus-visible,
-  .cloud-setup-pill:focus-visible {
-    outline: 2px solid var(--accent-color);
-    outline-offset: 1px;
-  }
-
-  .cloud-state-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 10px;
-    font-weight: 500;
-    color: var(--text-muted);
-  }
-
-  .cloud-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .cloud-state-pill.state-awake {
-    color: #3be08d;
-  }
-
-  .cloud-state-pill.state-awake .cloud-dot {
-    background: #3be08d;
-  }
-
-  .cloud-state-pill.state-unreachable {
-    color: #fbbf24;
-  }
-
-  .cloud-state-pill.state-unreachable .cloud-dot {
-    background: #fbbf24;
-  }
-
-  .cloud-metric-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 11px;
-  }
-
-  .cloud-metric-text {
-    color: var(--text-primary);
-    font-variant-numeric: tabular-nums;
-    font-weight: 500;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .cloud-progress-track {
-    width: 100%;
-    height: 4px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.1);
-    overflow: hidden;
-    display: flex;
-  }
-
-  .cloud-progress-fill {
-    height: 100%;
-    border-radius: 999px;
-    transition: width 0.2s ease;
-  }
-
-  .cloud-setup-pill {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    padding: 6px 10px;
-    border-radius: 10px;
-    background: var(--glass-card-bg);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 11px;
-    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
-  }
-
-  .cloud-setup-pill:hover {
-    background: var(--glass-card-hover);
-    border-color: var(--border-medium);
-    color: var(--text-strong);
-  }
-
-  .cloud-setup-left {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-weight: 500;
-  }
-
-  .cloud-setup-cta {
-    font-size: 10.5px;
-    color: var(--accent-color);
-    font-weight: 500;
-  }
-
-  .pop-usage-wrap {
-    padding: 4px 6px 2px;
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-  }
-
-  .pop-usage-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-primary);
-    padding: 2px 2px 0;
-  }
-
-  .pop-refresh-btn {
-    color: var(--text-muted);
-    padding: 4px;
-    border-radius: 6px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .pop-refresh-btn:hover:not(:disabled) {
-    color: var(--text-primary);
-    background: rgba(255, 255, 255, 0.08);
-  }
-
-  .pop-refresh-btn:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
-  .pop-usage-groups {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 0 2px;
-  }
-
-  .pop-usage-group {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .pop-usage-gname {
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--text-secondary);
-  }
-
-  .pop-bucket {
+  .sb-section {
     display: flex;
     flex-direction: column;
     gap: 3px;
   }
 
-  .pop-bucket-top {
+  .sb-section-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 4px 8px 2px;
+  }
+
+  .sb-section-hdr {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 10.5px;
-    color: var(--text-muted);
+    padding: 2px 4px;
   }
 
-  .pop-bucket-val {
+  .sb-collapse-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+    padding: 2px 4px;
+  }
+
+  .sb-collapse-btn:hover {
     color: var(--text-secondary);
-    font-variant-numeric: tabular-nums;
   }
 
-  .pop-bar-bg {
-    height: 4px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.1);
-    overflow: hidden;
-  }
-
-  .pop-bar-fill {
-    height: 100%;
-    border-radius: 999px;
-    transition: width 0.2s ease;
-  }
-
-  .pop-usage-empty {
-    font-size: 11.5px;
-    color: var(--text-muted);
-    padding: 2px;
-  }
-
-  .pop-usage-link {
-    margin-top: 2px;
+  .sb-empty {
     font-size: 12px;
+    color: var(--text-muted);
     padding: 6px 8px;
   }
 
-  .spin {
-    display: inline-flex;
-    animation: spin-rot 0.9s linear infinite;
+  .sb-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
 
-  @keyframes spin-rot {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
-  .sidebar-footer {
-    height: 38px;
-    padding: 0 8px 4px;
+  .sb-item {
+    position: relative;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    flex-shrink: 0;
+    border-radius: 7px;
   }
 
-  .user-btn {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    padding: 3px 8px 3px 4px;
-    border-radius: 6px;
-    transition: background 0.12s ease;
-  }
-
-  .user-btn:hover {
+  .sb-item:hover {
     background: var(--sidebar-row-hover);
   }
 
-  .user-avatar {
-    width: 20px;
-    height: 20px;
-    border-radius: 50%;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-primary);
-    font-size: 9.5px;
-    font-weight: 600;
+  .sb-item.active {
+    background: var(--bg-selected);
+  }
+
+  .sb-chat-btn {
+    flex: 1;
+    min-width: 0;
     display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 8px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .sb-chat-btn :global(.sb-chat-ico) {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .sb-chat-btn :global(.sb-pin-ico) {
+    color: var(--accent-color);
+    flex-shrink: 0;
+  }
+
+  .sb-chat-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sb-proj-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .sb-row-actions {
+    display: none;
+    align-items: center;
+    gap: 2px;
+    padding-right: 4px;
+  }
+
+  .sb-item:hover .sb-row-actions,
+  .sb-item:focus-within .sb-row-actions {
+    display: flex;
+  }
+
+  .sb-mini-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
     align-items: center;
     justify-content: center;
+    cursor: pointer;
   }
 
-  .user-name {
-    font-size: 12.5px;
-    font-weight: 500;
-    color: var(--text-secondary);
-  }
-
-  .dropdown-menu {
-    position: absolute;
-    background: var(--bg-elevated, #18191e);
-    border: 1px solid var(--border-medium);
-    border-radius: 8px;
-    padding: 4px;
-    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.52);
-    z-index: 100;
-    animation: fade-in 0.12s ease-out;
-  }
-
-  .plus-dropdown {
-    top: 32px;
-    left: 0;
-    width: 224px;
-  }
-
-  .user-popover {
-    bottom: 48px;
-    left: 0;
-    width: 268px;
-  }
-
-  .ctx-menu {
-    position: fixed;
-    width: 214px;
-    z-index: 200;
-  }
-
-  .menu-item {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    border-radius: 9px;
-    font-size: 13.5px;
+  .sb-mini-btn:hover {
+    background: var(--bg-surface-hover);
     color: var(--text-primary);
-    text-align: left;
-    transition: background 0.1s ease;
   }
 
-  .menu-item:hover {
-    background: rgba(255, 255, 255, 0.08);
+  .sb-mini-btn.danger:hover {
+    color: var(--danger);
   }
 
-  .menu-item.between {
-    justify-content: space-between;
-  }
-
-  .item-left {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-
-  .item-meta {
-    font-size: 12.5px;
-    color: var(--text-secondary);
-  }
-
-  .menu-item.danger {
-    color: #f04d58;
-  }
-
-  .menu-item.danger:hover {
-    background: rgba(240, 77, 88, 0.12);
-  }
-
-  .menu-divider {
-    height: 1px;
-    background: rgba(255, 255, 255, 0.08);
-    margin: 5px 4px;
-  }
-
-  .section-popover {
-    position: fixed;
-    width: 244px;
-    padding: 10px;
-    z-index: 210;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .sec-pop-title {
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--text-strong);
-  }
-
-  .sec-pop-input {
+  .sb-rename-input {
     width: 100%;
-    height: 32px;
+    padding: 5px 8px;
+    margin: 2px 4px;
+    border-radius: 6px;
     background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
-    border-radius: 8px;
-    padding: 0 10px;
-    font-size: 13px;
+    border: 1px solid var(--accent-border);
     color: var(--text-primary);
+    font-size: 13px;
     outline: none;
   }
 
-  .sec-pop-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 6px;
-  }
-
-  .sec-btn {
-    padding: 5px 10px;
-    border-radius: 7px;
-    font-size: 12px;
-    font-weight: 500;
-  }
-
-  .sec-btn.ghost {
-    color: var(--text-secondary);
-  }
-
-  .sec-btn.ghost:hover {
-    background: rgba(255, 255, 255, 0.08);
-    color: var(--text-strong);
-  }
-
-  .sec-btn.primary {
-    background: #1884fc;
-    color: #ffffff;
-  }
-
-  .sec-btn.primary:hover {
-    background: #146ed4;
-  }
-
-  .decision-count-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: rgba(245, 158, 11, 0.16);
-    border: 1px solid rgba(245, 158, 11, 0.36);
-    color: #f59e0b;
-    font-size: 10.5px;
-    font-weight: 600;
-    flex-shrink: 0;
-  }
-
-  .team-proj-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    padding: 1px 5px;
-    border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 10px;
-    font-weight: 600;
-    flex-shrink: 0;
-  }
-
-  .proj-row-ico {
-    width: 24px;
-    height: 24px;
-    border-radius: 7px;
-    background: var(--sidebar-slot-bg);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-
-  .proj-row-copy {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    flex: 1;
-    gap: 1px;
-  }
-
-  .proj-row-path {
-    font-size: 10.5px;
-    color: var(--text-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .side-count-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
-    color: var(--accent-color);
-    font-size: 10.5px;
-    font-weight: 600;
-    flex-shrink: 0;
-  }
-
-  .thread-working-indicator {
-    display: inline-flex;
-    align-items: center;
-    flex-shrink: 0;
-  }
-
-  .thread-working-indicator.multi {
-    gap: 4px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.34);
-    color: #f59e0b;
-    font-size: 10.5px;
-    font-weight: 650;
-    line-height: 1.3;
-  }
-
-  .twi-count {
-    font-variant-numeric: tabular-nums;
-  }
-
-  .global-hdr {
-    padding-top: 4px;
-  }
-
-  .global-nav-row {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    padding: 7px 10px;
-    border: none;
-    border-radius: 12px;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: 13.2px;
-    font-weight: 500;
-    cursor: pointer;
-    text-align: left;
-    transition: background 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
-  }
-
-  .global-nav-row:hover {
-    background: var(--sidebar-row-hover);
-  }
-
-  .global-nav-row.selected {
-    background: var(--bg-selected);
-    color: var(--text-strong);
-    box-shadow: inset 0 0 0 1px var(--border-subtle);
-  }
-
-  .global-nav-ico {
-    width: 24px;
-    height: 24px;
-    border-radius: 7px;
-    background: var(--sidebar-slot-bg);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    color: var(--text-secondary);
-  }
-
-  .global-nav-ico.is-cards {
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.12);
-  }
-
-  .global-nav-ico.is-agents {
-    color: var(--accent-color);
-    background: var(--accent-soft);
-  }
-
-  .global-nav-label {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .global-nav-right {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-
-  .global-count-pill {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 18px;
-    height: 18px;
-    padding: 0 5px;
-    border-radius: 999px;
-    font-size: 10.5px;
-    font-weight: 700;
-  }
-
-  .global-count-pill.is-warn {
-    background: rgba(245, 158, 11, 0.18);
-    border: 1px solid rgba(245, 158, 11, 0.35);
-    color: #f59e0b;
-  }
-
-  .global-done-ico {
-    display: inline-flex;
-    color: #22c55e;
-  }
-
-  .global-count-muted {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--text-muted);
-  }
-
-  .thread-agents-hdr {
-    padding-top: 12px;
-  }
-
-  .section-count-badge {
-    font-size: 10.5px;
-    font-weight: 600;
-    color: var(--text-muted);
-  }
-
-  .thread-agent-row {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    padding: 6px 10px;
-    border-radius: 12px;
-    cursor: pointer;
-    transition: background 0.12s ease;
-  }
-
-  .thread-agent-row:hover,
-  .thread-agent-row.hovered {
-    background: var(--sidebar-row-hover);
-  }
-
-  .ta-name {
-    flex: 1;
-    min-width: 0;
-    font-size: 12.5px;
-    font-weight: 500;
-    color: var(--text-primary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .ta-state {
-    display: inline-flex;
-    align-items: center;
-    flex-shrink: 0;
-    font-size: 10.5px;
-    color: var(--text-muted);
-  }
-
-  .ta-state.is-blocked {
-    color: #f59e0b;
-  }
-
-  .agent-hover-card {
-    position: fixed;
-    z-index: 95;
-    width: 296px;
-    border-radius: 16px;
-    background: var(--bg-elevated, #1c1d22);
-    backdrop-filter: blur(16px);
-    border: 1px solid var(--border-medium);
-    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.48);
-    padding: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .ahc-head {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-  }
-
-  .ahc-title-col {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .ahc-name-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-  }
-
-  .ahc-name {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text-strong);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .ahc-role {
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
-  .ahc-status {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 2px 7px;
-    border-radius: 999px;
-    font-size: 10.5px;
-    font-weight: 600;
-    flex-shrink: 0;
-  }
-
-  .ahc-status.is-working {
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.3);
-  }
-
-  .ahc-status.is-idle {
-    color: var(--text-muted);
-    background: var(--bg-composer);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .ahc-live-box {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 7px 9px;
-    border-radius: 9px;
-    background: rgba(245, 158, 11, 0.08);
-    border: 1px solid rgba(245, 158, 11, 0.24);
-  }
-
-  .ahc-live-label {
-    font-size: 10px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: #f59e0b;
-  }
-
-  .ahc-live-text {
-    font-size: 12px;
-    color: var(--text-primary);
-    line-height: 1.35;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-
-  .ahc-tasks {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-
-  .ahc-tasks-hdr {
-    font-size: 10.5px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-muted);
-  }
-
-  .ahc-empty {
-    font-size: 11.5px;
-    color: var(--text-muted);
-    padding: 4px 0;
-  }
-
-  .ahc-task-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 7px;
-    padding: 4px 6px;
-    border-radius: 7px;
-    background: var(--bg-composer);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .ahc-task-ico {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    margin-top: 2px;
-    flex-shrink: 0;
-    color: var(--text-muted);
-  }
-
-  .ahc-task-ico.is-blocked,
-  .ahc-task-ico.is-needs_input {
-    color: #f59e0b;
-  }
-
-  .ahc-task-ico.is-done {
-    color: #22c55e;
-  }
-
-  .ahc-task-body {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-
-  .ahc-task-title {
-    font-size: 11.5px;
-    font-weight: 500;
-    color: var(--text-primary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .ahc-task-meta {
-    font-size: 10.5px;
-    color: var(--text-muted);
-  }
-
-  .ahc-footer {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding-top: 6px;
+  .sb-footer {
     border-top: 1px solid var(--border-subtle);
+    padding-top: 8px;
   }
 
-  .ahc-btn {
-    flex: 1;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    padding: 5px 8px;
-    border-radius: 7px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-composer);
-    color: var(--text-primary);
-    font-size: 11.5px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background 0.12s ease, border-color 0.12s ease;
-  }
-
-  .ahc-btn:hover {
-    background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
-  }
-
-  .mini-av.is-working {
-    border-radius: 50%;
-    box-shadow: 0 0 0 1.5px rgba(245, 158, 11, 0.78);
-  }
-
-  .is-working-preview {
-    color: #f59e0b !important;
-    font-weight: 500;
-  }
-
-  .bot-working-badge {
-    position: absolute;
-    right: -1px;
-    bottom: -1px;
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    background: #f59e0b;
-    border: 2px solid var(--bg-sidebar);
-    animation: sidebar-work-pulse 1.3s ease-in-out infinite;
-  }
-
-  .bot-working-pill {
-    display: inline-flex;
-    align-items: center;
-    padding: 1px 6px;
-    border-radius: 999px;
-    font-size: 10px;
-    font-weight: 600;
-    color: #f59e0b;
-    background: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.32);
-    flex-shrink: 0;
-  }
-
-  @keyframes sidebar-work-pulse {
-    0%,
-    100% {
-      opacity: 1;
-      transform: scale(1);
-    }
-    50% {
-      opacity: 0.42;
-      transform: scale(0.78);
-    }
-  }
-
-  .global-nav-ico.is-linear {
-    color: #8b96f8;
-  }
-
-  .linear-sub-hdr {
-    margin-top: 10px;
-  }
-
-  .linear-connect-cta {
+  .sb-settings-btn {
     width: 100%;
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 7px 10px;
-    margin: 4px 0 8px;
+    padding: 8px 10px;
     border-radius: 8px;
-    border: 1px solid rgba(94, 106, 210, 0.35);
-    background: rgba(94, 106, 210, 0.14);
-    color: var(--text-primary);
-    font-size: 12.5px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .linear-connect-cta:hover {
-    background: rgba(94, 106, 210, 0.24);
-  }
-
-  .l-badge {
-    width: 18px;
-    height: 18px;
-    border-radius: 5px;
-    background: #5e6ad2;
-    color: #ffffff;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 10.5px;
-    font-weight: 700;
-  }
-
-  .linear-primary-nav {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    margin-bottom: 10px;
-  }
-
-  .lnav-row {
-    width: 100%;
-    height: 28px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 0 8px;
     border: none;
-    border-radius: 5px;
     background: transparent;
     color: var(--text-secondary);
     font-size: 13px;
     font-weight: 500;
     cursor: pointer;
-    text-align: left;
-    transition: background 0.1s ease, color 0.1s ease;
   }
 
-  .lnav-row.compact {
-    height: 26px;
-    font-size: 12.5px;
-  }
-
-  .lnav-row:hover {
+  .sb-settings-btn:hover {
     background: var(--sidebar-row-hover);
     color: var(--text-primary);
   }
 
-  .lnav-row.selected {
-    background: var(--bg-selected);
-    color: var(--text-strong);
-  }
-
-  .lnav-ico {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .lnav-row:hover .lnav-ico,
-  .lnav-row.selected .lnav-ico {
-    color: var(--text-primary);
-  }
-
-  .lnav-label {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .lnav-badge {
-    font-size: 11px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    padding: 0 5px;
-    height: 17px;
-    line-height: 17px;
-    border-radius: 4px;
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    flex-shrink: 0;
-  }
-
-  .lnav-badge.is-indigo {
-    background: rgba(94, 106, 210, 0.22);
-    color: #9ba5ff;
-  }
-
-  .lnav-count {
-    font-size: 11px;
-    font-variant-numeric: tabular-nums;
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .linear-sec-hdr {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 8px 8px 4px;
-  }
-
-  .linear-sec-label {
-    font-size: 11px;
-    font-weight: 500;
-    color: var(--text-muted);
-  }
-
-  .linear-sec-sync {
-    width: 20px;
-    height: 20px;
-    border-radius: 4px;
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    opacity: 0.55;
-  }
-
-  .linear-sec-sync:hover {
-    opacity: 1;
-    background: var(--sidebar-row-hover);
-    color: var(--text-primary);
-  }
-
-  .linear-swarms-list {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    margin-bottom: 6px;
-  }
-
-  .swarm-status-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 999px;
-    flex-shrink: 0;
-  }
-
-  .swarm-status-dot.busy {
-    background: #f59e0b;
-    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.2);
-  }
-
-  .swarm-status-dot.ready {
-    background: #22c55e;
-  }
-
-  .swarm-id-mono {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    font-variant-numeric: tabular-nums;
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .chat-ticket-chip {
-    font-family: var(--font-mono);
-    font-size: 10px;
-    font-variant-numeric: tabular-nums;
-    font-weight: 550;
-    padding: 0 4px;
-    height: 16px;
-    line-height: 16px;
-    border-radius: 4px;
-    background: rgba(94, 106, 210, 0.14);
-    border: 1px solid rgba(94, 106, 210, 0.28);
-    color: #9ba5ff;
-    flex-shrink: 0;
-  }
-
-  .chat-awaiting-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 10px;
-    font-weight: 550;
-    padding: 0 5px;
-    height: 16px;
-    line-height: 16px;
-    border-radius: 4px;
-    background: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.3);
-    color: #fbbf24;
-    flex-shrink: 0;
-  }
-
-  :global(:root[data-theme='light']) .chat-awaiting-chip {
-    background: rgba(245, 158, 11, 0.12);
-    border-color: rgba(217, 119, 6, 0.3);
-    color: #b45309;
-  }
-
-  .await-dot {
-    width: 5px;
-    height: 5px;
+  .status-dot {
+    margin-left: auto;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
-    background: currentColor;
-    animation: pulse-dot 1.6s ease-in-out infinite;
-  }
-
-  .headless-utility-strip {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    padding: 6px 8px 4px;
-    border-top: 1px solid var(--border-subtle);
-    flex-shrink: 0;
-  }
-
-  .util-pill {
-    flex: 1;
-    min-width: 0;
-    height: 24px;
-    padding: 0 7px;
-    border-radius: 5px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 11px;
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    cursor: pointer;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .util-pill:hover {
-    background: var(--sidebar-row-hover);
-    border-color: var(--border-medium);
-    color: var(--text-primary);
-  }
-
-  .util-pill.linear-pill.connected {
-    color: var(--text-primary);
-  }
-
-  .util-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 999px;
     background: var(--text-muted);
-    flex-shrink: 0;
   }
 
-  .util-pill.linear-pill.connected .util-dot {
+  .status-dot.online {
     background: #22c55e;
-  }
-
-  .util-icon-btn {
-    width: 24px;
-    height: 24px;
-    border-radius: 5px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-
-  .util-icon-btn:hover {
-    background: var(--sidebar-row-hover);
-    color: var(--text-strong);
-  }
-
-  .local-ws-toggle {
-    width: 100%;
-    height: 26px;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-top: 12px;
-    padding: 0 8px;
-    border: none;
-    border-radius: 5px;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 11.5px;
-    font-weight: 500;
-    cursor: pointer;
-    text-align: left;
-  }
-
-  .local-ws-toggle:hover {
-    color: var(--text-secondary);
-    background: var(--sidebar-row-hover);
   }
 </style>

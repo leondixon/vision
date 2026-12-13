@@ -10,21 +10,12 @@
     const current = store.lightboxAttachment;
     if (!current) return [];
 
-    const fromMessages: Attachment[] =
-      store.activeView === 'thread'
-        ? store.threadMessages.flatMap((m) => m.attachments.filter((a) => a.is_image))
-        : store.messages.flatMap((m) => m.attachments.filter((a) => a.is_image));
+    const fromMessages: Attachment[] = store.messages.flatMap((m) =>
+      m.attachments.filter((a) => a.is_image)
+    );
 
     if (fromMessages.some((a) => a.id === current.id)) {
       return fromMessages;
-    }
-
-    const fromLibrary = [
-      ...store.library.private_files.filter((a) => a.is_image),
-      ...store.library.bot_files.filter((a) => a.is_image)
-    ];
-    if (fromLibrary.some((a) => a.id === current.id)) {
-      return fromLibrary;
     }
 
     return [current];

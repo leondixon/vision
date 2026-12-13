@@ -1,4 +1,9 @@
-import type { ContextRef } from './types';
+interface ContextRef {
+  kind: string;
+  id: string;
+  label: string;
+  subtitle?: string;
+}
 
 export interface MarkdownHeading {
   id: string;

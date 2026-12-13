@@ -1,5 +1,3 @@
-import type { BotShape } from './types';
-
 export interface SwatchDef {
   id: string;
   hex: string;
@@ -10,22 +8,6 @@ export interface SwatchDef {
   textOnAccent: string;
   bannerGradient: string;
 }
-
-export const BOT_SHAPES: BotShape[] = [
-  'circle',
-  'cloud',
-  'square',
-  'clover',
-  'flower',
-  'heart',
-  'splat',
-  'droplet',
-  'bean',
-  'triangle',
-  'pentagon',
-  'star',
-  'hexagon'
-];
 
 export const BOT_SWATCHES: SwatchDef[] = [
   {
