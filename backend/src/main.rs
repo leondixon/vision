@@ -159,8 +159,8 @@ async fn auth_middleware(
 
 fn build_cors_layer(port: u16) -> CorsLayer {
     let origins: Vec<HeaderValue> = vec![
-        "http://127.0.0.1:5173".parse().unwrap(),
-        "http://localhost:5173".parse().unwrap(),
+        "http://127.0.0.1:4000".parse().unwrap(),
+        "http://localhost:4000".parse().unwrap(),
         "null".parse().unwrap(),
         format!("http://127.0.0.1:{port}").parse().unwrap(),
     ];

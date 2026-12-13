@@ -7,7 +7,7 @@ import { spawn } from 'child_process';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
-const VITE_URL = 'http://127.0.0.1:5173/';
+const VITE_URL = 'http://127.0.0.1:4000/';
 
 const spawnedChildren = [];
 let shuttingDown = false;
@@ -63,13 +63,13 @@ async function ensureBackendBinary() {
 
 async function ensureViteServer() {
   if (await checkHttp200(VITE_URL)) {
-    console.log('[dev] Vite dev server already running on http://127.0.0.1:5173/');
+    console.log('[dev] Vite dev server already running on http://127.0.0.1:4000/');
     return null;
   }
 
-  console.log('[dev] Starting Vite dev server on http://127.0.0.1:5173/...');
+  console.log('[dev] Starting Vite dev server on http://127.0.0.1:4000/...');
   const { cmd, prefixArgs } = resolveBin('vite');
-  const viteProc = spawn(cmd, [...prefixArgs, '--port', '5173'], {
+  const viteProc = spawn(cmd, [...prefixArgs, '--port', '4000'], {
     cwd: ROOT,
     stdio: 'inherit'
   });
@@ -95,7 +95,7 @@ async function ensureViteServer() {
     await new Promise((r) => setTimeout(r, 200));
   }
 
-  throw new Error('Timed out waiting for Vite dev server on http://127.0.0.1:5173/');
+  throw new Error('Timed out waiting for Vite dev server on http://127.0.0.1:4000/');
 }
 
 function terminateChildren() {

@@ -5,7 +5,7 @@
   "description": "Grok Bot desktop clone built with Electron, Svelte 5, and Rust",
   "main": "electron/main.cjs",
   "scripts": {
-    "dev:vite": "vite --port 5173",
+    "dev:vite": "vite --port 4000",
     "build:web": "vite build",
     "build:rust": "cargo build --release --manifest-path backend/Cargo.toml",
     "build": "npm run build:web && npm run build:rust",

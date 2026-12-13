@@ -10,7 +10,7 @@ const APP_NAME = 'Clankers';
 const BACKEND_PORT = Number(process.env.CLANKERS_PORT || 47821);
 const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`;
 const IS_DEV = process.env.CLANKERS_DEV === '1';
-const DEV_SERVER_ORIGIN = 'http://127.0.0.1:5173';
+const DEV_SERVER_ORIGIN = 'http://127.0.0.1:4000';
 const AUTH_TOKEN = process.env.CLANKERS_AUTH_TOKEN || crypto.randomBytes(32).toString('hex');
 const MAX_PICK_FILE_BYTES = 25 * 1024 * 1024; // 25MB
 const MAX_BACKEND_RESTARTS = 3;
