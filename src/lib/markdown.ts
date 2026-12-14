@@ -1,3 +1,5 @@
+import { detectLanguageFromPath, highlightDiffLine } from './highlight';
+
 interface ContextRef {
   kind: string;
   id: string;
@@ -20,7 +22,8 @@ export interface RenderMarkdownOptions {
 }
 
 export interface MarkdownClickHandlers {
-  onCopyCode?: (code: string) => void;
+  /** Resolve `false` or throw to signal a failed copy; the button shows the outcome either way. */
+  onCopyCode?: (code: string) => void | boolean | Promise<void | boolean>;
   onOpenUrl?: (url: string, external: boolean) => void;
   onOpenFile?: (path: string, lineStart?: number, lineEnd?: number) => void;
   onAnchor?: (id: string) => void;
@@ -289,7 +292,7 @@ function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: strin
 
   // Markdown links: file://, http(s)://, or same-doc #anchor
   out = out.replace(
-    /\[([^\]]+)\]\(((?:https?|file):\/\/[^\s)]+|#[A-Za-z0-9_-]+)\)/gi,
+    /\[([^\]]+)\]\(((?:https?|file):\/\/[^\s)]+|mailto:[^\s)]+|#[A-Za-z0-9_-]+)\)/gi,
     (full, label: string, href: string) => {
       if (href.startsWith('#')) {
         const idx = linkPlaceholders.length;
@@ -563,7 +566,7 @@ function renderBlocks(
         .map((cell, idx) => {
           const align = alignments[idx] || 'left';
           const style = align !== 'left' ? ` style="text-align:${align}"` : '';
-          return `<th${style}>${formatInline(cell, imageBaseUrl, inlineCodeRaw)}</th>`;
+          return `<th scope="col"${style}>${formatInline(cell, imageBaseUrl, inlineCodeRaw)}</th>`;
         })
         .join('');
       const tbodyHtml = rows
@@ -578,7 +581,9 @@ function renderBlocks(
           return `<tr>${tds}</tr>`;
         })
         .join('');
-      htmlParts.push(`<table><thead><tr>${thHtml}</tr></thead><tbody>${tbodyHtml}</tbody></table>`);
+      htmlParts.push(
+        `<div class="md-table-wrap"><table><thead><tr>${thHtml}</tr></thead><tbody>${tbodyHtml}</tbody></table></div>`
+      );
       continue;
     }
 
@@ -630,21 +635,146 @@ function renderBlocks(
   return htmlParts.join('');
 }
 
+const FENCE_LINE_RE = /^[ \t]*```/gm;
+
+export function closeOpenFence(text: string): string {
+  const fenceCount = text.match(FENCE_LINE_RE)?.length ?? 0;
+  if (fenceCount % 2 === 0) return text;
+  const fence = '```';
+  return text.endsWith('\n') ? text + fence : `${text}\n${fence}`;
+}
+
+const FENCE_LANG_ALIASES: Record<string, string> = {
+  rust: 'rust',
+  typescript: 'typescript',
+  javascript: 'javascript',
+  html: 'xml',
+  xml: 'xml',
+  svelte: 'svelte',
+  css: 'css',
+  scss: 'scss',
+  json: 'json',
+  python: 'python',
+  go: 'go',
+  golang: 'go',
+  swift: 'swift',
+  kotlin: 'kotlin',
+  java: 'java',
+  ruby: 'ruby',
+  sql: 'sql',
+  shell: 'bash',
+  console: 'bash',
+  bash: 'bash',
+  sh: 'bash',
+  zsh: 'bash',
+  yaml: 'yaml',
+  toml: 'ini',
+  ini: 'ini',
+  markdown: 'markdown',
+  c: 'c',
+  cpp: 'cpp',
+  'c++': 'cpp',
+  csharp: 'csharp',
+  'c#': 'csharp',
+  php: 'php',
+  dockerfile: 'dockerfile',
+  docker: 'dockerfile',
+  graphql: 'graphql'
+};
+
+function resolveFenceLanguage(lang: string): string | null {
+  const lower = lang.toLowerCase();
+  if (!lower) return null;
+  return FENCE_LANG_ALIASES[lower] ?? detectLanguageFromPath(`file.${lower}`);
+}
+
+function renderCodeLines(lang: string, rawCode: string): string {
+  const lower = lang.toLowerCase();
+  if (lower === 'diff' || lower === 'patch') {
+    return rawCode
+      .split('\n')
+      .map((line) => {
+        const escaped = escapeHtml(line);
+        if (line.startsWith('+') && !line.startsWith('+++')) {
+          return `<span class="md-diff-add">${escaped}</span>`;
+        }
+        if (line.startsWith('-') && !line.startsWith('---')) {
+          return `<span class="md-diff-del">${escaped}</span>`;
+        }
+        if (line.startsWith('@@')) return `<span class="md-diff-hunk">${escaped}</span>`;
+        return escaped;
+      })
+      .join('\n');
+  }
+  const hlLang = resolveFenceLanguage(lang);
+  if (!hlLang) return escapeHtml(rawCode);
+  // highlight.ts works line-by-line (shared with the diff viewer); multi-line
+  // strings/comments lose some colour but stay correctly escaped.
+  return rawCode
+    .split('\n')
+    .map((line) => highlightDiffLine(line, hlLang))
+    .join('\n');
+}
+
+function renderCodeBlock(lang: string, rawCode: string): string {
+  const langLabel = lang ? escapeHtml(lang) : 'code';
+  const langClass = lang ? ` language-${escapeAttr(lang.toLowerCase())}` : '';
+  return (
+    `<div class="code-block">` +
+    `<div class="code-header"><span class="code-lang">${langLabel}</span>` +
+    `<button type="button" class="code-copy-btn" data-code="${escapeAttr(rawCode)}" aria-label="Copy ${langLabel} code">Copy</button></div>` +
+    `<pre tabindex="0" aria-label="${langLabel} code block"><code class="hljs${langClass}">${renderCodeLines(lang, rawCode)}</code></pre>` +
+    `</div>`
+  );
+}
+
+const COPY_FEEDBACK_MS = 1500;
+
+async function runCopyWithFeedback(
+  btn: HTMLButtonElement,
+  copy: NonNullable<MarkdownClickHandlers['onCopyCode']>,
+  code: string
+) {
+  let ok: boolean;
+  try {
+    ok = (await copy(code)) !== false;
+  } catch {
+    ok = false;
+  }
+  if (!btn.isConnected) return;
+  const label = btn.getAttribute('aria-label') ?? 'Copy code';
+  if (!btn.dataset.idleLabel) btn.dataset.idleLabel = label;
+  btn.textContent = ok ? 'Copied ✓' : 'Copy failed';
+  btn.classList.toggle('copied', ok);
+  btn.classList.toggle('copy-failed', !ok);
+  btn.setAttribute('aria-label', ok ? 'Code copied' : 'Copy failed');
+  const prevTimer = Number(btn.dataset.feedbackTimer);
+  if (prevTimer) window.clearTimeout(prevTimer);
+  btn.dataset.feedbackTimer = String(
+    window.setTimeout(() => {
+      btn.textContent = 'Copy';
+      btn.classList.remove('copied', 'copy-failed');
+      btn.setAttribute('aria-label', btn.dataset.idleLabel ?? 'Copy code');
+      delete btn.dataset.feedbackTimer;
+    }, COPY_FEEDBACK_MS)
+  );
+}
+
 function renderCore(input: string, options?: RenderMarkdownOptions): string {
   if (!input) return '';
 
   // Normalize CRLF -> LF
   let text = input.replace(/\r\n/g, '\n');
 
+  // While streaming, an unclosed fence would render as paragraph text and then
+  // snap into a code block when it closes; closing it early keeps layout stable.
+  text = closeOpenFence(text);
+
   // 1. Protect fenced code blocks FIRST so inner content is untouched by inline/block formatting
   const codeBlocks: string[] = [];
   text = text.replace(/```([\w.+-]*)[ \t]*\n([\s\S]*?)```/g, (_m, lang: string, code: string) => {
     const idx = codeBlocks.length;
-    const rawCode = code.replace(/\n$/, '');
-    const langLabel = lang ? escapeHtml(lang) : 'code';
-    codeBlocks.push(
-      `<div class="code-block"><div class="code-header"><span class="code-lang">${langLabel}</span><button type="button" class="code-copy-btn" data-code="${escapeAttr(rawCode)}">Copy</button></div><pre><code>${escapeHtml(rawCode)}</code></pre></div>`
-    );
+    codeBlocks.push(renderCodeBlock(lang, code.replace(/\n$/, '')));
     return `\n\n@@CODEBLOCK_${idx}@@\n\n`;
   });
 
@@ -839,7 +969,9 @@ export function handleMarkdownClickEvent(
   const copyBtn = target.closest<HTMLButtonElement>('.code-copy-btn');
   if (copyBtn) {
     e.stopPropagation();
-    handlers.onCopyCode?.(copyBtn.dataset.code ?? '');
+    if (handlers.onCopyCode) {
+      void runCopyWithFeedback(copyBtn, handlers.onCopyCode, copyBtn.dataset.code ?? '');
+    }
     return true;
   }
 
@@ -869,7 +1001,7 @@ export function handleMarkdownClickEvent(
       handlers.onAnchor?.(href.slice(1));
       return true;
     }
-    if (/^https?:\/\//i.test(href)) {
+    if (/^(?:https?:\/\/|mailto:)/i.test(href)) {
       e.preventDefault();
       e.stopPropagation();
       const openExternal = Boolean(e.metaKey || e.ctrlKey);

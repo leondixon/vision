@@ -60,6 +60,8 @@
   let otherDrafts = $state<Record<string, string>>({});
   let otherInputEl = $state<HTMLInputElement | null>(null);
   let lastHandledOutcomeSeq = $state(0);
+  let rowEls = $state<HTMLButtonElement[]>([]);
+  let expandBtnEl = $state<HTMLButtonElement | null>(null);
 
   function persistState() {
     saveQuestionCardState(messageId, {
@@ -156,11 +158,23 @@
     questions.some((q) => (answers[q.id]?.text.trim().length ?? 0) > 0)
   );
 
+  // Roving tabindex: the selected preset row is the group's single Tab stop.
+  const focusableRow = $derived.by(() => {
+    if (currentAnswer?.kind === 'preset' && currentAnswer.optionIndex !== undefined) {
+      return currentAnswer.optionIndex;
+    }
+    return currentAnswer?.kind === 'other' ? -1 : 0;
+  });
+
+  const shortcutMax = $derived(
+    currentQuestion ? Math.min(9, currentQuestion.options.length + 1) : 0
+  );
+
   const canContinue = $derived(
     !disabled && !submitting && (isLastQuestion ? hasAnyAnswer || hasCurrentAnswer : hasCurrentAnswer)
   );
 
-  function selectPreset(optionIndex: number) {
+  function selectPreset(optionIndex: number, moveFocus = false) {
     if (!currentQuestion || disabled || submitting) return;
     const opt = currentQuestion.options[optionIndex];
     if (!opt) return;
@@ -173,6 +187,13 @@
       }
     };
     persistState();
+    if (moveFocus) rowEls[optionIndex]?.focus();
+  }
+
+  function collapse() {
+    collapsed = true;
+    persistState();
+    requestAnimationFrame(() => expandBtnEl?.focus());
   }
 
   function selectOther() {
@@ -284,8 +305,10 @@
 
   function handleCardKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
+      // Escape collapses rather than dismissing so the card can't be lost by accident.
+      if (collapsed) return;
       e.preventDefault();
-      handleDismiss();
+      collapse();
       return;
     }
     if (!currentQuestion || collapsed) return;
@@ -307,7 +330,8 @@
       return;
     }
 
-    if (isTypingInInput) return;
+    const isArrow = e.key === 'ArrowDown' || e.key === 'ArrowUp';
+    if (isTypingInInput && !isArrow) return;
 
     const totalRows = currentQuestion.options.length + 1; // +1 for Other
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -328,7 +352,7 @@
       if (nextRow === currentQuestion.options.length) {
         selectOther();
       } else {
-        selectPreset(nextRow);
+        selectPreset(nextRow, true);
       }
       return;
     }
@@ -338,7 +362,7 @@
       const idx = Number.parseInt(e.key, 10) - 1;
       if (idx < currentQuestion.options.length) {
         e.preventDefault();
-        selectPreset(idx);
+        selectPreset(idx, true);
       } else if (idx === currentQuestion.options.length) {
         e.preventDefault();
         selectOther();
@@ -393,6 +417,7 @@
         {/if}
 
         <button
+          bind:this={expandBtnEl}
           type="button"
           class="hdr-icon-btn"
           onclick={toggleCollapsed}
@@ -430,13 +455,15 @@
             currentAnswer?.kind === 'preset' && currentAnswer.optionIndex === idx}
           <div class="option-row-wrap" class:selected>
             <button
+              bind:this={rowEls[idx]}
               type="button"
               class="option-row"
               class:selected
               role="radio"
               aria-checked={selected}
+              tabindex={idx === focusableRow ? 0 : -1}
               disabled={disabled || submitting}
-              onclick={() => selectPreset(idx)}
+              onclick={() => selectPreset(idx, true)}
               ondblclick={() => {
                 selectPreset(idx);
                 void handleContinue();
@@ -520,11 +547,35 @@
           </div>
         </div>
       </div>
+      <p class="options-legend">
+        <kbd>1</kbd>–<kbd>{shortcutMax}</kbd> pick · <kbd>↑</kbd><kbd>↓</kbd> move ·
+        <kbd>⏎</kbd> {isLastQuestion ? 'send' : 'continue'} · <kbd>Esc</kbd> collapse
+      </p>
     {/if}
   </section>
 {/if}
 
 <style>
+  .options-legend {
+    margin: -2px 0 0;
+    font-size: 11px;
+    color: var(--text-muted);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .options-legend kbd {
+    font-family: inherit;
+    font-size: 10.5px;
+    padding: 0 4px;
+    border-radius: 4px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-elevated, transparent);
+    color: var(--text-secondary);
+  }
+
   .options-card {
     margin-bottom: 8px;
     padding: 12px 14px 10px;

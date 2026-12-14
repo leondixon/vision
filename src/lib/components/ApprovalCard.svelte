@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { ShieldCheck, Check, X, Save, Hash, Ticket } from 'lucide-svelte';
+  import { ShieldCheck, Check, X, Hash, Ticket, RotateCcw } from 'lucide-svelte';
+  import { tick, untrack } from 'svelte';
   import { store } from '../stores/app.svelte';
   import type { ApprovalRequestRecord } from '../types';
 
@@ -12,6 +13,9 @@
 
   let busy = $state(false);
   let reason = $state('');
+  let rejecting = $state(false);
+  let reasonInputEl = $state<HTMLInputElement | null>(null);
+  let rejectTriggerEl = $state<HTMLButtonElement | null>(null);
 
   // Editable copies of known payload fields
   let slackText = $state('');
@@ -20,19 +24,35 @@
   let linearPriority = $state('');
   let linearTitle = $state('');
 
-  $effect(() => {
+  const original = $derived.by(() => {
     const p = approval.payload ?? {};
-    slackText = typeof p.text === 'string' ? p.text : '';
-    linearBody = typeof p.body === 'string' ? p.body : '';
-    linearStatus =
-      typeof p.status === 'string'
-        ? p.status
-        : typeof p.state === 'string'
-          ? p.state
-          : '';
-    linearPriority =
-      p.priority !== undefined && p.priority !== null ? String(p.priority) : '';
-    linearTitle = typeof p.title === 'string' ? p.title : '';
+    return {
+      text: typeof p.text === 'string' ? p.text : '',
+      body: typeof p.body === 'string' ? p.body : '',
+      status:
+        typeof p.status === 'string' ? p.status : typeof p.state === 'string' ? p.state : '',
+      priority: p.priority !== undefined && p.priority !== null ? String(p.priority) : '',
+      title: typeof p.title === 'string' ? p.title : ''
+    };
+  });
+
+  // pendingApprovals refreshes (WS reconnect, other approvals arriving) hand us a new object for
+  // the same request; only hydrate drafts for a new id so in-progress edits survive.
+  let hydratedId: string | null = null;
+  $effect(() => {
+    const id = approval.id;
+    const next = original;
+    if (id === hydratedId) return;
+    hydratedId = id;
+    untrack(() => {
+      slackText = next.text;
+      linearBody = next.body;
+      linearStatus = next.status;
+      linearPriority = next.priority;
+      linearTitle = next.title;
+      rejecting = false;
+      reason = '';
+    });
   });
 
   const isSlackPost = $derived(
@@ -54,22 +74,17 @@
         approval.payload?.priority !== undefined)
   );
 
-  const isEdited = $derived.by(() => {
-    const p = approval.payload ?? {};
-    if (isSlackPost && slackText !== (typeof p.text === 'string' ? p.text : '')) return true;
-    if (isLinearComment && linearBody !== (typeof p.body === 'string' ? p.body : '')) return true;
-    if (isLinearUpdate) {
-      const origStatus =
-        typeof p.status === 'string' ? p.status : typeof p.state === 'string' ? p.state : '';
-      const origPriority =
-        p.priority !== undefined && p.priority !== null ? String(p.priority) : '';
-      const origTitle = typeof p.title === 'string' ? p.title : '';
-      if (linearStatus !== origStatus || linearPriority !== origPriority || linearTitle !== origTitle) {
-        return true;
-      }
-    }
-    return false;
-  });
+  const slackEdited = $derived(isSlackPost && slackText !== original.text);
+  const bodyEdited = $derived(isLinearComment && linearBody !== original.body);
+  const statusEdited = $derived(isLinearUpdate && linearStatus !== original.status);
+  const priorityEdited = $derived(isLinearUpdate && linearPriority !== original.priority);
+  const titleEdited = $derived(isLinearUpdate && linearTitle !== original.title);
+
+  const editedCount = $derived(
+    [slackEdited, bodyEdited, statusEdited, priorityEdited, titleEdited].filter(Boolean).length
+  );
+  const isEdited = $derived(editedCount > 0);
+  const editHintId = $derived(`appr-edit-hint-${approval.id}`);
 
   function buildEditedPayload(): Record<string, any> {
     const next: Record<string, any> = { ...(approval.payload ?? {}) };
@@ -115,7 +130,20 @@
     }
   }
 
-  async function reject() {
+  async function startReject() {
+    rejecting = true;
+    await tick();
+    reasonInputEl?.focus();
+  }
+
+  async function cancelReject() {
+    rejecting = false;
+    reason = '';
+    await tick();
+    rejectTriggerEl?.focus();
+  }
+
+  async function confirmReject() {
     if (busy) return;
     busy = true;
     try {
@@ -129,22 +157,55 @@
       busy = false;
     }
   }
+
+  function handleReasonKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      void cancelReject();
+    } else if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      void confirmReject();
+    }
+  }
 </script>
+
+{#snippet editedChip(fieldLabel: string, revert: () => void)}
+  <span class="edited-chip">
+    <span>Edited</span>
+    <span aria-hidden="true">·</span>
+    <button
+      type="button"
+      class="chip-revert"
+      onclick={revert}
+      disabled={busy}
+      aria-label={`Revert ${fieldLabel} to the agent's original`}
+    >
+      <RotateCcw size={10} aria-hidden="true" />
+      Revert
+    </button>
+  </span>
+{/snippet}
 
 <section
   class="appr-card"
   class:compact
+  class:pending={approval.status === 'pending'}
+  data-pending-card={compact ? undefined : approval.id}
   aria-label={`Approval request: ${approval.summary}`}
 >
   <div class="appr-header">
     <div class="appr-title-wrap">
-      <ShieldCheck size={15} class="appr-icon" />
+      {#if approval.status === 'pending'}
+        <span class="pending-dot" aria-hidden="true"></span>
+      {/if}
+      <ShieldCheck size={15} class="appr-icon" aria-hidden="true" />
       <span class="appr-heading">Approval required</span>
       <span class="appr-source" class:slack={approval.source === 'slack'} class:linear={approval.source === 'linear'}>
         {#if approval.source === 'slack'}
-          <Hash size={11} /> Slack
+          <Hash size={11} aria-hidden="true" /> Slack
         {:else}
-          <Ticket size={11} /> Linear
+          <Ticket size={11} aria-hidden="true" /> Linear
         {/if}
       </span>
       <span class="appr-action">{approval.action}</span>
@@ -165,8 +226,11 @@
           {/if}
         </div>
       {/if}
-      <div class="appr-field">
-        <label for={`appr-slack-text-${approval.id}`}>Message text</label>
+      <div class="appr-field" class:edited={slackEdited}>
+        <div class="appr-label-row">
+          <label for={`appr-slack-text-${approval.id}`}>Message text</label>
+          {#if slackEdited}{@render editedChip('message text', () => (slackText = original.text))}{/if}
+        </div>
         <textarea
           id={`appr-slack-text-${approval.id}`}
           rows={compact ? 2 : 3}
@@ -183,8 +247,11 @@
           <span class="meta-v">{approval.payload.issue_id || approval.payload.id}</span>
         </div>
       {/if}
-      <div class="appr-field">
-        <label for={`appr-linear-body-${approval.id}`}>Comment body</label>
+      <div class="appr-field" class:edited={bodyEdited}>
+        <div class="appr-label-row">
+          <label for={`appr-linear-body-${approval.id}`}>Comment body</label>
+          {#if bodyEdited}{@render editedChip('comment body', () => (linearBody = original.body))}{/if}
+        </div>
         <textarea
           id={`appr-linear-body-${approval.id}`}
           rows={compact ? 2 : 3}
@@ -202,8 +269,11 @@
         </div>
       {/if}
       <div class="appr-inline-grid">
-        <div class="appr-field">
-          <label for={`appr-linear-status-${approval.id}`}>Status</label>
+        <div class="appr-field" class:edited={statusEdited}>
+          <div class="appr-label-row">
+            <label for={`appr-linear-status-${approval.id}`}>Status</label>
+            {#if statusEdited}{@render editedChip('status', () => (linearStatus = original.status))}{/if}
+          </div>
           <select
             id={`appr-linear-status-${approval.id}`}
             bind:value={linearStatus}
@@ -222,8 +292,11 @@
           </select>
         </div>
 
-        <div class="appr-field">
-          <label for={`appr-linear-priority-${approval.id}`}>Priority</label>
+        <div class="appr-field" class:edited={priorityEdited}>
+          <div class="appr-label-row">
+            <label for={`appr-linear-priority-${approval.id}`}>Priority</label>
+            {#if priorityEdited}{@render editedChip('priority', () => (linearPriority = original.priority))}{/if}
+          </div>
           <select
             id={`appr-linear-priority-${approval.id}`}
             bind:value={linearPriority}
@@ -243,8 +316,11 @@
       </div>
 
       {#if approval.payload?.title !== undefined}
-        <div class="appr-field">
-          <label for={`appr-linear-title-${approval.id}`}>Title</label>
+        <div class="appr-field" class:edited={titleEdited}>
+          <div class="appr-label-row">
+            <label for={`appr-linear-title-${approval.id}`}>Title</label>
+            {#if titleEdited}{@render editedChip('title', () => (linearTitle = original.title))}{/if}
+          </div>
           <input
             id={`appr-linear-title-${approval.id}`}
             type="text"
@@ -260,49 +336,70 @@
       <pre class="selectable">{JSON.stringify(approval.payload ?? {}, null, 2)}</pre>
     </details>
 
-    <div class="appr-field">
-      <label for={`appr-reason-${approval.id}`}>Rejection reason (optional)</label>
-      <input
-        id={`appr-reason-${approval.id}`}
-        type="text"
-        placeholder="Explain why if rejecting…"
-        bind:value={reason}
-        disabled={busy}
-      />
-    </div>
+    {#if rejecting}
+      <div class="appr-field">
+        <label for={`appr-reason-${approval.id}`}>Rejection reason (optional)</label>
+        <input
+          bind:this={reasonInputEl}
+          id={`appr-reason-${approval.id}`}
+          type="text"
+          placeholder="Tell the agent why… (⏎ confirm · Esc cancel)"
+          bind:value={reason}
+          disabled={busy}
+          onkeydown={handleReasonKeydown}
+        />
+      </div>
+    {/if}
   </div>
 
   <div class="appr-actions" role="group" aria-label="Approval actions">
-    <button
-      type="button"
-      class="appr-btn approve"
-      disabled={busy}
-      onclick={() => void approve(false)}
-    >
-      <Check size={13} />
-      <span>Approve</span>
-    </button>
+    {#if rejecting}
+      <button
+        type="button"
+        class="btn btn-danger"
+        disabled={busy}
+        onclick={() => void confirmReject()}
+      >
+        <X size={13} aria-hidden="true" />
+        <span>Confirm reject</span>
+      </button>
+      <button
+        type="button"
+        class="btn btn-ghost"
+        disabled={busy}
+        onclick={() => void cancelReject()}
+      >
+        Cancel
+      </button>
+    {:else}
+      <button
+        type="button"
+        class="btn btn-primary"
+        data-pending-primary
+        disabled={busy}
+        aria-describedby={editHintId}
+        onclick={() => void approve(isEdited)}
+      >
+        <Check size={13} aria-hidden="true" />
+        <span>{isEdited ? 'Approve edited' : 'Approve'}</span>
+      </button>
 
-    <button
-      type="button"
-      class="appr-btn save-approve"
-      disabled={busy || !isEdited}
-      onclick={() => void approve(true)}
-      title={isEdited ? 'Approve with your edited fields' : 'Edit fields above to enable Save & Approve'}
-    >
-      <Save size={13} />
-      <span>Save &amp; Approve</span>
-    </button>
-
-    <button
-      type="button"
-      class="appr-btn reject"
-      disabled={busy}
-      onclick={() => void reject()}
-    >
-      <X size={13} />
-      <span>Reject</span>
-    </button>
+      <button
+        bind:this={rejectTriggerEl}
+        type="button"
+        class="btn btn-secondary appr-reject-trigger"
+        disabled={busy}
+        onclick={() => void startReject()}
+      >
+        <X size={13} aria-hidden="true" />
+        <span>Reject…</span>
+      </button>
+    {/if}
+    <span id={editHintId} class="appr-edit-hint" aria-live="polite">
+      {#if isEdited}
+        {editedCount} {editedCount === 1 ? 'field' : 'fields'} edited — your changes will be sent
+      {/if}
+    </span>
   </div>
 </section>
 
@@ -467,56 +564,92 @@
   .appr-actions {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: 6px;
   }
 
-  .appr-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 6px 11px;
-    border-radius: 8px;
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-    border: 1px solid var(--border-medium);
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-    transition: background 0.12s ease, opacity 0.12s ease;
-  }
-
-  .appr-btn.approve {
-    background: var(--accent-color);
-    border-color: transparent;
-    color: #ffffff;
-  }
-
-  .appr-btn.approve:hover:not(:disabled) {
-    background: var(--accent-hover);
-  }
-
-  .appr-btn.save-approve {
-    background: rgba(34, 197, 94, 0.14);
-    border-color: rgba(34, 197, 94, 0.35);
-    color: #22c55e;
-  }
-
-  .appr-btn.save-approve:hover:not(:disabled) {
-    background: rgba(34, 197, 94, 0.22);
-  }
-
-  .appr-btn.reject {
-    background: rgba(229, 72, 77, 0.12);
-    border-color: rgba(229, 72, 77, 0.32);
+  .appr-reject-trigger {
     color: var(--danger);
   }
 
-  .appr-btn.reject:hover:not(:disabled) {
-    background: rgba(229, 72, 77, 0.2);
+  .appr-edit-hint {
+    font-size: 11px;
+    color: var(--text-muted);
   }
 
-  .appr-btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
+  .appr-label-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 18px;
+  }
+
+  .appr-field.edited textarea,
+  .appr-field.edited input,
+  .appr-field.edited select {
+    border-color: var(--accent-border);
+  }
+
+  .edited-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 2px 0 7px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 18px;
+  }
+
+  .chip-revert {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 0 6px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+  }
+
+  .chip-revert:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+  }
+
+  .appr-card.pending:not(.compact) {
+    border-left: 3px solid var(--warning);
+    padding-left: 12px;
+  }
+
+  .pending-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--warning);
+    flex-shrink: 0;
+    animation: appr-pulse 1.6s ease-in-out infinite;
+  }
+
+  @keyframes appr-pulse {
+    0%,
+    100% {
+      opacity: 1;
+      box-shadow: 0 0 0 0 var(--warning-border);
+    }
+    50% {
+      opacity: 0.55;
+      box-shadow: 0 0 0 4px transparent;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .pending-dot {
+      animation: none;
+    }
   }
 </style>

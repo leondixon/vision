@@ -5,8 +5,10 @@
     Camera,
     ExternalLink,
     ArrowDown,
-    Loader2
+    Loader2,
+    Sparkles
   } from 'lucide-svelte';
+  import { tick } from 'svelte';
   import ApprovalCard from './ApprovalCard.svelte';
   import ChatComposer from './ChatComposer.svelte';
   import ChatStatusIcon from './ChatStatusIcon.svelte';
@@ -46,7 +48,11 @@
   let composerRef = $state<ReturnType<typeof ChatComposer> | undefined>();
   let dragOver = $state(false);
   let isNearBottom = $state(true);
+  /** `store.messages.length` when the reader scrolled away from the bottom; drives the "↓ N new" pill. */
+  let leftBottomAtCount = $state<number | null>(null);
   let dismissedOptionMsgIds = $state<Record<string, boolean>>({});
+  let pendingAnnouncement = $state('');
+  const announcedPendingIds = new Set<string>();
 
   interface ActiveSelection {
     text: string;
@@ -82,11 +88,10 @@
     return [];
   });
 
-  const activeQuestionOptions = $derived.by(() => {
+  const lastQuestionOptions = $derived.by(() => {
     if (isStreaming || hasPendingInput) return null;
     const lastMsg = store.messages[store.messages.length - 1];
     if (!lastMsg || lastMsg.role !== 'assistant' || !lastMsg.content) return null;
-    if (dismissedOptionMsgIds[lastMsg.id]) return null;
     const { questions, remainingMarkdown } = extractQuestionOptionsWithRemainder(
       stripAcpActivityMarkers(lastMsg.content)
     );
@@ -94,13 +99,32 @@
     return { messageId: lastMsg.id, questions, remainingMarkdown };
   });
 
+  const activeQuestionOptions = $derived(
+    lastQuestionOptions && !dismissedOptionMsgIds[lastQuestionOptions.messageId]
+      ? lastQuestionOptions
+      : null
+  );
+
+  const dismissedSuggestionCount = $derived(
+    lastQuestionOptions && dismissedOptionMsgIds[lastQuestionOptions.messageId]
+      ? lastQuestionOptions.questions.reduce((n, q) => n + q.options.length, 0)
+      : 0
+  );
+
   function dismissQuestionOptions(messageId: string) {
     dismissedOptionMsgIds = { ...dismissedOptionMsgIds, [messageId]: true };
   }
 
+  function restoreQuestionOptions(messageId: string) {
+    const { [messageId]: _restored, ...rest } = dismissedOptionMsgIds;
+    dismissedOptionMsgIds = rest;
+  }
+
   async function submitQuestionOptions(messageId: string, replyText: string) {
     dismissQuestionOptions(messageId);
-    await store.sendMessage(replyText);
+    const sent = store.sendMessage(replyText);
+    followOwnSend();
+    await sent;
   }
 
   const trayApprovals = $derived(
@@ -140,10 +164,74 @@
     }
   });
 
+  // CHAT-05: each chat opens at its latest message; scroll state must not leak across chats.
+  $effect(() => {
+    void store.activeChatId;
+    isNearBottom = true;
+    leftBottomAtCount = null;
+    void tick().then(() => {
+      if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+    });
+  });
+
+  // Follow the user's own message even when they had scrolled up to read history.
+  function followOwnSend() {
+    void tick().then(() => scrollToBottom(false));
+  }
+
+  const unseenAssistantCount = $derived(
+    leftBottomAtCount === null
+      ? 0
+      : store.messages.slice(leftBottomAtCount).filter((m) => m.role === 'assistant').length
+  );
+
+  const pendingCards = $derived([
+    ...store.activeChatPermissions.map((p) => ({
+      id: p.id,
+      text: `Permission required: ${p.title}`
+    })),
+    ...store.activeChatApprovals.map((a) => ({
+      id: a.id,
+      text: `Approval required: ${a.summary}`
+    }))
+  ]);
+
+  // CHAT-03: announce each pending card exactly once, assertively, wherever the reader is.
+  $effect(() => {
+    const fresh = pendingCards.filter((c) => !announcedPendingIds.has(c.id));
+    if (fresh.length === 0) return;
+    for (const c of fresh) announcedPendingIds.add(c.id);
+    pendingAnnouncement = fresh.map((c) => c.text).join('. ');
+  });
+
+  async function jumpToPendingInput() {
+    await tick();
+    const card = scrollEl?.querySelector<HTMLElement>('[data-pending-card]');
+    if (!card) return;
+    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    card.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' });
+    const primary =
+      card.querySelector<HTMLElement>('[data-pending-primary]:not(:disabled)') ??
+      card.querySelector<HTMLElement>('button:not(:disabled)');
+    primary?.focus({ preventScroll: true });
+  }
+
+  function handleScrollPillClick() {
+    if (hasPendingInput) {
+      void jumpToPendingInput();
+    } else {
+      scrollToBottom(true);
+    }
+  }
+
   function handleScroll() {
     if (!scrollEl) return;
     const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
-    isNearBottom = dist < 120;
+    const near = dist < 120;
+    if (near !== isNearBottom) {
+      leftBottomAtCount = near ? null : store.messages.length;
+    }
+    isNearBottom = near;
     if (activeSelection) {
       updateSelectionToolbar();
     }
@@ -264,6 +352,7 @@
       behavior: smooth ? 'smooth' : 'auto'
     });
     isNearBottom = true;
+    leftBottomAtCount = null;
   }
 
   function handleStreamingMarkdownClick(e: MouseEvent) {
@@ -275,9 +364,12 @@
           } else {
             await navigator.clipboard.writeText(code);
           }
-          store.showToast('Code copied');
-        } catch {
-          // ignore
+          store.showToast('Code copied', { variant: 'success' });
+          return true;
+        } catch (err) {
+          const reason = err instanceof Error && err.message ? `: ${err.message}` : '';
+          store.showToast(`Couldn't copy code${reason}`, { variant: 'error' });
+          return false;
         }
       },
       onOpenUrl: (url) => {
@@ -337,6 +429,7 @@
         onDismiss={() => clearSelectionToolbar(true)}
       />
     {/if}
+    <div class="sr-only" aria-live="assertive" aria-atomic="true">{pendingAnnouncement}</div>
     {#if dragOver}
       <div class="drop-overlay">
         <Upload size={26} />
@@ -409,7 +502,7 @@
                 <!-- svelte-ignore a11y_click_events_have_key_events -->
                 <!-- svelte-ignore a11y_no_static_element_interactions -->
                 <div
-                  class="md-content streaming-content selectable"
+                  class="md-content assistant-content streaming-content selectable"
                   onclick={handleStreamingMarkdownClick}
                 >{@html streamHtml}</div>
               </article>
@@ -502,6 +595,7 @@
                   toolCalls={store.streamingToolCalls}
                   thoughts={store.streamingThoughts}
                   {hasPendingInput}
+                  onJumpToPending={() => void jumpToPendingInput()}
                 />
               </div>
             {/if}
@@ -513,17 +607,43 @@
             <button
               type="button"
               class="scroll-to-bottom-btn"
-              onclick={() => scrollToBottom(true)}
-              aria-label="Scroll to latest messages"
-              title="Scroll to bottom"
+              class:needs-input={hasPendingInput}
+              onclick={handleScrollPillClick}
+              aria-label={hasPendingInput
+                ? 'Agent needs your approval. Jump to the pending request'
+                : unseenAssistantCount > 0
+                  ? `${unseenAssistantCount} new ${unseenAssistantCount === 1 ? 'message' : 'messages'}. Scroll to latest`
+                  : 'Scroll to latest messages'}
             >
-              <ArrowDown size={14} aria-hidden="true" />
-              {#if isStreaming}
-                <span>New messages</span>
+              {#if hasPendingInput}
+                <span aria-hidden="true">⚠</span>
+                <span>Needs your approval</span>
+                <ArrowDown size={14} aria-hidden="true" />
+              {:else}
+                <ArrowDown size={14} aria-hidden="true" />
+                {#if unseenAssistantCount > 0}
+                  <span>{unseenAssistantCount} new</span>
+                {:else if isStreaming}
+                  <span>New messages</span>
+                {:else}
+                  <span>Latest</span>
+                {/if}
               {/if}
             </button>
           {/if}
           <div class="composer-dock-inner">
+            {#if !activeQuestionOptions && dismissedSuggestionCount > 0 && lastQuestionOptions}
+              {@const restoreId = lastQuestionOptions.messageId}
+              <button
+                type="button"
+                class="suggestions-restore-chip"
+                onclick={() => restoreQuestionOptions(restoreId)}
+                aria-label={`Show ${dismissedSuggestionCount} suggested answers again`}
+              >
+                <Sparkles size={12} aria-hidden="true" />
+                <span>{dismissedSuggestionCount} suggested {dismissedSuggestionCount === 1 ? 'answer' : 'answers'}</span>
+              </button>
+            {/if}
             {#if activeQuestionOptions}
               <QuestionOptionsCard
                 messageId={activeQuestionOptions.messageId}
@@ -545,7 +665,7 @@
                 }
               />
             {/if}
-            <ChatComposer bind:this={composerRef} placeholder="Reply..." />
+            <ChatComposer bind:this={composerRef} placeholder="Reply..." onSent={followOwnSend} />
           </div>
         </div>
       </div>
@@ -764,8 +884,8 @@
     min-width: 0;
     max-width: 100%;
     overflow-wrap: anywhere;
-    font-size: 13.5px;
-    line-height: 1.52;
+    font-size: 14px;
+    line-height: 1.62;
     color: var(--text-primary);
   }
 
@@ -903,6 +1023,36 @@
     background: var(--bg-surface-hover);
     color: var(--text-strong);
     border-color: var(--accent-border);
+  }
+
+  /* The soft token is translucent, so layer it over an opaque fill to keep text legible over messages. */
+  .scroll-to-bottom-btn.needs-input,
+  .scroll-to-bottom-btn.needs-input:hover {
+    background-color: var(--bg-elevated);
+    background-image: linear-gradient(var(--warning-soft), var(--warning-soft));
+    border-color: var(--warning-border);
+    color: var(--warning);
+    font-weight: 600;
+  }
+
+  .suggestions-restore-chip {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .suggestions-restore-chip:hover {
+    background: var(--bg-surface-hover);
   }
 
   .composer-dock-inner {

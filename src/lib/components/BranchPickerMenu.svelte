@@ -10,7 +10,13 @@
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let popoverEl = $state<HTMLDivElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
+  let listboxEl = $state<HTMLDivElement | null>(null);
   let popoverStyle = $state('');
+  let highlightedIndex = $state(0);
+
+  const instanceUid = Math.random().toString(36).slice(2, 8);
+  const listboxId = `bpm-listbox-${instanceUid}`;
+  const optionId = (idx: number) => `bpm-opt-${instanceUid}-${idx}`;
 
   const POPOVER_WIDTH = 300;
   const EDGE_PAD = 10;
@@ -36,6 +42,22 @@
   const allBranches = $derived(branchInfo?.branches ?? []);
   const filteredBranches = $derived(filterBranches(allBranches, search));
   const showSearch = $derived(allBranches.length > 8);
+  const activeDescendantId = $derived(
+    filteredBranches.length > 0 && highlightedIndex < filteredBranches.length
+      ? optionId(highlightedIndex)
+      : undefined
+  );
+
+  $effect(() => {
+    if (highlightedIndex >= filteredBranches.length) {
+      highlightedIndex = Math.max(0, filteredBranches.length - 1);
+    }
+  });
+
+  $effect(() => {
+    if (!open || !activeDescendantId) return;
+    document.getElementById(activeDescendantId)?.scrollIntoView({ block: 'nearest' });
+  });
 
   const selectedBranch = $derived.by(() => {
     if (activeChat) {
@@ -130,16 +152,16 @@
       if (activeProject) {
         void store.refreshProjectBranches(activeProject.id);
       }
+      const selectedIdx = filteredBranches.findIndex((b) => b.name === selectedBranch);
+      highlightedIndex = selectedIdx >= 0 ? selectedIdx : 0;
       requestAnimationFrame(() => {
         updatePopoverPosition();
         if (showSearch && searchInputEl) {
           searchInputEl.focus();
+        } else if (listboxEl && filteredBranches.length > 0) {
+          listboxEl.focus();
         } else {
-          const firstItem = popoverEl?.querySelector<HTMLButtonElement>(
-            'button[role="menuitemradio"][aria-checked="true"], button[role="menuitemradio"], button[role="menuitemcheckbox"], button[role="menuitem"]'
-          );
-          if (firstItem) firstItem.focus();
-          else popoverEl?.focus();
+          popoverEl?.focus();
         }
       });
     }
@@ -220,33 +242,29 @@
       e.preventDefault();
       e.stopPropagation();
       closeMenu(true);
-      return;
     }
+  }
 
-    const items = Array.from(
-      popoverEl?.querySelectorAll<HTMLButtonElement>(
-        'button[role="menuitemradio"], button[role="menuitemcheckbox"], button[role="menuitem"]'
-      ) ?? []
-    );
-    if (items.length === 0) return;
-
-    const active = document.activeElement as HTMLElement | null;
-    const idx = active ? items.indexOf(active as HTMLButtonElement) : -1;
+  // Shared by the combobox input and the listbox: focus stays put and
+  // aria-activedescendant tracks the highlighted option.
+  function handleListKeydown(e: KeyboardEvent) {
+    const count = filteredBranches.length;
+    if (count === 0) return;
+    const inInput = e.currentTarget === searchInputEl;
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      const next = idx < 0 ? 0 : (idx + 1) % items.length;
-      items[next]?.focus();
+      highlightedIndex = (highlightedIndex + 1) % count;
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      const prev = idx <= 0 ? items.length - 1 : idx - 1;
-      items[prev]?.focus();
-    } else if (e.key === 'Home' && active !== searchInputEl) {
+      highlightedIndex = (highlightedIndex - 1 + count) % count;
+    } else if ((e.key === 'Home' || e.key === 'End') && (!inInput || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
-      items[0]?.focus();
-    } else if (e.key === 'End' && active !== searchInputEl) {
+      highlightedIndex = e.key === 'Home' ? 0 : count - 1;
+    } else if (e.key === 'Enter' || (e.key === ' ' && !inInput)) {
       e.preventDefault();
-      items[items.length - 1]?.focus();
+      const branch = filteredBranches[highlightedIndex];
+      if (branch) void selectBranch(branch.name);
     }
   }
 </script>
@@ -259,7 +277,7 @@
       class="bpm-trigger"
       class:open
       class:worktree-active={isWorktreeMode}
-      aria-haspopup="menu"
+      aria-haspopup="dialog"
       aria-expanded={open}
       aria-label={triggerAriaLabel}
       title={triggerTitle}
@@ -285,7 +303,7 @@
         bind:this={popoverEl}
         class="bpm-popover"
         style={popoverStyle}
-        role="menu"
+        role="dialog"
         aria-label={`Branches for ${activeProject.name}`}
         tabindex="-1"
         onclick={(e) => e.stopPropagation()}
@@ -327,28 +345,53 @@
               bind:value={search}
               placeholder="Filter branches..."
               aria-label="Filter branches"
+              role="combobox"
+              aria-expanded={filteredBranches.length > 0}
+              aria-controls={filteredBranches.length > 0 ? listboxId : undefined}
+              aria-autocomplete="list"
+              aria-activedescendant={activeDescendantId}
+              oninput={() => (highlightedIndex = 0)}
+              onkeydown={handleListKeydown}
               autocomplete="off"
               spellcheck="false"
             />
           </div>
         {/if}
 
-        <div class="bpm-list">
-          {#if loading && allBranches.length === 0}
-            <div class="bpm-empty">Loading branches…</div>
-          {:else if filteredBranches.length === 0}
-            <div class="bpm-empty">No matching branches</div>
-          {:else}
-            {#each filteredBranches as branch (branch.name)}
+        {#if loading && allBranches.length === 0}
+          <div class="bpm-empty" role="status">Loading branches…</div>
+        {:else if filteredBranches.length === 0}
+          <div class="bpm-empty" role="status">No matching branches</div>
+        {:else}
+          <!-- With a filter input the input owns focus (combobox); otherwise the listbox itself
+               takes focus and points at the highlighted option. -->
+          <div
+            bind:this={listboxEl}
+            id={listboxId}
+            class="bpm-list"
+            role="listbox"
+            aria-label="Branches"
+            aria-busy={switching}
+            tabindex={showSearch ? -1 : 0}
+            aria-activedescendant={showSearch ? undefined : activeDescendantId}
+            onkeydown={showSearch ? undefined : handleListKeydown}
+          >
+            {#each filteredBranches as branch, idx (branch.name)}
               {@const checked = selectedBranch === branch.name}
-              <button
-                type="button"
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <div
+                id={optionId(idx)}
                 class="bpm-item"
                 class:selected={checked}
-                role="menuitemradio"
-                aria-checked={checked}
-                disabled={switching}
+                class:highlighted={idx === highlightedIndex}
+                class:busy={switching}
+                role="option"
+                aria-selected={checked}
+                aria-disabled={switching}
+                tabindex="-1"
                 title={branch.name}
+                onmouseenter={() => (highlightedIndex = idx)}
+                onmousedown={(e) => e.preventDefault()}
                 onclick={() => void selectBranch(branch.name)}
               >
                 <span class="bpm-item-left">
@@ -356,12 +399,12 @@
                   <span class="bpm-item-name">{branch.name}</span>
                 </span>
                 {#if checked}
-                  <Check size={15} class="bpm-check" />
+                  <Check size={15} class="bpm-check" aria-hidden="true" />
                 {/if}
-              </button>
+              </div>
             {/each}
-          {/if}
-        </div>
+          </div>
+        {/if}
 
         <div class="bpm-divider" role="separator"></div>
 
@@ -370,8 +413,7 @@
             type="button"
             class="bpm-worktree-item"
             class:selected={store.pendingUseWorktree}
-            role="menuitemcheckbox"
-            aria-checked={store.pendingUseWorktree}
+            aria-pressed={store.pendingUseWorktree}
             onclick={() => void handleWorktreeAction()}
           >
             <GitFork size={15} class="bpm-wt-ico" />
@@ -387,7 +429,6 @@
           <button
             type="button"
             class="bpm-worktree-item"
-            role="menuitem"
             disabled={switching}
             onclick={() => void handleWorktreeAction()}
           >
@@ -570,13 +611,26 @@
     font-weight: 450;
     cursor: pointer;
     text-align: left;
-    transition: background 0.1s ease;
+    transition: background 0.1s ease, box-shadow 0.1s ease;
+    user-select: none;
   }
 
-  .bpm-item:hover,
-  .bpm-item:focus-visible {
+  .bpm-item:hover {
     background: var(--bg-surface-hover);
+  }
+
+  .bpm-list:focus-visible {
     outline: none;
+  }
+
+  /* Keyboard highlight is a ring, separate from the ✓ selection, so it shows on the selected row. */
+  .bpm-list:focus-visible .bpm-item.highlighted,
+  .bpm-search-wrap:focus-within ~ .bpm-list .bpm-item.highlighted {
+    box-shadow: inset 0 0 0 1.5px var(--focus-ring);
+  }
+
+  .bpm-item.highlighted {
+    background: var(--bg-surface-hover);
   }
 
   .bpm-item.selected {
@@ -664,7 +718,7 @@
     line-height: 1.25;
   }
 
-  .bpm-item:disabled,
+  .bpm-item.busy,
   .bpm-worktree-item:disabled {
     opacity: 0.6;
     cursor: wait;

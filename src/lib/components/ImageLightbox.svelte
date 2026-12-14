@@ -1,22 +1,46 @@
 <script lang="ts">
   import { X, ZoomIn, ZoomOut, Download, ChevronLeft, ChevronRight, RotateCcw } from 'lucide-svelte';
+  import { untrack } from 'svelte';
   import { resolveAttachmentUrl } from '../api';
   import { focusTrap } from '../focusTrap';
   import { store } from '../stores/app.svelte';
-  import type { Attachment } from '../types';
+  import type { Attachment, BrowserScreenshot } from '../types';
 
   let zoom = $state(1);
+
+  let stageEl = $state<HTMLDivElement | null>(null);
+  let imgEl = $state<HTMLImageElement | null>(null);
+  let naturalWidth = $state(0);
+  let naturalHeight = $state(0);
+  let fitScale = $state(1);
+  let panning = $state<{ pointerId: number; x: number; y: number; left: number; top: number } | null>(
+    null
+  );
+
+  function screenshotToAttachment(shot: BrowserScreenshot): Attachment {
+    return {
+      id: shot.id,
+      filename: shot.filename,
+      original_name: shot.title || shot.filename,
+      mime: 'image/png',
+      size: 0,
+      url: shot.url,
+      is_image: true,
+      created_at: shot.created_at
+    };
+  }
 
   const galleryImages = $derived.by((): Attachment[] => {
     const current = store.lightboxAttachment;
     if (!current) return [];
 
-    const fromMessages: Attachment[] = store.messages.flatMap((m) =>
-      m.attachments.filter((a) => a.is_image)
-    );
+    const all: Attachment[] = [
+      ...store.messages.flatMap((m) => m.attachments.filter((a) => a.is_image)),
+      ...store.activeChatScreenshots.map(screenshotToAttachment)
+    ];
 
-    if (fromMessages.some((a) => a.id === current.id)) {
-      return fromMessages;
+    if (all.some((a) => a.id === current.id)) {
+      return all;
     }
 
     return [current];
@@ -30,22 +54,114 @@
 
   const hasMultiple = $derived(galleryImages.length > 1);
 
-  // Reset zoom whenever image changes
+  // Reset zoom whenever the image changes. Effects run after render, so a cached image may
+  // already be complete (its load event fired or never will): read its size directly then.
   $effect(() => {
     void store.lightboxAttachment?.id;
-    zoom = 1;
+    const img = imgEl;
+    untrack(() => {
+      zoom = 1;
+      panning = null;
+      if (img?.complete && img.naturalWidth > 0) {
+        naturalWidth = img.naturalWidth;
+        naturalHeight = img.naturalHeight;
+        computeFitScale();
+      } else {
+        naturalWidth = 0;
+        naturalHeight = 0;
+      }
+    });
   });
+
+  const MIN_ZOOM = 0.5;
+  const MAX_ZOOM = 3;
+
+  // Zoom is relative to the fit-to-stage size; the image is sized by layout (not transform)
+  // so zooming past the stage grows the scroll area and every edge stays reachable.
+  const displayWidth = $derived(naturalWidth > 0 ? Math.round(naturalWidth * fitScale * zoom) : 0);
+  const displayHeight = $derived(naturalHeight > 0 ? Math.round(naturalHeight * fitScale * zoom) : 0);
+  const canPan = $derived.by(() => {
+    if (!stageEl || displayWidth === 0) return false;
+    return displayWidth > stageEl.clientWidth || displayHeight > stageEl.clientHeight;
+  });
+
+  function computeFitScale() {
+    if (naturalWidth === 0 || naturalHeight === 0) return;
+    const maxW = window.innerWidth * 0.82;
+    const maxH = window.innerHeight * 0.74;
+    fitScale = Math.min(1, maxW / naturalWidth, maxH / naturalHeight);
+  }
+
+  function handleImageLoad(e: Event) {
+    const img = e.currentTarget as HTMLImageElement;
+    naturalWidth = img.naturalWidth;
+    naturalHeight = img.naturalHeight;
+    computeFitScale();
+  }
+
+  function setZoom(next: number, anchor?: { clientX: number; clientY: number }) {
+    const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(next * 100) / 100));
+    if (clamped === zoom) return;
+    const el = stageEl;
+    if (!el) {
+      zoom = clamped;
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    const ax = anchor ? anchor.clientX - rect.left : el.clientWidth / 2;
+    const ay = anchor ? anchor.clientY - rect.top : el.clientHeight / 2;
+    const ratio = clamped / zoom;
+    const targetLeft = (el.scrollLeft + ax) * ratio - ax;
+    const targetTop = (el.scrollTop + ay) * ratio - ay;
+    zoom = clamped;
+    requestAnimationFrame(() => {
+      el.scrollLeft = targetLeft;
+      el.scrollTop = targetTop;
+    });
+  }
+
+  function handleWheel(e: WheelEvent) {
+    if (!(e.metaKey || e.ctrlKey)) return;
+    e.preventDefault();
+    const factor = Math.exp(-e.deltaY * 0.0025);
+    setZoom(zoom * factor, e);
+  }
+
+  function handlePointerDown(e: PointerEvent) {
+    if (!canPan || !stageEl || e.button !== 0) return;
+    e.preventDefault();
+    stageEl.setPointerCapture(e.pointerId);
+    panning = {
+      pointerId: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      left: stageEl.scrollLeft,
+      top: stageEl.scrollTop
+    };
+  }
+
+  function handlePointerMove(e: PointerEvent) {
+    if (!panning || !stageEl || e.pointerId !== panning.pointerId) return;
+    stageEl.scrollLeft = panning.left - (e.clientX - panning.x);
+    stageEl.scrollTop = panning.top - (e.clientY - panning.y);
+  }
+
+  function endPan(e: PointerEvent) {
+    if (!panning || e.pointerId !== panning.pointerId) return;
+    stageEl?.releasePointerCapture(e.pointerId);
+    panning = null;
+  }
 
   function close() {
     store.lightboxAttachment = null;
   }
 
   function zoomIn() {
-    zoom = Math.min(3, Math.round((zoom + 0.25) * 100) / 100);
+    setZoom(zoom + 0.25);
   }
 
   function zoomOut() {
-    zoom = Math.max(0.5, Math.round((zoom - 0.25) * 100) / 100);
+    setZoom(zoom - 0.25);
   }
 
   function resetZoom() {
@@ -101,7 +217,7 @@
   }
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
+<svelte:window onkeydown={handleKeydown} onresize={computeFitScale} />
 
 {#if store.lightboxAttachment}
   {@const att = store.lightboxAttachment}
@@ -122,18 +238,20 @@
         type="button"
         class="lb-tool-btn"
         onclick={zoomOut}
-        disabled={zoom <= 0.5}
+        disabled={zoom <= MIN_ZOOM}
         title="Zoom out (-)"
         aria-label="Zoom out"
       >
         <ZoomOut size={16} />
       </button>
-      <span class="lb-zoom-label">{Math.round(zoom * 100)}%</span>
+      <span class="lb-zoom-label" aria-live="polite" aria-atomic="true">
+        <span class="sr-only">Zoom </span>{Math.round(zoom * 100)}%
+      </span>
       <button
         type="button"
         class="lb-tool-btn"
         onclick={zoomIn}
-        disabled={zoom >= 3}
+        disabled={zoom >= MAX_ZOOM}
         title="Zoom in (+)"
         aria-label="Zoom in"
       >
@@ -205,11 +323,28 @@
     {/if}
 
     <div class="lb-content" onclick={(e) => e.stopPropagation()}>
-      <div class="lb-stage">
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        bind:this={stageEl}
+        class="lb-stage"
+        class:can-pan={canPan}
+        class:panning={panning !== null}
+        title={canPan ? 'Drag to pan · ⌘+scroll to zoom' : '⌘+scroll to zoom'}
+        onwheel={handleWheel}
+        onpointerdown={handlePointerDown}
+        onpointermove={handlePointerMove}
+        onpointerup={endPan}
+        onpointercancel={endPan}
+      >
         <img
+          bind:this={imgEl}
           src={resolveAttachmentUrl(att.url)}
           alt={att.original_name}
-          style:transform="scale({zoom})"
+          draggable="false"
+          onload={handleImageLoad}
+          style:width={displayWidth > 0 ? `${displayWidth}px` : undefined}
+          style:height={displayHeight > 0 ? `${displayHeight}px` : undefined}
+          class:sized={displayWidth > 0}
         />
       </div>
       <div class="lb-caption">
@@ -355,10 +490,19 @@
     max-width: 84vw;
     max-height: 76vh;
     overflow: auto;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    display: grid;
+    place-items: safe center;
     border-radius: 14px;
+    overscroll-behavior: contain;
+  }
+
+  .lb-stage.can-pan {
+    cursor: grab;
+  }
+
+  .lb-stage.panning {
+    cursor: grabbing;
+    user-select: none;
   }
 
   .lb-stage img {
@@ -366,8 +510,13 @@
     max-height: 74vh;
     border-radius: 14px;
     box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
-    transform-origin: center center;
-    transition: transform 0.16s ease;
+    -webkit-user-drag: none;
+  }
+
+  /* Once natural size is known, layout size drives zoom; drop the fit caps so it can grow. */
+  .lb-stage img.sized {
+    max-width: none;
+    max-height: none;
   }
 
   .lb-caption {

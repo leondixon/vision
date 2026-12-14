@@ -64,6 +64,8 @@
   const instanceUid = Math.random().toString(36).slice(2, 8);
   const permSelectId = `mpm-perm-${instanceUid}`;
   const permDescId = `mpm-perm-desc-${instanceUid}`;
+  const listboxId = `mpm-listbox-${instanceUid}`;
+  const optionId = (key: string) => `mpm-opt-${instanceUid}-${key.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
 
   const selectedModelId = $derived((value ?? store.activeModel ?? 'neon').trim() || 'neon');
   const activeAgentId = $derived(store.activeAgentId);
@@ -129,6 +131,16 @@
     if (highlightedIndex >= filteredFamilies.length) {
       highlightedIndex = Math.max(0, filteredFamilies.length - 1);
     }
+  });
+
+  const highlightedFamily = $derived(filteredFamilies[highlightedIndex] ?? null);
+  const activeDescendantId = $derived(
+    highlightedFamily ? optionId(`${highlightedFamily.agentId ?? 'default'}-${highlightedFamily.key}`) : undefined
+  );
+
+  $effect(() => {
+    if (!open || !activeDescendantId) return;
+    document.getElementById(activeDescendantId)?.scrollIntoView({ block: 'nearest' });
   });
 
   function selectModelId(modelId: string, agentId?: string) {
@@ -240,6 +252,9 @@
       return;
     }
 
+    // Listbox navigation belongs to the combobox input only; the effort slider uses arrows too.
+    if (document.activeElement !== searchInputEl) return;
+
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (filteredFamilies.length > 0) {
@@ -251,7 +266,12 @@
         highlightedIndex =
           (highlightedIndex - 1 + filteredFamilies.length) % filteredFamilies.length;
       }
-    } else if (e.key === 'Enter' && document.activeElement === searchInputEl) {
+    } else if ((e.key === 'Home' || e.key === 'End') && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      if (filteredFamilies.length > 0) {
+        highlightedIndex = e.key === 'Home' ? 0 : filteredFamilies.length - 1;
+      }
+    } else if (e.key === 'Enter') {
       e.preventDefault();
       const fam = filteredFamilies[highlightedIndex];
       if (fam) {
@@ -271,7 +291,7 @@
     class="mpm-trigger"
     class:compact
     class:open
-    aria-haspopup="menu"
+    aria-haspopup="dialog"
     aria-expanded={open}
     aria-label={activeEffortVariant
       ? `Model: ${activeFamilyLabel}, ${activeEffortVariant.label} effort, ${activePermissionMode.name} permissions`
@@ -322,27 +342,37 @@
           bind:value={search}
           placeholder="Search models..."
           aria-label="Search models"
+          role="combobox"
+          aria-expanded="true"
+          aria-controls={listboxId}
+          aria-autocomplete="list"
+          aria-activedescendant={activeDescendantId}
           autocomplete="off"
           spellcheck="false"
         />
       </div>
 
-      <div class="mpm-list" role="menu" aria-label="Models">
+      <div class="mpm-list" id={listboxId} role="listbox" aria-label="Models">
         {#if filteredFamilies.length === 0}
-          <div class="mpm-empty">No matching models</div>
+          <div class="mpm-empty" role="presentation">No matching models</div>
         {:else}
           {#each filteredFamilies as fam, idx (`${fam.agentId ?? 'default'}:${fam.key}`)}
             {@const isSelected =
               activeFamily?.key === fam.key && activeFamily?.agentId === fam.agentId}
             {@const famBrand = getModelBrand(fam.label || fam.fallbackModelId)}
-            <button
-              type="button"
+            <!-- Options are not tab stops: focus stays in the combobox and aria-activedescendant
+                 points here, per the WAI-ARIA combobox pattern. -->
+            <!-- svelte-ignore a11y_click_events_have_key_events -->
+            <div
+              id={optionId(`${fam.agentId ?? 'default'}-${fam.key}`)}
               class="mpm-item"
               class:selected={isSelected}
-              class:highlighted={idx === highlightedIndex && !isSelected}
-              role="menuitemradio"
-              aria-checked={isSelected}
+              class:highlighted={idx === highlightedIndex}
+              role="option"
+              aria-selected={isSelected}
+              tabindex="-1"
               onmouseenter={() => (highlightedIndex = idx)}
+              onmousedown={(e) => e.preventDefault()}
               onclick={() => pickFamily(fam)}
             >
               <span class="mpm-item-left">
@@ -357,9 +387,9 @@
                 {/if}
               </span>
               {#if isSelected}
-                <Check size={15} class="mpm-check" />
+                <Check size={15} class="mpm-check" aria-hidden="true" />
               {/if}
-            </button>
+            </div>
           {/each}
         {/if}
       </div>
@@ -612,17 +642,26 @@
     font-weight: 450;
     text-align: left;
     cursor: pointer;
-    transition: background 0.1s ease;
+    transition: background 0.1s ease, box-shadow 0.1s ease;
+    user-select: none;
   }
 
-  .mpm-item:hover,
-  .mpm-item.highlighted {
+  .mpm-item:hover {
     background: var(--bg-surface-hover);
   }
 
   .mpm-item.selected {
     background: var(--bg-surface-active);
     color: var(--text-strong);
+  }
+
+  /* Highlight is a ring, independent of the ✓ selection, so it stays visible on the selected row. */
+  .mpm-item.highlighted {
+    box-shadow: inset 0 0 0 1.5px var(--focus-ring);
+  }
+
+  .mpm-item.highlighted:not(.selected) {
+    background: var(--bg-surface-hover);
   }
 
   .mpm-item-left {

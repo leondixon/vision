@@ -21,11 +21,55 @@
     );
   });
 
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+  const modLabel = isMac ? '⌘⇧' : 'Ctrl+Shift+';
+
+  function toolbarButtons(): HTMLButtonElement[] {
+    return toolbarEl ? Array.from(toolbarEl.querySelectorAll<HTMLButtonElement>('button')) : [];
+  }
+
+  $effect(() => {
+    // Window-level so shortcuts work while focus is still in the selected transcript text.
+    const onWindowKeydown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey) {
+        if (e.code === 'KeyQ') {
+          e.preventDefault();
+          onQuote();
+        } else if (e.code === 'KeyS') {
+          e.preventDefault();
+          onSideChat();
+        }
+        return;
+      }
+      if (e.altKey && e.key === 'ArrowDown' && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        toolbarButtons()[0]?.focus();
+      }
+    };
+    window.addEventListener('keydown', onWindowKeydown);
+    return () => window.removeEventListener('keydown', onWindowKeydown);
+  });
+
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
       onDismiss?.();
+      return;
+    }
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
+      const buttons = toolbarButtons();
+      if (buttons.length === 0) return;
+      e.preventDefault();
+      const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+      let next: number;
+      if (e.key === 'Home') next = 0;
+      else if (e.key === 'End') next = buttons.length - 1;
+      else {
+        const delta = e.key === 'ArrowRight' ? 1 : -1;
+        next = current < 0 ? 0 : (current + delta + buttons.length) % buttons.length;
+      }
+      buttons[next].focus();
     }
   }
 </script>
@@ -36,7 +80,8 @@
   class="selection-toolbar"
   role="toolbar"
   tabindex="-1"
-  aria-label="Selection actions"
+  aria-label="Selection actions (Alt+Down to focus)"
+  aria-orientation="horizontal"
   style:top={`${top}px`}
   style:left={`${left}px`}
   onmousedown={(e) => e.preventDefault()}
@@ -47,7 +92,8 @@
     class="sel-btn"
     onclick={onQuote}
     aria-label="Quote selected text in reply"
-    title="Quote in reply"
+    aria-keyshortcuts="Meta+Shift+Q Control+Shift+Q"
+    title={`Quote in reply (${modLabel}Q)`}
   >
     <Quote size={13} aria-hidden="true" />
     <span>Quote</span>
@@ -56,9 +102,11 @@
   <button
     type="button"
     class="sel-btn accent"
+    tabindex="-1"
     onclick={onSideChat}
     aria-label="Start a side chat about selected text"
-    title="Start side chat"
+    aria-keyshortcuts="Meta+Shift+S Control+Shift+S"
+    title={`Start side chat (${modLabel}S)`}
   >
     <MessagesSquare size={13} aria-hidden="true" />
     <span>Side chat</span>
@@ -133,7 +181,7 @@
   }
 
   .sel-btn:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring, var(--accent-color));
     outline-offset: 1px;
   }
 </style>

@@ -34,11 +34,39 @@
         return 'Pending';
     }
   }
+
+  const statuses = $derived(entries.map((e) => normalizeStatus(e.status)));
+  const doneCount = $derived(statuses.filter((s) => s === 'completed' || s === 'skipped').length);
+  const failedCount = $derived(statuses.filter((s) => s === 'failed').length);
+
+  // Announce only progress transitions; re-reading the whole plan on every update spams screen readers.
+  let announcement = $state('');
+  let lastDone: number | null = null;
+  let lastFailed: number | null = null;
+  $effect(() => {
+    const done = doneCount;
+    const failed = failedCount;
+    const total = entries.length;
+    if (!live || lastDone === null || lastFailed === null) {
+      lastDone = done;
+      lastFailed = failed;
+      return;
+    }
+    if (failed > lastFailed) {
+      announcement = `Step failed (${failed} failed of ${total})`;
+    } else if (done > lastDone) {
+      announcement = done >= total ? 'Plan complete' : `Step ${done} of ${total} complete`;
+    }
+    lastDone = done;
+    lastFailed = failed;
+  });
 </script>
 
+<span class="sr-only" aria-live="polite" aria-atomic="true">{announcement}</span>
+
 {#if entries.length > 0}
-  <div class="plan-status" role="status" aria-label="Task breakdown">
-    <ol class="plan-list" aria-live={live ? 'polite' : 'off'}>
+  <div class="plan-status" role="group" aria-label={`Task breakdown, ${doneCount} of ${entries.length} done`}>
+    <ol class="plan-list">
       {#each entries as entry, idx (idx)}
         {@const st = normalizeStatus(entry.status)}
         <li
@@ -103,7 +131,7 @@
   }
 
   .plan-item.is-completed .plan-icon {
-    color: #22c55e;
+    color: var(--success);
   }
 
   .plan-item.is-completed .plan-content {

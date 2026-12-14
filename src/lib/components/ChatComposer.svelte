@@ -15,7 +15,9 @@
     Clock,
     Sparkles,
     Quote,
-    MessagesSquare
+    MessagesSquare,
+    RotateCcw,
+    AlertCircle
   } from 'lucide-svelte';
   import BranchPickerMenu from './BranchPickerMenu.svelte';
   import ContextWindowPopover from './ContextWindowPopover.svelte';
@@ -41,14 +43,18 @@
     previewUrl?: string;
     uploading: boolean;
     attachment: Attachment | null;
+    error?: string;
+    upload?: () => Promise<Attachment>;
   }
 
   interface Props {
     placeholder?: string;
     autofocus?: boolean;
+    /** Fired right after the user submits (send or queue) so the transcript can follow. */
+    onSent?: () => void;
   }
 
-  let { placeholder = 'Reply...', autofocus = false }: Props = $props();
+  let { placeholder = 'Reply...', autofocus = false, onSent }: Props = $props();
 
   let draftChatId = $state<string | null>(store.activeChatId);
   let draft = $state(loadComposerDraft(store.activeChatId));
@@ -67,6 +73,11 @@
   let slashDismissedKey = $state<string | null>(null);
   let wasSlashMenuOpen = false;
   let nextAttSeq = 0;
+  let inputFocused = $state(false);
+  let queueAnnouncement = $state('');
+  let lastQueueCount: number | null = null;
+  let flashCtxIds = $state<Record<string, boolean>>({});
+  let knownCtxIds: Set<string> | null = null;
 
   const uploading = $derived(pendingItems.some((item) => item.uploading));
   const readyAttachments = $derived(
@@ -86,6 +97,35 @@
   const queuedMessages = $derived(store.activeChatQueuedMessages);
   const effectivePlaceholder = $derived(isStreaming ? 'Queue a follow-up…' : placeholder);
   const activeProject = $derived(store.activeProject);
+  const sendHint = $derived(
+    store.settings.send_with_cmd_enter ? '⌘⏎ send · ⏎ newline' : '⏎ send · ⇧⏎ newline'
+  );
+
+  // Flash context pills added from elsewhere (e.g. side chat "Quote as outcome") so the user sees where it went.
+  $effect(() => {
+    const ids = store.pendingContextItems.map((item) => item.id);
+    if (knownCtxIds) {
+      const added = ids.filter((id) => !knownCtxIds!.has(id));
+      if (added.length > 0) {
+        flashCtxIds = { ...flashCtxIds, ...Object.fromEntries(added.map((id) => [id, true])) };
+        setTimeout(() => {
+          const next = { ...flashCtxIds };
+          for (const id of added) delete next[id];
+          flashCtxIds = next;
+        }, 1000);
+      }
+    }
+    knownCtxIds = new Set(ids);
+  });
+
+  // Announce only queue growth; a live region on the whole list re-reads every item.
+  $effect(() => {
+    const count = queuedMessages.length;
+    if (lastQueueCount !== null && count > lastQueueCount) {
+      queueAnnouncement = `Message queued (${count})`;
+    }
+    lastQueueCount = count;
+  });
 
   const slashMatch = $derived(matchSlashTrigger(draft, slashCursorPos));
   const slashMatchKey = $derived(slashMatch ? `${slashMatch.start}:${slashMatch.query}` : null);
@@ -239,10 +279,28 @@
   }
 
   function failPendingUpload(key: string, message: string) {
+    pendingItems = pendingItems.map((item) =>
+      item.key === key ? { ...item, uploading: false, error: message } : item
+    );
+    store.showToast(message, { variant: 'error' });
+  }
+
+  async function runUpload(key: string, upload: () => Promise<Attachment>) {
+    try {
+      finishPendingUpload(key, await upload());
+    } catch (e: any) {
+      failPendingUpload(key, e?.message || 'Upload failed');
+    }
+  }
+
+  function retryAttachment(key: string) {
     const target = pendingItems.find((item) => item.key === key);
-    if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
-    pendingItems = pendingItems.filter((item) => item.key !== key);
-    store.showToast(message);
+    if (!target?.upload || target.uploading) return;
+    const upload = target.upload;
+    pendingItems = pendingItems.map((item) =>
+      item.key === key ? { ...item, uploading: true, error: undefined } : item
+    );
+    void runUpload(key, upload);
   }
 
   export async function addFiles(files: FileList | File[]) {
@@ -261,23 +319,15 @@
           isImage,
           previewUrl,
           uploading: true,
-          attachment: null
+          attachment: null,
+          upload: () => store.uploadAttachmentRaw(file)
         } satisfies ComposerAttachment
       };
     });
 
     pendingItems = [...pendingItems, ...entries.map((e) => e.item)];
 
-    await Promise.all(
-      entries.map(async ({ file, item }) => {
-        try {
-          const uploaded = await store.uploadAttachmentRaw(file);
-          finishPendingUpload(item.key, uploaded);
-        } catch (e: any) {
-          failPendingUpload(item.key, e?.message || 'Upload failed');
-        }
-      })
-    );
+    await Promise.all(entries.map(({ item }) => runUpload(item.key, item.upload)));
   }
 
   async function handleAttachClick() {
@@ -303,22 +353,14 @@
           name: ref.name,
           isImage: ref.isImage,
           uploading: true,
-          attachment: null
+          attachment: null,
+          upload: () => window.clankers!.uploadPickedFile!(ref.token)
         } satisfies ComposerAttachment
       }));
 
       pendingItems = [...pendingItems, ...entries.map((e) => e.item)];
 
-      await Promise.all(
-        entries.map(async ({ ref, item }) => {
-          try {
-            const uploaded = await window.clankers!.uploadPickedFile!(ref.token);
-            finishPendingUpload(item.key, uploaded);
-          } catch (e: any) {
-            failPendingUpload(item.key, e?.message || 'Upload failed');
-          }
-        })
-      );
+      await Promise.all(entries.map(({ item }) => runUpload(item.key, item.upload)));
       return;
     }
 
@@ -342,25 +384,13 @@
           name: f.name,
           isImage: f.mime.startsWith('image/'),
           uploading: true,
-          attachment: null
+          attachment: null,
+          upload: () => store.uploadAttachment({ name: f.name, mime: f.mime, base64: f.base64 })
         } satisfies ComposerAttachment
       }));
       pendingItems = [...pendingItems, ...entries.map((e) => e.item)];
 
-      await Promise.all(
-        entries.map(async ({ file, item }) => {
-          try {
-            const uploaded = await store.uploadAttachment({
-              name: file.name,
-              mime: file.mime,
-              base64: file.base64
-            });
-            finishPendingUpload(item.key, uploaded);
-          } catch (e: any) {
-            failPendingUpload(item.key, e?.message || 'Upload failed');
-          }
-        })
-      );
+      await Promise.all(entries.map(({ item }) => runUpload(item.key, item.upload)));
       return;
     }
 
@@ -425,6 +455,7 @@
     try {
       const started = await store.sendMessage(text, atts);
       if (started) {
+        onSent?.();
         for (const item of itemsSnapshot) {
           if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
         }
@@ -512,6 +543,20 @@
       }
     }
 
+    if (
+      e.key === 'Escape' &&
+      isStreaming &&
+      !repoMenuOpen &&
+      !e.isComposing &&
+      draft.trim().length === 0 &&
+      !e.defaultPrevented
+    ) {
+      // Esc in an empty composer stops the run; preventDefault keeps App from closing the drawer.
+      e.preventDefault();
+      void store.stopGeneration();
+      return;
+    }
+
     if (e.key !== 'Enter') return;
     const useCmdEnter = store.settings.send_with_cmd_enter;
     if (useCmdEnter) {
@@ -548,9 +593,10 @@
 </script>
 
 <div class="composer-wrap">
+  <span class="sr-only" aria-live="polite" aria-atomic="true">{queueAnnouncement}</span>
   {#if queuedMessages.length > 0 && store.activeChatId}
     {@const activeChatId = store.activeChatId}
-    <div class="queue-tray" role="region" aria-label="Queued messages" aria-live="polite">
+    <div class="queue-tray" role="region" aria-label="Queued messages">
       <div class="queue-header">
         <span class="queue-title">
           <Clock size={12} aria-hidden="true" />
@@ -655,6 +701,7 @@
           class="ctx-card"
           class:ctx-quote={item.kind === 'quote'}
           class:ctx-side-chat={item.kind === 'side_chat'}
+          class:ctx-flash={flashCtxIds[item.id]}
           title={item.snippet}
         >
           <span class="ctx-icon" aria-hidden="true">
@@ -699,9 +746,13 @@
         <div
           class="att-chip"
           class:uploading={item.uploading}
+          class:failed={Boolean(item.error)}
           aria-busy={item.uploading ? 'true' : undefined}
+          title={item.error ? `Upload failed: ${item.error}` : undefined}
         >
-          {#if item.isImage && thumbSrc}
+          {#if item.error}
+            <AlertCircle size={12} class="att-fail-ico" aria-hidden="true" />
+          {:else if item.isImage && thumbSrc}
             <img src={thumbSrc} alt={item.name} class="att-thumb" />
           {:else if item.uploading}
             <span class="att-spinner" aria-hidden="true"></span>
@@ -709,6 +760,21 @@
             <Paperclip size={12} />
           {/if}
           <span class="att-name">{item.name}</span>
+          {#if item.error}
+            <span class="sr-only">upload failed</span>
+            {#if item.upload}
+              <button
+                type="button"
+                class="att-retry"
+                onclick={() => retryAttachment(item.key)}
+                aria-label={`Retry uploading ${item.name}`}
+                title="Retry upload"
+              >
+                <RotateCcw size={11} aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+            {/if}
+          {/if}
           <button
             type="button"
             class="att-remove"
@@ -833,10 +899,16 @@
           syncSlashCursor();
         }
       }}
+      aria-describedby="composer-send-hint"
       onkeydown={handleKeydown}
       onpaste={handlePaste}
+      onfocus={() => (inputFocused = true)}
+      onblur={() => (inputFocused = false)}
     ></textarea>
   </div>
+  <p id="composer-send-hint" class="composer-hint" class:visible={inputFocused}>
+    {sendHint}{#if isStreaming} · <span>queues while running · Esc stops</span>{/if}
+  </p>
 
   <input
     bind:this={fileInputEl}
@@ -849,7 +921,20 @@
   />
 
   <div class="composer-bar">
-    <div class="composer-left">
+    <div class="composer-left" role="group" aria-label="Attachments and workspace">
+      <button
+        type="button"
+        class="plus-btn"
+        class:picking
+        onclick={() => void handleAttachClick()}
+        disabled={picking}
+        aria-busy={picking || uploading ? 'true' : undefined}
+        title="Attach files or images"
+        aria-label="Attach files or images"
+      >
+        <Paperclip size={15} aria-hidden="true" />
+      </button>
+
       <div class="repo-anchor">
         <button
           bind:this={repoTriggerEl}
@@ -952,46 +1037,43 @@
       <BranchPickerMenu />
     </div>
 
-    <div class="composer-right">
+    <div class="composer-right" role="group" aria-label="Model and send controls">
+      <ModelPickerMenu />
+
+      <span class="bar-sep" aria-hidden="true"></span>
+
       <ContextWindowPopover />
 
       <UsagePopover />
 
-      <ModelPickerMenu />
-
-      <button
-        type="button"
-        class="plus-btn"
-        class:picking
-        onclick={() => void handleAttachClick()}
-        disabled={picking}
-        aria-busy={picking || uploading ? 'true' : undefined}
-        title="Attach files or images"
-        aria-label="Attach files or images"
-      >
-        <Plus size={17} />
-      </button>
-
       {#if isStreaming}
         <button
           type="button"
-          class="stop-btn"
+          class="stop-pill"
           onclick={() => void store.stopGeneration()}
-          title="Stop generating"
+          title="Stop generating (Esc in an empty composer)"
           aria-label="Stop generating"
+          aria-keyshortcuts="Escape"
         >
-          <Square size={11} fill="currentColor" />
+          <Square size={9} fill="currentColor" aria-hidden="true" />
+          <span>Stop</span>
+          <kbd aria-hidden="true">⎋</kbd>
         </button>
         <button
           type="button"
-          class="send-btn"
+          class="send-btn queue"
           class:ready={canSend}
           disabled={!canSend}
           onclick={() => void submit()}
           title="Queue message"
-          aria-label="Queue message"
+          aria-label={queuedMessages.length > 0
+            ? `Queue message (${queuedMessages.length} queued)`
+            : 'Queue message'}
         >
-          <ArrowUp size={16} />
+          <Clock size={14} aria-hidden="true" />
+          {#if queuedMessages.length > 0}
+            <span class="queue-badge" aria-hidden="true">{queuedMessages.length}</span>
+          {/if}
         </button>
       {:else}
         <button
@@ -1675,8 +1757,7 @@
     color: var(--text-strong);
   }
 
-  .send-btn,
-  .stop-btn {
+  .send-btn {
     width: 32px;
     height: 32px;
     border-radius: 50%;
@@ -1712,8 +1793,124 @@
     animation: att-spin 0.65s linear infinite;
   }
 
-  .stop-btn {
-    background: var(--danger);
+  .stop-pill {
+    height: 30px;
+    padding: 0 10px 0 9px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--danger) 55%, transparent);
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+    color: var(--danger);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s ease;
+  }
+
+  .stop-pill:hover {
+    background: color-mix(in srgb, var(--danger) 20%, transparent);
+  }
+
+  .stop-pill kbd {
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    opacity: 0.75;
+  }
+
+  .send-btn.queue {
+    position: relative;
+  }
+
+  .queue-badge {
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--accent-color);
     color: #fff;
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 16px;
+    text-align: center;
+    box-shadow: 0 0 0 2px var(--bg-surface);
+  }
+
+  .bar-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--border-subtle);
+    margin: 0 2px;
+  }
+
+  .composer-hint {
+    margin: 2px 2px 0;
+    font-size: 11px;
+    line-height: 1.3;
+    color: var(--text-muted);
+    opacity: 0;
+    height: 0;
+    overflow: hidden;
+    transition: opacity 0.12s ease;
+  }
+
+  .composer-hint.visible {
+    opacity: 1;
+    height: auto;
+  }
+
+  .ctx-card.ctx-flash {
+    animation: ctx-flash 1s ease-out;
+  }
+
+  @keyframes ctx-flash {
+    0%,
+    40% {
+      box-shadow: 0 0 0 2px var(--accent-color);
+    }
+    100% {
+      box-shadow: 0 0 0 0 transparent;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .ctx-card.ctx-flash {
+      animation: none;
+      outline: 2px solid var(--accent-color);
+    }
+  }
+
+  .att-chip.failed {
+    border-color: color-mix(in srgb, var(--danger) 60%, transparent);
+    background: color-mix(in srgb, var(--danger) 10%, transparent);
+    color: var(--danger);
+  }
+
+  .att-chip :global(.att-fail-ico) {
+    color: var(--danger);
+    flex-shrink: 0;
+  }
+
+  .att-retry {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 6px;
+    border: 1px solid color-mix(in srgb, var(--danger) 45%, transparent);
+    background: transparent;
+    color: var(--danger);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .att-retry:hover {
+    background: color-mix(in srgb, var(--danger) 16%, transparent);
   }
 </style>

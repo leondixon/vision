@@ -13,6 +13,8 @@
     thoughts?: string[];
     /** Running session paused on a permission/approval: show the broken cog. */
     hasPendingInput?: boolean;
+    /** While blocked, the trigger takes the user to the pending card instead of toggling details. */
+    onJumpToPending?: () => void;
   }
 
   let {
@@ -20,7 +22,8 @@
     startedAt,
     toolCalls = [],
     thoughts = [],
-    hasPendingInput = false
+    hasPendingInput = false,
+    onJumpToPending
   }: Props = $props();
 
   let expanded = $state(false);
@@ -39,6 +42,25 @@
   const elapsedText = $derived(formatElapsedDuration(Math.max(0, now - startedAt)));
   const hasActivity = $derived(toolCalls.length > 0 || thoughts.length > 0);
   const displayLabel = $derived(hasPendingInput ? 'Waiting for your input' : label);
+  const jumpsToPending = $derived(hasPendingInput && !!onJumpToPending);
+
+  // Announce only settled label transitions: tool status can flip several times a second.
+  let announcement = $state('');
+  $effect(() => {
+    const next = displayLabel;
+    const handle = setTimeout(() => {
+      announcement = next;
+    }, 1200);
+    return () => clearTimeout(handle);
+  });
+
+  function handleTriggerClick() {
+    if (jumpsToPending) {
+      onJumpToPending?.();
+      return;
+    }
+    expanded = !expanded;
+  }
 
   function formatJson(val: unknown): string {
     if (typeof val === 'string') return val;
@@ -57,25 +79,33 @@
   }
 </script>
 
-<div class="live-status" role="status" aria-live="polite" aria-atomic="false">
+<div class="live-status">
+  <span class="sr-only" aria-live="polite" aria-atomic="true">{announcement}</span>
   <button
     type="button"
     class="live-status-trigger"
     class:expanded
-    aria-expanded={expanded}
-    aria-controls={detailsId}
-    aria-label={`${displayLabel}, elapsed ${elapsedText}`}
-    onclick={() => (expanded = !expanded)}
+    class:blocked={hasPendingInput}
+    aria-expanded={jumpsToPending ? undefined : expanded}
+    aria-controls={jumpsToPending ? undefined : detailsId}
+    aria-label={jumpsToPending
+      ? `Waiting for your input, elapsed ${elapsedText}. Jump to the pending request`
+      : `${displayLabel}, elapsed ${elapsedText}`}
+    onclick={handleTriggerClick}
   >
     <ChatStatusIcon status={hasPendingInput ? 'needs_input' : 'running'} size={15} decorative />
     <span class="status-shimmer" title={displayLabel}>{displayLabel}</span>
     <span class="status-meta">
       <span class="status-elapsed">{elapsedText}</span>
-      <ChevronRight size={13} class="status-chevron" aria-hidden="true" />
+      {#if jumpsToPending}
+        <span class="status-jump" aria-hidden="true">Review ↓</span>
+      {:else}
+        <ChevronRight size={13} class="status-chevron" aria-hidden="true" />
+      {/if}
     </span>
   </button>
 
-  {#if expanded}
+  {#if expanded && !jumpsToPending}
     <div id={detailsId} class="live-status-panel" role="region" aria-label="Live activity details">
       {#if toolCalls.length > 0}
         <div class="activity-tools">
@@ -166,8 +196,20 @@
   }
 
   .live-status-trigger:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
+  }
+
+  .live-status-trigger.blocked .status-shimmer {
+    animation: none;
+    background: none;
+    color: var(--warning);
+  }
+
+  .status-jump {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--warning);
   }
 
   .status-shimmer {

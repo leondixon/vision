@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy, tick } from 'svelte';
   import {
     Copy,
     Check,
@@ -12,10 +13,16 @@
     GitBranch,
     FileText,
     Quote,
-    MessagesSquare
+    MessagesSquare,
+    ChevronRight,
+    Wrench
   } from 'lucide-svelte';
+  import GitDiffView from './GitDiffView.svelte';
   import { resolveAttachmentUrl } from '../api';
+  import { formatElapsedDuration } from '../chatStreams';
+  import { isUnifiedDiff } from '../diff';
   import {
+    formatClockTime,
     handleMarkdownClickEvent,
     renderMarkdown,
     stripAcpActivityMarkers
@@ -23,7 +30,7 @@
   import { parseFormattedQuestionAnswers } from '../questionOptions';
   import { tokenizeSlashSkills } from '../slashSkills';
   import { store } from '../stores/app.svelte';
-  import type { ChatMessage } from '../types';
+  import type { ChatMessage, ToolCallRecord } from '../types';
 
   interface Props {
     message: ChatMessage;
@@ -33,9 +40,28 @@
 
   let { message, isLastAssistant = false, contentOverride = null }: Props = $props();
 
+  const DELETE_UNDO_MS = 5000;
+  const EDIT_TOOL_KINDS = new Set(['edit', 'write', 'create', 'delete', 'move']);
+  const FAILED_STATUSES = new Set(['failed', 'error']);
+
+  const uid = Math.random().toString(36).slice(2, 9);
+  const activityId = `msg-activity-${uid}`;
+  const editHintId = `msg-edit-hint-${uid}`;
+
+  let rowEl = $state<HTMLElement | null>(null);
+  let editTextareaEl = $state<HTMLTextAreaElement | null>(null);
+  let editBtnEl = $state<HTMLButtonElement | null>(null);
+  let regenBtnEl = $state<HTMLButtonElement | null>(null);
+  let regenConfirmBtnEl = $state<HTMLButtonElement | null>(null);
+
   let copied = $state(false);
   let editing = $state(false);
   let editDraft = $state('');
+  let activityOpen = $state(false);
+  let confirmingRegenerate = $state(false);
+  let pendingDelete = $state(false);
+  let deleteTimer: ReturnType<typeof setTimeout> | null = null;
+  let deleteToastId: string | null = null;
 
   const isUser = $derived(message.role === 'user');
   const displayContent = $derived(
@@ -51,12 +77,75 @@
     isUser && !parsedQaAnswers ? tokenizeSlashSkills(displayContent, store.skills) : []
   );
   const contextItems = $derived(message.context_items ?? []);
+
+  const toolCalls = $derived(isUser ? [] : (message.tool_calls ?? []));
+  const thoughts = $derived(
+    isUser ? [] : (message.thoughts ?? []).filter((t) => t.trim().length > 0)
+  );
+  const planEntries = $derived(isUser ? [] : (message.plan ?? []));
+  const hasActivity = $derived(
+    toolCalls.length > 0 || thoughts.length > 0 || planEntries.length > 0
+  );
+  const failedCount = $derived(
+    toolCalls.filter((tc) => FAILED_STATUSES.has(tc.status?.toLowerCase() ?? '')).length
+  );
+  const filesEdited = $derived.by(() => {
+    const keys = new Set<string>();
+    for (const tc of toolCalls) {
+      if (!tc.diff && !EDIT_TOOL_KINDS.has(tc.kind?.toLowerCase() ?? '')) continue;
+      keys.add(toolFilePath(tc) ?? tc.id);
+    }
+    return keys.size;
+  });
+  // The turn starts at the preceding user message; assistant created_at is when it was saved.
+  const workedDuration = $derived.by(() => {
+    if (!hasActivity) return null;
+    const idx = store.messages.findIndex((m) => m.id === message.id);
+    for (let i = idx - 1; i >= 0; i--) {
+      const prev = store.messages[i];
+      if (prev.role !== 'user') continue;
+      const ms = Date.parse(message.created_at) - Date.parse(prev.created_at);
+      if (!Number.isFinite(ms) || ms <= 0 || ms > 24 * 60 * 60 * 1000) return null;
+      return formatElapsedDuration(ms);
+    }
+    return null;
+  });
+  const activitySummary = $derived.by(() => {
+    const parts: string[] = [workedDuration ? `Worked ${workedDuration}` : 'Worked'];
+    if (toolCalls.length > 0) {
+      parts.push(`${toolCalls.length} ${toolCalls.length === 1 ? 'tool' : 'tools'}`);
+    }
+    if (filesEdited > 0) {
+      parts.push(`${filesEdited} ${filesEdited === 1 ? 'file' : 'files'} edited`);
+    }
+    if (toolCalls.length === 0 && thoughts.length > 0) parts.push('thoughts');
+    if (planEntries.length > 0) {
+      parts.push(`${planEntries.length}-step plan`);
+    }
+    return parts.join(' · ');
+  });
+
+  const metaTime = $derived(formatClockTime(message.created_at));
+  const metaText = $derived([message.model, metaTime].filter(Boolean).join(' · '));
+
   const hasVisibleBody = $derived(
     editing ||
       displayContent.trim().length > 0 ||
       message.attachments.length > 0 ||
-      contextItems.length > 0
+      contextItems.length > 0 ||
+      hasActivity
   );
+
+  function toolFilePath(tc: ToolCallRecord): string | null {
+    const input = tc.input;
+    if (!input || typeof input !== 'object') return null;
+    const rec = input as Record<string, unknown>;
+    for (const key of ['file_path', 'path', 'filePath', 'abs_path', 'target_file']) {
+      const val = rec[key];
+      if (typeof val === 'string' && val.trim()) return val;
+    }
+    return null;
+  }
 
   function getSideChatId(metadata: unknown): string | null {
     if (!metadata || typeof metadata !== 'object') return null;
@@ -70,45 +159,163 @@
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
-  async function copyContent() {
+  function formatJson(val: unknown): string {
+    if (typeof val === 'string') return val;
     try {
-      if (window.clankers?.copyText) {
-        await window.clankers.copyText(displayContent);
-      } else {
-        await navigator.clipboard.writeText(displayContent);
-      }
-      copied = true;
-      setTimeout(() => (copied = false), 1500);
+      return JSON.stringify(val, null, 2);
     } catch {
-      store.showToast('Failed to copy');
+      return String(val);
     }
   }
 
-  function startEdit() {
+  function statusClass(status: string): string {
+    const s = status.toLowerCase();
+    if (s === 'completed' || s === 'done' || s === 'ok') return 'ok';
+    if (FAILED_STATUSES.has(s) || s === 'cancelled') return 'err';
+    return 'pending';
+  }
+
+  function planStatusSymbol(status: string): string {
+    const s = status.toLowerCase();
+    if (s === 'completed' || s === 'done') return '✓';
+    if (s === 'in_progress' || s === 'running') return '◐';
+    return '○';
+  }
+
+  async function writeClipboard(text: string): Promise<boolean> {
+    try {
+      if (window.clankers?.copyText) {
+        await window.clankers.copyText(text);
+      } else {
+        await navigator.clipboard.writeText(text);
+      }
+      return true;
+    } catch (e: unknown) {
+      const reason = e instanceof Error && e.message ? `: ${e.message}` : '';
+      store.showToast(`Couldn't copy to clipboard${reason}`, { variant: 'error' });
+      return false;
+    }
+  }
+
+  async function copyContent() {
+    if (!(await writeClipboard(displayContent))) return;
+    copied = true;
+    setTimeout(() => (copied = false), 1500);
+  }
+
+  async function startEdit() {
     editDraft = message.content;
     editing = true;
+    await tick();
+    if (editTextareaEl) {
+      editTextareaEl.focus();
+      const end = editTextareaEl.value.length;
+      editTextareaEl.setSelectionRange(end, end);
+    }
+  }
+
+  async function closeEdit() {
+    editing = false;
+    await tick();
+    editBtnEl?.focus();
   }
 
   async function saveEdit() {
     const trimmed = editDraft.trim();
     if (!trimmed) return;
     await store.editMessage(message.id, trimmed);
-    editing = false;
+    await closeEdit();
   }
+
+  async function askRegenerate() {
+    confirmingRegenerate = true;
+    await tick();
+    regenConfirmBtnEl?.focus();
+  }
+
+  async function cancelRegenerate() {
+    confirmingRegenerate = false;
+    await tick();
+    regenBtnEl?.focus();
+  }
+
+  function confirmRegenerate() {
+    confirmingRegenerate = false;
+    // The row is replaced by the new answer, so park focus on the composer.
+    window.dispatchEvent(new CustomEvent('clankers:focus-composer'));
+    void store.regenerateLastMessage();
+  }
+
+  function findFocusTargetAfterRemoval(): HTMLElement | null {
+    if (!rowEl) return null;
+    const isRow = (el: Element | null): el is HTMLElement =>
+      el instanceof HTMLElement && el.classList.contains('msg-row');
+    let next = rowEl.nextElementSibling;
+    while (next && !isRow(next)) next = next.nextElementSibling;
+    let prev = rowEl.previousElementSibling;
+    while (prev && !isRow(prev)) prev = prev.previousElementSibling;
+    for (const row of [next, prev]) {
+      const target = row?.querySelector<HTMLElement>('.act-btn, button, a[href]');
+      if (target) return target;
+    }
+    return null;
+  }
+
+  async function requestDelete() {
+    const hadFocus = rowEl?.contains(document.activeElement) ?? false;
+    const focusTarget = hadFocus ? findFocusTargetAfterRemoval() : null;
+    pendingDelete = true;
+    deleteToastId = store.showToast('Message deleted', {
+      actionLabel: 'Undo',
+      onAction: () => void undoDelete(),
+      durationMs: DELETE_UNDO_MS
+    });
+    deleteTimer = setTimeout(commitDelete, DELETE_UNDO_MS);
+    if (!hadFocus) return;
+    await tick();
+    if (focusTarget?.isConnected) {
+      focusTarget.focus();
+    } else {
+      window.dispatchEvent(new CustomEvent('clankers:focus-composer'));
+    }
+  }
+
+  function commitDelete() {
+    deleteTimer = null;
+    // Toasts pause while hovered/focused; keep Undo honoured until the toast is gone.
+    if (deleteToastId && store.toasts.some((t) => t.id === deleteToastId)) {
+      deleteTimer = setTimeout(commitDelete, 500);
+      return;
+    }
+    deleteToastId = null;
+    void store.deleteMessage(message.id).finally(() => {
+      pendingDelete = false;
+    });
+  }
+
+  async function undoDelete() {
+    if (deleteTimer) clearTimeout(deleteTimer);
+    deleteTimer = null;
+    deleteToastId = null;
+    pendingDelete = false;
+    await tick();
+    rowEl?.querySelector<HTMLElement>('.act-btn.danger')?.focus();
+  }
+
+  onDestroy(() => {
+    if (!deleteTimer) return;
+    clearTimeout(deleteTimer);
+    deleteTimer = null;
+    if (deleteToastId) store.dismissToast(deleteToastId);
+    void store.deleteMessage(message.id);
+  });
 
   function handleMarkdownClick(e: MouseEvent) {
     handleMarkdownClickEvent(e, {
       onCopyCode: async (code) => {
-        try {
-          if (window.clankers?.copyText) {
-            await window.clankers.copyText(code);
-          } else {
-            await navigator.clipboard.writeText(code);
-          }
-          store.showToast('Code copied');
-        } catch {
-          // ignore
-        }
+        const ok = await writeClipboard(code);
+        if (ok) store.showToast('Code copied', { variant: 'success' });
+        return ok;
       },
       onOpenUrl: (url) => {
         if (window.clankers?.openExternal) {
@@ -121,15 +328,97 @@
   }
 </script>
 
-{#if hasVisibleBody}
+{#if hasVisibleBody && !pendingDelete}
 <article
+  bind:this={rowEl}
   class="msg-row"
   class:user={isUser}
+  class:last-assistant={isLastAssistant}
   data-message-id={message.id}
   aria-label={isUser ? 'Your message' : 'Assistant message'}
 >
   <div class="msg-body">
     <div class="msg-content-col">
+      {#if hasActivity}
+        <div class="msg-activity">
+          <button
+            type="button"
+            class="msg-activity-trigger"
+            class:expanded={activityOpen}
+            aria-expanded={activityOpen}
+            aria-controls={activityId}
+            onclick={() => (activityOpen = !activityOpen)}
+          >
+            <ChevronRight size={12} class="activity-chevron" aria-hidden="true" />
+            <span class="msg-activity-summary">{activitySummary}</span>
+            {#if failedCount > 0}
+              <span class="msg-activity-failed">{failedCount} failed</span>
+            {/if}
+          </button>
+          {#if activityOpen}
+            <div id={activityId} class="msg-activity-panel" role="region" aria-label="Turn activity">
+              {#if planEntries.length > 0}
+                <ol class="activity-plan" aria-label="Plan">
+                  {#each planEntries as entry, i (i)}
+                    <li class={`activity-plan-item ${statusClass(entry.status)}`}>
+                      <span class="activity-plan-mark" aria-hidden="true">{planStatusSymbol(entry.status)}</span>
+                      <span>{entry.content}</span>
+                      <span class="sr-only">({entry.status.replace(/_/g, ' ')})</span>
+                    </li>
+                  {/each}
+                </ol>
+              {/if}
+
+              {#if toolCalls.length > 0}
+                <div class="activity-tools">
+                  {#each toolCalls as tc (tc.id)}
+                    <details class="activity-tool">
+                      <summary>
+                        <Wrench size={11} aria-hidden="true" />
+                        <span class="activity-tool-title">{tc.title || tc.id}</span>
+                        {#if tc.kind}
+                          <span class="activity-tool-kind">{tc.kind}</span>
+                        {/if}
+                        {#if tc.status}
+                          <span class={`activity-tool-status ${statusClass(tc.status)}`}>
+                            {tc.status}
+                          </span>
+                        {/if}
+                      </summary>
+                      {#if tc.input != null || tc.output != null || tc.diff}
+                        <div class="activity-tool-body selectable">
+                          {#if tc.input != null}
+                            <pre>{formatJson(tc.input)}</pre>
+                          {/if}
+                          {#if tc.output != null}
+                            <pre>{formatJson(tc.output)}</pre>
+                          {/if}
+                          {#if tc.diff}
+                            {#if isUnifiedDiff(tc.diff)}
+                              <GitDiffView rawDiff={tc.diff} compact maxHeight="260px" />
+                            {:else}
+                              <pre>{tc.diff}</pre>
+                            {/if}
+                          {/if}
+                        </div>
+                      {/if}
+                    </details>
+                  {/each}
+                </div>
+              {/if}
+
+              {#if thoughts.length > 0}
+                <div class="activity-thoughts selectable">
+                  {#each thoughts as thought, i (i)}
+                    <p class="activity-thought">{thought}</p>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+
       {#if contextItems.length > 0}
         <div class="msg-ctx-pills" aria-label="Attached context">
           {#each contextItems as ctx (ctx.id)}
@@ -205,27 +494,40 @@
       {#if editing}
         <div class="edit-box">
           <textarea
+            bind:this={editTextareaEl}
             class="edit-textarea"
             bind:value={editDraft}
             rows={3}
             aria-label="Edit message"
+            aria-describedby={editHintId}
             onkeydown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                 e.preventDefault();
                 void saveEdit();
               } else if (e.key === 'Escape') {
                 e.preventDefault();
-                editing = false;
+                e.stopPropagation();
+                void closeEdit();
               }
             }}
           ></textarea>
-          <div class="edit-actions">
-            <button type="button" class="btn-secondary" onclick={() => (editing = false)}>
-              Cancel
-            </button>
-            <button type="button" class="btn-primary" onclick={() => void saveEdit()}>
-              Save
-            </button>
+          <div class="edit-footer">
+            <span id={editHintId} class="edit-hint">
+              Updates history only, doesn't re-run · ⌘⏎ save · Esc cancel
+            </span>
+            <div class="edit-actions">
+              <button type="button" class="btn btn-secondary" onclick={() => void closeEdit()}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary"
+                disabled={!editDraft.trim()}
+                onclick={() => void saveEdit()}
+              >
+                Save
+              </button>
+            </div>
           </div>
         </div>
       {:else if displayContent.trim()}
@@ -262,54 +564,96 @@
     </div>
 
     {#if !editing}
-      <div class="msg-actions" role="toolbar" aria-label="Message actions">
-        <button
-          type="button"
-          class="act-btn"
-          onclick={() => void copyContent()}
-          title="Copy"
-          aria-label="Copy message"
-        >
-          {#if copied}
-            <Check size={11} />
-          {:else}
-            <Copy size={11} />
-          {/if}
-        </button>
-
-        {#if isUser}
-          <button
-            type="button"
-            class="act-btn"
-            onclick={startEdit}
-            title="Edit"
-            aria-label="Edit message"
-          >
-            <Pencil size={11} />
-          </button>
+      <div class="msg-footer">
+        {#if !isUser && metaText}
+          <span class="msg-meta" title={new Date(message.created_at).toLocaleString()}>
+            {metaText}
+          </span>
         {/if}
-
-        {#if !isUser && isLastAssistant && !store.isActiveChatStreaming}
-          <button
-            type="button"
-            class="act-btn"
-            onclick={() => void store.regenerateLastMessage()}
-            title="Regenerate"
-            aria-label="Regenerate response"
+        {#if confirmingRegenerate}
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+          <div
+            class="msg-confirm"
+            role="group"
+            aria-label="Confirm regenerate"
+            onkeydown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                void cancelRegenerate();
+              }
+            }}
           >
-            <RefreshCw size={11} />
-          </button>
-        {/if}
+            <span class="msg-confirm-text">Replace this answer?</span>
+            <button
+              bind:this={regenConfirmBtnEl}
+              type="button"
+              class="btn btn-primary msg-confirm-btn"
+              onclick={confirmRegenerate}
+            >
+              Regenerate
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost msg-confirm-btn"
+              onclick={() => void cancelRegenerate()}
+            >
+              Cancel
+            </button>
+          </div>
+        {:else}
+          <div class="msg-actions" role="toolbar" aria-label="Message actions">
+            <button
+              type="button"
+              class="act-btn"
+              onclick={() => void copyContent()}
+              title={copied ? 'Copied' : 'Copy'}
+              aria-label={copied ? 'Message copied' : 'Copy message'}
+            >
+              {#if copied}
+                <Check size={13} aria-hidden="true" />
+              {:else}
+                <Copy size={13} aria-hidden="true" />
+              {/if}
+            </button>
 
-        <button
-          type="button"
-          class="act-btn danger"
-          onclick={() => void store.deleteMessage(message.id)}
-          title="Delete"
-          aria-label="Delete message"
-        >
-          <Trash2 size={11} />
-        </button>
+            {#if isUser}
+              <button
+                bind:this={editBtnEl}
+                type="button"
+                class="act-btn"
+                onclick={() => void startEdit()}
+                title="Edit"
+                aria-label="Edit message"
+              >
+                <Pencil size={13} aria-hidden="true" />
+              </button>
+            {/if}
+
+            {#if !isUser && isLastAssistant && !store.isActiveChatStreaming}
+              <button
+                bind:this={regenBtnEl}
+                type="button"
+                class="act-btn"
+                onclick={() => void askRegenerate()}
+                title="Regenerate"
+                aria-label="Regenerate response"
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+              </button>
+            {/if}
+
+            <button
+              type="button"
+              class="act-btn danger"
+              onclick={() => void requestDelete()}
+              title="Delete (undo for 5s)"
+              aria-label="Delete message"
+            >
+              <Trash2 size={13} aria-hidden="true" />
+            </button>
+          </div>
+        {/if}
       </div>
     {/if}
   </div>
@@ -323,15 +667,16 @@
     flex-direction: column;
     min-width: 0;
     max-width: 100%;
-    padding: 3px 0;
+    padding: 4px 0;
   }
 
   .msg-row.user {
     align-items: flex-end;
   }
 
+  /* 20px between turns, ~8px between rows within a turn. */
   .msg-row.user:not(:first-child) {
-    padding-top: 5px;
+    padding-top: 20px;
   }
 
   .msg-body {
@@ -341,7 +686,7 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 4px;
   }
 
   .msg-content-col {
@@ -414,8 +759,8 @@
     color: var(--text-primary);
     padding: 7px 12px;
     border-radius: 12px;
-    font-size: 13.5px;
-    line-height: 1.48;
+    font-size: 14px;
+    line-height: 1.5;
     white-space: pre-wrap;
     word-break: break-word;
     overflow-wrap: anywhere;
@@ -501,13 +846,402 @@
     font-weight: 500;
   }
 
+  /* Rich-markdown rules below are global so ChatView's live streaming text renders identically. */
   .assistant-content {
     min-width: 0;
     max-width: 100%;
     overflow-wrap: anywhere;
-    font-size: 13.5px;
-    line-height: 1.52;
+    font-size: 14px;
+    line-height: 1.62;
     color: var(--text-primary);
+  }
+
+  :global(.assistant-content) :global(p) {
+    margin: 0 0 10px;
+  }
+
+  :global(.assistant-content) :global(p:last-child) {
+    margin-bottom: 0;
+  }
+
+  :global(.assistant-content) :global(:is(h2, h3)) {
+    margin-top: 18px;
+    margin-bottom: 6px;
+  }
+
+  :global(.assistant-content) :global(:is(h1, h2, h3):first-child) {
+    margin-top: 0;
+  }
+
+  :global(.assistant-content) :global(:is(ul, ol)) {
+    margin: 0 0 10px;
+    padding-left: 20px;
+  }
+
+  :global(.assistant-content) :global(li + li) {
+    margin-top: 4px;
+  }
+
+  :global(.assistant-content) :global(:is(.code-block, blockquote, .md-table-wrap)) {
+    margin: 4px 0 12px;
+  }
+
+  :global(.assistant-content) :global(.code-block:last-child),
+  :global(.assistant-content) :global(.md-table-wrap:last-child),
+  :global(.assistant-content) :global(blockquote:last-child) {
+    margin-bottom: 0;
+  }
+
+  :global(.assistant-content) :global(.code-header) {
+    min-height: 30px;
+    padding: 3px 6px 3px 10px;
+  }
+
+  :global(.assistant-content) :global(.code-lang) {
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+  }
+
+  :global(.assistant-content) :global(.code-copy-btn) {
+    min-height: 24px;
+    padding: 2px 10px;
+    border: 1px solid transparent;
+    font-family: inherit;
+  }
+
+  :global(.assistant-content) :global(.code-copy-btn.copied) {
+    color: var(--success);
+  }
+
+  :global(.assistant-content) :global(.code-copy-btn.copy-failed) {
+    color: var(--danger);
+  }
+
+  :global(.assistant-content) :global(pre) {
+    padding: 10px 12px;
+  }
+
+  :global(.assistant-content) :global(pre code) {
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+
+  :global(.assistant-content) :global(.md-table-wrap) {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  :global(.assistant-content) :global(.md-table-wrap table) {
+    margin: 0;
+    table-layout: auto;
+  }
+
+  :global(.assistant-content) :global(blockquote) {
+    padding: 6px 12px;
+    border-left-color: var(--border-strong, var(--border-medium));
+  }
+
+  :global(.assistant-content) :global(a[data-md-link]) {
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--accent-text) 40%, transparent);
+    text-underline-offset: 2px;
+  }
+
+  :global(.assistant-content) :global(.md-diff-add) {
+    color: var(--success);
+  }
+
+  :global(.assistant-content) :global(.md-diff-del) {
+    color: var(--danger);
+  }
+
+  :global(.assistant-content) :global(.md-diff-hunk) {
+    color: var(--accent-text);
+  }
+
+  :global(.assistant-content) :global(:is(.hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-section)) {
+    color: #569cd6;
+  }
+
+  :global(.assistant-content) :global(:is(.hljs-string, .hljs-regexp, .hljs-addition, .hljs-attribute)) {
+    color: #ce9178;
+  }
+
+  :global(.assistant-content) :global(:is(.hljs-number, .hljs-symbol, .hljs-bullet)) {
+    color: #b5cea8;
+  }
+
+  :global(.assistant-content) :global(:is(.hljs-comment, .hljs-quote)) {
+    color: #6a9955;
+    font-style: italic;
+  }
+
+  :global(.assistant-content) :global(:is(.hljs-title, .hljs-title.function_, .hljs-function)) {
+    color: #dcdcaa;
+  }
+
+  :global(.assistant-content) :global(:is(.hljs-type, .hljs-built_in, .hljs-class, .hljs-title.class_)) {
+    color: #4ec9b0;
+  }
+
+  :global(.assistant-content) :global(:is(.hljs-variable, .hljs-attr, .hljs-params, .hljs-property)) {
+    color: #9cdcfe;
+  }
+
+  :global(.assistant-content) :global(:is(.hljs-meta, .hljs-doctag, .hljs-tag, .hljs-name)) {
+    color: #c586c0;
+  }
+
+  :global(:root[data-theme='light']) :global(.assistant-content) :global(:is(.hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-section)) {
+    color: #cf222e;
+  }
+
+  :global(:root[data-theme='light']) :global(.assistant-content) :global(:is(.hljs-string, .hljs-regexp, .hljs-addition, .hljs-attribute)) {
+    color: #0a3069;
+  }
+
+  :global(:root[data-theme='light']) :global(.assistant-content) :global(:is(.hljs-number, .hljs-symbol, .hljs-bullet)) {
+    color: #0550ae;
+  }
+
+  :global(:root[data-theme='light']) :global(.assistant-content) :global(:is(.hljs-comment, .hljs-quote)) {
+    color: #6e7781;
+  }
+
+  :global(:root[data-theme='light']) :global(.assistant-content) :global(:is(.hljs-title, .hljs-title.function_, .hljs-function)) {
+    color: #8250df;
+  }
+
+  :global(:root[data-theme='light']) :global(.assistant-content) :global(:is(.hljs-type, .hljs-built_in, .hljs-class, .hljs-title.class_)) {
+    color: #953800;
+  }
+
+  :global(:root[data-theme='light']) :global(.assistant-content) :global(:is(.hljs-variable, .hljs-attr, .hljs-params, .hljs-property)) {
+    color: #0550ae;
+  }
+
+  :global(:root[data-theme='light']) :global(.assistant-content) :global(:is(.hljs-meta, .hljs-doctag, .hljs-tag, .hljs-name)) {
+    color: #116329;
+  }
+
+  /* Activity disclosure (mirrors StreamingStatusRow's live panel so finished turns read the same). */
+  .msg-activity {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .msg-activity-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    min-height: 24px;
+    padding: 2px 6px 2px 2px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    font-family: inherit;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--text-secondary);
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .msg-activity-trigger:hover {
+    color: var(--text-primary);
+    background: var(--bg-surface-hover);
+  }
+
+  .msg-activity-trigger :global(.activity-chevron) {
+    flex-shrink: 0;
+    transition: transform 0.16s ease;
+  }
+
+  .msg-activity-trigger.expanded :global(.activity-chevron) {
+    transform: rotate(90deg);
+  }
+
+  .msg-activity-summary {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .msg-activity-failed {
+    flex-shrink: 0;
+    padding: 0 7px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--danger) 16%, transparent);
+    color: var(--danger);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 18px;
+  }
+
+  .msg-activity-panel {
+    align-self: stretch;
+    min-width: 0;
+    max-width: 100%;
+    margin-left: 7px;
+    padding: 4px 0 4px 12px;
+    border-left: 1.5px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .activity-plan {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .activity-plan-item {
+    display: flex;
+    gap: 6px;
+    align-items: baseline;
+  }
+
+  .activity-plan-item.ok {
+    color: var(--text-muted);
+  }
+
+  .activity-plan-item.ok .activity-plan-mark {
+    color: var(--success);
+  }
+
+  .activity-plan-mark {
+    flex-shrink: 0;
+    width: 12px;
+    text-align: center;
+    font-family: var(--font-mono);
+  }
+
+  .activity-tools {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .activity-tool {
+    min-width: 0;
+    max-width: 100%;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: var(--bg-surface);
+    padding: 6px 9px;
+    font-size: 12px;
+  }
+
+  .activity-tool summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    color: var(--text-secondary);
+    font-weight: 500;
+    list-style: none;
+  }
+
+  .activity-tool summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .activity-tool-title {
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .activity-tool-kind,
+  .activity-tool-status {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  .activity-tool-kind {
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+  }
+
+  .activity-tool-status {
+    margin-left: auto;
+  }
+
+  .activity-tool-status.ok {
+    background: color-mix(in srgb, var(--success) 14%, transparent);
+    color: var(--success);
+  }
+
+  .activity-tool-status.err {
+    background: color-mix(in srgb, var(--danger) 14%, transparent);
+    color: var(--danger);
+  }
+
+  .activity-tool-status.pending {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .activity-tool-body {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .activity-tool-body pre {
+    margin: 0;
+    padding: 7px 8px;
+    border-radius: 7px;
+    background: var(--bg-chat);
+    border: 1px solid var(--border-subtle);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    max-width: 100%;
+    overflow-x: auto;
+    max-height: 180px;
+  }
+
+  .activity-thoughts {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .activity-thought {
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   .msg-attachments {
@@ -563,43 +1297,66 @@
     font-size: 11px;
   }
 
+  .msg-footer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 26px;
+  }
+
+  .msg-row.user .msg-footer {
+    justify-content: flex-end;
+  }
+
+  .msg-meta {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+
+  /* Hidden but still focusable; :focus-within reveals it for keyboard users. */
   .msg-actions {
     display: flex;
     align-items: center;
     gap: 2px;
     opacity: 0;
-    pointer-events: none;
     transition: opacity 0.12s ease;
+  }
+
+  .msg-row.last-assistant .msg-actions {
+    opacity: 0.6;
   }
 
   .msg-row:hover .msg-actions,
   .msg-row:focus-within .msg-actions {
     opacity: 1;
-    pointer-events: auto;
   }
 
-  .msg-row.user .msg-actions {
-    justify-content: flex-end;
+  @media (hover: none) {
+    .msg-actions {
+      opacity: 1;
+    }
   }
 
   .act-btn {
-    width: 20px;
-    height: 20px;
-    border-radius: 4px;
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
     border: none;
     background: transparent;
     color: var(--text-muted);
-    opacity: 0.72;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+    transition: background-color 0.12s ease, color 0.12s ease;
   }
 
   .act-btn:hover,
   .act-btn:focus-visible {
-    opacity: 1;
     background: var(--bg-surface-hover);
     color: var(--text-primary);
   }
@@ -607,6 +1364,19 @@
   .act-btn.danger:hover,
   .act-btn.danger:focus-visible {
     color: var(--danger);
+  }
+
+  .msg-confirm {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .msg-confirm-btn {
+    padding: 4px 10px;
+    line-height: 16px;
   }
 
   .edit-box {
@@ -629,30 +1399,23 @@
     resize: vertical;
   }
 
+  .edit-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .edit-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
   .edit-actions {
     display: flex;
     justify-content: flex-end;
     gap: 8px;
-  }
-
-  .btn-primary,
-  .btn-secondary {
-    padding: 5px 12px;
-    border-radius: 7px;
-    font-size: 12.5px;
-    font-weight: 500;
-    cursor: pointer;
-  }
-
-  .btn-primary {
-    background: var(--accent-color);
-    color: #fff;
-    border: none;
-  }
-
-  .btn-secondary {
-    background: var(--bg-surface);
-    color: var(--text-primary);
-    border: 1px solid var(--border-subtle);
+    margin-left: auto;
   }
 </style>
