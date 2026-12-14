@@ -10,7 +10,9 @@
     Ticket,
     Hash,
     GitBranch,
-    FileText
+    FileText,
+    Quote,
+    MessagesSquare
   } from 'lucide-svelte';
   import { resolveAttachmentUrl } from '../api';
   import {
@@ -42,6 +44,12 @@
     isUser ? tokenizeSlashSkills(displayContent, store.skills) : []
   );
   const contextItems = $derived(message.context_items ?? []);
+
+  function getSideChatId(metadata: unknown): string | null {
+    if (!metadata || typeof metadata !== 'object') return null;
+    const id = (metadata as Record<string, unknown>).side_chat_id;
+    return typeof id === 'string' && id.trim().length > 0 ? id : null;
+  }
 
   function formatBytes(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
@@ -100,24 +108,52 @@
   }
 </script>
 
-<article class="msg-row" class:user={isUser} aria-label={isUser ? 'Your message' : 'Assistant message'}>
+<article
+  class="msg-row"
+  class:user={isUser}
+  data-message-id={message.id}
+  aria-label={isUser ? 'Your message' : 'Assistant message'}
+>
   <div class="msg-body">
     <div class="msg-content-col">
       {#if contextItems.length > 0}
         <div class="msg-ctx-pills" aria-label="Attached context">
           {#each contextItems as ctx (ctx.id)}
-            <span class="msg-ctx-pill" title={ctx.snippet || ctx.title}>
-              {#if ctx.kind === 'linear'}
-                <Ticket size={11} />
-              {:else if ctx.kind === 'slack'}
-                <Hash size={11} />
-              {:else if ctx.kind === 'diff'}
-                <GitBranch size={11} />
-              {:else}
-                <FileText size={11} />
-              {/if}
-              <span>{ctx.title}</span>
-            </span>
+            {@const linkedSideChatId = ctx.kind === 'side_chat' ? getSideChatId(ctx.metadata) : null}
+            {#if linkedSideChatId}
+              <button
+                type="button"
+                class="msg-ctx-pill clickable side-chat-pill"
+                title={ctx.snippet || ctx.title}
+                aria-label={`Open side chat: ${ctx.title}`}
+                onclick={() => void store.openSideChat(linkedSideChatId)}
+              >
+                <MessagesSquare size={11} />
+                <span>{ctx.title}</span>
+              </button>
+            {:else}
+              <span
+                class="msg-ctx-pill"
+                class:quote-pill={ctx.kind === 'quote'}
+                class:side-chat-pill={ctx.kind === 'side_chat'}
+                title={ctx.snippet || ctx.title}
+              >
+                {#if ctx.kind === 'linear'}
+                  <Ticket size={11} />
+                {:else if ctx.kind === 'slack'}
+                  <Hash size={11} />
+                {:else if ctx.kind === 'diff'}
+                  <GitBranch size={11} />
+                {:else if ctx.kind === 'quote'}
+                  <Quote size={11} />
+                {:else if ctx.kind === 'side_chat'}
+                  <MessagesSquare size={11} />
+                {:else}
+                  <FileText size={11} />
+                {/if}
+                <span>{ctx.title}</span>
+              </span>
+            {/if}
           {/each}
         </div>
       {/if}
@@ -324,6 +360,28 @@
     color: var(--accent-color);
     font-size: 11px;
     font-weight: 500;
+    max-width: 100%;
+  }
+
+  .msg-ctx-pill span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .msg-ctx-pill.clickable {
+    cursor: pointer;
+    font-family: inherit;
+    transition: background-color 110ms ease, filter 110ms ease;
+  }
+
+  .msg-ctx-pill.clickable:hover {
+    filter: brightness(1.1);
+  }
+
+  .msg-ctx-pill.clickable:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
   }
 
   .user-bubble {

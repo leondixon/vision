@@ -10,7 +10,7 @@ export const NEW_CHAT_DRAFT_KEY = '__new__';
 
 const MAX_STORED_DRAFTS = 50;
 
-export type ContextDrawerTab = 'home' | 'linear' | 'slack' | 'diff' | 'swarm';
+export type ContextDrawerTab = 'home' | 'linear' | 'slack' | 'diff' | 'swarm' | 'sidechat';
 export type SettingsTab = 'general' | 'agents' | 'providers' | 'integrations';
 
 export interface PersistedUiState {
@@ -35,7 +35,8 @@ function isContextDrawerTab(value: unknown): value is ContextDrawerTab {
     value === 'linear' ||
     value === 'slack' ||
     value === 'diff' ||
-    value === 'swarm'
+    value === 'swarm' ||
+    value === 'sidechat'
   );
 }
 

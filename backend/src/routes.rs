@@ -423,9 +423,14 @@ async fn create_chat(
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
+    let is_side_chat = req
+        .parent_chat_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
 
     if let Some(ref project_id) = pid {
-        if !has_explicit_wt {
+        if !has_explicit_wt && !is_side_chat {
             let project = match state.db.get_project(project_id) {
                 Ok(p) => p,
                 Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -759,6 +764,8 @@ async fn execute_handoff(
         use_worktree: false,
         worktree_hint: None,
         handoff_from_chat_id: Some(source_chat.id.clone()),
+        parent_chat_id: None,
+        quoted_text: None,
     }) {
         Ok(c) => c,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),

@@ -19,6 +19,7 @@
     typeof window !== 'undefined' &&
     Boolean(window.clankers?.isElectron && window.clankers?.platform === 'darwin');
   const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
+  const sideChatCount = $derived(store.activeChatSideChats.length);
   /** Swarm to surface in the titlebar: the one linked to this chat, else the newest live swarm. */
   const pillSwarm = $derived(
     swarmStore.linkedSwarmForChat(store.activeChatId) ??
@@ -114,6 +115,22 @@
     <span class="app-titlebar-brand">Clankers</span>
 
     <div class="titlebar-actions">
+      {#if sideChatCount > 0}
+        <button
+          type="button"
+          class="titlebar-diff-pill"
+          class:active={store.contextDrawerOpen && store.contextDrawerTab === 'sidechat'}
+          aria-label={`Open Side Chats (${sideChatCount})`}
+          title={`View ${sideChatCount} side ${sideChatCount === 1 ? 'chat' : 'chats'}`}
+          onclick={() => {
+            store.contextDrawerTab = 'sidechat';
+            store.contextDrawerOpen = true;
+          }}
+        >
+          <span>{sideChatCount} side {sideChatCount === 1 ? 'chat' : 'chats'}</span>
+        </button>
+      {/if}
+
       {#if diffFileCount > 0}
         <button
           type="button"

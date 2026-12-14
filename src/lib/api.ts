@@ -240,9 +240,12 @@ export const api = {
     agent_id?: string;
     project_id?: string | null;
     branch?: string | null;
+    worktree_path?: string | null;
     use_worktree?: boolean;
     worktree_hint?: string | null;
     handoff_from_chat_id?: string | null;
+    parent_chat_id?: string | null;
+    quoted_text?: string | null;
   }) => req<Chat>('/api/chats', { method: 'POST', body: JSON.stringify(body) }),
   updateChat: (
     id: string,

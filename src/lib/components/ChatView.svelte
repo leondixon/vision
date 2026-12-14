@@ -15,6 +15,7 @@
   import PermissionCard from './PermissionCard.svelte';
   import QuestionOptionsCard from './QuestionOptionsCard.svelte';
   import ResizeHandle from './ResizeHandle.svelte';
+  import SelectionToolbar from './SelectionToolbar.svelte';
   import StreamingStatusRow from './StreamingStatusRow.svelte';
   import TaskPlanCard from './TaskPlanCard.svelte';
   import { resolveAttachmentUrl } from '../api';
@@ -32,14 +33,25 @@
   import { store } from '../stores/app.svelte';
   import { deriveChatSessionStatus } from '../chatStatus';
   import { extractQuestionOptions } from '../questionOptions';
+  import { computeSelectionPopoverPosition } from '../sideChat';
   import type { BrowserScreenshot } from '../types';
 
   let workspaceEl = $state<HTMLElement | null>(null);
+  let chatColumnEl = $state<HTMLDivElement | null>(null);
   let scrollEl = $state<HTMLDivElement | null>(null);
+  let messagesInnerEl = $state<HTMLDivElement | null>(null);
   let composerRef = $state<ReturnType<typeof ChatComposer> | undefined>();
   let dragOver = $state(false);
   let isNearBottom = $state(true);
   let dismissedOptionMsgIds = $state<Record<string, boolean>>({});
+
+  interface ActiveSelection {
+    text: string;
+    sourceMessageId: string | null;
+    top: number;
+    left: number;
+  }
+  let activeSelection = $state<ActiveSelection | null>(null);
 
   const chat = $derived(store.activeChat);
   const activeProject = $derived(store.activeProject);
@@ -111,6 +123,117 @@
     if (!scrollEl) return;
     const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
     isNearBottom = dist < 120;
+    if (activeSelection) {
+      updateSelectionToolbar();
+    }
+  }
+
+  function clearSelectionToolbar(clearBrowserSelection = false) {
+    activeSelection = null;
+    if (clearBrowserSelection && typeof window !== 'undefined') {
+      window.getSelection()?.removeAllRanges();
+    }
+  }
+
+  function findMessageIdForNode(node: Node | null): string | null {
+    let cur: Node | null = node;
+    while (cur) {
+      if (cur instanceof HTMLElement) {
+        const msgId = cur.dataset?.messageId;
+        if (msgId) return msgId;
+      }
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  function updateSelectionToolbar() {
+    if (!chatColumnEl || !messagesInnerEl || !store.activeChatId) {
+      activeSelection = null;
+      return;
+    }
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      activeSelection = null;
+      return;
+    }
+    const text = sel.toString().trim();
+    if (!text) {
+      activeSelection = null;
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const common = range.commonAncestorContainer;
+    if (!messagesInnerEl.contains(common)) {
+      activeSelection = null;
+      return;
+    }
+    // Ignore selections inside edit textareas/inputs
+    const anchorEl =
+      sel.anchorNode instanceof HTMLElement ? sel.anchorNode : sel.anchorNode?.parentElement;
+    if (anchorEl?.closest('textarea, input, button')) {
+      activeSelection = null;
+      return;
+    }
+
+    const rect = range.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      activeSelection = null;
+      return;
+    }
+
+    const colRect = chatColumnEl.getBoundingClientRect();
+    // Hide if selection has scrolled outside the visible chat column
+    if (rect.bottom < colRect.top + 44 || rect.top > colRect.bottom - 80) {
+      activeSelection = null;
+      return;
+    }
+
+    const pos = computeSelectionPopoverPosition(rect, colRect, { width: 176, height: 36 });
+    activeSelection = {
+      text,
+      sourceMessageId: findMessageIdForNode(range.startContainer),
+      top: pos.top,
+      left: pos.left
+    };
+  }
+
+  $effect(() => {
+    void store.activeChatId;
+    activeSelection = null;
+  });
+
+  $effect(() => {
+    const onSelectionChange = () => {
+      updateSelectionToolbar();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && activeSelection) {
+        clearSelectionToolbar(true);
+      }
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    window.addEventListener('resize', onSelectionChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange);
+      window.removeEventListener('resize', onSelectionChange);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  });
+
+  function handleQuoteSelection() {
+    if (!activeSelection) return;
+    const { text, sourceMessageId } = activeSelection;
+    clearSelectionToolbar(true);
+    store.quoteSelectionToComposer(text, sourceMessageId);
+  }
+
+  function handleStartSideChatFromSelection() {
+    if (!activeSelection) return;
+    const { text, sourceMessageId } = activeSelection;
+    clearSelectionToolbar(true);
+    store.startSideChat(text, sourceMessageId);
   }
 
   function scrollToBottom(smooth = true) {
@@ -183,7 +306,16 @@
   }}
   ondrop={handleDrop}
 >
-  <div class="chat-column">
+  <div class="chat-column" bind:this={chatColumnEl}>
+    {#if activeSelection}
+      <SelectionToolbar
+        top={activeSelection.top}
+        left={activeSelection.left}
+        onQuote={handleQuoteSelection}
+        onSideChat={handleStartSideChatFromSelection}
+        onDismiss={() => clearSelectionToolbar(true)}
+      />
+    {/if}
     {#if dragOver}
       <div class="drop-overlay">
         <Upload size={26} />
@@ -231,7 +363,12 @@
         </header>
 
         <div class="messages-body">
-          <div class="messages-inner">
+          <div
+            class="messages-inner"
+            bind:this={messagesInnerEl}
+            onmouseup={updateSelectionToolbar}
+            onkeyup={updateSelectionToolbar}
+          >
             {#each store.messages as msg (msg.id)}
               <MessageItem message={msg} isLastAssistant={msg.id === lastAssistantId} />
             {/each}

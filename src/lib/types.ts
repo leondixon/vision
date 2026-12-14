@@ -25,7 +25,7 @@ export interface ToolCallRecord {
   diff?: string | null;
 }
 
-export type ContextItemKind = 'linear' | 'slack' | 'diff' | 'custom';
+export type ContextItemKind = 'linear' | 'slack' | 'diff' | 'quote' | 'side_chat' | 'custom';
 
 export interface AttachedContextItem {
   id: string;
@@ -58,6 +58,8 @@ export interface Chat {
   branch: string | null;
   worktree_path: string | null;
   handoff_from_chat_id: string | null;
+  parent_chat_id?: string | null;
+  quoted_text?: string | null;
   pinned: boolean;
   archived?: boolean;
   context_usage?: ContextWindowUsage | null;

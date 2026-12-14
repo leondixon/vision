@@ -64,6 +64,13 @@ import {
   type ContextDrawerTab,
   type SettingsTab
 } from '../uiState';
+import {
+  buildQuoteContextItem,
+  buildSideChatOutcomeContextItem,
+  buildSideChatSeedContextItem,
+  buildSideChatTitle,
+  type SideChatDraft
+} from '../sideChat';
 import { wsClient } from '../ws';
 import { swarmStore } from './swarm.svelte';
 import type {
@@ -149,6 +156,13 @@ class AppStore {
   loadingGitDiff = $state(false);
   screenshots = $state<BrowserScreenshot[]>([]);
 
+  // Side chats (branched from highlighted text in a main chat)
+  activeSideChatId = $state<string | null>(null);
+  sideChatMessages = $state<ChatMessage[]>([]);
+  sideChatLoading = $state(false);
+  pendingSideChat = $state<SideChatDraft | null>(null);
+  creatingSideChat = $state(false);
+
   /** Agent selected for the next turn / new chat */
   pendingAgentId = $state<string>('agy');
   /** Model selected for the next turn / new chat */
@@ -220,6 +234,28 @@ class AppStore {
   get activeChat(): Chat | null {
     if (!this.activeChatId) return null;
     return this.chats.find((c) => c.id === this.activeChatId) ?? null;
+  }
+
+  get activeSideChat(): Chat | null {
+    if (!this.activeSideChatId) return null;
+    return this.chats.find((c) => c.id === this.activeSideChatId) ?? null;
+  }
+
+  get activeChatSideChats(): Chat[] {
+    if (!this.activeChatId) return [];
+    return this.chats.filter((c) => c.parent_chat_id === this.activeChatId && !c.archived);
+  }
+
+  get activeSideChatStream(): ChatStreamState | null {
+    return this.activeSideChatId ? (this.activeStreams[this.activeSideChatId] ?? null) : null;
+  }
+
+  get isActiveSideChatStreaming(): boolean {
+    return this.activeSideChatStream !== null;
+  }
+
+  get activeSideChatQuotedText(): string {
+    return this.activeSideChat?.quoted_text || this.pendingSideChat?.quotedText || '';
   }
 
   get restoringChat(): boolean {
@@ -430,6 +466,12 @@ class AppStore {
         if (this.activeChatId === msg.chat_id && !this.messages.some((m) => m.id === msg.id)) {
           this.messages = [...this.messages, msg];
         }
+        if (
+          this.activeSideChatId === msg.chat_id &&
+          !this.sideChatMessages.some((m) => m.id === msg.id)
+        ) {
+          this.sideChatMessages = [...this.sideChatMessages, msg];
+        }
         break;
       }
       case 'chat:updated': {
@@ -492,6 +534,11 @@ class AppStore {
         if (message && this.activeChatId === chat_id) {
           if (!this.messages.some((m) => m.id === message.id)) {
             this.messages = [...this.messages, message];
+          }
+        }
+        if (message && this.activeSideChatId === chat_id) {
+          if (!this.sideChatMessages.some((m) => m.id === message.id)) {
+            this.sideChatMessages = [...this.sideChatMessages, message];
           }
         }
         this.activeStreams = endChatStream(this.activeStreams, chat_id);
@@ -621,7 +668,8 @@ class AppStore {
           void this.refreshProjectBranches(initialDefaults.projectId);
         }
         if (this.activeChatId === targetChatId) {
-          const restoredChatId = resolveRestoredActiveChatId(targetChatId, chats);
+          const mainChats = chats.filter((c) => !c.parent_chat_id);
+          const restoredChatId = resolveRestoredActiveChatId(targetChatId, mainChats);
           if (restoredChatId) {
             this.activeChatId = restoredChatId;
             void swarmStore.syncForChat(this.activeChatId);
@@ -723,6 +771,7 @@ class AppStore {
       fallbackModel: this.settings.antigravity_model || 'neon'
     });
     this.activeChatId = null;
+    this.syncSideChatForActiveChat();
     void swarmStore.syncForChat(this.activeChatId);
     this.persistUiState();
     this.messages = [];
@@ -879,6 +928,9 @@ class AppStore {
     if (this.activeChatId === chatId && this.messages.length > 0) return;
     const switchingChat = this.activeChatId !== chatId;
     this.activeChatId = chatId;
+    if (switchingChat) {
+      this.syncSideChatForActiveChat();
+    }
     void swarmStore.syncForChat(this.activeChatId);
     this.persistUiState();
     if (switchingChat) {
@@ -1136,6 +1188,10 @@ class AppStore {
       await api.deleteChat(chatId);
       clearComposerDraft(chatId);
       this.chats = this.chats.filter((c) => c.id !== chatId);
+      if (this.activeSideChatId === chatId) {
+        this.activeSideChatId = null;
+        this.sideChatMessages = [];
+      }
       if (this.activeChatId === chatId) {
         if (deletedChat) {
           const inherited = extractChatDefaults(
@@ -1232,6 +1288,180 @@ class AppStore {
       }
     }
     this.pendingContextItems = merged;
+  }
+
+  private focusMainComposer() {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('clankers:focus-composer'));
+    }
+  }
+
+  private syncSideChatForActiveChat() {
+    if (this.activeSideChat && this.activeSideChat.parent_chat_id !== this.activeChatId) {
+      this.activeSideChatId = null;
+      this.sideChatMessages = [];
+    }
+    if (this.pendingSideChat && this.pendingSideChat.parentChatId !== this.activeChatId) {
+      this.pendingSideChat = null;
+    }
+  }
+
+  quoteSelectionToComposer(quotedText: string, sourceMessageId?: string | null) {
+    const trimmed = quotedText.trim();
+    if (!trimmed) return;
+    const item = buildQuoteContextItem(trimmed, { sourceMessageId });
+    this.pendingContextItems = [...this.pendingContextItems, item];
+    this.showToast('Quoted in reply');
+    this.focusMainComposer();
+  }
+
+  startSideChat(quotedText: string, sourceMessageId?: string | null) {
+    const trimmed = quotedText.trim();
+    if (!trimmed || !this.activeChatId) return;
+    this.activeSideChatId = null;
+    this.sideChatMessages = [];
+    this.pendingSideChat = {
+      parentChatId: this.activeChatId,
+      quotedText: trimmed,
+      sourceMessageId: sourceMessageId ?? null
+    };
+    this.contextDrawerTab = 'sidechat';
+    this.contextDrawerOpen = true;
+  }
+
+  async openSideChat(sideChatId: string) {
+    const target = this.chats.find((c) => c.id === sideChatId);
+    if (!target) return;
+    if (target.parent_chat_id && target.parent_chat_id !== this.activeChatId) {
+      await this.selectChat(target.parent_chat_id);
+    }
+    this.pendingSideChat = null;
+    this.activeSideChatId = sideChatId;
+    this.contextDrawerTab = 'sidechat';
+    this.contextDrawerOpen = true;
+    this.sideChatLoading = true;
+    try {
+      const msgs = await api.listMessages(sideChatId);
+      if (this.activeSideChatId === sideChatId) {
+        this.sideChatMessages = mergeLoadedMessages(msgs, this.sideChatMessages, sideChatId);
+      }
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to load side chat');
+    } finally {
+      if (this.activeSideChatId === sideChatId) {
+        this.sideChatLoading = false;
+      }
+    }
+  }
+
+  closeSideChat() {
+    this.activeSideChatId = null;
+    this.sideChatMessages = [];
+    this.pendingSideChat = null;
+  }
+
+  async sendSideChatMessage(content: string): Promise<boolean> {
+    if (!this.ready && this.initPromise) {
+      await this.initPromise;
+    }
+    const trimmed = content.trim();
+    if (!trimmed) return false;
+
+    const parentChat = this.activeChat;
+    if (!parentChat) return false;
+
+    let sideChatId = this.activeSideChatId;
+    let seedContextItems: AttachedContextItem[] = [];
+
+    if (!sideChatId) {
+      if (this.creatingSideChat) return false;
+      const draft = this.pendingSideChat;
+      const quotedText = draft?.quotedText?.trim() ?? '';
+      this.creatingSideChat = true;
+      try {
+        const created = await api.createChat({
+          title: buildSideChatTitle(quotedText || trimmed),
+          model: parentChat.model,
+          agent_id: parentChat.agent_id,
+          project_id: parentChat.project_id,
+          branch: parentChat.branch,
+          worktree_path: parentChat.worktree_path,
+          use_worktree: false,
+          parent_chat_id: parentChat.id,
+          quoted_text: quotedText || null
+        });
+        this.upsertChat(created);
+        this.activeSideChatId = created.id;
+        this.sideChatMessages = [];
+        this.pendingSideChat = null;
+        sideChatId = created.id;
+        seedContextItems = [
+          buildSideChatSeedContextItem(quotedText, parentChat.title, this.messages)
+        ];
+      } catch (e: any) {
+        this.showToast(e?.message || 'Failed to start side chat', 5000);
+        return false;
+      } finally {
+        this.creatingSideChat = false;
+      }
+    }
+
+    if (this.isChatStreaming(sideChatId)) return false;
+
+    const sideChat = this.chats.find((c) => c.id === sideChatId);
+    this.startMessageStream(sideChatId, {
+      content: trimmed,
+      model: sideChat?.model || parentChat.model,
+      agentId: sideChat?.agent_id || parentChat.agent_id,
+      attachments: [],
+      contextItems: seedContextItems
+    });
+    return true;
+  }
+
+  async stopSideChatGeneration() {
+    if (!this.activeSideChatId) return;
+    await this.stopGeneration(this.activeSideChatId);
+  }
+
+  addSideChatOutcomeToMainChat(
+    outcomeText: string,
+    quotedText?: string,
+    sideChatId?: string | null
+  ) {
+    const trimmedOutcome = outcomeText.trim();
+    if (!trimmedOutcome) return;
+    const effectiveQuote = (quotedText ?? this.activeSideChatQuotedText).trim();
+    const effectiveSideChatId = sideChatId ?? this.activeSideChatId;
+    const item = buildSideChatOutcomeContextItem(effectiveQuote, trimmedOutcome, {
+      sideChatId: effectiveSideChatId
+    });
+    // Replace any existing outcome from the same side chat so re-inserting updates it cleanly
+    this.pendingContextItems = [
+      ...this.pendingContextItems.filter((c) => c.id !== item.id),
+      item
+    ];
+    this.showToast('Added side chat outcome to chat');
+    this.focusMainComposer();
+  }
+
+  async deleteSideChat(sideChatId: string) {
+    const target = this.chats.find((c) => c.id === sideChatId);
+    if (!target) return;
+    try {
+      if (this.isChatStreaming(sideChatId)) {
+        await this.stopGeneration(sideChatId);
+      }
+      await api.deleteChat(sideChatId);
+      this.chats = this.chats.filter((c) => c.id !== sideChatId);
+      if (this.activeSideChatId === sideChatId) {
+        this.activeSideChatId = null;
+        this.sideChatMessages = [];
+      }
+      this.showToast('Side chat deleted');
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to delete side chat');
+    }
   }
 
   removeQueuedMessage(chatId: string, messageId: string): QueuedMessage | null {
@@ -1422,6 +1652,12 @@ class AppStore {
             if (this.activeChatId === chatId && !this.messages.some((m) => m.id === msg.id)) {
               this.messages = [...this.messages, msg];
             }
+            if (
+              this.activeSideChatId === chatId &&
+              !this.sideChatMessages.some((m) => m.id === msg.id)
+            ) {
+              this.sideChatMessages = [...this.sideChatMessages, msg];
+            }
           },
           onChatUpdated: (updated) => {
             this.upsertChat(updated);
@@ -1446,6 +1682,11 @@ class AppStore {
             if (assistantMsg && this.activeChatId === chatId) {
               if (!this.messages.some((m) => m.id === assistantMsg.id)) {
                 this.messages = [...this.messages, assistantMsg];
+              }
+            }
+            if (assistantMsg && this.activeSideChatId === chatId) {
+              if (!this.sideChatMessages.some((m) => m.id === assistantMsg.id)) {
+                this.sideChatMessages = [...this.sideChatMessages, assistantMsg];
               }
             }
             const existing = this.chats.find((c) => c.id === chatId);
@@ -1487,6 +1728,13 @@ class AppStore {
       if (abort.signal.aborted && this.activeChatId === chatId) {
         try {
           this.messages = await api.listMessages(chatId);
+        } catch {
+          // ignore
+        }
+      }
+      if (abort.signal.aborted && this.activeSideChatId === chatId) {
+        try {
+          this.sideChatMessages = await api.listMessages(chatId);
         } catch {
           // ignore
         }

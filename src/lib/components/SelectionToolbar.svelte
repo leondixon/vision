@@ -1,0 +1,128 @@
+<script lang="ts">
+  import { Quote, MessagesSquare } from 'lucide-svelte';
+
+  interface Props {
+    top: number;
+    left: number;
+    onQuote: () => void;
+    onSideChat: () => void;
+    onDismiss?: () => void;
+  }
+
+  let { top, left, onQuote, onSideChat, onDismiss }: Props = $props();
+
+  function handleKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      onDismiss?.();
+    }
+  }
+</script>
+
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<div
+  class="selection-toolbar"
+  role="toolbar"
+  tabindex="-1"
+  aria-label="Selection actions"
+  style:top={`${top}px`}
+  style:left={`${left}px`}
+  onmousedown={(e) => e.preventDefault()}
+  onkeydown={handleKeydown}
+>
+  <button
+    type="button"
+    class="sel-btn"
+    onclick={onQuote}
+    aria-label="Quote selected text in reply"
+    title="Quote in reply"
+  >
+    <Quote size={13} aria-hidden="true" />
+    <span>Quote</span>
+  </button>
+  <span class="sel-sep" aria-hidden="true"></span>
+  <button
+    type="button"
+    class="sel-btn accent"
+    onclick={onSideChat}
+    aria-label="Start a side chat about selected text"
+    title="Start side chat"
+  >
+    <MessagesSquare size={13} aria-hidden="true" />
+    <span>Side chat</span>
+  </button>
+</div>
+
+<style>
+  .selection-toolbar {
+    position: absolute;
+    z-index: 60;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-medium);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+    user-select: none;
+    animation: sel-pop-in 110ms ease-out;
+  }
+
+  @keyframes sel-pop-in {
+    from {
+      opacity: 0;
+      transform: translateY(3px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .selection-toolbar {
+      animation: none;
+    }
+  }
+
+  .sel-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--border-subtle);
+    margin: 0 2px;
+  }
+
+  .sel-btn {
+    height: 26px;
+    padding: 0 9px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 110ms ease, color 110ms ease;
+  }
+
+  .sel-btn:hover {
+    background: var(--sidebar-row-hover);
+    color: var(--text-strong);
+  }
+
+  .sel-btn.accent:hover {
+    background: var(--accent-soft);
+    color: var(--accent-color);
+  }
+
+  .sel-btn:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+  }
+</style>

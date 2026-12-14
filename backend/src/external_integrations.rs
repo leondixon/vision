@@ -853,6 +853,21 @@ impl ExternalIntegrations {
                         sections.push(format!("### Git Diff: {}\n{}", item.title, item.snippet));
                     }
                 }
+                "quote" => {
+                    let quoted = item
+                        .snippet
+                        .lines()
+                        .map(|line| format!("> {line}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    sections.push(format!("### Quoted Excerpt\n{quoted}"));
+                }
+                "side_chat" => {
+                    sections.push(format!(
+                        "### Side Chat Outcome: {}\n{}",
+                        item.title, item.snippet
+                    ));
+                }
                 _ => {
                     sections.push(format!(
                         "### Context ({}): {}\n{}",

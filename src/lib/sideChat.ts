@@ -1,0 +1,215 @@
+import { stripAcpActivityMarkers } from './markdown';
+import type { AttachedContextItem, ChatMessage } from './types';
+
+export interface SelectionRectLike {
+  top: number;
+  left: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export interface PopoverSize {
+  width: number;
+  height: number;
+}
+
+export interface PopoverPosition {
+  top: number;
+  left: number;
+  placement: 'above' | 'below';
+}
+
+export interface SideChatDraft {
+  parentChatId: string;
+  quotedText: string;
+  sourceMessageId: string | null;
+}
+
+let quoteSeq = 0;
+
+function nextQuoteSeq(): number {
+  quoteSeq += 1;
+  return quoteSeq;
+}
+
+/** Collapse whitespace and truncate text cleanly for pill/card headers. */
+export function formatQuotePreview(text: string, maxLen = 72): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '';
+  if (normalized.length <= maxLen) return normalized;
+  return `${normalized.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+/** Build a short title for a side chat from the highlighted passage. */
+export function buildSideChatTitle(quotedText: string): string {
+  const preview = formatQuotePreview(quotedText, 48);
+  return preview ? `Side chat: ${preview}` : 'Side chat';
+}
+
+/** Build an AttachedContextItem for a direct highlighted quote. */
+export function buildQuoteContextItem(
+  quotedText: string,
+  opts?: { sourceMessageId?: string | null; id?: string }
+): AttachedContextItem {
+  const trimmed = quotedText.trim();
+  const preview = formatQuotePreview(trimmed, 64);
+  const id = opts?.id ?? `quote:${Date.now()}-${nextQuoteSeq()}`;
+  return {
+    id,
+    kind: 'quote',
+    ref_id: opts?.sourceMessageId || id,
+    title: preview ? `"${preview}"` : 'Quoted text',
+    subtitle: 'Quote',
+    url: null,
+    snippet: trimmed,
+    metadata: {
+      quoted_text: trimmed,
+      source_message_id: opts?.sourceMessageId ?? null
+    }
+  };
+}
+
+/** Build an AttachedContextItem carrying a side chat's original quote and outcome into the main chat. */
+export function buildSideChatOutcomeContextItem(
+  quotedText: string,
+  outcomeText: string,
+  opts?: { sideChatId?: string | null; id?: string }
+): AttachedContextItem {
+  const trimmedQuote = quotedText.trim();
+  const trimmedOutcome = outcomeText.trim();
+  const quotePreview = formatQuotePreview(trimmedQuote, 54);
+  const outcomePreview = formatQuotePreview(trimmedOutcome, 72);
+  const id = opts?.id ?? `side_chat:${opts?.sideChatId ?? `${Date.now()}-${nextQuoteSeq()}`}`;
+
+  const snippetLines: string[] = [];
+  if (trimmedQuote) {
+    snippetLines.push('Quoted passage:');
+    snippetLines.push(
+      trimmedQuote
+        .split('\n')
+        .map((line) => `> ${line}`)
+        .join('\n')
+    );
+  }
+  if (trimmedOutcome) {
+    if (snippetLines.length > 0) snippetLines.push('');
+    snippetLines.push('Side chat outcome:');
+    snippetLines.push(trimmedOutcome);
+  }
+
+  return {
+    id,
+    kind: 'side_chat',
+    ref_id: opts?.sideChatId || id,
+    title: quotePreview ? `Outcome: "${quotePreview}"` : 'Side chat outcome',
+    subtitle: outcomePreview || 'Side chat outcome',
+    url: null,
+    snippet: snippetLines.join('\n'),
+    metadata: {
+      side_chat_id: opts?.sideChatId ?? null,
+      quoted_text: trimmedQuote,
+      outcome: trimmedOutcome
+    }
+  };
+}
+
+/**
+ * Build the initial context item attached to the first message of a side chat so the
+ * assistant knows the highlighted excerpt and recent context from the parent conversation.
+ */
+export function buildSideChatSeedContextItem(
+  quotedText: string,
+  parentChatTitle: string | null | undefined,
+  recentMessages: Pick<ChatMessage, 'role' | 'content'>[] = []
+): AttachedContextItem {
+  const trimmedQuote = quotedText.trim();
+  const lines: string[] = [
+    'This is a focused side chat branched from a main conversation to discuss a specific highlighted passage.',
+    'Help the user explore, clarify, or reach a concise conclusion/outcome they can bring back to the main chat.'
+  ];
+  if (parentChatTitle && parentChatTitle.trim()) {
+    lines.push(`\nMain chat: ${parentChatTitle.trim()}`);
+  }
+  if (trimmedQuote) {
+    lines.push('\nHighlighted passage:');
+    lines.push(
+      trimmedQuote
+        .split('\n')
+        .map((line) => `> ${line}`)
+        .join('\n')
+    );
+  }
+  const tail = recentMessages.slice(-4);
+  if (tail.length > 0) {
+    lines.push('\nRecent context from main chat:');
+    for (const msg of tail) {
+      const cleaned =
+        msg.role === 'assistant' ? stripAcpActivityMarkers(msg.content) : msg.content;
+      const condensed = formatQuotePreview(cleaned, 360);
+      if (!condensed) continue;
+      lines.push(`- ${msg.role === 'user' ? 'User' : 'Assistant'}: ${condensed}`);
+    }
+  }
+
+  return {
+    id: `side_chat_seed:${Date.now()}-${nextQuoteSeq()}`,
+    kind: 'custom',
+    ref_id: 'side_chat_seed',
+    title: 'Side chat context',
+    subtitle: formatQuotePreview(trimmedQuote, 48),
+    url: null,
+    snippet: lines.join('\n'),
+    metadata: {
+      quoted_text: trimmedQuote,
+      is_side_chat_seed: true
+    }
+  };
+}
+
+/** Extract the latest non-empty assistant response as the default side-chat outcome. */
+export function extractDefaultOutcome(messages: Pick<ChatMessage, 'role' | 'content'>[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.role !== 'assistant') continue;
+    const cleaned = stripAcpActivityMarkers(msg.content).trim();
+    if (cleaned) return cleaned;
+  }
+  return '';
+}
+
+/**
+ * Compute clamped coordinates (relative to the container element) for a floating selection
+ * toolbar. Prefers placing the toolbar above the selection and flips below if there is not
+ * enough headroom.
+ */
+export function computeSelectionPopoverPosition(
+  selectionRect: SelectionRectLike,
+  containerRect: SelectionRectLike,
+  popoverSize: PopoverSize,
+  gap = 8,
+  padding = 8
+): PopoverPosition {
+  const centerX = selectionRect.left + selectionRect.width / 2 - containerRect.left;
+  const maxLeft = Math.max(padding, containerRect.width - popoverSize.width - padding);
+  const left = Math.min(maxLeft, Math.max(padding, centerX - popoverSize.width / 2));
+
+  const spaceAbove = selectionRect.top - containerRect.top;
+  const neededAbove = popoverSize.height + gap + padding;
+  if (spaceAbove >= neededAbove) {
+    return {
+      top: selectionRect.top - containerRect.top - popoverSize.height - gap,
+      left,
+      placement: 'above'
+    };
+  }
+
+  const belowTop = selectionRect.bottom - containerRect.top + gap;
+  const maxTop = Math.max(padding, containerRect.height - popoverSize.height - padding);
+  return {
+    top: Math.min(maxTop, Math.max(padding, belowTop)),
+    left,
+    placement: 'below'
+  };
+}

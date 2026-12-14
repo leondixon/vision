@@ -149,6 +149,8 @@ impl Database {
                 branch TEXT,
                 worktree_path TEXT,
                 handoff_from_chat_id TEXT,
+                parent_chat_id TEXT,
+                quoted_text TEXT,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 archived INTEGER NOT NULL DEFAULT 0,
                 context_usage_json TEXT,
@@ -213,6 +215,8 @@ impl Database {
         Self::ensure_column(&conn, "chats", "branch", "TEXT")?;
         Self::ensure_column(&conn, "chats", "worktree_path", "TEXT")?;
         Self::ensure_column(&conn, "chats", "handoff_from_chat_id", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "parent_chat_id", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "quoted_text", "TEXT")?;
         Self::ensure_column(&conn, "chats", "archived", "INTEGER NOT NULL DEFAULT 0")?;
         Self::ensure_column(&conn, "chats", "context_usage_json", "TEXT")?;
         Self::ensure_column(
@@ -274,14 +278,14 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, archived, context_usage_json, last_message_preview, last_message_at, created_at, updated_at
+                "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, last_message_preview, last_message_at, created_at, updated_at
                  FROM chats
                  ORDER BY pinned DESC, COALESCE(NULLIF(last_message_at, ''), updated_at) DESC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
-                let usage_json: Option<String> = r.get(10)?;
+                let usage_json: Option<String> = r.get(12)?;
                 let context_usage = usage_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<ContextWindowUsage>(s).ok());
@@ -294,13 +298,15 @@ impl Database {
                     branch: r.get(5)?,
                     worktree_path: r.get(6)?,
                     handoff_from_chat_id: r.get(7)?,
-                    pinned: r.get::<_, i64>(8)? != 0,
-                    archived: r.get::<_, i64>(9).unwrap_or(0) != 0,
+                    parent_chat_id: r.get(8)?,
+                    quoted_text: r.get(9)?,
+                    pinned: r.get::<_, i64>(10)? != 0,
+                    archived: r.get::<_, i64>(11).unwrap_or(0) != 0,
                     context_usage,
-                    last_message_preview: r.get(11)?,
-                    last_message_at: r.get(12)?,
-                    created_at: r.get(13)?,
-                    updated_at: r.get(14)?,
+                    last_message_preview: r.get(13)?,
+                    last_message_at: r.get(14)?,
+                    created_at: r.get(15)?,
+                    updated_at: r.get(16)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -314,11 +320,11 @@ impl Database {
     pub fn get_chat(&self, id: &str) -> Result<Option<Chat>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, archived, context_usage_json, last_message_preview, last_message_at, created_at, updated_at
+            "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, last_message_preview, last_message_at, created_at, updated_at
              FROM chats WHERE id = ?1",
             params![id],
             |r| {
-                let usage_json: Option<String> = r.get(10)?;
+                let usage_json: Option<String> = r.get(12)?;
                 let context_usage = usage_json
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<ContextWindowUsage>(s).ok());
@@ -331,13 +337,15 @@ impl Database {
                     branch: r.get(5)?,
                     worktree_path: r.get(6)?,
                     handoff_from_chat_id: r.get(7)?,
-                    pinned: r.get::<_, i64>(8)? != 0,
-                    archived: r.get::<_, i64>(9).unwrap_or(0) != 0,
+                    parent_chat_id: r.get(8)?,
+                    quoted_text: r.get(9)?,
+                    pinned: r.get::<_, i64>(10)? != 0,
+                    archived: r.get::<_, i64>(11).unwrap_or(0) != 0,
                     context_usage,
-                    last_message_preview: r.get(11)?,
-                    last_message_at: r.get(12)?,
-                    created_at: r.get(13)?,
-                    updated_at: r.get(14)?,
+                    last_message_preview: r.get(13)?,
+                    last_message_at: r.get(14)?,
+                    created_at: r.get(15)?,
+                    updated_at: r.get(16)?,
                 })
             },
         )
@@ -393,12 +401,24 @@ impl Database {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let parent_chat_id = req
+            .parent_chat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let quoted_text = req
+            .quoted_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO chats (id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, archived, last_message_preview, last_message_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, '', '', ?9, ?9)",
-            params![id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, now],
+            "INSERT INTO chats (id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, last_message_preview, last_message_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, '', '', ?11, ?11)",
+            params![id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, now],
         )
         .map_err(|e| e.to_string())?;
 
@@ -411,6 +431,8 @@ impl Database {
             branch,
             worktree_path,
             handoff_from_chat_id,
+            parent_chat_id,
+            quoted_text,
             pinned: false,
             archived: false,
             context_usage: None,
@@ -1342,5 +1364,48 @@ mod tests {
             })
             .unwrap();
         assert_eq!(reset.acp_permission_mode, "default");
+    }
+
+    #[test]
+    fn test_side_chat_persists_parent_chat_id_and_quoted_text() {
+        let db = Database::open_in_memory().unwrap();
+        let parent = db
+            .create_chat(CreateChatReq {
+                title: Some("Main Thread".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let side = db
+            .create_chat(CreateChatReq {
+                title: Some("Side chat: personal VM".into()),
+                parent_chat_id: Some(parent.id.clone()),
+                quoted_text: Some("validate this on a single personal VM in days.".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(side.parent_chat_id.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(
+            side.quoted_text.as_deref(),
+            Some("validate this on a single personal VM in days.")
+        );
+
+        let reloaded = db.get_chat(&side.id).unwrap().unwrap();
+        assert_eq!(reloaded.parent_chat_id.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(
+            reloaded.quoted_text.as_deref(),
+            Some("validate this on a single personal VM in days.")
+        );
+
+        let listed = db.list_chats().unwrap();
+        let listed_side = listed.iter().find(|c| c.id == side.id).unwrap();
+        assert_eq!(
+            listed_side.parent_chat_id.as_deref(),
+            Some(parent.id.as_str())
+        );
+        assert_eq!(
+            listed_side.quoted_text.as_deref(),
+            Some("validate this on a single personal VM in days.")
+        );
     }
 }

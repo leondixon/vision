@@ -205,6 +205,10 @@ pub struct Chat {
     pub worktree_path: Option<String>,
     #[serde(default)]
     pub handoff_from_chat_id: Option<String>,
+    #[serde(default)]
+    pub parent_chat_id: Option<String>,
+    #[serde(default)]
+    pub quoted_text: Option<String>,
     pub pinned: bool,
     #[serde(default)]
     pub archived: bool,
@@ -228,6 +232,8 @@ pub struct CreateChatReq {
     pub use_worktree: bool,
     pub worktree_hint: Option<String>,
     pub handoff_from_chat_id: Option<String>,
+    pub parent_chat_id: Option<String>,
+    pub quoted_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

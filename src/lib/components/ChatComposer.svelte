@@ -13,7 +13,9 @@
     GitBranch,
     FileText,
     Clock,
-    Sparkles
+    Sparkles,
+    Quote,
+    MessagesSquare
   } from 'lucide-svelte';
   import BranchPickerMenu from './BranchPickerMenu.svelte';
   import ContextWindowPopover from './ContextWindowPopover.svelte';
@@ -112,8 +114,15 @@
         slashDismissedKey = slashMatchKey;
       }
     };
+    const onFocusComposer = () => {
+      requestAnimationFrame(() => textareaEl?.focus());
+    };
     window.addEventListener('clankers:close-popovers', onClosePopovers);
-    return () => window.removeEventListener('clankers:close-popovers', onClosePopovers);
+    window.addEventListener('clankers:focus-composer', onFocusComposer);
+    return () => {
+      window.removeEventListener('clankers:close-popovers', onClosePopovers);
+      window.removeEventListener('clankers:focus-composer', onFocusComposer);
+    };
   });
 
   $effect(() => {
@@ -629,7 +638,12 @@
   {#if store.pendingContextItems.length > 0}
     <div class="ctx-strip" aria-label="Attached context items">
       {#each store.pendingContextItems as item (item.id)}
-        <div class="ctx-card" title={item.snippet}>
+        <div
+          class="ctx-card"
+          class:ctx-quote={item.kind === 'quote'}
+          class:ctx-side-chat={item.kind === 'side_chat'}
+          title={item.snippet}
+        >
           <span class="ctx-icon" aria-hidden="true">
             {#if item.kind === 'linear'}
               <Ticket size={12} />
@@ -637,6 +651,10 @@
               <Hash size={12} />
             {:else if item.kind === 'diff'}
               <GitBranch size={12} />
+            {:else if item.kind === 'quote'}
+              <Quote size={12} />
+            {:else if item.kind === 'side_chat'}
+              <MessagesSquare size={12} />
             {:else}
               <FileText size={12} />
             {/if}
@@ -1282,6 +1300,11 @@
     font-size: 12px;
     color: var(--text-primary);
     max-width: 260px;
+  }
+
+  .ctx-card.ctx-quote,
+  .ctx-card.ctx-side-chat {
+    max-width: 340px;
   }
 
   .ctx-icon {

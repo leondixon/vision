@@ -27,10 +27,11 @@
     collectChatIdsNeedingInput(store.pendingPermissions, store.pendingApprovals)
   );
 
-  const activeChats = $derived(store.chats.filter((c) => !c.archived));
+  const mainChats = $derived(store.chats.filter((c) => !c.parent_chat_id));
+  const activeChats = $derived(mainChats.filter((c) => !c.archived));
   const pinnedChats = $derived(activeChats.filter((c) => c.pinned));
   const recentChats = $derived(activeChats.filter((c) => !c.pinned));
-  const archivedChats = $derived(store.chats.filter((c) => Boolean(c.archived)));
+  const archivedChats = $derived(mainChats.filter((c) => Boolean(c.archived)));
 
   $effect(() => {
     if (showArchived && archivedChats.length === 0) {

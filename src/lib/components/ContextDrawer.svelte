@@ -15,13 +15,15 @@
     AlertCircle,
     ArrowRightLeft,
     Network,
-    ChevronRight
+    ChevronRight,
+    MessagesSquare
   } from 'lucide-svelte';
   import { untrack } from 'svelte';
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
   import { swarmStore } from '../stores/swarm.svelte';
   import GitDiffView from './GitDiffView.svelte';
+  import SideChatPanel from './SideChatPanel.svelte';
   import SwarmPanel from './swarm/SwarmPanel.svelte';
   import type {
     LinearIssue,
@@ -29,8 +31,9 @@
     SlackMessage
   } from '../types';
 
-  type PanelTab = 'linear' | 'slack' | 'diff' | 'swarm';
+  type PanelTab = 'linear' | 'slack' | 'diff' | 'swarm' | 'sidechat';
   const TABS: { id: PanelTab; label: string }[] = [
+    { id: 'sidechat', label: 'Side Chat' },
     { id: 'linear', label: 'Linear' },
     { id: 'slack', label: 'Slack' },
     { id: 'diff', label: 'Git Diff' },
@@ -66,6 +69,7 @@
 
   const activeTab = $derived(store.contextDrawerTab);
   const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
+  const sideChatCount = $derived(store.activeChatSideChats.length);
 
   // Swarm card on the home launcher: the swarm linked to this chat, else the newest live, else newest.
   const homeSwarm = $derived(
@@ -429,12 +433,16 @@
               <Hash size={12} />
             {:else if tab.id === 'swarm'}
               <Network size={12} />
+            {:else if tab.id === 'sidechat'}
+              <MessagesSquare size={12} />
             {:else}
               <GitBranch size={12} />
             {/if}
             <span>{tab.label}</span>
             {#if tab.id === 'diff' && diffFileCount > 0}
               <span class="tab-badge">{diffFileCount}</span>
+            {:else if tab.id === 'sidechat' && sideChatCount > 0}
+              <span class="tab-badge">{sideChatCount}</span>
             {:else if tab.id === 'swarm' && swarmStore.hasLiveSwarm}
               <span class="tab-live-dot" aria-hidden="true"></span>
               {#if swarmStore.liveSwarmCount > 1}
@@ -463,7 +471,7 @@
   <div
     class="drawer-body"
     class:home-body={activeTab === 'home'}
-    class:swarm-body={activeTab === 'swarm'}
+    class:swarm-body={activeTab === 'swarm' || activeTab === 'sidechat'}
   >
     {#if activeTab === 'home'}
       <div class="launcher-shell">
@@ -471,6 +479,19 @@
           <h2 class="launcher-heading">Open something</h2>
 
           <div class="launcher-grid" role="group" aria-label="Available panels and tools">
+            <button
+              type="button"
+              class="launcher-item"
+              onclick={() => selectTab('sidechat')}
+            >
+              <span class="launcher-icon tone-blue" aria-hidden="true">
+                <MessagesSquare size={16} />
+              </span>
+              <span class="launcher-label">
+                Side Chat{#if sideChatCount > 0} ({sideChatCount}){/if}
+              </span>
+            </button>
+
             <button
               type="button"
               class="launcher-item"
@@ -916,6 +937,15 @@
             {/each}
           </ul>
         {/if}
+      </div>
+    {:else if activeTab === 'sidechat'}
+      <div
+        id="ctx-panel-sidechat"
+        role="tabpanel"
+        aria-labelledby="ctx-tab-sidechat"
+        class="swarm-tab-panel"
+      >
+        <SideChatPanel />
       </div>
     {:else if activeTab === 'swarm'}
       <div

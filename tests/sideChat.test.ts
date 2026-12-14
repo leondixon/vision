@@ -1,0 +1,112 @@
+import { describe, expect, test } from 'bun:test';
+import {
+  buildQuoteContextItem,
+  buildSideChatOutcomeContextItem,
+  buildSideChatSeedContextItem,
+  buildSideChatTitle,
+  computeSelectionPopoverPosition,
+  extractDefaultOutcome,
+  formatQuotePreview
+} from '../src/lib/sideChat';
+
+describe('sideChat helpers', () => {
+  test('formatQuotePreview collapses whitespace and truncates cleanly', () => {
+    expect(formatQuotePreview('  hello\n   world  ')).toBe('hello world');
+    expect(formatQuotePreview('abcdefghij', 6)).toBe('abcde…');
+    expect(formatQuotePreview('   ')).toBe('');
+  });
+
+  test('buildSideChatTitle builds a readable title from quoted text', () => {
+    expect(buildSideChatTitle('If "team" means your own AI personas')).toBe(
+      'Side chat: If "team" means your own AI personas'
+    );
+    expect(buildSideChatTitle('')).toBe('Side chat');
+  });
+
+  test('buildQuoteContextItem creates a quote context item with metadata', () => {
+    const item = buildQuoteContextItem('Validate single-user loop first', {
+      sourceMessageId: 'msg-42',
+      id: 'quote:fixed'
+    });
+    expect(item.id).toBe('quote:fixed');
+    expect(item.kind).toBe('quote');
+    expect(item.ref_id).toBe('msg-42');
+    expect(item.title).toBe('"Validate single-user loop first"');
+    expect(item.subtitle).toBe('Quote');
+    expect(item.snippet).toBe('Validate single-user loop first');
+    expect(item.metadata).toEqual({
+      quoted_text: 'Validate single-user loop first',
+      source_message_id: 'msg-42'
+    });
+  });
+
+  test('buildSideChatOutcomeContextItem includes both original quote and outcome', () => {
+    const item = buildSideChatOutcomeContextItem(
+      'If "team" means your own AI personas',
+      'Start with single-user AI personas on one VM and defer multi-tenancy.',
+      { sideChatId: 'chat-side-1' }
+    );
+    expect(item.id).toBe('side_chat:chat-side-1');
+    expect(item.kind).toBe('side_chat');
+    expect(item.ref_id).toBe('chat-side-1');
+    expect(item.title).toContain('Outcome:');
+    expect(item.snippet).toContain('> If "team" means your own AI personas');
+    expect(item.snippet).toContain('Side chat outcome:');
+    expect(item.snippet).toContain('Start with single-user AI personas on one VM');
+    expect(item.metadata).toEqual({
+      side_chat_id: 'chat-side-1',
+      quoted_text: 'If "team" means your own AI personas',
+      outcome: 'Start with single-user AI personas on one VM and defer multi-tenancy.'
+    });
+  });
+
+  test('buildSideChatSeedContextItem includes parent title, quote, and recent messages', () => {
+    const item = buildSideChatSeedContextItem(
+      'validate this on a single personal VM',
+      'Architecture Planning',
+      [
+        { role: 'user', content: 'How should we deploy Clankers?' },
+        { role: 'assistant', content: 'Start with a single VM before multiplayer.' }
+      ]
+    );
+    expect(item.kind).toBe('custom');
+    expect(item.snippet).toContain('Main chat: Architecture Planning');
+    expect(item.snippet).toContain('> validate this on a single personal VM');
+    expect(item.snippet).toContain('User: How should we deploy Clankers?');
+    expect(item.snippet).toContain('Assistant: Start with a single VM before multiplayer.');
+  });
+
+  test('extractDefaultOutcome returns the latest non-empty assistant response', () => {
+    const outcome = extractDefaultOutcome([
+      { role: 'user', content: 'Question 1' },
+      { role: 'assistant', content: 'First answer' },
+      { role: 'user', content: 'Follow up' },
+      { role: 'assistant', content: 'Final decision: use single VM.' }
+    ]);
+    expect(outcome).toBe('Final decision: use single VM.');
+    expect(extractDefaultOutcome([{ role: 'user', content: 'Only user' }])).toBe('');
+  });
+
+  test('computeSelectionPopoverPosition places toolbar above when space allows and flips below near top', () => {
+    const container = { top: 0, left: 0, right: 800, bottom: 600, width: 800, height: 600 };
+    const popover = { width: 176, height: 36 };
+
+    const above = computeSelectionPopoverPosition(
+      { top: 200, left: 300, right: 500, bottom: 224, width: 200, height: 24 },
+      container,
+      popover
+    );
+    expect(above.placement).toBe('above');
+    expect(above.top).toBe(200 - 36 - 8);
+    expect(above.left).toBe(400 - 88);
+
+    const below = computeSelectionPopoverPosition(
+      { top: 20, left: 10, right: 90, bottom: 44, width: 80, height: 24 },
+      container,
+      popover
+    );
+    expect(below.placement).toBe('below');
+    expect(below.top).toBe(44 + 8);
+    expect(below.left).toBe(8);
+  });
+});
