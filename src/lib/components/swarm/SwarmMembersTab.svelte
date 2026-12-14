@@ -443,7 +443,7 @@
   {/if}
 
   <!-- Member cards -->
-  <ul class="cards" aria-label="Swarm members">
+  <ul class="cards" aria-label="Clank members">
     <!-- Coordinator -->
     <li>
       <article
@@ -622,7 +622,7 @@
     {:else}
       <li class="empty">
         {#if !snapshot}
-          {swarmStore.loadingSnapshot ? 'Loading members…' : 'No swarm selected'}
+          {swarmStore.loadingSnapshot ? 'Loading members…' : 'No clank selected'}
         {:else if workers.length > 0}
           All workers are killed. Toggle “Show killed” to see them.
         {:else}

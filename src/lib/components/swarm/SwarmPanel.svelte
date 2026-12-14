@@ -148,7 +148,7 @@
         <section class="swarm-card error" role="alert">
           <div class="card-head danger">
             <AlertCircle size={15} />
-            <h3>Couldn't load swarms</h3>
+            <h3>Couldn't load clanks</h3>
           </div>
           <p class="muted selectable">{swarmStore.listError}</p>
           <div>
@@ -158,13 +158,13 @@
           </div>
         </section>
       {:else if swarmStore.loadingList}
-        <p class="panel-empty" role="status">Loading swarms…</p>
+        <p class="panel-empty" role="status">Loading clanks…</p>
       {:else}
         <section class="empty-state" aria-labelledby="swarm-empty-title">
           <span class="empty-icon" aria-hidden="true"><Sparkles size={20} /></span>
-          <h3 id="swarm-empty-title">No swarms yet</h3>
+          <h3 id="swarm-empty-title">No clanks yet</h3>
           <p>
-            A swarm is a team of agents — Claude, Gemini and more — that split a task into parallel
+            A clank is a team of agents — Claude, Gemini and more — that split a task into parallel
             lanes, coordinate on a shared board, review each other across model families, and
             report back here in real time.
           </p>
@@ -187,11 +187,11 @@
   {:else}
     <div class="swarm-top">
       <div class="top-row">
-        <label for="swarm-switcher" class="sr-only">Select swarm</label>
+        <label for="swarm-switcher" class="sr-only">Select clank</label>
         <select
           id="swarm-switcher"
           class="swarm-select"
-          aria-label="Select swarm"
+          aria-label="Select clank"
           value={swarmStore.selectedSwarmId ?? ''}
           onchange={(e) => {
             const id = (e.currentTarget as HTMLSelectElement).value;
@@ -201,7 +201,7 @@
           }}
         >
           {#if !swarmStore.selectedSwarmId}
-            <option value="" disabled>Select a swarm…</option>
+            <option value="" disabled>Select a clank…</option>
           {/if}
           {#each swarmStore.swarms as s (s.id)}
             <option value={s.id}>
@@ -215,7 +215,7 @@
           class="icon-btn"
           onclick={() => void refreshAll()}
           disabled={refreshing}
-          aria-label="Refresh swarm"
+          aria-label="Refresh clank"
           title="Refresh"
         >
           <RefreshCw size={13} class={refreshing ? 'swarm-spin' : ''} />
@@ -226,8 +226,8 @@
             type="button"
             class="btn stop"
             onclick={() => (confirmingStop = true)}
-            aria-label="Stop swarm"
-            title="Stop all agents in this swarm"
+            aria-label="Stop clank"
+            title="Stop all agents in this clank"
           >
             <Square size={10} fill="currentColor" />
             <span>Stop</span>
@@ -236,8 +236,8 @@
       </div>
 
       {#if confirmingStop}
-        <div class="stop-confirm" role="group" aria-label="Confirm stop swarm">
-          <span id="swarm-stop-q">Stop every agent in this swarm?</span>
+        <div class="stop-confirm" role="group" aria-label="Confirm stop clank">
+          <span id="swarm-stop-q">Stop every agent in this clank?</span>
           <div class="stop-actions">
             <button
               type="button"
@@ -247,7 +247,7 @@
               onkeydown={handleStopKeydown}
               disabled={stopping}
             >
-              {stopping ? 'Stopping…' : 'Stop swarm'}
+              {stopping ? 'Stopping…' : 'Stop clank'}
             </button>
             <button
               bind:this={stopCancelBtn}
@@ -284,7 +284,7 @@
     </div>
 
     {#if recentAlerts.length > 0 || swarmStore.actionError || swarmStore.snapshotError}
-      <div class="alerts" role="region" aria-label="Swarm alerts" aria-live="polite">
+      <div class="alerts" role="region" aria-label="Clank alerts" aria-live="polite">
         {#if swarmStore.snapshotError}
           <div class="alert danger" role="alert">
             <AlertCircle size={13} />
@@ -331,7 +331,7 @@
       </div>
     {/if}
 
-    <div bind:this={tablistEl} class="sub-tabs" role="tablist" aria-label="Swarm views">
+    <div bind:this={tablistEl} class="sub-tabs" role="tablist" aria-label="Clank views">
       {#each SUB_TABS as tab, idx (tab.id)}
         {@const selected = activeTab === tab.id}
         <button
@@ -374,11 +374,11 @@
     >
       {#if !snapshot}
         {#if swarmStore.loadingSnapshot}
-          <p class="panel-empty" role="status">Loading swarm…</p>
+          <p class="panel-empty" role="status">Loading clank…</p>
         {:else if !swarmStore.selectedSwarmId}
-          <p class="panel-empty">Select a swarm above to inspect it.</p>
+          <p class="panel-empty">Select a clank above to inspect it.</p>
         {:else if !swarmStore.snapshotError}
-          <p class="panel-empty">No data for this swarm yet.</p>
+          <p class="panel-empty">No data for this clank yet.</p>
         {/if}
       {:else if activeTab === 'overview'}
         <SwarmOverviewTab onSelectMember={goToMember} onSelectBoardSeq={goToBoard} />

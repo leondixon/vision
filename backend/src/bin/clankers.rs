@@ -18,7 +18,7 @@ DOMAINS:
   linear    List, inspect, comment on, and update Linear issues
   slack     List Slack channels, read history, and post messages
   browser   Capture browser page screenshots into Clankers
-  swarm     Orchestrate multi-provider agent swarms (Claude, Antigravity Gemini 4, Cursor)
+  clank     Orchestrate multi-provider agent clanks (Claude, Antigravity Gemini 4, Cursor)
 
 OPTIONS:
   -h, --help      Show help (use `clankers <domain> --help` for subcommands)
@@ -27,8 +27,8 @@ OPTIONS:
 ENVIRONMENT:
   CLANKERS_API_URL        Loopback backend URL (default: http://127.0.0.1:47821)
   CLANKERS_SESSION_TOKEN  Scoped session token (fallback: CLANKERS_AUTH_TOKEN)
-  CLANKERS_CHAT_ID        Default chat ID for `browser capture` / `swarm init`
-  CLANKERS_SWARM_ID       Default swarm ID for `clankers swarm` commands
+  CLANKERS_CHAT_ID        Default chat ID for `browser capture` / `clank init`
+  CLANKERS_CLANK_ID       Default clank ID for `clankers clank` commands
 
 NOTE:
   Mutating commands (`linear comment`, `linear update`, `slack post`) may pause
@@ -172,18 +172,18 @@ OPTIONS:
 ";
 
 const SWARM_HELP: &str = "\
-clankers swarm — Multi-provider agent swarm commands
+clankers clank — Multi-provider agent clank commands
 
 USAGE:
-  clankers swarm <subcommand> [options]
+  clankers clank <subcommand> [options]
 
 SUBCOMMANDS:
-  init      Create a swarm [--title <t>] [--id <id>] [--repo <path>] [--chat <id>] [--stall-secs <n>]
-  list      List all swarms
+  init      Create a clank [--title <t>] [--id <id>] [--repo <path>] [--chat <id>] [--stall-secs <n>]
+  list      List all clanks
   models    List available models & live quota pools [--all]
-  status    Show swarm member roster & live activity [--swarm <id>] [--include-killed]
-  title     Set swarm title <title> [--swarm <id>]
-  plan      Get or set plan.json [--swarm <id>] [--file <path> | --stdin]
+  status    Show clank member roster & live activity [--clank <id>] [--include-killed]
+  title     Set clank title <title> [--clank <id>]
+  plan      Get or set plan.json [--clank <id>] [--file <path> | --stdin]
   add       Add worker(s) <name> (--brief <t> | --stdin) [--backend claude|agy|cursor|mock] [--model <m>] [--effort <e>] [--workspace inherit|share|branch] [--channel <c>]... [--n <N>] [--task <s>]... [--fork <m>] [--role <r>] [--as <caller>]
   post      Post a board message [<text> | --stdin] [--as <member>] [--channel <ch>]
   read      Read board messages [--since <N>] [--seqs 4,6] [--channel <ch>] [--author <a>] [--search <q>] [--limit <N>] [--as <member>]
@@ -193,11 +193,11 @@ SUBCOMMANDS:
   channel   Manage channels (create|list|subscribe|unsubscribe|archive)
   overview  Get Overview tab payload (goal, threads, team, screenshots)
   graph     Get Graph tab payload (nodes & spawn/mention edges)
-  snapshot  Get complete swarm snapshot (all 4 tabs)
-  stop      Stop active swarm workers
+  snapshot  Get complete clank snapshot (all 4 tabs)
+  stop      Stop active clank workers
 
-GLOBAL SWARM OPTIONS:
-  --swarm <id>  Target swarm ID (default: $CLANKERS_SWARM_ID or active swarm for cwd)
+GLOBAL CLANK OPTIONS:
+  --clank <id>  Target clank ID (default: $CLANKERS_CLANK_ID or active clank for cwd)
   --json        Output pretty JSON
 ";
 
@@ -424,7 +424,7 @@ fn parse_args(raw_args: &[String], default_chat_id: Option<String>) -> Result<Ac
         "linear" => parse_linear(&raw_args[1..]),
         "slack" => parse_slack(&raw_args[1..]),
         "browser" => parse_browser(&raw_args[1..], default_chat_id),
-        "swarm" => parse_swarm(&raw_args[1..], default_chat_id),
+        "clank" | "swarm" => parse_swarm(&raw_args[1..], default_chat_id),
         other => Err(format!(
             "Unknown command `{other}`. Run `clankers --help` for available commands."
         )),
@@ -835,9 +835,14 @@ fn parse_browser(args: &[String], default_chat_id: Option<String>) -> Result<Act
 }
 
 fn default_swarm_member() -> String {
-    env::var("CLANKERS_SWARM_MEMBER")
+    env::var("CLANKERS_CLANK_MEMBER")
         .ok()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            env::var("CLANKERS_SWARM_MEMBER")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or_else(|| "coordinator".to_string())
 }
 
@@ -850,13 +855,18 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
     if has_help_flag(rest) {
         return Ok(Action::Help(SWARM_HELP));
     }
-    let env_swarm = env::var("CLANKERS_SWARM_ID")
+    let env_swarm = env::var("CLANKERS_CLANK_ID")
         .ok()
-        .filter(|s| !s.trim().is_empty());
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            env::var("CLANKERS_SWARM_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
 
     match sub {
         "init" => {
-            let mut title = "Multi-model swarm".to_string();
+            let mut title = "Multi-model clank".to_string();
             let mut id = None;
             let mut repo = None;
             let mut chat = default_chat_id.filter(|s| !s.trim().is_empty());
@@ -875,7 +885,7 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
                         stall_secs = v.parse().map_err(|_| format!("Invalid --stall-secs `{v}`"))?;
                     }
                     "--json" if inline.is_none() => json = true,
-                    other => return Err(format!("Unknown option `{other}` for `clankers swarm init`.")),
+                    other => return Err(format!("Unknown option `{other}` for `clankers clank init`.")),
                 }
                 i += 1;
             }
@@ -899,7 +909,7 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
                 match arg.as_str() {
                     "--all" => all = true,
                     "--json" => json = true,
-                    other => return Err(format!("Unknown option `{other}` for `clankers swarm models`.")),
+                    other => return Err(format!("Unknown option `{other}` for `clankers clank models`.")),
                 }
             }
             Ok(Action::Run(Command::SwarmModels { all, json }))
@@ -912,10 +922,10 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
             while i < rest.len() {
                 let (flag, inline) = split_flag(&rest[i]);
                 match flag {
-                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--clank" | "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--clank", inline)?),
                     "--include-killed" if inline.is_none() => include_killed = true,
                     "--json" if inline.is_none() => json = true,
-                    other => return Err(format!("Unknown option `{other}` for `clankers swarm status`.")),
+                    other => return Err(format!("Unknown option `{other}` for `clankers clank status`.")),
                 }
                 i += 1;
             }
@@ -934,14 +944,14 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
             while i < rest.len() {
                 let (flag, inline) = split_flag(&rest[i]);
                 match flag {
-                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--clank" | "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--clank", inline)?),
                     "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
                     "--json" if inline.is_none() => json = true,
                     other if other.starts_with('-') => {
-                        return Err(format!("Unknown option `{other}` for `clankers swarm title`."));
+                        return Err(format!("Unknown option `{other}` for `clankers clank title`."));
                     }
                     _ if title.is_none() => title = Some(rest[i].clone()),
-                    other => return Err(format!("Unexpected argument `{other}` for `clankers swarm title`.")),
+                    other => return Err(format!("Unexpected argument `{other}` for `clankers clank title`.")),
                 }
                 i += 1;
             }
@@ -962,11 +972,11 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
             while i < rest.len() {
                 let (flag, inline) = split_flag(&rest[i]);
                 match flag {
-                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--clank" | "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--clank", inline)?),
                     "--file" => file = Some(next_flag_value(rest, &mut i, "--file", inline)?),
                     "--stdin" if inline.is_none() => stdin = true,
                     "--json" if inline.is_none() => json = true,
-                    other => return Err(format!("Unknown option `{other}` for `clankers swarm plan`.")),
+                    other => return Err(format!("Unknown option `{other}` for `clankers clank plan`.")),
                 }
                 i += 1;
             }
@@ -997,7 +1007,7 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
             while i < rest.len() {
                 let (flag, inline) = split_flag(&rest[i]);
                 match flag {
-                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--clank" | "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--clank", inline)?),
                     "--brief" => brief = Some(next_flag_value(rest, &mut i, "--brief", inline)?),
                     "--stdin" if inline.is_none() => stdin = true,
                     "--backend" => backend = Some(next_flag_value(rest, &mut i, "--backend", inline)?),
@@ -1015,16 +1025,16 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
                     "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
                     "--json" if inline.is_none() => json = true,
                     other if other.starts_with('-') => {
-                        return Err(format!("Unknown option `{other}` for `clankers swarm add`."));
+                        return Err(format!("Unknown option `{other}` for `clankers clank add`."));
                     }
                     _ if name.is_none() => name = Some(rest[i].clone()),
-                    other => return Err(format!("Unexpected argument `{other}` for `clankers swarm add`.")),
+                    other => return Err(format!("Unexpected argument `{other}` for `clankers clank add`.")),
                 }
                 i += 1;
             }
-            let name = name.ok_or_else(|| "Missing required <name> for `clankers swarm add`".to_string())?;
+            let name = name.ok_or_else(|| "Missing required <name> for `clankers clank add`".to_string())?;
             if brief.is_none() && !stdin {
-                return Err("Provide --brief <text> or --stdin for `clankers swarm add`".to_string());
+                return Err("Provide --brief <text> or --stdin for `clankers clank add`".to_string());
             }
             Ok(Action::Run(Command::SwarmAdd {
                 swarm,
@@ -1055,21 +1065,21 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
             while i < rest.len() {
                 let (flag, inline) = split_flag(&rest[i]);
                 match flag {
-                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--clank" | "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--clank", inline)?),
                     "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
                     "--channel" => channel = Some(next_flag_value(rest, &mut i, "--channel", inline)?),
                     "--stdin" if inline.is_none() => stdin = true,
                     "--json" if inline.is_none() => json = true,
                     other if other.starts_with('-') => {
-                        return Err(format!("Unknown option `{other}` for `clankers swarm post`."));
+                        return Err(format!("Unknown option `{other}` for `clankers clank post`."));
                     }
                     _ if text.is_none() => text = Some(rest[i].clone()),
-                    other => return Err(format!("Unexpected argument `{other}` for `clankers swarm post`.")),
+                    other => return Err(format!("Unexpected argument `{other}` for `clankers clank post`.")),
                 }
                 i += 1;
             }
             if text.is_none() && !stdin {
-                return Err("Provide <text> or --stdin for `clankers swarm post`".to_string());
+                return Err("Provide <text> or --stdin for `clankers clank post`".to_string());
             }
             Ok(Action::Run(Command::SwarmPost {
                 swarm,
@@ -1094,7 +1104,7 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
             while i < rest.len() {
                 let (flag, inline) = split_flag(&rest[i]);
                 match flag {
-                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--clank" | "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--clank", inline)?),
                     "--since" => {
                         let v = next_flag_value(rest, &mut i, "--since", inline)?;
                         since = Some(v.parse().map_err(|_| format!("Invalid --since `{v}`"))?);
@@ -1109,7 +1119,7 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
                     }
                     "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
                     "--json" if inline.is_none() => json = true,
-                    other => return Err(format!("Unknown option `{other}` for `clankers swarm read`.")),
+                    other => return Err(format!("Unknown option `{other}` for `clankers clank read`.")),
                 }
                 i += 1;
             }
@@ -1136,7 +1146,7 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
             while i < rest.len() {
                 let (flag, inline) = split_flag(&rest[i]);
                 match flag {
-                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--clank" | "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--clank", inline)?),
                     "--since" => {
                         let v = next_flag_value(rest, &mut i, "--since", inline)?;
                         since = v.parse().map_err(|_| format!("Invalid --since `{v}`"))?;
@@ -1151,7 +1161,7 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
                         timeout = v.parse().map_err(|_| format!("Invalid --timeout `{v}`"))?;
                     }
                     "--json" if inline.is_none() => json = true,
-                    other => return Err(format!("Unknown option `{other}` for `clankers swarm wait`.")),
+                    other => return Err(format!("Unknown option `{other}` for `clankers clank wait`.")),
                 }
                 i += 1;
             }
@@ -1177,18 +1187,18 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
             while i < rest.len() {
                 let (flag, inline) = split_flag(&rest[i]);
                 match flag {
-                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--clank" | "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--clank", inline)?),
                     "--backend" => backend = Some(next_flag_value(rest, &mut i, "--backend", inline)?),
                     "--effort" => effort = Some(next_flag_value(rest, &mut i, "--effort", inline)?),
                     "--reason" => reason = Some(next_flag_value(rest, &mut i, "--reason", inline)?),
                     "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
                     "--json" if inline.is_none() => json = true,
                     other if other.starts_with('-') => {
-                        return Err(format!("Unknown option `{other}` for `clankers swarm model`."));
+                        return Err(format!("Unknown option `{other}` for `clankers clank model`."));
                     }
                     _ if name.is_none() => name = Some(rest[i].clone()),
                     _ if model.is_none() => model = Some(rest[i].clone()),
-                    other => return Err(format!("Unexpected argument `{other}` for `clankers swarm model`.")),
+                    other => return Err(format!("Unexpected argument `{other}` for `clankers clank model`.")),
                 }
                 i += 1;
             }
@@ -1214,14 +1224,14 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
             while i < rest.len() {
                 let (flag, inline) = split_flag(&rest[i]);
                 match flag {
-                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--clank" | "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--clank", inline)?),
                     "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
                     "--json" if inline.is_none() => json = true,
                     other if other.starts_with('-') => {
-                        return Err(format!("Unknown option `{other}` for `clankers swarm kill`."));
+                        return Err(format!("Unknown option `{other}` for `clankers clank kill`."));
                     }
                     _ if name.is_none() => name = Some(rest[i].clone()),
-                    other => return Err(format!("Unexpected argument `{other}` for `clankers swarm kill`.")),
+                    other => return Err(format!("Unexpected argument `{other}` for `clankers clank kill`.")),
                 }
                 i += 1;
             }
@@ -1249,16 +1259,16 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
             while i < ch_rest.len() {
                 let (flag, inline) = split_flag(&ch_rest[i]);
                 match flag {
-                    "--swarm" => swarm = Some(next_flag_value(ch_rest, &mut i, "--swarm", inline)?),
+                    "--clank" | "--swarm" => swarm = Some(next_flag_value(ch_rest, &mut i, "--clank", inline)?),
                     "--topic" => topic = next_flag_value(ch_rest, &mut i, "--topic", inline)?,
                     "--as" => as_member = next_flag_value(ch_rest, &mut i, "--as", inline)?,
                     "--json" if inline.is_none() => json = true,
                     other if other.starts_with('-') => {
-                        return Err(format!("Unknown option `{other}` for `clankers swarm channel`."));
+                        return Err(format!("Unknown option `{other}` for `clankers clank channel`."));
                     }
                     _ if channel.is_none() => channel = Some(ch_rest[i].clone()),
                     _ if member.is_none() => member = Some(ch_rest[i].clone()),
-                    other => return Err(format!("Unexpected argument `{other}` for `clankers swarm channel`.")),
+                    other => return Err(format!("Unexpected argument `{other}` for `clankers clank channel`.")),
                 }
                 i += 1;
             }
@@ -1279,9 +1289,9 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
             while i < rest.len() {
                 let (flag, inline) = split_flag(&rest[i]);
                 match flag {
-                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--clank" | "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--clank", inline)?),
                     "--json" if inline.is_none() => json = true,
-                    other => return Err(format!("Unknown option `{other}` for `clankers swarm {sub}`.")),
+                    other => return Err(format!("Unknown option `{other}` for `clankers clank {sub}`.")),
                 }
                 i += 1;
             }
@@ -1294,7 +1304,7 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
             }))
         }
         other => Err(format!(
-            "Unknown swarm subcommand `{other}`. Run `clankers swarm --help`."
+            "Unknown swarm subcommand `{other}`. Run `clankers clank --help`."
         )),
     }
 }
@@ -1626,7 +1636,7 @@ fn format_human_output(cmd: &Command, val: &Value) -> String {
                 return serde_json::to_string_pretty(val).unwrap_or_default();
             };
             if arr.is_empty() {
-                return "No swarms found. Create one with `clankers swarm init`.".to_string();
+                return "No swarms found. Create one with `clankers clank init`.".to_string();
             }
             arr.iter()
                 .map(|s| {
@@ -1850,7 +1860,7 @@ async fn resolve_swarm_id(
         }
     }
 
-    Err("No active swarm found for this directory; create one with `clankers swarm init` or pass `--swarm <id>`.".to_string())
+    Err("No active clank found for this directory; create one with `clankers clank init` or pass `--clank <id>`.".to_string())
 }
 
 async fn execute(cmd: Command) -> Result<String, String> {
@@ -2539,49 +2549,51 @@ mod tests {
     }
 
     #[test]
-    fn parses_swarm_commands() {
-        assert_eq!(
-            parse_args(
-                &s(&[
-                    "swarm",
-                    "add",
-                    "ui-card",
-                    "--swarm",
-                    "sw-1",
-                    "--backend",
-                    "claude",
-                    "--model",
-                    "claude-opus-5-5",
-                    "--effort",
-                    "high",
-                    "--workspace",
-                    "share",
-                    "--channel",
-                    "ui",
-                    "--brief",
-                    "Build card",
-                    "--json"
-                ]),
-                None
-            )
-            .unwrap(),
-            Action::Run(Command::SwarmAdd {
-                swarm: Some("sw-1".to_string()),
-                name: "ui-card".to_string(),
-                brief: Some("Build card".to_string()),
-                stdin: false,
-                backend: Some("claude".to_string()),
-                model: Some("claude-opus-5-5".to_string()),
-                effort: Some("high".to_string()),
-                workspace: "share".to_string(),
-                channels: vec!["ui".to_string()],
-                n: None,
-                tasks: vec![],
-                fork: None,
-                role: None,
-                as_member: default_swarm_member(),
-                json: true,
-            })
-        );
+    fn parses_clank_and_swarm_commands() {
+        for (cmd, flag) in [("clank", "--clank"), ("swarm", "--swarm")] {
+            assert_eq!(
+                parse_args(
+                    &s(&[
+                        cmd,
+                        "add",
+                        "ui-card",
+                        flag,
+                        "sw-1",
+                        "--backend",
+                        "claude",
+                        "--model",
+                        "claude-opus-5-5",
+                        "--effort",
+                        "high",
+                        "--workspace",
+                        "share",
+                        "--channel",
+                        "ui",
+                        "--brief",
+                        "Build card",
+                        "--json"
+                    ]),
+                    None
+                )
+                .unwrap(),
+                Action::Run(Command::SwarmAdd {
+                    swarm: Some("sw-1".to_string()),
+                    name: "ui-card".to_string(),
+                    brief: Some("Build card".to_string()),
+                    stdin: false,
+                    backend: Some("claude".to_string()),
+                    model: Some("claude-opus-5-5".to_string()),
+                    effort: Some("high".to_string()),
+                    workspace: "share".to_string(),
+                    channels: vec!["ui".to_string()],
+                    n: None,
+                    tasks: vec![],
+                    fork: None,
+                    role: None,
+                    as_member: default_swarm_member(),
+                    json: true,
+                })
+            );
+        }
     }
 }

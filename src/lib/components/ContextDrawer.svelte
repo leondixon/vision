@@ -34,7 +34,7 @@
     { id: 'linear', label: 'Linear' },
     { id: 'slack', label: 'Slack' },
     { id: 'diff', label: 'Git Diff' },
-    { id: 'swarm', label: 'Swarm' }
+    { id: 'swarm', label: 'Clank' }
   ];
 
   let tablistEl = $state<HTMLDivElement | null>(null);
@@ -441,7 +441,7 @@
                 <span class="tab-badge live">{swarmStore.liveSwarmCount}</span>
               {/if}
               <span class="sr-only">
-                ({swarmStore.liveSwarmCount} live {swarmStore.liveSwarmCount === 1 ? 'swarm' : 'swarms'})
+                ({swarmStore.liveSwarmCount} live {swarmStore.liveSwarmCount === 1 ? 'clank' : 'clanks'})
               </span>
             {/if}
           </button>
@@ -531,15 +531,15 @@
             class:live={homeSwarmLive}
             onclick={() => selectTab('swarm')}
             aria-label={homeSwarm
-              ? `Open Swarm: ${homeSwarm.title || homeSwarm.id}, ${swarmStatusLabel(String(homeSwarm.status))}, ${homeSwarm.active_members} active`
-              : 'Open Swarm. Launch a multi-agent swarm with /clank'}
+              ? `Open Clank: ${homeSwarm.title || homeSwarm.id}, ${swarmStatusLabel(String(homeSwarm.status))}, ${homeSwarm.active_members} active`
+              : 'Open Clank. Launch a multi-agent clank with /clank'}
           >
             <span class="launcher-icon tone-pink" aria-hidden="true">
               <Network size={16} />
             </span>
             <span class="swarm-card-text">
               <span class="swarm-card-title">
-                Swarm
+                Clank
                 {#if homeSwarm}
                   <span class="swarm-card-status" class:live={homeSwarmLive}>
                     {#if homeSwarmLive}<span class="swarm-live-dot" aria-hidden="true"></span>{/if}
@@ -553,7 +553,7 @@
                     ? ` · ${homeSwarm.active_members} active`
                     : ''}
                 {:else}
-                  Launch a multi-agent swarm with <code>/clank</code>
+                  Launch a multi-agent clank with <code>/clank</code>
                 {/if}
               </span>
             </span>
@@ -561,7 +561,7 @@
           </button>
 
           <p class="launcher-caption">
-            Open a Linear issue, Slack thread, git diff, or swarm to see it here.
+            Open a Linear issue, Slack thread, git diff, or clank to see it here.
           </p>
         </div>
       </div>

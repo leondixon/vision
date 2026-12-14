@@ -121,7 +121,7 @@ export class SwarmStore {
       }
       await this.syncForChat(this.currentChatId);
     } catch (e) {
-      this.listError = errMsg(e, 'Failed to load swarms');
+      this.listError = errMsg(e, 'Failed to load clanks');
     } finally {
       this.loadingList = false;
     }
@@ -188,7 +188,7 @@ export class SwarmStore {
       this.applyMeta(snap.meta);
     } catch (e) {
       if (requestId !== this.snapshotRequestId || this.selectedSwarmId !== swarmId) return;
-      this.snapshotError = errMsg(e, 'Failed to load swarm');
+      this.snapshotError = errMsg(e, 'Failed to load clank');
     } finally {
       if (requestId === this.snapshotRequestId) this.loadingSnapshot = false;
     }
@@ -200,7 +200,7 @@ export class SwarmStore {
       this.modelsCatalog = await swarmApi.listSwarmModels(all);
       this.modelsError = null;
     } catch (e) {
-      this.modelsError = errMsg(e, 'Failed to load swarm models');
+      this.modelsError = errMsg(e, 'Failed to load clank models');
     } finally {
       this.loadingModels = false;
     }
@@ -258,7 +258,7 @@ export class SwarmStore {
       });
       void this.refreshSnapshot(swarmId, { quiet: true });
     } catch (e) {
-      this.actionError = errMsg(e, 'Failed to stop swarm');
+      this.actionError = errMsg(e, 'Failed to stop clank');
     }
   }
 
@@ -275,7 +275,7 @@ export class SwarmStore {
         s.overview.title = meta.title;
       });
     } catch (e) {
-      this.actionError = errMsg(e, 'Failed to rename swarm');
+      this.actionError = errMsg(e, 'Failed to rename clank');
     }
   }
 
@@ -291,7 +291,7 @@ export class SwarmStore {
         await this.syncForChat(this.currentChatId);
       }
     } catch (e) {
-      this.actionError = errMsg(e, 'Failed to delete swarm');
+      this.actionError = errMsg(e, 'Failed to delete clank');
     }
   }
 

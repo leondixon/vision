@@ -493,9 +493,9 @@ impl SwarmInstance {
                 &archived,
             ) {
                 let wakeup_prompt = format!(
-                    "New swarm board message addressed to you (#{seq} in #{ch} by @{author}):\n\n{text}\n\n\
-                     Read any additional unread posts with `clankers swarm read --since {last_read} --as {name}` if needed, \
-                     carry out the requested action, and post your reply with `clankers swarm post --as {name} ...`.",
+                    "New clank board message addressed to you (#{seq} in #{ch} by @{author}):\n\n{text}\n\n\
+                     Read any additional unread posts with `clankers clank read --since {last_read} --as {name}` if needed, \
+                     carry out the requested action, and post your reply with `clankers clank post --as {name} ...`.",
                     seq = msg.seq,
                     ch = msg.channel,
                     author = msg.author,
@@ -568,7 +568,7 @@ impl SwarmInstance {
             format!(
                 "Your backend/model was switched to {} ({}).{}\n\n\
                  Here is your prior board context:\n{}\n\n\
-                 Resume any unfinished work in {} and post your update with `clankers swarm post --as {} ...`.",
+                 Resume any unfinished work in {} and post your update with `clankers clank post --as {} ...`.",
                 model,
                 new_backend.as_str(),
                 reason_line,
@@ -904,7 +904,7 @@ impl SwarmInstance {
                     "monitor",
                     Some("main"),
                     &format!(
-                        "@coordinator [quota] worker '{}' hit quota/rate-limit on {} ({}): {}. Switch its model with `clankers swarm model {} <new-model>`.",
+                        "@coordinator [quota] worker '{}' hit quota/rate-limit on {} ({}): {}. Switch its model with `clankers clank model {} <new-model>`.",
                         member_name, after_member.model, after_member.backend.as_str(), detail, member_name
                     ),
                 );
@@ -949,17 +949,17 @@ impl SwarmInstance {
         fork_digest: Option<&str>,
     ) -> String {
         let mut s = format!(
-            "You are worker `@{name}` in multi-provider swarm `{swarm_id}` hosted by Clankers.\n\
+            "You are worker `@{name}` in multi-provider clank `{swarm_id}` hosted by Clankers.\n\
              Your backend/model: `{backend}` / `{model}`.\n\
              Your workspace ({ws_mode}): `{ws_path}`{branch_note}.\n\
              Your default board channel: `#{ch}`.\n\n\
-             ## Swarm Board CLI Rules\n\
-             - The `clankers` CLI is on PATH. Env vars `CLANKERS_API_URL`, `CLANKERS_SESSION_TOKEN`, and `CLANKERS_SWARM_ID={swarm_id}` are already set.\n\
+             ## Clank Board CLI Rules\n\
+             - The `clankers` CLI is on PATH. Env vars `CLANKERS_API_URL`, `CLANKERS_SESSION_TOKEN`, and `CLANKERS_CLANK_ID={swarm_id}` are already set.\n\
              - Post updates and final deliverables to the board via:\n\
-               `clankers swarm post --as {name} \"@<recipient> [done] <summary>\"`\n\
+               `clankers clank post --as {name} \"@<recipient> [done] <summary>\"`\n\
                (or pipe multi-line markdown with `--stdin`).\n\
-             - Read earlier board posts by `#seq` with `clankers swarm read --seqs 4,6 --as {name}` or `--since 0`.\n\
-             - Check who is on the swarm with `clankers swarm status`.\n\
+             - Read earlier board posts by `#seq` with `clankers clank read --seqs 4,6 --as {name}` or `--since 0`.\n\
+             - Check who is on the clank with `clankers clank status`.\n\
              - `@name` is a wakeup doorbell: tag ONLY the peer(s) who act next, or `@coordinator` when done or blocked.\n\
              - Start your completion post with `[done]` after the `@mention` (e.g. `@coordinator [done] ...`).\n\
              - If your brief asks for screenshots, put `Screenshot: <absolute path> | <short caption>` on its own line.\n\

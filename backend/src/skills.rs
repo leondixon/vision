@@ -25,7 +25,7 @@ pub struct SkillsResponse {
 pub fn builtin_clank_skill() -> SkillInfo {
     SkillInfo {
         name: "clank".to_string(),
-        description: "Launch a multi-provider Clankers swarm (Claude subscription + Antigravity Gemini 4) with cross-family review.".to_string(),
+        description: "Launch a multi-provider Clank (Claude subscription + Antigravity Gemini 4) with cross-family review.".to_string(),
         argument_hint: Some("<goal, issue, or task>".to_string()),
         source: "builtin".to_string(),
         path: None,
@@ -71,8 +71,8 @@ pub fn build_clank_injection_block(chat_id: &str) -> String {
     let body = strip_frontmatter(CLANK_SKILL_MD).trim();
     format!(
         "<clank_skill active_chat_id=\"{chat_id}\">\n\
-         The user invoked Clankers' built-in `/clank` swarm skill. Follow these instructions.\n\
-         When calling `clankers swarm init`, pass `--chat {chat_id}` so the swarm links to this chat.\n\n\
+         The user invoked Clankers' built-in `/clank` skill. Follow these instructions.\n\
+         When calling `clankers clank init`, pass `--chat {chat_id}` so the clank links to this chat.\n\n\
          {body}\n\
          </clank_skill>"
     )
@@ -210,7 +210,7 @@ mod tests {
     fn builds_clank_injection_block_without_frontmatter() {
         let block = build_clank_injection_block("chat-99");
         assert!(block.contains("active_chat_id=\"chat-99\""));
-        assert!(block.contains("clankers swarm init"));
+        assert!(block.contains("clankers clank init"));
         assert!(!block.contains("argument-hint:"));
     }
 }

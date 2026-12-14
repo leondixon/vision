@@ -1,20 +1,20 @@
 ---
 name: clank
 description: >-
-  Launch a multi-provider Clankers swarm (`clankers swarm`): split work into
+  Launch a multi-provider Clank (`clankers clank`): split work into
   parallel lanes across Claude (your Claude subscription — Claude Opus for all
   UI, design, and Claude Design) and Antigravity Gemini 4 (`agy`), review every
   lane across model families, integrate, and verify.
 argument-hint: "<goal, issue, or task>"
 ---
 
-# Clank — Multi-Provider Swarm Coordinator (`clankers swarm`)
+# Clank — Multi-Provider Coordinator (`clankers clank`)
 
-Orchestrate this task as a multi-provider swarm hosted directly in Clankers using the `clankers swarm` CLI (already on `PATH`, authenticated automatically via `CLANKERS_API_URL` and `CLANKERS_SESSION_TOKEN`). You are the **coordinator**: plan the lanes, brief the workers, judge what comes back, and integrate — delegate technical edits, research, tests, and reviews to workers.
+Orchestrate this task as a multi-provider clank hosted directly in Clankers using the `clankers clank` CLI (already on `PATH`, authenticated automatically via `CLANKERS_API_URL` and `CLANKERS_SESSION_TOKEN`). You are the **coordinator**: plan the lanes, brief the workers, judge what comes back, and integrate — delegate technical edits, research, tests, and reviews to workers.
 
 ## 1. Check Live Models & Quotas
 
-Run `clankers swarm models --all` first to see live availability across all quota pools (`claude-subscription`, `agy-gemini`, `agy-claude`, `cursor`).
+Run `clankers clank models --all` first to see live availability across all quota pools (`claude-subscription`, `agy-gemini`, `agy-claude`, `cursor`).
 
 | Lane | Backend & Model | Fallback |
 |---|---|---|
@@ -34,15 +34,15 @@ Run `clankers swarm models --all` first to see live availability across all quot
 ## 2. Plan & Launch
 
 1. Split independent work into 2–5 lanes with **strict one owner per file/package**. Print the lane plan table first.
-2. Create the swarm (pass `--chat $CLANKERS_CHAT_ID` when in a chat so the UI links them):
+2. Create the clank (pass `--chat $CLANKERS_CHAT_ID` when in a chat so the UI links them):
    ```bash
-   clankers swarm init --title "<4-8 word goal>" [--chat <chat_id>] --json
+   clankers clank init --title "<4-8 word goal>" [--chat <chat_id>] --json
    ```
-   Export or pass `--swarm <id>` on subsequent commands. (For >6 workers across distinct areas, create area channels with `clankers swarm channel create <area> --topic "..."`.)
-3. Spawn each lane with `clankers swarm add` (use `--stdin` for multi-line briefs):
+   Export or pass `--clank <id>` on subsequent commands. (For >6 workers across distinct areas, create area channels with `clankers clank channel create <area> --topic "..."`.)
+3. Spawn each lane with `clankers clank add` (use `--stdin` for multi-line briefs):
    ```bash
-   clankers swarm add <name> \
-     --swarm <id> \
+   clankers clank add <name> \
+     --clank <id> \
      --role <role> \
      --backend <claude|agy|cursor> --model <model> [--effort <tier>] \
      --workspace <share|inherit> \
@@ -60,7 +60,7 @@ Run `clankers swarm models --all` first to see live availability across all quot
    - Visual/UI lanes: tell workers to flag step screenshots on their own line: `Screenshot: <absolute path> | <short caption>`.
 4. Publish the Overview plan (`goal`, `tasks`, `threads` grouped by outcome, never by model) so Clankers' Overview tab tracks progress live:
    ```bash
-   clankers swarm plan --swarm <id> --stdin <<'EOF'
+   clankers clank plan --clank <id> --stdin <<'EOF'
    {"goal":{"title":"...","line":"..."},"tasks":{"lane-1":"..."},"threads":[{"id":"t-1","title":"...","goal":"...","tasks":["lane-1"]}]}
    EOF
    ```
@@ -69,12 +69,12 @@ Run `clankers swarm models --all` first to see live availability across all quot
 
 - Wait without polling in a loop:
   ```bash
-  clankers swarm wait --swarm <id> --since <last_seq> --as coordinator --timeout 60
+  clankers clank wait --clank <id> --since <last_seq> --as coordinator --timeout 60
   ```
-- Inspect live progress with `clankers swarm status --swarm <id>` and `clankers swarm read --swarm <id> --since <N>`.
+- Inspect live progress with `clankers clank status --clank <id>` and `clankers clank read --clank <id> --since <N>`.
 - **Refer to earlier board posts by `#seq`** (`@reviewer check #4 and #6`) instead of copy-pasting long reports.
 - **`@name` is a wakeup doorbell, never a CC:** only tag the member(s) who need to act next.
 - **Cross-family review loop:** author posts `@<reviewer> [done] ...` → reviewer inspects via `git show <sha>` / `git diff` (never edits product files) and replies to `@<author>` with `file:line` issues → author fixes → repeat until reviewer posts `@coordinator [done] <lane> clean`.
-- **Quota fallback:** on a `[quota]` alert, check `clankers swarm models` and switch the waiting worker in-place with `clankers swarm model <name> <new-model> --reason "..."` — never `kill` and re-`add`.
-- **Integrate:** merge or cherry-pick reviewed commits in dependency order, run the repo's full checks on the integrated tree, and only then `clankers swarm kill <lane>` (which deletes `share` worktrees).
-- **Finish:** post `[done] <summary>` with no `@` on the board (`clankers swarm post --swarm <id> "[done] <summary>"`) and summarize lanes, commits, and any decisions for the user. Never push unless the user asks.
+- **Quota fallback:** on a `[quota]` alert, check `clankers clank models` and switch the waiting worker in-place with `clankers clank model <name> <new-model> --reason "..."` — never `kill` and re-`add`.
+- **Integrate:** merge or cherry-pick reviewed commits in dependency order, run the repo's full checks on the integrated tree, and only then `clankers clank kill <lane>` (which deletes `share` worktrees).
+- **Finish:** post `[done] <summary>` with no `@` on the board (`clankers clank post --clank <id> "[done] <summary>"`) and summarize lanes, commits, and any decisions for the user. Never push unless the user asks.

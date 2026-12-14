@@ -112,6 +112,11 @@ pub async fn run_turn(
 pub fn build_worker_envs(req: &TurnRequest) -> Vec<(String, String)> {
     let mut envs = vec![
         ("CLANKERS_API_URL".to_string(), req.clankers_api_url.clone()),
+        ("CLANKERS_CLANK_ID".to_string(), req.swarm_id.clone()),
+        (
+            "CLANKERS_CLANK_MEMBER".to_string(),
+            req.member_name.clone(),
+        ),
         ("CLANKERS_SWARM_ID".to_string(), req.swarm_id.clone()),
         (
             "CLANKERS_SWARM_MEMBER".to_string(),

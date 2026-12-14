@@ -114,7 +114,7 @@
       <div class="goal-head">
         <span class="goal-icon" aria-hidden="true"><Target size={14} /></span>
         <div class="goal-text">
-          <h3 id="swarm-goal-title">{overview.goal.title || overview.title || 'Swarm goal'}</h3>
+          <h3 id="swarm-goal-title">{overview.goal.title || overview.title || 'Clank goal'}</h3>
           {#if overview.goal.line}
             <p class="goal-line selectable">{overview.goal.line}</p>
           {/if}
@@ -126,7 +126,7 @@
           <div
             class="bar"
             role="progressbar"
-            aria-label="Swarm task progress"
+            aria-label="Clank task progress"
             aria-valuemin={0}
             aria-valuemax={overview.tasks_total}
             aria-valuenow={overview.tasks_done}

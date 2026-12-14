@@ -354,12 +354,12 @@
       role="log"
       aria-live="polite"
       aria-relevant="additions"
-      aria-label="Swarm board messages"
+      aria-label="Clank board messages"
       tabindex="0"
     >
       {#if !snapshot}
         <div class="empty-state">
-          <p class="empty-title">{swarmStore.loadingSnapshot ? 'Loading board…' : 'No swarm selected'}</p>
+          <p class="empty-title">{swarmStore.loadingSnapshot ? 'Loading board…' : 'No clank selected'}</p>
         </div>
       {:else if filtered.length === 0}
         <div class="empty-state">
@@ -517,8 +517,8 @@
         bind:value={draft}
         class="composer-input"
         rows="1"
-        aria-label="Post to swarm board"
-        placeholder={isStopped ? 'Swarm is stopped' : `Message #${targetChannel} as @coordinator`}
+        aria-label="Post to clank board"
+        placeholder={isStopped ? 'Clank is stopped' : `Message #${targetChannel} as @coordinator`}
         disabled={isStopped}
         oninput={autosize}
         onkeydown={onComposerKeydown}

@@ -323,10 +323,10 @@
 
 <div class="graph-tab">
   {#if graph.nodes.length === 0}
-    <p class="empty">No members in this swarm yet.</p>
+    <p class="empty">No members in this clank yet.</p>
   {:else}
     <p class="sr-only">
-      Swarm graph with {graph.nodes.length} members and {mentionCount} mention links. Use arrow keys to move
+      Clank graph with {graph.nodes.length} members and {mentionCount} mention links. Use arrow keys to move
       between members and Enter to inspect.
     </p>
 
@@ -335,7 +335,7 @@
         bind:this={svgEl}
         class="graph-svg"
         role="group"
-        aria-label="Swarm spawn and mention graph"
+        aria-label="Clank spawn and mention graph"
         viewBox={`0 0 ${layout.w} ${layout.h}`}
         width={displayW}
         height={displayH}

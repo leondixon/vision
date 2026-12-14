@@ -136,14 +136,14 @@
           class="titlebar-swarm-pill"
           class:live={pillSwarmLive}
           class:active={store.contextDrawerOpen && store.contextDrawerTab === 'swarm'}
-          aria-label={`Open Swarm: ${pillSwarm.title || pillSwarm.id} (${pillSwarmLive ? 'live' : String(pillSwarm.status)}${pillSwarmActive > 0 ? `, ${pillSwarmActive} active` : ''})`}
-          title={pillSwarm.title || 'Swarm'}
+          aria-label={`Open Clank: ${pillSwarm.title || pillSwarm.id} (${pillSwarmLive ? 'live' : String(pillSwarm.status)}${pillSwarmActive > 0 ? `, ${pillSwarmActive} active` : ''})`}
+          title={pillSwarm.title || 'Clank'}
           onclick={openSwarmPanel}
         >
           {#if pillSwarmLive}
             <span class="swarm-pill-dot" aria-hidden="true"></span>
           {/if}
-          <span>Swarm{pillSwarmLive && pillSwarmActive > 0 ? ` · ${pillSwarmActive}` : ''}</span>
+          <span>Clank{pillSwarmLive && pillSwarmActive > 0 ? ` · ${pillSwarmActive}` : ''}</span>
         </button>
       {/if}
 
