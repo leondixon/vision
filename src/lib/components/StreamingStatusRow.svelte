@@ -1,6 +1,7 @@
 <script lang="ts">
   import { ChevronRight, Wrench } from 'lucide-svelte';
   import GitDiffView from './GitDiffView.svelte';
+  import ChatStatusIcon from './ChatStatusIcon.svelte';
   import { formatElapsedDuration } from '../chatStreams';
   import { isUnifiedDiff } from '../diff';
   import type { ToolCallRecord } from '../types';
@@ -10,9 +11,17 @@
     startedAt: number;
     toolCalls?: ToolCallRecord[];
     thoughts?: string[];
+    /** Running session paused on a permission/approval: show the broken cog. */
+    hasPendingInput?: boolean;
   }
 
-  let { label, startedAt, toolCalls = [], thoughts = [] }: Props = $props();
+  let {
+    label,
+    startedAt,
+    toolCalls = [],
+    thoughts = [],
+    hasPendingInput = false
+  }: Props = $props();
 
   let expanded = $state(false);
   let now = $state(Date.now());
@@ -29,6 +38,7 @@
 
   const elapsedText = $derived(formatElapsedDuration(Math.max(0, now - startedAt)));
   const hasActivity = $derived(toolCalls.length > 0 || thoughts.length > 0);
+  const displayLabel = $derived(hasPendingInput ? 'Waiting for your input' : label);
 
   function formatJson(val: unknown): string {
     if (typeof val === 'string') return val;
@@ -54,10 +64,11 @@
     class:expanded
     aria-expanded={expanded}
     aria-controls={detailsId}
-    aria-label={`${label}, elapsed ${elapsedText}`}
+    aria-label={`${displayLabel}, elapsed ${elapsedText}`}
     onclick={() => (expanded = !expanded)}
   >
-    <span class="status-shimmer" title={label}>{label}</span>
+    <ChatStatusIcon status={hasPendingInput ? 'needs_input' : 'running'} size={15} decorative />
+    <span class="status-shimmer" title={displayLabel}>{displayLabel}</span>
     <span class="status-meta">
       <span class="status-elapsed">{elapsedText}</span>
       <ChevronRight size={13} class="status-chevron" aria-hidden="true" />

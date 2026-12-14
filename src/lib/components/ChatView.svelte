@@ -9,6 +9,7 @@
   } from 'lucide-svelte';
   import ApprovalCard from './ApprovalCard.svelte';
   import ChatComposer from './ChatComposer.svelte';
+  import ChatStatusIcon from './ChatStatusIcon.svelte';
   import ContextDrawer from './ContextDrawer.svelte';
   import MessageItem from './MessageItem.svelte';
   import PermissionCard from './PermissionCard.svelte';
@@ -28,6 +29,7 @@
     MIN_MAIN_WIDTH
   } from '../panelResize';
   import { store } from '../stores/app.svelte';
+  import { deriveChatSessionStatus } from '../chatStatus';
   import type { BrowserScreenshot } from '../types';
 
   let workspaceEl = $state<HTMLElement | null>(null);
@@ -39,6 +41,10 @@
   const chat = $derived(store.activeChat);
   const activeProject = $derived(store.activeProject);
   const isStreaming = $derived(store.isActiveChatStreaming);
+  const hasPendingInput = $derived(
+    store.activeChatPermissions.length > 0 || store.activeChatApprovals.length > 0
+  );
+  const sessionStatus = $derived(deriveChatSessionStatus({ isStreaming, hasPendingInput }));
   const streamHtml = $derived(
     store.streamingContent ? renderMarkdown(stripAcpActivityMarkers(store.streamingContent)) : ''
   );
@@ -198,6 +204,7 @@
         onscroll={handleScroll}
       >
         <header class="chat-header" aria-label="Active chat header">
+          <ChatStatusIcon status={sessionStatus} seed={chat.id} size={16} />
           <h1 class="chat-header-title" title={chat.title}>{chat.title}</h1>
         </header>
 
@@ -283,12 +290,13 @@
             {/if}
 
             {#if isStreaming}
-              <div class="streaming-status-row" aria-busy="true">
+              <div class="streaming-status-row" aria-busy={hasPendingInput ? undefined : 'true'}>
                 <StreamingStatusRow
                   label={store.streamingStatusLabel}
                   startedAt={store.streamingStartedAt ?? Date.now()}
                   toolCalls={store.streamingToolCalls}
                   thoughts={store.streamingThoughts}
+                  {hasPendingInput}
                 />
               </div>
             {/if}
@@ -409,6 +417,7 @@
     border-bottom: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
+    gap: 8px;
     background: var(--bg-chat);
   }
 

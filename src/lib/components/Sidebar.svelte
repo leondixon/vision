@@ -9,26 +9,23 @@
     Trash2,
     Pencil
   } from 'lucide-svelte';
+  import ChatStatusIcon from './ChatStatusIcon.svelte';
+  import {
+    collectChatIdsNeedingInput,
+    deriveChatSessionStatus,
+    type ChatSessionStatus
+  } from '../chatStatus';
   import { store } from '../stores/app.svelte';
   import type { Chat } from '../types';
-
-  type ChatStatus = 'waiting' | 'responding' | 'idle';
 
   let renamingChatId = $state<string | null>(null);
   let renameDraft = $state('');
   let showArchived = $state(false);
   let confirmingDeleteId = $state<string | null>(null);
 
-  const waitingChatIds = $derived.by(() => {
-    const ids = new Set<string>();
-    for (const p of store.pendingPermissions) {
-      if (p.chat_id) ids.add(p.chat_id);
-    }
-    for (const a of store.pendingApprovals) {
-      if (a.status === 'pending' && a.chat_id) ids.add(a.chat_id);
-    }
-    return ids;
-  });
+  const waitingChatIds = $derived(
+    collectChatIdsNeedingInput(store.pendingPermissions, store.pendingApprovals)
+  );
 
   const projectColorById = $derived.by(() => {
     const map = new Map<string, string>();
@@ -49,16 +46,11 @@
     }
   });
 
-  function getChatStatus(chatId: string): ChatStatus {
-    if (waitingChatIds.has(chatId)) return 'waiting';
-    if (store.isChatStreaming(chatId)) return 'responding';
-    return 'idle';
-  }
-
-  function getChatStatusLabel(status: ChatStatus): string {
-    if (status === 'waiting') return 'Waiting for approval';
-    if (status === 'responding') return 'Responding…';
-    return 'Idle';
+  function getChatStatus(chatId: string): ChatSessionStatus {
+    return deriveChatSessionStatus({
+      isStreaming: store.isChatStreaming(chatId),
+      hasPendingInput: waitingChatIds.has(chatId)
+    });
   }
 
   function focusAndSelect(node: HTMLInputElement) {
@@ -97,7 +89,6 @@
 {#snippet chatRow(chat: Chat, archived: boolean)}
   {@const active = store.activeChatId === chat.id}
   {@const status = getChatStatus(chat.id)}
-  {@const statusLabel = getChatStatusLabel(status)}
   {@const projColor = chat.project_id ? projectColorById.get(chat.project_id) : undefined}
   <li
     class="sb-item"
@@ -127,20 +118,14 @@
         type="button"
         class="sb-chat-btn"
         aria-current={active ? 'page' : undefined}
-        aria-busy={status === 'responding' ? 'true' : undefined}
+        aria-busy={status === 'running' ? 'true' : undefined}
         onclick={() => void store.selectChat(chat.id)}
       >
         {#if projColor}
           <span class="sb-proj-dot" style:background={projColor} aria-hidden="true"></span>
         {/if}
         <span class="sb-chat-title">{chat.title}</span>
-        {#if status !== 'idle'}
-          <span
-            class="sb-status-dot {status}"
-            title={statusLabel}
-            aria-label={statusLabel}
-          ></span>
-        {/if}
+        <ChatStatusIcon {status} seed={chat.id} size={15} class="sb-status-icon" />
       </button>
       <div class="sb-row-actions">
         {#if archived}
@@ -490,33 +475,16 @@
     white-space: nowrap;
   }
 
-  .sb-status-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    flex-shrink: 0;
+  /* Ready robots stay quiet in the list and perk up on hover / the active row. */
+  .sb-chat-btn :global(.sb-status-icon.ready) {
+    opacity: 0.7;
+    transition: opacity 0.16s ease, color 0.16s ease;
   }
 
-  .sb-status-dot.responding {
-    background: #22c55e;
-    animation: sb-status-pulse 1.2s ease-in-out infinite;
-  }
-
-  .sb-status-dot.waiting {
-    background: #f59e0b;
-    animation: sb-status-pulse 1.2s ease-in-out infinite;
-  }
-
-  @keyframes sb-status-pulse {
-    0%,
-    100% {
-      opacity: 0.35;
-      transform: scale(0.85);
-    }
-    50% {
-      opacity: 1;
-      transform: scale(1.1);
-    }
+  .sb-item:hover :global(.sb-status-icon.ready),
+  .sb-item.active :global(.sb-status-icon.ready) {
+    opacity: 1;
+    color: var(--text-primary);
   }
 
   .sb-row-actions {
