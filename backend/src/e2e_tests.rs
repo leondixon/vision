@@ -1753,6 +1753,10 @@ async fn test_swarm_lifecycle_cli_worktrees_overview_graph_and_ws_events() {
             "--json",
         ])
         .env_remove("CLANKERS_SESSION_TOKEN")
+        .env_remove("CLANKERS_CLANK_ID")
+        .env_remove("CLANKERS_CLANK_MEMBER")
+        .env_remove("CLANKERS_SWARM_ID")
+        .env_remove("CLANKERS_SWARM_MEMBER")
         .env("CLANKERS_API_URL", &base)
         .env("CLANKERS_AUTH_TOKEN", "swarm-secret")
         .output()
@@ -1779,6 +1783,10 @@ async fn test_swarm_lifecycle_cli_worktrees_overview_graph_and_ws_events() {
             &swarm_id,
         ])
         .env_remove("CLANKERS_SESSION_TOKEN")
+        .env_remove("CLANKERS_CLANK_ID")
+        .env_remove("CLANKERS_CLANK_MEMBER")
+        .env_remove("CLANKERS_SWARM_ID")
+        .env_remove("CLANKERS_SWARM_MEMBER")
         .env("CLANKERS_API_URL", &base)
         .env("CLANKERS_AUTH_TOKEN", "swarm-secret")
         .output()
@@ -1810,6 +1818,10 @@ async fn test_swarm_lifecycle_cli_worktrees_overview_graph_and_ws_events() {
             "--json",
         ])
         .env_remove("CLANKERS_SESSION_TOKEN")
+        .env_remove("CLANKERS_CLANK_ID")
+        .env_remove("CLANKERS_CLANK_MEMBER")
+        .env_remove("CLANKERS_SWARM_ID")
+        .env_remove("CLANKERS_SWARM_MEMBER")
         .env("CLANKERS_API_URL", &base)
         .env("CLANKERS_AUTH_TOKEN", "swarm-secret")
         .output()
@@ -1875,6 +1887,10 @@ async fn test_swarm_lifecycle_cli_worktrees_overview_graph_and_ws_events() {
     let kill_out = Command::new(&cli)
         .args(["swarm", "kill", "auditor", "--swarm", &swarm_id, "--json"])
         .env_remove("CLANKERS_SESSION_TOKEN")
+        .env_remove("CLANKERS_CLANK_ID")
+        .env_remove("CLANKERS_CLANK_MEMBER")
+        .env_remove("CLANKERS_SWARM_ID")
+        .env_remove("CLANKERS_SWARM_MEMBER")
         .env("CLANKERS_API_URL", &base)
         .env("CLANKERS_AUTH_TOKEN", "swarm-secret")
         .output()
@@ -1891,9 +1907,15 @@ async fn test_swarm_lifecycle_cli_worktrees_overview_graph_and_ws_events() {
             "post",
             "--swarm",
             &swarm_id,
+            "--as",
+            "coordinator",
             "[done] All audits verified.",
         ])
         .env_remove("CLANKERS_SESSION_TOKEN")
+        .env_remove("CLANKERS_CLANK_ID")
+        .env_remove("CLANKERS_CLANK_MEMBER")
+        .env_remove("CLANKERS_SWARM_ID")
+        .env_remove("CLANKERS_SWARM_MEMBER")
         .env("CLANKERS_API_URL", &base)
         .env("CLANKERS_AUTH_TOKEN", "swarm-secret")
         .output()
