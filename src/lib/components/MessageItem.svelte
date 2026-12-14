@@ -44,6 +44,12 @@
     isUser ? tokenizeSlashSkills(displayContent, store.skills) : []
   );
   const contextItems = $derived(message.context_items ?? []);
+  const hasVisibleBody = $derived(
+    editing ||
+      displayContent.trim().length > 0 ||
+      message.attachments.length > 0 ||
+      contextItems.length > 0
+  );
 
   function getSideChatId(metadata: unknown): string | null {
     if (!metadata || typeof metadata !== 'object') return null;
@@ -108,6 +114,7 @@
   }
 </script>
 
+{#if hasVisibleBody}
 <article
   class="msg-row"
   class:user={isUser}
@@ -240,9 +247,9 @@
           aria-label="Copy message"
         >
           {#if copied}
-            <Check size={12} />
+            <Check size={11} />
           {:else}
-            <Copy size={12} />
+            <Copy size={11} />
           {/if}
         </button>
 
@@ -254,7 +261,7 @@
             title="Edit"
             aria-label="Edit message"
           >
-            <Pencil size={12} />
+            <Pencil size={11} />
           </button>
         {/if}
 
@@ -266,7 +273,7 @@
             title="Regenerate"
             aria-label="Regenerate response"
           >
-            <RefreshCw size={12} />
+            <RefreshCw size={11} />
           </button>
         {/if}
 
@@ -277,12 +284,13 @@
           title="Delete"
           aria-label="Delete message"
         >
-          <Trash2 size={12} />
+          <Trash2 size={11} />
         </button>
       </div>
     {/if}
   </div>
 </article>
+{/if}
 
 <style>
   .msg-row {
@@ -291,12 +299,7 @@
     flex-direction: column;
     min-width: 0;
     max-width: 100%;
-    padding: 5px 0;
-  }
-
-  .msg-row:hover,
-  .msg-row:focus-within {
-    z-index: 10;
+    padding: 3px 0;
   }
 
   .msg-row.user {
@@ -304,7 +307,7 @@
   }
 
   .msg-row.user:not(:first-child) {
-    padding-top: 9px;
+    padding-top: 5px;
   }
 
   .msg-body {
@@ -314,7 +317,7 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 2px;
   }
 
   .msg-content-col {
@@ -326,15 +329,12 @@
   }
 
   .msg-row.user .msg-body {
-    flex-direction: row;
     align-items: flex-end;
-    justify-content: flex-end;
-    gap: 6px;
   }
 
   .msg-row.user .msg-content-col {
     width: auto;
-    max-width: min(620px, calc(100% - 84px));
+    max-width: min(620px, 90%);
     align-items: flex-end;
   }
 
@@ -466,45 +466,12 @@
   }
 
   .msg-actions {
-    position: absolute;
-    top: calc(100% + 2px);
-    left: 0;
     display: flex;
     align-items: center;
     gap: 2px;
-    padding: 2px;
-    border-radius: 7px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
     opacity: 0;
     pointer-events: none;
     transition: opacity 0.12s ease;
-    z-index: 10;
-  }
-
-  .msg-actions::before {
-    content: '';
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: -6px;
-    height: 6px;
-  }
-
-  .msg-row.user .msg-actions {
-    position: static;
-    order: -1;
-    flex-shrink: 0;
-    padding: 0;
-    margin-bottom: 4px;
-    border: none;
-    background: transparent;
-    box-shadow: none;
-  }
-
-  .msg-row.user .msg-actions::before {
-    display: none;
   }
 
   .msg-row:hover .msg-actions,
@@ -513,25 +480,34 @@
     pointer-events: auto;
   }
 
+  .msg-row.user .msg-actions {
+    justify-content: flex-end;
+  }
+
   .act-btn {
-    width: 22px;
-    height: 22px;
-    border-radius: 5px;
+    width: 20px;
+    height: 20px;
+    border-radius: 4px;
     border: none;
     background: transparent;
     color: var(--text-muted);
+    opacity: 0.72;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
+    transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
   }
 
-  .act-btn:hover {
+  .act-btn:hover,
+  .act-btn:focus-visible {
+    opacity: 1;
     background: var(--bg-surface-hover);
     color: var(--text-primary);
   }
 
-  .act-btn.danger:hover {
+  .act-btn.danger:hover,
+  .act-btn.danger:focus-visible {
     color: var(--danger);
   }
 
