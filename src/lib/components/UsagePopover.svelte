@@ -1,6 +1,7 @@
 <script lang="ts">
   import { RefreshCw } from 'lucide-svelte';
   import { formatModelLabel } from '../models';
+  import { listenOutsideClick } from '../outsideClick';
   import { store } from '../stores/app.svelte';
   import {
     formatBucketShortName,
@@ -151,9 +152,13 @@
     }
   }
 
-  function handleWindowClick() {
-    if (open) open = false;
-  }
+  $effect(() => {
+    if (!open) return;
+    return listenOutsideClick(
+      () => [popoverEl, triggerEl],
+      () => closePopover(false)
+    );
+  });
 
   function handlePopoverKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
@@ -192,8 +197,6 @@
     };
   });
 </script>
-
-<svelte:window onclick={handleWindowClick} />
 
 <div class="usage-anchor">
   <button

@@ -7,6 +7,7 @@
     type ContextWindowSeverity
   } from '../contextWindow';
   import { formatModelLabel } from '../models';
+  import { listenOutsideClick } from '../outsideClick';
   import { store } from '../stores/app.svelte';
 
   interface Props {
@@ -116,9 +117,13 @@
     }
   }
 
-  function handleWindowClick() {
-    if (open) open = false;
-  }
+  $effect(() => {
+    if (!open) return;
+    return listenOutsideClick(
+      () => [popoverEl, triggerEl],
+      () => closePopover(false)
+    );
+  });
 
   function handlePopoverKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
@@ -170,8 +175,6 @@
     };
   });
 </script>
-
-<svelte:window onclick={handleWindowClick} />
 
 <div class="ctx-win-anchor">
   <button

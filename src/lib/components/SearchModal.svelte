@@ -104,11 +104,28 @@
       void selectHit(hits[activeIdx]);
     }
   }
+  let pointerDownInside = false;
+
+  function handleBackdropPointerDown(e: PointerEvent) {
+    pointerDownInside = e.target !== e.currentTarget;
+  }
+
+  function handleBackdropClick(e: MouseEvent) {
+    const wasInside = pointerDownInside;
+    pointerDownInside = false;
+    if (e.target === e.currentTarget && !wasInside) {
+      close();
+    }
+  }
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="search-backdrop" onclick={close}>
+<div
+  class="search-backdrop"
+  onpointerdown={handleBackdropPointerDown}
+  onclick={handleBackdropClick}
+>
   <div
     use:focusTrap
     class="search-card"
@@ -173,6 +190,7 @@
     justify-content: center;
     padding-top: 12vh;
     z-index: 420;
+    -webkit-app-region: no-drag;
   }
 
   .search-card {

@@ -23,6 +23,7 @@
   import UsagePopover from './UsagePopover.svelte';
   import { api, resolveAttachmentUrl } from '../api';
   import { summarizeQueuedMessage, type QueuedMessage } from '../messageQueue';
+  import { listenOutsideClick } from '../outsideClick';
   import {
     applySlashSkillSelection,
     filterSlashSkills,
@@ -523,16 +524,28 @@
       void submit();
     }
   }
-</script>
+  $effect(() => {
+    if (!repoMenuOpen) return;
+    return listenOutsideClick(
+      () => [repoMenuEl, repoTriggerEl],
+      () => {
+        repoMenuOpen = false;
+      }
+    );
+  });
 
-<svelte:window
-  onclick={() => {
-    repoMenuOpen = false;
-    if (slashMatchKey) {
-      slashDismissedKey = slashMatchKey;
-    }
-  }}
-/>
+  $effect(() => {
+    if (!slashMenuOpen) return;
+    return listenOutsideClick(
+      () => [slashMenuEl, textareaEl],
+      () => {
+        if (slashMatchKey) {
+          slashDismissedKey = slashMatchKey;
+        }
+      }
+    );
+  });
+</script>
 
 <div class="composer-wrap">
   {#if queuedMessages.length > 0 && store.activeChatId}
@@ -807,8 +820,7 @@
         : undefined}
       oninput={handleInput}
       onscroll={syncHighlightScroll}
-      onclick={(e) => {
-        e.stopPropagation();
+      onclick={() => {
         syncSlashCursor();
       }}
       onkeyup={(e) => {

@@ -11,6 +11,7 @@
     type ModelFamily
   } from '../models';
   import { getPermissionModesForAgent, resolveActivePermissionMode } from '../permissions';
+  import { listenOutsideClick } from '../outsideClick';
 
   interface Props {
     value?: string;
@@ -204,9 +205,15 @@
     };
   });
 
-  function handleWindowClick() {
-    if (open) open = false;
-  }
+  $effect(() => {
+    if (!open) return;
+    return listenOutsideClick(
+      () => [menuEl, triggerEl],
+      () => {
+        open = false;
+      }
+    );
+  });
 
   $effect(() => {
     const onClosePopovers = (e: Event) => {
@@ -253,8 +260,6 @@
     }
   }
 </script>
-
-<svelte:window onclick={handleWindowClick} />
 
 <div class="mpm-anchor">
   <button

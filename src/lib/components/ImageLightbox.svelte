@@ -86,6 +86,19 @@
       resetZoom();
     }
   }
+  let pointerDownInside = false;
+
+  function handleBackdropPointerDown(e: PointerEvent) {
+    pointerDownInside = e.target !== e.currentTarget;
+  }
+
+  function handleBackdropClick(e: MouseEvent) {
+    const wasInside = pointerDownInside;
+    pointerDownInside = false;
+    if (e.target === e.currentTarget && !wasInside) {
+      close();
+    }
+  }
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
@@ -101,7 +114,8 @@
     aria-modal="true"
     aria-label="Image preview"
     tabindex="-1"
-    onclick={close}
+    onpointerdown={handleBackdropPointerDown}
+    onclick={handleBackdropClick}
   >
     <div class="lb-toolbar" role="toolbar" aria-label="Image controls" tabindex="-1" onclick={(e) => e.stopPropagation()}>
       <button

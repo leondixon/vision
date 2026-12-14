@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Folder, GitBranch, GitFork, Check, ChevronDown, Copy } from 'lucide-svelte';
   import { filterBranches } from '../gitBranches';
+  import { listenOutsideClick } from '../outsideClick';
   import { store } from '../stores/app.svelte';
 
   let open = $state(false);
@@ -156,9 +157,13 @@
     };
   });
 
-  function handleWindowClick() {
-    if (open) closeMenu(false);
-  }
+  $effect(() => {
+    if (!open) return;
+    return listenOutsideClick(
+      () => [popoverEl, triggerEl],
+      () => closeMenu(false)
+    );
+  });
 
   async function selectBranch(name: string) {
     if (isNewChat) {
@@ -245,8 +250,6 @@
     }
   }
 </script>
-
-<svelte:window onclick={handleWindowClick} />
 
 {#if visible && activeProject}
   <div class="bpm-anchor">

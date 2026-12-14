@@ -97,11 +97,28 @@
     const radios = swatchesEl?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
     radios?.[nextIdx]?.focus();
   }
+  let pointerDownInside = false;
+
+  function handleBackdropPointerDown(e: PointerEvent) {
+    pointerDownInside = e.target !== e.currentTarget;
+  }
+
+  function handleBackdropClick(e: MouseEvent) {
+    const wasInside = pointerDownInside;
+    pointerDownInside = false;
+    if (e.target === e.currentTarget && !wasInside) {
+      closeModal();
+    }
+  }
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="modal-backdrop" onclick={closeModal}>
+<div
+  class="modal-backdrop"
+  onpointerdown={handleBackdropPointerDown}
+  onclick={handleBackdropClick}
+>
   <div
     use:focusTrap
     class="modal-card"
@@ -209,6 +226,7 @@
     justify-content: center;
     z-index: 400;
     padding: 20px;
+    -webkit-app-region: no-drag;
   }
 
   .modal-card {

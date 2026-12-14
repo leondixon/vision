@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Quote, MessagesSquare } from 'lucide-svelte';
+  import { listenOutsideClick } from '../outsideClick';
 
   interface Props {
     top: number;
@@ -10,6 +11,15 @@
   }
 
   let { top, left, onQuote, onSideChat, onDismiss }: Props = $props();
+  let toolbarEl = $state<HTMLDivElement | null>(null);
+
+  $effect(() => {
+    if (!onDismiss) return;
+    return listenOutsideClick(
+      () => [toolbarEl],
+      () => onDismiss()
+    );
+  });
 
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
@@ -22,6 +32,7 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
+  bind:this={toolbarEl}
   class="selection-toolbar"
   role="toolbar"
   tabindex="-1"
