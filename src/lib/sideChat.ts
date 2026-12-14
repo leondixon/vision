@@ -21,10 +21,24 @@ export interface PopoverPosition {
   placement: 'above' | 'below';
 }
 
+export interface QuestionSideChatTarget {
+  parentChatId: string;
+  messageId: string;
+  questionId: string;
+  questionText: string;
+}
+
+export interface QuestionSideChatContext {
+  question: string;
+  options: string[];
+  selectedOption?: string | null;
+}
+
 export interface SideChatDraft {
   parentChatId: string;
   quotedText: string;
   sourceMessageId: string | null;
+  questionTarget?: QuestionSideChatTarget | null;
 }
 
 let quoteSeq = 0;
@@ -46,6 +60,23 @@ export function formatQuotePreview(text: string, maxLen = 72): string {
 export function buildSideChatTitle(quotedText: string): string {
   const preview = formatQuotePreview(quotedText, 48);
   return preview ? `Side chat: ${preview}` : 'Side chat';
+}
+
+/** Build structured quote text when starting a side chat from a question options card. */
+export function buildQuestionSideChatQuote(ctx: QuestionSideChatContext): string {
+  const lines: string[] = [`Question: ${ctx.question.trim()}`];
+  const selected = ctx.selectedOption?.trim();
+  if (selected) {
+    lines.push(`Selected option: ${selected}`);
+  }
+  const cleanOptions = ctx.options.map((o) => o.trim()).filter(Boolean);
+  if (cleanOptions.length > 0) {
+    lines.push('Options:');
+    cleanOptions.forEach((opt, idx) => {
+      lines.push(`${idx + 1}. ${opt}`);
+    });
+  }
+  return lines.join('\n');
 }
 
 /** Build an AttachedContextItem for a direct highlighted quote. */
@@ -122,13 +153,19 @@ export function buildSideChatOutcomeContextItem(
 export function buildSideChatSeedContextItem(
   quotedText: string,
   parentChatTitle: string | null | undefined,
-  recentMessages: Pick<ChatMessage, 'role' | 'content'>[] = []
+  recentMessages: Pick<ChatMessage, 'role' | 'content'>[] = [],
+  opts?: { isQuestionRefinement?: boolean }
 ): AttachedContextItem {
   const trimmedQuote = quotedText.trim();
-  const lines: string[] = [
-    'This is a focused side chat branched from a main conversation to discuss a specific highlighted passage.',
-    'Help the user explore, clarify, or reach a concise conclusion/outcome they can bring back to the main chat.'
-  ];
+  const lines: string[] = opts?.isQuestionRefinement
+    ? [
+        'This is a focused side chat branched from a main conversation to refine an answer to a question.',
+        'Help the user explore trade-offs and craft a clear, concise answer they can send back to the main chat.'
+      ]
+    : [
+        'This is a focused side chat branched from a main conversation to discuss a specific highlighted passage.',
+        'Help the user explore, clarify, or reach a concise conclusion/outcome they can bring back to the main chat.'
+      ];
   if (parentChatTitle && parentChatTitle.trim()) {
     lines.push(`\nMain chat: ${parentChatTitle.trim()}`);
   }

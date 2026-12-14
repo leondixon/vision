@@ -6,22 +6,52 @@
     ChevronDown,
     ChevronUp,
     X,
-    CornerDownLeft
+    CornerDownLeft,
+    MessagesSquare
   } from 'lucide-svelte';
   import {
+    clearQuestionCardState,
     formatQuestionAnswers,
+    getQuestionCardState,
+    saveQuestionCardState,
     type ExtractedQuestion,
     type QuestionAnswer
   } from '../questionOptions';
 
-  interface Props {
-    questions: ExtractedQuestion[];
-    disabled?: boolean;
-    onSubmit: (replyText: string) => Promise<void> | void;
-    onDismiss: () => void;
+  interface IncomingQuestionOutcome {
+    seq: number;
+    questionId: string;
+    outcomeText: string;
   }
 
-  let { questions, disabled = false, onSubmit, onDismiss }: Props = $props();
+  interface SideChatRequest {
+    questionId: string;
+    question: string;
+    options: string[];
+    selectedOption?: string | null;
+  }
+
+  interface Props {
+    messageId: string;
+    questions: ExtractedQuestion[];
+    disabled?: boolean;
+    incomingOutcome?: IncomingQuestionOutcome | null;
+    onSubmit: (replyText: string) => Promise<void> | void;
+    onDismiss: () => void;
+    onSideChat?: (payload: SideChatRequest) => void;
+    onOutcomeConsumed?: (seq: number) => void;
+  }
+
+  let {
+    messageId,
+    questions,
+    disabled = false,
+    incomingOutcome = null,
+    onSubmit,
+    onDismiss,
+    onSideChat,
+    onOutcomeConsumed
+  }: Props = $props();
 
   let currentIndex = $state(0);
   let collapsed = $state(false);
@@ -29,19 +59,85 @@
   let answers = $state<Record<string, QuestionAnswer>>({});
   let otherDrafts = $state<Record<string, string>>({});
   let otherInputEl = $state<HTMLInputElement | null>(null);
+  let lastHandledOutcomeSeq = $state(0);
 
-  // Reset state if the questions list changes (new assistant message)
-  let prevQuestionsKey = $state('');
+  function persistState() {
+    saveQuestionCardState(messageId, {
+      currentIndex,
+      collapsed,
+      answers,
+      otherDrafts
+    });
+  }
+
+  // Hydrate persisted state when switching chats / messages
+  let prevStateKey = $state('');
   $effect(() => {
-    const key = questions.map((q) => `${q.id}:${q.question}:${q.options.length}`).join('|');
-    if (key !== prevQuestionsKey) {
-      prevQuestionsKey = key;
-      currentIndex = 0;
-      collapsed = false;
+    const key = `${messageId}::${questions.map((q) => `${q.id}:${q.question}:${q.options.length}`).join('|')}`;
+    if (key !== prevStateKey) {
+      prevStateKey = key;
       submitting = false;
-      answers = {};
-      otherDrafts = {};
+      const saved = getQuestionCardState(messageId);
+      if (saved) {
+        const questionMap = new Map(questions.map((q) => [q.id, q]));
+        const restoredAnswers: Record<string, QuestionAnswer> = {};
+        for (const [qId, ans] of Object.entries(saved.answers)) {
+          const q = questionMap.get(qId);
+          if (!q) continue;
+          if (ans.kind === 'preset') {
+            if (
+              ans.optionIndex !== undefined &&
+              ans.optionIndex >= 0 &&
+              ans.optionIndex < q.options.length
+            ) {
+              restoredAnswers[qId] = ans;
+            }
+          } else {
+            restoredAnswers[qId] = ans;
+          }
+        }
+        const restoredOtherDrafts: Record<string, string> = {};
+        for (const [qId, text] of Object.entries(saved.otherDrafts)) {
+          if (questionMap.has(qId)) {
+            restoredOtherDrafts[qId] = text;
+          }
+        }
+        currentIndex = Math.min(Math.max(0, saved.currentIndex), Math.max(0, questions.length - 1));
+        collapsed = saved.collapsed;
+        answers = restoredAnswers;
+        otherDrafts = restoredOtherDrafts;
+      } else {
+        currentIndex = 0;
+        collapsed = false;
+        answers = {};
+        otherDrafts = {};
+      }
     }
+  });
+
+  // Apply refined answer sent back from a linked side chat
+  $effect(() => {
+    const outcome = incomingOutcome;
+    if (!outcome || outcome.seq === lastHandledOutcomeSeq) return;
+    const targetIdx = questions.findIndex((q) => q.id === outcome.questionId);
+    if (targetIdx === -1) return;
+    lastHandledOutcomeSeq = outcome.seq;
+    const targetQuestion = questions[targetIdx];
+    const normalizedText = outcome.outcomeText.replace(/\s*\n+\s*/g, ' ').trim();
+    if (!normalizedText) return;
+    currentIndex = targetIdx;
+    collapsed = false;
+    otherDrafts = { ...otherDrafts, [targetQuestion.id]: normalizedText };
+    answers = {
+      ...answers,
+      [targetQuestion.id]: {
+        kind: 'other',
+        text: normalizedText
+      }
+    };
+    persistState();
+    onOutcomeConsumed?.(outcome.seq);
+    requestAnimationFrame(() => otherInputEl?.focus());
   });
 
   const currentQuestion = $derived(questions[currentIndex] ?? questions[0]);
@@ -76,6 +172,7 @@
         text: opt.label
       }
     };
+    persistState();
   }
 
   function selectOther() {
@@ -88,6 +185,7 @@
         text: draft
       }
     };
+    persistState();
     requestAnimationFrame(() => otherInputEl?.focus());
   }
 
@@ -102,26 +200,55 @@
         text: val
       }
     };
+    persistState();
   }
 
   function goPrev() {
-    if (currentIndex > 0) currentIndex -= 1;
+    if (currentIndex > 0) {
+      currentIndex -= 1;
+      persistState();
+    }
   }
 
   function goNext() {
-    if (currentIndex < totalQuestions - 1) currentIndex += 1;
+    if (currentIndex < totalQuestions - 1) {
+      currentIndex += 1;
+      persistState();
+    }
+  }
+
+  function toggleCollapsed() {
+    collapsed = !collapsed;
+    persistState();
+  }
+
+  function handleDismiss() {
+    clearQuestionCardState(messageId);
+    onDismiss();
+  }
+
+  function openOptionSideChat(selectedOption?: string | null) {
+    if (!currentQuestion || !onSideChat || disabled || submitting) return;
+    onSideChat({
+      questionId: currentQuestion.id,
+      question: currentQuestion.question,
+      options: currentQuestion.options.map((o) => o.label),
+      selectedOption: selectedOption ?? null
+    });
   }
 
   async function handleContinue() {
     if (!currentQuestion || disabled || submitting) return;
     if (!isLastQuestion) {
       currentIndex += 1;
+      persistState();
       return;
     }
     const formatted = formatQuestionAnswers(questions, answers);
     if (!formatted) return;
     submitting = true;
     try {
+      clearQuestionCardState(messageId);
       await onSubmit(formatted);
     } finally {
       submitting = false;
@@ -137,6 +264,7 @@
 
     if (!isLastQuestion) {
       currentIndex += 1;
+      persistState();
       return;
     }
 
@@ -144,19 +272,20 @@
     if (formatted) {
       submitting = true;
       try {
+        clearQuestionCardState(messageId);
         await onSubmit(formatted);
       } finally {
         submitting = false;
       }
     } else {
-      onDismiss();
+      handleDismiss();
     }
   }
 
   function handleCardKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault();
-      onDismiss();
+      handleDismiss();
       return;
     }
     if (!currentQuestion || collapsed) return;
@@ -266,7 +395,7 @@
         <button
           type="button"
           class="hdr-icon-btn"
-          onclick={() => (collapsed = !collapsed)}
+          onclick={toggleCollapsed}
           aria-expanded={!collapsed}
           aria-label={collapsed ? 'Expand options' : 'Collapse options'}
           title={collapsed ? 'Expand' : 'Collapse'}
@@ -281,7 +410,7 @@
         <button
           type="button"
           class="hdr-icon-btn"
-          onclick={onDismiss}
+          onclick={handleDismiss}
           aria-label="Dismiss options"
           title="Dismiss"
         >
@@ -299,22 +428,36 @@
         {#each currentQuestion.options as opt, idx (`${currentQuestion.id}-${idx}`)}
           {@const selected =
             currentAnswer?.kind === 'preset' && currentAnswer.optionIndex === idx}
-          <button
-            type="button"
-            class="option-row"
-            class:selected
-            role="radio"
-            aria-checked={selected}
-            disabled={disabled || submitting}
-            onclick={() => selectPreset(idx)}
-            ondblclick={() => {
-              selectPreset(idx);
-              void handleContinue();
-            }}
-          >
-            <span class="option-num" class:selected aria-hidden="true">{idx + 1}</span>
-            <span class="option-label">{opt.label}</span>
-          </button>
+          <div class="option-row-wrap" class:selected>
+            <button
+              type="button"
+              class="option-row"
+              class:selected
+              role="radio"
+              aria-checked={selected}
+              disabled={disabled || submitting}
+              onclick={() => selectPreset(idx)}
+              ondblclick={() => {
+                selectPreset(idx);
+                void handleContinue();
+              }}
+            >
+              <span class="option-num" class:selected aria-hidden="true">{idx + 1}</span>
+              <span class="option-label">{opt.label}</span>
+            </button>
+            {#if onSideChat}
+              <button
+                type="button"
+                class="option-sidechat-btn"
+                disabled={disabled || submitting}
+                onclick={() => openOptionSideChat(opt.label)}
+                aria-label={`Refine option ${idx + 1} in side chat`}
+                title="Refine in side chat"
+              >
+                <MessagesSquare size={13} aria-hidden="true" />
+              </button>
+            {/if}
+          </div>
         {/each}
 
         <div class="option-other-row" class:selected={isOtherSelected}>
@@ -344,6 +487,19 @@
           />
 
           <div class="option-actions">
+            {#if onSideChat}
+              <button
+                type="button"
+                class="sidechat-action-btn"
+                disabled={disabled || submitting}
+                onclick={() => openOptionSideChat(currentAnswer?.text?.trim() || null)}
+                aria-label="Refine answer in side chat"
+                title="Open a side chat to refine this answer"
+              >
+                <MessagesSquare size={12} aria-hidden="true" />
+                <span>Side chat</span>
+              </button>
+            {/if}
             <button
               type="button"
               class="skip-btn"
@@ -474,8 +630,27 @@
     gap: 4px;
   }
 
+  .option-row-wrap {
+    display: flex;
+    align-items: flex-start;
+    gap: 4px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .option-row-wrap:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .option-row-wrap.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
   .option-row {
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     display: flex;
     align-items: flex-start;
     gap: 10px;
@@ -483,22 +658,45 @@
     border-radius: 9px;
     text-align: left;
     color: var(--text-primary);
-    border: 1px solid transparent;
+    border: none;
+    background: transparent;
     cursor: pointer;
-    transition: background 0.12s ease, border-color 0.12s ease;
-  }
-
-  .option-row:hover:not(:disabled) {
-    background: var(--bg-surface-hover);
-  }
-
-  .option-row.selected {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
   }
 
   .option-row:disabled {
     opacity: 0.55;
+    cursor: default;
+  }
+
+  .option-sidechat-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    margin: 4px 4px 0 0;
+    border-radius: 6px;
+    color: var(--text-muted);
+    opacity: 0;
+    flex-shrink: 0;
+    cursor: pointer;
+    transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+  }
+
+  .option-row-wrap:hover .option-sidechat-btn,
+  .option-row-wrap:focus-within .option-sidechat-btn,
+  .option-row-wrap.selected .option-sidechat-btn {
+    opacity: 1;
+  }
+
+  .option-sidechat-btn:hover:not(:disabled),
+  .option-sidechat-btn:focus-visible {
+    background: var(--bg-surface);
+    color: var(--accent-color);
+  }
+
+  .option-sidechat-btn:disabled {
+    opacity: 0.35;
     cursor: default;
   }
 
@@ -576,6 +774,29 @@
     align-items: center;
     gap: 8px;
     flex-shrink: 0;
+  }
+
+  .sidechat-action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 9px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .sidechat-action-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--accent-color);
+  }
+
+  .sidechat-action-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
 
   .skip-btn {

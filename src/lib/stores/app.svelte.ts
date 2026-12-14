@@ -74,10 +74,12 @@ import {
   type SettingsTab
 } from '../uiState';
 import {
+  buildQuestionSideChatQuote,
   buildQuoteContextItem,
   buildSideChatOutcomeContextItem,
   buildSideChatSeedContextItem,
   buildSideChatTitle,
+  type QuestionSideChatTarget,
   type SideChatDraft
 } from '../sideChat';
 import { wsClient } from '../ws';
@@ -165,12 +167,21 @@ class AppStore {
   loadingGitDiff = $state(false);
   screenshots = $state<BrowserScreenshot[]>([]);
 
-  // Side chats (branched from highlighted text in a main chat)
+  // Side chats (branched from highlighted text or question options in a main chat)
   activeSideChatId = $state<string | null>(null);
   sideChatMessages = $state<ChatMessage[]>([]);
   sideChatLoading = $state(false);
   pendingSideChat = $state<SideChatDraft | null>(null);
   creatingSideChat = $state(false);
+  sideChatQuestionTargets = $state<Record<string, QuestionSideChatTarget>>({});
+  questionSideChatOutcome = $state<{
+    seq: number;
+    messageId: string;
+    questionId: string;
+    outcomeText: string;
+    sideChatId: string | null;
+  } | null>(null);
+  private questionOutcomeSeq = 0;
 
   /** Agent selected for the next turn / new chat */
   pendingAgentId = $state<string>('agy');
@@ -275,6 +286,14 @@ class AppStore {
 
   get activeSideChatQuotedText(): string {
     return this.activeSideChat?.quoted_text || this.pendingSideChat?.quotedText || '';
+  }
+
+  get activeSideChatQuestionTarget(): QuestionSideChatTarget | null {
+    const target =
+      this.pendingSideChat?.questionTarget ??
+      (this.activeSideChatId ? (this.sideChatQuestionTargets[this.activeSideChatId] ?? null) : null);
+    if (!target || target.parentChatId !== this.activeChatId) return null;
+    return target;
   }
 
   get restoringChat(): boolean {
@@ -1397,7 +1416,38 @@ class AppStore {
     this.pendingSideChat = {
       parentChatId: this.activeChatId,
       quotedText: trimmed,
-      sourceMessageId: sourceMessageId ?? null
+      sourceMessageId: sourceMessageId ?? null,
+      questionTarget: null
+    };
+    this.contextDrawerTab = 'sidechat';
+    this.contextDrawerOpen = true;
+  }
+
+  startQuestionSideChat(params: {
+    messageId: string;
+    questionId: string;
+    question: string;
+    options: string[];
+    selectedOption?: string | null;
+  }) {
+    if (!this.activeChatId) return;
+    const quotedText = buildQuestionSideChatQuote({
+      question: params.question,
+      options: params.options,
+      selectedOption: params.selectedOption
+    });
+    this.activeSideChatId = null;
+    this.sideChatMessages = [];
+    this.pendingSideChat = {
+      parentChatId: this.activeChatId,
+      quotedText,
+      sourceMessageId: params.messageId,
+      questionTarget: {
+        parentChatId: this.activeChatId,
+        messageId: params.messageId,
+        questionId: params.questionId,
+        questionText: params.question
+      }
     };
     this.contextDrawerTab = 'sidechat';
     this.contextDrawerOpen = true;
@@ -1465,12 +1515,20 @@ class AppStore {
           quoted_text: quotedText || null
         });
         this.upsertChat(created);
+        if (draft?.questionTarget) {
+          this.sideChatQuestionTargets = {
+            ...this.sideChatQuestionTargets,
+            [created.id]: draft.questionTarget
+          };
+        }
         this.activeSideChatId = created.id;
         this.sideChatMessages = [];
         this.pendingSideChat = null;
         sideChatId = created.id;
         seedContextItems = [
-          buildSideChatSeedContextItem(quotedText, parentChat.title, this.messages)
+          buildSideChatSeedContextItem(quotedText, parentChat.title, this.messages, {
+            isQuestionRefinement: Boolean(draft?.questionTarget)
+          })
         ];
       } catch (e: any) {
         this.showToast(e?.message || 'Failed to start side chat', 5000);
@@ -1501,7 +1559,8 @@ class AppStore {
   addSideChatOutcomeToMainChat(
     outcomeText: string,
     quotedText?: string,
-    sideChatId?: string | null
+    sideChatId?: string | null,
+    opts?: { focusComposer?: boolean; toastMessage?: string }
   ) {
     const trimmedOutcome = outcomeText.trim();
     if (!trimmedOutcome) return;
@@ -1515,8 +1574,43 @@ class AppStore {
       ...this.pendingContextItems.filter((c) => c.id !== item.id),
       item
     ];
-    this.showToast('Added side chat outcome to chat');
-    this.focusMainComposer();
+    this.showToast(opts?.toastMessage ?? 'Added side chat outcome to chat');
+    if (opts?.focusComposer !== false) {
+      this.focusMainComposer();
+    }
+  }
+
+  applySideChatOutcomeToQuestion(
+    outcomeText: string,
+    quotedText?: string,
+    sideChatId?: string | null
+  ) {
+    const trimmedOutcome = outcomeText.trim();
+    if (!trimmedOutcome) return;
+    const target = this.activeSideChatQuestionTarget;
+    if (!target) {
+      this.addSideChatOutcomeToMainChat(trimmedOutcome, quotedText, sideChatId);
+      return;
+    }
+    const effectiveSideChatId = sideChatId ?? this.activeSideChatId;
+    this.addSideChatOutcomeToMainChat(trimmedOutcome, quotedText, effectiveSideChatId, {
+      focusComposer: false,
+      toastMessage: 'Sent refined answer to options card'
+    });
+    this.questionOutcomeSeq += 1;
+    this.questionSideChatOutcome = {
+      seq: this.questionOutcomeSeq,
+      messageId: target.messageId,
+      questionId: target.questionId,
+      outcomeText: trimmedOutcome,
+      sideChatId: effectiveSideChatId
+    };
+  }
+
+  clearQuestionSideChatOutcome(seq: number) {
+    if (this.questionSideChatOutcome?.seq === seq) {
+      this.questionSideChatOutcome = null;
+    }
   }
 
   async deleteSideChat(sideChatId: string) {
@@ -1528,6 +1622,11 @@ class AppStore {
       }
       await api.deleteChat(sideChatId);
       this.chats = this.chats.filter((c) => c.id !== sideChatId);
+      if (this.sideChatQuestionTargets[sideChatId]) {
+        const nextTargets = { ...this.sideChatQuestionTargets };
+        delete nextTargets[sideChatId];
+        this.sideChatQuestionTargets = nextTargets;
+      }
       if (this.activeSideChatId === sideChatId) {
         this.activeSideChatId = null;
         this.sideChatMessages = [];

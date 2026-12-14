@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  buildQuestionSideChatQuote,
   buildQuoteContextItem,
   buildSideChatOutcomeContextItem,
   buildSideChatSeedContextItem,
@@ -108,5 +109,41 @@ describe('sideChat helpers', () => {
     expect(below.placement).toBe('below');
     expect(below.top).toBe(44 + 8);
     expect(below.left).toBe(8);
+  });
+
+  test('buildQuestionSideChatQuote formats question, optional selection, and numbered options', () => {
+    const withSelected = buildQuestionSideChatQuote({
+      question: 'Who should be able to chat with you?',
+      selectedOption: '(Recommended) Just my AI personas',
+      options: ['(Recommended) Just my AI personas', 'Both AI personas and human coworkers']
+    });
+    expect(withSelected).toBe(
+      [
+        'Question: Who should be able to chat with you?',
+        'Selected option: (Recommended) Just my AI personas',
+        'Options:',
+        '1. (Recommended) Just my AI personas',
+        '2. Both AI personas and human coworkers'
+      ].join('\n')
+    );
+
+    const withoutSelected = buildQuestionSideChatQuote({
+      question: 'Pick a mode',
+      options: ['Fast', 'Thorough']
+    });
+    expect(withoutSelected).not.toContain('Selected option:');
+    expect(withoutSelected).toContain('1. Fast');
+    expect(withoutSelected).toContain('2. Thorough');
+  });
+
+  test('buildSideChatSeedContextItem tailors instructions for question refinement', () => {
+    const item = buildSideChatSeedContextItem(
+      'Question: Pick a mode\nOptions:\n1. Fast\n2. Thorough',
+      'Feature Design',
+      [],
+      { isQuestionRefinement: true }
+    );
+    expect(item.snippet).toContain('refine an answer to a question');
+    expect(item.snippet).toContain('Main chat: Feature Design');
   });
 });

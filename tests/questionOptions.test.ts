@@ -1,7 +1,12 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  clearQuestionCardState,
   extractQuestionOptions,
+  extractQuestionOptionsWithRemainder,
   formatQuestionAnswers,
+  getQuestionCardState,
+  parseFormattedQuestionAnswers,
+  saveQuestionCardState,
   type QuestionAnswer
 } from '../src/lib/questionOptions';
 
@@ -105,6 +110,96 @@ describe('extractQuestionOptions', () => {
     ].join('\n');
     expect(extractQuestionOptions(codeOnly)).toEqual([]);
   });
+
+  test('strips redundant [1], (1), [A] prefixes from bulleted and standalone option labels', () => {
+    const md = [
+      'When you say "my team around me can start chatting with me", who do you mean?',
+      '- [1] (Recommended) Just my AI personas (PM, engineer, QA, etc.)',
+      '- [2] Both my AI personas and real human coworkers',
+      '- [3] Primarily real human coworkers',
+      '- [4] Other (write your answer)',
+      '',
+      'Where should git repos, worktrees, and coding sessions actually run?',
+      '- [1] (Recommended) Hybrid: VM runs personas & synced state, coding sessions can still run locally on Mac',
+      '- [2] Everything on the VM (git repos, worktrees, and coding agents all live in the cloud)',
+      '- [3] Flexible per-project (some repos on VM, some on Mac)'
+    ].join('\n');
+
+    const { questions, remainingMarkdown } = extractQuestionOptionsWithRemainder(md);
+    expect(questions).toHaveLength(2);
+    expect(questions[0].options.map((o) => o.label)).toEqual([
+      '(Recommended) Just my AI personas (PM, engineer, QA, etc.)',
+      'Both my AI personas and real human coworkers',
+      'Primarily real human coworkers'
+    ]);
+    expect(questions[0].options[0].recommended).toBe(true);
+    expect(questions[1].options.map((o) => o.label)).toEqual([
+      '(Recommended) Hybrid: VM runs personas & synced state, coding sessions can still run locally on Mac',
+      'Everything on the VM (git repos, worktrees, and coding agents all live in the cloud)',
+      'Flexible per-project (some repos on VM, some on Mac)'
+    ]);
+    expect(remainingMarkdown).toBe('');
+  });
+
+  test('supports standalone bracketed [1] option lists and preserves non-question prose', () => {
+    const md = [
+      'I checked the cache layer and found two options.',
+      '',
+      '```ts',
+      'const mode = "fast";',
+      '```',
+      '',
+      'Which approach do you prefer?',
+      '[1] In-memory LRU cache (Recommended)',
+      '[2] SQLite-backed cache'
+    ].join('\n');
+
+    const { questions, remainingMarkdown } = extractQuestionOptionsWithRemainder(md);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].question).toBe('Which approach do you prefer?');
+    expect(questions[0].options.map((o) => o.label)).toEqual([
+      'In-memory LRU cache (Recommended)',
+      'SQLite-backed cache'
+    ]);
+    expect(remainingMarkdown).toBe(
+      [
+        'I checked the cache layer and found two options.',
+        '',
+        '```ts',
+        'const mode = "fast";',
+        '```'
+      ].join('\n')
+    );
+  });
+
+  test('strips extracted question blocks for nested and trailing-question forms while keeping intro prose', () => {
+    const nested = [
+      'Before we start, a quick check:',
+      '',
+      '1. **Single-user vs. Multiplayer?**',
+      '   - (1) Single-user (Recommended)',
+      '   - (2) Multiplayer'
+    ].join('\n');
+
+    const nestedRes = extractQuestionOptionsWithRemainder(nested);
+    expect(nestedRes.questions).toHaveLength(1);
+    expect(nestedRes.questions[0].options.map((o) => o.label)).toEqual([
+      'Single-user (Recommended)',
+      'Multiplayer'
+    ]);
+    expect(nestedRes.remainingMarkdown).toBe('Before we start, a quick check:');
+
+    const trailing = [
+      'A. Keep existing API',
+      'B. Migrate to v2',
+      '',
+      'Which approach do you prefer?'
+    ].join('\n');
+
+    const trailingRes = extractQuestionOptionsWithRemainder(trailing);
+    expect(trailingRes.questions).toHaveLength(1);
+    expect(trailingRes.remainingMarkdown).toBe('');
+  });
 });
 
 describe('formatQuestionAnswers', () => {
@@ -134,5 +229,104 @@ describe('formatQuestionAnswers', () => {
     expect(formatQuestionAnswers(qs, answers)).toBe(
       '1. First question?\n   Alpha\n\n2. Third question?\n   Custom Z'
     );
+  });
+
+  test('strips (Recommended) and [1] prefixes from formatted answers and parses Q&A replies cleanly', () => {
+    const legacyReply = [
+      '1. When you say "my team around me can start chatting with me", who do you mean?',
+      '   [1] (Recommended) Just my AI personas (PM, engineer, QA, etc.)',
+      '',
+      '2. Where should git repos, worktrees, and coding sessions actually run?',
+      '   [1] (Recommended) Hybrid: VM runs personas & synced state, coding sessions can still run locally on Mac'
+    ].join('\n');
+
+    expect(parseFormattedQuestionAnswers(legacyReply)).toEqual([
+      {
+        index: 1,
+        question: 'When you say "my team around me can start chatting with me", who do you mean?',
+        answer: 'Just my AI personas (PM, engineer, QA, etc.)'
+      },
+      {
+        index: 2,
+        question: 'Where should git repos, worktrees, and coding sessions actually run?',
+        answer:
+          'Hybrid: VM runs personas & synced state, coding sessions can still run locally on Mac'
+      }
+    ]);
+
+    expect(parseFormattedQuestionAnswers('Just a normal user message')).toBeNull();
+    expect(parseFormattedQuestionAnswers('1. First item\n2. Second item')).toBeNull();
+
+    const qs = extractQuestionOptions(
+      'Pick a mode:\n- (Recommended) Fast\n- Thorough'
+    );
+    expect(
+      formatQuestionAnswers(qs, {
+        [qs[0].id]: { kind: 'preset', optionIndex: 0, text: '(Recommended) Fast' }
+      })
+    ).toBe('Fast');
+  });
+});
+
+describe('question card state persistence', () => {
+  test('persists selected answers, drafts, page index, and collapsed state independently per message', () => {
+    const key = `test.questionCardState.${Date.now()}`;
+    const storeMap = new Map<string, string>();
+    const prevLocalStorage = (globalThis as any).localStorage;
+    (globalThis as any).localStorage = {
+      getItem: (k: string) => storeMap.get(k) ?? null,
+      setItem: (k: string, v: string) => storeMap.set(k, v),
+      removeItem: (k: string) => storeMap.delete(k)
+    };
+
+    try {
+      saveQuestionCardState(
+        'msg-chat-a',
+        {
+          currentIndex: 1,
+          collapsed: false,
+          answers: {
+            'q-1': { kind: 'preset', optionIndex: 0, text: 'Fast' },
+            'q-2': { kind: 'other', text: 'Custom hybrid' }
+          },
+          otherDrafts: { 'q-2': 'Custom hybrid' }
+        },
+        key
+      );
+
+      saveQuestionCardState(
+        'msg-chat-b',
+        {
+          currentIndex: 0,
+          collapsed: true,
+          answers: { 'q-1': { kind: 'preset', optionIndex: 1, text: 'Thorough' } },
+          otherDrafts: {}
+        },
+        key
+      );
+
+      expect(getQuestionCardState('msg-chat-a', key)).toEqual({
+        currentIndex: 1,
+        collapsed: false,
+        answers: {
+          'q-1': { kind: 'preset', optionIndex: 0, text: 'Fast' },
+          'q-2': { kind: 'other', text: 'Custom hybrid' }
+        },
+        otherDrafts: { 'q-2': 'Custom hybrid' }
+      });
+
+      expect(getQuestionCardState('msg-chat-b', key)).toEqual({
+        currentIndex: 0,
+        collapsed: true,
+        answers: { 'q-1': { kind: 'preset', optionIndex: 1, text: 'Thorough' } },
+        otherDrafts: {}
+      });
+
+      clearQuestionCardState('msg-chat-a', key);
+      expect(getQuestionCardState('msg-chat-a', key)).toBeNull();
+      expect(getQuestionCardState('msg-chat-b', key)?.collapsed).toBe(true);
+    } finally {
+      (globalThis as any).localStorage = prevLocalStorage;
+    }
   });
 });

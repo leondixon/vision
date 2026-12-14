@@ -15,16 +15,38 @@ export interface QuestionAnswer {
   text: string;
 }
 
+export interface QuestionCardDraftState {
+  currentIndex: number;
+  collapsed: boolean;
+  answers: Record<string, QuestionAnswer>;
+  otherDrafts: Record<string, string>;
+}
+
+export interface FormattedQuestionAnswerItem {
+  index: number;
+  question: string;
+  answer: string;
+}
+
+export interface QuestionExtractionResult {
+  questions: ExtractedQuestion[];
+  remainingMarkdown: string;
+}
+
 const CHOICE_CUE_RE =
   /\b(choose|pick|select|prefer|which\s+(?:one|option|approach|direction|model|path|version)|what\s+would\s+you\s+like|how\s+would\s+you\s+like|would\s+you\s+like|do\s+you\s+want|want\s+me\s+to|should\s+(?:i|we)|next\s+step|proceed|options?|approaches?|directions?|reply\s+with|let\s+me\s+know)\b/i;
 
 const OTHER_OPTION_RE = /^(?:other|something\s+else|custom)(?:\s*\([^)]*\)|\s*[:—-].*)?$/i;
 const RECOMMENDED_RE = /\(\s*recommended\s*\)|\[\s*recommended\s*\]|(?:—|--|-|:)\s*recommended\b|\brecommended\b$/i;
+const OPTION_INDEX_PREFIX_RE =
+  /^(?:\[(?:\d+|[A-Ha-h])\]|\((?:\d+|[A-Ha-h])\)|(?:\d+|[A-Ha-h])[.)])(?:\s*[:.)\-—–])?\s+/;
 
 const NUMBERED_ITEM_RE = /^([ \t]*)(\d+)[.)]\s+(.+)$/;
 const LETTERED_ITEM_RE = /^([ \t]*)(\*\*)?([A-Ha-h])[.)](\*\*)?\s+(.+)$/;
+const BRACKETED_ITEM_RE = /^([ \t]*)(\*\*)?\[(\d+|[A-Ha-h])\](?:[.):])?(\*\*)?\s+(.+)$/;
 const BULLET_ITEM_RE = /^([ \t]*)[-*+]\s+(.+)$/;
 const HEADING_RE = /^#{1,6}\s+(.+?)\s*#*$/;
+const FENCE_RE = /^[ \t]*```/;
 
 function getIndentWidth(ws: string): number {
   let w = 0;
@@ -69,15 +91,31 @@ function normalizeQuestionTitle(rawLine: string): string {
   return stripQuestionPrefix(plain).replace(/:$/, '').trim();
 }
 
+function stripOptionIndexPrefix(text: string): string {
+  return text.replace(OPTION_INDEX_PREFIX_RE, '').trim();
+}
+
+function stripRecommendedMarker(text: string): string {
+  return text
+    .replace(/^\s*(?:\(\s*recommended\s*\)|\[\s*recommended\s*\])\s*/i, '')
+    .replace(/\s*(?:\(\s*recommended\s*\)|\[\s*recommended\s*\]|(?:—|--|-|:)\s*recommended)\s*$/i, '')
+    .trim();
+}
+
+function cleanAnswerText(text: string): string {
+  const stripped = stripRecommendedMarker(stripOptionIndexPrefix(text.trim()));
+  return stripped || text.trim();
+}
+
 function parseOptionText(rawBody: string): ExtractedOption | null {
-  const cleaned = cleanInlineMarkdown(rawBody);
+  const cleaned = stripOptionIndexPrefix(cleanInlineMarkdown(rawBody));
   if (!cleaned) return null;
   if (OTHER_OPTION_RE.test(cleaned)) return null;
   const recommended = RECOMMENDED_RE.test(cleaned);
   return { label: cleaned, recommended };
 }
 
-type ListKind = 'ordered' | 'lettered' | 'bullet';
+type ListKind = 'ordered' | 'lettered' | 'bracketed' | 'bullet';
 
 interface ParsedItem {
   indent: number;
@@ -94,6 +132,10 @@ function matchListItem(line: string): ParsedItem | null {
   if (letm) {
     return { indent: getIndentWidth(letm[1]), kind: 'lettered', body: letm[5] };
   }
+  const brk = line.match(BRACKETED_ITEM_RE);
+  if (brk) {
+    return { indent: getIndentWidth(brk[1]), kind: 'bracketed', body: brk[5] };
+  }
   const bul = line.match(BULLET_ITEM_RE);
   if (bul) {
     return { indent: getIndentWidth(bul[1]), kind: 'bullet', body: bul[2] };
@@ -101,28 +143,48 @@ function matchListItem(line: string): ParsedItem | null {
   return null;
 }
 
-function stripFencedCodeBlocks(input: string): string {
-  return input.replace(/```[\w.+-]*[ \t]*\n[\s\S]*?```/g, '\n\n');
+function markRangeRemoved(removed: Set<number>, start: number, endExclusive: number) {
+  for (let idx = start; idx < endExclusive; idx += 1) {
+    removed.add(idx);
+  }
 }
 
 /**
- * Extracts interactive multiple-choice questions from an assistant markdown message.
+ * Extracts interactive multiple-choice questions from an assistant markdown message
+ * and returns the remaining markdown with the extracted question blocks stripped.
  * Designed for high precision: only returns questions when the assistant explicitly asks
  * a question or choice prompt paired with 2–8 selectable options.
  */
-export function extractQuestionOptions(markdown: string): ExtractedQuestion[] {
-  if (!markdown || !markdown.trim()) return [];
+export function extractQuestionOptionsWithRemainder(markdown: string): QuestionExtractionResult {
+  if (!markdown || !markdown.trim()) {
+    return { questions: [], remainingMarkdown: markdown ?? '' };
+  }
 
-  const normalized = stripFencedCodeBlocks(markdown.replace(/\r\n/g, '\n'));
-  const lines = normalized.split('\n');
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
   const results: ExtractedQuestion[] = [];
+  const removedLines = new Set<number>();
 
   let i = 0;
+  let inFence = false;
   let lastNonEmptyLine: string | null = null;
+  let lastNonEmptyLineIdx = -1;
 
   while (i < lines.length) {
     const line = lines[i];
     const trimmed = line.trim();
+
+    if (FENCE_RE.test(line)) {
+      inFence = !inFence;
+      lastNonEmptyLine = null;
+      lastNonEmptyLineIdx = -1;
+      i += 1;
+      continue;
+    }
+
+    if (inFence) {
+      i += 1;
+      continue;
+    }
 
     if (!trimmed) {
       i += 1;
@@ -131,11 +193,16 @@ export function extractQuestionOptions(markdown: string): ExtractedQuestion[] {
 
     const firstItem = matchListItem(line);
 
-    // Case 1: Numbered/lettered top-level item that is itself a question with indented sub-options:
+    // Case 1: Numbered/lettered/bracketed top-level item that is itself a question with indented sub-options:
     //   1. **Which deployment model?**
     //      - Single-user (Recommended)
     //      - Multiplayer
-    if (firstItem && (firstItem.kind === 'ordered' || firstItem.kind === 'lettered')) {
+    if (
+      firstItem &&
+      (firstItem.kind === 'ordered' ||
+        firstItem.kind === 'lettered' ||
+        firstItem.kind === 'bracketed')
+    ) {
       const baseIndent = firstItem.indent;
       const topBodyPlain = cleanInlineMarkdown(firstItem.body);
 
@@ -143,10 +210,11 @@ export function extractQuestionOptions(markdown: string): ExtractedQuestion[] {
         let j = i + 1;
         const subOptions: ExtractedOption[] = [];
         while (j < lines.length) {
+          if (FENCE_RE.test(lines[j])) break;
           if (!lines[j].trim()) {
             let k = j + 1;
             while (k < lines.length && !lines[k].trim()) k += 1;
-            if (k < lines.length) {
+            if (k < lines.length && !FENCE_RE.test(lines[k])) {
               const nextSub = matchListItem(lines[k]);
               if (nextSub && nextSub.indent > baseIndent) {
                 j = k;
@@ -168,14 +236,16 @@ export function extractQuestionOptions(markdown: string): ExtractedQuestion[] {
             question: normalizeQuestionTitle(topBodyPlain),
             options: subOptions
           });
+          markRangeRemoved(removedLines, i, j);
           lastNonEmptyLine = null;
+          lastNonEmptyLineIdx = -1;
           i = j;
           continue;
         }
       }
     }
 
-    // Case 2: A list block (ordered, lettered, or bullet) preceded or followed by a question prompt
+    // Case 2: A list block (ordered, lettered, bracketed, or bullet) preceded or followed by a question prompt
     if (firstItem) {
       const baseIndent = firstItem.indent;
       const listKind = firstItem.kind;
@@ -183,10 +253,11 @@ export function extractQuestionOptions(markdown: string): ExtractedQuestion[] {
       let j = i;
 
       while (j < lines.length) {
+        if (FENCE_RE.test(lines[j])) break;
         if (!lines[j].trim()) {
           let k = j + 1;
           while (k < lines.length && !lines[k].trim()) k += 1;
-          if (k < lines.length) {
+          if (k < lines.length && !FENCE_RE.test(lines[k])) {
             const peek = matchListItem(lines[k]);
             if (peek && peek.indent >= baseIndent && (peek.indent > baseIndent || peek.kind === listKind)) {
               j = k;
@@ -214,14 +285,23 @@ export function extractQuestionOptions(markdown: string): ExtractedQuestion[] {
 
       if (parsedOptions.length >= 2 && parsedOptions.length <= 8) {
         let questionTitle: string | null = null;
+        let removeStart = i;
+        let removeEnd = j;
 
-        if (lastNonEmptyLine && isQuestionPromptLine(lastNonEmptyLine)) {
+        if (lastNonEmptyLine && lastNonEmptyLineIdx >= 0 && isQuestionPromptLine(lastNonEmptyLine)) {
           questionTitle = normalizeQuestionTitle(lastNonEmptyLine);
+          removeStart = lastNonEmptyLineIdx;
+          removeEnd = j;
         } else if (listKind !== 'bullet') {
-          // Check if a trailing question line immediately follows this ordered/lettered list
+          // Check if a trailing question line immediately follows this ordered/lettered/bracketed list
           let afterIdx = j;
           while (afterIdx < lines.length && !lines[afterIdx].trim()) afterIdx += 1;
-          if (afterIdx < lines.length && !matchListItem(lines[afterIdx]) && isQuestionPromptLine(lines[afterIdx])) {
+          if (
+            afterIdx < lines.length &&
+            !FENCE_RE.test(lines[afterIdx]) &&
+            !matchListItem(lines[afterIdx]) &&
+            isQuestionPromptLine(lines[afterIdx])
+          ) {
             // Ensure this is near the end of the message (at most 1 non-empty line after it)
             let trailingNonEmpty = 0;
             for (let t = afterIdx + 1; t < lines.length; t += 1) {
@@ -229,6 +309,8 @@ export function extractQuestionOptions(markdown: string): ExtractedQuestion[] {
             }
             if (trailingNonEmpty <= 1) {
               questionTitle = normalizeQuestionTitle(lines[afterIdx]);
+              removeStart = i;
+              removeEnd = afterIdx + 1;
               j = afterIdx + 1;
             }
           }
@@ -240,22 +322,45 @@ export function extractQuestionOptions(markdown: string): ExtractedQuestion[] {
             question: questionTitle,
             options: parsedOptions
           });
+          markRangeRemoved(removedLines, removeStart, removeEnd);
           lastNonEmptyLine = null;
+          lastNonEmptyLineIdx = -1;
           i = j;
           continue;
         }
       }
 
       lastNonEmptyLine = null;
+      lastNonEmptyLineIdx = -1;
       i = j;
       continue;
     }
 
     lastNonEmptyLine = trimmed;
+    lastNonEmptyLineIdx = i;
     i += 1;
   }
 
-  return results;
+  if (results.length === 0) {
+    return { questions: [], remainingMarkdown: markdown };
+  }
+
+  const remainingMarkdown = lines
+    .filter((_, idx) => !removedLines.has(idx))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return { questions: results, remainingMarkdown };
+}
+
+/**
+ * Extracts interactive multiple-choice questions from an assistant markdown message.
+ * Designed for high precision: only returns questions when the assistant explicitly asks
+ * a question or choice prompt paired with 2–8 selectable options.
+ */
+export function extractQuestionOptions(markdown: string): ExtractedQuestion[] {
+  return extractQuestionOptionsWithRemainder(markdown).questions;
 }
 
 export function formatQuestionAnswers(
@@ -269,10 +374,148 @@ export function formatQuestionAnswers(
   if (answered.length === 0) return '';
 
   if (questions.length === 1) {
-    return answered[0].a.text.trim();
+    return cleanAnswerText(answered[0].a.text);
   }
 
   return answered
-    .map(({ q, a }, idx) => `${idx + 1}. ${q.question}\n   ${a.text.trim()}`)
+    .map(({ q, a }, idx) => `${idx + 1}. ${q.question}\n   ${cleanAnswerText(a.text)}`)
     .join('\n\n');
+}
+
+/**
+ * Detects a multi-question reply formatted by `formatQuestionAnswers` so the UI can render
+ * it as a structured Q&A summary instead of raw indented plain text.
+ */
+export function parseFormattedQuestionAnswers(
+  content: string
+): FormattedQuestionAnswerItem[] | null {
+  const trimmed = content.replace(/\r\n/g, '\n').trim();
+  if (!trimmed) return null;
+
+  const blocks = trimmed.split(/\n{2,}/);
+  if (blocks.length === 0) return null;
+
+  const items: FormattedQuestionAnswerItem[] = [];
+  for (let idx = 0; idx < blocks.length; idx += 1) {
+    const lines = blocks[idx].split('\n');
+    if (lines.length < 2) return null;
+    const headerMatch = lines[0].match(/^(\d+)\.\s+(.+)$/);
+    if (!headerMatch) return null;
+    const num = Number.parseInt(headerMatch[1], 10);
+    if (num !== idx + 1) return null;
+
+    const answerLines: string[] = [];
+    for (let j = 1; j < lines.length; j += 1) {
+      const indentedMatch = lines[j].match(/^[ \t]{2,}(.+)$/);
+      if (!indentedMatch) return null;
+      answerLines.push(indentedMatch[1].trim());
+    }
+    const rawAnswer = answerLines.join('\n').trim();
+    if (!rawAnswer) return null;
+
+    items.push({
+      index: num,
+      question: headerMatch[2].trim(),
+      answer: cleanAnswerText(rawAnswer)
+    });
+  }
+
+  return items.length > 0 ? items : null;
+}
+
+export const QUESTION_CARD_STATE_STORAGE_KEY = 'clankers.questionCardState.v1';
+const MAX_STORED_CARD_STATES = 50;
+
+let memoryCardStates: Record<string, QuestionCardDraftState> | null = null;
+
+function readStoredCardStates(storageKey: string): Record<string, QuestionCardDraftState> {
+  if (typeof localStorage === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, QuestionCardDraftState>;
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredCardStates(
+  states: Record<string, QuestionCardDraftState>,
+  storageKey: string
+): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const keys = Object.keys(states);
+    if (keys.length === 0) {
+      localStorage.removeItem(storageKey);
+      return;
+    }
+    const trimmed =
+      keys.length > MAX_STORED_CARD_STATES
+        ? Object.fromEntries(keys.slice(-MAX_STORED_CARD_STATES).map((k) => [k, states[k]]))
+        : states;
+    localStorage.setItem(storageKey, JSON.stringify(trimmed));
+  } catch {
+    // ignore quota / privacy errors
+  }
+}
+
+function ensureMemoryCardStates(storageKey: string): Record<string, QuestionCardDraftState> {
+  if (storageKey !== QUESTION_CARD_STATE_STORAGE_KEY) {
+    return readStoredCardStates(storageKey);
+  }
+  if (!memoryCardStates) {
+    memoryCardStates = readStoredCardStates(storageKey);
+  }
+  return memoryCardStates;
+}
+
+function cloneCardState(state: QuestionCardDraftState): QuestionCardDraftState {
+  const answers: Record<string, QuestionAnswer> = {};
+  for (const [k, v] of Object.entries(state.answers ?? {})) {
+    answers[k] = { ...v };
+  }
+  return {
+    currentIndex: Number.isInteger(state.currentIndex) && state.currentIndex >= 0 ? state.currentIndex : 0,
+    collapsed: Boolean(state.collapsed),
+    answers,
+    otherDrafts: { ...(state.otherDrafts ?? {}) }
+  };
+}
+
+export function getQuestionCardState(
+  messageId: string,
+  storageKey = QUESTION_CARD_STATE_STORAGE_KEY
+): QuestionCardDraftState | null {
+  if (!messageId) return null;
+  const states = ensureMemoryCardStates(storageKey);
+  const entry = states[messageId];
+  return entry ? cloneCardState(entry) : null;
+}
+
+export function saveQuestionCardState(
+  messageId: string,
+  state: QuestionCardDraftState,
+  storageKey = QUESTION_CARD_STATE_STORAGE_KEY
+): void {
+  if (!messageId) return;
+  const states = ensureMemoryCardStates(storageKey);
+  // Delete and re-insert so most recently updated keys stay at the end for LRU trimming
+  delete states[messageId];
+  states[messageId] = cloneCardState(state);
+  writeStoredCardStates(states, storageKey);
+}
+
+export function clearQuestionCardState(
+  messageId: string,
+  storageKey = QUESTION_CARD_STATE_STORAGE_KEY
+): void {
+  if (!messageId) return;
+  const states = ensureMemoryCardStates(storageKey);
+  if (messageId in states) {
+    delete states[messageId];
+    writeStoredCardStates(states, storageKey);
+  }
 }

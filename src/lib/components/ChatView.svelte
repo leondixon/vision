@@ -32,7 +32,7 @@
   } from '../panelResize';
   import { store } from '../stores/app.svelte';
   import { deriveChatSessionStatus } from '../chatStatus';
-  import { extractQuestionOptions } from '../questionOptions';
+  import { extractQuestionOptionsWithRemainder } from '../questionOptions';
   import { computeSelectionPopoverPosition } from '../sideChat';
   import type { BrowserScreenshot } from '../types';
 
@@ -84,9 +84,11 @@
     const lastMsg = store.messages[store.messages.length - 1];
     if (!lastMsg || lastMsg.role !== 'assistant' || !lastMsg.content) return null;
     if (dismissedOptionMsgIds[lastMsg.id]) return null;
-    const questions = extractQuestionOptions(stripAcpActivityMarkers(lastMsg.content));
+    const { questions, remainingMarkdown } = extractQuestionOptionsWithRemainder(
+      stripAcpActivityMarkers(lastMsg.content)
+    );
     if (questions.length === 0) return null;
-    return { messageId: lastMsg.id, questions };
+    return { messageId: lastMsg.id, questions, remainingMarkdown };
   });
 
   function dismissQuestionOptions(messageId: string) {
@@ -370,7 +372,13 @@
             onkeyup={updateSelectionToolbar}
           >
             {#each store.messages as msg (msg.id)}
-              <MessageItem message={msg} isLastAssistant={msg.id === lastAssistantId} />
+              <MessageItem
+                message={msg}
+                isLastAssistant={msg.id === lastAssistantId}
+                contentOverride={activeQuestionOptions?.messageId === msg.id
+                  ? activeQuestionOptions.remainingMarkdown
+                  : null}
+              />
             {/each}
 
             {#if isStreaming && streamHtml}
@@ -484,11 +492,23 @@
           <div class="composer-dock-inner">
             {#if activeQuestionOptions}
               <QuestionOptionsCard
+                messageId={activeQuestionOptions.messageId}
                 questions={activeQuestionOptions.questions}
+                incomingOutcome={store.questionSideChatOutcome?.messageId ===
+                activeQuestionOptions.messageId
+                  ? store.questionSideChatOutcome
+                  : null}
                 onSubmit={(replyText) =>
                   submitQuestionOptions(activeQuestionOptions.messageId, replyText)
                 }
                 onDismiss={() => dismissQuestionOptions(activeQuestionOptions.messageId)}
+                onOutcomeConsumed={(seq) => store.clearQuestionSideChatOutcome(seq)}
+                onSideChat={(payload) =>
+                  store.startQuestionSideChat({
+                    messageId: activeQuestionOptions.messageId,
+                    ...payload
+                  })
+                }
               />
             {/if}
             <ChatComposer bind:this={composerRef} placeholder="Reply..." />

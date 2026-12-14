@@ -32,6 +32,7 @@
   const pendingDraft = $derived(store.pendingSideChat);
   const isInConversation = $derived(Boolean(activeSideChat || pendingDraft));
   const quotedText = $derived(store.activeSideChatQuotedText);
+  const questionTarget = $derived(store.activeSideChatQuestionTarget);
   const stream = $derived(store.activeSideChatStream);
   const isStreaming = $derived(store.isActiveSideChatStreaming);
   const streamHtml = $derived(
@@ -107,7 +108,11 @@
   function commitOutcome() {
     const trimmed = outcomeDraft.trim();
     if (!trimmed) return;
-    store.addSideChatOutcomeToMainChat(trimmed, quotedText, store.activeSideChatId);
+    if (questionTarget) {
+      store.applySideChatOutcomeToQuestion(trimmed, quotedText, store.activeSideChatId);
+    } else {
+      store.addSideChatOutcomeToMainChat(trimmed, quotedText, store.activeSideChatId);
+    }
     outcomeEditorOpen = false;
     outcomeDraft = '';
   }
@@ -115,7 +120,11 @@
   function quickAddAssistantOutcome(rawContent: string) {
     const cleaned = stripAcpActivityMarkers(rawContent).trim();
     if (!cleaned) return;
-    store.addSideChatOutcomeToMainChat(cleaned, quotedText, store.activeSideChatId);
+    if (questionTarget) {
+      store.applySideChatOutcomeToQuestion(cleaned, quotedText, store.activeSideChatId);
+    } else {
+      store.addSideChatOutcomeToMainChat(cleaned, quotedText, store.activeSideChatId);
+    }
   }
 
   function handleMarkdownClick(e: MouseEvent) {
@@ -221,11 +230,15 @@
             class="sc-outcome-btn"
             onclick={() => openOutcomeEditor()}
             disabled={isStreaming}
-            title="Add outcome as a quote in the main chat"
-            aria-label="Add outcome to main chat"
+            title={questionTarget
+              ? 'Send refined outcome back to the options card'
+              : 'Add outcome as a quote in the main chat'}
+            aria-label={questionTarget
+              ? 'Use outcome as answer in options card'
+              : 'Add outcome to main chat'}
           >
             <CornerUpLeft size={12} aria-hidden="true" />
-            <span>Add outcome</span>
+            <span>{questionTarget ? 'Use as answer' : 'Add outcome'}</span>
           </button>
         {/if}
         {#if activeSideChat}
@@ -243,10 +256,13 @@
     </div>
 
     {#if quotedText}
-      <div class="sc-quote-card" aria-label="Highlighted passage">
+      <div
+        class="sc-quote-card"
+        aria-label={questionTarget ? 'Refining option answer' : 'Highlighted passage'}
+      >
         <div class="sc-quote-label">
           <Quote size={11} aria-hidden="true" />
-          <span>Highlighted passage</span>
+          <span>{questionTarget ? 'Refining option answer' : 'Highlighted passage'}</span>
         </div>
         <blockquote class="sc-quote-body">{quotedText}</blockquote>
       </div>
@@ -260,8 +276,13 @@
         </div>
       {:else if store.sideChatMessages.length === 0 && !isStreaming}
         <div class="sc-prompt-hint">
-          Ask a question or explore this passage. When you reach a conclusion, click
-          <strong>Add outcome</strong> to quote it back into the main chat.
+          {#if questionTarget}
+            Discuss or refine your answer here. When you're ready, click
+            <strong>Use as answer</strong> to send the outcome back to the options card.
+          {:else}
+            Ask a question or explore this passage. When you reach a conclusion, click
+            <strong>Add outcome</strong> to quote it back into the main chat.
+          {/if}
         </div>
       {:else}
         {#each store.sideChatMessages as msg (msg.id)}
@@ -283,11 +304,15 @@
                     type="button"
                     class="sc-use-outcome-btn"
                     onclick={() => quickAddAssistantOutcome(msg.content)}
-                    aria-label="Quote this reply as outcome in main chat"
-                    title="Quote this reply as outcome in main chat"
+                    aria-label={questionTarget
+                      ? 'Use this reply as your answer in the options card'
+                      : 'Quote this reply as outcome in main chat'}
+                    title={questionTarget
+                      ? 'Send this reply back to the options card'
+                      : 'Quote this reply as outcome in main chat'}
                   >
                     <CornerUpLeft size={11} aria-hidden="true" />
-                    <span>Quote as outcome</span>
+                    <span>{questionTarget ? 'Use as answer' : 'Quote as outcome'}</span>
                   </button>
                   <button
                     type="button"
@@ -323,9 +348,17 @@
     </div>
 
     {#if outcomeEditorOpen}
-      <div class="sc-outcome-editor" role="region" aria-label="Outcome to quote in main chat">
+      <div
+        class="sc-outcome-editor"
+        role="region"
+        aria-label={questionTarget
+          ? 'Refined answer for options card'
+          : 'Outcome to quote in main chat'}
+      >
         <div class="sc-outcome-editor-hdr">
-          <span>Outcome to quote in main chat</span>
+          <span>
+            {questionTarget ? 'Refined answer for options card' : 'Outcome to quote in main chat'}
+          </span>
           <button
             type="button"
             class="sc-icon-btn"
@@ -340,7 +373,9 @@
           bind:value={outcomeDraft}
           class="sc-outcome-textarea"
           rows={3}
-          placeholder="Summarize the takeaway or decision to quote into the main chat…"
+          placeholder={questionTarget
+            ? 'Write or refine the answer to send back to the options card…'
+            : 'Summarize the takeaway or decision to quote into the main chat…'}
           aria-label="Outcome text"
           oninput={() => autoResize(outcomeEl, 160)}
           onkeydown={(e) => {
@@ -369,7 +404,7 @@
             onclick={commitOutcome}
           >
             <CornerUpLeft size={12} aria-hidden="true" />
-            <span>Add quote to chat</span>
+            <span>{questionTarget ? 'Send to options' : 'Add quote to chat'}</span>
           </button>
         </div>
       </div>
@@ -381,7 +416,7 @@
         bind:value={draft}
         class="sc-input"
         rows={1}
-        placeholder="Discuss this highlight…"
+        placeholder={questionTarget ? 'Discuss or refine this answer…' : 'Discuss this highlight…'}
         aria-label="Message in side chat"
         disabled={sending}
         oninput={() => autoResize(inputEl, 140)}

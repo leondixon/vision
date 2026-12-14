@@ -20,6 +20,7 @@
     renderMarkdown,
     stripAcpActivityMarkers
   } from '../markdown';
+  import { parseFormattedQuestionAnswers } from '../questionOptions';
   import { tokenizeSlashSkills } from '../slashSkills';
   import { store } from '../stores/app.svelte';
   import type { ChatMessage } from '../types';
@@ -27,9 +28,10 @@
   interface Props {
     message: ChatMessage;
     isLastAssistant?: boolean;
+    contentOverride?: string | null;
   }
 
-  let { message, isLastAssistant = false }: Props = $props();
+  let { message, isLastAssistant = false, contentOverride = null }: Props = $props();
 
   let copied = $state(false);
   let editing = $state(false);
@@ -37,11 +39,16 @@
 
   const isUser = $derived(message.role === 'user');
   const displayContent = $derived(
-    isUser ? message.content : stripAcpActivityMarkers(message.content)
+    isUser
+      ? message.content
+      : contentOverride !== null
+        ? contentOverride
+        : stripAcpActivityMarkers(message.content)
   );
   const renderedHtml = $derived(isUser ? '' : renderMarkdown(displayContent));
+  const parsedQaAnswers = $derived(isUser ? parseFormattedQuestionAnswers(displayContent) : null);
   const userSegments = $derived(
-    isUser ? tokenizeSlashSkills(displayContent, store.skills) : []
+    isUser && !parsedQaAnswers ? tokenizeSlashSkills(displayContent, store.skills) : []
   );
   const contextItems = $derived(message.context_items ?? []);
   const hasVisibleBody = $derived(
@@ -223,10 +230,27 @@
         </div>
       {:else if displayContent.trim()}
         {#if isUser}
-          <div class="user-bubble selectable">{#each userSegments as seg}{#if seg.skill}<span
-                class="skill-token"
-                title={seg.skill.description || `Skill: /${seg.skill.name}`}
-              >{seg.text}</span>{:else}{seg.text}{/if}{/each}</div>
+          {#if parsedQaAnswers}
+            <div class="user-bubble qa-bubble selectable" role="list" aria-label="Submitted answers">
+              {#each parsedQaAnswers as item (item.index)}
+                <div class="qa-item" role="listitem">
+                  <div class="qa-question">
+                    <span class="qa-num" aria-hidden="true">{item.index}</span>
+                    <span class="qa-question-text">{item.question}</span>
+                  </div>
+                  <div class="qa-answer">
+                    <Check size={13} class="qa-check" aria-hidden="true" />
+                    <span class="qa-answer-text">{item.answer}</span>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {:else}
+            <div class="user-bubble selectable">{#each userSegments as seg}{#if seg.skill}<span
+                  class="skill-token"
+                  title={seg.skill.description || `Skill: /${seg.skill.name}`}
+                >{seg.text}</span>{:else}{seg.text}{/if}{/each}</div>
+          {/if}
         {:else}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -396,6 +420,80 @@
     word-break: break-word;
     overflow-wrap: anywhere;
     max-width: 100%;
+  }
+
+  .user-bubble.qa-bubble {
+    white-space: normal;
+    padding: 10px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .qa-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .qa-item + .qa-item {
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .qa-question {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text-secondary);
+  }
+
+  .qa-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 4px;
+    margin-top: 1px;
+    border-radius: 4px;
+    background: var(--bg-surface-hover);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+
+  .qa-question-text {
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+
+  .qa-answer {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    padding-left: 24px;
+    font-size: 13.5px;
+    font-weight: 500;
+    line-height: 1.45;
+    color: var(--text-strong);
+  }
+
+  .qa-answer :global(.qa-check) {
+    color: var(--accent-color);
+    flex-shrink: 0;
+    margin-top: 3px;
+  }
+
+  .qa-answer-text {
+    white-space: pre-wrap;
+    word-break: break-word;
+    overflow-wrap: anywhere;
   }
 
   .skill-token {
