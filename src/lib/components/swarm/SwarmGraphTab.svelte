@@ -1,24 +1,40 @@
 <script lang="ts">
-  import { X, Users } from 'lucide-svelte';
-  import { swarmStore } from '../../stores/swarm.svelte';
-  import type { SwarmGraphEdge, SwarmGraphNode } from '../../swarmTypes';
+  import { onMount, tick } from 'svelte';
+  import { X, Users, Minus, Plus, Maximize2, MessagesSquare } from 'lucide-svelte';
+  import {
+    swarmStore,
+    relativeTime,
+    lastActiveAt,
+    parseQuotaPct,
+    quotaLevel,
+    SWARM_STATE_GLYPH,
+    SWARM_STATE_LABEL
+  } from '../../stores/swarm.svelte';
+  import type { SwarmGraphEdge, SwarmGraphNode, SwarmVisualState } from '../../swarmTypes';
 
   interface Props {
     onSelectMember?: (name: string) => void;
+    onOpenBoardSeq?: (seq: number) => void;
   }
-  let { onSelectMember }: Props = $props();
+  let { onSelectMember, onOpenBoardSeq }: Props = $props();
 
   const uid = $props.id();
 
   // Layout constants (SVG user units).
-  const NW = 124; // node width
-  const NH = 46; // node height
+  const NW = 140; // node width
+  const NH = 52; // node height
   const HG = 12; // horizontal gap between nodes in a leaf grid
   const RG = 26; // row gap inside a wrapped leaf grid
   const VG = 58; // vertical gap parent -> first child row
   const BG = 22; // gap between sibling subtrees
   const PAD = 18; // outer padding
-  const MAX_SCALE_DOWN = 0.62;
+  // Node names are 12px; auto-fit never shrinks them below 10px — it scrolls instead.
+  const MIN_AUTO_SCALE = 10 / 12;
+  const MIN_ZOOM = 0.4;
+  const MAX_ZOOM = 2.5;
+  const ZOOM_STEP = 1.2;
+  // Mentions older than this many posts are drawn at the faintest opacity.
+  const STALE_SEQ_SPAN = 60;
 
   interface Pos {
     x: number;
@@ -47,12 +63,23 @@
   }
 
   let containerW = $state(0);
+  let canvasEl = $state<HTMLDivElement | null>(null);
   let svgEl = $state<SVGSVGElement | null>(null);
+  let inspectorEl = $state<HTMLElement | null>(null);
   let selectedId = $state<string | null>(null);
+  let activeId = $state<string | null>(null);
   let hoverId = $state<string | null>(null);
+  let hoverEdge = $state<string | null>(null);
+  let view = $state<'graph' | 'list'>('graph');
+  let zoom = $state<number | null>(null);
 
   const graph = $derived(swarmStore.snapshot?.graph ?? { nodes: [], edges: [] });
   const nodeById = $derived(new Map(graph.nodes.map((n) => [n.id, n] as const)));
+  const headSeq = $derived(swarmStore.snapshot?.meta.head_seq ?? 0);
+
+  onMount(() => {
+    if (!swarmStore.modelsCatalog && !swarmStore.loadingModels) void swarmStore.refreshModels(true);
+  });
 
   const layout = $derived.by(() => {
     const nodes = graph.nodes;
@@ -60,7 +87,8 @@
     const rootId = byId.has('coordinator') ? 'coordinator' : (nodes[0]?.id ?? null);
     const positions = new Map<string, Pos>();
     const parentOf = new Map<string, string | null>();
-    if (!rootId) return { positions, parentOf, rootId, w: 0, h: 0 };
+    const children = new Map<string, string[]>();
+    if (!rootId) return { positions, parentOf, children, rootId, w: 0, h: 0 };
 
     for (const n of nodes) {
       if (n.id === rootId) {
@@ -84,7 +112,6 @@
       }
     }
 
-    const children = new Map<string, string[]>();
     for (const n of nodes) children.set(n.id, []);
     for (const n of nodes) {
       const p = parentOf.get(n.id);
@@ -142,9 +169,17 @@
         hasOrphans = true;
       }
     }
+    // Keyboard siblings follow on-screen order (row, then column).
+    for (const list of children.values()) {
+      list.sort((a, b) => {
+        const pa = positions.get(a);
+        const pb = positions.get(b);
+        return (pa?.y ?? 0) - (pb?.y ?? 0) || (pa?.x ?? 0) - (pb?.x ?? 0);
+      });
+    }
     const w = Math.max(root.w, ox - PAD - HG) + PAD * 2;
     const h = (hasOrphans ? orphanY + NH : root.h + PAD) + PAD;
-    return { positions, parentOf, rootId, w, h };
+    return { positions, parentOf, children, rootId, w, h };
   });
 
   const orderedIds = $derived(
@@ -152,6 +187,26 @@
       .sort((a, b) => a[1].y - b[1].y || a[1].x - b[1].x)
       .map(([id]) => id)
   );
+
+  const depthOf = $derived.by(() => {
+    const map = new Map<string, number>();
+    for (const id of layout.positions.keys()) {
+      let d = 0;
+      let cur = layout.parentOf.get(id) ?? null;
+      while (cur && d < 64) {
+        d += 1;
+        cur = layout.parentOf.get(cur) ?? null;
+      }
+      map.set(id, d);
+    }
+    return map;
+  });
+
+  function siblingsOf(id: string): string[] {
+    const parent = layout.parentOf.get(id) ?? null;
+    if (!parent) return [id];
+    return layout.children.get(parent) ?? [id];
+  }
 
   const spawnLinks = $derived.by<SpawnLink[]>(() => {
     const out: SpawnLink[] = [];
@@ -223,9 +278,29 @@
     return out;
   });
 
+  function edgeWidth(count: number): number {
+    return Math.min(3.5, Math.max(1, 1 + Math.log2(Math.max(1, count))));
+  }
+
+  function edgeRecency(lastSeq: number | null): number {
+    if (lastSeq == null) return 0.35;
+    const age = Math.max(0, headSeq - lastSeq);
+    return 1 - (Math.min(age, STALE_SEQ_SPAN) / STALE_SEQ_SPAN) * 0.65;
+  }
+
+  function edgeTip(m: MentionLink): string {
+    return `@${m.from} → @${m.to} · ${m.count}×${m.lastSeq != null ? ` · last #${m.lastSeq}` : ''}`;
+  }
+
+  const hoveredLink = $derived(hoverEdge ? (mentionLinks.find((m) => m.key === hoverEdge) ?? null) : null);
   const focusId = $derived(hoverId ?? selectedId);
   const neighbors = $derived.by(() => {
     const set = new Set<string>();
+    if (hoveredLink) {
+      set.add(hoveredLink.from);
+      set.add(hoveredLink.to);
+      return set;
+    }
     if (!focusId) return set;
     set.add(focusId);
     for (const m of mentionLinks) {
@@ -238,25 +313,62 @@
     }
     return set;
   });
+  const dimming = $derived(focusId !== null || hoveredLink !== null);
 
-  const displayW = $derived.by(() => {
-    if (!layout.w) return 0;
-    if (!containerW || layout.w <= containerW) return layout.w;
-    return Math.max(containerW, layout.w * MAX_SCALE_DOWN);
+  function isEdgeHl(m: MentionLink): boolean {
+    if (hoveredLink) return hoveredLink.key === m.key;
+    return focusId !== null && (m.from === focusId || m.to === focusId);
+  }
+
+  const autoScale = $derived(
+    !layout.w || !containerW ? 1 : Math.min(1, Math.max(MIN_AUTO_SCALE, containerW / layout.w))
+  );
+  const scale = $derived(zoom ?? autoScale);
+  const displayW = $derived(layout.w * scale);
+  const displayH = $derived(layout.h * scale);
+
+  function clampZoom(z: number): number {
+    return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z));
+  }
+
+  function zoomBy(factor: number) {
+    zoom = clampZoom(scale * factor);
+  }
+
+  function fit() {
+    zoom = layout.w && containerW ? clampZoom(containerW / layout.w) : null;
+  }
+
+  // Ctrl/⌘ + wheel zooms; needs a non-passive listener to stop the page zoom/scroll.
+  $effect(() => {
+    const el = canvasEl;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      zoomBy(e.deltaY < 0 ? 1.1 : 1 / 1.1);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
   });
-  const displayH = $derived(layout.w ? (layout.h * displayW) / layout.w : 0);
 
   const selectedNode = $derived(selectedId ? (nodeById.get(selectedId) ?? null) : null);
-  const selectedMember = $derived(
-    selectedId ? (swarmStore.snapshot?.members.find((m) => m.name === selectedId) ?? null) : null
-  );
+  const selectedMember = $derived(selectedId ? swarmStore.memberByName(selectedId) : null);
   const selParent = $derived(selectedId ? (layout.parentOf.get(selectedId) ?? null) : null);
-  const selChildren = $derived(
-    selectedId ? spawnLinks.filter((s) => s.from === selectedId).map((s) => s.to) : []
-  );
+  const selChildren = $derived(selectedId ? (layout.children.get(selectedId) ?? []) : []);
   const selOut = $derived(selectedId ? mentionLinks.filter((m) => m.from === selectedId) : []);
   const selIn = $derived(selectedId ? mentionLinks.filter((m) => m.to === selectedId) : []);
   const mentionCount = $derived(mentionLinks.length);
+  const selPool = $derived.by(() => {
+    const m = selectedMember;
+    const cat = swarmStore.modelsCatalog;
+    if (!m || !cat) return null;
+    const info = cat.models.find((x) => x.id === m.model && x.backend === m.backend);
+    return info ? (cat.pools.find((p) => p.pool === info.pool) ?? null) : null;
+  });
+  const rovingId = $derived(
+    activeId && layout.positions.has(activeId) ? activeId : (selectedId ?? layout.rootId)
+  );
 
   // Drop the selection if the node disappears (e.g. swarm switched).
   $effect(() => {
@@ -277,32 +389,74 @@
     return role || shortModel(n.model);
   }
 
+  function vstate(n: SwarmGraphNode): SwarmVisualState {
+    return swarmStore.visualState({ name: n.id, state: n.state });
+  }
+
   function nodeAria(n: SwarmGraphNode): string {
-    const parts = [n.label || n.id, n.role || 'member', n.state, `${n.post_count} posts`];
+    const parts = [n.label || n.id, n.role || 'member', SWARM_STATE_LABEL[vstate(n)].toLowerCase(), `${n.post_count} posts`];
     if (n.model && n.model !== 'host') parts.push(shortModel(n.model));
     return parts.join(', ');
   }
 
+  function nodeDescription(n: SwarmGraphNode): string {
+    const parts: string[] = [];
+    const parent = layout.parentOf.get(n.id);
+    if (parent) parts.push(`spawned by ${parent}`);
+    const kids = layout.children.get(n.id)?.length ?? 0;
+    if (kids) parts.push(`${kids} ${kids === 1 ? 'child' : 'children'}`);
+    const out = mentionLinks.filter((m) => m.from === n.id).reduce((s, m) => s + m.count, 0);
+    if (out) parts.push(`mentions ${out}`);
+    const reason = swarmStore.attention(n.id);
+    if (reason) parts.push(`▲ ${reason}`);
+    return parts.join(' · ');
+  }
+
+  function nameChars(n: SwarmGraphNode): number {
+    // ~7px per 12px semibold glyph; leave room for the posts badge.
+    const posts = n.post_count > 999 ? 4 : String(n.post_count).length;
+    const badge = n.post_count > 0 ? 12 + posts * 6 + 8 : 8;
+    return Math.max(6, Math.floor((NW - 28 - badge) / 7));
+  }
+
   function focusNode(id: string) {
+    activeId = id;
     const el = svgEl?.querySelector<SVGGElement>(`[data-node-id="${CSS.escape(id)}"]`);
     el?.focus();
   }
 
-  function selectNode(id: string) {
-    selectedId = selectedId === id ? null : id;
+  async function openInspector(id: string) {
+    selectedId = id;
+    await tick();
+    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    inspectorEl?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'nearest' });
+  }
+
+  function toggleNode(id: string) {
+    activeId = id;
+    if (selectedId === id) selectedId = null;
+    else void openInspector(id);
   }
 
   function jumpTo(id: string) {
-    selectedId = id;
-    focusNode(id);
+    if (view === 'graph') {
+      void openInspector(id);
+      focusNode(id);
+    } else {
+      void openInspector(id);
+    }
+  }
+
+  function closeInspector() {
+    const id = selectedId;
+    selectedId = null;
+    if (id && view === 'graph') focusNode(id);
   }
 
   function handleNodeKeydown(e: KeyboardEvent, id: string) {
-    const idx = orderedIds.indexOf(id);
-    let next: number | null = null;
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      selectNode(id);
+      toggleNode(id);
       return;
     }
     if (e.key === 'Escape' && selectedId) {
@@ -310,171 +464,337 @@
       selectedId = null;
       return;
     }
-    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = (idx + 1) % orderedIds.length;
-    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp')
-      next = (idx - 1 + orderedIds.length) % orderedIds.length;
-    else if (e.key === 'Home') next = 0;
-    else if (e.key === 'End') next = orderedIds.length - 1;
-    if (next === null) return;
+    let next: string | null = null;
+    if (e.key === 'ArrowUp') next = layout.parentOf.get(id) ?? null;
+    else if (e.key === 'ArrowDown') next = layout.children.get(id)?.[0] ?? null;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      const sibs = siblingsOf(id);
+      const i = sibs.indexOf(id);
+      const j = e.key === 'ArrowRight' ? i + 1 : i - 1;
+      next = sibs[j] ?? null;
+    } else if (e.key === 'Home') next = layout.rootId;
+    else if (e.key === 'End') next = orderedIds[orderedIds.length - 1] ?? null;
+    else return;
     e.preventDefault();
-    focusNode(orderedIds[next]);
+    if (next) focusNode(next);
   }
 </script>
+
+{#snippet glyph(v: SwarmVisualState)}
+  <span class="st-glyph st-{v}" aria-hidden="true">{SWARM_STATE_GLYPH[v]}</span>
+{/snippet}
 
 <div class="graph-tab">
   {#if graph.nodes.length === 0}
     <p class="empty">No members in this clank yet.</p>
   {:else}
-    <p class="sr-only">
-      Clank graph with {graph.nodes.length} members and {mentionCount} mention links. Use arrow keys to move
-      between members and Enter to inspect.
-    </p>
-
-    <div class="canvas" bind:clientWidth={containerW}>
-      <svg
-        bind:this={svgEl}
-        class="graph-svg"
-        role="group"
-        aria-label="Clank spawn and mention graph"
-        viewBox={`0 0 ${layout.w} ${layout.h}`}
-        width={displayW}
-        height={displayH}
-      >
-        <defs>
-          <marker
-            id={`${uid}-arrow`}
-            viewBox="0 0 10 10"
-            refX="8"
-            refY="5"
-            markerWidth="7"
-            markerHeight="7"
-            orient="auto-start-reverse"
+    <div class="toolbar" role="toolbar" aria-label="Graph view controls">
+      <div class="seg" role="group" aria-label="View as">
+        <button type="button" class="seg-btn" aria-pressed={view === 'graph'} onclick={() => (view = 'graph')}>
+          Graph
+        </button>
+        <button type="button" class="seg-btn" aria-pressed={view === 'list'} onclick={() => (view = 'list')}>
+          List
+        </button>
+      </div>
+      {#if view === 'graph'}
+        <div class="seg" role="group" aria-label="Zoom">
+          <button
+            type="button"
+            class="seg-btn icon"
+            aria-label="Zoom out"
+            title="Zoom out (Ctrl/⌘ + scroll)"
+            disabled={scale <= MIN_ZOOM + 0.001}
+            onclick={() => zoomBy(1 / ZOOM_STEP)}
           >
-            <path d="M0,1 L9,5 L0,9 z" class="arrow" />
-          </marker>
-          <marker
-            id={`${uid}-arrow-hl`}
-            viewBox="0 0 10 10"
-            refX="8"
-            refY="5"
-            markerWidth="7"
-            markerHeight="7"
-            orient="auto-start-reverse"
+            <Minus size={12} aria-hidden="true" />
+          </button>
+          <button type="button" class="seg-btn" aria-label="Fit graph to width" title="Fit to width" onclick={fit}>
+            <Maximize2 size={11} aria-hidden="true" />
+            <span>Fit</span>
+          </button>
+          <button
+            type="button"
+            class="seg-btn icon"
+            aria-label="Zoom in"
+            title="Zoom in (Ctrl/⌘ + scroll)"
+            disabled={scale >= MAX_ZOOM - 0.001}
+            onclick={() => zoomBy(ZOOM_STEP)}
           >
-            <path d="M0,1 L9,5 L0,9 z" class="arrow hl" />
-          </marker>
-        </defs>
+            <Plus size={12} aria-hidden="true" />
+          </button>
+        </div>
+        <span class="zoom-val" aria-live="off">{Math.round(scale * 100)}%</span>
+      {/if}
+    </div>
 
-        <g class="spawn-layer" aria-hidden="true">
-          {#each spawnLinks as s (s.to)}
-            <path
-              d={s.d}
-              class="spawn"
-              class:hl={focusId !== null && (s.from === focusId || s.to === focusId)}
-              class:dim={focusId !== null && s.from !== focusId && s.to !== focusId}
-            />
-          {/each}
-        </g>
+    {#if view === 'graph'}
+      <p class="sr-only" id={`${uid}-help`}>
+        Clank graph with {graph.nodes.length} members and {mentionCount} mention links. Up arrow moves to the
+        member that spawned this one, Down to its first child, Left and Right between siblings. Enter inspects.
+      </p>
 
-        <g class="mention-layer" aria-hidden="true">
-          {#each mentionLinks as m (m.key)}
-            {@const hl = focusId !== null && (m.from === focusId || m.to === focusId)}
-            <path
-              d={m.d}
-              class="mention"
-              class:hl
-              class:dim={focusId !== null && !hl}
-              marker-end={`url(#${uid}-${hl ? 'arrow-hl' : 'arrow'})`}
-            />
-          {/each}
-          {#each mentionLinks as m (m.key)}
-            {@const hl = focusId !== null && (m.from === focusId || m.to === focusId)}
-            {@const label = m.count > 99 ? '99+' : String(m.count)}
-            {@const bw = 10 + label.length * 6}
-            <g
-              class="badge"
-              class:hl
-              class:dim={focusId !== null && !hl}
-              transform={`translate(${m.lx.toFixed(1)},${m.ly.toFixed(1)})`}
+      <div class="canvas" bind:this={canvasEl} bind:clientWidth={containerW}>
+        <svg
+          bind:this={svgEl}
+          class="graph-svg"
+          role="group"
+          aria-label="Clank spawn and mention graph"
+          aria-describedby={`${uid}-help`}
+          viewBox={`0 0 ${layout.w} ${layout.h}`}
+          width={displayW}
+          height={displayH}
+        >
+          <defs>
+            <marker
+              id={`${uid}-arrow`}
+              viewBox="0 0 10 10"
+              refX="8"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
             >
-              <rect x={-bw / 2} y="-7" width={bw} height="14" rx="7" />
-              <text x="0" y="3.5" text-anchor="middle">{label}</text>
-            </g>
-          {/each}
-        </g>
+              <path d="M0,1 L9,5 L0,9 z" class="arrow" />
+            </marker>
+            <marker
+              id={`${uid}-arrow-hl`}
+              viewBox="0 0 10 10"
+              refX="8"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M0,1 L9,5 L0,9 z" class="arrow hl" />
+            </marker>
+          </defs>
 
-        <g class="node-layer">
-          {#each graph.nodes as n (n.id)}
-            {@const p = layout.positions.get(n.id)}
-            {#if p}
-              {@const isSel = selectedId === n.id}
-              {@const posts = n.post_count > 999 ? '999+' : String(n.post_count)}
-              {@const pw = 12 + posts.length * 6}
-              <g
-                class="node fam-{n.family} st-{n.state}"
-                class:selected={isSel}
-                class:dim={focusId !== null && !neighbors.has(n.id)}
-                data-node-id={n.id}
-                transform={`translate(${p.x},${p.y})`}
-                role="button"
-                tabindex="0"
-                aria-label={nodeAria(n)}
-                aria-pressed={isSel}
-                onclick={() => selectNode(n.id)}
-                onkeydown={(e) => handleNodeKeydown(e, n.id)}
-                onmouseenter={() => (hoverId = n.id)}
-                onmouseleave={() => (hoverId = null)}
-                onfocus={() => (hoverId = n.id)}
-                onblur={() => (hoverId = null)}
+          <g class="spawn-layer" aria-hidden="true">
+            {#each spawnLinks as s (s.to)}
+              <path
+                d={s.d}
+                class="spawn"
+                class:hl={focusId !== null && (s.from === focusId || s.to === focusId)}
+                class:dim={dimming && !(focusId !== null && (s.from === focusId || s.to === focusId))}
+              />
+            {/each}
+          </g>
+
+          <g class="mention-layer" aria-hidden="true">
+            {#each mentionLinks as m (m.key)}
+              {@const hl = isEdgeHl(m)}
+              <path
+                d={m.d}
+                class="mention"
+                class:hl
+                style:stroke-width={hl ? edgeWidth(m.count) + 0.6 : edgeWidth(m.count)}
+                style:opacity={hl ? 1 : dimming ? 0.12 : edgeRecency(m.lastSeq)}
+                marker-end={`url(#${uid}-${hl ? 'arrow-hl' : 'arrow'})`}
+              />
+            {/each}
+            {#each mentionLinks as m (m.key)}
+              <path
+                d={m.d}
+                class="mention-hit"
+                role="presentation"
+                onmouseenter={() => (hoverEdge = m.key)}
+                onmouseleave={() => (hoverEdge = null)}
               >
-                <title>{nodeAria(n)}</title>
-                <rect class="node-bg" width={NW} height={NH} rx="10" />
-                <rect class="node-accent" x="0" y="9" width="3" height={NH - 18} rx="1.5" />
-                {#if n.state === 'working'}
-                  <circle class="pulse" cx="15" cy="16" r="4" />
-                {/if}
-                <circle class="state-dot" cx="15" cy="16" r="4" />
-                <text class="node-name" x="25" y="20">
-                  {trunc(n.label || n.id, n.post_count > 0 ? 11 : 14)}
-                </text>
-                <text class="node-sub" x="11" y="36">{trunc(subtitle(n), 19)}</text>
-                {#if n.post_count > 0}
-                  <g class="posts" transform={`translate(${NW - 8 - pw},8)`}>
-                    <rect width={pw} height="14" rx="7" />
-                    <text x={pw / 2} y="10.5" text-anchor="middle">{posts}</text>
-                  </g>
-                {/if}
+                <title>{edgeTip(m)}</title>
+              </path>
+            {/each}
+            {#each mentionLinks as m (m.key)}
+              {@const hl = isEdgeHl(m)}
+              {@const label = m.count > 99 ? '99+' : String(m.count)}
+              {@const bw = 10 + label.length * 6}
+              <g
+                class="badge"
+                class:hl
+                class:dim={dimming && !hl}
+                transform={`translate(${m.lx.toFixed(1)},${m.ly.toFixed(1)})`}
+              >
+                <title>{edgeTip(m)}</title>
+                <rect x={-bw / 2} y="-7" width={bw} height="14" rx="7" />
+                <text x="0" y="3.5" text-anchor="middle">{label}</text>
               </g>
+            {/each}
+          </g>
+
+          <g class="node-layer" role="tree" aria-label="Clank members by who spawned them">
+            {#each graph.nodes as n, ni (n.id)}
+              {@const p = layout.positions.get(n.id)}
+              {#if p}
+                {@const isSel = selectedId === n.id}
+                {@const vs = vstate(n)}
+                {@const posts = n.post_count > 999 ? '999+' : String(n.post_count)}
+                {@const pw = 12 + posts.length * 6}
+                {@const sibs = siblingsOf(n.id)}
+                {@const kids = layout.children.get(n.id)?.length ?? 0}
+                <g
+                  class="node fam-{n.family} st-{n.state}"
+                  class:selected={isSel}
+                  class:attention={vs === 'attention'}
+                  class:dim={dimming && !neighbors.has(n.id)}
+                  data-node-id={n.id}
+                  transform={`translate(${p.x},${p.y})`}
+                  role="treeitem"
+                  tabindex={rovingId === n.id ? 0 : -1}
+                  aria-label={nodeAria(n)}
+                  aria-describedby={`${uid}-desc-${ni}`}
+                  aria-level={(depthOf.get(n.id) ?? 0) + 1}
+                  aria-setsize={sibs.length}
+                  aria-posinset={sibs.indexOf(n.id) + 1}
+                  aria-selected={isSel}
+                  aria-expanded={kids > 0 ? true : undefined}
+                  onclick={() => toggleNode(n.id)}
+                  onkeydown={(e) => handleNodeKeydown(e, n.id)}
+                  onmouseenter={() => (hoverId = n.id)}
+                  onmouseleave={() => (hoverId = null)}
+                  onfocus={() => {
+                    activeId = n.id;
+                    hoverId = n.id;
+                  }}
+                  onblur={() => (hoverId = null)}
+                >
+                  <title>{n.label || n.id}{n.role ? ` — ${n.role}` : ''} · {SWARM_STATE_LABEL[vs]}</title>
+                  {#if vs === 'attention'}
+                    <rect class="attn-ring" x="-3" y="-3" width={NW + 6} height={NH + 6} rx="12" />
+                  {/if}
+                  <rect class="node-bg" width={NW} height={NH} rx="10" />
+                  <rect class="node-accent" x="0" y="8" width="4" height={NH - 16} rx="2" />
+                  <text class="node-glyph st-{n.state}" x="16" y="22" text-anchor="middle">{SWARM_STATE_GLYPH[n.state]}</text>
+                  <text class="node-name" x="26" y="22">{trunc(n.label || n.id, nameChars(n))}</text>
+                  <text class="node-sub" x="12" y="41">{trunc(subtitle(n), 22)}</text>
+                  {#if n.post_count > 0}
+                    <g class="posts" transform={`translate(${NW - 8 - pw},10)`}>
+                      <rect width={pw} height="14" rx="7" />
+                      <text x={pw / 2} y="10.5" text-anchor="middle">{posts}</text>
+                    </g>
+                  {/if}
+                  {#if vs === 'attention'}
+                    <text class="attn-glyph" x={NW - 12} y={NH - 9} text-anchor="middle">▲</text>
+                  {/if}
+                </g>
+              {/if}
+            {/each}
+          </g>
+        </svg>
+      </div>
+
+      <div class="sr-only">
+        {#each graph.nodes as n, ni (n.id)}
+          <span id={`${uid}-desc-${ni}`}>{nodeDescription(n)}</span>
+        {/each}
+      </div>
+
+      {#if hoveredLink}
+        <p class="edge-tip" aria-hidden="true">{edgeTip(hoveredLink)}</p>
+      {/if}
+    {:else}
+      <table class="list">
+        <caption class="sr-only">Clank members, who spawned them, state and mentions</caption>
+        <thead>
+          <tr>
+            <th scope="col">Member</th>
+            <th scope="col">Spawned by</th>
+            <th scope="col">State</th>
+            <th scope="col" class="num">Posts</th>
+            <th scope="col" class="num">Mentions in / out</th>
+          </tr>
+        </thead>
+        <tbody>
+          {#each orderedIds as id (id)}
+            {@const n = nodeById.get(id)}
+            {#if n}
+              {@const vs = vstate(n)}
+              {@const mIn = mentionLinks.filter((m) => m.to === id).reduce((s, m) => s + m.count, 0)}
+              {@const mOut = mentionLinks.filter((m) => m.from === id).reduce((s, m) => s + m.count, 0)}
+              <tr class:selected={selectedId === id}>
+                <th scope="row">
+                  <button
+                    type="button"
+                    class="row-btn"
+                    style:padding-left={`${(depthOf.get(id) ?? 0) * 10}px`}
+                    aria-pressed={selectedId === id}
+                    onclick={() => toggleNode(id)}
+                  >@{n.label || n.id}</button>
+                </th>
+                <td>{layout.parentOf.get(id) ? `@${layout.parentOf.get(id)}` : '—'}</td>
+                <td class="state-cell">
+                  {@render glyph(vs)}
+                  <span>{SWARM_STATE_LABEL[vs]}</span>
+                </td>
+                <td class="num">{n.post_count}</td>
+                <td class="num">{mIn} / {mOut}</td>
+              </tr>
             {/if}
           {/each}
-        </g>
-      </svg>
-    </div>
+        </tbody>
+      </table>
+    {/if}
 
     {#if graph.nodes.length === 1}
       <p class="hint">No clankers spawned yet — they appear here as the coordinator adds them.</p>
     {/if}
 
+    <ul class="legend" aria-label="Graph legend">
+      <li>
+        <svg width="22" height="8" aria-hidden="true"><line x1="1" y1="4" x2="21" y2="4" class="spawn" /></svg>
+        Spawn
+      </li>
+      <li>
+        <svg width="24" height="10" aria-hidden="true">
+          <path d="M1,8 Q11,0 18,5" class="mention" marker-end={`url(#${uid}-arrow)`} />
+        </svg>
+        Mention (thicker = more, faded = older)
+      </li>
+      {#each ['working', 'waiting', 'stopped', 'killed', 'attention'] as const as v (v)}
+        <li>{@render glyph(v)}{SWARM_STATE_LABEL[v]}</li>
+      {/each}
+      <li><span class="fam-swatch fam-claude" aria-hidden="true"></span>Claude</li>
+      <li><span class="fam-swatch fam-gemini" aria-hidden="true"></span>Gemini</li>
+      <li><span class="fam-swatch fam-grok" aria-hidden="true"></span>Grok</li>
+      <li><span class="fam-swatch fam-other" aria-hidden="true"></span>Other</li>
+    </ul>
+
     {#if selectedNode}
       {@const n = selectedNode}
-      <section class="inspector fam-{n.family}" aria-labelledby={`${uid}-insp-title`}>
+      {@const vs = vstate(n)}
+      {@const reason = swarmStore.attention(n.id)}
+      {@const activeIso = selectedMember ? lastActiveAt(selectedMember) : null}
+      {@const lastPost = selectedMember?.last_post_seq ?? null}
+      <!-- Catches Escape bubbling from the inspector's own buttons so it closes the sheet, not the drawer. -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <section
+        bind:this={inspectorEl}
+        class="inspector fam-{n.family}"
+        aria-labelledby={`${uid}-insp-title`}
+        onkeydown={(e) => {
+          if (e.key !== 'Escape') return;
+          e.preventDefault();
+          e.stopPropagation();
+          closeInspector();
+        }}
+      >
         <header class="insp-head">
-          <span class="dot st-{n.state}" aria-hidden="true"></span>
-          <h4 id={`${uid}-insp-title`}>{n.label || n.id}</h4>
-          <span class="state-pill st-{n.state}">{n.state}</span>
-          <button
-            type="button"
-            class="icon-btn"
-            aria-label="Close inspector"
-            onclick={() => {
-              const id = selectedId;
-              selectedId = null;
-              if (id) focusNode(id);
-            }}
-          >
+          {@render glyph(vs)}
+          <h4 id={`${uid}-insp-title`} title={n.label || n.id}>{n.label || n.id}</h4>
+          <span class="state-pill st-{n.state}">{SWARM_STATE_LABEL[n.state]}</span>
+          {#if reason}
+            <span class="state-pill st-attention">▲ {reason}</span>
+          {/if}
+          <button type="button" class="icon-btn" aria-label="Close inspector" onclick={closeInspector}>
             <X size={13} />
           </button>
         </header>
+
+        {#if selectedMember?.quota_exhausted}
+          <p class="insp-error">Quota exhausted — switch model in Members to continue.</p>
+        {/if}
+        {#if selectedMember?.last_error}
+          <p class="insp-error selectable">{selectedMember.last_error}</p>
+        {/if}
 
         <dl class="insp-grid">
           <dt>Role</dt>
@@ -483,6 +803,28 @@
           <dd><span class="fam-pill">{shortModel(n.model)}</span>{#if selectedMember?.effort}<span class="muted"> · {selectedMember.effort}</span>{/if}</dd>
           <dt>Backend</dt>
           <dd>{n.backend} · {n.family}</dd>
+          {#if selPool}
+            {@const five = selPool.exhausted ? 0 : parseQuotaPct(selPool.five_hour_remaining)}
+            {@const week = selPool.exhausted ? 0 : parseQuotaPct(selPool.weekly_remaining)}
+            <dt>Pool</dt>
+            <dd class="pool">
+              <span class="meters" aria-hidden="true">
+                <span class="meter lvl-{quotaLevel(five)}"><span class="meter-fill" style:width={`${five ?? 100}%`}></span></span>
+                <span class="meter lvl-{quotaLevel(week)}"><span class="meter-fill" style:width={`${week ?? 100}%`}></span></span>
+              </span>
+              <span class="mono">{selPool.pool}</span>
+              <span class="muted">
+                {selPool.exhausted
+                  ? 'exhausted'
+                  : [
+                      selPool.five_hour_remaining && `5h ${selPool.five_hour_remaining}`,
+                      selPool.weekly_remaining && `wk ${selPool.weekly_remaining}`
+                    ]
+                      .filter(Boolean)
+                      .join(' · ') || 'live'}
+              </span>
+            </dd>
+          {/if}
           {#if n.group_name}
             <dt>Group</dt>
             <dd>{n.group_name}</dd>
@@ -493,6 +835,10 @@
           {/if}
           <dt>Posts</dt>
           <dd>{n.post_count}</dd>
+          {#if activeIso}
+            <dt>Last active</dt>
+            <dd><time datetime={activeIso} title={new Date(activeIso).toLocaleString()}>{relativeTime(activeIso, swarmStore.nowMs)}</time></dd>
+          {/if}
           {#if selParent}
             {@const parentId = selParent}
             <dt>Spawned by</dt>
@@ -512,14 +858,25 @@
             <dt>Mentions →</dt>
             <dd class="chips">
               {#each selOut as m (m.key)}
-                <button
-                  type="button"
-                  class="chip"
-                  onclick={() => jumpTo(m.to)}
-                  aria-label={`Mentioned ${m.to} ${m.count} times${m.lastSeq != null ? `, last in #${m.lastSeq}` : ''}`}
-                >
-                  @{m.to} <span class="x">×{m.count}</span>
-                </button>
+                {@const seq = m.lastSeq}
+                <span class="chip-pair">
+                  <button
+                    type="button"
+                    class="chip"
+                    onclick={() => jumpTo(m.to)}
+                    aria-label={`Inspect ${m.to}, mentioned ${m.count} times`}
+                  >
+                    @{m.to} <span class="x">×{m.count}</span>
+                  </button>
+                  {#if seq != null && onOpenBoardSeq}
+                    <button
+                      type="button"
+                      class="chip seq"
+                      onclick={() => onOpenBoardSeq?.(seq)}
+                      aria-label={`Open board post #${seq}, latest mention of ${m.to}`}
+                    >#{seq}</button>
+                  {/if}
+                </span>
               {/each}
             </dd>
           {/if}
@@ -527,53 +884,47 @@
             <dt>Mentioned by</dt>
             <dd class="chips">
               {#each selIn as m (m.key)}
-                <button
-                  type="button"
-                  class="chip"
-                  onclick={() => jumpTo(m.from)}
-                  aria-label={`Mentioned by ${m.from} ${m.count} times${m.lastSeq != null ? `, last in #${m.lastSeq}` : ''}`}
-                >
-                  @{m.from} <span class="x">×{m.count}</span>
-                </button>
+                {@const seq = m.lastSeq}
+                <span class="chip-pair">
+                  <button
+                    type="button"
+                    class="chip"
+                    onclick={() => jumpTo(m.from)}
+                    aria-label={`Inspect ${m.from}, mentioned this member ${m.count} times`}
+                  >
+                    @{m.from} <span class="x">×{m.count}</span>
+                  </button>
+                  {#if seq != null && onOpenBoardSeq}
+                    <button
+                      type="button"
+                      class="chip seq"
+                      onclick={() => onOpenBoardSeq?.(seq)}
+                      aria-label={`Open board post #${seq}, latest mention by ${m.from}`}
+                    >#{seq}</button>
+                  {/if}
+                </span>
               {/each}
             </dd>
           {/if}
         </dl>
 
-        {#if selectedMember?.last_error}
-          <p class="insp-error selectable">{selectedMember.last_error}</p>
-        {/if}
-
-        {#if selectedMember && onSelectMember}
-          {@const memberName = selectedMember.name}
-          <button type="button" class="view-btn" onclick={() => onSelectMember?.(memberName)}>
-            <Users size={12} />
-            <span>View in Members</span>
-          </button>
-        {/if}
+        <div class="insp-actions">
+          {#if lastPost != null && onOpenBoardSeq}
+            <button type="button" class="view-btn" onclick={() => onOpenBoardSeq?.(lastPost)}>
+              <MessagesSquare size={12} aria-hidden="true" />
+              <span>Open #{lastPost}</span>
+            </button>
+          {/if}
+          {#if selectedMember && onSelectMember}
+            {@const memberName = selectedMember.name}
+            <button type="button" class="view-btn secondary" onclick={() => onSelectMember?.(memberName)}>
+              <Users size={12} aria-hidden="true" />
+              <span>View in Members</span>
+            </button>
+          {/if}
+        </div>
       </section>
     {/if}
-
-    <ul class="legend" aria-label="Graph legend">
-      <li>
-        <svg width="22" height="8" aria-hidden="true"><line x1="1" y1="4" x2="21" y2="4" class="spawn" /></svg>
-        Spawn
-      </li>
-      <li>
-        <svg width="24" height="10" aria-hidden="true">
-          <path d="M1,8 Q11,0 18,5" class="mention" marker-end={`url(#${uid}-arrow)`} />
-        </svg>
-        Mention
-      </li>
-      <li><span class="dot st-working" aria-hidden="true"></span>Working</li>
-      <li><span class="dot st-waiting" aria-hidden="true"></span>Waiting</li>
-      <li><span class="dot st-stopped" aria-hidden="true"></span>Stopped</li>
-      <li><span class="dot st-killed" aria-hidden="true"></span>Killed</li>
-      <li><span class="fam-swatch fam-claude" aria-hidden="true"></span>Claude</li>
-      <li><span class="fam-swatch fam-gemini" aria-hidden="true"></span>Gemini</li>
-      <li><span class="fam-swatch fam-grok" aria-hidden="true"></span>Grok</li>
-      <li><span class="fam-swatch fam-other" aria-hidden="true"></span>Other</li>
-    </ul>
   {/if}
 </div>
 
@@ -582,10 +933,6 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    --st-working: #3fb950;
-    --st-waiting: #d4a72c;
-    --st-stopped: var(--text-muted);
-    --st-killed: var(--danger);
     --fam-claude: #d97757;
     --fam-gemini: #4c8df6;
     --fam-grok: #a78bfa;
@@ -613,10 +960,84 @@
     text-align: center;
   }
 
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    justify-content: flex-end;
+  }
+
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+    overflow: hidden;
+  }
+
+  .seg-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 9px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .seg-btn + .seg-btn {
+    border-left: 1px solid var(--border-subtle);
+  }
+
+  .seg-btn.icon {
+    padding: 0 7px;
+  }
+
+  .seg-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .seg-btn[aria-pressed='true'] {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .seg-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .seg-btn:focus-visible,
+  .chip:focus-visible,
+  .view-btn:focus-visible,
+  .icon-btn:focus-visible,
+  .row-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .zoom-val {
+    min-width: 36px;
+    font-size: 11px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+  }
+
+  .edge-tip {
+    margin: -4px 0 0;
+    font-size: 11px;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+  }
+
   .canvas {
     width: 100%;
-    overflow-x: auto;
-    overflow-y: hidden;
+    overflow: auto;
     border-radius: 10px;
     border: 1px solid var(--border-subtle);
     background:
@@ -653,17 +1074,16 @@
     fill: none;
     stroke: var(--accent-color);
     stroke-width: 1.4;
-    opacity: 0.45;
+    stroke-linecap: round;
     transition: opacity 140ms ease, stroke-width 140ms ease;
   }
 
-  .mention.hl {
-    opacity: 1;
-    stroke-width: 2;
-  }
-
-  .mention.dim {
-    opacity: 0.12;
+  .mention-hit {
+    fill: none;
+    stroke: transparent;
+    stroke-width: 10;
+    pointer-events: stroke;
+    cursor: help;
   }
 
   .arrow {
@@ -684,7 +1104,7 @@
   .badge text {
     font-size: 9.5px;
     font-weight: 600;
-    fill: var(--accent-color);
+    fill: var(--accent-text);
     font-variant-numeric: tabular-nums;
   }
 
@@ -730,12 +1150,41 @@
   }
 
   .node:focus-visible .node-bg {
-    stroke: var(--accent-color);
+    stroke: var(--focus-ring);
     stroke-width: 2.5;
   }
 
   .node.st-killed .node-bg {
     stroke-dasharray: 4 3;
+  }
+
+  .attn-ring {
+    fill: none;
+    stroke: var(--swarm-st-attention);
+    stroke-width: 2;
+  }
+
+  .attn-glyph {
+    font-size: 10px;
+    fill: var(--swarm-st-attention);
+  }
+
+  .node-glyph {
+    font-size: 11px;
+    fill: var(--swarm-st-stopped);
+  }
+
+  .node-glyph.st-working {
+    fill: var(--swarm-st-working);
+    animation: st-pulse 1.6s ease-in-out infinite;
+  }
+
+  .node-glyph.st-waiting {
+    fill: var(--swarm-st-waiting);
+  }
+
+  .node-glyph.st-killed {
+    fill: var(--swarm-st-killed);
   }
 
   .node.st-killed .node-name,
@@ -747,40 +1196,9 @@
     fill: var(--fam);
   }
 
-  .state-dot {
-    fill: var(--text-muted);
-    stroke: var(--bg-surface);
-    stroke-width: 1.5;
-  }
-
-  .st-working .state-dot {
-    fill: var(--st-working);
-  }
-  .st-waiting .state-dot {
-    fill: var(--st-waiting);
-  }
-  .st-stopped .state-dot {
-    fill: var(--st-stopped);
-  }
-  .st-killed .state-dot {
-    fill: var(--st-killed);
-  }
-
-  .pulse {
-    fill: var(--st-working);
-    transform-box: fill-box;
-    transform-origin: center;
-    animation: node-pulse 1.6s ease-out infinite;
-  }
-
-  @keyframes node-pulse {
-    0% {
-      transform: scale(1);
-      opacity: 0.55;
-    }
-    100% {
-      transform: scale(2.8);
-      opacity: 0;
+  @keyframes st-pulse {
+    50% {
+      opacity: 0.4;
     }
   }
 
@@ -807,12 +1225,19 @@
   }
 
   /* ---- Inspector ---- */
+  /* Sticky bottom sheet: stays in view over tall graphs instead of rendering off-screen. */
   .inspector {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    max-height: 55vh;
+    overflow-y: auto;
     padding: 10px 12px 12px;
     border-radius: 10px;
     background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
+    border: 1px solid var(--border-medium);
     border-left: 3px solid var(--fam);
+    box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.22);
     display: flex;
     flex-direction: column;
     gap: 9px;
@@ -847,18 +1272,24 @@
   }
 
   .state-pill.st-working {
-    background: rgba(63, 185, 80, 0.14);
-    color: var(--st-working);
+    background: var(--success-soft);
+    color: var(--swarm-st-working);
   }
 
   .state-pill.st-waiting {
-    background: rgba(212, 167, 44, 0.14);
-    color: var(--st-waiting);
+    background: var(--warning-soft);
+    color: var(--swarm-st-waiting);
   }
 
   .state-pill.st-killed {
-    background: rgba(229, 72, 77, 0.12);
-    color: var(--st-killed);
+    background: var(--danger-soft);
+    color: var(--swarm-st-killed);
+  }
+
+  .state-pill.st-attention {
+    background: var(--danger-soft);
+    color: var(--swarm-st-attention);
+    text-transform: none;
   }
 
   .icon-btn {
@@ -924,7 +1355,17 @@
   .chip:hover {
     border-color: var(--accent-border);
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
+  }
+
+  .chip-pair {
+    display: inline-flex;
+    gap: 2px;
+  }
+
+  .chip.seq {
+    font-family: var(--font-mono);
+    font-size: 10px;
   }
 
   .chip .x {
@@ -973,7 +1414,7 @@
     border-radius: 7px;
     border: 1px solid var(--accent-border);
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
     font-size: 11.5px;
     font-weight: 500;
     cursor: pointer;
@@ -981,6 +1422,121 @@
 
   .view-btn:hover {
     filter: brightness(1.1);
+  }
+
+  .view-btn.secondary {
+    border-color: var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+  }
+
+  .insp-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .pool {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .meters {
+    display: inline-flex;
+    flex-direction: column;
+    gap: 2px;
+    width: 30px;
+  }
+
+  .meter {
+    display: block;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--bg-surface-active);
+    overflow: hidden;
+  }
+
+  .meter-fill {
+    display: block;
+    height: 100%;
+    background: var(--text-muted);
+  }
+
+  .meter.lvl-ok .meter-fill {
+    background: var(--success);
+  }
+
+  .meter.lvl-low .meter-fill {
+    background: var(--warning);
+  }
+
+  .meter.lvl-critical .meter-fill {
+    background: var(--danger);
+  }
+
+  .meter.lvl-unknown .meter-fill {
+    opacity: 0.35;
+  }
+
+  /* ---- List view ---- */
+  .list {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+
+  .list th,
+  .list td {
+    padding: 5px 6px;
+    text-align: left;
+    border-bottom: 1px solid var(--border-subtle);
+    white-space: nowrap;
+  }
+
+  .list thead th {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .list tbody th {
+    font-weight: 500;
+  }
+
+  .list .num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .list tr.selected {
+    background: var(--accent-soft);
+  }
+
+  .row-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-strong);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 0;
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .row-btn:hover {
+    color: var(--accent-text);
+  }
+
+  .state-cell {
+    display: flex;
+    align-items: center;
+    gap: 4px;
   }
 
   /* ---- Legend & dots ---- */
@@ -1005,25 +1561,31 @@
     overflow: visible;
   }
 
-  .dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
+  .st-glyph {
+    display: inline-block;
+    width: 1em;
     flex-shrink: 0;
-    background: var(--text-muted);
+    text-align: center;
+    font-size: 10px;
+    line-height: 1;
+    color: var(--swarm-st-stopped);
   }
 
-  .dot.st-working {
-    background: var(--st-working);
+  .st-glyph.st-working {
+    color: var(--swarm-st-working);
+    animation: st-pulse 1.6s ease-in-out infinite;
   }
-  .dot.st-waiting {
-    background: var(--st-waiting);
+
+  .st-glyph.st-waiting {
+    color: var(--swarm-st-waiting);
   }
-  .dot.st-stopped {
-    background: var(--st-stopped);
+
+  .st-glyph.st-killed {
+    color: var(--swarm-st-killed);
   }
-  .dot.st-killed {
-    background: var(--st-killed);
+
+  .st-glyph.st-attention {
+    color: var(--swarm-st-attention);
   }
 
   .fam-swatch {
@@ -1034,9 +1596,9 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .pulse {
+    .node-glyph.st-working,
+    .st-glyph.st-working {
       animation: none;
-      opacity: 0;
     }
     .spawn,
     .mention,
@@ -1044,17 +1606,5 @@
     .node-bg {
       transition: none;
     }
-  }
-
-  .sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-    border: 0;
   }
 </style>

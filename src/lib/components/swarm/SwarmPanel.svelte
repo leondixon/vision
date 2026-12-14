@@ -12,7 +12,8 @@
     Sparkles,
     Terminal
   } from 'lucide-svelte';
-  import { swarmStore, type SwarmAlert } from '../../stores/swarm.svelte';
+  import { onMount, tick } from 'svelte';
+  import { swarmStore, SWARM_STATE_GLYPH, type SwarmAlert } from '../../stores/swarm.svelte';
   import type { SwarmSubTab } from '../../swarmTypes';
   import SwarmOverviewTab from './SwarmOverviewTab.svelte';
   import SwarmBoardTab from './SwarmBoardTab.svelte';
@@ -32,6 +33,12 @@
   let stopping = $state(false);
   let refreshing = $state(false);
   let stopCancelBtn = $state<HTMLButtonElement | null>(null);
+  let stopBtn = $state<HTMLButtonElement | null>(null);
+  let statusBadgeEl = $state<HTMLSpanElement | null>(null);
+  // Non-reactive: newest alert already announced, so each stall/quota alert is read once.
+  let lastAnnouncedAlertAt = Date.now();
+
+  onMount(() => swarmStore.useClock());
   // Non-reactive: last swarm id seen, to reset per-swarm UI state on any selection change.
   let lastSwarmId: string | null = null;
 
@@ -46,6 +53,18 @@
   const status = $derived(String(overview?.status ?? meta?.status ?? ''));
   const isLive = $derived(status === 'live');
   const activeCount = $derived(overview?.active_member_count ?? meta?.active_members ?? 0);
+  const counts = $derived(swarmStore.memberCounts);
+  const healthTotal = $derived(counts.working + counts.waiting + counts.attention + counts.stopped);
+  const healthSegments = $derived(
+    (['attention', 'working', 'waiting', 'stopped'] as const)
+      .map((k) => ({ k, n: counts[k] }))
+      .filter((s) => s.n > 0)
+  );
+  const healthSummary = $derived(
+    `${counts.working} working, ${counts.waiting} waiting, ${counts.attention} need attention${
+      counts.stopped ? `, ${counts.stopped} stopped` : ''
+    }`
+  );
   const boardCount = $derived(overview?.board_count ?? snapshot?.board.length ?? 0);
   const tasksDone = $derived(overview?.tasks_done ?? 0);
   const tasksTotal = $derived(overview?.tasks_total ?? 0);
@@ -62,6 +81,14 @@
       highlightedMember = null;
     }
     if (!isLive) confirmingStop = false;
+  });
+
+  // Alerts render without a live region (SWARM-06); announce each new one once instead.
+  $effect(() => {
+    const newest = swarmStore.chatAlerts.at(-1);
+    if (!newest || newest.at <= lastAnnouncedAlertAt) return;
+    lastAnnouncedAlertAt = newest.at;
+    swarmStore.announce(alertText(newest));
   });
 
   function statusLabel(s: string): string {
@@ -99,19 +126,36 @@
 
   async function confirmStop() {
     stopping = true;
+    let ok = false;
     try {
-      await swarmStore.stopActiveSwarm();
+      ok = await swarmStore.stopActiveSwarm();
     } finally {
       stopping = false;
       confirmingStop = false;
     }
+    // The confirm group unmounts; land focus somewhere stable instead of <body>.
+    await tick();
+    if (ok) {
+      statusBadgeEl?.focus();
+      swarmStore.announce('Clank stopped');
+    } else {
+      (stopBtn ?? statusBadgeEl)?.focus();
+    }
+  }
+
+  async function cancelStop() {
+    confirmingStop = false;
+    await tick();
+    stopBtn?.focus();
   }
 
   function handleStopKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      confirmingStop = false;
+      // Mid-request the confirm group must stay put so focus lands correctly when it resolves.
+      if (stopping) return;
+      void cancelStop();
     }
   }
 
@@ -133,15 +177,29 @@
 
   function goToMember(name: string) {
     highlightedMember = name;
-    selectSubTab('members');
+    swarmStore.openMembers('all');
   }
 
-  function goToBoard() {
-    selectSubTab('board');
+  /** `seq` jumps to a post; a member name filters the Board to that author. */
+  function goToBoard(target?: number | string) {
+    if (typeof target === 'number') swarmStore.focusBoard({ seq: target });
+    else if (typeof target === 'string' && target) swarmStore.focusBoard({ author: target });
+    else selectSubTab('board');
+  }
+
+  function showAttention() {
+    highlightedMember = null;
+    swarmStore.openMembers('attention');
+  }
+
+  function showAllMembers() {
+    highlightedMember = null;
+    swarmStore.openMembers('all');
   }
 </script>
 
 <div class="swarm-panel">
+  <div class="sr-only" role="status" aria-live="polite">{swarmStore.announcement}</div>
   {#if swarmStore.chatSwarms.length === 0}
     <div class="swarm-scroll">
       {#if swarmStore.listError}
@@ -223,6 +281,7 @@
 
         {#if isLive && !confirmingStop}
           <button
+            bind:this={stopBtn}
             type="button"
             class="btn stop"
             onclick={() => (confirmingStop = true)}
@@ -253,7 +312,7 @@
               bind:this={stopCancelBtn}
               type="button"
               class="btn secondary"
-              onclick={() => (confirmingStop = false)}
+              onclick={() => void cancelStop()}
               onkeydown={handleStopKeydown}
               disabled={stopping}
             >
@@ -265,7 +324,12 @@
 
       {#if meta}
         <div class="status-row">
-          <span class="status-badge st-{status || 'unknown'}">
+          <span
+            bind:this={statusBadgeEl}
+            class="status-badge st-{status || 'unknown'}"
+            tabindex="-1"
+            aria-label={`Clank status: ${statusLabel(status)}`}
+          >
             {#if isLive}<span class="live-dot" aria-hidden="true"></span>{/if}
             {statusLabel(status)}
           </span>
@@ -277,14 +341,56 @@
               {tasksDone}/{tasksTotal} tasks
             </span>
           {/if}
-          <span class="progress-pill">{activeCount} active</span>
           <span class="seq-pill" title="Board head sequence">#{meta.head_seq}</span>
         </div>
+
+        {#if snapshot && healthTotal > 0}
+          <div class="health" role="group" aria-label="Team health">
+            <div class="health-bar" role="img" aria-label={healthSummary}>
+              {#each healthSegments as seg (seg.k)}
+                <span class="health-seg st-{seg.k}" style:flex-grow={seg.n}></span>
+              {/each}
+            </div>
+            <div class="health-chips">
+              <button
+                type="button"
+                class="health-chip st-working"
+                onclick={showAllMembers}
+                aria-label={`${counts.working} working. Show members`}
+              >
+                <span class="st-glyph st-working" aria-hidden="true">{SWARM_STATE_GLYPH.working}</span>
+                {counts.working} working
+              </button>
+              <span class="sep" aria-hidden="true">·</span>
+              <button
+                type="button"
+                class="health-chip st-waiting"
+                onclick={showAllMembers}
+                aria-label={`${counts.waiting} waiting. Show members`}
+              >
+                <span class="st-glyph st-waiting" aria-hidden="true">{SWARM_STATE_GLYPH.waiting}</span>
+                {counts.waiting} waiting
+              </button>
+              <span class="sep" aria-hidden="true">·</span>
+              <button
+                type="button"
+                class="health-chip st-attention"
+                class:hot={counts.attention > 0}
+                onclick={showAttention}
+                aria-label={`${counts.attention} need attention. Show them in Members`}
+              >
+                <span class="st-glyph st-attention" aria-hidden="true">{SWARM_STATE_GLYPH.attention}</span>
+                {counts.attention} attention
+                <span aria-hidden="true">›</span>
+              </button>
+            </div>
+          </div>
+        {/if}
       {/if}
     </div>
 
     {#if recentAlerts.length > 0 || swarmStore.actionError || swarmStore.snapshotError}
-      <div class="alerts" role="region" aria-label="Clank alerts" aria-live="polite">
+      <div class="alerts" role="region" aria-label="Clank alerts">
         {#if swarmStore.snapshotError}
           <div class="alert danger" role="alert">
             <AlertCircle size={13} />
@@ -339,7 +445,7 @@
           role="tab"
           id={`swarm-tab-${tab.id}`}
           aria-selected={selected}
-          aria-controls={`swarm-panel-${tab.id}`}
+          aria-controls={selected ? `swarm-panel-${tab.id}` : undefined}
           tabindex={selected ? 0 : -1}
           class="sub-tab"
           class:active={selected}
@@ -381,13 +487,17 @@
           <p class="panel-empty">No data for this clank yet.</p>
         {/if}
       {:else if activeTab === 'overview'}
-        <SwarmOverviewTab onSelectMember={goToMember} onSelectBoardSeq={goToBoard} />
+        <SwarmOverviewTab
+          onSelectMember={goToMember}
+          onSelectBoardSeq={goToBoard}
+          onShowAttention={showAttention}
+        />
       {:else if activeTab === 'board'}
         <SwarmBoardTab onSelectMember={goToMember} />
       {:else if activeTab === 'members'}
         <SwarmMembersTab {highlightedMember} onJumpToBoard={goToBoard} />
       {:else}
-        <SwarmGraphTab onSelectMember={goToMember} />
+        <SwarmGraphTab onSelectMember={goToMember} onOpenBoardSeq={goToBoard} />
       {/if}
     </div>
   {/if}
@@ -553,11 +663,128 @@
 
   .status-badge.st-done {
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   :global(:root[data-theme='light']) .status-badge.st-live {
     color: #1a7f37;
+  }
+
+  .status-badge:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+
+  .status-badge:focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  .health {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .health-bar {
+    display: flex;
+    gap: 2px;
+    height: 6px;
+    border-radius: 999px;
+    overflow: hidden;
+    background: var(--bg-surface-active);
+  }
+
+  .health-seg {
+    flex-basis: 0;
+    min-width: 6px;
+    background: var(--swarm-st-stopped);
+    transition: flex-grow 300ms ease;
+  }
+
+  .health-seg.st-working {
+    background: var(--swarm-st-working);
+  }
+
+  .health-seg.st-waiting {
+    background: var(--swarm-st-waiting);
+  }
+
+  .health-seg.st-attention {
+    background: var(--swarm-st-attention);
+  }
+
+  .health-chips {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 2px 4px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .health-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 20px;
+    padding: 0 6px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+  }
+
+  .health-chip:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .health-chip:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .health-chip.st-attention.hot {
+    color: var(--swarm-st-attention);
+    border-color: var(--danger-border);
+    background: var(--danger-soft);
+    font-weight: 600;
+  }
+
+  .sep {
+    color: var(--text-muted);
+  }
+
+  .st-glyph {
+    display: inline-block;
+    width: 1em;
+    text-align: center;
+    font-size: 10px;
+    line-height: 1;
+    color: var(--swarm-st-stopped);
+  }
+
+  .st-glyph.st-working {
+    color: var(--swarm-st-working);
+    animation: st-pulse 1.6s ease-in-out infinite;
+  }
+
+  .st-glyph.st-waiting {
+    color: var(--swarm-st-waiting);
+  }
+
+  .st-glyph.st-attention {
+    color: var(--swarm-st-attention);
+  }
+
+  @keyframes st-pulse {
+    50% {
+      opacity: 0.4;
+    }
   }
 
   .live-dot {
@@ -657,7 +884,7 @@
   .alert-action {
     border: none;
     background: transparent;
-    color: var(--accent-color);
+    color: var(--accent-text);
     font-size: 11.5px;
     font-weight: 600;
     cursor: pointer;
@@ -729,7 +956,7 @@
   }
 
   .sub-tab:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: -2px;
     border-radius: 6px;
   }
@@ -748,7 +975,7 @@
 
   .sub-tab.active .count {
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .swarm-scroll {
@@ -827,7 +1054,7 @@
     align-items: center;
     justify-content: center;
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .empty-state h3 {
@@ -871,7 +1098,7 @@
     padding: 1px 5px;
     border-radius: 4px;
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .empty-points {
@@ -898,6 +1125,8 @@
   @media (prefers-reduced-motion: reduce) {
     .live-dot,
     .mini-fill,
+    .health-seg,
+    .st-glyph.st-working,
     .swarm-panel :global(.swarm-spin) {
       animation: none;
       transition: none;
@@ -908,17 +1137,5 @@
     to {
       transform: rotate(360deg);
     }
-  }
-
-  .sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-    border: 0;
   }
 </style>

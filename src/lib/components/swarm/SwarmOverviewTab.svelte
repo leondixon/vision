@@ -9,15 +9,30 @@
     Target
   } from 'lucide-svelte';
   import { onDestroy } from 'svelte';
-  import { swarmStore } from '../../stores/swarm.svelte';
-  import { resolveAttachmentUrl } from '../../api';
-  import type { SwarmMemberState, SwarmScreenshotRef, SwarmTaskProgress } from '../../swarmTypes';
+  import {
+    swarmStore,
+    swarmShotSrc,
+    relativeTime,
+    lastActiveAt,
+    SWARM_STATE_GLYPH,
+    SWARM_STATE_LABEL
+  } from '../../stores/swarm.svelte';
+  import { store } from '../../stores/app.svelte';
+  import type {
+    SwarmMemberState,
+    SwarmScreenshotRef,
+    SwarmTaskProgress,
+    SwarmVisualState
+  } from '../../swarmTypes';
 
   interface Props {
     onSelectMember?: (name: string) => void;
     onSelectBoardSeq?: (seq: number) => void;
+    onShowAttention?: () => void;
   }
-  let { onSelectMember, onSelectBoardSeq }: Props = $props();
+  let { onSelectMember, onSelectBoardSeq, onShowAttention }: Props = $props();
+
+  const counts = $derived(swarmStore.memberCounts);
 
   const overview = $derived(swarmStore.snapshot?.overview ?? null);
   const pct = $derived(
@@ -59,9 +74,12 @@
     return t.state ?? memberStates[t.member] ?? null;
   }
 
-  function stateLabel(s: string | null | undefined): string {
-    if (!s) return 'unknown';
-    return s;
+  function visual(name: string, st: SwarmMemberState | null): SwarmVisualState | null {
+    return st ? swarmStore.visualState({ name, state: st }) : null;
+  }
+
+  function stateLabel(v: SwarmVisualState | null): string {
+    return v ? SWARM_STATE_LABEL[v].toLowerCase() : 'unknown';
   }
 
   function shortModel(model: string): string {
@@ -76,16 +94,6 @@
   // Index is part of the key: one post may repeat the same screenshot path (or an empty one).
   function shotKey(s: SwarmScreenshotRef, i: number): string {
     return `${s.seq}:${s.path}:${i}`;
-  }
-
-  function shotSrc(path: string): string | null {
-    const p = path.trim();
-    if (!p) return null;
-    if (/^(https?:|data:image\/|blob:)/i.test(p)) return p;
-    if (p.startsWith('/api/')) return resolveAttachmentUrl(p);
-    if (p.startsWith('file://')) return p;
-    if (p.startsWith('/')) return `file://${encodeURI(p)}`;
-    return null;
   }
 
   function baseName(path: string): string {
@@ -103,7 +111,7 @@
         if (copiedKey === key) copiedKey = null;
       }, 1500);
     } catch {
-      // clipboard unavailable — ignore
+      store.showToast("Couldn't copy screenshot path", { variant: 'error' });
     }
   }
 </script>
@@ -143,10 +151,33 @@
       {/if}
 
       <dl class="goal-meta">
-        <div><dt>Active</dt><dd>{overview.active_member_count}</dd></div>
-        <div><dt>Team</dt><dd>{overview.team.length}</dd></div>
-        <div><dt>Posts</dt><dd>{overview.board_count}</dd></div>
-        <div><dt>Shots</dt><dd>{overview.screenshots.length}</dd></div>
+        <div>
+          <dt><span class="st-glyph st-working" aria-hidden="true">{SWARM_STATE_GLYPH.working}</span>Working</dt>
+          <dd>{counts.working}</dd>
+        </div>
+        <div>
+          <dt><span class="st-glyph st-waiting" aria-hidden="true">{SWARM_STATE_GLYPH.waiting}</span>Waiting</dt>
+          <dd>{counts.waiting}</dd>
+        </div>
+        <div class:hot={counts.attention > 0}>
+          <dt><span class="st-glyph st-attention" aria-hidden="true">{SWARM_STATE_GLYPH.attention}</span>Attention</dt>
+          <dd>
+            {#if counts.attention > 0 && onShowAttention}
+              <button
+                type="button"
+                class="kpi-btn"
+                onclick={() => onShowAttention?.()}
+                aria-label={`${counts.attention} members need attention. Show them in Members`}
+              >{counts.attention} ›</button>
+            {:else}
+              {counts.attention}
+            {/if}
+          </dd>
+        </div>
+        <div>
+          <dt>Tasks</dt>
+          <dd>{overview.tasks_done}/{overview.tasks_total}</dd>
+        </div>
       </dl>
     </section>
 
@@ -187,6 +218,7 @@
                 <ul class="tasks" id={`thread-tasks-${thread.id}`} role="list">
                   {#each thread.tasks as task, i (`${task.member}:${i}`)}
                     {@const st = taskState(task)}
+                    {@const vs = visual(task.member, st)}
                     <li class="task" class:done={task.done}>
                       <span class="task-icon" aria-hidden="true">
                         {#if task.done}
@@ -204,10 +236,10 @@
                           type="button"
                           class="member-chip"
                           onclick={() => onSelectMember?.(task.member)}
-                          aria-label={`View member ${task.member} (${stateLabel(st)})`}
-                          title={`${task.member} · ${stateLabel(st)}`}
+                          aria-label={`View member ${task.member} (${stateLabel(vs)})`}
+                          title={`${task.member} · ${stateLabel(vs)}`}
                         >
-                          <span class="dot st-{st ?? 'unknown'}" aria-hidden="true"></span>
+                          <span class="st-glyph st-{vs ?? 'unknown'}" aria-hidden="true">{vs ? SWARM_STATE_GLYPH[vs] : '·'}</span>
                           @{task.member}
                         </button>
                         {#if task.done && task.last_done_seq != null}
@@ -239,14 +271,20 @@
         </h4>
         <ul class="team" role="list">
           {#each overview.team as m (m.name)}
+            {@const vs = swarmStore.visualState(m)}
+            {@const reason = swarmStore.attention(m.name)}
+            {@const member = swarmStore.memberByName(m.name)}
+            {@const activeIso = member ? lastActiveAt(member) : (m.activity?.updated_at ?? null)}
+            {@const ago = relativeTime(activeIso, swarmStore.nowMs)}
             <li>
               <button
                 type="button"
                 class="team-row"
+                class:attention={vs === 'attention'}
                 onclick={() => onSelectMember?.(m.name)}
-                aria-label={`${m.name}, ${m.role || 'member'}, ${shortModel(m.model)}, ${m.state}. View in Members`}
+                aria-label={`${m.name}, ${m.role || 'member'}, ${shortModel(m.model)}, ${m.state}${reason ? `, needs attention: ${reason}` : ''}${ago ? `, last active ${ago}` : ''}. View in Members`}
               >
-                <span class="dot lg st-{m.state}" aria-hidden="true"></span>
+                <span class="st-glyph lg st-{vs}" aria-hidden="true">{SWARM_STATE_GLYPH[vs]}</span>
                 <span class="team-main">
                   <span class="team-line">
                     <span class="team-name">{m.name}</span>
@@ -255,6 +293,9 @@
                       {shortModel(m.model)}
                     </span>
                   </span>
+                  {#if reason}
+                    <span class="team-activity warn">▲ {reason}{member?.last_error ? ` — ${member.last_error}` : ''}</span>
+                  {/if}
                   {#if m.activity && m.state === 'working'}
                     {@const text = activityText(m.activity.kind, m.activity.detail)}
                     <span class="team-activity live" title={text}>{text}</span>
@@ -262,6 +303,9 @@
                     <span class="team-activity" title={m.summary}>{m.summary}</span>
                   {:else}
                     <span class="team-activity">{m.state}</span>
+                  {/if}
+                  {#if ago && activeIso}
+                    <span class="team-when">last active <time datetime={activeIso} title={new Date(activeIso).toLocaleString()}>{ago}</time></span>
                   {/if}
                 </span>
               </button>
@@ -279,7 +323,7 @@
         <ul class="shots" role="list">
           {#each overview.screenshots as shot, i (shotKey(shot, i))}
             {@const key = shotKey(shot, i)}
-            {@const src = shotSrc(shot.path)}
+            {@const src = swarmShotSrc(shot.path)}
             <li class="shot">
               <button
                 type="button"
@@ -331,10 +375,6 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
-    --st-working: #3fb950;
-    --st-waiting: #d4a72c;
-    --st-stopped: var(--text-muted);
-    --st-killed: var(--danger);
     --fam-claude: #d97757;
     --fam-gemini: #4c8df6;
     --fam-grok: #a78bfa;
@@ -363,7 +403,7 @@
     height: 26px;
     border-radius: 7px;
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -426,7 +466,7 @@
   }
 
   .bar-fill.complete {
-    background: var(--st-working);
+    background: var(--swarm-st-working);
   }
 
   @keyframes bar-sheen {
@@ -473,7 +513,39 @@
     gap: 1px;
   }
 
+  .goal-meta div.hot {
+    background: var(--danger-soft);
+    box-shadow: inset 0 0 0 1px var(--danger-border);
+  }
+
+  .goal-meta div.hot dd,
+  .goal-meta div.hot .kpi-btn {
+    color: var(--swarm-st-attention);
+  }
+
+  .kpi-btn {
+    padding: 0;
+    border: none;
+    background: transparent;
+    font: inherit;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .kpi-btn:hover {
+    text-decoration: underline;
+  }
+
+  .kpi-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+    border-radius: 3px;
+  }
+
   .goal-meta dt {
+    display: flex;
+    align-items: center;
+    gap: 3px;
     font-size: 10px;
     font-weight: 500;
     color: var(--text-muted);
@@ -562,7 +634,7 @@
   }
 
   .thread-head:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: -2px;
     border-radius: 9px;
   }
@@ -584,12 +656,12 @@
 
   .thread-pill.st-done {
     background: rgba(63, 185, 80, 0.14);
-    color: var(--st-working);
+    color: var(--swarm-st-working);
   }
 
   .thread-pill.st-in_progress {
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .pill-dot {
@@ -662,11 +734,11 @@
   }
 
   .task-icon :global(.ic-done) {
-    color: var(--st-working);
+    color: var(--swarm-st-working);
   }
 
   .task-icon :global(.ic-working) {
-    color: var(--accent-color);
+    color: var(--accent-text);
     animation: ov-spin 1s linear infinite;
   }
 
@@ -735,49 +807,49 @@
   .copy-btn:hover {
     border-color: var(--accent-border);
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
-  /* ---- State dots ---- */
-  .dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
+  /* ---- State glyphs (shape + shared token colour, never colour alone) ---- */
+  .st-glyph {
+    display: inline-block;
+    width: 1em;
     flex-shrink: 0;
-    background: var(--text-muted);
+    text-align: center;
+    font-size: 9px;
+    line-height: 1;
+    color: var(--text-muted);
   }
 
-  .dot.lg {
-    width: 8px;
-    height: 8px;
-    margin-top: 5px;
+  .st-glyph.lg {
+    font-size: 11px;
+    margin-top: 3px;
   }
 
-  .dot.st-working {
-    background: var(--st-working);
-    box-shadow: 0 0 0 0 rgba(63, 185, 80, 0.5);
-    animation: dot-ring 1.6s ease-out infinite;
+  .st-glyph.st-working {
+    color: var(--swarm-st-working);
+    animation: st-pulse 1.6s ease-in-out infinite;
   }
 
-  .dot.st-waiting {
-    background: var(--st-waiting);
+  .st-glyph.st-waiting {
+    color: var(--swarm-st-waiting);
   }
 
-  .dot.st-stopped {
-    background: var(--st-stopped);
+  .st-glyph.st-stopped {
+    color: var(--swarm-st-stopped);
   }
 
-  .dot.st-killed {
-    background: var(--st-killed);
+  .st-glyph.st-killed {
+    color: var(--swarm-st-killed);
   }
 
-  @keyframes dot-ring {
-    0% {
-      box-shadow: 0 0 0 0 rgba(63, 185, 80, 0.55);
-    }
-    80%,
-    100% {
-      box-shadow: 0 0 0 5px rgba(63, 185, 80, 0);
+  .st-glyph.st-attention {
+    color: var(--swarm-st-attention);
+  }
+
+  @keyframes st-pulse {
+    50% {
+      opacity: 0.4;
     }
   }
 
@@ -813,7 +885,7 @@
   }
 
   .team-row:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: -2px;
   }
 
@@ -892,6 +964,20 @@
     color: var(--text-secondary);
   }
 
+  .team-activity.warn {
+    color: var(--swarm-st-attention);
+    font-weight: 500;
+  }
+
+  .team-row.attention {
+    box-shadow: inset 2px 0 0 var(--swarm-st-attention);
+  }
+
+  .team-when {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
   /* ---- Screenshots ---- */
   .shots {
     display: grid;
@@ -922,7 +1008,7 @@
   }
 
   .shot-media:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: -2px;
   }
 
@@ -1013,24 +1099,12 @@
     .bar-fill,
     .bar-fill:not(.complete)::after,
     .pill-dot,
-    .dot.st-working,
+    .st-glyph.st-working,
     .task-icon :global(.ic-working),
     .shot-media img,
     .chev {
       animation: none;
       transition: none;
     }
-  }
-
-  .sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-    border: 0;
   }
 </style>

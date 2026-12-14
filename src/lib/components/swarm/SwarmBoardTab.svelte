@@ -1,54 +1,104 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte';
-  import { swarmStore } from '../../stores/swarm.svelte';
-  import type { SwarmBoardMessage, SwarmChannel } from '../../swarmTypes';
+  import {
+    swarmStore,
+    swarmShotSrc,
+    SWARM_STATE_GLYPH,
+    SWARM_STATE_LABEL
+  } from '../../stores/swarm.svelte';
+  import { store } from '../../stores/app.svelte';
+  import { handleMarkdownClickEvent, renderMarkdown } from '../../markdown';
+  import type {
+    SwarmBoardMessage,
+    SwarmChannel,
+    SwarmScreenshotRef,
+    SwarmVisualState
+  } from '../../swarmTypes';
 
   interface Props {
     onSelectMember?: (name: string) => void;
   }
   let { onSelectMember }: Props = $props();
 
+  const uid = $props.id();
+  /** The human posts (and is mentioned) as the coordinator. */
+  const ME = 'coordinator';
+  const CLAMP_LINES = 8;
+  const ANNOUNCE_MIN_GAP_MS = 5000;
+
   // ---------------------------------------------------------------------------
-  // Token rendering (safe: text is only ever emitted as text nodes, never {@html})
+  // Markdown + token rendering
   // ---------------------------------------------------------------------------
 
-  type Segment =
-    | { k: 'text'; v: string }
-    | { k: 'code'; v: string }
-    | { k: 'mention'; v: string; name: string }
-    | { k: 'seq'; v: string; seq: number }
-    | { k: 'chan'; v: string; name: string };
+  const TOKEN_RE = /@([A-Za-z0-9][A-Za-z0-9_-]*)|#(\d+)(?![\w-])|#([a-z][a-z0-9_-]*)/g;
+  const SKIP_TAG_RE = /^<(\/?)(code|pre|a|button)\b/i;
 
-  const TOKEN_RE = /`([^`\n]+)`|@([A-Za-z0-9][A-Za-z0-9_-]*)|#(\d+)(?![\w-])|#([a-z][a-z0-9_-]*)/g;
+  /**
+   * Second pass over the sanitized markdown HTML: turn @member / #seq / #channel in text nodes
+   * into buttons. Text between tags is already HTML-escaped, so a raw `<` only ever starts a tag.
+   */
+  function linkTokens(html: string, names: Set<string>, seqs: Set<number>, chans: Set<string>): string {
+    let skip = 0;
+    return html
+      .replace(/<(h[1-6]) id="[^"]*">/g, '<$1>')
+      .split(/(<[^>]+>)/)
+      .map((part) => {
+        if (part.startsWith('<')) {
+          const m = SKIP_TAG_RE.exec(part);
+          if (m) skip = Math.max(0, skip + (m[1] ? -1 : 1));
+          return part;
+        }
+        if (skip > 0 || !part) return part;
+        return part.replace(TOKEN_RE, (full, name, seq, chan, offset: number, str: string) => {
+          const prev = offset > 0 ? str[offset - 1] : '';
+          // Skip email/path/entity-like matches (`a@b.com`, `foo#bar`, `&#39;`).
+          if (prev && /[\w@#./&]/.test(prev)) return full;
+          if (name !== undefined) {
+            return names.has(name)
+              ? `<button type="button" class="tok tok-mention" data-tok-member="${name}" aria-label="Show member @${name}">@${name}</button>`
+              : `<span class="tok tok-mention static">@${name}</span>`;
+          }
+          if (seq !== undefined) {
+            return seqs.has(Number(seq))
+              ? `<button type="button" class="tok tok-seq" data-tok-seq="${seq}" aria-label="Jump to message #${seq}">#${seq}</button>`
+              : `<span class="tok tok-seq static">#${seq}</span>`;
+          }
+          return chans.has(chan)
+            ? `<button type="button" class="tok tok-chan" data-tok-chan="${chan}" aria-label="Show channel #${chan}">#${chan}</button>`
+            : full;
+        });
+      })
+      .join('');
+  }
 
-  function tokenize(text: string): Segment[] {
-    const out: Segment[] = [];
-    let last = 0;
-    for (const m of text.matchAll(TOKEN_RE)) {
-      const i = m.index ?? 0;
-      const prev = i > 0 ? text[i - 1] : '';
-      // Skip email-like / path-like matches (e.g. `a@b.com`, `foo#bar`).
-      if (m[1] === undefined && prev && /[\w@#./]/.test(prev)) continue;
-      if (i > last) out.push({ k: 'text', v: text.slice(last, i) });
-      if (m[1] !== undefined) out.push({ k: 'code', v: m[1] });
-      else if (m[2] !== undefined) out.push({ k: 'mention', v: m[0], name: m[2] });
-      else if (m[3] !== undefined) out.push({ k: 'seq', v: m[0], seq: Number(m[3]) });
-      else if (m[4] !== undefined) out.push({ k: 'chan', v: m[0], name: m[4] });
-      last = i + m[0].length;
-    }
-    if (last < text.length) out.push({ k: 'text', v: text.slice(last) });
-    return out;
+  function plainExcerpt(text: string, max = 60): string {
+    const flat = text
+      .replace(/```[\s\S]*?```/g, ' ')
+      .replace(/[#>*_`|-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+  }
+
+  function lineCount(text: string): number {
+    return text.trim().split('\n').length;
   }
 
   // ---------------------------------------------------------------------------
   // Derived data
   // ---------------------------------------------------------------------------
 
+  type PostFilter = 'all' | 'me' | 'done' | 'stalls';
+
   let query = $state('');
+  let postFilter = $state<PostFilter>('all');
   let draft = $state('');
   let sending = $state(false);
   let flashSeq = $state<number | null>(null);
   let now = $state(Date.now());
+  let expanded = $state<Record<number, boolean>>({});
+  let overflowing = $state<Record<number, boolean>>({});
+  let failedShots = $state<Record<string, boolean>>({});
 
   const snapshot = $derived(swarmStore.snapshot);
   const board = $derived(snapshot?.board ?? []);
@@ -76,6 +126,7 @@
     });
   });
   const channelNames = $derived(new Set(channels.map((c) => c.name)));
+  const writableChannels = $derived(channels.filter((c) => !c.archived));
 
   const channelCounts = $derived.by(() => {
     const counts = new Map<string, number>();
@@ -84,11 +135,42 @@
   });
 
   const knownNames = $derived(new Set(['coordinator', ...members.map((m) => m.name)]));
-  const activeMembers = $derived(members.filter((m) => m.state !== 'killed'));
+  const activeMembers = $derived(members.filter((m) => m.state !== 'killed' && m.name !== ME));
   const boardSeqs = $derived(new Set(board.map((m) => m.seq)));
+  const bySeq = $derived(new Map(board.map((m) => [m.seq, m] as const)));
+  /** seq -> later posts that reference it. */
+  const repliesTo = $derived.by(() => {
+    const map = new Map<number, number[]>();
+    for (const m of board) {
+      for (const r of m.seq_refs ?? []) {
+        if (r >= m.seq || !bySeq.has(r)) continue;
+        const list = map.get(r);
+        if (list) list.push(m.seq);
+        else map.set(r, [m.seq]);
+      }
+    }
+    return map;
+  });
+
+  function mentionsMe(m: SwarmBoardMessage): boolean {
+    return (m.mentions ?? []).includes(ME) || m.text.includes(`@${ME}`);
+  }
+
+  const filterCounts = $derived.by(() => {
+    const base = swarmStore.boardMessages;
+    return {
+      all: base.length,
+      me: base.filter(mentionsMe).length,
+      done: base.filter((m) => m.is_done).length,
+      stalls: base.filter((m) => m.is_stall).length
+    };
+  });
 
   const filtered = $derived.by<SwarmBoardMessage[]>(() => {
-    const base = swarmStore.boardMessages;
+    let base = swarmStore.boardMessages;
+    if (postFilter === 'me') base = base.filter(mentionsMe);
+    else if (postFilter === 'done') base = base.filter((m) => m.is_done);
+    else if (postFilter === 'stalls') base = base.filter((m) => m.is_stall);
     const q = query.trim().toLowerCase();
     if (!q) return base;
     const seqQuery = /^#?\d+$/.test(q) ? Number(q.replace('#', '')) : null;
@@ -104,7 +186,45 @@
     });
   });
 
-  const tokenCache = $derived(new Map(filtered.map((m) => [m.seq, tokenize(m.text)])));
+  const bodyHtml = $derived(
+    new Map(
+      filtered.map((m) => [m.seq, linkTokens(renderMarkdown(m.text), knownNames, boardSeqs, channelNames)] as const)
+    )
+  );
+
+  // ---------------------------------------------------------------------------
+  // Unread divider ("new since you left")
+  // ---------------------------------------------------------------------------
+
+  let readMark = $state<number | null>(null);
+  let markSwarm: string | null = null;
+  let markHead = 0;
+
+  $effect(() => {
+    const id = swarmStore.selectedSwarmId;
+    const snap = snapshot;
+    if (!id || !snap || snap.meta.id !== id) return;
+    const head = snap.meta.head_seq;
+    untrack(() => {
+      if (markSwarm !== id) {
+        if (markSwarm) swarmStore.setBoardReadMark(markSwarm, markHead);
+        markSwarm = id;
+        const coordinator = snap.members.find((m) => m.name === ME);
+        readMark = swarmStore.boardReadMark(id) ?? coordinator?.last_read_seq ?? null;
+      }
+      markHead = head;
+    });
+  });
+
+  const firstUnreadSeq = $derived.by(() => {
+    if (readMark === null || readMark <= 0) return null;
+    const mark = readMark;
+    if (!filtered.some((m) => m.seq <= mark)) return null;
+    return filtered.find((m) => m.seq > mark && m.author !== ME)?.seq ?? null;
+  });
+  const unreadCount = $derived(
+    readMark === null ? 0 : filtered.filter((m) => m.seq > (readMark ?? 0) && m.author !== ME).length
+  );
 
   // ---------------------------------------------------------------------------
   // Feed scrolling
@@ -143,11 +263,28 @@
     nearBottom = true;
   }
 
+  // Consume cross-tab deep links (SWARM-01). Declared before the scroll effect so a pending
+  // jump is in flight before that effect would otherwise pin the feed to the bottom.
+  $effect(() => {
+    const focus = swarmStore.boardFocus;
+    if (!focus || !snapshot) return;
+    untrack(() => {
+      swarmStore.boardFocus = null;
+      if (focus.seq != null) {
+        void jumpToSeq(focus.seq);
+      } else if (focus.author) {
+        postFilter = 'all';
+        query = `@${focus.author}`;
+        swarmStore.setSelectedChannel('all');
+      }
+    });
+  });
+
   // React to new messages / view changes.
   $effect(() => {
     const list = filtered;
     const newest = list.length ? list[list.length - 1].seq : 0;
-    const viewKey = `${swarmStore.selectedSwarmId}|${selectedChannel}|${query}`;
+    const viewKey = `${swarmStore.selectedSwarmId}|${selectedChannel}|${query}|${postFilter}`;
     untrack(() => {
       const viewChanged = viewKey !== lastViewKey;
       lastViewKey = viewKey;
@@ -155,7 +292,7 @@
         lastSeenSeq = newest;
         unseen = 0;
         // A #seq jump positions the feed itself; don't yank it to the bottom.
-        if (!jumpInFlight) void tick().then(() => scrollToBottom(false));
+        if (!jumpInFlight && !swarmStore.boardFocus) void tick().then(() => scrollToBottom(false));
         return;
       }
       if (newest > lastSeenSeq) {
@@ -172,17 +309,21 @@
   });
 
   async function jumpToSeq(seq: number) {
-    if (!boardSeqs.has(seq)) return;
-    if (!filtered.some((m) => m.seq === seq)) {
-      jumpInFlight = true;
-      try {
+    if (!boardSeqs.has(seq)) {
+      store.showToast(`Post #${seq} isn't on this board yet`);
+      return;
+    }
+    jumpInFlight = true;
+    try {
+      if (!filtered.some((m) => m.seq === seq)) {
         query = '';
+        postFilter = 'all';
         swarmStore.setSelectedChannel('all');
-        await tick();
-        await tick();
-      } finally {
-        jumpInFlight = false;
       }
+      await tick();
+      await tick();
+    } finally {
+      jumpInFlight = false;
     }
     const el = document.getElementById(`swarm-msg-${seq}`);
     if (!el) return;
@@ -204,12 +345,190 @@
     swarmStore.setSelectedChannel(name);
   }
 
+  /** Resolves false on failure so copy-feedback callers don't report success. */
+  async function copyText(text: string, okMsg: string): Promise<boolean> {
+    try {
+      if (window.clankers?.copyText) await window.clankers.copyText(text);
+      else await navigator.clipboard.writeText(text);
+      store.showToast(okMsg, { variant: 'success' });
+      return true;
+    } catch {
+      store.showToast("Couldn't copy to the clipboard", { variant: 'error' });
+      return false;
+    }
+  }
+
+  function onBodyClick(e: MouseEvent) {
+    const tok = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+      '[data-tok-member],[data-tok-seq],[data-tok-chan]'
+    );
+    if (tok) {
+      e.preventDefault();
+      if (tok.dataset.tokMember) selectMember(tok.dataset.tokMember);
+      else if (tok.dataset.tokSeq) void jumpToSeq(Number(tok.dataset.tokSeq));
+      else if (tok.dataset.tokChan) selectChannel(tok.dataset.tokChan);
+      return;
+    }
+    handleMarkdownClickEvent(e, {
+      onCopyCode: (code) => copyText(code, 'Code copied'),
+      onOpenUrl: (url) => {
+        if (window.clankers?.openExternal) void window.clankers.openExternal(url);
+        else window.open(url, '_blank', 'noopener,noreferrer');
+      },
+      onAnchor: () => {}
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Long-post clamping
+  // ---------------------------------------------------------------------------
+
+  function isExpanded(m: SwarmBoardMessage): boolean {
+    return expanded[m.seq] ?? false;
+  }
+
+  function toggleExpanded(seq: number) {
+    expanded = { ...expanded, [seq]: !(expanded[seq] ?? false) };
+  }
+
+  /** Records whether a clamped body actually overflows, so short posts get no toggle. */
+  function measureClamp(node: HTMLElement, seq: number) {
+    const check = () => {
+      if (node.dataset.clamp !== '1') return;
+      const over = node.scrollHeight > node.clientHeight + 2;
+      if (over !== (overflowing[seq] ?? false)) overflowing = { ...overflowing, [seq]: over };
+    };
+    const ro = new ResizeObserver(check);
+    ro.observe(node);
+    return {
+      destroy() {
+        ro.disconnect();
+      }
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Screenshot lightbox
+  // ---------------------------------------------------------------------------
+
+  let lightbox = $state<SwarmScreenshotRef | null>(null);
+  let lightboxEl = $state<HTMLDialogElement | null>(null);
+
+  let lightboxReturnEl: HTMLElement | null = null;
+
+  async function openLightbox(shot: SwarmScreenshotRef) {
+    lightboxReturnEl = document.activeElement as HTMLElement | null;
+    lightbox = shot;
+    await tick();
+    lightboxEl?.showModal();
+  }
+
+  function closeLightbox() {
+    lightboxEl?.close();
+  }
+
+  // The dialog unmounts on close, so hand focus back to the thumbnail that opened it.
+  async function onLightboxClosed() {
+    lightbox = null;
+    const el = lightboxReturnEl;
+    lightboxReturnEl = null;
+    await tick();
+    if (el?.isConnected) el.focus();
+  }
+
+  // Native Escape fires `cancel` but the keydown still bubbles to the app shell, which would
+  // also close the workspace drawer.
+  function onLightboxKeydown(e: KeyboardEvent) {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeLightbox();
+  }
+
+  function shotKey(seq: number, i: number): string {
+    return `${seq}:${i}`;
+  }
+
+  function baseName(path: string): string {
+    const parts = path.split(/[\\/]/);
+    return parts[parts.length - 1] || path;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Debounced live announcements (the feed itself is aria-live="off")
+  // ---------------------------------------------------------------------------
+
+  let announcedSeq = 0;
+  let announceSwarm: string | null = null;
+  let pendingAuthors: string[] = [];
+  let pendingCount = 0;
+  let lastAnnounceAt = 0;
+  let announceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function flushAnnouncement() {
+    announceTimer = null;
+    if (pendingCount === 0) return;
+    // Never talk over someone reading the feed; try again later.
+    if (feedEl && document.activeElement && feedEl.contains(document.activeElement)) {
+      announceTimer = setTimeout(flushAnnouncement, ANNOUNCE_MIN_GAP_MS);
+      return;
+    }
+    const who = pendingAuthors.slice(0, 3).map((a) => `@${a}`).join(', ');
+    const more = pendingAuthors.length > 3 ? ` and ${pendingAuthors.length - 3} more` : '';
+    swarmStore.announce(`${pendingCount} new post${pendingCount === 1 ? '' : 's'} from ${who}${more}`);
+    pendingAuthors = [];
+    pendingCount = 0;
+    lastAnnounceAt = Date.now();
+  }
+
+  $effect(() => {
+    const id = swarmStore.selectedSwarmId;
+    const list = board;
+    const newest = list.length ? list[list.length - 1].seq : 0;
+    untrack(() => {
+      if (announceSwarm !== id) {
+        announceSwarm = id;
+        announcedSeq = newest;
+        pendingAuthors = [];
+        pendingCount = 0;
+        return;
+      }
+      if (newest <= announcedSeq) return;
+      for (const m of list) {
+        if (m.seq <= announcedSeq || m.author === ME) continue;
+        pendingCount += 1;
+        if (!pendingAuthors.includes(m.author)) pendingAuthors.push(m.author);
+      }
+      announcedSeq = newest;
+      if (pendingCount > 0 && !announceTimer) {
+        const wait = Math.max(1000, ANNOUNCE_MIN_GAP_MS - (Date.now() - lastAnnounceAt));
+        announceTimer = setTimeout(flushAnnouncement, wait);
+      }
+    });
+  });
+
   // ---------------------------------------------------------------------------
   // Composer
   // ---------------------------------------------------------------------------
 
-  const targetChannel = $derived(selectedChannel === 'all' ? 'main' : selectedChannel);
+  /** Explicit channel picked in the composer; null follows the channel filter. */
+  let composeChannel = $state<string | null>(null);
+  let mentionsExpanded = $state(false);
+  let mentionRowW = $state(0);
+
+  $effect(() => {
+    void selectedChannel;
+    untrack(() => (composeChannel = null));
+  });
+
+  const targetChannel = $derived(composeChannel ?? (selectedChannel === 'all' ? 'main' : selectedChannel));
   const canSend = $derived(!isStopped && !sending && draft.trim().length > 0 && !!swarmStore.selectedSwarmId);
+  // Two wrapped rows of ~92px chips, minus one slot for the "+N" chip.
+  const mentionLimit = $derived(
+    mentionsExpanded ? Infinity : Math.max(3, Math.floor((mentionRowW || 280) / 92) * 2 - 1)
+  );
+  const shownMentions = $derived(activeMembers.slice(0, mentionLimit));
+  const hiddenMentions = $derived(Math.max(0, activeMembers.length - shownMentions.length));
 
   function autosize() {
     if (!textareaEl) return;
@@ -233,9 +552,10 @@
     const text = draft;
     sending = true;
     try {
-      const ok = await swarmStore.postMessage(text, targetChannel, 'coordinator');
+      const ok = await swarmStore.postMessage(text, targetChannel, ME);
       if (ok) {
         draft = '';
+        closeAutocomplete();
         await tick();
         autosize();
         nearBottom = true;
@@ -247,18 +567,130 @@
     }
   }
 
+  // --- @ / # autocomplete (combobox on the textarea) ---
+
+  interface Suggestion {
+    id: string;
+    insert: string;
+    label: string;
+    meta: string;
+    state?: SwarmVisualState;
+  }
+
+  let acOpen = $state(false);
+  let acItems = $state<Suggestion[]>([]);
+  let acIndex = $state(0);
+  let acRange: { start: number; end: number } | null = null;
+  let acKey = '';
+  const listboxId = `${uid}-ac`;
+
+  function shortModel(model: string): string {
+    return model.replace(/^(claude|agy|cursor):/, '').replace(/-preview$/, '');
+  }
+
+  function memberSuggestions(q: string): Suggestion[] {
+    return activeMembers
+      .filter((m) => m.name.toLowerCase().includes(q))
+      .sort((a, b) => Number(!a.name.startsWith(q)) - Number(!b.name.startsWith(q)))
+      .slice(0, 8)
+      .map((m) => {
+        const vs = swarmStore.visualState(m);
+        return {
+          id: `m-${m.name}`,
+          insert: `@${m.name}`,
+          label: `@${m.name}`,
+          meta: `${SWARM_STATE_LABEL[vs]} · ${shortModel(m.model)}`,
+          state: vs
+        };
+      });
+  }
+
+  function hashSuggestions(q: string): Suggestion[] {
+    const out: Suggestion[] = [];
+    if (/^\d*$/.test(q)) {
+      for (let i = board.length - 1; i >= 0 && out.length < 6; i--) {
+        const m = board[i];
+        if (!String(m.seq).startsWith(q)) continue;
+        out.push({
+          id: `s-${m.seq}`,
+          insert: `#${m.seq}`,
+          label: `#${m.seq}`,
+          meta: `@${m.author} · ${plainExcerpt(m.text, 40)}`
+        });
+      }
+    }
+    if (!/^\d+$/.test(q)) {
+      for (const c of writableChannels) {
+        if (out.length >= 9) break;
+        if (!c.name.startsWith(q)) continue;
+        out.push({ id: `c-${c.name}`, insert: `#${c.name}`, label: `#${c.name}`, meta: c.topic || 'channel' });
+      }
+    }
+    return out;
+  }
+
+  function closeAutocomplete() {
+    acOpen = false;
+    acItems = [];
+    acRange = null;
+    acKey = '';
+  }
+
+  function updateAutocomplete() {
+    const el = textareaEl;
+    if (!el || el.selectionStart !== el.selectionEnd) return closeAutocomplete();
+    const caret = el.selectionStart;
+    const m = /(^|[\s(])([@#])([\w-]*)$/.exec(draft.slice(0, caret));
+    if (!m) return closeAutocomplete();
+    const q = m[3].toLowerCase();
+    const items = m[2] === '@' ? memberSuggestions(q) : hashSuggestions(q);
+    if (items.length === 0) return closeAutocomplete();
+    const key = `${m[2]}${q}`;
+    if (key !== acKey) acIndex = 0;
+    acKey = key;
+    acItems = items;
+    acIndex = Math.min(acIndex, items.length - 1);
+    acRange = { start: caret - m[3].length - 1, end: caret };
+    acOpen = true;
+  }
+
+  async function applySuggestion(item: Suggestion) {
+    const range = acRange;
+    if (!range) return;
+    const after = draft.slice(range.end);
+    const glue = /^\s/.test(after) ? '' : ' ';
+    draft = `${draft.slice(0, range.start)}${item.insert}${glue}${after}`;
+    const caret = range.start + item.insert.length + glue.length;
+    closeAutocomplete();
+    await tick();
+    autosize();
+    textareaEl?.focus();
+    textareaEl?.setSelectionRange(caret, caret);
+  }
+
   function onComposerKeydown(e: KeyboardEvent) {
+    if (acOpen && acItems.length > 0) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        acIndex = (acIndex + delta + acItems.length) % acItems.length;
+        return;
+      }
+      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+        e.preventDefault();
+        void applySuggestion(acItems[acIndex]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeAutocomplete();
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       void send();
-    }
-  }
-
-  async function copyPath(path: string) {
-    try {
-      await navigator.clipboard.writeText(path);
-    } catch {
-      /* clipboard unavailable — path is still visible/selectable */
     }
   }
 
@@ -288,7 +720,16 @@
   onDestroy(() => {
     if (flashTimer) clearTimeout(flashTimer);
     if (clockTimer) clearInterval(clockTimer);
+    if (announceTimer) clearTimeout(announceTimer);
+    if (markSwarm) swarmStore.setBoardReadMark(markSwarm, markHead);
   });
+
+  const FILTERS: { id: PostFilter; label: string; aria: string }[] = [
+    { id: 'all', label: 'All', aria: 'All posts' },
+    { id: 'me', label: '@me', aria: `Posts mentioning @${ME}` },
+    { id: 'done', label: 'Done', aria: 'Done reports' },
+    { id: 'stalls', label: 'Stalls', aria: 'Stall alerts' }
+  ];
 </script>
 
 <div class="board-tab">
@@ -302,7 +743,7 @@
         aria-pressed={selectedChannel === 'all'}
         onclick={() => selectChannel('all')}
       >
-        All
+        All channels
         <span class="chan-count" aria-hidden="true">{board.length}</span>
       </button>
       {#each channels as ch (ch.name)}
@@ -323,37 +764,56 @@
         </button>
       {/each}
     </div>
-    <div class="search-wrap">
-      <svg class="search-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
-        <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
-      </svg>
-      <input
-        type="search"
-        class="search-input"
-        placeholder="Filter text, @author, #seq"
-        aria-label="Filter board messages"
-        bind:value={query}
-        onkeydown={(e) => {
-          if (e.key === 'Escape' && query) {
-            e.preventDefault();
-            query = '';
-          }
-        }}
-      />
+    <div class="filter-row">
+      <div class="filter-pills" role="group" aria-label="Show posts">
+        {#each FILTERS as f (f.id)}
+          <button
+            type="button"
+            class="filter-pill"
+            class:active={postFilter === f.id}
+            aria-pressed={postFilter === f.id}
+            aria-label={`${f.aria}, ${filterCounts[f.id]}`}
+            onclick={() => (postFilter = f.id)}
+          >
+            {f.label}
+            {#if f.id !== 'all' && filterCounts[f.id] > 0}
+              <span class="chan-count" aria-hidden="true">{filterCounts[f.id]}</span>
+            {/if}
+          </button>
+        {/each}
+      </div>
+      <div class="search-wrap">
+        <svg class="search-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
+        </svg>
+        <input
+          type="search"
+          class="search-input"
+          placeholder="Filter text, @author, #seq"
+          aria-label="Filter board messages"
+          bind:value={query}
+          onkeydown={(e) => {
+            if (e.key === 'Escape' && query) {
+              e.preventDefault();
+              query = '';
+            }
+          }}
+        />
+      </div>
     </div>
   </div>
 
   <!-- Feed -->
   <div class="feed-wrap">
-    <!-- Scrollable log must be keyboard-focusable so it can be scrolled without a mouse (WCAG 2.1.1). -->
+    <!-- Scrollable log must be keyboard-focusable so it can be scrolled without a mouse (WCAG 2.1.1).
+         aria-live is off: new posts are summarised through the panel's debounced status region. -->
     <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
     <div
       class="feed"
       bind:this={feedEl}
       onscroll={onFeedScroll}
       role="log"
-      aria-live="polite"
-      aria-relevant="additions"
+      aria-live="off"
       aria-label="Clank board messages"
       tabindex="0"
     >
@@ -369,6 +829,9 @@
           {:else if query.trim()}
             <p class="empty-title">No messages match “{query.trim()}”</p>
             <button type="button" class="link-btn" onclick={() => (query = '')}>Clear filter</button>
+          {:else if postFilter !== 'all'}
+            <p class="empty-title">No {FILTERS.find((f) => f.id === postFilter)?.aria.toLowerCase()} here yet</p>
+            <button type="button" class="link-btn" onclick={() => (postFilter = 'all')}>Show all posts</button>
           {:else}
             <p class="empty-title">No messages in #{selectedChannel} yet</p>
             <button type="button" class="link-btn" onclick={() => selectChannel('all')}>Show all channels</button>
@@ -376,6 +839,17 @@
         </div>
       {:else}
         {#each filtered as msg (msg.seq)}
+          {@const open = isExpanded(msg)}
+          {@const collapsed = !open}
+          {@const lines = lineCount(msg.text)}
+          {@const canToggle = overflowing[msg.seq] ?? false}
+          {@const refs = (msg.seq_refs ?? []).filter((r) => r !== msg.seq && bySeq.has(r)).slice(0, 2)}
+          {@const replies = repliesTo.get(msg.seq) ?? []}
+          {#if firstUnreadSeq === msg.seq}
+            <div class="unread-divider" role="separator" aria-label={`${unreadCount} new since you left`}>
+              <span>New since you left · {unreadCount}</span>
+            </div>
+          {/if}
           <article
             id={`swarm-msg-${msg.seq}`}
             class="msg"
@@ -420,35 +894,83 @@
               </time>
             </header>
 
-            <!-- prettier-ignore -->
-            <div class="msg-body">{#each tokenCache.get(msg.seq) ?? [] as seg, i (i)}{#if seg.k === 'text'}{seg.v}{:else if seg.k === 'code'}<code class="tok-code">{seg.v}</code>{:else if seg.k === 'mention'}{#if knownNames.has(seg.name)}<button
+            {#if refs.length > 0}
+              <div class="reply-strip">
+                {#each refs as r (r)}
+                  {@const target = bySeq.get(r)}
+                  {#if target}
+                    <button
                       type="button"
-                      class="tok tok-mention"
-                      aria-label={`Show member @${seg.name}`}
-                      onclick={() => selectMember(seg.name)}>{seg.v}</button
-                    >{:else}<span class="tok tok-mention static">{seg.v}</span>{/if}{:else if seg.k === 'seq'}{#if boardSeqs.has(seg.seq)}<button
-                      type="button"
-                      class="tok tok-seq"
-                      aria-label={`Jump to message #${seg.seq}`}
-                      onclick={() => jumpToSeq(seg.seq)}>{seg.v}</button
-                    >{:else}<span class="tok tok-seq static">{seg.v}</span>{/if}{:else if seg.k === 'chan'}{#if channelNames.has(seg.name)}<button
-                      type="button"
-                      class="tok tok-chan"
-                      aria-label={`Show channel #${seg.name}`}
-                      onclick={() => selectChannel(seg.name)}>{seg.v}</button
-                    >{:else}{seg.v}{/if}{/if}{/each}</div>
+                      class="reply-ref"
+                      aria-label={`In reply to #${r} by @${target.author}: ${plainExcerpt(target.text)}. Jump to it`}
+                      onclick={() => jumpToSeq(r)}
+                    >
+                      <span aria-hidden="true">↳</span>
+                      <span class="mono">#{r}</span>
+                      <span class="reply-author">@{target.author}</span>
+                      <span class="reply-excerpt">“{plainExcerpt(target.text)}”</span>
+                    </button>
+                  {/if}
+                {/each}
+              </div>
+            {/if}
+
+            <!-- Token buttons inside the rendered markdown are real <button>s; this only delegates their clicks. -->
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <div
+              id={`swarm-msg-body-${msg.seq}`}
+              class="msg-body md-content selectable"
+              class:clamped={collapsed && !msg.is_done}
+              class:first-line={collapsed && msg.is_done}
+              class:fade={collapsed && canToggle}
+              data-clamp={collapsed ? '1' : '0'}
+              style:--clamp-lines={CLAMP_LINES}
+              use:measureClamp={msg.seq}
+              onclick={onBodyClick}
+            >
+              {@html bodyHtml.get(msg.seq) ?? ''}
+            </div>
+
+            {#if canToggle || open}
+              <button
+                type="button"
+                class="more-btn"
+                aria-expanded={open}
+                aria-controls={`swarm-msg-body-${msg.seq}`}
+                onclick={() => toggleExpanded(msg.seq)}
+              >
+                {open ? 'Show less' : `Show more · ${lines} line${lines === 1 ? '' : 's'}`}
+              </button>
+            {/if}
 
             {#if msg.screenshots?.length > 0}
               <ul class="shots" aria-label="Screenshots">
                 {#each msg.screenshots as shot, si (si)}
+                  {@const key = shotKey(msg.seq, si)}
+                  {@const src = swarmShotSrc(shot.path)}
+                  {@const caption = shot.caption?.trim() || baseName(shot.path) || 'Screenshot'}
                   <li class="shot-card">
-                    <span class="shot-icon" aria-hidden="true">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                        <rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="9" cy="10" r="2" /><path d="m21 16-5-5-9 9" />
-                      </svg>
-                    </span>
+                    <button
+                      type="button"
+                      class="shot-thumb"
+                      aria-label={`Preview screenshot: ${caption}`}
+                      onclick={() => openLightbox(shot)}
+                    >
+                      {#if src && !failedShots[key]}
+                        <img
+                          {src}
+                          alt=""
+                          loading="lazy"
+                          onerror={() => (failedShots = { ...failedShots, [key]: true })}
+                        />
+                      {:else}
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="9" cy="10" r="2" /><path d="m21 16-5-5-9 9" />
+                        </svg>
+                      {/if}
+                    </button>
                     <span class="shot-text">
-                      <span class="shot-caption">{shot.caption?.trim() || 'Screenshot'}</span>
+                      <span class="shot-caption">{caption}</span>
                       <span class="shot-path selectable" title={shot.path}>{shot.path || 'Path unavailable'}</span>
                     </span>
                     {#if shot.path}
@@ -456,12 +978,24 @@
                         type="button"
                         class="mini-btn"
                         aria-label={`Copy screenshot path ${shot.path}`}
-                        onclick={() => copyPath(shot.path)}
-                      >Copy</button>
+                        onclick={() => copyText(shot.path, 'Screenshot path copied')}
+                      >Copy path</button>
                     {/if}
                   </li>
                 {/each}
               </ul>
+            {/if}
+
+            {#if replies.length > 0}
+              {@const latest = replies[replies.length - 1]}
+              <button
+                type="button"
+                class="replies-btn"
+                aria-label={`${replies.length} ${replies.length === 1 ? 'reply' : 'replies'}. Jump to latest, #${latest}`}
+                onclick={() => jumpToSeq(latest)}
+              >
+                ↩ {replies.length} {replies.length === 1 ? 'reply' : 'replies'}
+              </button>
             {/if}
           </article>
         {/each}
@@ -493,34 +1027,97 @@
     }}
   >
     {#if activeMembers.length > 0 && !isStopped}
-      <div class="mention-row" role="group" aria-label="Quick mentions">
-        {#each activeMembers as m (m.name)}
+      <div class="mention-row" role="group" aria-label="Quick mentions" bind:clientWidth={mentionRowW}>
+        {#each shownMentions as m (m.name)}
+          {@const vs = swarmStore.visualState(m)}
           <button
             type="button"
             class="mention-chip"
-            aria-label={`Mention @${m.name}`}
+            aria-label={`Mention @${m.name} (${SWARM_STATE_LABEL[vs].toLowerCase()})`}
             onclick={() => insertToken(`@${m.name}`)}
           >
-            <span class={`chip-dot st-${m.state}`} aria-hidden="true"></span>@{m.name}
+            <span class="st-glyph st-{vs}" aria-hidden="true">{SWARM_STATE_GLYPH[vs]}</span>@{m.name}
           </button>
         {/each}
+        {#if hiddenMentions > 0 || mentionsExpanded}
+          <button
+            type="button"
+            class="mention-chip more"
+            aria-expanded={mentionsExpanded}
+            aria-label={mentionsExpanded ? 'Show fewer members' : `Show ${hiddenMentions} more members`}
+            onclick={() => (mentionsExpanded = !mentionsExpanded)}
+          >
+            {mentionsExpanded ? 'Less' : `+${hiddenMentions}`}
+          </button>
+        {/if}
       </div>
     {/if}
 
-    {#if swarmStore.actionError}
-      <p class="composer-error" role="alert">{swarmStore.actionError}</p>
+    {#if acOpen && acItems.length > 0}
+      <!-- Keyboard lives on the combobox textarea; options only need pointer handling. -->
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <ul class="ac-list" id={listboxId} role="listbox" aria-label="Suggestions">
+        {#each acItems as item, i (item.id)}
+          <li
+            id={`${listboxId}-${i}`}
+            role="option"
+            class="ac-item"
+            class:active={i === acIndex}
+            aria-selected={i === acIndex}
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => applySuggestion(item)}
+          >
+            {#if item.state}
+              <span class="st-glyph st-{item.state}" aria-hidden="true">{SWARM_STATE_GLYPH[item.state]}</span>
+            {/if}
+            <span class="ac-label">{item.label}</span>
+            <span class="ac-meta">{item.meta}</span>
+          </li>
+        {/each}
+      </ul>
     {/if}
 
     <div class="composer-box" class:disabled={isStopped}>
+      <span class="chan-target" title={`Posting to #${targetChannel}`}>
+        <span aria-hidden="true">→</span>
+        <label class="sr-only" for={`${uid}-chan`}>Post to channel</label>
+        <select
+          id={`${uid}-chan`}
+          class="chan-select"
+          value={targetChannel}
+          disabled={isStopped}
+          onchange={(e) => (composeChannel = (e.currentTarget as HTMLSelectElement).value)}
+        >
+          {#each writableChannels as c (c.name)}
+            <option value={c.name}>#{c.name}</option>
+          {/each}
+          {#if !writableChannels.some((c) => c.name === targetChannel)}
+            <option value={targetChannel}>#{targetChannel}</option>
+          {/if}
+        </select>
+      </span>
       <textarea
         bind:this={textareaEl}
         bind:value={draft}
         class="composer-input"
         rows="1"
-        aria-label="Post to clank board"
-        placeholder={isStopped ? 'Clank is stopped' : `Message #${targetChannel} as @coordinator`}
+        role="combobox"
+        aria-label={`Post to #${targetChannel} as @${ME}`}
+        aria-autocomplete="list"
+        aria-expanded={acOpen}
+        aria-controls={acOpen ? listboxId : undefined}
+        aria-activedescendant={acOpen && acItems.length > 0 ? `${listboxId}-${acIndex}` : undefined}
+        placeholder={isStopped ? 'Clank is stopped' : `Message as @${ME} — type @ or # for suggestions`}
         disabled={isStopped}
-        oninput={autosize}
+        oninput={() => {
+          autosize();
+          updateAutocomplete();
+        }}
+        onclick={updateAutocomplete}
+        onkeyup={(e) => {
+          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') updateAutocomplete();
+        }}
+        onblur={closeAutocomplete}
         onkeydown={onComposerKeydown}
       ></textarea>
       <button type="submit" class="send-btn" aria-label="Send message" disabled={!canSend}>
@@ -534,9 +1131,46 @@
       </button>
     </div>
     <p class="composer-hint" aria-hidden="true">
-      <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline · posting to #{targetChannel}
+      <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline · <kbd>@</kbd>/<kbd>#</kbd> autocomplete
     </p>
   </form>
+
+  {#if lightbox}
+    {@const src = swarmShotSrc(lightbox.path)}
+    {@const shot = lightbox}
+    <!-- Native modal dialog: focus trap + Escape for free; clicking the backdrop closes it. -->
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+    <dialog
+      bind:this={lightboxEl}
+      class="lightbox"
+      aria-label={`Screenshot: ${shot.caption?.trim() || baseName(shot.path)}`}
+      onclose={onLightboxClosed}
+      onkeydown={onLightboxKeydown}
+      onclick={(e) => {
+        if (e.target === e.currentTarget) closeLightbox();
+      }}
+    >
+      <div class="lb-body">
+        {#if src}
+          <img {src} alt={shot.caption?.trim() || baseName(shot.path)} />
+        {:else}
+          <p class="empty-sub">This screenshot can't be previewed here.</p>
+        {/if}
+        <div class="lb-bar">
+          <span class="lb-caption">
+            <strong>{shot.caption?.trim() || baseName(shot.path)}</strong>
+            <span class="muted">@{shot.author} · #{shot.seq}</span>
+          </span>
+          {#if shot.path}
+            <button type="button" class="mini-btn" onclick={() => copyText(shot.path, 'Screenshot path copied')}>
+              Copy path
+            </button>
+          {/if}
+          <button type="button" class="mini-btn" onclick={closeLightbox}>Close</button>
+        </div>
+      </div>
+    </dialog>
+  {/if}
 </div>
 
 <style>
@@ -595,7 +1229,7 @@
   .chan-pill.active {
     background: var(--accent-soft);
     border-color: var(--accent-border);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .chan-pill.archived {
@@ -617,13 +1251,55 @@
 
   .chan-pill.active .chan-count {
     background: var(--accent-border);
-    color: var(--accent-color);
+    color: var(--accent-text);
+  }
+
+  .filter-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .filter-pills {
+    display: inline-flex;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .filter-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .filter-pill:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .filter-pill.active {
+    background: var(--bg-surface-active);
+    border-color: var(--border-medium);
+    color: var(--text-strong);
   }
 
   .search-wrap {
     position: relative;
     display: flex;
     align-items: center;
+    flex: 1;
+    min-width: 140px;
   }
 
   .search-icon {
@@ -676,7 +1352,7 @@
   }
 
   .feed:focus-visible {
-    box-shadow: inset 0 0 0 2px var(--accent-border);
+    box-shadow: inset 0 0 0 2px var(--focus-ring);
   }
 
   .empty-state {
@@ -707,7 +1383,7 @@
   .link-btn {
     border: none;
     background: transparent;
-    color: var(--accent-color);
+    color: var(--accent-text);
     font-size: 12px;
     cursor: pointer;
     padding: 2px 4px;
@@ -739,15 +1415,34 @@
   }
 
   .msg.is-done {
-    box-shadow: inset 2px 0 0 #10b981;
+    box-shadow: inset 2px 0 0 var(--success);
   }
 
   .msg.is-stall {
-    box-shadow: inset 2px 0 0 #f59e0b;
+    box-shadow: inset 2px 0 0 var(--warning);
+  }
+
+  .unread-divider {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--accent-text);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .unread-divider::before,
+  .unread-divider::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: var(--accent-border);
   }
 
   .msg:focus-visible {
-    border-color: var(--accent-color);
+    border-color: var(--focus-ring);
   }
 
   .msg.flash {
@@ -822,7 +1517,7 @@
 
   .author-pill:hover {
     background: var(--bg-surface-hover);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .chan-chip {
@@ -847,23 +1542,15 @@
   }
 
   .status-chip.done {
-    background: rgba(16, 185, 129, 0.15);
-    color: #34d399;
-    border: 1px solid rgba(16, 185, 129, 0.35);
+    background: var(--success-soft);
+    color: var(--success);
+    border: 1px solid var(--success-border);
   }
 
   .status-chip.stall {
-    background: rgba(245, 158, 11, 0.15);
-    color: #fbbf24;
-    border: 1px solid rgba(245, 158, 11, 0.38);
-  }
-
-  :global(:root[data-theme='light']) .status-chip.done {
-    color: #047857;
-  }
-
-  :global(:root[data-theme='light']) .status-chip.stall {
-    color: #b45309;
+    background: var(--warning-soft);
+    color: var(--warning);
+    border: 1px solid var(--warning-border);
   }
 
   .msg-time {
@@ -877,14 +1564,37 @@
     font-size: 12.5px;
     line-height: 1.55;
     color: var(--text-primary);
-    white-space: pre-wrap;
     overflow-wrap: anywhere;
     word-break: break-word;
     user-select: text;
     -webkit-user-select: text;
   }
 
-  .tok {
+  .msg-body.clamped,
+  .msg-body.first-line {
+    overflow: hidden;
+  }
+
+  .msg-body.clamped {
+    max-height: calc(1.55em * var(--clamp-lines, 8));
+  }
+
+  /* [done] reports collapse to their first line. */
+  .msg-body.first-line {
+    max-height: calc(1.55em * 1.6);
+  }
+
+  .msg-body.fade {
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 2.2em), transparent);
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 2.2em), transparent);
+  }
+
+  .msg-body.first-line.fade {
+    -webkit-mask-image: linear-gradient(to bottom, #000 55%, transparent);
+    mask-image: linear-gradient(to bottom, #000 55%, transparent);
+  }
+
+  .msg-body :global(.tok) {
     display: inline;
     padding: 0 3px;
     margin: 0;
@@ -894,48 +1604,119 @@
     line-height: inherit;
   }
 
-  button.tok {
+  .msg-body :global(button.tok) {
     cursor: pointer;
   }
 
-  .tok-mention {
+  .msg-body :global(.tok-mention) {
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
     font-weight: 500;
   }
 
-  .tok-mention.static {
+  .msg-body :global(.tok-mention.static) {
     background: var(--sidebar-slot-bg);
     color: var(--text-secondary);
   }
 
-  .tok-seq {
+  .msg-body :global(.tok-seq) {
     background: var(--skill-blue-bg);
     color: var(--skill-blue);
     font-family: var(--font-mono);
     font-size: 0.92em;
   }
 
-  .tok-seq.static {
+  .msg-body :global(.tok-seq.static) {
     background: transparent;
     color: var(--text-secondary);
   }
 
-  .tok-chan {
+  .msg-body :global(.tok-chan) {
     background: transparent;
     color: var(--skill-blue);
   }
 
-  button.tok:hover {
+  .msg-body :global(button.tok:hover) {
     text-decoration: underline;
   }
 
-  .tok-code {
-    padding: 0 4px;
+  .msg-body :global(button.tok:focus-visible) {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .more-btn,
+  .replies-btn {
+    margin-top: 4px;
+    padding: 1px 4px;
+    border: none;
     border-radius: 4px;
-    background: var(--bg-surface-active);
+    background: transparent;
+    color: var(--accent-text);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .more-btn:hover,
+  .replies-btn:hover {
+    text-decoration: underline;
+  }
+
+  .replies-btn {
+    display: block;
+    color: var(--text-secondary);
+  }
+
+  .reply-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0 0 4px;
+  }
+
+  .reply-ref {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    min-width: 0;
+    max-width: 100%;
+    padding: 2px 6px;
+    border: none;
+    border-left: 2px solid var(--border-medium);
+    border-radius: 0 5px 5px 0;
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .reply-ref:hover {
+    border-left-color: var(--accent-color);
+    color: var(--text-primary);
+  }
+
+  .reply-author {
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .reply-excerpt {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-muted);
+  }
+
+  .mono {
     font-family: var(--font-mono);
-    font-size: 0.9em;
+    flex-shrink: 0;
+  }
+
+  .muted {
+    color: var(--text-muted);
   }
 
   .shots {
@@ -958,16 +1739,32 @@
     min-width: 0;
   }
 
-  .shot-icon {
-    width: 26px;
-    height: 26px;
+  .shot-thumb {
+    width: 96px;
+    height: 60px;
+    flex-shrink: 0;
+    padding: 0;
     border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-muted);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    flex-shrink: 0;
-    background: rgba(168, 85, 247, 0.16);
-    color: #c084fc;
+    overflow: hidden;
+    cursor: zoom-in;
+  }
+
+  .shot-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: top center;
+    display: block;
+  }
+
+  .shot-thumb:hover {
+    border-color: var(--accent-border);
   }
 
   .shot-text {
@@ -1025,7 +1822,7 @@
     border: 1px solid var(--accent-border);
     background: var(--glass-pill-bg);
     backdrop-filter: blur(8px);
-    color: var(--accent-color);
+    color: var(--accent-text);
     font-size: 11.5px;
     font-weight: 500;
     cursor: pointer;
@@ -1039,6 +1836,7 @@
 
   /* ---- Composer ---- */
   .composer {
+    position: relative;
     flex-shrink: 0;
     border-top: 1px solid var(--border-subtle);
     padding: 8px 12px 10px;
@@ -1050,13 +1848,8 @@
 
   .mention-row {
     display: flex;
+    flex-wrap: wrap;
     gap: 4px;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-
-  .mention-row::-webkit-scrollbar {
-    display: none;
   }
 
   .mention-chip {
@@ -1077,42 +1870,184 @@
   .mention-chip:hover {
     background: var(--accent-soft);
     border-color: var(--accent-border);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
-  .chip-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--text-muted);
+  .mention-chip.more {
+    font-weight: 600;
+    color: var(--text-primary);
   }
 
-  .chip-dot.st-working {
-    background: #10b981;
+  /* Shape + shared token colour per state, so state never relies on colour alone. */
+  .st-glyph {
+    display: inline-block;
+    width: 1em;
+    flex-shrink: 0;
+    text-align: center;
+    font-size: 9px;
+    line-height: 1;
+    color: var(--swarm-st-stopped);
   }
 
-  .chip-dot.st-waiting {
-    background: #60a5fa;
+  .st-glyph.st-working {
+    color: var(--swarm-st-working);
+    animation: st-pulse 1.6s ease-in-out infinite;
   }
 
-  .chip-dot.st-stopped {
-    background: #f59e0b;
+  .st-glyph.st-waiting {
+    color: var(--swarm-st-waiting);
   }
 
-  .composer-error {
+  .st-glyph.st-killed {
+    color: var(--swarm-st-killed);
+  }
+
+  .st-glyph.st-attention {
+    color: var(--swarm-st-attention);
+  }
+
+  @keyframes st-pulse {
+    50% {
+      opacity: 0.4;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .st-glyph.st-working {
+      animation: none;
+    }
+  }
+
+  .ac-list {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: calc(100% - 4px);
+    z-index: 5;
     margin: 0;
-    padding: 5px 8px;
+    padding: 4px;
+    list-style: none;
+    max-height: 220px;
+    overflow-y: auto;
+    border-radius: 9px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-elevated);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  }
+
+  .ac-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 7px;
     border-radius: 6px;
-    background: rgba(229, 72, 77, 0.12);
-    color: var(--danger);
-    font-size: 11.5px;
+    font-size: 12px;
+    cursor: pointer;
+    min-width: 0;
+  }
+
+  .ac-item.active,
+  .ac-item:hover {
+    background: var(--accent-soft);
+  }
+
+  .ac-label {
+    font-weight: 600;
+    color: var(--text-strong);
+    flex-shrink: 0;
+  }
+
+  .ac-meta {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-secondary);
+    font-size: 11px;
+  }
+
+  .chan-target {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+    height: 24px;
+    padding: 0 2px 0 7px;
+    margin-bottom: 1px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+  }
+
+  .chan-select {
+    max-width: 110px;
+    height: 22px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .chan-select:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+    border-radius: 999px;
+  }
+
+  .lightbox {
+    max-width: min(92vw, 1100px);
+    max-height: 90vh;
+    padding: 0;
+    border: 1px solid var(--border-medium);
+    border-radius: 12px;
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    overflow: hidden;
+  }
+
+  .lightbox::backdrop {
+    background: rgba(0, 0, 0, 0.6);
+  }
+
+  .lb-body {
+    display: flex;
+    flex-direction: column;
+    max-height: 90vh;
+  }
+
+  .lb-body img {
+    display: block;
+    max-width: 100%;
+    max-height: calc(90vh - 52px);
+    object-fit: contain;
+    background: var(--bg-surface);
+  }
+
+  .lb-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .lb-caption {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    font-size: 12px;
   }
 
   .composer-box {
     display: flex;
     align-items: flex-end;
     gap: 6px;
-    padding: 6px 6px 6px 10px;
+    padding: 6px 6px 6px 6px;
     border-radius: 10px;
     border: 1px solid var(--border-medium);
     background: var(--bg-composer);
@@ -1205,9 +2140,8 @@
     }
   }
 
-  button:focus-visible,
-  .tok:focus-visible {
-    outline: 2px solid var(--accent-color);
+  button:focus-visible {
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 </style>

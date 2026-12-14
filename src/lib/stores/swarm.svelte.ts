@@ -1,18 +1,23 @@
 import { untrack } from 'svelte';
 import * as swarmApi from '../swarmApi';
+import { resolveAttachmentUrl } from '../api';
 import type {
   AddSwarmMemberRequest,
   AddSwarmMemberResponse,
   SwarmBackendKind,
+  SwarmBoardFocus,
   SwarmBoardMessage,
   SwarmChannel,
   SwarmEvent,
   SwarmEventPayload,
   SwarmMember,
+  SwarmMemberState,
+  SwarmMembersFilter,
   SwarmMeta,
   SwarmModelsResponse,
   SwarmSnapshot,
-  SwarmSubTab
+  SwarmSubTab,
+  SwarmVisualState
 } from '../swarmTypes';
 import { wsClient } from '../ws';
 
@@ -23,6 +28,80 @@ export type SwarmAlert =
 const SNAPSHOT_REFRESH_DEBOUNCE_MS = 500;
 const LIST_REFRESH_DEBOUNCE_MS = 200;
 const MAX_ALERTS = 50;
+/** A working member with no activity update for this long is treated as stalled. */
+const STALE_WORKING_MS = 5 * 60_000;
+const CLOCK_TICK_MS = 30_000;
+
+export const SWARM_STATE_GLYPH: Record<SwarmVisualState, string> = {
+  working: '●',
+  waiting: '○',
+  stopped: '■',
+  killed: '✕',
+  attention: '▲'
+};
+
+export const SWARM_STATE_LABEL: Record<SwarmVisualState, string> = {
+  working: 'Working',
+  waiting: 'Waiting',
+  stopped: 'Stopped',
+  killed: 'Killed',
+  attention: 'Needs attention'
+};
+
+const URGENCY: Record<SwarmVisualState, number> = {
+  attention: 0,
+  working: 1,
+  waiting: 2,
+  stopped: 3,
+  killed: 4
+};
+
+export function swarmUrgency(v: SwarmVisualState): number {
+  return URGENCY[v];
+}
+
+/** "just now", "4m ago", "2h ago", "3d ago" — empty for unparsable input. */
+export function relativeTime(iso: string | null | undefined, nowMs: number): string {
+  const t = iso ? Date.parse(iso) : NaN;
+  if (Number.isNaN(t)) return '';
+  const secs = Math.max(0, (nowMs - t) / 1000);
+  if (secs < 45) return 'just now';
+  if (secs < 3600) return `${Math.max(1, Math.round(secs / 60))}m ago`;
+  if (secs < 86_400) return `${Math.floor(secs / 3600)}h ago`;
+  return `${Math.floor(secs / 86_400)}d ago`;
+}
+
+/** Most recent sign of life for a member: its last post or last activity update. */
+export function lastActiveAt(m: Pick<SwarmMember, 'last_post_at' | 'activity'>): string | null {
+  const post = timeOf(m.last_post_at ?? undefined);
+  const act = timeOf(m.activity?.updated_at);
+  if (!post && !act) return null;
+  return post >= act ? m.last_post_at : (m.activity?.updated_at ?? null);
+}
+
+/** Image source for a screenshot path, or null when it can't be previewed. */
+export function swarmShotSrc(path: string): string | null {
+  const p = path.trim();
+  if (!p) return null;
+  if (/^(https?:|data:image\/|blob:)/i.test(p)) return p;
+  if (p.startsWith('/api/')) return resolveAttachmentUrl(p);
+  if (p.startsWith('file://')) return p;
+  if (p.startsWith('/')) return `file://${encodeURI(p)}`;
+  return null;
+}
+
+/** Remaining-quota strings like "40%" or "40% left" → 40; null when not a percentage. */
+export function parseQuotaPct(s: string | null | undefined): number | null {
+  const m = s ? /(\d+(?:\.\d+)?)\s*%/.exec(s) : null;
+  return m ? Math.max(0, Math.min(100, Number(m[1]))) : null;
+}
+
+export function quotaLevel(pct: number | null): 'ok' | 'low' | 'critical' | 'unknown' {
+  if (pct === null) return 'unknown';
+  if (pct > 50) return 'ok';
+  if (pct >= 15) return 'low';
+  return 'critical';
+}
 
 function errMsg(e: unknown, fallback: string): string {
   return (e as { message?: string } | null)?.message || fallback;
@@ -74,6 +153,14 @@ export class SwarmStore {
   actionError = $state<string | null>(null);
   /** Recent stall / quota alerts across all swarms (newest last). */
   alerts = $state<SwarmAlert[]>([]);
+  /** Pending deep link into the Board; the Board consumes and clears it. */
+  boardFocus = $state<SwarmBoardFocus | null>(null);
+  /** Members tab filter, settable from the header / Overview attention chips. */
+  membersFilter = $state<SwarmMembersFilter>('all');
+  /** Text for the panel's single polite `role="status"` region. */
+  announcement = $state('');
+  /** Coarse clock (30s) so relative times and the stale-working check stay fresh. */
+  nowMs = $state(Date.now());
 
   // --- Chat scoping ---
   currentChatId = $state<string | null>(null);
@@ -96,6 +183,40 @@ export class SwarmStore {
   chatAlerts = $derived<SwarmAlert[]>(
     this.alerts.filter((a) => this.chatSwarms.some((s) => s.id === a.swarm_id))
   );
+  /** Stall alerts for the selected swarm, newest per target. */
+  private stallAlertAt = $derived.by(() => {
+    const map = new Map<string, number>();
+    for (const a of this.alerts) {
+      if (a.kind === 'stall' && a.swarm_id === this.selectedSwarmId) {
+        map.set(a.target, Math.max(map.get(a.target) ?? 0, a.at));
+      }
+    }
+    return map;
+  });
+  /** member name -> human-readable reason it needs attention (absent when fine). */
+  attentionByName = $derived.by(() => {
+    const map = new Map<string, string>();
+    for (const m of this.snapshot?.members ?? []) {
+      const reason = this.computeAttention(m);
+      if (reason) map.set(m.name, reason);
+    }
+    return map;
+  });
+  /** Non-killed workers bucketed by visual state (attention wins over the raw state). */
+  memberCounts = $derived.by(() => {
+    const counts: Record<SwarmVisualState, number> = {
+      working: 0,
+      waiting: 0,
+      stopped: 0,
+      killed: 0,
+      attention: 0
+    };
+    for (const m of this.snapshot?.members ?? []) {
+      if (m.name === 'coordinator') continue;
+      counts[this.visualState(m)] += 1;
+    }
+    return counts;
+  });
   /** Board messages of the active snapshot filtered by `selectedChannel`. */
   boardMessages = $derived<SwarmBoardMessage[]>(
     (this.snapshot?.board ?? []).filter(
@@ -104,6 +225,10 @@ export class SwarmStore {
   );
 
   private lastAlertAt = 0;
+  private announceTimer: ReturnType<typeof setTimeout> | null = null;
+  private clockTimer: ReturnType<typeof setInterval> | null = null;
+  private clockUsers = 0;
+  private boardReadMarks = new Map<string, number>();
   private autoSelected = false;
   private snapshotRequestId = 0;
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
@@ -122,6 +247,85 @@ export class SwarmStore {
   swarmsForChat(chatId: string | null | undefined): SwarmMeta[] {
     if (!chatId) return [];
     return this.swarms.filter((s) => s.chat_id === chatId);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Attention & display state
+  // ---------------------------------------------------------------------------
+
+  private computeAttention(m: SwarmMember): string | null {
+    if (m.state === 'killed') return null;
+    if (m.last_error) return 'error';
+    if (m.quota_exhausted) return 'quota exhausted';
+    const stallAt = this.stallAlertAt.get(m.name);
+    if (stallAt && stallAt > timeOf(m.last_post_at ?? undefined)) return 'stalled';
+    if (m.state === 'working') {
+      const since = timeOf(m.activity?.updated_at) || timeOf(m.updated_at);
+      if (since && this.nowMs - since > STALE_WORKING_MS) return 'no activity for 5m+';
+    }
+    return null;
+  }
+
+  /** Reason the member needs attention, or null. */
+  attention(member: Pick<SwarmMember, 'name'> | string): string | null {
+    const name = typeof member === 'string' ? member : member.name;
+    return this.attentionByName.get(name) ?? null;
+  }
+
+  visualState(m: { name: string; state: SwarmMemberState }): SwarmVisualState {
+    if (m.state === 'killed') return 'killed';
+    return this.attentionByName.has(m.name) ? 'attention' : m.state;
+  }
+
+  memberByName(name: string): SwarmMember | null {
+    return this.snapshot?.members.find((m) => m.name === name) ?? null;
+  }
+
+  /** Start the shared 30s clock; returns a release function (ref-counted). */
+  useClock(): () => void {
+    this.clockUsers += 1;
+    if (!this.clockTimer) {
+      this.nowMs = Date.now();
+      this.clockTimer = setInterval(() => (this.nowMs = Date.now()), CLOCK_TICK_MS);
+    }
+    return () => {
+      this.clockUsers = Math.max(0, this.clockUsers - 1);
+      if (this.clockUsers === 0 && this.clockTimer) {
+        clearInterval(this.clockTimer);
+        this.clockTimer = null;
+      }
+    };
+  }
+
+  /** Polite screen-reader announcement; re-announces identical text by clearing first. */
+  announce(text: string) {
+    if (this.announceTimer) clearTimeout(this.announceTimer);
+    this.announcement = '';
+    this.announceTimer = setTimeout(() => {
+      this.announceTimer = null;
+      this.announcement = text;
+    }, 60);
+  }
+
+  /** Switch to the Board and ask it to jump to a post (`seq`) or filter by `author`. */
+  focusBoard(focus: SwarmBoardFocus) {
+    this.boardFocus = { ...focus };
+    this.setActiveSubTab('board');
+  }
+
+  /** Switch to Members, optionally filtered to members needing attention. */
+  openMembers(filter: SwarmMembersFilter = 'all') {
+    this.membersFilter = filter;
+    this.setActiveSubTab('members');
+  }
+
+  /** Board seq the user had read up to when they last left the Board for this swarm. */
+  boardReadMark(swarmId: string): number | undefined {
+    return this.boardReadMarks.get(swarmId);
+  }
+
+  setBoardReadMark(swarmId: string, seq: number) {
+    this.boardReadMarks.set(swarmId, Math.max(seq, this.boardReadMarks.get(swarmId) ?? 0));
   }
 
   // ---------------------------------------------------------------------------
@@ -160,6 +364,8 @@ export class SwarmStore {
     this.snapshot = null;
     this.snapshotError = null;
     this.actionError = null;
+    this.boardFocus = null;
+    this.membersFilter = 'all';
     const savedChannel = this.currentChatId ? this.channelByChat.get(this.currentChatId) : undefined;
     this.selectedChannel = savedChannel ?? 'main';
     this.clearSnapshotTimer();
@@ -285,9 +491,9 @@ export class SwarmStore {
     }
   }
 
-  async stopActiveSwarm(): Promise<void> {
+  async stopActiveSwarm(): Promise<boolean> {
     const swarmId = this.selectedSwarmId;
-    if (!swarmId) return;
+    if (!swarmId) return false;
     this.actionError = null;
     try {
       const meta = await swarmApi.stopSwarm(swarmId);
@@ -297,8 +503,10 @@ export class SwarmStore {
         s.overview.status = meta.status;
       });
       void this.refreshSnapshot(swarmId, { quiet: true });
+      return true;
     } catch (e) {
       this.actionError = errMsg(e, 'Failed to stop clank');
+      return false;
     }
   }
 
@@ -335,15 +543,17 @@ export class SwarmStore {
     }
   }
 
-  async killMember(name: string): Promise<void> {
+  async killMember(name: string): Promise<boolean> {
     const swarmId = this.selectedSwarmId;
-    if (!swarmId) return;
+    if (!swarmId) return false;
     this.actionError = null;
     try {
       await swarmApi.killSwarmMember(swarmId, name);
       void this.refreshSnapshot(swarmId, { quiet: true });
+      return true;
     } catch (e) {
       this.actionError = errMsg(e, `Failed to kill ${name}`);
+      return false;
     }
   }
 
@@ -353,9 +563,9 @@ export class SwarmStore {
     backend?: SwarmBackendKind,
     effort?: string,
     reason?: string
-  ): Promise<void> {
+  ): Promise<boolean> {
     const swarmId = this.selectedSwarmId;
-    if (!swarmId) return;
+    if (!swarmId) return false;
     this.actionError = null;
     try {
       const member = await swarmApi.changeSwarmMemberModel(swarmId, name, {
@@ -368,8 +578,10 @@ export class SwarmStore {
         s.members = upsertByName(s.members, member);
       });
       this.scheduleSnapshotRefresh(swarmId);
+      return true;
     } catch (e) {
       this.actionError = errMsg(e, `Failed to change model for ${name}`);
+      return false;
     }
   }
 

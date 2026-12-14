@@ -346,3 +346,14 @@ export interface SwarmMembersResponse {
 }
 
 export type SwarmSubTab = 'overview' | 'board' | 'members' | 'graph';
+
+/** Cross-tab deep link consumed (then cleared) by the Board tab. */
+export interface SwarmBoardFocus {
+  seq?: number;
+  author?: string;
+}
+
+/** Display state: a member state, or `attention` when it needs a human (error, quota, stall). */
+export type SwarmVisualState = SwarmMemberState | 'attention';
+
+export type SwarmMembersFilter = 'all' | 'attention';
