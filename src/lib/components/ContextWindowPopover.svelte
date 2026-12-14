@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import { ArrowRightLeft, RotateCcw } from 'lucide-svelte';
   import {
     formatExactTokenCount,
@@ -17,7 +18,12 @@
   let { placement = 'up' }: Props = $props();
 
   let open = $state(false);
+  let anchorEl = $state<HTMLDivElement | null>(null);
   let triggerEl = $state<HTMLButtonElement | null>(null);
+  let resetBtnEl = $state<HTMLButtonElement | null>(null);
+  let cancelResetBtnEl = $state<HTMLButtonElement | null>(null);
+  let confirmingReset = $state(false);
+  let resetting = $state(false);
   let popoverEl = $state<HTMLDivElement | null>(null);
   let popoverStyle = $state('');
 
@@ -113,6 +119,7 @@
   function closePopover(restoreFocus = false) {
     if (!open) return;
     open = false;
+    confirmingReset = false;
     if (restoreFocus) {
       requestAnimationFrame(() => triggerEl?.focus());
     }
@@ -127,19 +134,62 @@
   });
 
   function handlePopoverKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      closePopover(true);
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (resetting) return;
+    if (confirmingReset) void cancelReset();
+    else closePopover(true);
+  }
+
+  function handleAnchorFocusout(e: FocusEvent) {
+    if (!open) return;
+    const next = e.relatedTarget;
+    if (next instanceof Node && anchorEl?.contains(next)) return;
+    if (next instanceof Node) {
+      closePopover();
+      return;
     }
+    // Window blur (app switch) also reports a null relatedTarget; keep the popover for when the user returns.
+    if (!document.hasFocus()) return;
+    requestAnimationFrame(() => {
+      if (!open || !anchorEl) return;
+      if (!anchorEl.contains(document.activeElement)) closePopover();
+    });
+  }
+
+  async function armReset() {
+    if (!canReset) return;
+    confirmingReset = true;
+    await tick();
+    cancelResetBtnEl?.focus();
+  }
+
+  async function cancelReset() {
+    confirmingReset = false;
+    await tick();
+    if (resetBtnEl) resetBtnEl.focus();
+    else popoverEl?.focus();
   }
 
   async function handleResetContext() {
     const chatId = store.activeChatId;
-    if (!chatId || !canReset) return;
-    await store.resetChatContext(chatId);
+    if (!chatId || !canReset || resetting) return;
+    resetting = true;
+    try {
+      await store.resetChatContext(chatId);
+    } finally {
+      resetting = false;
+    }
     closePopover(true);
   }
+
+  $effect(() => {
+    if (!confirmingReset || canReset || resetting) return;
+    // The confirm row's buttons unmount with it; park focus on the popover so it isn't dropped to <body>.
+    if (anchorEl?.contains(document.activeElement)) popoverEl?.focus();
+    confirmingReset = false;
+  });
 
   function handleOpenHandoff() {
     if (!canHandoff) return;
@@ -150,7 +200,7 @@
   $effect(() => {
     const onClosePopovers = (e: Event) => {
       if ((e as CustomEvent).detail !== 'context-window-popover' && open) {
-        open = false;
+        closePopover();
       }
     };
     window.addEventListener('clankers:close-popovers', onClosePopovers);
@@ -177,7 +227,7 @@
   });
 </script>
 
-<div class="ctx-win-anchor">
+<div class="ctx-win-anchor" bind:this={anchorEl} onfocusout={handleAnchorFocusout}>
   <button
     bind:this={triggerEl}
     type="button"
@@ -321,23 +371,56 @@
             {/if}
           </div>
         </div>
-      {:else if resolved.isEstimated}
-        <div class="ctx-win-note">
-          Estimated from conversation length. Exact token usage updates automatically during agent turns.
-        </div>
-      {:else if resolved.used === 0}
-        <div class="ctx-win-note">
-          Empty context window. Usage updates live as messages and tool outputs accumulate.
-        </div>
       {/if}
+      <div class="ctx-win-note-live" aria-live="polite">
+        {#if !resolved.turnBreakdown && resolved.isEstimated}
+          <div class="ctx-win-note">
+            Estimated from conversation length. Exact token usage updates automatically during agent turns.
+          </div>
+        {:else if !resolved.turnBreakdown && resolved.used === 0}
+          <div class="ctx-win-note">
+            Empty context window. Usage updates live as messages and tool outputs accumulate.
+          </div>
+        {/if}
+      </div>
 
-      {#if store.activeChatId && (canReset || canHandoff)}
+      {#if confirmingReset}
+        <div class="ctx-win-confirm" role="group" aria-labelledby="ctx-win-reset-consequence">
+          <p id="ctx-win-reset-consequence" class="ctx-win-confirm-text">
+            Agent forgets this conversation; messages stay.
+          </p>
+          <div class="ctx-win-confirm-actions">
+            <button
+              type="button"
+              class="btn btn-secondary"
+              bind:this={cancelResetBtnEl}
+              aria-disabled={resetting ? 'true' : undefined}
+              onclick={() => {
+                if (!resetting) void cancelReset();
+              }}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger"
+              aria-disabled={resetting ? 'true' : undefined}
+              aria-describedby="ctx-win-reset-consequence"
+              onclick={() => void handleResetContext()}
+            >
+              <RotateCcw size={12} aria-hidden="true" />
+              <span>{resetting ? 'Resetting…' : 'Reset context'}</span>
+            </button>
+          </div>
+        </div>
+      {:else if store.activeChatId && (canReset || canHandoff)}
         <div class="ctx-win-actions">
           {#if canReset}
             <button
               type="button"
               class="ctx-win-action-btn"
-              onclick={() => void handleResetContext()}
+              bind:this={resetBtnEl}
+              onclick={() => void armReset()}
             >
               <RotateCcw size={12} aria-hidden="true" />
               <span>Reset context</span>
@@ -606,6 +689,38 @@
     font-size: 11.5px;
     color: var(--text-secondary);
     line-height: 1.4;
+  }
+
+  .ctx-win-note-live:empty {
+    display: none;
+  }
+
+  .ctx-win-confirm {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--danger-border);
+    background: var(--danger-soft);
+  }
+
+  .ctx-win-confirm-text {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text-primary);
+  }
+
+  .ctx-win-confirm-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .ctx-win-confirm-actions .btn {
+    height: 28px;
+    font-size: 12px;
   }
 
   .ctx-win-actions {

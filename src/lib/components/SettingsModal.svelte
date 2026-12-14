@@ -1,6 +1,6 @@
 <script lang="ts">
+  import { onDestroy, tick } from 'svelte';
   import {
-    X,
     RefreshCw,
     CheckCircle2,
     AlertCircle,
@@ -19,9 +19,9 @@
   import { store } from '../stores/app.svelte';
   import { teamStore } from '../stores/team.svelte';
   import type { TeamBrainConfig, TeamBrainMode, TeamConnectionTestResult } from '../teamTypes';
-  import { focusTrap } from '../focusTrap';
   import { getPermissionModesForAgent } from '../permissions';
   import type { AgentStatusView } from '../types';
+  import Modal from './Modal.svelte';
 
   type SettingsTab = 'general' | 'agents' | 'providers' | 'integrations' | 'brain';
   const TABS: { id: SettingsTab; label: string }[] = [
@@ -172,6 +172,74 @@
   let savingAgent = $state(false);
   let agentError = $state<string | null>(null);
 
+  let confirmingDeleteId = $state<string | null>(null);
+  let deletingAgentId = $state<string | null>(null);
+  let cancelDeleteEl = $state<HTMLButtonElement | null>(null);
+  let agentsRefreshEl = $state<HTMLButtonElement | null>(null);
+  let destroyed = false;
+
+  type AutoSaveKey = 'antigravity_cli_path' | 'antigravity_model' | 'claude_cli_path' | 'claude_model';
+  const AUTO_SAVE_MS = 400;
+  const SAVED_HINT_MS = 2000;
+
+  // Local drafts so an in-flight save can't overwrite what the user is still typing.
+  let fieldDrafts = $state<Record<AutoSaveKey, string>>({
+    antigravity_cli_path: store.settings.antigravity_cli_path ?? '',
+    antigravity_model: store.settings.antigravity_model ?? '',
+    claude_cli_path: store.settings.claude_cli_path ?? '',
+    claude_model: store.settings.claude_model ?? ''
+  });
+  let savedField = $state<AutoSaveKey | null>(null);
+  const saveTimers = new Map<AutoSaveKey, ReturnType<typeof setTimeout>>();
+  let savedHintTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const agentFormDirty = $derived(
+    Boolean(
+      agentId.trim() ||
+        agentName.trim() ||
+        agentDescription.trim() ||
+        agentCommand.trim() ||
+        agentArgs.trim() ||
+        agentDefaultModel.trim()
+    )
+  );
+  const credentialsDirty = $derived(
+    linearKeyDraft !== (store.settings.linear_api_key ?? '') ||
+      slackTokenDraft !== (store.settings.slack_bot_token ?? '')
+  );
+  const dirty = $derived(agentFormDirty || credentialsDirty);
+  const submitting = $derived(savingAgent || savingExternalKeys || deletingAgentId !== null);
+
+  function updateDraft(key: AutoSaveKey, value: string) {
+    fieldDrafts[key] = value;
+    const pending = saveTimers.get(key);
+    if (pending) clearTimeout(pending);
+    saveTimers.set(key, setTimeout(() => void flushSave(key), AUTO_SAVE_MS));
+  }
+
+  async function flushSave(key: AutoSaveKey) {
+    const pending = saveTimers.get(key);
+    if (pending) clearTimeout(pending);
+    saveTimers.delete(key);
+    const value = fieldDrafts[key];
+    if (value === store.settings[key]) return;
+    await store.patchSettings({ [key]: value });
+    if (destroyed) return;
+    // patchSettings reports its own failures; only confirm when the server echoed our value.
+    if (store.settings[key] !== value) return;
+    savedField = key;
+    if (savedHintTimer) clearTimeout(savedHintTimer);
+    savedHintTimer = setTimeout(() => {
+      if (savedField === key) savedField = null;
+    }, SAVED_HINT_MS);
+  }
+
+  onDestroy(() => {
+    destroyed = true;
+    for (const key of [...saveTimers.keys()]) void flushSave(key);
+    if (savedHintTimer) clearTimeout(savedHintTimer);
+  });
+
   $effect(() => {
     if (activeTab === 'providers') {
       void store.refreshIntegrations();
@@ -186,6 +254,7 @@
   });
 
   function close() {
+    for (const key of [...saveTimers.keys()]) void flushSave(key);
     store.settingsOpen = false;
   }
 
@@ -213,7 +282,14 @@
         linear_api_key: linearKey,
         slack_bot_token: slackToken
       });
-      store.showToast('API credentials saved');
+      const saved =
+        (store.settings.linear_api_key ?? '') === linearKey &&
+        (store.settings.slack_bot_token ?? '') === slackToken;
+      if (saved) {
+        linearKeyDraft = linearKey;
+        slackTokenDraft = slackToken;
+        store.showToast('API credentials saved', { variant: 'success' });
+      }
     } finally {
       savingExternalKeys = false;
     }
@@ -223,9 +299,11 @@
     testingId = id;
     try {
       const check = await store.testIntegration(id);
-      store.showToast(`${check.name}: ${check.available ? 'Connected' : 'Unavailable'}`);
+      store.showToast(`${check.name}: ${check.available ? 'Connected' : 'Unavailable'}`, {
+        variant: check.available ? 'success' : 'error'
+      });
     } catch (e: any) {
-      store.showToast(e?.message || 'Test failed');
+      store.showToast(e?.message || 'Test failed', { variant: 'error' });
     } finally {
       testingId = null;
     }
@@ -235,7 +313,7 @@
     refreshingModels = true;
     try {
       await store.refreshProviderModels(true);
-      store.showToast('Models refreshed');
+      store.showToast('Models refreshed', { variant: 'success' });
     } finally {
       refreshingModels = false;
     }
@@ -254,7 +332,7 @@
     refreshingExternal = true;
     try {
       await store.refreshExternalStatus();
-      store.showToast('Integration status refreshed');
+      store.showToast('Integration status refreshed', { variant: 'success' });
     } finally {
       refreshingExternal = false;
     }
@@ -274,15 +352,45 @@
         enabled: !agent.enabled
       });
     } catch (e: any) {
-      store.showToast(e?.message || 'Failed to update agent');
+      store.showToast(e?.message || 'Failed to update agent', { variant: 'error' });
     }
   }
 
-  async function removeAgent(id: string) {
+  async function armDelete(id: string) {
+    confirmingDeleteId = id;
+    await tick();
+    cancelDeleteEl?.focus();
+  }
+
+  async function cancelDelete() {
+    const id = confirmingDeleteId;
+    confirmingDeleteId = null;
+    await tick();
+    if (id) document.getElementById(`agent-delete-${id}`)?.focus();
+  }
+
+  function handleConfirmKeydown(e: KeyboardEvent) {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (deletingAgentId) return;
+    void cancelDelete();
+  }
+
+  async function removeAgent(agent: AgentStatusView) {
+    if (deletingAgentId) return;
+    deletingAgentId = agent.id;
     try {
-      await store.deleteAgent(id);
+      await store.deleteAgent(agent.id);
+      confirmingDeleteId = null;
+      store.showToast(`Deleted agent ${agent.name}`, { variant: 'success' });
+      // The deleted row held focus; keep it inside the modal so focusTrap still applies.
+      await tick();
+      (agentsRefreshEl ?? tablistEl?.querySelector<HTMLElement>('[aria-selected="true"]'))?.focus();
     } catch (e: any) {
-      store.showToast(e?.message || 'Failed to delete agent');
+      store.showToast(e?.message || 'Failed to delete agent', { variant: 'error' });
+    } finally {
+      deletingAgentId = null;
     }
   }
 
@@ -326,812 +434,776 @@
       savingAgent = false;
     }
   }
-  let pointerDownInside = false;
-
-  function handleBackdropPointerDown(e: PointerEvent) {
-    pointerDownInside = e.target !== e.currentTarget;
-  }
-
-  function handleBackdropClick(e: MouseEvent) {
-    const wasInside = pointerDownInside;
-    pointerDownInside = false;
-    if (e.target === e.currentTarget && !wasInside) {
-      close();
-    }
-  }
 </script>
 
-<!-- svelte-ignore a11y_click_events_have_key_events -->
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<div
-  class="modal-backdrop"
-  onpointerdown={handleBackdropPointerDown}
-  onclick={handleBackdropClick}
->
+<Modal open={store.settingsOpen} onClose={close} title="Settings" maxWidth="600px" {dirty} {submitting}>
   <div
-    use:focusTrap
-    class="modal-card"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="settings-title"
-    tabindex="-1"
-    onclick={(e) => e.stopPropagation()}
+    bind:this={tablistEl}
+    class="tabs"
+    role="tablist"
+    aria-label="Settings sections"
   >
-    <header class="modal-header">
-      <h2 id="settings-title">Settings</h2>
-      <button type="button" class="close-btn" onclick={close} aria-label="Close settings">
-        <X size={16} />
+    {#each TABS as tab, idx (tab.id)}
+      {@const selected = activeTab === tab.id}
+      <button
+        type="button"
+        role="tab"
+        id={`settings-tab-${tab.id}`}
+        aria-selected={selected}
+        aria-controls={selected ? `settings-panel-${tab.id}` : undefined}
+        tabindex={selected ? 0 : -1}
+        class="tab-btn"
+        class:active={selected}
+        onclick={() => (store.settingsTab = tab.id)}
+        onkeydown={(e) => handleTabKeydown(e, idx)}
+      >
+        {tab.label}
       </button>
-    </header>
+    {/each}
+  </div>
 
-    <div
-      bind:this={tablistEl}
-      class="tabs"
-      role="tablist"
-      aria-label="Settings sections"
-    >
-      {#each TABS as tab, idx (tab.id)}
-        {@const selected = activeTab === tab.id}
-        <button
-          type="button"
-          role="tab"
-          id={`settings-tab-${tab.id}`}
-          aria-selected={selected}
-          aria-controls={`settings-panel-${tab.id}`}
-          tabindex={selected ? 0 : -1}
-          class="tab-btn"
-          class:active={selected}
-          onclick={() => (store.settingsTab = tab.id)}
-          onkeydown={(e) => handleTabKeydown(e, idx)}
-        >
-          {tab.label}
-        </button>
-      {/each}
-    </div>
-
-    <div class="modal-body">
-      {#if activeTab === 'general'}
-        <div id="settings-panel-general" role="tabpanel" aria-labelledby="settings-tab-general" class="tab-content">
-          <div class="field-row">
-            <label for="setting-theme">Theme</label>
-            <select
-              id="setting-theme"
-              value={store.settings.theme}
-              onchange={(e) =>
-                void store.patchSettings({ theme: (e.currentTarget as HTMLSelectElement).value })}
-            >
-              <option value="Follow system">Follow system</option>
-              <option value="Dark">Dark</option>
-              <option value="Light">Light</option>
-            </select>
-          </div>
-
-          <div class="field-row">
-            <label for="setting-accent">Accent color</label>
-            <select
-              id="setting-accent"
-              value={['Indigo', 'Blue', 'Graphite'].includes(store.settings.accent)
-                ? store.settings.accent
-                : 'Indigo'}
-              onchange={(e) =>
-                void store.patchSettings({ accent: (e.currentTarget as HTMLSelectElement).value })}
-            >
-              <option value="Indigo">Indigo</option>
-              <option value="Blue">Blue</option>
-              <option value="Graphite">Graphite</option>
-            </select>
-          </div>
-
-          <div class="field-row">
-            <label for="setting-cmd-enter">Send with Cmd/Ctrl + Enter</label>
-            <input
-              id="setting-cmd-enter"
-              type="checkbox"
-              checked={store.settings.send_with_cmd_enter}
-              onchange={(e) =>
-                void store.patchSettings({
-                  send_with_cmd_enter: (e.currentTarget as HTMLInputElement).checked
-                })}
-            />
-          </div>
+  <div class="settings-panels">
+    {#if activeTab === 'general'}
+      <div id="settings-panel-general" role="tabpanel" aria-labelledby="settings-tab-general" class="tab-content">
+        <div class="field-row">
+          <label for="setting-theme">Theme</label>
+          <select
+            id="setting-theme"
+            value={store.settings.theme}
+            onchange={(e) =>
+              void store.patchSettings({ theme: (e.currentTarget as HTMLSelectElement).value })}
+          >
+            <option value="Follow system">Follow system</option>
+            <option value="Dark">Dark</option>
+            <option value="Light">Light</option>
+          </select>
         </div>
-      {:else if activeTab === 'agents'}
-        <div id="settings-panel-agents" role="tabpanel" aria-labelledby="settings-tab-agents" class="tab-content">
-          <div class="provider-toolbar">
-            <span class="hint">Manage ACP and CLI coding agents configured in agents.json.</span>
-            <button
-              type="button"
-              class="btn-secondary"
-              onclick={() => void store.refreshAgents()}
-            >
-              <RefreshCw size={13} />
-              <span>Refresh</span>
-            </button>
-          </div>
 
-          <ul class="agent-list" role="list">
-            {#each store.agents as agent (agent.id)}
-              <li class="provider-card">
-                <div class="provider-hdr">
-                  <div class="provider-title">
-                    <Bot size={15} />
-                    <strong>{agent.name}</strong>
-                    <span class="mono-pill">{agent.id}</span>
-                    <span class="status-pill" class:ok={agent.available}>
-                      {#if agent.available}
-                        <CheckCircle2 size={11} /> Available
-                      {:else}
-                        <AlertCircle size={11} /> Unavailable
-                      {/if}
-                    </span>
-                  </div>
-                  <div class="agent-row-controls">
-                    <label class="toggle-inline" for={`agent-enable-${agent.id}`}>
-                      <input
-                        id={`agent-enable-${agent.id}`}
-                        type="checkbox"
-                        checked={agent.enabled}
-                        onchange={() => void toggleAgentEnabled(agent)}
-                      />
-                      <span>Enabled</span>
-                    </label>
-                    {#if !agent.builtin}
-                      <button
-                        type="button"
-                        class="btn-danger-icon"
-                        onclick={() => void removeAgent(agent.id)}
-                        aria-label={`Delete agent ${agent.name}`}
-                        title="Delete custom agent"
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    {/if}
-                  </div>
-                </div>
-                {#if agent.description}
-                  <p class="provider-detail">{agent.description}</p>
-                {/if}
-                <div class="agent-cmd-line">
-                  <span class="mono-pill">{agent.transport}</span>
-                  <code class="selectable">
-                    {agent.resolved_command || agent.command}
-                    {agent.args.length > 0 ? ` ${agent.args.join(' ')}` : ''}
-                  </code>
-                </div>
-              </li>
-            {/each}
-          </ul>
-
-          <form class="provider-card" onsubmit={(e) => void handleAddAgent(e)}>
-            <div class="provider-title">
-              <Plus size={14} />
-              <strong>Add custom ACP agent</strong>
-            </div>
-
-            {#if agentError}
-              <p class="form-err" role="alert">{agentError}</p>
-            {/if}
-
-            <div class="field-grid">
-              <label for="new-agent-id">Agent ID</label>
-              <input
-                id="new-agent-id"
-                type="text"
-                placeholder="e.g. codex-acp"
-                bind:value={agentId}
-                required
-              />
-
-              <label for="new-agent-name">Display name</label>
-              <input
-                id="new-agent-name"
-                type="text"
-                placeholder="e.g. Codex ACP"
-                bind:value={agentName}
-                required
-              />
-
-              <label for="new-agent-transport">Transport</label>
-              <select id="new-agent-transport" bind:value={agentTransport}>
-                <option value="acp">ACP (JSON-RPC stdio)</option>
-              </select>
-
-              <label for="new-agent-command">Command</label>
-              <input
-                id="new-agent-command"
-                type="text"
-                placeholder="e.g. npx or /usr/local/bin/my-agent"
-                bind:value={agentCommand}
-                required
-              />
-
-              <label for="new-agent-args">Arguments</label>
-              <input
-                id="new-agent-args"
-                type="text"
-                placeholder="Space-separated args (e.g. acp --stdio)"
-                bind:value={agentArgs}
-              />
-
-              <label for="new-agent-model">Default model</label>
-              <input
-                id="new-agent-model"
-                type="text"
-                placeholder="Optional default model"
-                bind:value={agentDefaultModel}
-              />
-
-              <label for="new-agent-desc">Description</label>
-              <input
-                id="new-agent-desc"
-                type="text"
-                placeholder="Short description"
-                bind:value={agentDescription}
-              />
-            </div>
-
-            <div class="form-actions">
-              <button type="submit" class="btn-primary" disabled={savingAgent}>
-                <Plus size={13} />
-                <span>{savingAgent ? 'Saving…' : 'Add Agent'}</span>
-              </button>
-            </div>
-          </form>
+        <div class="field-row">
+          <label for="setting-accent">Accent color</label>
+          <select
+            id="setting-accent"
+            value={['Indigo', 'Blue', 'Graphite'].includes(store.settings.accent)
+              ? store.settings.accent
+              : 'Indigo'}
+            onchange={(e) =>
+              void store.patchSettings({ accent: (e.currentTarget as HTMLSelectElement).value })}
+          >
+            <option value="Indigo">Indigo</option>
+            <option value="Blue">Blue</option>
+            <option value="Graphite">Graphite</option>
+          </select>
         </div>
-      {:else if activeTab === 'providers'}
-        <div id="settings-panel-providers" role="tabpanel" aria-labelledby="settings-tab-providers" class="tab-content">
-          <div class="provider-toolbar">
-            <span class="hint">Models are discovered from your local Antigravity and Claude CLIs.</span>
-            <button
-              type="button"
-              class="btn-secondary"
-              disabled={refreshingModels}
-              onclick={() => void refreshModels()}
-            >
-              <RefreshCw size={13} />
-              <span>{refreshingModels ? 'Refreshing…' : 'Refresh models'}</span>
-            </button>
-          </div>
 
-          <!-- Antigravity ACP -->
-          <section class="provider-card" aria-label="Antigravity ACP settings">
-            <div class="provider-hdr">
-              <div class="provider-title">
-                <Sparkles size={15} />
-                <strong>Antigravity ACP</strong>
-                {#if store.integrations?.antigravity}
-                  <span
-                    class="status-pill"
-                    class:ok={store.integrations.antigravity.available}
-                  >
-                    {#if store.integrations.antigravity.available}
-                      <CheckCircle2 size={12} /> Connected
+        <div class="field-row">
+          <label for="setting-cmd-enter">Send with Cmd/Ctrl + Enter</label>
+          <input
+            id="setting-cmd-enter"
+            type="checkbox"
+            checked={store.settings.send_with_cmd_enter}
+            onchange={(e) =>
+              void store.patchSettings({
+                send_with_cmd_enter: (e.currentTarget as HTMLInputElement).checked
+              })}
+          />
+        </div>
+      </div>
+    {:else if activeTab === 'agents'}
+      <div id="settings-panel-agents" role="tabpanel" aria-labelledby="settings-tab-agents" class="tab-content">
+        <div class="provider-toolbar">
+          <span class="hint">Manage ACP and CLI coding agents configured in agents.json.</span>
+          <button
+            type="button"
+            class="btn btn-secondary"
+            bind:this={agentsRefreshEl}
+            onclick={() => void store.refreshAgents()}
+          >
+            <RefreshCw size={13} aria-hidden="true" />
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        <ul class="agent-list" role="list">
+          {#each store.agents as agent (agent.id)}
+            <li class="provider-card">
+              <div class="provider-hdr">
+                <div class="provider-title">
+                  <Bot size={15} />
+                  <strong>{agent.name}</strong>
+                  <span class="mono-pill">{agent.id}</span>
+                  <span class="status-pill" class:ok={agent.available}>
+                    {#if agent.available}
+                      <CheckCircle2 size={11} /> Available
                     {:else}
-                      <AlertCircle size={12} /> Unavailable
+                      <AlertCircle size={11} /> Unavailable
                     {/if}
                   </span>
-                {/if}
-              </div>
-              <button
-                type="button"
-                class="btn-secondary"
-                disabled={testingId === 'antigravity'}
-                onclick={() => void runTest('antigravity')}
-              >
-                {testingId === 'antigravity' ? 'Checking…' : 'Test'}
-              </button>
-            </div>
-            {#if store.integrations?.antigravity?.detail}
-              <p class="provider-detail">{store.integrations.antigravity.detail}</p>
-            {/if}
-
-            <div class="field-grid">
-              <label for="agy-cli">CLI path (optional)</label>
-              <input
-                id="agy-cli"
-                type="text"
-                placeholder="agy"
-                value={store.settings.antigravity_cli_path}
-                onblur={(e) =>
-                  void store.patchSettings({
-                    antigravity_cli_path: (e.currentTarget as HTMLInputElement).value
-                  })}
-              />
-
-              <label for="agy-model">Default model</label>
-              <input
-                id="agy-model"
-                type="text"
-                placeholder="neon"
-                value={store.settings.antigravity_model}
-                onblur={(e) =>
-                  void store.patchSettings({
-                    antigravity_model: (e.currentTarget as HTMLInputElement).value
-                  })}
-              />
-
-              <label for="agy-perm">Permission mode</label>
-              <select
-                id="agy-perm"
-                value={store.settings.antigravity_permission_mode}
-                onchange={(e) =>
-                  void store.patchSettings({
-                    antigravity_permission_mode: (e.currentTarget as HTMLSelectElement).value
-                  })}
-              >
-                {#each getPermissionModesForAgent('agy', store.providerModels, store.agents) as mode (mode.id)}
-                  <option value={mode.id}>{mode.name}</option>
-                {/each}
-              </select>
-            </div>
-
-            {#if store.antigravityUsage?.available && store.antigravityUsage.groups.length > 0}
-              <div class="quota-box">
-                <div class="quota-hdr">
-                  <span>Antigravity Quota</span>
-                  <button
-                    type="button"
-                    class="link-btn"
-                    disabled={refreshingUsage}
-                    onclick={() => void refreshUsage()}
-                  >
-                    {refreshingUsage ? 'Updating…' : 'Refresh'}
-                  </button>
                 </div>
-                {#each store.antigravityUsage.groups as grp}
-                  {#each grp.buckets as b}
-                    <div class="quota-row">
-                      <span>{b.name}</span>
-                      <span>{Math.round(b.remaining_pct)}% left</span>
-                    </div>
-                  {/each}
-                {/each}
+                <div class="agent-row-controls">
+                  <label class="toggle-inline" for={`agent-enable-${agent.id}`}>
+                    <input
+                      id={`agent-enable-${agent.id}`}
+                      type="checkbox"
+                      checked={agent.enabled}
+                      onchange={() => void toggleAgentEnabled(agent)}
+                    />
+                    <span>Enabled</span>
+                  </label>
+                  {#if !agent.builtin && confirmingDeleteId !== agent.id}
+                    <button
+                      type="button"
+                      id={`agent-delete-${agent.id}`}
+                      class="btn btn-ghost icon-danger"
+                      onclick={() => void armDelete(agent.id)}
+                      aria-label={`Delete agent ${agent.name}`}
+                      title="Delete custom agent"
+                    >
+                      <Trash2 size={13} aria-hidden="true" />
+                    </button>
+                  {/if}
+                </div>
               </div>
-            {/if}
-          </section>
-
-          <!-- Claude Code -->
-          <section class="provider-card" aria-label="Claude Code settings">
-            <div class="provider-hdr">
-              <div class="provider-title">
-                <Cpu size={15} />
-                <strong>Claude Code</strong>
-                {#if store.integrations?.claude_code}
-                  <span
-                    class="status-pill"
-                    class:ok={store.integrations.claude_code.available}
-                  >
-                    {#if store.integrations.claude_code.available}
-                      <CheckCircle2 size={12} /> Connected
-                    {:else}
-                      <AlertCircle size={12} /> Unavailable
-                    {/if}
-                  </span>
-                {/if}
-              </div>
-              <button
-                type="button"
-                class="btn-secondary"
-                disabled={testingId === 'claude_code'}
-                onclick={() => void runTest('claude_code')}
-              >
-                {testingId === 'claude_code' ? 'Checking…' : 'Test'}
-              </button>
-            </div>
-            {#if store.integrations?.claude_code?.detail}
-              <p class="provider-detail">{store.integrations.claude_code.detail}</p>
-            {/if}
-
-            <div class="field-grid">
-              <label for="claude-cli">CLI path (optional)</label>
-              <input
-                id="claude-cli"
-                type="text"
-                placeholder="claude"
-                value={store.settings.claude_cli_path}
-                onblur={(e) =>
-                  void store.patchSettings({
-                    claude_cli_path: (e.currentTarget as HTMLInputElement).value
-                  })}
-              />
-
-              <label for="claude-model">Default model</label>
-              <input
-                id="claude-model"
-                type="text"
-                placeholder="sonnet"
-                value={store.settings.claude_model}
-                onblur={(e) =>
-                  void store.patchSettings({
-                    claude_model: (e.currentTarget as HTMLInputElement).value
-                  })}
-              />
-
-              <label for="claude-perm">Permission mode</label>
-              <select
-                id="claude-perm"
-                value={store.settings.claude_permission_mode}
-                onchange={(e) =>
-                  void store.patchSettings({
-                    claude_permission_mode: (e.currentTarget as HTMLSelectElement).value
-                  })}
-              >
-                {#each getPermissionModesForAgent('claude', store.providerModels, store.agents) as mode (mode.id)}
-                  <option value={mode.id}>{mode.name}</option>
-                {/each}
-              </select>
-            </div>
-          </section>
-        </div>
-      {:else if activeTab === 'integrations'}
-        <div id="settings-panel-integrations" role="tabpanel" aria-labelledby="settings-tab-integrations" class="tab-content">
-          <div class="provider-toolbar">
-            <span class="hint">External tools available to agents via the Clankers CLI &amp; approval gate.</span>
-            <button
-              type="button"
-              class="btn-secondary"
-              disabled={refreshingExternal}
-              onclick={() => void refreshExternal()}
-            >
-              <RefreshCw size={13} />
-              <span>{refreshingExternal ? 'Refreshing…' : 'Refresh'}</span>
-            </button>
-          </div>
-
-          <form class="provider-card" aria-label="API credentials" onsubmit={(e) => void saveExternalCredentials(e)}>
-            <div class="provider-title">
-              <KeyRound size={14} />
-              <strong>API Credentials</strong>
-            </div>
-            <p class="provider-detail">
-              Stored locally in Clankers settings and never exposed to agent subprocesses. Environment variables
-              <code>LINEAR_API_KEY</code> and <code>SLACK_BOT_TOKEN</code> are also supported as fallbacks.
-            </p>
-
-            <div class="field-grid">
-              <label for="setting-linear-api-key">Linear API key</label>
-              <div class="secret-input-row">
-                <input
-                  id="setting-linear-api-key"
-                  type={showLinearKey ? 'text' : 'password'}
-                  placeholder="lin_api_…"
-                  autocomplete="off"
-                  spellcheck="false"
-                  bind:value={linearKeyDraft}
-                />
-                <button
-                  type="button"
-                  class="icon-toggle"
-                  onclick={() => (showLinearKey = !showLinearKey)}
-                  aria-label={showLinearKey ? 'Hide Linear API key' : 'Show Linear API key'}
-                  aria-pressed={showLinearKey}
+              {#if confirmingDeleteId === agent.id}
+                <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+                <div
+                  class="confirm-row"
+                  role="group"
+                  aria-labelledby={`agent-delete-consequence-${agent.id}`}
+                  onkeydown={handleConfirmKeydown}
                 >
-                  {#if showLinearKey}
-                    <EyeOff size={13} />
-                  {:else}
-                    <Eye size={13} />
-                  {/if}
-                </button>
-              </div>
-
-              <label for="setting-slack-bot-token">Slack Bot token</label>
-              <div class="secret-input-row">
-                <input
-                  id="setting-slack-bot-token"
-                  type={showSlackToken ? 'text' : 'password'}
-                  placeholder="xoxb-…"
-                  autocomplete="off"
-                  spellcheck="false"
-                  bind:value={slackTokenDraft}
-                />
-                <button
-                  type="button"
-                  class="icon-toggle"
-                  onclick={() => (showSlackToken = !showSlackToken)}
-                  aria-label={showSlackToken ? 'Hide Slack Bot token' : 'Show Slack Bot token'}
-                  aria-pressed={showSlackToken}
-                >
-                  {#if showSlackToken}
-                    <EyeOff size={13} />
-                  {:else}
-                    <Eye size={13} />
-                  {/if}
-                </button>
-              </div>
-            </div>
-
-            <div class="form-actions">
-              <button type="submit" class="btn-primary" disabled={savingExternalKeys}>
-                <span>{savingExternalKeys ? 'Saving…' : 'Save credentials'}</span>
-              </button>
-            </div>
-          </form>
-
-          <section class="provider-card" aria-label="External integration statuses">
-            <div class="provider-title">
-              <Plug size={14} />
-              <strong>Integration Status</strong>
-            </div>
-
-            <div class="ext-status-list">
-              <div class="ext-status-row">
-                <div>
-                  <strong>Linear</strong>
-                  <div class="hint">Issue search, detail lookup, comments &amp; updates (approval gated)</div>
+                  <p id={`agent-delete-consequence-${agent.id}`} class="confirm-text" role="alert">
+                    Removes “{agent.name}” from agents.json. New chats can no longer use it.
+                  </p>
+                  <div class="confirm-actions">
+                    <button
+                      type="button"
+                      class="btn btn-secondary"
+                      bind:this={cancelDeleteEl}
+                      disabled={deletingAgentId === agent.id}
+                      onclick={() => void cancelDelete()}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-danger"
+                      aria-disabled={deletingAgentId === agent.id}
+                      onclick={() => void removeAgent(agent)}
+                    >
+                      <Trash2 size={13} aria-hidden="true" />
+                      <span>{deletingAgentId === agent.id ? 'Deleting…' : 'Delete agent'}</span>
+                    </button>
+                  </div>
                 </div>
-                <div class="badge-group">
-                  {#if store.externalStatus?.linear.configured}
-                    <span class="status-pill ok"><CheckCircle2 size={11} /> Configured</span>
-                  {:else}
-                    <span class="status-pill"><AlertCircle size={11} /> Not configured</span>
-                  {/if}
-                </div>
-              </div>
-
-              <div class="ext-status-row">
-                <div>
-                  <strong>Slack</strong>
-                  <div class="hint">Channel listing, history/threads &amp; posting (approval gated)</div>
-                </div>
-                <div class="badge-group">
-                  {#if store.externalStatus?.slack.configured}
-                    <span class="status-pill ok"><CheckCircle2 size={11} /> Configured</span>
-                  {:else}
-                    <span class="status-pill"><AlertCircle size={11} /> Not configured</span>
-                  {/if}
-                </div>
-              </div>
-
-              <div class="ext-status-row">
-                <div>
-                  <strong>Browser (Playwright)</strong>
-                  <div class="hint">Headless page capture &amp; screenshot gallery</div>
-                </div>
-                <div class="badge-group">
-                  {#if store.externalStatus?.browser.playwright_available}
-                    <span class="status-pill ok"><CheckCircle2 size={11} /> Playwright ready</span>
-                  {:else}
-                    <span class="status-pill"><AlertCircle size={11} /> Fallback mode</span>
-                  {/if}
-                </div>
-              </div>
-            </div>
-          </section>
-        </div>
-      {:else if activeTab === 'brain'}
-        <div id="settings-panel-brain" role="tabpanel" aria-labelledby="settings-tab-brain" class="tab-content">
-          <div class="provider-toolbar">
-            <span class="hint">
-              Choose where your Team personas think. Coding chats always run locally on this Mac.
-            </span>
-            <span
-              class="status-pill"
-              class:ok={teamStore.connectionStatus === 'connected'}
-              class:warn={teamStore.connectionStatus === 'connecting'}
-              role="status"
-              aria-live="polite"
-            >
-              {#if teamStore.connectionStatus === 'connected'}
-                <CheckCircle2 size={11} aria-hidden="true" />
-              {:else}
-                <AlertCircle size={11} aria-hidden="true" />
               {/if}
-              {teamStore.brainConfig.mode === 'remote' ? 'Cloud VM' : 'Local'} ·
-              {BRAIN_STATUS_LABELS[teamStore.connectionStatus]}
-            </span>
+              {#if agent.description}
+                <p class="provider-detail">{agent.description}</p>
+              {/if}
+              <div class="agent-cmd-line">
+                <span class="mono-pill">{agent.transport}</span>
+                <code class="selectable">
+                  {agent.resolved_command || agent.command}
+                  {agent.args.length > 0 ? ` ${agent.args.join(' ')}` : ''}
+                </code>
+              </div>
+            </li>
+          {/each}
+        </ul>
+
+        <form class="provider-card" onsubmit={(e) => void handleAddAgent(e)}>
+          <div class="provider-title">
+            <Plus size={14} aria-hidden="true" />
+            <strong>Add custom ACP agent</strong>
           </div>
 
-          {#if teamStore.connectionStatus === 'error' && teamStore.connectionError}
-            <p class="form-err" role="alert">{teamStore.connectionError}</p>
+          {#if agentError}
+            <p class="form-err" role="alert">{agentError}</p>
           {/if}
 
-          <form class="provider-card" aria-labelledby="brain-card-title" onsubmit={(e) => void saveBrainConfig(e)}>
+          <div class="field-grid">
+            <label for="new-agent-id">Agent ID</label>
+            <input
+              id="new-agent-id"
+              type="text"
+              placeholder="e.g. codex-acp"
+              bind:value={agentId}
+              required
+            />
+
+            <label for="new-agent-name">Display name</label>
+            <input
+              id="new-agent-name"
+              type="text"
+              placeholder="e.g. Codex ACP"
+              bind:value={agentName}
+              required
+            />
+
+            <label for="new-agent-transport">Transport</label>
+            <select id="new-agent-transport" bind:value={agentTransport}>
+              <option value="acp">ACP (JSON-RPC stdio)</option>
+            </select>
+
+            <label for="new-agent-command">Command</label>
+            <input
+              id="new-agent-command"
+              type="text"
+              placeholder="e.g. npx or /usr/local/bin/my-agent"
+              bind:value={agentCommand}
+              required
+            />
+
+            <label for="new-agent-args">Arguments</label>
+            <input
+              id="new-agent-args"
+              type="text"
+              placeholder="Space-separated args (e.g. acp --stdio)"
+              bind:value={agentArgs}
+            />
+
+            <label for="new-agent-model">Default model</label>
+            <input
+              id="new-agent-model"
+              type="text"
+              placeholder="Optional default model"
+              bind:value={agentDefaultModel}
+            />
+
+            <label for="new-agent-desc">Description</label>
+            <input
+              id="new-agent-desc"
+              type="text"
+              placeholder="Short description"
+              bind:value={agentDescription}
+            />
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" disabled={savingAgent}>
+              <Plus size={13} aria-hidden="true" />
+              <span>{savingAgent ? 'Saving…' : 'Add Agent'}</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    {:else if activeTab === 'providers'}
+      <div id="settings-panel-providers" role="tabpanel" aria-labelledby="settings-tab-providers" class="tab-content">
+        <div class="provider-toolbar">
+          <span class="hint">Models are discovered from your local Antigravity and Claude CLIs.</span>
+          <button
+            type="button"
+            class="btn btn-secondary"
+            disabled={refreshingModels}
+            onclick={() => void refreshModels()}
+          >
+            <RefreshCw size={13} aria-hidden="true" />
+            <span>{refreshingModels ? 'Refreshing…' : 'Refresh models'}</span>
+          </button>
+        </div>
+
+        <!-- Antigravity ACP -->
+        <section class="provider-card" aria-label="Antigravity ACP settings">
+          <div class="provider-hdr">
             <div class="provider-title">
-              <Cloud size={14} aria-hidden="true" />
-              <strong id="brain-card-title">Cloud Brain (Team VM)</strong>
-            </div>
-
-            <fieldset class="brain-modes">
-              <legend class="sr-only">Team brain location</legend>
-              <label class="brain-mode" class:selected={brainMode === 'local'}>
-                <input
-                  type="radio"
-                  name="brain-mode"
-                  value="local"
-                  bind:group={brainMode}
-                  onchange={resetBrainFeedback}
-                />
-                <span class="brain-mode-icon" aria-hidden="true"><Laptop size={15} /></span>
-                <span class="brain-mode-text">
-                  <strong>Local Backend</strong>
-                  <span>Runs personas on this Mac. Default — no setup required.</span>
-                </span>
-              </label>
-              <label class="brain-mode" class:selected={brainMode === 'remote'}>
-                <input
-                  type="radio"
-                  name="brain-mode"
-                  value="remote"
-                  bind:group={brainMode}
-                  onchange={resetBrainFeedback}
-                />
-                <span class="brain-mode-icon" aria-hidden="true"><Cloud size={15} /></span>
-                <span class="brain-mode-text">
-                  <strong>Remote Cloud VM</strong>
-                  <span>Team rail connects to your always-on VM over Tailscale/HTTPS; coding chats stay local.</span>
-                </span>
-              </label>
-            </fieldset>
-
-            {#if brainMode === 'remote'}
-              <div class="field-grid">
-                <label for="brain-url">VM Backend URL</label>
-                <input
-                  id="brain-url"
-                  type="url"
-                  inputmode="url"
-                  placeholder="http://my-vm.tailnet:47821"
-                  autocomplete="off"
-                  spellcheck="false"
-                  required
-                  aria-invalid={brainError ? 'true' : undefined}
-                  aria-describedby={brainError ? 'brain-error' : undefined}
-                  bind:value={brainUrl}
-                  oninput={resetBrainFeedback}
-                />
-
-                <label for="brain-token">Auth Token</label>
-                <div class="secret-input-row">
-                  <input
-                    id="brain-token"
-                    type={showBrainToken ? 'text' : 'password'}
-                    placeholder="Optional bearer token"
-                    autocomplete="off"
-                    spellcheck="false"
-                    bind:value={brainToken}
-                    oninput={resetBrainFeedback}
-                  />
-                  <button
-                    type="button"
-                    class="icon-toggle"
-                    onclick={() => (showBrainToken = !showBrainToken)}
-                    aria-label={showBrainToken ? 'Hide auth token' : 'Show auth token'}
-                    aria-pressed={showBrainToken}
-                  >
-                    {#if showBrainToken}
-                      <EyeOff size={13} aria-hidden="true" />
-                    {:else}
-                      <Eye size={13} aria-hidden="true" />
-                    {/if}
-                  </button>
-                </div>
-              </div>
-            {/if}
-
-            {#if brainError}
-              <p id="brain-error" class="form-err" role="alert">{brainError}</p>
-            {/if}
-
-            <div class="form-actions brain-actions">
-              <div class="brain-test-result" role="status" aria-live="polite">
-                {#if testingBrain}
-                  <span class="hint">Testing connection…</span>
-                {:else if brainTestResult}
-                  <span class="status-pill" class:ok={brainTestResult.ok}>
-                    {#if brainTestResult.ok}
-                      <CheckCircle2 size={11} aria-hidden="true" /> Reachable · {Math.round(brainTestResult.latencyMs)} ms
-                    {:else}
-                      <AlertCircle size={11} aria-hidden="true" /> Unreachable
-                    {/if}
-                  </span>
-                  {#if brainTestResult.message}
-                    <span class="hint">{brainTestResult.message}</span>
+              <Sparkles size={15} />
+              <strong>Antigravity ACP</strong>
+              {#if store.integrations?.antigravity}
+                <span
+                  class="status-pill"
+                  class:ok={store.integrations.antigravity.available}
+                >
+                  {#if store.integrations.antigravity.available}
+                    <CheckCircle2 size={12} /> Connected
+                  {:else}
+                    <AlertCircle size={12} /> Unavailable
                   {/if}
-                {/if}
-              </div>
+                </span>
+              {/if}
+            </div>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              disabled={testingId === 'antigravity'}
+              onclick={() => void runTest('antigravity')}
+            >
+              {testingId === 'antigravity' ? 'Checking…' : 'Test'}
+            </button>
+          </div>
+          {#if store.integrations?.antigravity?.detail}
+            <p class="provider-detail">{store.integrations.antigravity.detail}</p>
+          {/if}
 
-              {#if brainMode === 'remote'}
+          <div class="field-grid">
+            <div class="label-cell">
+              <label for="agy-cli">CLI path (optional)</label>
+              <span class="saved-hint" aria-live="polite">
+                {savedField === 'antigravity_cli_path' ? 'Saved ✓' : ''}
+              </span>
+            </div>
+            <input
+              id="agy-cli"
+              type="text"
+              placeholder="agy"
+              value={fieldDrafts.antigravity_cli_path}
+              oninput={(e) => updateDraft('antigravity_cli_path', (e.currentTarget as HTMLInputElement).value)}
+              onblur={() => void flushSave('antigravity_cli_path')}
+            />
+
+            <div class="label-cell">
+              <label for="agy-model">Default model</label>
+              <span class="saved-hint" aria-live="polite">
+                {savedField === 'antigravity_model' ? 'Saved ✓' : ''}
+              </span>
+            </div>
+            <input
+              id="agy-model"
+              type="text"
+              placeholder="neon"
+              value={fieldDrafts.antigravity_model}
+              oninput={(e) => updateDraft('antigravity_model', (e.currentTarget as HTMLInputElement).value)}
+              onblur={() => void flushSave('antigravity_model')}
+            />
+
+            <label for="agy-perm">Permission mode</label>
+            <select
+              id="agy-perm"
+              value={store.settings.antigravity_permission_mode}
+              onchange={(e) =>
+                void store.patchSettings({
+                  antigravity_permission_mode: (e.currentTarget as HTMLSelectElement).value
+                })}
+            >
+              {#each getPermissionModesForAgent('agy', store.providerModels, store.agents) as mode (mode.id)}
+                <option value={mode.id}>{mode.name}</option>
+              {/each}
+            </select>
+          </div>
+
+          {#if store.antigravityUsage?.available && store.antigravityUsage.groups.length > 0}
+            <div class="quota-box">
+              <div class="quota-hdr">
+                <span>Antigravity Quota</span>
                 <button
                   type="button"
-                  class="btn-secondary"
-                  disabled={testingBrain || savingBrain}
-                  aria-busy={testingBrain}
-                  onclick={() => void testBrainConnection()}
+                  class="link-btn"
+                  disabled={refreshingUsage}
+                  onclick={() => void refreshUsage()}
                 >
-                  <Plug size={13} aria-hidden="true" />
-                  <span>{testingBrain ? 'Testing…' : 'Test Connection'}</span>
+                  {refreshingUsage ? 'Updating…' : 'Refresh'}
                 </button>
-              {/if}
-              <button
-                type="submit"
-                class="btn-primary"
-                disabled={savingBrain || testingBrain || (!brainDirty && teamStore.connectionStatus === 'connected')}
-                aria-busy={savingBrain}
-              >
-                <span>
-                  {savingBrain
-                    ? 'Saving…'
-                    : brainMode === 'remote'
-                      ? 'Save & Connect'
-                      : 'Use Local Backend'}
+              </div>
+              {#each store.antigravityUsage.groups as grp}
+                {#each grp.buckets as b}
+                  <div class="quota-row">
+                    <span>{b.name}</span>
+                    <span>{Math.round(b.remaining_pct)}% left</span>
+                  </div>
+                {/each}
+              {/each}
+            </div>
+          {/if}
+        </section>
+
+        <!-- Claude Code -->
+        <section class="provider-card" aria-label="Claude Code settings">
+          <div class="provider-hdr">
+            <div class="provider-title">
+              <Cpu size={15} />
+              <strong>Claude Code</strong>
+              {#if store.integrations?.claude_code}
+                <span
+                  class="status-pill"
+                  class:ok={store.integrations.claude_code.available}
+                >
+                  {#if store.integrations.claude_code.available}
+                    <CheckCircle2 size={12} /> Connected
+                  {:else}
+                    <AlertCircle size={12} /> Unavailable
+                  {/if}
                 </span>
+              {/if}
+            </div>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              disabled={testingId === 'claude_code'}
+              onclick={() => void runTest('claude_code')}
+            >
+              {testingId === 'claude_code' ? 'Checking…' : 'Test'}
+            </button>
+          </div>
+          {#if store.integrations?.claude_code?.detail}
+            <p class="provider-detail">{store.integrations.claude_code.detail}</p>
+          {/if}
+
+          <div class="field-grid">
+            <div class="label-cell">
+              <label for="claude-cli">CLI path (optional)</label>
+              <span class="saved-hint" aria-live="polite">
+                {savedField === 'claude_cli_path' ? 'Saved ✓' : ''}
+              </span>
+            </div>
+            <input
+              id="claude-cli"
+              type="text"
+              placeholder="claude"
+              value={fieldDrafts.claude_cli_path}
+              oninput={(e) => updateDraft('claude_cli_path', (e.currentTarget as HTMLInputElement).value)}
+              onblur={() => void flushSave('claude_cli_path')}
+            />
+
+            <div class="label-cell">
+              <label for="claude-model">Default model</label>
+              <span class="saved-hint" aria-live="polite">
+                {savedField === 'claude_model' ? 'Saved ✓' : ''}
+              </span>
+            </div>
+            <input
+              id="claude-model"
+              type="text"
+              placeholder="sonnet"
+              value={fieldDrafts.claude_model}
+              oninput={(e) => updateDraft('claude_model', (e.currentTarget as HTMLInputElement).value)}
+              onblur={() => void flushSave('claude_model')}
+            />
+
+            <label for="claude-perm">Permission mode</label>
+            <select
+              id="claude-perm"
+              value={store.settings.claude_permission_mode}
+              onchange={(e) =>
+                void store.patchSettings({
+                  claude_permission_mode: (e.currentTarget as HTMLSelectElement).value
+                })}
+            >
+              {#each getPermissionModesForAgent('claude', store.providerModels, store.agents) as mode (mode.id)}
+                <option value={mode.id}>{mode.name}</option>
+              {/each}
+            </select>
+          </div>
+        </section>
+      </div>
+    {:else if activeTab === 'integrations'}
+      <div id="settings-panel-integrations" role="tabpanel" aria-labelledby="settings-tab-integrations" class="tab-content">
+        <div class="provider-toolbar">
+          <span class="hint">External tools available to agents via the Clankers CLI &amp; approval gate.</span>
+          <button
+            type="button"
+            class="btn btn-secondary"
+            disabled={refreshingExternal}
+            onclick={() => void refreshExternal()}
+          >
+            <RefreshCw size={13} aria-hidden="true" />
+            <span>{refreshingExternal ? 'Refreshing…' : 'Refresh'}</span>
+          </button>
+        </div>
+
+        <form class="provider-card" aria-label="API credentials" onsubmit={(e) => void saveExternalCredentials(e)}>
+          <div class="provider-title">
+            <KeyRound size={14} />
+            <strong>API Credentials</strong>
+          </div>
+          <p class="provider-detail">
+            Stored locally in Clankers settings and never exposed to agent subprocesses. Environment variables
+            <code>LINEAR_API_KEY</code> and <code>SLACK_BOT_TOKEN</code> are also supported as fallbacks.
+          </p>
+
+          <div class="field-grid">
+            <label for="setting-linear-api-key">Linear API key</label>
+            <div class="secret-input-row">
+              <input
+                id="setting-linear-api-key"
+                type={showLinearKey ? 'text' : 'password'}
+                placeholder="lin_api_…"
+                autocomplete="off"
+                spellcheck="false"
+                bind:value={linearKeyDraft}
+              />
+              <button
+                type="button"
+                class="icon-toggle"
+                onclick={() => (showLinearKey = !showLinearKey)}
+                aria-label={showLinearKey ? 'Hide Linear API key' : 'Show Linear API key'}
+                aria-pressed={showLinearKey}
+              >
+                {#if showLinearKey}
+                  <EyeOff size={13} aria-hidden="true" />
+                {:else}
+                  <Eye size={13} aria-hidden="true" />
+                {/if}
               </button>
             </div>
-          </form>
 
-          <p class="provider-detail brain-note">
-            New to the Team VM? See <code>docs/team-vm-setup.md</code> to run the Clankers backend on an
-            always-on VM and reach it privately over Tailscale (or HTTPS behind an auth token).
-          </p>
+            <label for="setting-slack-bot-token">Slack Bot token</label>
+            <div class="secret-input-row">
+              <input
+                id="setting-slack-bot-token"
+                type={showSlackToken ? 'text' : 'password'}
+                placeholder="xoxb-…"
+                autocomplete="off"
+                spellcheck="false"
+                bind:value={slackTokenDraft}
+              />
+              <button
+                type="button"
+                class="icon-toggle"
+                onclick={() => (showSlackToken = !showSlackToken)}
+                aria-label={showSlackToken ? 'Hide Slack Bot token' : 'Show Slack Bot token'}
+                aria-pressed={showSlackToken}
+              >
+                {#if showSlackToken}
+                  <EyeOff size={13} aria-hidden="true" />
+                {:else}
+                  <Eye size={13} aria-hidden="true" />
+                {/if}
+              </button>
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" disabled={savingExternalKeys}>
+              <span>{savingExternalKeys ? 'Saving…' : 'Save credentials'}</span>
+            </button>
+          </div>
+        </form>
+
+        <section class="provider-card" aria-label="External integration statuses">
+          <div class="provider-title">
+            <Plug size={14} />
+            <strong>Integration Status</strong>
+          </div>
+
+          <div class="ext-status-list">
+            <div class="ext-status-row">
+              <div>
+                <strong>Linear</strong>
+                <div class="hint">Issue search, detail lookup, comments &amp; updates (approval gated)</div>
+              </div>
+              <div class="badge-group">
+                {#if store.externalStatus?.linear.configured}
+                  <span class="status-pill ok"><CheckCircle2 size={11} /> Configured</span>
+                {:else}
+                  <span class="status-pill"><AlertCircle size={11} /> Not configured</span>
+                {/if}
+              </div>
+            </div>
+
+            <div class="ext-status-row">
+              <div>
+                <strong>Slack</strong>
+                <div class="hint">Channel listing, history/threads &amp; posting (approval gated)</div>
+              </div>
+              <div class="badge-group">
+                {#if store.externalStatus?.slack.configured}
+                  <span class="status-pill ok"><CheckCircle2 size={11} /> Configured</span>
+                {:else}
+                  <span class="status-pill"><AlertCircle size={11} /> Not configured</span>
+                {/if}
+              </div>
+            </div>
+            <div class="ext-status-row">
+              <div>
+                <strong>Browser (Playwright)</strong>
+                <div class="hint">Headless page capture &amp; screenshot gallery</div>
+              </div>
+              <div class="badge-group">
+                {#if store.externalStatus?.browser.playwright_available}
+                  <span class="status-pill ok"><CheckCircle2 size={11} /> Playwright ready</span>
+                {:else}
+                  <span class="status-pill"><AlertCircle size={11} /> Fallback mode</span>
+                {/if}
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    {:else if activeTab === 'brain'}
+      <div id="settings-panel-brain" role="tabpanel" aria-labelledby="settings-tab-brain" class="tab-content">
+        <div class="provider-toolbar">
+          <span class="hint">
+            Choose where your Team personas think. Coding chats always run locally on this Mac.
+          </span>
+          <span
+            class="status-pill"
+            class:ok={teamStore.connectionStatus === 'connected'}
+            class:warn={teamStore.connectionStatus === 'connecting'}
+            role="status"
+            aria-live="polite"
+          >
+            {#if teamStore.connectionStatus === 'connected'}
+              <CheckCircle2 size={11} aria-hidden="true" />
+            {:else}
+              <AlertCircle size={11} aria-hidden="true" />
+            {/if}
+            {teamStore.brainConfig.mode === 'remote' ? 'Cloud VM' : 'Local'} ·
+            {BRAIN_STATUS_LABELS[teamStore.connectionStatus]}
+          </span>
         </div>
-      {/if}
-    </div>
+
+        {#if teamStore.connectionStatus === 'error' && teamStore.connectionError}
+          <p class="form-err" role="alert">{teamStore.connectionError}</p>
+        {/if}
+
+        <form class="provider-card" aria-labelledby="brain-card-title" onsubmit={(e) => void saveBrainConfig(e)}>
+          <div class="provider-title">
+            <Cloud size={14} aria-hidden="true" />
+            <strong id="brain-card-title">Cloud Brain (Team VM)</strong>
+          </div>
+
+          <fieldset class="brain-modes">
+            <legend class="sr-only">Team brain location</legend>
+            <label class="brain-mode" class:selected={brainMode === 'local'}>
+              <input
+                type="radio"
+                name="brain-mode"
+                value="local"
+                bind:group={brainMode}
+                onchange={resetBrainFeedback}
+              />
+              <span class="brain-mode-icon" aria-hidden="true"><Laptop size={15} /></span>
+              <span class="brain-mode-text">
+                <strong>Local Backend</strong>
+                <span>Runs personas on this Mac. Default — no setup required.</span>
+              </span>
+            </label>
+            <label class="brain-mode" class:selected={brainMode === 'remote'}>
+              <input
+                type="radio"
+                name="brain-mode"
+                value="remote"
+                bind:group={brainMode}
+                onchange={resetBrainFeedback}
+              />
+              <span class="brain-mode-icon" aria-hidden="true"><Cloud size={15} /></span>
+              <span class="brain-mode-text">
+                <strong>Remote Cloud VM</strong>
+                <span>Team rail connects to your always-on VM over Tailscale/HTTPS; coding chats stay local.</span>
+              </span>
+            </label>
+          </fieldset>
+
+          {#if brainMode === 'remote'}
+            <div class="field-grid">
+              <label for="brain-url">VM Backend URL</label>
+              <input
+                id="brain-url"
+                type="url"
+                inputmode="url"
+                placeholder="http://my-vm.tailnet:47821"
+                autocomplete="off"
+                spellcheck="false"
+                required
+                aria-invalid={brainError ? 'true' : undefined}
+                aria-describedby={brainError ? 'brain-error' : undefined}
+                bind:value={brainUrl}
+                oninput={resetBrainFeedback}
+              />
+
+              <label for="brain-token">Auth Token</label>
+              <div class="secret-input-row">
+                <input
+                  id="brain-token"
+                  type={showBrainToken ? 'text' : 'password'}
+                  placeholder="Optional bearer token"
+                  autocomplete="off"
+                  spellcheck="false"
+                  bind:value={brainToken}
+                  oninput={resetBrainFeedback}
+                />
+                <button
+                  type="button"
+                  class="icon-toggle"
+                  onclick={() => (showBrainToken = !showBrainToken)}
+                  aria-label={showBrainToken ? 'Hide auth token' : 'Show auth token'}
+                  aria-pressed={showBrainToken}
+                >
+                  {#if showBrainToken}
+                    <EyeOff size={13} aria-hidden="true" />
+                  {:else}
+                    <Eye size={13} aria-hidden="true" />
+                  {/if}
+                </button>
+              </div>
+            </div>
+          {/if}
+
+          {#if brainError}
+            <p id="brain-error" class="form-err" role="alert">{brainError}</p>
+          {/if}
+
+          <div class="form-actions brain-actions">
+            <div class="brain-test-result" role="status" aria-live="polite">
+              {#if testingBrain}
+                <span class="hint">Testing connection…</span>
+              {:else if brainTestResult}
+                <span class="status-pill" class:ok={brainTestResult.ok}>
+                  {#if brainTestResult.ok}
+                    <CheckCircle2 size={11} aria-hidden="true" /> Reachable · {Math.round(brainTestResult.latencyMs)} ms
+                  {:else}
+                    <AlertCircle size={11} aria-hidden="true" /> Unreachable
+                  {/if}
+                </span>
+                {#if brainTestResult.message}
+                  <span class="hint">{brainTestResult.message}</span>
+                {/if}
+              {/if}
+            </div>
+
+            {#if brainMode === 'remote'}
+              <button
+                type="button"
+                class="btn btn-secondary"
+                disabled={testingBrain || savingBrain}
+                aria-busy={testingBrain}
+                onclick={() => void testBrainConnection()}
+              >
+                <Plug size={13} aria-hidden="true" />
+                <span>{testingBrain ? 'Testing…' : 'Test Connection'}</span>
+              </button>
+            {/if}
+            <button
+              type="submit"
+              class="btn btn-primary"
+              disabled={savingBrain || testingBrain || (!brainDirty && teamStore.connectionStatus === 'connected')}
+              aria-busy={savingBrain}
+            >
+              <span>
+                {savingBrain
+                  ? 'Saving…'
+                  : brainMode === 'remote'
+                    ? 'Save & Connect'
+                    : 'Use Local Backend'}
+              </span>
+            </button>
+          </div>
+        </form>
+
+        <p class="provider-detail brain-note">
+          New to the Team VM? See <code>docs/team-vm-setup.md</code> to run the Clankers backend on an
+          always-on VM and reach it privately over Tailscale (or HTTPS behind an auth token).
+        </p>
+      </div>
+    {/if}
   </div>
-</div>
+</Modal>
 
 <style>
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.55);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 400;
-    padding: 20px;
-    -webkit-app-region: no-drag;
-  }
 
-  .modal-card {
-    width: 100%;
-    max-width: 600px;
-    max-height: 85vh;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
-    border-radius: 14px;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
-  }
 
-  .modal-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 14px 18px;
-    border-bottom: 1px solid var(--border-subtle);
-  }
 
-  .modal-header h2 {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 600;
-    color: var(--text-strong);
-  }
 
-  .close-btn {
-    width: 28px;
-    height: 28px;
-    border-radius: 7px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-  }
 
-  .close-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
-  }
 
+  /* Pinned under Modal's header while the body scrolls; offsets cancel Modal's 18px body padding. */
   .tabs {
+    position: sticky;
+    top: -18px;
+    z-index: 1;
     display: flex;
     gap: 4px;
+    margin: -18px -18px 16px;
     padding: 8px 18px 0;
+    background: var(--bg-elevated);
     border-bottom: 1px solid var(--border-subtle);
     overflow-x: auto;
   }
@@ -1153,10 +1225,6 @@
     border-bottom-color: var(--accent-color);
   }
 
-  .modal-body {
-    padding: 16px 18px 20px;
-    overflow-y: auto;
-  }
 
   .tab-content {
     display: flex;
@@ -1247,21 +1315,49 @@
     cursor: pointer;
   }
 
-  .btn-danger-icon {
+
+
+  .icon-danger {
     width: 26px;
     height: 26px;
-    border-radius: 6px;
-    border: 1px solid rgba(229, 72, 77, 0.28);
-    background: rgba(229, 72, 77, 0.1);
+    padding: 0;
     color: var(--danger);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
   }
 
-  .btn-danger-icon:hover {
-    background: rgba(229, 72, 77, 0.2);
+  .confirm-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    background: var(--danger-soft);
+    border: 1px solid var(--danger-border);
+  }
+
+  .confirm-text {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-primary);
+  }
+
+  .confirm-actions {
+    display: flex;
+    gap: 6px;
+    flex: none;
+  }
+
+  .label-cell {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .saved-hint {
+    font-size: 11px;
+    color: var(--success);
+    white-space: nowrap;
   }
 
   .agent-cmd-line {
@@ -1297,13 +1393,13 @@
     border-radius: 999px;
     font-size: 11px;
     font-weight: 500;
-    background: rgba(229, 72, 77, 0.14);
+    background: var(--danger-soft);
     color: var(--danger);
   }
 
   .status-pill.ok {
-    background: rgba(34, 197, 94, 0.14);
-    color: #22c55e;
+    background: var(--success-soft);
+    color: var(--success);
   }
 
   .provider-detail {
@@ -1325,7 +1421,7 @@
     margin: 0;
     padding: 6px 8px;
     border-radius: 6px;
-    background: rgba(229, 72, 77, 0.14);
+    background: var(--danger-soft);
     color: var(--danger);
     font-size: 12px;
   }
@@ -1335,46 +1431,10 @@
     justify-content: flex-end;
   }
 
-  .btn-primary {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 6px 12px;
-    border-radius: 7px;
-    background: var(--accent-color);
-    border: none;
-    color: #ffffff;
-    font-size: 12.5px;
-    font-weight: 500;
-    cursor: pointer;
-  }
 
-  .btn-primary:hover:not(:disabled) {
-    background: var(--accent-hover);
-  }
 
-  .btn-primary:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
 
-  .btn-secondary {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 5px 10px;
-    border-radius: 7px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
-    color: var(--text-primary);
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-  }
 
-  .btn-secondary:hover {
-    background: var(--bg-surface-hover);
-  }
 
   .ext-status-list {
     display: flex;

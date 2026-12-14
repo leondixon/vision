@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { X, ArrowRightLeft, GitBranch, Loader2 } from 'lucide-svelte';
+  import { ArrowRightLeft, GitBranch, Loader2 } from 'lucide-svelte';
   import GitDiffView from './GitDiffView.svelte';
+  import Modal from './Modal.svelte';
   import { api } from '../api';
-  import { focusTrap } from '../focusTrap';
   import { store } from '../stores/app.svelte';
   import type { GitDiffResponse } from '../types';
 
@@ -19,6 +19,15 @@
   let includeGitDiff = $state(true);
   let autoSend = $state(true);
   let gitDiff = $state<GitDiffResponse | null>(null);
+  let baseline = $state<{ title: string; summary: string; instructions: string; targetModel: string } | null>(null);
+
+  const dirty = $derived(
+    baseline !== null &&
+      (title !== baseline.title ||
+        summary !== baseline.summary ||
+        instructions !== baseline.instructions ||
+        targetModel !== baseline.targetModel)
+  );
 
   const enabledAgents = $derived(
     store.agents.filter((a) => a.enabled)
@@ -48,6 +57,7 @@
       error = e?.message || 'Failed to generate handoff preview';
     } finally {
       loading = false;
+      baseline = { title, summary, instructions, targetModel };
     }
   });
 
@@ -56,6 +66,7 @@
     const found = enabledAgents.find((a) => a.id === nextId);
     if (found?.default_model) {
       targetModel = found.default_model;
+      if (baseline) baseline = { ...baseline, targetModel };
     }
   }
 
@@ -86,255 +97,165 @@
       submitting = false;
     }
   }
-  let pointerDownInside = false;
-
-  function handleBackdropPointerDown(e: PointerEvent) {
-    pointerDownInside = e.target !== e.currentTarget;
-  }
-
-  function handleBackdropClick(e: MouseEvent) {
-    const wasInside = pointerDownInside;
-    pointerDownInside = false;
-    if (e.target === e.currentTarget && !wasInside) {
-      close();
-    }
-  }
 </script>
 
-<!-- svelte-ignore a11y_click_events_have_key_events -->
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<div
-  class="modal-backdrop"
-  onpointerdown={handleBackdropPointerDown}
-  onclick={handleBackdropClick}
+<Modal
+  open={store.handoffModalOpen}
+  onClose={close}
+  title="Hand off thread to another agent"
+  maxWidth="640px"
+  {dirty}
+  {submitting}
 >
-  <div
-    use:focusTrap
-    class="modal-card"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="handoff-title"
-    tabindex="-1"
-    onclick={(e) => e.stopPropagation()}
-  >
-    <header class="modal-header">
-      <div class="hdr-title">
-        <ArrowRightLeft size={16} />
-        <h2 id="handoff-title">Hand off thread to another agent</h2>
+  <form id="handoff-form" class="handoff-form" onsubmit={(e) => void submit(e)}>
+    {#if loading}
+      <div class="loading-box" role="status" aria-live="polite">
+        <Loader2 size={16} class="spin" aria-hidden="true" />
+        <span>Building handoff summary &amp; git diff…</span>
       </div>
-      <button type="button" class="close-btn" onclick={close} aria-label="Close handoff dialog">
-        <X size={16} />
-      </button>
-    </header>
-
-    <form class="modal-body" onsubmit={(e) => void submit(e)}>
-      {#if loading}
-        <div class="loading-box" role="status" aria-live="polite">
-          <Loader2 size={16} class="spin" />
-          <span>Building handoff summary &amp; git diff…</span>
-        </div>
-      {:else}
-        {#if error}
-          <div class="err-banner" role="alert">{error}</div>
-        {/if}
-
-        <div class="row-2">
-          <div class="field">
-            <label for="handoff-target-agent">Target agent</label>
-            <select
-              id="handoff-target-agent"
-              value={targetAgentId}
-              onchange={(e) => handleAgentChange((e.currentTarget as HTMLSelectElement).value)}
-              required
-            >
-              {#each enabledAgents as agent (agent.id)}
-                <option value={agent.id}>
-                  {agent.name} ({agent.id}){agent.available ? '' : ' — unavailable'}
-                </option>
-              {/each}
-              {#if enabledAgents.length === 0}
-                <option value="agy">Antigravity ACP (agy)</option>
-                <option value="claude">Claude Code (ACP) (claude)</option>
-              {/if}
-            </select>
-          </div>
-
-          <div class="field">
-            <label for="handoff-target-model">Target model (optional)</label>
-            <input
-              id="handoff-target-model"
-              type="text"
-              placeholder="Default model"
-              bind:value={targetModel}
-            />
-          </div>
-        </div>
-
-        <div class="field">
-          <label for="handoff-thread-title">New thread title</label>
-          <input
-            id="handoff-thread-title"
-            type="text"
-            placeholder="Handoff thread title"
-            bind:value={title}
-          />
-        </div>
-
-        <div class="field">
-          <label for="handoff-summary">Handoff summary</label>
-          <textarea
-            id="handoff-summary"
-            rows={5}
-            bind:value={summary}
-            placeholder="Context and progress summary for the receiving agent…"
-          ></textarea>
-        </div>
-
-        <div class="field">
-          <label for="handoff-instructions">Instructions for next agent (optional)</label>
-          <textarea
-            id="handoff-instructions"
-            rows={2}
-            bind:value={instructions}
-            placeholder="e.g. Review the diff, fix failing tests, or continue implementing step 2…"
-          ></textarea>
-        </div>
-
-        {#if gitDiff}
-          <details class="diff-preview" open={gitDiff.available && gitDiff.files.length > 0}>
-            <summary>
-              <GitBranch size={13} />
-              <span>Git diff preview</span>
-              {#if gitDiff.branch}
-                <span class="branch-pill">{gitDiff.branch}</span>
-              {/if}
-              <span class="diff-count">
-                {#if gitDiff.available}
-                  {gitDiff.files.length} changed {gitDiff.files.length === 1 ? 'file' : 'files'}
-                {:else}
-                  unavailable
-                {/if}
-              </span>
-            </summary>
-
-            {#if gitDiff.available && gitDiff.files.length > 0}
-              <div class="diff-view-wrap">
-                <GitDiffView
-                  rawDiff={gitDiff.raw_diff}
-                  files={gitDiff.files}
-                  compact
-                  maxHeight="220px"
-                />
-              </div>
-            {:else}
-              <p class="diff-empty">{gitDiff.error || 'Working tree clean or not a git repository.'}</p>
-            {/if}
-          </details>
-        {/if}
-
-        <div class="checkboxes">
-          <label class="check-row" for="handoff-include-diff">
-            <input
-              id="handoff-include-diff"
-              type="checkbox"
-              bind:checked={includeGitDiff}
-              disabled={!gitDiff?.available}
-            />
-            <span>Include current git diff in handoff prompt</span>
-          </label>
-
-          <label class="check-row" for="handoff-auto-send">
-            <input id="handoff-auto-send" type="checkbox" bind:checked={autoSend} />
-            <span>Automatically send opening prompt to the new thread</span>
-          </label>
-        </div>
+    {:else}
+      {#if error}
+        <div class="err-banner" role="alert">{error}</div>
       {/if}
 
-      <footer class="modal-footer">
-        <button type="button" class="btn-secondary" onclick={close} disabled={submitting}>
-          Cancel
-        </button>
-        <button
-          type="submit"
-          class="btn-primary"
-          disabled={loading || submitting || !targetAgentId.trim()}
-        >
-          <ArrowRightLeft size={13} />
-          <span>{submitting ? 'Creating…' : 'Create Handoff Thread'}</span>
-        </button>
-      </footer>
-    </form>
-  </div>
-</div>
+      <div class="row-2">
+        <div class="field">
+          <label for="handoff-target-agent">Target agent</label>
+          <select
+            id="handoff-target-agent"
+            value={targetAgentId}
+            onchange={(e) => handleAgentChange((e.currentTarget as HTMLSelectElement).value)}
+            required
+          >
+            {#each enabledAgents as agent (agent.id)}
+              <option value={agent.id}>
+                {agent.name} ({agent.id}){agent.available ? '' : ' — unavailable'}
+              </option>
+            {/each}
+            {#if enabledAgents.length === 0}
+              <option value="agy">Antigravity ACP (agy)</option>
+              <option value="claude">Claude Code (ACP) (claude)</option>
+            {/if}
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="handoff-target-model">Target model (optional)</label>
+          <input
+            id="handoff-target-model"
+            type="text"
+            placeholder="Default model"
+            bind:value={targetModel}
+          />
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="handoff-thread-title">New thread title</label>
+        <input
+          id="handoff-thread-title"
+          type="text"
+          placeholder="Handoff thread title"
+          bind:value={title}
+        />
+      </div>
+
+      <div class="field">
+        <label for="handoff-summary">Handoff summary</label>
+        <textarea
+          id="handoff-summary"
+          rows={5}
+          bind:value={summary}
+          placeholder="Context and progress summary for the receiving agent…"
+        ></textarea>
+      </div>
+
+      <div class="field">
+        <label for="handoff-instructions">Instructions for next agent (optional)</label>
+        <textarea
+          id="handoff-instructions"
+          rows={2}
+          bind:value={instructions}
+          placeholder="e.g. Review the diff, fix failing tests, or continue implementing step 2…"
+        ></textarea>
+      </div>
+
+      {#if gitDiff}
+        <details class="diff-preview" open={gitDiff.available && gitDiff.files.length > 0}>
+          <summary>
+            <GitBranch size={13} aria-hidden="true" />
+            <span>Git diff preview</span>
+            {#if gitDiff.branch}
+              <span class="branch-pill">{gitDiff.branch}</span>
+            {/if}
+            <span class="diff-count">
+              {#if gitDiff.available}
+                {gitDiff.files.length} changed {gitDiff.files.length === 1 ? 'file' : 'files'}
+              {:else}
+                unavailable
+              {/if}
+            </span>
+          </summary>
+
+          {#if gitDiff.available && gitDiff.files.length > 0}
+            <div class="diff-view-wrap">
+              <GitDiffView
+                rawDiff={gitDiff.raw_diff}
+                files={gitDiff.files}
+                compact
+                maxHeight="220px"
+              />
+            </div>
+          {:else}
+            <p class="diff-empty">{gitDiff.error || 'Working tree clean or not a git repository.'}</p>
+          {/if}
+        </details>
+      {/if}
+
+      <div class="checkboxes">
+        <label class="check-row" for="handoff-include-diff">
+          <input
+            id="handoff-include-diff"
+            type="checkbox"
+            bind:checked={includeGitDiff}
+            disabled={!gitDiff?.available}
+          />
+          <span>Include current git diff in handoff prompt</span>
+        </label>
+
+        <label class="check-row" for="handoff-auto-send">
+          <input id="handoff-auto-send" type="checkbox" bind:checked={autoSend} />
+          <span>Automatically send opening prompt to the new thread</span>
+        </label>
+      </div>
+    {/if}
+  </form>
+
+  {#snippet footer()}
+    <button type="button" class="btn btn-secondary" onclick={close} disabled={submitting}>
+      Cancel
+    </button>
+    <button
+      type="submit"
+      form="handoff-form"
+      class="btn btn-primary"
+      disabled={loading || submitting || !targetAgentId.trim()}
+    >
+      <ArrowRightLeft size={13} aria-hidden="true" />
+      <span>{submitting ? 'Creating…' : 'Create Handoff Thread'}</span>
+    </button>
+  {/snippet}
+</Modal>
 
 <style>
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.58);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 420;
-    padding: 20px;
-    -webkit-app-region: no-drag;
-  }
 
-  .modal-card {
-    width: 100%;
-    max-width: 640px;
-    max-height: 88vh;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
-    border-radius: 14px;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
-  }
 
-  .modal-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 14px 18px;
-    border-bottom: 1px solid var(--border-subtle);
-  }
 
-  .hdr-title {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    color: var(--text-strong);
-  }
 
-  .hdr-title h2 {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 600;
-  }
 
-  .close-btn {
-    width: 28px;
-    height: 28px;
-    border-radius: 7px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-  }
 
-  .close-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
-  }
 
-  .modal-body {
-    padding: 16px 18px;
-    overflow-y: auto;
+  .handoff-form {
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -361,9 +282,9 @@
 
   .err-banner {
     padding: 8px 10px;
-    border-radius: 8px;
-    background: rgba(229, 72, 77, 0.14);
-    border: 1px solid rgba(229, 72, 77, 0.35);
+    border-radius: var(--radius-md);
+    background: var(--danger-soft);
+    border: 1px solid var(--danger-border);
     color: var(--danger);
     font-size: 12.5px;
   }
@@ -455,50 +376,5 @@
     font-size: 12.5px;
     color: var(--text-primary);
     cursor: pointer;
-  }
-
-  .modal-footer {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  .btn-primary,
-  .btn-secondary {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 7px 14px;
-    border-radius: 8px;
-    font-size: 12.5px;
-    font-weight: 500;
-    cursor: pointer;
-  }
-
-  .btn-primary {
-    background: var(--accent-color);
-    color: #ffffff;
-    border: none;
-  }
-
-  .btn-primary:hover:not(:disabled) {
-    background: var(--accent-hover);
-  }
-
-  .btn-primary:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-
-  .btn-secondary {
-    background: var(--bg-surface);
-    color: var(--text-primary);
-    border: 1px solid var(--border-medium);
-  }
-
-  .btn-secondary:hover:not(:disabled) {
-    background: var(--bg-surface-hover);
   }
 </style>

@@ -1,5 +1,14 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import {
+    CircleAlert,
+    CircleCheck,
+    GitBranch,
+    Info,
+    MessagesSquare,
+    Network,
+    X
+  } from 'lucide-svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
   import ChatView from './lib/components/ChatView.svelte';
   import ResizeHandle from './lib/components/ResizeHandle.svelte';
@@ -10,11 +19,57 @@
     SIDEBAR_MAX_WIDTH,
     SIDEBAR_MIN_WIDTH
   } from './lib/panelResize';
-  import { store } from './lib/stores/app.svelte';
+  import { store, type Toast } from './lib/stores/app.svelte';
   import { swarmStore } from './lib/stores/swarm.svelte';
   import { teamStore } from './lib/stores/team.svelte';
 
+  const SIDEBAR_COLLAPSED_KEY = 'clankers.sidebarCollapsed';
+
   let shellEl = $state<HTMLElement | null>(null);
+  let sidebarCollapsed = $state(readSidebarCollapsed());
+
+  function readSidebarCollapsed(): boolean {
+    try {
+      return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  function toggleSidebar() {
+    sidebarCollapsed = !sidebarCollapsed;
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed ? '1' : '0');
+    } catch {
+      // Storage can be unavailable (private mode); the toggle still works for this session.
+    }
+  }
+
+  const breadcrumbChat = $derived(store.activeChat);
+  const breadcrumbProject = $derived(
+    breadcrumbChat?.project_id
+      ? (store.projects.find((p) => p.id === breadcrumbChat.project_id) ?? null)
+      : null
+  );
+  const politeToasts = $derived(store.toasts.filter((t) => t.variant !== 'error'));
+  const errorToasts = $derived(store.toasts.filter((t) => t.variant === 'error'));
+  const hoveredToasts = new Set<string>();
+
+  function pauseToastOnHover(id: string) {
+    hoveredToasts.add(id);
+    store.pauseToast(id);
+  }
+
+  function resumeToastOnLeave(id: string, el: HTMLElement) {
+    hoveredToasts.delete(id);
+    if (!el.contains(document.activeElement)) store.resumeToast(id);
+  }
+
+  function resumeToastOnBlur(id: string, e: FocusEvent) {
+    const el = e.currentTarget as HTMLElement;
+    if (e.relatedTarget instanceof Node && el.contains(e.relatedTarget)) return;
+    if (!hoveredToasts.has(id)) store.resumeToast(id);
+  }
 
   const isMacElectron =
     typeof window !== 'undefined' &&
@@ -75,7 +130,10 @@
   function handleGlobalKeydown(e: KeyboardEvent) {
     if (e.metaKey || e.ctrlKey) {
       const k = e.key.toLowerCase();
-      if (k === 'k') {
+      if (k === 'b' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        toggleSidebar();
+      } else if (k === 'k') {
         e.preventDefault();
         store.searchOpen = !store.searchOpen;
       } else if (k === 'n') {
@@ -83,7 +141,8 @@
         store.newChat();
       } else if (k === ',') {
         e.preventDefault();
-        store.settingsOpen = !store.settingsOpen;
+        // Open-only: closing goes through Modal so its unsaved-changes guard applies.
+        store.settingsOpen = true;
       } else if (e.key === '\\' || k === '.') {
         e.preventDefault();
         store.toggleContextDrawer();
@@ -112,6 +171,25 @@
   >
     <span class="app-titlebar-brand">Clankers</span>
 
+    {#if breadcrumbChat}
+      <nav class="titlebar-breadcrumb" aria-label="Current chat">
+        {#if breadcrumbProject}
+          <span class="crumb-project" title={breadcrumbProject.path}>
+            <span
+              class="crumb-project-dot"
+              style:background={breadcrumbProject.color || 'var(--text-muted)'}
+              aria-hidden="true"
+            ></span>
+            {breadcrumbProject.name}
+          </span>
+          <span class="crumb-sep" aria-hidden="true">›</span>
+        {/if}
+        <span class="crumb-chat" aria-current="page" title={breadcrumbChat.title}>
+          {breadcrumbChat.title || 'New chat'}
+        </span>
+      </nav>
+    {/if}
+
     <div class="titlebar-actions">
       {#if sideChatCount > 0}
         <button
@@ -125,6 +203,7 @@
             store.contextDrawerOpen = true;
           }}
         >
+          <MessagesSquare size={13} aria-hidden="true" />
           <span>{sideChatCount} side {sideChatCount === 1 ? 'chat' : 'chats'}</span>
         </button>
       {/if}
@@ -164,6 +243,7 @@
             store.contextDrawerOpen = true;
           }}
         >
+          <GitBranch size={13} aria-hidden="true" />
           <span>{diffFileCount} {diffFileCount === 1 ? 'file' : 'files'}</span>
         </button>
       {/if}
@@ -178,6 +258,7 @@
           title={pillSwarm.title || 'Clank'}
           onclick={openSwarmPanel}
         >
+          <Network size={13} aria-hidden="true" />
           {#if pillSwarmLive}
             <span class="swarm-pill-dot" aria-hidden="true"></span>
           {/if}
@@ -225,9 +306,23 @@
     </div>
   </header>
 
-  <main class="shell" bind:this={shellEl}>
-    <Sidebar />
+  {#if store.initError}
+    <div class="init-error-strip" role="alert">
+      <CircleAlert size={14} aria-hidden="true" />
+      <p class="init-error-text">
+        <strong>Connection error:</strong>
+        <span>{store.initError}</span>
+      </p>
+      <button type="button" class="btn btn-danger init-retry-btn" onclick={() => void store.retryInit()}>
+        Retry
+      </button>
+    </div>
+  {/if}
 
+  <main class="shell" bind:this={shellEl}>
+    <Sidebar collapsed={sidebarCollapsed} onToggleCollapsed={toggleSidebar} />
+
+    {#if !sidebarCollapsed}
     <ResizeHandle
       label="Resize sidebar"
       side="left"
@@ -250,9 +345,23 @@
       onChange={(w) => store.setSidebarWidth(w, false)}
       onCommit={(w) => store.setSidebarWidth(w, true)}
     />
+    {/if}
 
     <div class="workspace-main">
       <ChatView />
+
+      <div class="toast-stack">
+        <div class="toast-region" role="status" aria-live="polite" aria-label="Notifications">
+          {#each politeToasts as toast (toast.id)}
+            {@render toastCard(toast)}
+          {/each}
+        </div>
+        <div class="toast-region" role="alert" aria-label="Error notifications">
+          {#each errorToasts as toast (toast.id)}
+            {@render toastCard(toast)}
+          {/each}
+        </div>
+      </div>
     </div>
   </main>
 </div>
@@ -287,21 +396,41 @@
   {/await}
 {/if}
 
-{#if store.initError}
-  <div class="init-error-banner" role="alert">
-    <div class="init-error-text">
-      <strong>Connection error:</strong>
-      <span>{store.initError}</span>
-    </div>
-    <button type="button" class="init-retry-btn" onclick={() => void store.retryInit()}>
-      Retry
+{#snippet toastCard(toast: Toast)}
+  <div
+    class="toast toast-{toast.variant}"
+    role="group"
+    aria-label={toast.variant === 'error' ? 'Error' : toast.variant === 'success' ? 'Success' : 'Notice'}
+    onmouseenter={() => pauseToastOnHover(toast.id)}
+    onmouseleave={(e) => resumeToastOnLeave(toast.id, e.currentTarget)}
+    onfocusin={() => store.pauseToast(toast.id)}
+    onfocusout={(e) => resumeToastOnBlur(toast.id, e)}
+  >
+    <span class="toast-icon" aria-hidden="true">
+      {#if toast.variant === 'error'}
+        <CircleAlert size={15} />
+      {:else if toast.variant === 'success'}
+        <CircleCheck size={15} />
+      {:else}
+        <Info size={15} />
+      {/if}
+    </span>
+    <span class="toast-message">{toast.message}</span>
+    {#if toast.actionLabel}
+      <button type="button" class="toast-action" onclick={() => store.runToastAction(toast.id)}>
+        {toast.actionLabel}
+      </button>
+    {/if}
+    <button
+      type="button"
+      class="toast-dismiss"
+      aria-label="Dismiss notification"
+      onclick={() => store.dismissToast(toast.id)}
+    >
+      <X size={13} aria-hidden="true" />
     </button>
   </div>
-{/if}
-
-{#if store.toastText}
-  <div class="toast" role="status" aria-live="polite">{store.toastText}</div>
-{/if}
+{/snippet}
 
 <style>
   .app-frame {
@@ -314,6 +443,7 @@
   }
 
   .app-titlebar {
+    position: relative;
     height: 44px;
     flex-shrink: 0;
     display: flex;
@@ -334,6 +464,59 @@
     font-weight: 700;
     color: var(--text-strong);
     letter-spacing: -0.02em;
+  }
+
+  .titlebar-breadcrumb {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    max-width: min(46%, 520px);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    pointer-events: none;
+  }
+
+  .crumb-project {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 45%;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .crumb-project-dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+  }
+
+  .crumb-sep {
+    flex: none;
+    color: var(--text-muted);
+  }
+
+  .crumb-chat {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+    color: var(--text-primary);
   }
 
   .titlebar-actions {
@@ -390,6 +573,7 @@
     font-weight: 500;
     display: inline-flex;
     align-items: center;
+    gap: 5px;
     cursor: pointer;
     transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
   }
@@ -419,7 +603,7 @@
   }
 
   .titlebar-swarm-pill.live {
-    border-color: rgba(63, 185, 80, 0.32);
+    border-color: var(--success-border);
     color: var(--text-primary);
   }
 
@@ -440,8 +624,8 @@
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: #3fb950;
-    box-shadow: 0 0 0 0 rgba(63, 185, 80, 0.5);
+    background: var(--success);
+    box-shadow: 0 0 0 0 var(--success-border);
     animation: swarm-pill-ring 1.8s ease-out infinite;
   }
 
@@ -453,11 +637,11 @@
 
   @keyframes swarm-pill-ring {
     0% {
-      box-shadow: 0 0 0 0 rgba(63, 185, 80, 0.55);
+      box-shadow: 0 0 0 0 color-mix(in srgb, var(--success) 55%, transparent);
     }
     80%,
     100% {
-      box-shadow: 0 0 0 5px rgba(63, 185, 80, 0);
+      box-shadow: 0 0 0 5px color-mix(in srgb, var(--success) 0%, transparent);
     }
   }
 
@@ -501,6 +685,7 @@
   }
 
   .workspace-main {
+    position: relative;
     flex: 1;
     min-width: 0;
     height: calc(100% - 6px);
@@ -512,26 +697,30 @@
     overflow: hidden;
   }
 
-  .init-error-banner {
-    position: fixed;
-    top: 14px;
-    left: 50%;
-    transform: translateX(-50%);
+  .init-error-strip {
+    flex: none;
     display: flex;
     align-items: center;
-    gap: 14px;
-    max-width: min(560px, calc(100vw - 32px));
-    background: #2b1719;
-    border: 1px solid rgba(229, 57, 69, 0.45);
-    color: #ffe4e6;
-    padding: 10px 14px;
-    border-radius: 12px;
-    font-size: 13px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
-    z-index: 600;
+    gap: 10px;
+    min-height: 32px;
+    margin: 0 6px 6px;
+    padding: 4px 6px 4px 12px;
+    border-radius: var(--radius-md);
+    background: var(--danger-soft);
+    border: 1px solid var(--danger-border);
+    color: var(--text-primary);
+    font-size: 12.5px;
+  }
+
+  .init-error-strip > :global(svg) {
+    flex: none;
+    color: var(--danger);
   }
 
   .init-error-text {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
@@ -539,31 +728,141 @@
   }
 
   .init-retry-btn {
-    flex-shrink: 0;
-    padding: 5px 12px;
-    border-radius: 8px;
-    border: none;
-    background: var(--danger);
-    color: #ffffff;
-    font-size: 12.5px;
+    flex: none;
+    height: 24px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+
+  .toast-stack {
+    position: absolute;
+    right: 16px;
+    bottom: 96px;
+    z-index: var(--z-toast);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+    max-width: min(380px, calc(100% - 32px));
+    pointer-events: none;
+  }
+
+  .toast-region {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+  }
+
+  .toast {
+    pointer-events: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 100%;
+    padding: 7px 6px 7px 12px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-medium);
+    border-left-width: 3px;
+    border-radius: var(--radius-md);
+    color: var(--text-strong);
+    font-size: 13px;
+    font-weight: 500;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    animation: toast-in 140ms ease-out;
+  }
+
+  .toast-info {
+    border-left-color: var(--accent-color);
+  }
+
+  .toast-success {
+    border-color: var(--success-border);
+    border-left-color: var(--success);
+  }
+
+  .toast-error {
+    border-color: var(--danger-border);
+    border-left-color: var(--danger);
+  }
+
+  .toast-icon {
+    flex: none;
+    display: inline-flex;
+    color: var(--accent-text);
+  }
+
+  .toast-success .toast-icon {
+    color: var(--success);
+  }
+
+  .toast-error .toast-icon {
+    color: var(--danger);
+  }
+
+  .toast-message {
+    flex: 1;
+    min-width: 0;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+
+  .toast-action {
+    flex: none;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-medium);
+    background: var(--bg-surface);
+    color: var(--accent-text);
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
   }
 
-  .toast {
-    position: fixed;
-    bottom: 84px;
-    left: 50%;
-    transform: translateX(-50%);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
-    color: var(--text-strong);
-    padding: 8px 16px;
-    border-radius: 999px;
-    font-size: 13px;
-    font-weight: 500;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
-    z-index: 500;
-    pointer-events: none;
+  .toast-action:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .toast-dismiss {
+    flex: none;
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .toast-dismiss:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .toast-action:focus-visible,
+  .toast-dismiss:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  @keyframes toast-in {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .toast {
+      animation: none;
+    }
   }
 </style>

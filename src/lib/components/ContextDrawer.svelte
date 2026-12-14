@@ -56,7 +56,13 @@
     { id: 'swarm', label: 'Clank' }
   ];
 
+  // Below this drawer width the labelled tab strip (~450px) overflows, so tabs go icon-only.
+  const COMPACT_TABS_WIDTH = 420;
+
   let tablistEl = $state<HTMLDivElement | null>(null);
+  let tabsOverflowStart = $state(false);
+  let tabsOverflowEnd = $state(false);
+  const compactTabs = $derived(store.contextDrawerWidth < COMPACT_TABS_WIDTH);
 
   // Linear state
   let linearQuery = $state('');
@@ -108,6 +114,35 @@
     );
     store.showToast(`Started chat for ${card.refCode}`);
   }
+
+  function updateTabsOverflow() {
+    const el = tablistEl;
+    if (!el) return;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    tabsOverflowStart = el.scrollLeft > 1;
+    tabsOverflowEnd = el.scrollLeft < maxScroll - 1;
+  }
+
+  $effect(() => {
+    const el = tablistEl;
+    if (!el) return;
+    updateTabsOverflow();
+    const ro = new ResizeObserver(updateTabsOverflow);
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  $effect(() => {
+    const el = tablistEl;
+    const tab = activeTab;
+    void compactTabs;
+    if (!el || tab === 'home') return;
+    el.querySelector<HTMLElement>(`#ctx-tab-${tab}`)?.scrollIntoView({
+      inline: 'nearest',
+      block: 'nearest'
+    });
+    updateTabsOverflow();
+  });
   const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
   const sideChatCount = $derived(store.activeChatSideChats.length);
 
@@ -323,7 +358,7 @@
     try {
       await store.patchSettings({ linear_api_key: key });
       linearKeyInput = '';
-      store.showToast('Linear API key saved');
+      store.showToast('Linear API key saved', { variant: 'success' });
     } finally {
       savingLinearKey = false;
     }
@@ -337,7 +372,7 @@
     try {
       await store.patchSettings({ slack_bot_token: token });
       slackTokenInput = '';
-      store.showToast('Slack Bot token saved');
+      store.showToast('Slack Bot token saved', { variant: 'success' });
     } finally {
       savingSlackToken = false;
     }
@@ -498,7 +533,7 @@
 <aside
   class="context-drawer"
   style:width={`${store.contextDrawerWidth}px`}
-  aria-label="Workspace sidebar"
+  aria-label="Workspace panel"
 >
   {#if activeTab === 'home'}
     <header class="drawer-hdr home-hdr">
@@ -519,8 +554,8 @@
         type="button"
         class="drawer-back"
         onclick={() => selectTab('home')}
-        aria-label="Back to sidebar menu"
-        title="Back"
+        aria-label="Back to workspace panel home"
+        title="Back to workspace panel home"
       >
         <ChevronLeft size={15} />
       </button>
@@ -528,8 +563,12 @@
       <div
         bind:this={tablistEl}
         class="drawer-tabs"
+        class:compact={compactTabs}
+        class:fade-start={tabsOverflowStart}
+        class:fade-end={tabsOverflowEnd}
         role="tablist"
-        aria-label="Context sources"
+        aria-label="Workspace panel tools"
+        onscroll={updateTabsOverflow}
       >
         {#each TABS as tab, idx (tab.id)}
           {@const selected = activeTab === tab.id}
@@ -538,8 +577,9 @@
             role="tab"
             id={`ctx-tab-${tab.id}`}
             aria-selected={selected}
-            aria-controls={`ctx-panel-${tab.id}`}
+            aria-controls={selected ? `ctx-panel-${tab.id}` : undefined}
             tabindex={selected ? 0 : -1}
+            title={compactTabs ? tab.label : undefined}
             class="drawer-tab"
             class:active={selected}
             onclick={() => selectTab(tab.id)}
@@ -558,7 +598,7 @@
             {:else}
               <GitBranch size={12} />
             {/if}
-            <span>{tab.label}</span>
+            <span class:sr-only={compactTabs}>{tab.label}</span>
             {#if tab.id === 'team' && teamStore.pendingCount > 0}
               <span class="tab-badge">{teamStore.pendingCount}</span>
             {:else if tab.id === 'diff' && diffFileCount > 0}
@@ -582,8 +622,8 @@
         type="button"
         class="drawer-close"
         onclick={() => (store.contextDrawerOpen = false)}
-        aria-label="Close sidebar"
-        title="Close sidebar"
+        aria-label="Close workspace panel"
+        title="Close workspace panel (Cmd+\)"
       >
         <X size={15} />
       </button>
@@ -1172,6 +1212,43 @@
     min-width: 0;
     overflow-x: auto;
     scrollbar-width: none;
+    --fade-start: 0px;
+    --fade-end: 0px;
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      #000 var(--fade-start),
+      #000 calc(100% - var(--fade-end)),
+      transparent 100%
+    );
+    mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      #000 var(--fade-start),
+      #000 calc(100% - var(--fade-end)),
+      transparent 100%
+    );
+  }
+
+  /* The scrollbar stays hidden to keep the 44px header clean; edge fades are the overflow cue. */
+  .drawer-tabs.fade-start {
+    --fade-start: 24px;
+  }
+
+  .drawer-tabs.fade-end {
+    --fade-end: 24px;
+  }
+
+  .drawer-tabs.compact .drawer-tab {
+    padding: 6px 8px;
+    min-width: 32px;
+    min-height: 28px;
+    justify-content: center;
+  }
+
+  .drawer-tab:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
 
   .drawer-tab {
@@ -1209,7 +1286,7 @@
   }
 
   .tab-badge.live {
-    background: #3fb950;
+    background: var(--success);
   }
 
   .tab-live-dot,
@@ -1217,7 +1294,7 @@
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: #3fb950;
+    background: var(--success);
     flex-shrink: 0;
     animation: pulse-dot 1.6s ease-in-out infinite;
   }
@@ -1899,17 +1976,5 @@
     margin: 0;
     font-size: 11.5px;
     color: var(--text-muted);
-  }
-
-  .sr-only {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    padding: 0;
-    margin: -1px;
-    overflow: hidden;
-    clip: rect(0, 0, 0, 0);
-    white-space: nowrap;
-    border: 0;
   }
 </style>

@@ -22,6 +22,7 @@
   let { placement = 'up' }: Props = $props();
 
   let open = $state(false);
+  let anchorEl = $state<HTMLDivElement | null>(null);
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let popoverEl = $state<HTMLDivElement | null>(null);
   let popoverStyle = $state('');
@@ -175,6 +176,28 @@
     );
   });
 
+  function refreshUsage() {
+    // aria-disabled instead of disabled so the focused button keeps focus while loading.
+    if (store.antigravityUsageLoading) return;
+    void store.refreshAntigravityUsage(true);
+  }
+
+  function handleAnchorFocusout(e: FocusEvent) {
+    if (!open) return;
+    const next = e.relatedTarget;
+    if (next instanceof Node && anchorEl?.contains(next)) return;
+    if (next instanceof Node) {
+      closePopover();
+      return;
+    }
+    // Window blur (app switch) also reports a null relatedTarget; keep the popover for when the user returns.
+    if (!document.hasFocus()) return;
+    requestAnimationFrame(() => {
+      if (!open || !anchorEl) return;
+      if (!anchorEl.contains(document.activeElement)) closePopover();
+    });
+  }
+
   function handlePopoverKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -213,7 +236,7 @@
   });
 </script>
 
-<div class="usage-anchor">
+<div class="usage-anchor" bind:this={anchorEl} onfocusout={handleAnchorFocusout}>
   <button
     bind:this={triggerEl}
     type="button"
@@ -358,13 +381,16 @@
                   type="button"
                   class="usage-refresh-btn"
                   class:spinning={store.antigravityUsageLoading}
-                  disabled={store.antigravityUsageLoading}
+                  aria-disabled={store.antigravityUsageLoading ? 'true' : undefined}
                   aria-label="Refresh usage"
                   title="Refresh usage"
-                  onclick={() => void store.refreshAntigravityUsage(true)}
+                  onclick={refreshUsage}
                 >
-                  <RefreshCw size={12} />
+                  <RefreshCw size={12} aria-hidden="true" />
                 </button>
+                <span class="sr-only" aria-live="polite">
+                  {store.antigravityUsageLoading ? 'Refreshing usage data…' : ''}
+                </span>
               {/if}
             </div>
 
@@ -429,16 +455,16 @@
             type="button"
             class="usage-refresh-btn"
             class:spinning={store.antigravityUsageLoading}
-            disabled={store.antigravityUsageLoading}
+            aria-disabled={store.antigravityUsageLoading ? 'true' : undefined}
             aria-label="Refresh usage"
             title="Refresh usage"
-            onclick={() => void store.refreshAntigravityUsage(true)}
+            onclick={refreshUsage}
           >
-            <RefreshCw size={12} />
+            <RefreshCw size={12} aria-hidden="true" />
           </button>
         </div>
 
-        <div class="usage-empty">
+        <div class="usage-empty" aria-live="polite">
           {#if store.antigravityUsageLoading}
             <span>Loading usage data…</span>
           {:else if resolved.error}
@@ -458,7 +484,7 @@
           >{activeModelLabel}</span>
         </div>
 
-        <div class="usage-empty">
+        <div class="usage-empty" aria-live="polite">
           <span>
             Live 5-hour and weekly quota breakdowns are currently available for Antigravity models.
           </span>
@@ -607,13 +633,13 @@
     transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
   }
 
-  .usage-refresh-btn:hover:not(:disabled) {
+  .usage-refresh-btn:hover:not([aria-disabled='true']) {
     background: var(--bg-surface-hover);
     color: var(--text-strong);
     border-color: var(--border-medium);
   }
 
-  .usage-refresh-btn:disabled {
+  .usage-refresh-btn[aria-disabled='true'] {
     opacity: 0.65;
     cursor: default;
   }

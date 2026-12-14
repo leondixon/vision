@@ -1,24 +1,40 @@
 <script lang="ts">
-  import { FolderOpen, X, Trash2 } from 'lucide-svelte';
+  import { tick } from 'svelte';
+  import { FolderOpen, Trash2 } from 'lucide-svelte';
   import { BOT_SWATCHES } from '../colors';
-  import { focusTrap } from '../focusTrap';
   import { store } from '../stores/app.svelte';
+  import Modal from './Modal.svelte';
 
   let swatchesEl = $state<HTMLDivElement | null>(null);
+  let removeTriggerEl = $state<HTMLButtonElement | null>(null);
+  let cancelRemoveEl = $state<HTMLButtonElement | null>(null);
 
   const editing = $derived(store.editingProject);
 
-  let name = $state(store.editingProject?.name ?? '');
-  let path = $state(store.editingProject?.path ?? '');
-  let description = $state(store.editingProject?.description ?? '');
-  let color = $state(store.editingProject?.color ?? '#1884fc');
+  const initial = {
+    name: store.editingProject?.name ?? '',
+    path: store.editingProject?.path ?? '',
+    description: store.editingProject?.description ?? '',
+    color: store.editingProject?.color ?? '#1884fc'
+  };
+
+  let name = $state(initial.name);
+  let path = $state(initial.path);
+  let description = $state(initial.description);
+  let color = $state(initial.color);
   let saving = $state(false);
   let deleting = $state(false);
+  let confirmingRemove = $state(false);
 
   const canSubmit = $derived(Boolean(name.trim() && !saving && !deleting));
+  const dirty = $derived(
+    name !== initial.name ||
+      path !== initial.path ||
+      description !== initial.description ||
+      color !== initial.color
+  );
 
   function closeModal() {
-    if (saving || deleting) return;
     store.projectModalOpen = false;
     store.editingProject = null;
   }
@@ -34,8 +50,8 @@
           if (base) name = base;
         }
       }
-    } catch {
-      // ignore
+    } catch (err: any) {
+      store.showToast(err?.message || 'Could not open folder picker', { variant: 'error' });
     }
   }
 
@@ -61,10 +77,31 @@
         });
       }
     } catch (err: any) {
-      store.showToast(err?.message || 'Failed to save repo');
+      store.showToast(err?.message || 'Failed to save repo', { variant: 'error' });
     } finally {
       saving = false;
     }
+  }
+
+  async function armRemove() {
+    if (!editing || saving || deleting) return;
+    confirmingRemove = true;
+    await tick();
+    cancelRemoveEl?.focus();
+  }
+
+  async function cancelRemove() {
+    confirmingRemove = false;
+    await tick();
+    removeTriggerEl?.focus();
+  }
+
+  function handleConfirmKeydown(e: KeyboardEvent) {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (deleting) return;
+    void cancelRemove();
   }
 
   async function handleDelete() {
@@ -73,7 +110,8 @@
     try {
       await store.deleteProject(editing.id);
     } catch (err: any) {
-      store.showToast(err?.message || 'Failed to remove repo');
+      store.showToast(err?.message || 'Failed to remove repo', { variant: 'error' });
+      confirmingRemove = false;
     } finally {
       deleting = false;
     }
@@ -97,178 +135,142 @@
     const radios = swatchesEl?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
     radios?.[nextIdx]?.focus();
   }
-  let pointerDownInside = false;
-
-  function handleBackdropPointerDown(e: PointerEvent) {
-    pointerDownInside = e.target !== e.currentTarget;
-  }
-
-  function handleBackdropClick(e: MouseEvent) {
-    const wasInside = pointerDownInside;
-    pointerDownInside = false;
-    if (e.target === e.currentTarget && !wasInside) {
-      closeModal();
-    }
-  }
 </script>
 
-<!-- svelte-ignore a11y_click_events_have_key_events -->
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<div
-  class="modal-backdrop"
-  onpointerdown={handleBackdropPointerDown}
-  onclick={handleBackdropClick}
+<Modal
+  open={store.projectModalOpen}
+  onClose={closeModal}
+  title={editing ? 'Edit Repo Folder' : 'Add Repo Folder'}
+  maxWidth="460px"
+  {dirty}
+  submitting={saving || deleting}
 >
-  <div
-    use:focusTrap
-    class="modal-card"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="project-modal-title"
-    tabindex="-1"
-    onclick={(e) => e.stopPropagation()}
-  >
-    <header class="modal-header">
-      <h2 id="project-modal-title">{editing ? 'Edit Repo Folder' : 'Add Repo Folder'}</h2>
-      <button type="button" class="close-btn" onclick={closeModal} aria-label="Close">
-        <X size={16} />
-      </button>
-    </header>
+  <form id="project-form" class="modal-form" onsubmit={submit}>
+    <div class="field">
+      <label for="proj-name">Name</label>
+      <input id="proj-name" type="text" bind:value={name} placeholder="my-app" required />
+    </div>
 
-    <form class="modal-form" onsubmit={submit}>
-      <div class="field">
-        <label for="proj-name">Name</label>
-        <input id="proj-name" type="text" bind:value={name} placeholder="my-app" required />
-      </div>
-
-      <div class="field">
-        <label for="proj-path">Local Folder Path</label>
-        <div class="path-row">
-          <input
-            id="proj-path"
-            type="text"
-            bind:value={path}
-            placeholder="/Users/you/Documents/coding/my-app"
-          />
-          {#if window.clankers?.pickDirectory}
-            <button type="button" class="btn-secondary" onclick={() => void pickFolder()}>
-              <FolderOpen size={14} />
-              <span>Browse</span>
-            </button>
-          {/if}
-        </div>
-      </div>
-
-      <div class="field">
-        <label for="proj-desc">Description (optional)</label>
+    <div class="field">
+      <label for="proj-path">Local Folder Path</label>
+      <div class="path-row">
         <input
-          id="proj-desc"
+          id="proj-path"
           type="text"
-          bind:value={description}
-          placeholder="Short note about this repo"
+          bind:value={path}
+          placeholder="/Users/you/Documents/coding/my-app"
         />
+        {#if window.clankers?.pickDirectory}
+          <button type="button" class="btn btn-secondary" onclick={() => void pickFolder()}>
+            <FolderOpen size={14} aria-hidden="true" />
+            <span>Browse</span>
+          </button>
+        {/if}
       </div>
+    </div>
 
-      <div class="field">
-        <span>Color</span>
-        <div bind:this={swatchesEl} class="swatches" role="radiogroup" aria-label="Repo color">
-          {#each BOT_SWATCHES as sw, idx}
-            {@const checked = color === sw.hex}
-            <button
-              type="button"
-              class="swatch"
-              class:selected={checked}
-              style:background={sw.hex}
-              role="radio"
-              aria-checked={checked}
-              aria-label={sw.id}
-              tabindex={checked ? 0 : -1}
-              onclick={() => (color = sw.hex)}
-              onkeydown={(e) => handleSwatchKeydown(e, idx)}
-            ></button>
-          {/each}
+    <div class="field">
+      <label for="proj-desc">Description (optional)</label>
+      <input
+        id="proj-desc"
+        type="text"
+        bind:value={description}
+        placeholder="Short note about this repo"
+      />
+    </div>
+
+    <div class="field">
+      <span id="proj-color-label">Color</span>
+      <div
+        bind:this={swatchesEl}
+        class="swatches"
+        role="radiogroup"
+        aria-labelledby="proj-color-label"
+      >
+        {#each BOT_SWATCHES as sw, idx}
+          {@const checked = color === sw.hex}
+          <button
+            type="button"
+            class="swatch"
+            class:selected={checked}
+            style:background={sw.hex}
+            role="radio"
+            aria-checked={checked}
+            aria-label={sw.id}
+            tabindex={checked ? 0 : -1}
+            onclick={() => (color = sw.hex)}
+            onkeydown={(e) => handleSwatchKeydown(e, idx)}
+          ></button>
+        {/each}
+      </div>
+    </div>
+  </form>
+
+  {#snippet footer()}
+    {#if editing && confirmingRemove}
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        class="confirm-row"
+        role="group"
+        aria-labelledby="proj-remove-consequence"
+        onkeydown={handleConfirmKeydown}
+      >
+        <p id="proj-remove-consequence" class="confirm-text" role="alert">
+          Removes “{editing.name}” from Clankers. Files on disk are not touched.
+        </p>
+        <div class="footer-right">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            bind:this={cancelRemoveEl}
+            disabled={deleting}
+            onclick={() => void cancelRemove()}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="btn btn-danger"
+            aria-disabled={deleting}
+            onclick={() => void handleDelete()}
+          >
+            <Trash2 size={13} aria-hidden="true" />
+            <span>{deleting ? 'Removing…' : 'Remove repo'}</span>
+          </button>
         </div>
       </div>
-
-      <footer class="modal-footer">
+    {:else}
+      <div class="footer-row">
         {#if editing}
           <button
             type="button"
-            class="btn-danger"
+            class="btn btn-ghost danger-ghost"
+            bind:this={removeTriggerEl}
             disabled={deleting || saving}
-            onclick={() => void handleDelete()}
+            onclick={() => void armRemove()}
           >
-            <Trash2 size={13} />
-            <span>{deleting ? 'Removing…' : 'Remove'}</span>
+            <Trash2 size={13} aria-hidden="true" />
+            <span>Remove</span>
           </button>
         {:else}
           <div></div>
         {/if}
 
         <div class="footer-right">
-          <button type="button" class="btn-secondary" onclick={closeModal}>Cancel</button>
-          <button type="submit" class="btn-primary" disabled={!canSubmit}>
+          <button type="button" class="btn btn-secondary" disabled={saving} onclick={closeModal}>
+            Cancel
+          </button>
+          <button type="submit" form="project-form" class="btn btn-primary" disabled={!canSubmit}>
             {saving ? 'Saving…' : editing ? 'Save' : 'Add Repo'}
           </button>
         </div>
-      </footer>
-    </form>
-  </div>
-</div>
+      </div>
+    {/if}
+  {/snippet}
+</Modal>
 
 <style>
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.55);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 400;
-    padding: 20px;
-    -webkit-app-region: no-drag;
-  }
-
-  .modal-card {
-    width: 100%;
-    max-width: 460px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
-    border-radius: 14px;
-    overflow: hidden;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
-  }
-
-  .modal-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 14px 18px;
-    border-bottom: 1px solid var(--border-subtle);
-  }
-
-  .modal-header h2 {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 600;
-    color: var(--text-strong);
-  }
-
-  .close-btn {
-    width: 28px;
-    height: 28px;
-    border-radius: 7px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-  }
-
   .modal-form {
-    padding: 16px 18px 18px;
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -285,7 +287,7 @@
   .field input {
     width: 100%;
     padding: 8px 10px;
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     background: var(--bg-surface);
     border: 1px solid var(--border-medium);
     color: var(--text-primary);
@@ -316,51 +318,28 @@
     transform: scale(1.1);
   }
 
-  .modal-footer {
+  .footer-row,
+  .confirm-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding-top: 6px;
+    gap: 12px;
+    width: 100%;
+  }
+
+  .confirm-text {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--text-primary);
   }
 
   .footer-right {
     display: flex;
     gap: 8px;
+    flex: none;
   }
 
-  .btn-primary,
-  .btn-secondary,
-  .btn-danger {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 7px 13px;
-    border-radius: 8px;
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
-  }
-
-  .btn-primary {
-    background: var(--accent-color);
-    color: #fff;
-    border: none;
-  }
-
-  .btn-primary:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-
-  .btn-secondary {
-    background: var(--bg-surface);
-    border: 1px solid var(--border-medium);
-    color: var(--text-primary);
-  }
-
-  .btn-danger {
-    background: transparent;
-    border: 1px solid rgba(229, 72, 77, 0.4);
+  .danger-ghost {
     color: var(--danger);
   }
 </style>

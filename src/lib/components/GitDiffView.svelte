@@ -1,6 +1,14 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
-  import { ChevronDown, ChevronRight, Copy, Check, FileCode2 } from 'lucide-svelte';
+  import {
+    ChevronDown,
+    ChevronRight,
+    Copy,
+    Check,
+    FileCode2,
+    ChevronsDownUp,
+    ChevronsUpDown
+  } from 'lucide-svelte';
   import { computeDiffStatBlocks, parseUnifiedDiff, type ParsedDiffFile } from '../diff';
   import {
     DIFF_TIER_FILTERS,
@@ -9,6 +17,7 @@
     tierLabel,
     type DiffTierFilter
   } from '../changeGuide';
+  import { store } from '../stores/app.svelte';
   import DiffFileBody from './DiffFileBody.svelte';
   import type { ChangeGuideFile, GitDiffFile } from '../types';
 
@@ -52,6 +61,74 @@
   let reviewedKeys = $state<Record<string, boolean>>({});
   let copiedPath = $state<string | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const uid = $props.id();
+  const jumpSelectId = `gh-jump-${uid}`;
+
+  const reviewedCount = $derived(parsedFiles.filter((f) => isReviewed(f)).length);
+  const allCollapsed = $derived(
+    parsedFiles.length > 0 && parsedFiles.every((f) => isCollapsed(f))
+  );
+  const allExpanded = $derived(parsedFiles.every((f) => !isCollapsed(f)));
+
+  function setAllCollapsed(collapsed: boolean) {
+    collapsedIds = Object.fromEntries(parsedFiles.map((f) => [f.id, collapsed]));
+  }
+
+  function fileToggleEl(fileId: string): HTMLButtonElement | null {
+    const card = rootEl?.querySelector<HTMLElement>(`[data-diff-file-id="${CSS.escape(fileId)}"]`);
+    return card?.querySelector<HTMLButtonElement>('.gh-file-toggle') ?? null;
+  }
+
+  function focusFile(fileId: string) {
+    const toggle = fileToggleEl(fileId);
+    if (!toggle) return;
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    toggle
+      .closest('.gh-file-card')
+      ?.scrollIntoView({ block: 'start', behavior: reduceMotion ? 'auto' : 'smooth' });
+    toggle.focus({ preventScroll: true });
+  }
+
+  async function jumpToFile(e: Event & { currentTarget: HTMLSelectElement }) {
+    const select = e.currentTarget;
+    const fileId = select.value;
+    // Snap back to the placeholder so picking the same file again still fires `change`.
+    select.value = '';
+    if (!fileId) return;
+    const file = parsedFiles.find((f) => f.id === fileId);
+    if (file && isCollapsed(file)) toggleFile(file);
+    await tick();
+    focusFile(fileId);
+  }
+
+  function currentFileIndex(): number {
+    const active = document.activeElement;
+    if (!(active instanceof Element)) return -1;
+    const id = active.closest<HTMLElement>('[data-diff-file-id]')?.dataset.diffFileId;
+    return id ? parsedFiles.findIndex((f) => f.id === id) : -1;
+  }
+
+  function isTypingTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    if (target.isContentEditable) return true;
+    if (target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+    return target instanceof HTMLInputElement && target.type !== 'checkbox';
+  }
+
+  function handleRootKeydown(e: KeyboardEvent) {
+    if (!reviewable || parsedFiles.length === 0) return;
+    if (e.key !== 'j' && e.key !== 'k') return;
+    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.defaultPrevented) return;
+    if (isTypingTarget(e.target)) return;
+    e.preventDefault();
+    const current = currentFileIndex();
+    const next =
+      e.key === 'j'
+        ? Math.min(parsedFiles.length - 1, current + 1)
+        : Math.max(0, current === -1 ? 0 : current - 1);
+    focusFile(parsedFiles[next].id);
+  }
 
   const reviewedSet = $derived(
     reviewedPaths ??
@@ -156,17 +233,21 @@
       copyTimer = setTimeout(() => {
         copiedPath = null;
       }, 1400);
-    } catch {
-      // Clipboard may be unavailable in restricted contexts
+    } catch (e) {
+      const reason = e instanceof Error && e.message ? `: ${e.message}` : '';
+      store.showToast(`Couldn't copy path${reason}`, { variant: 'error' });
     }
   }
 </script>
 
+<!-- j/k bubble up from the focused file controls; this is a keyboard shortcut scope, not a widget. -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   bind:this={rootEl}
   class="gh-diff-root"
   class:compact
   style={maxHeight ? `max-height: ${maxHeight}; overflow-y: auto;` : undefined}
+  onkeydown={handleRootKeydown}
 >
   {#if hasMeta}
     <div class="gh-filter-bar">
@@ -191,6 +272,69 @@
     {#if visibleFiles.length === 0}
       <p class="gh-filter-empty">Nothing left to review here. Switch to <strong>All</strong> to see every file.</p>
     {/if}
+  {/if}
+
+  {#if showReviewToggle && visibleFiles.length > 0}
+    <div class="gh-review-toolbar" role="toolbar" aria-label="Diff review">
+      <div class="gh-review-progress">
+        <span class="gh-review-count" aria-hidden="true">
+          {reviewedCount} / {parsedFiles.length} reviewed
+        </span>
+        <div
+          class="gh-review-bar"
+          role="progressbar"
+          aria-label="Files reviewed"
+          aria-valuemin={0}
+          aria-valuemax={parsedFiles.length}
+          aria-valuenow={reviewedCount}
+          aria-valuetext={`${reviewedCount} of ${parsedFiles.length} files reviewed`}
+        >
+          <span
+            class="gh-review-bar-fill"
+            style:width={`${(reviewedCount / parsedFiles.length) * 100}%`}
+          ></span>
+        </div>
+      </div>
+
+      <div class="gh-review-actions">
+        <label for={jumpSelectId} class="sr-only">Jump to file</label>
+        <select
+          id={jumpSelectId}
+          class="gh-jump-select"
+          value=""
+          onchange={(e) => void jumpToFile(e)}
+          title="Jump to file (j / k for next / previous)"
+        >
+          <option value="" disabled>Jump to file…</option>
+          {#each visibleFiles as file (file.id)}
+            <option value={file.id}>
+              {isReviewed(file) ? '✓ ' : ''}{file.displayPath} (+{file.additions} −{file.deletions})
+            </option>
+          {/each}
+        </select>
+        <button
+          type="button"
+          class="gh-tool-btn"
+          onclick={() => setAllCollapsed(true)}
+          disabled={allCollapsed}
+          title="Collapse all files"
+        >
+          <ChevronsDownUp size={12} aria-hidden="true" />
+          <span>Collapse all</span>
+        </button>
+        <button
+          type="button"
+          class="gh-tool-btn"
+          onclick={() => setAllCollapsed(false)}
+          disabled={allExpanded}
+          title="Expand all files"
+        >
+          <ChevronsUpDown size={12} aria-hidden="true" />
+          <span>Expand all</span>
+        </button>
+      </div>
+      <p class="sr-only">Press j or k to move to the next or previous file.</p>
+    </div>
   {/if}
 
   {#each visibleFiles as file (file.id)}
@@ -402,7 +546,114 @@
     color: var(--text-muted);
   }
 
+  .gh-review-toolbar {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 10px;
+    padding: 6px 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    box-shadow: 0 4px 10px -6px rgba(0, 0, 0, 0.45);
+  }
+
+  .gh-review-progress {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 120px;
+  }
+
+  .gh-review-count {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .gh-review-bar {
+    flex: 1;
+    min-width: 40px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--border-medium);
+    overflow: hidden;
+  }
+
+  .gh-review-bar-fill {
+    display: block;
+    height: 100%;
+    background: var(--success);
+    border-radius: inherit;
+    transition: width 160ms ease;
+  }
+
+  .gh-review-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .gh-jump-select {
+    max-width: 150px;
+    min-width: 0;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-medium);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font-size: 11px;
+  }
+
+  .gh-tool-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .gh-tool-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .gh-tool-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .gh-jump-select:focus-visible,
+  .gh-tool-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .gh-review-bar-fill {
+      transition: none;
+    }
+  }
+
   .gh-file-card {
+    /* Clears the sticky review toolbar when jumping to a file. */
+    scroll-margin-top: 52px;
     border: 1px solid var(--diff-border);
     border-radius: 8px;
     background: var(--diff-bg);
