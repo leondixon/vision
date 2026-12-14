@@ -4,6 +4,7 @@
   import {
     buildUnifiedModelFamilies,
     findFamilyForModel,
+    getModelBrand,
     parseModelEffort,
     resolveEffortForModel,
     resolveModelForEffort,
@@ -100,6 +101,8 @@
     if (activeFamily) return activeFamily.label;
     return parseModelEffort(selectedModelId).baseName;
   });
+
+  const activeBrand = $derived(getModelBrand(activeFamilyLabel || selectedModelId));
 
   const supportedEfforts = $derived<EffortVariant[]>(activeFamily?.supportedEfforts ?? []);
 
@@ -278,7 +281,12 @@
       : `${activeFamilyLabel} · ${activePermissionMode.name}`}
     onclick={toggleMenu}
   >
-    <span class="mpm-name">{activeFamilyLabel}</span>
+    <span
+      class="mpm-name"
+      class:brand-gemini={activeBrand === 'gemini'}
+      class:brand-claude={activeBrand === 'claude'}
+      class:brand-grok={activeBrand === 'grok'}
+    >{activeFamilyLabel}</span>
     {#if activeEffortVariant}
       <span class="mpm-effort">{activeEffortVariant.label}</span>
     {/if}
@@ -326,6 +334,7 @@
           {#each filteredFamilies as fam, idx (`${fam.agentId ?? 'default'}:${fam.key}`)}
             {@const isSelected =
               activeFamily?.key === fam.key && activeFamily?.agentId === fam.agentId}
+            {@const famBrand = getModelBrand(fam.label || fam.fallbackModelId)}
             <button
               type="button"
               class="mpm-item"
@@ -337,7 +346,12 @@
               onclick={() => pickFamily(fam)}
             >
               <span class="mpm-item-left">
-                <span class="mpm-item-label">{fam.label}</span>
+                <span
+                  class="mpm-item-label"
+                  class:brand-gemini={famBrand === 'gemini'}
+                  class:brand-claude={famBrand === 'claude'}
+                  class:brand-grok={famBrand === 'grok'}
+                >{fam.label}</span>
                 {#if fam.isDefault}
                   <span class="mpm-default-tag">Default</span>
                 {/if}
@@ -355,7 +369,12 @@
 
         <div class="mpm-effort-section">
           <div class="mpm-effort-hdr">
-            <span class="mpm-effort-model">{activeFamilyLabel}</span>
+            <span
+              class="mpm-effort-model"
+              class:brand-gemini={activeBrand === 'gemini'}
+              class:brand-claude={activeBrand === 'claude'}
+              class:brand-grok={activeBrand === 'grok'}
+            >{activeFamilyLabel}</span>
             <span class="mpm-effort-val">{activeEffortVariant.label}</span>
           </div>
 
@@ -471,6 +490,28 @@
     font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .mpm-name.brand-claude,
+  .mpm-item-label.brand-claude,
+  .mpm-effort-model.brand-claude {
+    color: var(--brand-claude-text);
+  }
+
+  .mpm-name.brand-gemini,
+  .mpm-item-label.brand-gemini,
+  .mpm-effort-model.brand-gemini {
+    color: var(--brand-gemini-text);
+    background: var(--brand-gemini-gradient);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  .mpm-name.brand-grok,
+  .mpm-item-label.brand-grok,
+  .mpm-effort-model.brand-grok {
+    color: var(--brand-grok-text);
   }
 
   .mpm-effort {

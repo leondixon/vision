@@ -43,6 +43,14 @@ export function isClaudeQuotaGroup(group: AntigravityQuotaGroup | null | undefin
   );
 }
 
+export function isGeminiQuotaGroup(group: AntigravityQuotaGroup | null | undefined): boolean {
+  if (!group) return false;
+  return (
+    /gemini/i.test(group.name || '') ||
+    group.buckets.some((b) => /gemini/i.test(b.id || ''))
+  );
+}
+
 export function formatGroupDisplayName(group: AntigravityQuotaGroup | null | undefined): string {
   if (!group) return 'Usage';
   if (isClaudeQuotaGroup(group)) return 'Claude';

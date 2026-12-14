@@ -6,7 +6,7 @@
     resolveContextWindow,
     type ContextWindowSeverity
   } from '../contextWindow';
-  import { formatModelLabel } from '../models';
+  import { formatModelLabel, getModelBrand } from '../models';
   import { listenOutsideClick } from '../outsideClick';
   import { store } from '../stores/app.svelte';
 
@@ -74,6 +74,7 @@
   );
 
   const activeModelLabel = $derived(formatModelLabel(store.activeModel, store.providerModels));
+  const activeModelBrand = $derived(getModelBrand(activeModelLabel || store.activeModel));
   const isStreaming = $derived(store.isActiveChatStreaming);
   const canReset = $derived(Boolean(store.activeChatId) && !isStreaming && resolved.used > 0);
   const canHandoff = $derived(
@@ -233,7 +234,15 @@
       <div class="ctx-win-hdr">
         <div class="ctx-win-hdr-text">
           <div class="ctx-win-title">Context window</div>
-          <div class="ctx-win-sub">Active: {activeModelLabel}</div>
+          <div class="ctx-win-sub">
+            Active:
+            <span
+              class="ctx-win-model"
+              class:brand-gemini={activeModelBrand === 'gemini'}
+              class:brand-claude={activeModelBrand === 'claude'}
+              class:brand-grok={activeModelBrand === 'grok'}
+            >{activeModelLabel}</span>
+          </div>
         </div>
         {#if sourceBadgeLabel}
           <span class="ctx-win-badge" class:estimated={resolved.isEstimated}>
@@ -442,6 +451,22 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .ctx-win-model.brand-claude {
+    color: var(--brand-claude-text);
+  }
+
+  .ctx-win-model.brand-gemini {
+    color: var(--brand-gemini-text);
+    background: var(--brand-gemini-gradient);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  .ctx-win-model.brand-grok {
+    color: var(--brand-grok-text);
   }
 
   .ctx-win-badge {

@@ -52,6 +52,17 @@ export interface ModelFamily {
   fallbackModelId: string;
 }
 
+export type ModelBrand = 'gemini' | 'claude' | 'grok' | 'default';
+
+export function getModelBrand(modelIdOrLabel: string | null | undefined): ModelBrand {
+  const s = (modelIdOrLabel || '').trim().toLowerCase();
+  if (!s) return 'default';
+  if (/claude|sonnet|opus|haiku/i.test(s)) return 'claude';
+  if (/gemini|\b(neon|carbon|hydrogen|argon)\b/i.test(s)) return 'gemini';
+  if (/grok/i.test(s)) return 'grok';
+  return 'default';
+}
+
 export function isOrchestratorModel(model: Pick<ProviderModelOption, 'id' | 'name'>): boolean {
   return /orchestrator/i.test(model.id) || /orchestrator/i.test(model.name);
 }

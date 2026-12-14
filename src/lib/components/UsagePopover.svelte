@@ -1,6 +1,6 @@
 <script lang="ts">
   import { RefreshCw } from 'lucide-svelte';
-  import { formatModelLabel } from '../models';
+  import { formatModelLabel, getModelBrand } from '../models';
   import { listenOutsideClick } from '../outsideClick';
   import { store } from '../stores/app.svelte';
   import {
@@ -10,6 +10,7 @@
     formatRelativeUpdated,
     formatResetCountdown,
     isClaudeQuotaGroup,
+    isGeminiQuotaGroup,
     orderGroupBuckets,
     resolveModelUsage
   } from '../usage';
@@ -27,7 +28,8 @@
 
   const POPOVER_WIDTH = 264;
   const EDGE_PAD = 10;
-  const CLAUDE_BRAND_COLOR = '#d97757';
+
+  type UsageBrand = 'claude' | 'gemini' | 'default';
 
   function updatePopoverPosition() {
     if (!triggerEl || typeof window === 'undefined') return;
@@ -85,8 +87,15 @@
     formatModelLabel(store.activeModel, store.providerModels)
   );
 
+  function groupBrandOf(group: typeof resolved.activeGroup): UsageBrand {
+    if (isClaudeQuotaGroup(group)) return 'claude';
+    if (isGeminiQuotaGroup(group)) return 'gemini';
+    return 'default';
+  }
+
   const isDualRing = $derived(resolved.available && resolved.secondaryRingPct !== null);
-  const activeIsClaude = $derived(isClaudeQuotaGroup(resolved.activeGroup));
+  const activeBrand = $derived<UsageBrand>(groupBrandOf(resolved.activeGroup));
+  const activeModelBrand = $derived(getModelBrand(activeModelLabel || store.activeModel));
   const allGroups = $derived(
     resolved.activeGroup ? [resolved.activeGroup, ...resolved.otherGroups] : []
   );
@@ -102,15 +111,21 @@
 
   function barColor(
     pct: number,
-    isClaude: boolean,
+    brand: UsageBrand,
     variant: 'primary' | 'secondary' = 'primary'
   ): string {
     if (pct >= 90) return 'var(--danger)';
-    if (isClaude) {
+    if (brand === 'claude') {
       if (variant === 'secondary') {
-        return `color-mix(in srgb, ${CLAUDE_BRAND_COLOR} 78%, var(--text-strong))`;
+        return 'color-mix(in srgb, var(--brand-claude) 78%, var(--text-strong))';
       }
-      return CLAUDE_BRAND_COLOR;
+      return 'var(--brand-claude)';
+    }
+    if (brand === 'gemini') {
+      if (variant === 'secondary') {
+        return 'color-mix(in srgb, var(--brand-gemini) 62%, #c084fc)';
+      }
+      return 'var(--brand-gemini)';
     }
     if (pct >= 75) return '#f59e0b';
     if (variant === 'secondary') {
@@ -227,7 +242,7 @@
             cy="10"
             r={OUTER_R}
             fill="none"
-            stroke={barColor(resolved.primaryRingPct, activeIsClaude, 'primary')}
+            stroke={barColor(resolved.primaryRingPct, activeBrand, 'primary')}
             stroke-width="2.1"
             stroke-linecap="round"
             stroke-dasharray={OUTER_CIRC}
@@ -251,7 +266,7 @@
             cy="10"
             r={INNER_R}
             fill="none"
-            stroke={barColor(resolved.secondaryRingPct, activeIsClaude, 'secondary')}
+            stroke={barColor(resolved.secondaryRingPct, activeBrand, 'secondary')}
             stroke-width="2"
             stroke-linecap="round"
             stroke-dasharray={INNER_CIRC}
@@ -274,7 +289,7 @@
             cy="10"
             r={SINGLE_R}
             fill="none"
-            stroke={barColor(resolved.primaryRingPct, activeIsClaude, 'primary')}
+            stroke={barColor(resolved.primaryRingPct, activeBrand, 'primary')}
             stroke-width="2.2"
             stroke-linecap="round"
             stroke-dasharray={SINGLE_CIRC}
@@ -311,19 +326,32 @@
       {#if resolved.supported && resolved.available && allGroups.length > 0}
         {#each allGroups as group, groupIdx (group.name)}
           {@const groupName = formatGroupDisplayName(group)}
-          {@const isClaude = isClaudeQuotaGroup(group)}
+          {@const groupBrand = groupBrandOf(group)}
           {@const isActiveGroup = groupIdx === 0}
           {@const buckets = orderGroupBuckets(group.buckets)}
           {#if groupIdx > 0}
             <div class="usage-divider"></div>
           {/if}
-          <div class="usage-group" class:claude={isClaude}>
+          <div
+            class="usage-group"
+            class:claude={groupBrand === 'claude'}
+            class:gemini={groupBrand === 'gemini'}
+          >
             <div class="usage-group-hdr">
-              <div class="usage-group-title" class:claude={isClaude}>
-                {#if isClaude}
-                  <span class="usage-brand-dot" aria-hidden="true"></span>
+              <div
+                class="usage-group-title"
+                class:claude={groupBrand === 'claude'}
+                class:gemini={groupBrand === 'gemini'}
+              >
+                {#if groupBrand === 'claude' || groupBrand === 'gemini'}
+                  <span
+                    class="usage-brand-dot"
+                    class:claude={groupBrand === 'claude'}
+                    class:gemini={groupBrand === 'gemini'}
+                    aria-hidden="true"
+                  ></span>
                 {/if}
-                <span>{groupName}</span>
+                <span class="usage-group-name">{groupName}</span>
               </div>
               {#if isActiveGroup}
                 <button
@@ -347,7 +375,7 @@
                 {@const compactReset = formatCompactResetCountdown(bucket.reset_time)}
                 {@const fullReset = formatResetCountdown(bucket.reset_time)}
                 {@const colorVariant = isActiveGroup && isDualRing && idx === 1 ? 'secondary' : 'primary'}
-                {@const fillColor = barColor(used, isClaude, colorVariant)}
+                {@const fillColor = barColor(used, groupBrand, colorVariant)}
                 <div class="usage-row">
                   <div class="usage-row-top">
                     <span class="usage-row-left">
@@ -422,7 +450,12 @@
       {:else}
         <div class="usage-group-hdr">
           <div class="usage-group-title">{store.activeAgent?.name ?? store.activeAgentId}</div>
-          <span class="usage-sub-inline">{activeModelLabel}</span>
+          <span
+            class="usage-sub-inline"
+            class:brand-gemini={activeModelBrand === 'gemini'}
+            class:brand-claude={activeModelBrand === 'claude'}
+            class:brand-grok={activeModelBrand === 'grok'}
+          >{activeModelLabel}</span>
         </div>
 
         <div class="usage-empty">
@@ -507,16 +540,32 @@
     line-height: 1.2;
   }
 
-  .usage-group-title.claude {
-    color: #d97757;
+  .usage-group-title.claude .usage-group-name {
+    color: var(--brand-claude-text);
+  }
+
+  .usage-group-title.gemini .usage-group-name {
+    color: var(--brand-gemini-text);
+    background: var(--brand-gemini-gradient);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
   }
 
   .usage-brand-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: #d97757;
+    background: var(--brand-claude);
     flex-shrink: 0;
+  }
+
+  .usage-brand-dot.claude {
+    background: var(--brand-claude);
+  }
+
+  .usage-brand-dot.gemini {
+    background: var(--brand-gemini-gradient);
   }
 
   .usage-sub-inline {
@@ -525,6 +574,22 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .usage-sub-inline.brand-claude {
+    color: var(--brand-claude-text);
+  }
+
+  .usage-sub-inline.brand-gemini {
+    color: var(--brand-gemini-text);
+    background: var(--brand-gemini-gradient);
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+  }
+
+  .usage-sub-inline.brand-grok {
+    color: var(--brand-grok-text);
   }
 
   .usage-refresh-btn {

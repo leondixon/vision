@@ -32,6 +32,12 @@
   --skill-blue: #60a5fa;
   --skill-blue-bg: rgba(59, 130, 246, 0.18);
   --skill-blue-border: rgba(96, 165, 250, 0.38);
+  --brand-claude: #d97757;
+  --brand-claude-text: #e68a68;
+  --brand-gemini: #4c8df6;
+  --brand-gemini-text: #7aa7ff;
+  --brand-gemini-gradient: linear-gradient(90deg, #60a5fa 0%, #8b8cff 55%, #c084fc 100%);
+  --brand-grok-text: #c084fc;
   --danger: #e5484d;
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, sans-serif;
   --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
@@ -103,6 +109,12 @@
   --skill-blue: #1d4ed8;
   --skill-blue-bg: rgba(37, 99, 235, 0.12);
   --skill-blue-border: rgba(37, 99, 235, 0.3);
+  --brand-claude: #c86443;
+  --brand-claude-text: #b85230;
+  --brand-gemini: #2563eb;
+  --brand-gemini-text: #1d5fd1;
+  --brand-gemini-gradient: linear-gradient(90deg, #1a73e8 0%, #5b5ce6 55%, #8b5cf6 100%);
+  --brand-grok-text: #7e22ce;
   --unread-dot: #5e6ad2;
 }
 
