@@ -496,7 +496,7 @@
   .messages-body {
     flex: 1 0 auto;
     min-width: 0;
-    padding: 18px 20px 16px;
+    padding: 10px 20px 30px;
   }
 
   .messages-inner {
@@ -509,20 +509,20 @@
   }
 
   .streaming-row {
-    padding: 12px 0;
+    padding: 5px 0;
     min-width: 0;
     max-width: 100%;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 5px;
   }
 
   .streaming-content {
     min-width: 0;
     max-width: 100%;
     overflow-wrap: anywhere;
-    font-size: 14px;
-    line-height: 1.6;
+    font-size: 13.5px;
+    line-height: 1.52;
     color: var(--text-primary);
   }
 
@@ -531,8 +531,8 @@
     max-width: 100%;
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    margin: 6px 0;
+    gap: 6px;
+    margin: 4px 0;
   }
 
   .screenshots-section {
@@ -622,7 +622,7 @@
     position: sticky;
     bottom: 0;
     z-index: 25;
-    padding: 12px 20px 16px;
+    padding: 6px 20px 12px;
     flex-shrink: 0;
     min-width: 0;
     background: linear-gradient(

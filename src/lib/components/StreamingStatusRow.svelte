@@ -124,7 +124,7 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
     width: 100%;
     max-width: 100%;
@@ -133,16 +133,16 @@
   .live-status-trigger {
     display: inline-flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     max-width: 100%;
-    padding: 3px 2px;
+    padding: 2px 2px;
     border: none;
     border-radius: 6px;
     background: transparent;
     font-family: inherit;
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 450;
-    line-height: 1.45;
+    line-height: 1.4;
     letter-spacing: -0.005em;
     color: var(--text-secondary);
     cursor: pointer;

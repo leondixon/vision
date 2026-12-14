@@ -70,7 +70,7 @@
 
 <style>
   .plan-status {
-    padding: 8px 0 4px;
+    padding: 4px 0 2px;
     font-size: 12.5px;
     min-width: 0;
     max-width: 100%;
