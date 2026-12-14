@@ -4,13 +4,14 @@
   import { store } from '../stores/app.svelte';
   import {
     formatBucketShortName,
-    formatBucketWindowLabel,
+    formatCompactResetCountdown,
+    formatGroupDisplayName,
     formatRelativeUpdated,
     formatResetCountdown,
+    isClaudeQuotaGroup,
     orderGroupBuckets,
     resolveModelUsage
   } from '../usage';
-  import type { AntigravityQuotaBucket } from '../types';
 
   interface Props {
     placement?: 'up' | 'down';
@@ -23,8 +24,9 @@
   let popoverEl = $state<HTMLDivElement | null>(null);
   let popoverStyle = $state('');
 
-  const POPOVER_WIDTH = 316;
+  const POPOVER_WIDTH = 264;
   const EDGE_PAD = 10;
+  const CLAUDE_BRAND_COLOR = '#d97757';
 
   function updatePopoverPosition() {
     if (!triggerEl || typeof window === 'undefined') return;
@@ -83,6 +85,10 @@
   );
 
   const isDualRing = $derived(resolved.available && resolved.secondaryRingPct !== null);
+  const activeIsClaude = $derived(isClaudeQuotaGroup(resolved.activeGroup));
+  const allGroups = $derived(
+    resolved.activeGroup ? [resolved.activeGroup, ...resolved.otherGroups] : []
+  );
 
   const updatedLabel = $derived(
     formatRelativeUpdated(store.antigravityUsage?.fetched_at)
@@ -93,30 +99,23 @@
     return Math.min(100, Math.max(3, pct));
   }
 
-  function severityColor(pct: number, variant: 'primary' | 'secondary' = 'primary'): string {
+  function barColor(
+    pct: number,
+    isClaude: boolean,
+    variant: 'primary' | 'secondary' = 'primary'
+  ): string {
     if (pct >= 90) return 'var(--danger)';
+    if (isClaude) {
+      if (variant === 'secondary') {
+        return `color-mix(in srgb, ${CLAUDE_BRAND_COLOR} 78%, var(--text-strong))`;
+      }
+      return CLAUDE_BRAND_COLOR;
+    }
     if (pct >= 75) return '#f59e0b';
     if (variant === 'secondary') {
       return 'color-mix(in srgb, var(--accent-color) 70%, var(--text-strong))';
     }
     return 'var(--accent-color)';
-  }
-
-  function bucketResetText(bucket: AntigravityQuotaBucket): string {
-    const countdown = formatResetCountdown(bucket.reset_time);
-    if (countdown) return countdown;
-    if (bucket.description && bucket.description.trim()) return bucket.description.trim();
-    if (bucket.used_pct <= 0) return 'Full quota available';
-    return '';
-  }
-
-  function formatSharedModels(description: string | null | undefined): string | null {
-    if (!description || !description.trim()) return null;
-    const cleaned = description
-      .trim()
-      .replace(/^Models within this group:\s*/i, '')
-      .trim();
-    return cleaned ? `Shared by: ${cleaned}` : null;
   }
 
   function togglePopover(e: MouseEvent) {
@@ -131,7 +130,8 @@
         const fetchedMs = store.antigravityUsage?.fetched_at
           ? Date.parse(store.antigravityUsage.fetched_at)
           : 0;
-        const stale = !store.antigravityUsage || !Number.isFinite(fetchedMs) || Date.now() - fetchedMs > 60_000;
+        const stale =
+          !store.antigravityUsage || !Number.isFinite(fetchedMs) || Date.now() - fetchedMs > 60_000;
         if (stale) {
           void store.refreshAntigravityUsage(false);
         }
@@ -224,7 +224,7 @@
             cy="10"
             r={OUTER_R}
             fill="none"
-            stroke={severityColor(resolved.primaryRingPct, 'primary')}
+            stroke={barColor(resolved.primaryRingPct, activeIsClaude, 'primary')}
             stroke-width="2.1"
             stroke-linecap="round"
             stroke-dasharray={OUTER_CIRC}
@@ -248,7 +248,7 @@
             cy="10"
             r={INNER_R}
             fill="none"
-            stroke={severityColor(resolved.secondaryRingPct, 'secondary')}
+            stroke={barColor(resolved.secondaryRingPct, activeIsClaude, 'secondary')}
             stroke-width="2"
             stroke-linecap="round"
             stroke-dasharray={INNER_CIRC}
@@ -271,7 +271,7 @@
             cy="10"
             r={SINGLE_R}
             fill="none"
-            stroke={severityColor(resolved.primaryRingPct, 'primary')}
+            stroke={barColor(resolved.primaryRingPct, activeIsClaude, 'primary')}
             stroke-width="2.2"
             stroke-linecap="round"
             stroke-dasharray={SINGLE_CIRC}
@@ -298,7 +298,6 @@
     <div
       bind:this={popoverEl}
       class="usage-popover"
-      class:down={placement === 'down'}
       style={popoverStyle}
       role="dialog"
       aria-label="Model usage breakdown"
@@ -306,98 +305,86 @@
       onclick={(e) => e.stopPropagation()}
       onkeydown={handlePopoverKeydown}
     >
-      {#if resolved.supported && resolved.available && resolved.activeGroup}
-        {@const sharedNote = formatSharedModels(resolved.activeGroup.description)}
-        <div class="usage-hdr">
-          <div class="usage-hdr-text">
-            <div class="usage-title">{resolved.activeGroup.name}</div>
-            <div class="usage-sub">Active: {activeModelLabel}</div>
-          </div>
-          <button
-            type="button"
-            class="usage-refresh-btn"
-            class:spinning={store.antigravityUsageLoading}
-            disabled={store.antigravityUsageLoading}
-            aria-label="Refresh usage"
-            title="Refresh usage"
-            onclick={() => void store.refreshAntigravityUsage(true)}
-          >
-            <RefreshCw size={13} />
-          </button>
-        </div>
-
-        <div class="usage-buckets">
-          {#each resolved.orderedBuckets as bucket, idx (bucket.id || `${bucket.window}-${idx}`)}
-            {@const used = Math.max(0, Math.min(100, Math.round(bucket.used_pct)))}
-            {@const left = Math.max(0, Math.min(100, Math.round(bucket.remaining_pct)))}
-            {@const winLabel = formatBucketWindowLabel(bucket)}
-            {@const resetText = bucketResetText(bucket)}
-            {@const colorVariant = isDualRing && idx === 1 ? 'secondary' : 'primary'}
-            <div class="usage-bucket">
-              <div class="usage-bucket-top">
-                <span class="usage-bucket-name">
-                  {#if isDualRing && idx < 2}
-                    <span
-                      class="usage-ring-swatch"
-                      class:inner={idx === 1}
-                      style:border-color={severityColor(used, colorVariant)}
-                      aria-hidden="true"
-                    ></span>
-                  {/if}
-                  <span>{winLabel}</span>
-                </span>
-                <span class="usage-bucket-pct">
-                  <strong>{used}% used</strong>
-                  <span class="usage-left">· {left}% left</span>
-                </span>
+      {#if resolved.supported && resolved.available && allGroups.length > 0}
+        {#each allGroups as group, groupIdx (group.name)}
+          {@const groupName = formatGroupDisplayName(group)}
+          {@const isClaude = isClaudeQuotaGroup(group)}
+          {@const isActiveGroup = groupIdx === 0}
+          {@const buckets = orderGroupBuckets(group.buckets)}
+          {#if groupIdx > 0}
+            <div class="usage-divider"></div>
+          {/if}
+          <div class="usage-group" class:claude={isClaude}>
+            <div class="usage-group-hdr">
+              <div class="usage-group-title" class:claude={isClaude}>
+                {#if isClaude}
+                  <span class="usage-brand-dot" aria-hidden="true"></span>
+                {/if}
+                <span>{groupName}</span>
               </div>
-
-              <div
-                class="usage-bar-track"
-                role="progressbar"
-                aria-valuenow={used}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-label={`${winLabel}: ${used}% used`}
-              >
-                <div
-                  class="usage-bar-fill"
-                  style:width={`${used}%`}
-                  style:background={severityColor(used, colorVariant)}
-                ></div>
-              </div>
-
-              {#if resetText}
-                <div class="usage-reset">{resetText}</div>
+              {#if isActiveGroup}
+                <button
+                  type="button"
+                  class="usage-refresh-btn"
+                  class:spinning={store.antigravityUsageLoading}
+                  disabled={store.antigravityUsageLoading}
+                  aria-label="Refresh usage"
+                  title="Refresh usage"
+                  onclick={() => void store.refreshAntigravityUsage(true)}
+                >
+                  <RefreshCw size={12} />
+                </button>
               {/if}
             </div>
-          {/each}
-        </div>
 
-        {#if sharedNote}
-          <div class="usage-shared">{sharedNote}</div>
-        {/if}
-
-        {#if resolved.otherGroups.length > 0}
-          <div class="usage-divider"></div>
-          <div class="usage-other-section">
-            <div class="usage-section-label">Other model groups</div>
-            {#each resolved.otherGroups as grp (grp.name)}
-              {@const grpBuckets = orderGroupBuckets(grp.buckets)}
-              <div class="usage-other-row">
-                <span class="usage-other-name">{grp.name}</span>
-                <span class="usage-other-vals">
-                  {#each grpBuckets as b, bIdx (b.id || `${b.window}-${bIdx}`)}
-                    {@const bUsed = Math.max(0, Math.min(100, Math.round(b.used_pct)))}
-                    <span class="usage-other-pill">
-                      {formatBucketShortName(b)}: {bUsed}%
+            <div class="usage-buckets">
+              {#each buckets as bucket, idx (bucket.id || `${bucket.window}-${idx}`)}
+                {@const used = Math.max(0, Math.min(100, Math.round(bucket.used_pct)))}
+                {@const winLabel = formatBucketShortName(bucket)}
+                {@const compactReset = formatCompactResetCountdown(bucket.reset_time)}
+                {@const fullReset = formatResetCountdown(bucket.reset_time)}
+                {@const colorVariant = isActiveGroup && isDualRing && idx === 1 ? 'secondary' : 'primary'}
+                {@const fillColor = barColor(used, isClaude, colorVariant)}
+                <div class="usage-row">
+                  <div class="usage-row-top">
+                    <span class="usage-row-left">
+                      {#if isActiveGroup && isDualRing && idx < 2}
+                        <span
+                          class="usage-ring-swatch"
+                          class:inner={idx === 1}
+                          style:border-color={fillColor}
+                          aria-hidden="true"
+                        ></span>
+                      {/if}
+                      <span class="usage-row-name">{winLabel}</span>
+                      {#if compactReset}
+                        <span class="usage-row-reset" title={fullReset ?? undefined}>
+                          {compactReset}
+                        </span>
+                      {/if}
                     </span>
-                  {/each}
-                </span>
-              </div>
-            {/each}
+                    <span class="usage-row-pct">{used}%</span>
+                  </div>
+
+                  <div
+                    class="usage-bar-track"
+                    role="progressbar"
+                    aria-valuenow={used}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-label={`${groupName} ${winLabel}: ${used}% used${fullReset ? `, ${fullReset}` : ''}`}
+                  >
+                    <div
+                      class="usage-bar-fill"
+                      style:width={`${used}%`}
+                      style:background={fillColor}
+                    ></div>
+                  </div>
+                </div>
+              {/each}
+            </div>
           </div>
-        {/if}
+        {/each}
 
         {#if updatedLabel}
           <div class="usage-footer">
@@ -405,11 +392,8 @@
           </div>
         {/if}
       {:else if resolved.supported}
-        <div class="usage-hdr">
-          <div class="usage-hdr-text">
-            <div class="usage-title">Usage</div>
-            <div class="usage-sub">Active: {activeModelLabel}</div>
-          </div>
+        <div class="usage-group-hdr">
+          <div class="usage-group-title">Usage</div>
           <button
             type="button"
             class="usage-refresh-btn"
@@ -419,7 +403,7 @@
             title="Refresh usage"
             onclick={() => void store.refreshAntigravityUsage(true)}
           >
-            <RefreshCw size={13} />
+            <RefreshCw size={12} />
           </button>
         </div>
 
@@ -433,11 +417,9 @@
           {/if}
         </div>
       {:else}
-        <div class="usage-hdr">
-          <div class="usage-hdr-text">
-            <div class="usage-title">{store.activeAgent?.name ?? store.activeAgentId}</div>
-            <div class="usage-sub">Active: {activeModelLabel}</div>
-          </div>
+        <div class="usage-group-hdr">
+          <div class="usage-group-title">{store.activeAgent?.name ?? store.activeAgentId}</div>
+          <span class="usage-sub-inline">{activeModelLabel}</span>
         </div>
 
         <div class="usage-empty">
@@ -484,53 +466,68 @@
 
   .usage-popover {
     position: fixed;
-    width: 316px;
-    padding: 12px;
-    border-radius: 16px;
+    width: 264px;
+    padding: 10px 11px;
+    border-radius: 12px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-medium);
-    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
+    box-shadow: 0 16px 38px rgba(0, 0, 0, 0.48);
     z-index: 260;
     outline: none;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 10px;
-  }
-
-  .usage-hdr {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
     gap: 8px;
   }
 
-  .usage-hdr-text {
+  .usage-group {
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    min-width: 0;
+    gap: 6px;
   }
 
-  .usage-title {
-    font-size: 13.5px;
+  .usage-group-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 20px;
+  }
+
+  .usage-group-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
     font-weight: 600;
     color: var(--text-strong);
-    line-height: 1.25;
+    line-height: 1.2;
   }
 
-  .usage-sub {
-    font-size: 12px;
-    color: var(--text-secondary);
+  .usage-group-title.claude {
+    color: #d97757;
+  }
+
+  .usage-brand-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #d97757;
+    flex-shrink: 0;
+  }
+
+  .usage-sub-inline {
+    font-size: 11px;
+    color: var(--text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .usage-refresh-btn {
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     color: var(--text-secondary);
@@ -569,66 +566,67 @@
   .usage-buckets {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 6px;
   }
 
-  .usage-bucket {
+  .usage-row {
     display: flex;
     flex-direction: column;
-    gap: 5px;
-    padding: 8px 10px;
-    border-radius: 10px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    gap: 4px;
   }
 
-  .usage-bucket-top {
+  .usage-row-top {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     justify-content: space-between;
     gap: 8px;
-    font-size: 12.5px;
+    font-size: 11.5px;
+    line-height: 1.2;
   }
 
-  .usage-bucket-name {
+  .usage-row-left {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    color: var(--text-primary);
-    font-weight: 500;
+    gap: 5px;
+    min-width: 0;
   }
 
   .usage-ring-swatch {
-    width: 9px;
-    height: 9px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
-    border: 2px solid var(--accent-color);
+    border: 1.75px solid var(--accent-color);
     flex-shrink: 0;
   }
 
   .usage-ring-swatch.inner {
-    width: 7px;
-    height: 7px;
+    width: 6px;
+    height: 6px;
     margin: 0 1px;
   }
 
-  .usage-bucket-pct {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 4px;
-    font-size: 12px;
-    color: var(--text-strong);
+  .usage-row-name {
+    color: var(--text-primary);
+    font-weight: 500;
+  }
+
+  .usage-row-reset {
+    font-size: 10.5px;
+    color: var(--text-muted);
     white-space: nowrap;
   }
 
-  .usage-left {
-    color: var(--text-secondary);
-    font-weight: 400;
+  .usage-row-pct {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   .usage-bar-track {
     width: 100%;
-    height: 6px;
+    height: 5px;
     border-radius: 999px;
     background: var(--bg-surface-active);
     overflow: hidden;
@@ -640,82 +638,20 @@
     transition: width 0.2s ease;
   }
 
-  .usage-reset {
-    font-size: 11.5px;
-    color: var(--text-secondary);
-    line-height: 1.3;
-  }
-
-  .usage-shared {
-    font-size: 11.5px;
-    color: var(--text-muted);
-    line-height: 1.35;
-  }
-
   .usage-divider {
     height: 1px;
     background: var(--border-subtle);
-    margin: 2px 0;
-  }
-
-  .usage-other-section {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .usage-section-label {
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-muted);
-  }
-
-  .usage-other-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 12px;
-  }
-
-  .usage-other-name {
-    color: var(--text-secondary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .usage-other-vals {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-
-  .usage-other-pill {
-    padding: 2px 6px;
-    border-radius: 6px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    font-size: 11px;
-    color: var(--text-primary);
-    white-space: nowrap;
   }
 
   .usage-footer {
-    font-size: 11px;
+    font-size: 10.5px;
     color: var(--text-muted);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
+    line-height: 1.2;
   }
 
   .usage-empty {
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--text-secondary);
-    line-height: 1.45;
-    padding: 4px 2px;
+    line-height: 1.4;
   }
 </style>

@@ -2,8 +2,11 @@ import { describe, expect, test } from 'bun:test';
 import {
   findUsageGroupForModel,
   formatBucketWindowLabel,
+  formatCompactResetCountdown,
+  formatGroupDisplayName,
   formatRelativeUpdated,
   formatResetCountdown,
+  isClaudeQuotaGroup,
   resolveModelUsage
 } from '../src/lib/usage';
 import type {
@@ -128,7 +131,8 @@ describe('model-aware usage resolution', () => {
     expect(resolved.orderedBuckets.map((b) => b.window)).toEqual(['weekly', '5h']);
     expect(resolved.primaryRingPct).toBe(21);
     expect(resolved.secondaryRingPct).toBe(11);
-    expect(resolved.summaryText).toContain('Gemini Models');
+    expect(resolved.summaryText).toContain('Gemini');
+    expect(resolved.summaryText).not.toContain('Gemini Models');
     expect(resolved.summaryText).toContain('Weekly: 21% used');
     expect(resolved.summaryText).toContain('5-hour: 11% used');
   });
@@ -144,6 +148,8 @@ describe('model-aware usage resolution', () => {
     expect(resolved.activeGroup?.name).toBe('Claude and GPT models');
     expect(resolved.primaryRingPct).toBe(0);
     expect(resolved.secondaryRingPct).toBe(0);
+    expect(resolved.summaryText).toContain('Claude');
+    expect(resolved.summaryText).not.toContain('GPT');
     expect(resolved.summaryText).toContain('Weekly: 0% used');
     expect(resolved.summaryText).toContain('5-hour: 0% used');
   });
@@ -223,5 +229,16 @@ describe('model-aware usage resolution', () => {
     expect(formatRelativeUpdated('2026-12-13T13:54:30Z', nowMs)).toBe('Updated just now');
     expect(formatRelativeUpdated('2026-12-13T13:50:00Z', nowMs)).toBe('Updated 5m ago');
     expect(formatRelativeUpdated('2026-12-13T11:55:00Z', nowMs)).toBe('Updated 2h ago');
+
+    expect(formatCompactResetCountdown('2026-12-15T11:15:28Z', nowMs)).toBe('1d 21h');
+    expect(formatCompactResetCountdown('2026-12-13T16:10:23Z', nowMs)).toBe('2h 15m');
+    expect(formatCompactResetCountdown('2026-12-13T13:00:00Z', nowMs)).toBe('soon');
+  });
+
+  test('normalizes quota group display names and identifies Claude groups', () => {
+    expect(formatGroupDisplayName(sampleUsage.groups[0])).toBe('Gemini');
+    expect(formatGroupDisplayName(sampleUsage.groups[1])).toBe('Claude');
+    expect(isClaudeQuotaGroup(sampleUsage.groups[0])).toBe(false);
+    expect(isClaudeQuotaGroup(sampleUsage.groups[1])).toBe(true);
   });
 });

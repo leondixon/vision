@@ -35,6 +35,23 @@ export function isFiveHourBucket(bucket: AntigravityQuotaBucket): boolean {
   );
 }
 
+export function isClaudeQuotaGroup(group: AntigravityQuotaGroup | null | undefined): boolean {
+  if (!group) return false;
+  return (
+    /claude|gpt|3p/i.test(group.name || '') ||
+    group.buckets.some((b) => /claude|gpt|3p/i.test(b.id || ''))
+  );
+}
+
+export function formatGroupDisplayName(group: AntigravityQuotaGroup | null | undefined): string {
+  if (!group) return 'Usage';
+  if (isClaudeQuotaGroup(group)) return 'Claude';
+  const trimmed = (group.name || '').trim();
+  if (/^gemini\b/i.test(trimmed)) return 'Gemini';
+  const stripped = trimmed.replace(/\s+models?$/i, '').trim();
+  return stripped || trimmed || 'Usage';
+}
+
 export function formatBucketWindowLabel(bucket: AntigravityQuotaBucket): string {
   if (isWeeklyBucket(bucket)) return 'Weekly limit';
   if (isFiveHourBucket(bucket)) return '5-hour limit';
@@ -52,7 +69,7 @@ export function formatBucketShortName(bucket: AntigravityQuotaBucket): string {
   return formatBucketWindowLabel(bucket);
 }
 
-export function formatResetCountdown(
+export function formatCompactResetCountdown(
   resetTime: string | null | undefined,
   nowMs = Date.now()
 ): string | null {
@@ -60,8 +77,8 @@ export function formatResetCountdown(
   const targetMs = Date.parse(resetTime);
   if (!Number.isFinite(targetMs)) return null;
   const diffMs = targetMs - nowMs;
-  if (diffMs <= 0) return 'Resets soon';
-  if (diffMs < 60_000) return 'Resets in <1m';
+  if (diffMs <= 0) return 'soon';
+  if (diffMs < 60_000) return '<1m';
 
   const totalMinutes = Math.round(diffMs / 60_000);
   const days = Math.floor(totalMinutes / (60 * 24));
@@ -69,12 +86,21 @@ export function formatResetCountdown(
   const minutes = totalMinutes % 60;
 
   if (days > 0) {
-    return hours > 0 ? `Resets in ${days}d ${hours}h` : `Resets in ${days}d`;
+    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
   }
   if (hours > 0) {
-    return minutes > 0 ? `Resets in ${hours}h ${minutes}m` : `Resets in ${hours}h`;
+    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
   }
-  return `Resets in ${minutes}m`;
+  return `${minutes}m`;
+}
+
+export function formatResetCountdown(
+  resetTime: string | null | undefined,
+  nowMs = Date.now()
+): string | null {
+  const compact = formatCompactResetCountdown(resetTime, nowMs);
+  if (!compact) return null;
+  return compact === 'soon' ? 'Resets soon' : `Resets in ${compact}`;
 }
 
 export function formatRelativeUpdated(
@@ -214,7 +240,7 @@ export function resolveModelUsage(params: {
   const bucketParts = orderedBuckets.map(
     (b) => `${formatBucketShortName(b)}: ${clampUsedPct(b.used_pct)}% used`
   );
-  const groupLabel = activeGroup?.name || 'Usage';
+  const groupLabel = formatGroupDisplayName(activeGroup);
   const summaryText =
     bucketParts.length > 0
       ? `${groupLabel} · ${bucketParts.join(' · ')} — Click for breakdown`
