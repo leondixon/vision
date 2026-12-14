@@ -78,6 +78,11 @@ pub enum ServerEvent {
         workspace_dir: String,
         skills: Vec<SkillInfo>,
     },
+    #[serde(rename = "swarm:event")]
+    SwarmEvent {
+        swarm_id: String,
+        event: crate::swarm::types::SwarmEvent,
+    },
 }
 
 #[derive(Clone)]
@@ -117,6 +122,18 @@ enum ClientWsMessage {
         #[serde(flatten)]
         decision: ApprovalDecisionReq,
     },
+    #[serde(rename = "swarm:post")]
+    SwarmPost {
+        swarm_id: String,
+        #[serde(default = "default_swarm_author")]
+        author: String,
+        text: String,
+        channel: Option<String>,
+    },
+}
+
+fn default_swarm_author() -> String {
+    "coordinator".to_string()
 }
 
 pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
@@ -192,6 +209,16 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                         }
                         ClientWsMessage::ApprovalRespond { id, decision } => {
                             let _ = state.approval_gate.resolve(&id, decision).await;
+                        }
+                        ClientWsMessage::SwarmPost {
+                            swarm_id,
+                            author,
+                            text,
+                            channel,
+                        } => {
+                            if let Some(inst) = state.swarms.get(&swarm_id) {
+                                let _ = inst.post_message(&author, channel.as_deref(), &text);
+                            }
                         }
                     }
                 }

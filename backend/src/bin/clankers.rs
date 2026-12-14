@@ -1,5 +1,6 @@
 use serde_json::{json, Map, Value};
 use std::env;
+use std::io::Read;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ DOMAINS:
   linear    List, inspect, comment on, and update Linear issues
   slack     List Slack channels, read history, and post messages
   browser   Capture browser page screenshots into Clankers
+  swarm     Orchestrate multi-provider agent swarms (Claude, Antigravity Gemini 4, Cursor)
 
 OPTIONS:
   -h, --help      Show help (use `clankers <domain> --help` for subcommands)
@@ -25,7 +27,8 @@ OPTIONS:
 ENVIRONMENT:
   CLANKERS_API_URL        Loopback backend URL (default: http://127.0.0.1:47821)
   CLANKERS_SESSION_TOKEN  Scoped session token (fallback: CLANKERS_AUTH_TOKEN)
-  CLANKERS_CHAT_ID        Default chat ID for `browser capture`
+  CLANKERS_CHAT_ID        Default chat ID for `browser capture` / `swarm init`
+  CLANKERS_SWARM_ID       Default swarm ID for `clankers swarm` commands
 
 NOTE:
   Mutating commands (`linear comment`, `linear update`, `slack post`) may pause
@@ -168,6 +171,36 @@ OPTIONS:
   -h, --help        Show this help
 ";
 
+const SWARM_HELP: &str = "\
+clankers swarm — Multi-provider agent swarm commands
+
+USAGE:
+  clankers swarm <subcommand> [options]
+
+SUBCOMMANDS:
+  init      Create a swarm [--title <t>] [--id <id>] [--repo <path>] [--chat <id>] [--stall-secs <n>]
+  list      List all swarms
+  models    List available models & live quota pools [--all]
+  status    Show swarm member roster & live activity [--swarm <id>] [--include-killed]
+  title     Set swarm title <title> [--swarm <id>]
+  plan      Get or set plan.json [--swarm <id>] [--file <path> | --stdin]
+  add       Add worker(s) <name> (--brief <t> | --stdin) [--backend claude|agy|cursor|mock] [--model <m>] [--effort <e>] [--workspace inherit|share|branch] [--channel <c>]... [--n <N>] [--task <s>]... [--fork <m>] [--role <r>] [--as <caller>]
+  post      Post a board message [<text> | --stdin] [--as <member>] [--channel <ch>]
+  read      Read board messages [--since <N>] [--seqs 4,6] [--channel <ch>] [--author <a>] [--search <q>] [--limit <N>] [--as <member>]
+  wait      Sleep until a matching board message arrives [--since <N>] [--as <member>] [--mentions-only true|false] [--timeout <secs>]
+  model     Switch a waiting worker's model in-place <name> <model> [--backend <b>] [--effort <e>] [--reason <r>] [--as <caller>]
+  kill      Kill a worker or sharded group <name> [--as <caller>]
+  channel   Manage channels (create|list|subscribe|unsubscribe|archive)
+  overview  Get Overview tab payload (goal, threads, team, screenshots)
+  graph     Get Graph tab payload (nodes & spawn/mention edges)
+  snapshot  Get complete swarm snapshot (all 4 tabs)
+  stop      Stop active swarm workers
+
+GLOBAL SWARM OPTIONS:
+  --swarm <id>  Target swarm ID (default: $CLANKERS_SWARM_ID or active swarm for cwd)
+  --json        Output pretty JSON
+";
+
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Help(&'static str),
@@ -218,6 +251,123 @@ enum Command {
         title: Option<String>,
         file: Option<String>,
         chat: Option<String>,
+        json: bool,
+    },
+    SwarmInit {
+        title: String,
+        id: Option<String>,
+        repo: Option<String>,
+        chat: Option<String>,
+        stall_secs: u64,
+        json: bool,
+    },
+    SwarmList {
+        json: bool,
+    },
+    SwarmModels {
+        all: bool,
+        json: bool,
+    },
+    SwarmStatus {
+        swarm: Option<String>,
+        include_killed: bool,
+        json: bool,
+    },
+    SwarmTitle {
+        swarm: Option<String>,
+        title: String,
+        as_member: String,
+        json: bool,
+    },
+    SwarmPlan {
+        swarm: Option<String>,
+        file: Option<String>,
+        stdin: bool,
+        json: bool,
+    },
+    SwarmAdd {
+        swarm: Option<String>,
+        name: String,
+        brief: Option<String>,
+        stdin: bool,
+        backend: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+        workspace: String,
+        channels: Vec<String>,
+        n: Option<usize>,
+        tasks: Vec<String>,
+        fork: Option<String>,
+        role: Option<String>,
+        as_member: String,
+        json: bool,
+    },
+    SwarmPost {
+        swarm: Option<String>,
+        text: Option<String>,
+        stdin: bool,
+        as_member: String,
+        channel: Option<String>,
+        json: bool,
+    },
+    SwarmRead {
+        swarm: Option<String>,
+        since: Option<i64>,
+        seqs: Option<String>,
+        channel: Option<String>,
+        author: Option<String>,
+        search: Option<String>,
+        limit: Option<usize>,
+        as_member: String,
+        json: bool,
+    },
+    SwarmWait {
+        swarm: Option<String>,
+        since: i64,
+        as_member: String,
+        mentions_only: bool,
+        timeout: u64,
+        json: bool,
+    },
+    SwarmSwitchModel {
+        swarm: Option<String>,
+        name: String,
+        model: String,
+        backend: Option<String>,
+        effort: Option<String>,
+        reason: Option<String>,
+        as_member: String,
+        json: bool,
+    },
+    SwarmKill {
+        swarm: Option<String>,
+        name: String,
+        as_member: String,
+        json: bool,
+    },
+    SwarmChannel {
+        swarm: Option<String>,
+        op: String,
+        channel: Option<String>,
+        topic: String,
+        member: Option<String>,
+        as_member: String,
+        json: bool,
+    },
+    SwarmOverview {
+        swarm: Option<String>,
+        json: bool,
+    },
+    SwarmGraph {
+        swarm: Option<String>,
+        json: bool,
+    },
+    SwarmSnapshot {
+        swarm: Option<String>,
+        json: bool,
+    },
+    SwarmStop {
+        swarm: Option<String>,
         json: bool,
     },
 }
@@ -274,6 +424,7 @@ fn parse_args(raw_args: &[String], default_chat_id: Option<String>) -> Result<Ac
         "linear" => parse_linear(&raw_args[1..]),
         "slack" => parse_slack(&raw_args[1..]),
         "browser" => parse_browser(&raw_args[1..], default_chat_id),
+        "swarm" => parse_swarm(&raw_args[1..], default_chat_id),
         other => Err(format!(
             "Unknown command `{other}`. Run `clankers --help` for available commands."
         )),
@@ -683,6 +834,471 @@ fn parse_browser(args: &[String], default_chat_id: Option<String>) -> Result<Act
     }
 }
 
+fn default_swarm_member() -> String {
+    env::var("CLANKERS_SWARM_MEMBER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "coordinator".to_string())
+}
+
+fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(SWARM_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    if has_help_flag(rest) {
+        return Ok(Action::Help(SWARM_HELP));
+    }
+    let env_swarm = env::var("CLANKERS_SWARM_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    match sub {
+        "init" => {
+            let mut title = "Multi-model swarm".to_string();
+            let mut id = None;
+            let mut repo = None;
+            let mut chat = default_chat_id.filter(|s| !s.trim().is_empty());
+            let mut stall_secs = 180u64;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--title" => title = next_flag_value(rest, &mut i, "--title", inline)?,
+                    "--id" => id = Some(next_flag_value(rest, &mut i, "--id", inline)?),
+                    "--repo" => repo = Some(next_flag_value(rest, &mut i, "--repo", inline)?),
+                    "--chat" => chat = Some(next_flag_value(rest, &mut i, "--chat", inline)?),
+                    "--stall-secs" => {
+                        let v = next_flag_value(rest, &mut i, "--stall-secs", inline)?;
+                        stall_secs = v.parse().map_err(|_| format!("Invalid --stall-secs `{v}`"))?;
+                    }
+                    "--json" if inline.is_none() => json = true,
+                    other => return Err(format!("Unknown option `{other}` for `clankers swarm init`.")),
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::SwarmInit {
+                title,
+                id,
+                repo,
+                chat,
+                stall_secs,
+                json,
+            }))
+        }
+        "list" => {
+            let json = rest.iter().any(|a| a == "--json");
+            Ok(Action::Run(Command::SwarmList { json }))
+        }
+        "models" => {
+            let mut all = false;
+            let mut json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--all" => all = true,
+                    "--json" => json = true,
+                    other => return Err(format!("Unknown option `{other}` for `clankers swarm models`.")),
+                }
+            }
+            Ok(Action::Run(Command::SwarmModels { all, json }))
+        }
+        "status" => {
+            let mut swarm = env_swarm;
+            let mut include_killed = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--include-killed" if inline.is_none() => include_killed = true,
+                    "--json" if inline.is_none() => json = true,
+                    other => return Err(format!("Unknown option `{other}` for `clankers swarm status`.")),
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::SwarmStatus {
+                swarm,
+                include_killed,
+                json,
+            }))
+        }
+        "title" => {
+            let mut swarm = env_swarm;
+            let mut title = None;
+            let mut as_member = default_swarm_member();
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
+                    "--json" if inline.is_none() => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown option `{other}` for `clankers swarm title`."));
+                    }
+                    _ if title.is_none() => title = Some(rest[i].clone()),
+                    other => return Err(format!("Unexpected argument `{other}` for `clankers swarm title`.")),
+                }
+                i += 1;
+            }
+            let title = title.ok_or_else(|| "Missing required <title>".to_string())?;
+            Ok(Action::Run(Command::SwarmTitle {
+                swarm,
+                title,
+                as_member,
+                json,
+            }))
+        }
+        "plan" => {
+            let mut swarm = env_swarm;
+            let mut file = None;
+            let mut stdin = false;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--file" => file = Some(next_flag_value(rest, &mut i, "--file", inline)?),
+                    "--stdin" if inline.is_none() => stdin = true,
+                    "--json" if inline.is_none() => json = true,
+                    other => return Err(format!("Unknown option `{other}` for `clankers swarm plan`.")),
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::SwarmPlan {
+                swarm,
+                file,
+                stdin,
+                json,
+            }))
+        }
+        "add" => {
+            let mut swarm = env_swarm;
+            let mut name = None;
+            let mut brief = None;
+            let mut stdin = false;
+            let mut backend = None;
+            let mut model = None;
+            let mut effort = None;
+            let mut workspace = "inherit".to_string();
+            let mut channels = Vec::new();
+            let mut n = None;
+            let mut tasks = Vec::new();
+            let mut fork = None;
+            let mut role = None;
+            let mut as_member = default_swarm_member();
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--brief" => brief = Some(next_flag_value(rest, &mut i, "--brief", inline)?),
+                    "--stdin" if inline.is_none() => stdin = true,
+                    "--backend" => backend = Some(next_flag_value(rest, &mut i, "--backend", inline)?),
+                    "--model" => model = Some(next_flag_value(rest, &mut i, "--model", inline)?),
+                    "--effort" => effort = Some(next_flag_value(rest, &mut i, "--effort", inline)?),
+                    "--workspace" => workspace = next_flag_value(rest, &mut i, "--workspace", inline)?,
+                    "--channel" => channels.push(next_flag_value(rest, &mut i, "--channel", inline)?),
+                    "--n" => {
+                        let v = next_flag_value(rest, &mut i, "--n", inline)?;
+                        n = Some(v.parse().map_err(|_| format!("Invalid --n `{v}`"))?);
+                    }
+                    "--task" => tasks.push(next_flag_value(rest, &mut i, "--task", inline)?),
+                    "--fork" => fork = Some(next_flag_value(rest, &mut i, "--fork", inline)?),
+                    "--role" => role = Some(next_flag_value(rest, &mut i, "--role", inline)?),
+                    "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
+                    "--json" if inline.is_none() => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown option `{other}` for `clankers swarm add`."));
+                    }
+                    _ if name.is_none() => name = Some(rest[i].clone()),
+                    other => return Err(format!("Unexpected argument `{other}` for `clankers swarm add`.")),
+                }
+                i += 1;
+            }
+            let name = name.ok_or_else(|| "Missing required <name> for `clankers swarm add`".to_string())?;
+            if brief.is_none() && !stdin {
+                return Err("Provide --brief <text> or --stdin for `clankers swarm add`".to_string());
+            }
+            Ok(Action::Run(Command::SwarmAdd {
+                swarm,
+                name,
+                brief,
+                stdin,
+                backend,
+                model,
+                effort,
+                workspace,
+                channels,
+                n,
+                tasks,
+                fork,
+                role,
+                as_member,
+                json,
+            }))
+        }
+        "post" => {
+            let mut swarm = env_swarm;
+            let mut text = None;
+            let mut stdin = false;
+            let mut as_member = default_swarm_member();
+            let mut channel = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
+                    "--channel" => channel = Some(next_flag_value(rest, &mut i, "--channel", inline)?),
+                    "--stdin" if inline.is_none() => stdin = true,
+                    "--json" if inline.is_none() => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown option `{other}` for `clankers swarm post`."));
+                    }
+                    _ if text.is_none() => text = Some(rest[i].clone()),
+                    other => return Err(format!("Unexpected argument `{other}` for `clankers swarm post`.")),
+                }
+                i += 1;
+            }
+            if text.is_none() && !stdin {
+                return Err("Provide <text> or --stdin for `clankers swarm post`".to_string());
+            }
+            Ok(Action::Run(Command::SwarmPost {
+                swarm,
+                text,
+                stdin,
+                as_member,
+                channel,
+                json,
+            }))
+        }
+        "read" => {
+            let mut swarm = env_swarm;
+            let mut since = None;
+            let mut seqs = None;
+            let mut channel = None;
+            let mut author = None;
+            let mut search = None;
+            let mut limit = None;
+            let mut as_member = default_swarm_member();
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--since" => {
+                        let v = next_flag_value(rest, &mut i, "--since", inline)?;
+                        since = Some(v.parse().map_err(|_| format!("Invalid --since `{v}`"))?);
+                    }
+                    "--seqs" => seqs = Some(next_flag_value(rest, &mut i, "--seqs", inline)?),
+                    "--channel" => channel = Some(next_flag_value(rest, &mut i, "--channel", inline)?),
+                    "--author" => author = Some(next_flag_value(rest, &mut i, "--author", inline)?),
+                    "--search" => search = Some(next_flag_value(rest, &mut i, "--search", inline)?),
+                    "--limit" => {
+                        let v = next_flag_value(rest, &mut i, "--limit", inline)?;
+                        limit = Some(v.parse().map_err(|_| format!("Invalid --limit `{v}`"))?);
+                    }
+                    "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
+                    "--json" if inline.is_none() => json = true,
+                    other => return Err(format!("Unknown option `{other}` for `clankers swarm read`.")),
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::SwarmRead {
+                swarm,
+                since,
+                seqs,
+                channel,
+                author,
+                search,
+                limit,
+                as_member,
+                json,
+            }))
+        }
+        "wait" => {
+            let mut swarm = env_swarm;
+            let mut since = 0i64;
+            let mut as_member = default_swarm_member();
+            let mut mentions_only = true;
+            let mut timeout = 60u64;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--since" => {
+                        let v = next_flag_value(rest, &mut i, "--since", inline)?;
+                        since = v.parse().map_err(|_| format!("Invalid --since `{v}`"))?;
+                    }
+                    "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
+                    "--mentions-only" => {
+                        let v = next_flag_value(rest, &mut i, "--mentions-only", inline)?;
+                        mentions_only = v.parse().map_err(|_| format!("Invalid --mentions-only `{v}`"))?;
+                    }
+                    "--timeout" => {
+                        let v = next_flag_value(rest, &mut i, "--timeout", inline)?;
+                        timeout = v.parse().map_err(|_| format!("Invalid --timeout `{v}`"))?;
+                    }
+                    "--json" if inline.is_none() => json = true,
+                    other => return Err(format!("Unknown option `{other}` for `clankers swarm wait`.")),
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::SwarmWait {
+                swarm,
+                since,
+                as_member,
+                mentions_only,
+                timeout,
+                json,
+            }))
+        }
+        "model" => {
+            let mut swarm = env_swarm;
+            let mut name = None;
+            let mut model = None;
+            let mut backend = None;
+            let mut effort = None;
+            let mut reason = None;
+            let mut as_member = default_swarm_member();
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--backend" => backend = Some(next_flag_value(rest, &mut i, "--backend", inline)?),
+                    "--effort" => effort = Some(next_flag_value(rest, &mut i, "--effort", inline)?),
+                    "--reason" => reason = Some(next_flag_value(rest, &mut i, "--reason", inline)?),
+                    "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
+                    "--json" if inline.is_none() => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown option `{other}` for `clankers swarm model`."));
+                    }
+                    _ if name.is_none() => name = Some(rest[i].clone()),
+                    _ if model.is_none() => model = Some(rest[i].clone()),
+                    other => return Err(format!("Unexpected argument `{other}` for `clankers swarm model`.")),
+                }
+                i += 1;
+            }
+            let name = name.ok_or_else(|| "Missing required <name>".to_string())?;
+            let model = model.ok_or_else(|| "Missing required <model>".to_string())?;
+            Ok(Action::Run(Command::SwarmSwitchModel {
+                swarm,
+                name,
+                model,
+                backend,
+                effort,
+                reason,
+                as_member,
+                json,
+            }))
+        }
+        "kill" => {
+            let mut swarm = env_swarm;
+            let mut name = None;
+            let mut as_member = default_swarm_member();
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--as" => as_member = next_flag_value(rest, &mut i, "--as", inline)?,
+                    "--json" if inline.is_none() => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown option `{other}` for `clankers swarm kill`."));
+                    }
+                    _ if name.is_none() => name = Some(rest[i].clone()),
+                    other => return Err(format!("Unexpected argument `{other}` for `clankers swarm kill`.")),
+                }
+                i += 1;
+            }
+            let name = name.ok_or_else(|| "Missing required <name>".to_string())?;
+            Ok(Action::Run(Command::SwarmKill {
+                swarm,
+                name,
+                as_member,
+                json,
+            }))
+        }
+        "channel" => {
+            if rest.is_empty() {
+                return Err("Missing channel subcommand (create|list|subscribe|unsubscribe|archive)".to_string());
+            }
+            let op = rest[0].clone();
+            let ch_rest = &rest[1..];
+            let mut swarm = env_swarm;
+            let mut channel = None;
+            let mut topic = String::new();
+            let mut member = None;
+            let mut as_member = default_swarm_member();
+            let mut json = false;
+            let mut i = 0;
+            while i < ch_rest.len() {
+                let (flag, inline) = split_flag(&ch_rest[i]);
+                match flag {
+                    "--swarm" => swarm = Some(next_flag_value(ch_rest, &mut i, "--swarm", inline)?),
+                    "--topic" => topic = next_flag_value(ch_rest, &mut i, "--topic", inline)?,
+                    "--as" => as_member = next_flag_value(ch_rest, &mut i, "--as", inline)?,
+                    "--json" if inline.is_none() => json = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("Unknown option `{other}` for `clankers swarm channel`."));
+                    }
+                    _ if channel.is_none() => channel = Some(ch_rest[i].clone()),
+                    _ if member.is_none() => member = Some(ch_rest[i].clone()),
+                    other => return Err(format!("Unexpected argument `{other}` for `clankers swarm channel`.")),
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::SwarmChannel {
+                swarm,
+                op,
+                channel,
+                topic,
+                member,
+                as_member,
+                json,
+            }))
+        }
+        "overview" | "graph" | "snapshot" | "stop" => {
+            let mut swarm = env_swarm;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--swarm" => swarm = Some(next_flag_value(rest, &mut i, "--swarm", inline)?),
+                    "--json" if inline.is_none() => json = true,
+                    other => return Err(format!("Unknown option `{other}` for `clankers swarm {sub}`.")),
+                }
+                i += 1;
+            }
+            Ok(Action::Run(match sub {
+                "overview" => Command::SwarmOverview { swarm, json },
+                "graph" => Command::SwarmGraph { swarm, json },
+                "snapshot" => Command::SwarmSnapshot { swarm, json },
+                "stop" => Command::SwarmStop { swarm, json },
+                _ => unreachable!(),
+            }))
+        }
+        other => Err(format!(
+            "Unknown swarm subcommand `{other}`. Run `clankers swarm --help`."
+        )),
+    }
+}
+
 fn validate_loopback_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let lower = trimmed.to_ascii_lowercase();
@@ -999,7 +1615,242 @@ fn format_human_output(cmd: &Command, val: &Value) -> String {
             }
             lines.join("\n")
         }
+        Command::SwarmInit { .. } => {
+            let id = val_str(val, &["id"]);
+            let title = val_str(val, &["title"]);
+            let repo = val_str(val, &["repo_root"]);
+            format!("Swarm created: {id}\n  Title: {title}\n  Repo:  {repo}")
+        }
+        Command::SwarmList { .. } => {
+            let Some(arr) = val.as_array() else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if arr.is_empty() {
+                return "No swarms found. Create one with `clankers swarm init`.".to_string();
+            }
+            arr.iter()
+                .map(|s| {
+                    format!(
+                        "{:<10} {:<8} head=#{:<4} members={:<2} {} ({})",
+                        val_str(s, &["id"]),
+                        val_str(s, &["status"]),
+                        val_display(s, "head_seq"),
+                        val_display(s, "active_members"),
+                        val_str(s, &["title"]),
+                        val_str(s, &["repo_root"]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::SwarmModels { .. } => {
+            let mut out = Vec::new();
+            if let Some(pools) = val.get("pools").and_then(Value::as_array) {
+                out.push("Quota Pools:".to_string());
+                for p in pools {
+                    out.push(format!(
+                        "  {:<20} 5h={:<14} weekly={:<10} exhausted={}",
+                        val_str(p, &["pool"]),
+                        val_str(p, &["five_hour_remaining"]),
+                        val_str(p, &["weekly_remaining"]),
+                        val_display(p, "exhausted"),
+                    ));
+                }
+            }
+            if let Some(models) = val.get("models").and_then(Value::as_array) {
+                out.push(String::new());
+                out.push("Models:".to_string());
+                for m in models {
+                    out.push(format!(
+                        "  {:<30} {:<7} {:<19} avail={:<5} {}",
+                        val_str(m, &["id"]),
+                        val_str(m, &["backend"]),
+                        val_str(m, &["pool"]),
+                        val_display(m, "available"),
+                        val_str(m, &["display_name"]),
+                    ));
+                }
+            }
+            out.join("\n")
+        }
+        Command::SwarmStatus { .. } => {
+            let head = val_display(val, "head_seq");
+            let members = val
+                .get("members")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut out = vec![format!("Board head: #{head} | Members: {}", members.len())];
+            for m in members {
+                let act = m
+                    .get("activity")
+                    .and_then(Value::as_object)
+                    .map(|a| {
+                        format!(
+                            " | {}: {}",
+                            a.get("kind").and_then(Value::as_str).unwrap_or(""),
+                            a.get("detail").and_then(Value::as_str).unwrap_or("")
+                        )
+                    })
+                    .unwrap_or_default();
+                out.push(format!(
+                    "  {:<18} {:<8} {:<7} {:<24} ws={:<7}{act}",
+                    val_str(&m, &["name"]),
+                    val_str(&m, &["state"]),
+                    val_str(&m, &["backend"]),
+                    val_str(&m, &["model"]),
+                    val_str(&m, &["workspace_mode"]),
+                ));
+            }
+            out.join("\n")
+        }
+        Command::SwarmAdd { .. } => {
+            let members = val
+                .get("members")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            members
+                .iter()
+                .map(|m| {
+                    format!(
+                        "Added @{} ({} / {}, ws={}, path={})",
+                        val_str(m, &["name"]),
+                        val_str(m, &["backend"]),
+                        val_str(m, &["model"]),
+                        val_str(m, &["workspace_mode"]),
+                        val_str(m, &["workspace_path"]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::SwarmPost { .. } => format!(
+            "Posted #{} in #{} as @{}",
+            val_display(val, "seq"),
+            val_str(val, &["channel"]),
+            val_str(val, &["author"])
+        ),
+        Command::SwarmRead { .. } | Command::SwarmWait { .. } => {
+            let msgs = val
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if msgs.is_empty() {
+                return format!("(no messages; head=#{})", val_display(val, "head_seq"));
+            }
+            msgs.iter()
+                .map(|m| {
+                    let mentions = m
+                        .get("mentions")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(|x| format!("@{x}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default();
+                    let arrow = if mentions.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" -> {mentions}")
+                    };
+                    format!(
+                        "#{} · #{} · @{}{}\n{}",
+                        val_display(m, "seq"),
+                        val_str(m, &["channel"]),
+                        val_str(m, &["author"]),
+                        arrow,
+                        val_str(m, &["text"]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+        Command::SwarmTitle { .. } => format!("Title updated: {}", val_str(val, &["title"])),
+        Command::SwarmSwitchModel { .. } => format!(
+            "Switched @{} to {} ({})",
+            val_str(val, &["name"]),
+            val_str(val, &["model"]),
+            val_str(val, &["backend"])
+        ),
+        Command::SwarmKill { .. } => format!("Killed: {}", val["killed"]),
+        Command::SwarmStop { .. } => format!(
+            "Swarm {} stopped (status={})",
+            val_str(val, &["id"]),
+            val_str(val, &["status"])
+        ),
+        Command::SwarmPlan { .. }
+        | Command::SwarmChannel { .. }
+        | Command::SwarmOverview { .. }
+        | Command::SwarmGraph { .. }
+        | Command::SwarmSnapshot { .. } => {
+            serde_json::to_string_pretty(val).unwrap_or_default()
+        }
     }
+}
+
+fn read_all_stdin() -> Result<String, String> {
+    let mut s = String::new();
+    std::io::stdin()
+        .read_to_string(&mut s)
+        .map_err(|e| format!("Failed to read stdin: {e}"))?;
+    Ok(s)
+}
+
+async fn resolve_swarm_id(
+    explicit: Option<&str>,
+    client: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+) -> Result<String, String> {
+    if let Some(id) = explicit {
+        if !id.trim().is_empty() {
+            return Ok(id.trim().to_string());
+        }
+    }
+    let mut req = client.get(format!("{base_url}/api/swarms"));
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Clankers backend at {base_url}: {e}"))?;
+    let list: Vec<Value> = resp
+        .json()
+        .await
+        .map_err(|e| format!("Failed to parse swarms list: {e}"))?;
+    let cwd = env::current_dir()
+        .ok()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    if let Some(found) = list.iter().find(|s| {
+        let status = s.get("status").and_then(Value::as_str).unwrap_or("");
+        let root = s.get("repo_root").and_then(Value::as_str).unwrap_or("");
+        status != "stopped" && !root.is_empty() && (cwd.starts_with(root) || cwd == root)
+    }) {
+        if let Some(id) = found.get("id").and_then(Value::as_str) {
+            return Ok(id.to_string());
+        }
+    }
+
+    let live: Vec<&Value> = list
+        .iter()
+        .filter(|s| s.get("status").and_then(Value::as_str).unwrap_or("") != "stopped")
+        .collect();
+    if live.len() == 1 {
+        if let Some(id) = live[0].get("id").and_then(Value::as_str) {
+            return Ok(id.to_string());
+        }
+    }
+
+    Err("No active swarm found for this directory; create one with `clankers swarm init` or pass `--swarm <id>`.".to_string())
 }
 
 async fn execute(cmd: Command) -> Result<String, String> {
@@ -1017,11 +1868,14 @@ async fn execute(cmd: Command) -> Result<String, String> {
             | Command::SlackPost { .. }
             | Command::BrowserCapture { .. }
     );
-    let timeout = Duration::from_secs(if is_mutating {
-        MUTATION_TIMEOUT_SECS
+    let is_long_wait = matches!(cmd, Command::SwarmWait { .. });
+    let timeout = if let Command::SwarmWait { timeout, .. } = cmd {
+        Duration::from_secs(timeout.saturating_add(15))
+    } else if is_mutating || is_long_wait {
+        Duration::from_secs(MUTATION_TIMEOUT_SECS)
     } else {
-        READ_TIMEOUT_SECS
-    });
+        Duration::from_secs(READ_TIMEOUT_SECS)
+    };
 
     let client = reqwest::Client::builder()
         .timeout(timeout)
@@ -1135,6 +1989,366 @@ async fn execute(cmd: Command) -> Result<String, String> {
                 payload.insert("chat_id".to_string(), Value::String(c.clone()));
             }
             (*json, client.post(endpoint).json(&Value::Object(payload)))
+        }
+        Command::SwarmInit {
+            title,
+            id,
+            repo,
+            chat,
+            stall_secs,
+            json,
+        } => {
+            let repo_root = repo.clone().or_else(|| {
+                env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string())
+            });
+            let mut payload = Map::new();
+            payload.insert("title".into(), Value::String(title.clone()));
+            payload.insert("stall_secs".into(), json!(stall_secs));
+            if let Some(i) = id {
+                payload.insert("id".into(), Value::String(i.clone()));
+            }
+            if let Some(r) = repo_root {
+                payload.insert("repo_root".into(), Value::String(r));
+            }
+            if let Some(c) = chat {
+                payload.insert("chat_id".into(), Value::String(c.clone()));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/swarms"))
+                    .json(&Value::Object(payload)),
+            )
+        }
+        Command::SwarmList { json } => (*json, client.get(format!("{base_url}/api/swarms"))),
+        Command::SwarmModels { all, json } => (
+            *json,
+            client
+                .get(format!("{base_url}/api/swarms/models"))
+                .query(&[("all", all.to_string())]),
+        ),
+        Command::SwarmStatus {
+            swarm,
+            include_killed,
+            json,
+        } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            (
+                *json,
+                client
+                    .get(format!("{base_url}/api/swarms/{sid}/members"))
+                    .query(&[("include_killed", include_killed.to_string())]),
+            )
+        }
+        Command::SwarmTitle {
+            swarm,
+            title,
+            as_member,
+            json,
+        } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            (
+                *json,
+                client
+                    .put(format!("{base_url}/api/swarms/{sid}/title"))
+                    .json(&json!({ "title": title, "caller": as_member })),
+            )
+        }
+        Command::SwarmPlan {
+            swarm,
+            file,
+            stdin,
+            json,
+        } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            if file.is_none() && !*stdin {
+                (*json, client.get(format!("{base_url}/api/swarms/{sid}/plan")))
+            } else {
+                let raw = if let Some(path) = file {
+                    std::fs::read_to_string(path)
+                        .map_err(|e| format!("Failed to read plan file `{path}`: {e}"))?
+                } else {
+                    read_all_stdin()?
+                };
+                let plan_val: Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("Invalid plan JSON: {e}"))?;
+                (
+                    *json,
+                    client
+                        .put(format!("{base_url}/api/swarms/{sid}/plan"))
+                        .json(&plan_val),
+                )
+            }
+        }
+        Command::SwarmAdd {
+            swarm,
+            name,
+            brief,
+            stdin,
+            backend,
+            model,
+            effort,
+            workspace,
+            channels,
+            n,
+            tasks,
+            fork,
+            role,
+            as_member,
+            json,
+        } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            let brief_text = if *stdin {
+                read_all_stdin()?
+            } else {
+                brief.clone().unwrap_or_default()
+            };
+            let mut payload = Map::new();
+            payload.insert("name".into(), Value::String(name.clone()));
+            payload.insert("brief".into(), Value::String(brief_text));
+            payload.insert("workspace".into(), Value::String(workspace.clone()));
+            payload.insert("added_by".into(), Value::String(as_member.clone()));
+            if let Some(b) = backend {
+                payload.insert("backend".into(), Value::String(b.clone()));
+            }
+            if let Some(m) = model {
+                payload.insert("model".into(), Value::String(m.clone()));
+            }
+            if let Some(e) = effort {
+                payload.insert("effort".into(), Value::String(e.clone()));
+            }
+            if !channels.is_empty() {
+                payload.insert("channels".into(), json!(channels));
+            }
+            if let Some(cnt) = n {
+                payload.insert("n".into(), json!(cnt));
+            }
+            if !tasks.is_empty() {
+                payload.insert("tasks".into(), json!(tasks));
+            }
+            if let Some(f) = fork {
+                payload.insert("fork".into(), Value::String(f.clone()));
+            }
+            if let Some(r) = role {
+                payload.insert("role".into(), Value::String(r.clone()));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/swarms/{sid}/members"))
+                    .json(&Value::Object(payload)),
+            )
+        }
+        Command::SwarmPost {
+            swarm,
+            text,
+            stdin,
+            as_member,
+            channel,
+            json,
+        } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            let body = if *stdin {
+                read_all_stdin()?
+            } else {
+                text.clone().unwrap_or_default()
+            };
+            let mut payload = Map::new();
+            payload.insert("author".into(), Value::String(as_member.clone()));
+            payload.insert("text".into(), Value::String(body));
+            if let Some(ch) = channel {
+                payload.insert("channel".into(), Value::String(ch.clone()));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/swarms/{sid}/board"))
+                    .json(&Value::Object(payload)),
+            )
+        }
+        Command::SwarmRead {
+            swarm,
+            since,
+            seqs,
+            channel,
+            author,
+            search,
+            limit,
+            as_member,
+            json,
+        } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            let mut params: Vec<(&str, String)> = vec![("as", as_member.clone())];
+            if let Some(s) = since {
+                params.push(("since", s.to_string()));
+            }
+            if let Some(sq) = seqs {
+                params.push(("seqs", sq.clone()));
+            }
+            if let Some(ch) = channel {
+                params.push(("channel", ch.clone()));
+            }
+            if let Some(a) = author {
+                params.push(("author", a.clone()));
+            }
+            if let Some(q) = search {
+                params.push(("search", q.clone()));
+            }
+            if let Some(l) = limit {
+                params.push(("limit", l.to_string()));
+            }
+            (
+                *json,
+                client
+                    .get(format!("{base_url}/api/swarms/{sid}/board"))
+                    .query(&params),
+            )
+        }
+        Command::SwarmWait {
+            swarm,
+            since,
+            as_member,
+            mentions_only,
+            timeout,
+            json,
+        } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            (
+                *json,
+                client
+                    .get(format!("{base_url}/api/swarms/{sid}/wait"))
+                    .query(&[
+                        ("since", since.to_string()),
+                        ("as", as_member.clone()),
+                        ("mentions_only", mentions_only.to_string()),
+                        ("timeout", timeout.to_string()),
+                    ]),
+            )
+        }
+        Command::SwarmSwitchModel {
+            swarm,
+            name,
+            model,
+            backend,
+            effort,
+            reason,
+            as_member,
+            json,
+        } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            let nm = encode_path_segment(name);
+            let mut payload = Map::new();
+            payload.insert("model".into(), Value::String(model.clone()));
+            payload.insert("caller".into(), Value::String(as_member.clone()));
+            if let Some(b) = backend {
+                payload.insert("backend".into(), Value::String(b.clone()));
+            }
+            if let Some(e) = effort {
+                payload.insert("effort".into(), Value::String(e.clone()));
+            }
+            if let Some(r) = reason {
+                payload.insert("reason".into(), Value::String(r.clone()));
+            }
+            (
+                *json,
+                client
+                    .patch(format!("{base_url}/api/swarms/{sid}/members/{nm}/model"))
+                    .json(&Value::Object(payload)),
+            )
+        }
+        Command::SwarmKill {
+            swarm,
+            name,
+            as_member,
+            json,
+        } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            let nm = encode_path_segment(name);
+            (
+                *json,
+                client
+                    .delete(format!("{base_url}/api/swarms/{sid}/members/{nm}"))
+                    .json(&json!({ "caller": as_member })),
+            )
+        }
+        Command::SwarmChannel {
+            swarm,
+            op,
+            channel,
+            topic,
+            member,
+            as_member,
+            json,
+        } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            let req = match op.as_str() {
+                "list" => client.get(format!("{base_url}/api/swarms/{sid}/channels")),
+                "create" => {
+                    let ch = channel
+                        .as_deref()
+                        .ok_or_else(|| "Missing <channel> name for `channel create`".to_string())?;
+                    client
+                        .post(format!("{base_url}/api/swarms/{sid}/channels"))
+                        .json(&json!({ "name": ch, "topic": topic, "caller": as_member }))
+                }
+                "subscribe" | "unsubscribe" => {
+                    let ch = channel
+                        .as_deref()
+                        .ok_or_else(|| format!("Missing <channel> for `channel {op}`"))?;
+                    let mem = member
+                        .as_deref()
+                        .ok_or_else(|| format!("Missing <member> for `channel {op}`"))?;
+                    let ch_enc = encode_path_segment(ch);
+                    client
+                        .post(format!("{base_url}/api/swarms/{sid}/channels/{ch_enc}/{op}"))
+                        .json(&json!({ "member": mem, "caller": as_member }))
+                }
+                "archive" => {
+                    let ch = channel
+                        .as_deref()
+                        .ok_or_else(|| "Missing <channel> for `channel archive`".to_string())?;
+                    let ch_enc = encode_path_segment(ch);
+                    client.post(format!("{base_url}/api/swarms/{sid}/channels/{ch_enc}/archive"))
+                }
+                other => {
+                    return Err(format!(
+                        "Unknown channel op `{other}` (expected create|list|subscribe|unsubscribe|archive)"
+                    ));
+                }
+            };
+            (*json, req)
+        }
+        Command::SwarmOverview { swarm, json } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            (*json, client.get(format!("{base_url}/api/swarms/{sid}/overview")))
+        }
+        Command::SwarmGraph { swarm, json } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            (*json, client.get(format!("{base_url}/api/swarms/{sid}/graph")))
+        }
+        Command::SwarmSnapshot { swarm, json } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            (*json, client.get(format!("{base_url}/api/swarms/{sid}")))
+        }
+        Command::SwarmStop { swarm, json } => {
+            let sid = resolve_swarm_id(swarm.as_deref(), &client, &base_url, token.as_deref()).await?;
+            let sid = encode_path_segment(&sid);
+            (*json, client.post(format!("{base_url}/api/swarms/{sid}/stop")))
         }
     };
 
@@ -1322,5 +2536,52 @@ mod tests {
         assert_eq!(encode_path_segment("ENG-101"), "ENG-101");
         assert_eq!(encode_path_segment("#engineering"), "%23engineering");
         assert_eq!(encode_path_segment("a/b c"), "a%2Fb%20c");
+    }
+
+    #[test]
+    fn parses_swarm_commands() {
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "swarm",
+                    "add",
+                    "ui-card",
+                    "--swarm",
+                    "sw-1",
+                    "--backend",
+                    "claude",
+                    "--model",
+                    "claude-opus-5-5",
+                    "--effort",
+                    "high",
+                    "--workspace",
+                    "share",
+                    "--channel",
+                    "ui",
+                    "--brief",
+                    "Build card",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::SwarmAdd {
+                swarm: Some("sw-1".to_string()),
+                name: "ui-card".to_string(),
+                brief: Some("Build card".to_string()),
+                stdin: false,
+                backend: Some("claude".to_string()),
+                model: Some("claude-opus-5-5".to_string()),
+                effort: Some("high".to_string()),
+                workspace: "share".to_string(),
+                channels: vec!["ui".to_string()],
+                n: None,
+                tasks: vec![],
+                fork: None,
+                role: None,
+                as_member: default_swarm_member(),
+                json: true,
+            })
+        );
     }
 }

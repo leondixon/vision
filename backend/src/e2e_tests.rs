@@ -1635,3 +1635,300 @@ async fn test_context_window_usage_streams_persists_and_resets() {
     let _ = state.acp_manager.evict_chat_sessions(&chat.id).await;
     server_handle.abort();
 }
+
+// ============================================================================
+// Multi-Provider Headless Swarm Engine & `clankers swarm` CLI E2E
+// ============================================================================
+
+fn init_temp_git_repo(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .args(["config", "user.email", "test@clankers.local"])
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .args(["config", "user.name", "Clankers Test"])
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    std::fs::write(dir.join("README.md"), "# clankers swarm test\n").unwrap();
+    std::process::Command::new("git")
+        .args(["add", "."])
+        .current_dir(dir)
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .args(["commit", "-q", "-m", "init"])
+        .current_dir(dir)
+        .status()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_swarm_lifecycle_cli_worktrees_overview_graph_and_ws_events() {
+    let (addr, state, server_handle) = spawn_test_server("swarm-secret").await;
+    let base = format!("http://{addr}");
+    let cli = clankers_cli_bin();
+
+    let repo_dir =
+        std::env::temp_dir().join(format!("clankers-swarm-repo-{}", uuid::Uuid::new_v4()));
+    init_temp_git_repo(&repo_dir);
+
+    let mut ws_rx = state.events.subscribe();
+
+    // 1. Create swarm via `clankers swarm init`
+    let init_out = Command::new(&cli)
+        .args([
+            "swarm",
+            "init",
+            "--title",
+            "Audit backend domain boundaries",
+            "--repo",
+            &repo_dir.to_string_lossy(),
+            "--stall-secs",
+            "0",
+            "--json",
+        ])
+        .env_remove("CLANKERS_SESSION_TOKEN")
+        .env("CLANKERS_API_URL", &base)
+        .env("CLANKERS_AUTH_TOKEN", "swarm-secret")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "swarm init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_json: Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    let swarm_id = init_json["id"].as_str().unwrap().to_string();
+
+    // 2. Create channel + add sharded 2-worker group in `share` git worktrees via CLI
+    let ch_out = Command::new(&cli)
+        .args([
+            "swarm",
+            "channel",
+            "create",
+            "backend",
+            "--topic",
+            "Backend domains",
+            "--swarm",
+            &swarm_id,
+        ])
+        .env_remove("CLANKERS_SESSION_TOKEN")
+        .env("CLANKERS_API_URL", &base)
+        .env("CLANKERS_AUTH_TOKEN", "swarm-secret")
+        .output()
+        .await
+        .unwrap();
+    assert!(ch_out.status.success());
+
+    let add_out = Command::new(&cli)
+        .args([
+            "swarm",
+            "add",
+            "auditor",
+            "--swarm",
+            &swarm_id,
+            "--backend",
+            "mock",
+            "--model",
+            "mock-fast",
+            "--workspace",
+            "share",
+            "--channel",
+            "backend",
+            "--task",
+            "auth domain",
+            "--task",
+            "billing domain",
+            "--brief",
+            "Audit domain boundaries and report [done].",
+            "--json",
+        ])
+        .env_remove("CLANKERS_SESSION_TOKEN")
+        .env("CLANKERS_API_URL", &base)
+        .env("CLANKERS_AUTH_TOKEN", "swarm-secret")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        add_out.status.success(),
+        "swarm add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let add_json: Value = serde_json::from_slice(&add_out.stdout).unwrap();
+    let members = add_json["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    let wt1 = members[0]["workspace_path"].as_str().unwrap().to_string();
+    let wt2 = members[1]["workspace_path"].as_str().unwrap().to_string();
+    assert!(std::path::Path::new(&wt1).exists());
+    assert!(std::path::Path::new(&wt2).exists());
+
+    // 3. Wait for mock workers to finish and post [done] using their minted scoped session token
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    // 4. Verify Overview & Graph endpoints
+    let client = reqwest::Client::new();
+    let ov: Value = client
+        .get(format!("{base}/api/swarms/{swarm_id}/overview"))
+        .bearer_auth("swarm-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ov["tasks_done"], 2);
+    assert_eq!(ov["tasks_total"], 2);
+    assert_eq!(ov["threads"][0]["status"], "done");
+
+    let graph: Value = client
+        .get(format!("{base}/api/swarms/{swarm_id}/graph"))
+        .bearer_auth("swarm-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let edges = graph["edges"].as_array().unwrap();
+    assert!(edges.iter().any(|e| e["kind"] == "spawn" && e["to"] == "auditor-1"));
+    assert!(edges
+        .iter()
+        .any(|e| e["kind"] == "mention" && e["from"] == "auditor-1" && e["to"] == "coordinator"));
+
+    // 5. Verify EventHub broadcasted `ServerEvent::SwarmEvent`
+    let mut saw_swarm_event = false;
+    while let Ok(ev) = ws_rx.try_recv() {
+        if matches!(ev, ServerEvent::SwarmEvent { swarm_id: ref sid, .. } if sid == &swarm_id) {
+            saw_swarm_event = true;
+            break;
+        }
+    }
+    assert!(saw_swarm_event, "expected ServerEvent::SwarmEvent on EventHub");
+
+    // 6. Group kill deletes both share worktrees
+    let kill_out = Command::new(&cli)
+        .args(["swarm", "kill", "auditor", "--swarm", &swarm_id, "--json"])
+        .env_remove("CLANKERS_SESSION_TOKEN")
+        .env("CLANKERS_API_URL", &base)
+        .env("CLANKERS_AUTH_TOKEN", "swarm-secret")
+        .output()
+        .await
+        .unwrap();
+    assert!(kill_out.status.success());
+    assert!(!std::path::Path::new(&wt1).exists());
+    assert!(!std::path::Path::new(&wt2).exists());
+
+    // 7. Coordinator [done] marks swarm done
+    let post_out = Command::new(&cli)
+        .args([
+            "swarm",
+            "post",
+            "--swarm",
+            &swarm_id,
+            "[done] All audits verified.",
+        ])
+        .env_remove("CLANKERS_SESSION_TOKEN")
+        .env("CLANKERS_API_URL", &base)
+        .env("CLANKERS_AUTH_TOKEN", "swarm-secret")
+        .output()
+        .await
+        .unwrap();
+    assert!(post_out.status.success());
+
+    let snap: Value = client
+        .get(format!("{base}/api/swarms/{swarm_id}"))
+        .bearer_auth("swarm-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap["meta"]["status"], "done");
+
+    state.swarms.shutdown_all();
+    let _ = std::fs::remove_dir_all(&repo_dir);
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_swarm_quota_exhaustion_and_in_place_model_switch() {
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let created: Value = client
+        .post(format!("{base}/api/swarms"))
+        .json(&json!({ "title": "Quota switch test", "stall_secs": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let swarm_id = created["id"].as_str().unwrap().to_string();
+
+    // Add worker that hits simulated quota exhaustion
+    let add_resp = client
+        .post(format!("{base}/api/swarms/{swarm_id}/members"))
+        .json(&json!({
+            "name": "ui-lane",
+            "brief": "Polish card layout",
+            "backend": "mock",
+            "model": "mock-quota"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_resp.status(), 201);
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let members: Value = client
+        .get(format!("{base}/api/swarms/{swarm_id}/members"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(members["members"][0]["quota_exhausted"], true);
+    assert_eq!(members["members"][0]["state"], "waiting");
+
+    // Switch model in-place and confirm worker resumes and completes
+    let sw = client
+        .patch(format!("{base}/api/swarms/{swarm_id}/members/ui-lane/model"))
+        .json(&json!({
+            "backend": "mock",
+            "model": "mock-ok",
+            "reason": "quota exhausted"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sw.status(), 200);
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let members2: Value = client
+        .get(format!("{base}/api/swarms/{swarm_id}/members"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(members2["members"][0]["quota_exhausted"], false);
+    assert_eq!(members2["members"][0]["model"], "mock-ok");
+    assert!(members2["members"][0]["last_post_seq"].is_number());
+
+    state.swarms.shutdown_all();
+    server_handle.abort();
+}

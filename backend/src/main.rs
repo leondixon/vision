@@ -11,6 +11,7 @@ mod llm;
 mod models;
 mod routes;
 mod skills;
+mod swarm;
 mod ws;
 
 use crate::acp_manager::SessionTokenStore;
@@ -83,6 +84,8 @@ fn is_agent_session_allowed_route(method: &Method, path: &str) -> bool {
     if path.starts_with("/api/integrations/linear")
         || path.starts_with("/api/integrations/slack")
         || path.starts_with("/api/integrations/browser")
+        || path == "/api/swarms"
+        || path.starts_with("/api/swarms/")
     {
         return true;
     }
@@ -242,7 +245,8 @@ async fn main() {
     let agents = AgentRegistry::open(&data_dir).expect("Failed to initialize AgentRegistry");
     integrations::spawn_acp_prewarm(db.get_settings().unwrap_or_default());
 
-    let state = AppState::new(db, agents, port);
+    let state = AppState::new_with_data_dir(db, agents, data_dir, port);
+    let swarms_shutdown = state.swarms.clone();
     let app = build_app(state, auth_token);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -252,7 +256,10 @@ async fn main() {
         .await
         .expect("Failed to bind TCP listener");
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            swarms_shutdown.shutdown_all();
+        })
         .await
         .expect("Server error");
 }

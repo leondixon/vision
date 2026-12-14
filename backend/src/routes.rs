@@ -8,6 +8,7 @@ use crate::external_integrations::{
 use crate::git_diff;
 use crate::integrations;
 use crate::models::*;
+use crate::swarm::SwarmManager;
 use crate::ws::{self, EventHub, ServerEvent};
 use axum::{
     body::Bytes,
@@ -58,17 +59,30 @@ pub struct AppState {
     pub session_tokens: SessionTokenStore,
     pub external: ExternalIntegrations,
     pub approval_gate: ApprovalGate,
+    pub swarms: SwarmManager,
     pub port: u16,
 }
 
 impl AppState {
+    #[cfg(test)]
     pub fn new(db: Database, agents: AgentRegistry, port: u16) -> Self {
+        let tmp_dir = std::env::temp_dir().join(format!("clankers-swarms-{}", Uuid::new_v4()));
+        Self::new_with_data_dir(db, agents, tmp_dir, port)
+    }
+
+    pub fn new_with_data_dir(
+        db: Database,
+        agents: AgentRegistry,
+        data_dir: PathBuf,
+        port: u16,
+    ) -> Self {
         let events = EventHub::new();
         let session_tokens = SessionTokenStore::new();
         let acp_manager =
             AcpSessionManager::new(agents.clone(), session_tokens.clone(), events.clone(), port);
         let external = ExternalIntegrations::new();
         let approval_gate = ApprovalGate::new();
+        let swarms = SwarmManager::new(data_dir, port, events.clone(), session_tokens.clone());
         Self {
             db,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
@@ -78,6 +92,7 @@ impl AppState {
             session_tokens,
             external,
             approval_gate,
+            swarms,
             port,
         }
     }
@@ -186,6 +201,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/integrations/browser/screenshots",
             get(list_browser_screenshots),
         )
+        .merge(crate::swarm::routes::swarm_router())
         .with_state(state)
 }
 
