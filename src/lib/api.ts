@@ -246,6 +246,7 @@ export const api = {
       agent_id?: string;
       project_id?: string;
       pinned?: boolean;
+      archived?: boolean;
     }
   ) => req<Chat>(`/api/chats/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteChat: (id: string) => req<{ deleted: boolean }>(`/api/chats/${id}`, { method: 'DELETE' }),

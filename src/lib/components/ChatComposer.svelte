@@ -52,6 +52,8 @@
   let picking = $state(false);
   let submitting = $state(false);
   let repoMenuOpen = $state(false);
+  let repoTriggerEl = $state<HTMLButtonElement | null>(null);
+  let repoMenuEl = $state<HTMLDivElement | null>(null);
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
   let highlightBackdropEl = $state<HTMLDivElement | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
@@ -430,6 +432,46 @@
     }
   }
 
+  function closeRepoMenu(restoreFocus = false) {
+    repoMenuOpen = false;
+    if (restoreFocus) {
+      requestAnimationFrame(() => repoTriggerEl?.focus());
+    }
+  }
+
+  function handleRepoMenuKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeRepoMenu(true);
+      return;
+    }
+    const items = Array.from(
+      repoMenuEl?.querySelectorAll<HTMLButtonElement>(
+        'button[role="menuitemradio"], button[role="menuitem"]'
+      ) ?? []
+    );
+    if (items.length === 0) return;
+    const active = document.activeElement as HTMLElement | null;
+    const idx = active ? items.indexOf(active as HTMLButtonElement) : -1;
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const next = idx < 0 ? 0 : (idx + 1) % items.length;
+      items[next]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const prev = idx <= 0 ? items.length - 1 : idx - 1;
+      items[prev]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      items[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      items[items.length - 1]?.focus();
+    }
+  }
+
   function handleKeydown(e: KeyboardEvent) {
     if (slashMenuOpen && !e.isComposing) {
       if (e.key === 'Escape') {
@@ -777,6 +819,7 @@
     <div class="composer-left">
       <div class="repo-anchor">
         <button
+          bind:this={repoTriggerEl}
           type="button"
           class="repo-trigger"
           aria-haspopup="menu"
@@ -789,6 +832,12 @@
               window.dispatchEvent(
                 new CustomEvent('clankers:close-popovers', { detail: 'repo-picker' })
               );
+              requestAnimationFrame(() => {
+                const first = repoMenuEl?.querySelector<HTMLButtonElement>(
+                  'button[role="menuitemradio"][aria-checked="true"], button[role="menuitemradio"], button[role="menuitem"]'
+                );
+                (first ?? repoMenuEl)?.focus();
+              });
             }
           }}
         >
@@ -799,14 +848,13 @@
         {#if repoMenuOpen}
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <div
+            bind:this={repoMenuEl}
             class="repo-menu"
             role="menu"
             aria-label="Select repository"
             tabindex="-1"
             onclick={(e) => e.stopPropagation()}
-            onkeydown={(e) => {
-              if (e.key === 'Escape') repoMenuOpen = false;
-            }}
+            onkeydown={handleRepoMenuKeydown}
           >
             <button
               type="button"
@@ -816,7 +864,7 @@
               aria-checked={!activeProject}
               onclick={() => {
                 void store.setProject(null);
-                repoMenuOpen = false;
+                closeRepoMenu(true);
               }}
             >
               <span>No repo</span>
@@ -830,7 +878,7 @@
                   aria-checked={activeProject?.id === proj.id}
                   onclick={() => {
                     void store.setProject(proj.id);
-                    repoMenuOpen = false;
+                    closeRepoMenu(true);
                   }}
                 >
                   <span class="repo-dot" style:background={proj.color}></span>

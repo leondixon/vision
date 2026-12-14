@@ -1,29 +1,31 @@
 <script lang="ts">
   import {
-    MoreHorizontal,
-    RotateCcw,
-    Eraser,
-    Trash2,
     Folder,
     Upload,
-    ArrowRightLeft,
-    PanelRight,
     Camera,
     ExternalLink,
-    GitBranch,
-    GitFork
+    ArrowDown,
+    Pin,
+    Archive,
+    ArchiveRestore,
+    ArrowRightLeft,
+    Loader2,
+    GitBranch
   } from 'lucide-svelte';
   import ApprovalCard from './ApprovalCard.svelte';
   import ChatComposer from './ChatComposer.svelte';
   import ContextDrawer from './ContextDrawer.svelte';
   import MessageItem from './MessageItem.svelte';
-  import ModelPickerMenu from './ModelPickerMenu.svelte';
   import PermissionCard from './PermissionCard.svelte';
   import ResizeHandle from './ResizeHandle.svelte';
   import StreamingStatusRow from './StreamingStatusRow.svelte';
   import TaskPlanCard from './TaskPlanCard.svelte';
   import { resolveAttachmentUrl } from '../api';
-  import { renderMarkdown, stripAcpActivityMarkers } from '../markdown';
+  import {
+    handleMarkdownClickEvent,
+    renderMarkdown,
+    stripAcpActivityMarkers
+  } from '../markdown';
   import {
     DRAWER_DEFAULT_WIDTH,
     DRAWER_MAX_WIDTH,
@@ -36,9 +38,6 @@
   let workspaceEl = $state<HTMLElement | null>(null);
   let scrollEl = $state<HTMLDivElement | null>(null);
   let composerRef = $state<ReturnType<typeof ChatComposer> | undefined>();
-  let menuOpen = $state(false);
-  let editingTitle = $state(false);
-  let titleDraft = $state('');
   let dragOver = $state(false);
   let isNearBottom = $state(true);
 
@@ -55,9 +54,14 @@
     return null;
   });
 
-  const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
-  const pendingApprovalCount = $derived(store.pendingApprovals.length);
-  const drawerBadgeCount = $derived(diffFileCount + pendingApprovalCount);
+  const activePlan = $derived.by(() => {
+    if (isStreaming) return store.streamingPlan;
+    const lastMsg = store.messages[store.messages.length - 1];
+    if (lastMsg && lastMsg.role === 'assistant' && lastMsg.plan && lastMsg.plan.length > 0) {
+      return lastMsg.plan;
+    }
+    return [];
+  });
 
   const trayApprovals = $derived(
     chat ? store.otherPendingApprovals : store.pendingApprovals.filter((a) => a.status === 'pending')
@@ -85,18 +89,37 @@
     isNearBottom = dist < 120;
   }
 
-  function startTitleEdit() {
-    if (!chat) return;
-    titleDraft = chat.title;
-    editingTitle = true;
+  function scrollToBottom(smooth = true) {
+    if (!scrollEl) return;
+    scrollEl.scrollTo({
+      top: scrollEl.scrollHeight,
+      behavior: smooth ? 'smooth' : 'auto'
+    });
+    isNearBottom = true;
   }
 
-  async function saveTitle() {
-    if (!chat) return;
-    editingTitle = false;
-    if (titleDraft.trim() && titleDraft.trim() !== chat.title) {
-      await store.renameChat(chat.id, titleDraft.trim());
-    }
+  function handleStreamingMarkdownClick(e: MouseEvent) {
+    handleMarkdownClickEvent(e, {
+      onCopyCode: async (code) => {
+        try {
+          if (window.clankers?.copyText) {
+            await window.clankers.copyText(code);
+          } else {
+            await navigator.clipboard.writeText(code);
+          }
+          store.showToast('Code copied');
+        } catch {
+          // ignore
+        }
+      },
+      onOpenUrl: (url) => {
+        if (window.clankers?.openExternal) {
+          void window.clankers.openExternal(url);
+        } else {
+          window.open(url, '_blank', 'noopener,noreferrer');
+        }
+      }
+    });
   }
 
   function handleDrop(e: DragEvent) {
@@ -121,8 +144,6 @@
     };
   }
 </script>
-
-<svelte:window onclick={() => (menuOpen = false)} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <section
@@ -157,25 +178,11 @@
     {/if}
 
     {#if !chat && store.restoringChat}
-      <div class="restoring-shell" role="status" aria-live="polite" aria-label="Loading chat"></div>
-    {:else if !chat}
-      <div class="empty-top-bar">
-        <button
-          type="button"
-          class="hdr-pill-btn"
-          class:active={store.contextDrawerOpen}
-          aria-pressed={store.contextDrawerOpen}
-          onclick={() => store.toggleContextDrawer()}
-          title="Toggle Context & Diff drawer"
-        >
-          <PanelRight size={14} />
-          <span>Context / Diff</span>
-          {#if drawerBadgeCount > 0}
-            <span class="hdr-badge">{drawerBadgeCount}</span>
-          {/if}
-        </button>
+      <div class="restoring-shell" role="status" aria-live="polite" aria-label="Loading chat">
+        <Loader2 size={18} class="restoring-spin" aria-hidden="true" />
+        <span>Loading chat…</span>
       </div>
-
+    {:else if !chat}
       <div class="empty-shell">
         <div class="empty-inner">
           <h1 class="empty-title">What would you like to work on?</h1>
@@ -189,163 +196,60 @@
         </div>
       </div>
     {:else}
-      <header class="chat-header">
-        <div class="header-left">
-          {#if editingTitle}
-            <input
-              class="title-input"
-              bind:value={titleDraft}
-              aria-label="Chat title"
-              onblur={() => void saveTitle()}
-              onkeydown={(e) => {
-                if (e.key === 'Enter') void saveTitle();
-                else if (e.key === 'Escape') editingTitle = false;
-              }}
-            />
-          {:else}
-            <button
-              type="button"
-              class="title-btn"
-              onclick={startTitleEdit}
-              title="Click to rename chat"
-            >
-              {chat.title}
-            </button>
+      <header class="chat-header" aria-label="Active chat header">
+        <div class="chat-header-main">
+          <h1 class="chat-header-title" title={chat.title}>{chat.title}</h1>
+          {#if chat.archived}
+            <span class="chat-header-badge archived">Archived</span>
           {/if}
-
           {#if activeProject}
-            <span class="header-repo" title={activeProject.path || activeProject.name}>
-              <span class="repo-dot" style:background={activeProject.color}></span>
-              {activeProject.name}
-            </span>
-          {/if}
-
-          {#if chat.branch || chat.worktree_path}
-            <span
-              class="header-branch"
-              class:worktree={Boolean(chat.worktree_path)}
-              title={chat.worktree_path
-                ? `Worktree: ${chat.worktree_path}`
-                : `Branch: ${chat.branch}`}
-            >
-              {#if chat.worktree_path}
-                <GitFork size={11} />
-              {:else}
-                <GitBranch size={11} />
+            <span class="chat-header-meta" title={activeProject.path || activeProject.name}>
+              <span class="chat-header-dot" style:background={activeProject.color} aria-hidden="true"></span>
+              <span>{activeProject.name}</span>
+              {#if chat.branch}
+                <GitBranch size={11} aria-hidden="true" />
+                <span class="chat-header-branch">{chat.branch}</span>
               {/if}
-              <span class="header-branch-name">{chat.branch || 'worktree'}</span>
             </span>
-          {/if}
-
-          {#if chat.handoff_from_chat_id}
-            <button
-              type="button"
-              class="handoff-origin-pill"
-              onclick={() => void store.selectChat(chat.handoff_from_chat_id!)}
-              title="Open source thread before handoff"
-            >
-              <ArrowRightLeft size={11} />
-              <span>Handoff</span>
-            </button>
           {/if}
         </div>
-
-        <div class="header-right">
-          <ModelPickerMenu compact placement="down" />
-
+        <div class="chat-header-actions">
           <button
             type="button"
-            class="hdr-pill-btn"
+            class="chat-hdr-btn"
             onclick={() => (store.handoffModalOpen = true)}
             title="Hand off thread to another agent"
-            aria-label="Hand off thread"
+            aria-label="Hand off thread to another agent"
           >
-            <ArrowRightLeft size={13} />
-            <span>Hand off</span>
+            <ArrowRightLeft size={14} aria-hidden="true" />
           </button>
-
-          <button
-            type="button"
-            class="hdr-pill-btn"
-            class:active={store.contextDrawerOpen}
-            aria-pressed={store.contextDrawerOpen}
-            onclick={() => store.toggleContextDrawer()}
-            title="Toggle Context & Diff panel"
-            aria-label="Toggle Context and Diff panel"
-          >
-            <PanelRight size={13} />
-            <span>Context / Diff</span>
-            {#if drawerBadgeCount > 0}
-              <span class="hdr-badge">{drawerBadgeCount}</span>
-            {/if}
-          </button>
-
-          <div class="menu-anchor">
+          {#if !chat.archived}
             <button
               type="button"
-              class="icon-btn"
-              aria-haspopup="menu"
-              aria-expanded={menuOpen}
-              aria-label="Chat options"
-              onclick={(e) => {
-                e.stopPropagation();
-                menuOpen = !menuOpen;
-              }}
+              class="chat-hdr-btn"
+              class:active={chat.pinned}
+              aria-pressed={chat.pinned}
+              onclick={() => void store.togglePinChat(chat.id)}
+              title={chat.pinned ? 'Unpin chat' : 'Pin chat'}
+              aria-label={chat.pinned ? 'Unpin chat' : 'Pin chat'}
             >
-              <MoreHorizontal size={16} />
+              <Pin size={14} aria-hidden="true" />
             </button>
-
-            {#if menuOpen}
-              <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-              <div
-                class="hdr-menu"
-                role="menu"
-                tabindex="-1"
-                onclick={(e) => e.stopPropagation()}
-                onkeydown={(e) => {
-                  if (e.key === 'Escape') menuOpen = false;
-                }}
-              >
-                <button
-                  type="button"
-                  class="hdr-menu-item"
-                  role="menuitem"
-                  onclick={() => {
-                    menuOpen = false;
-                    void store.resetChatContext(chat.id);
-                  }}
-                >
-                  <RotateCcw size={13} />
-                  <span>Reset session context</span>
-                </button>
-                <button
-                  type="button"
-                  class="hdr-menu-item"
-                  role="menuitem"
-                  onclick={() => {
-                    menuOpen = false;
-                    void store.clearChat(chat.id);
-                  }}
-                >
-                  <Eraser size={13} />
-                  <span>Clear messages</span>
-                </button>
-                <div class="hdr-sep"></div>
-                <button
-                  type="button"
-                  class="hdr-menu-item danger"
-                  role="menuitem"
-                  onclick={() => {
-                    menuOpen = false;
-                    void store.deleteChat(chat.id);
-                  }}
-                >
-                  <Trash2 size={13} />
-                  <span>Delete chat</span>
-                </button>
-              </div>
+          {/if}
+          <button
+            type="button"
+            class="chat-hdr-btn"
+            onclick={() =>
+              void (chat.archived ? store.unarchiveChat(chat.id) : store.archiveChat(chat.id))}
+            title={chat.archived ? 'Restore from archive' : 'Archive chat'}
+            aria-label={chat.archived ? 'Restore chat from archive' : 'Archive chat'}
+          >
+            {#if chat.archived}
+              <ArchiveRestore size={14} aria-hidden="true" />
+            {:else}
+              <Archive size={14} aria-hidden="true" />
             {/if}
-          </div>
+          </button>
         </div>
       </header>
 
@@ -353,7 +257,6 @@
         bind:this={scrollEl}
         class="messages-scroll"
         onscroll={handleScroll}
-        aria-live="polite"
       >
         <div class="messages-inner">
           {#each store.messages as msg (msg.id)}
@@ -361,7 +264,7 @@
           {/each}
 
           {#if isStreaming}
-            <article class="streaming-row" aria-label="Assistant responding">
+            <article class="streaming-row" aria-label="Assistant responding" aria-busy="true">
               <StreamingStatusRow
                 label={store.streamingStatusLabel}
                 startedAt={store.streamingStartedAt ?? Date.now()}
@@ -369,12 +272,13 @@
                 thoughts={store.streamingThoughts}
               />
 
-              {#if store.streamingPlan.length > 0}
-                <TaskPlanCard entries={store.streamingPlan} live />
-              {/if}
-
               {#if streamHtml}
-                <div class="md-content streaming-content selectable">{@html streamHtml}</div>
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <div
+                  class="md-content streaming-content selectable"
+                  onclick={handleStreamingMarkdownClick}
+                >{@html streamHtml}</div>
               {/if}
             </article>
           {/if}
@@ -442,7 +346,24 @@
       </div>
 
       <div class="composer-dock">
+        {#if !isNearBottom}
+          <button
+            type="button"
+            class="scroll-to-bottom-btn"
+            onclick={() => scrollToBottom(true)}
+            aria-label="Scroll to latest messages"
+            title="Scroll to bottom"
+          >
+            <ArrowDown size={14} aria-hidden="true" />
+            {#if isStreaming}
+              <span>New messages</span>
+            {/if}
+          </button>
+        {/if}
         <div class="composer-dock-inner">
+          {#if activePlan.length > 0}
+            <TaskPlanCard entries={activePlan} live={isStreaming} />
+          {/if}
           <ChatComposer bind:this={composerRef} placeholder="Reply..." />
         </div>
       </div>
@@ -509,20 +430,126 @@
   .restoring-shell {
     flex: 1;
     min-height: 0;
-  }
-
-  .empty-top-bar {
-    min-height: 48px;
     display: flex;
     align-items: center;
-    justify-content: flex-end;
-    padding: 0 14px;
-    flex-shrink: 0;
-    -webkit-app-region: drag;
+    justify-content: center;
+    gap: 8px;
+    color: var(--text-secondary);
+    font-size: 13px;
   }
 
-  .empty-top-bar :global(button) {
-    -webkit-app-region: no-drag;
+  .restoring-shell :global(.restoring-spin) {
+    animation: restoring-spin 0.9s linear infinite;
+  }
+
+  @keyframes restoring-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .chat-header {
+    height: 44px;
+    flex-shrink: 0;
+    padding: 0 14px 0 18px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: var(--bg-chat);
+  }
+
+  .chat-header-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .chat-header-title {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+    letter-spacing: -0.015em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .chat-header-badge {
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+
+  .chat-header-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 240px;
+    flex-shrink: 1;
+  }
+
+  .chat-header-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .chat-header-branch {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .chat-header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .chat-hdr-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .chat-hdr-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+  }
+
+  .chat-hdr-btn.active {
+    color: var(--accent-color);
   }
 
   .drop-overlay {
@@ -530,7 +557,8 @@
     inset: 12px;
     border-radius: 12px;
     border: 2px dashed var(--accent-color);
-    background: rgba(16, 16, 18, 0.82);
+    background: color-mix(in srgb, var(--bg-chat) 88%, transparent);
+    backdrop-filter: blur(4px);
     color: var(--text-strong);
     display: flex;
     flex-direction: column;
@@ -581,232 +609,10 @@
     font-size: 12px;
   }
 
-  .chat-header {
-    height: 52px;
-    padding: 0 14px;
-    border-bottom: 1px solid var(--border-subtle);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-shrink: 0;
-    -webkit-app-region: drag;
-  }
-
-  .chat-header :global(button),
-  .chat-header :global(input),
-  .chat-header :global([role='menu']),
-  .chat-header .menu-anchor {
-    -webkit-app-region: no-drag;
-  }
-
-  .header-left,
-  .header-right {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .header-right {
-    flex-shrink: 0;
-  }
-
-  .title-btn {
-    border: none;
-    background: transparent;
-    color: var(--text-strong);
-    font-size: 14px;
-    font-weight: 600;
-    padding: 4px 6px;
-    border-radius: 6px;
-    cursor: pointer;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 280px;
-  }
-
-  .title-btn:hover {
-    background: var(--bg-surface-hover);
-  }
-
-  .title-input {
-    padding: 4px 8px;
-    border-radius: 6px;
-    background: var(--bg-surface);
-    border: 1px solid var(--accent-border);
-    color: var(--text-strong);
-    font-size: 14px;
-    font-weight: 600;
-    outline: none;
-    width: 220px;
-  }
-
-  .header-repo {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    white-space: nowrap;
-  }
-
-  .repo-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-  }
-
-  .header-branch {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    max-width: 210px;
-    white-space: nowrap;
-  }
-
-  .header-branch.worktree {
-    color: var(--accent-color);
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-  }
-
-  .header-branch-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .handoff-origin-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 7px;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
-    color: var(--accent-color);
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .hdr-pill-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 25px;
-    padding: 0 8px;
-    border-radius: 7px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .hdr-pill-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
-  }
-
-  .hdr-pill-btn.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent-color);
-  }
-
-  .hdr-badge {
-    font-size: 10px;
-    font-weight: 600;
-    padding: 0 5px;
-    border-radius: 999px;
-    background: var(--accent-color);
-    color: #fff;
-  }
-
-  .menu-anchor {
-    position: relative;
-  }
-
-  .icon-btn {
-    width: 28px;
-    height: 28px;
-    border-radius: 7px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-  }
-
-  .icon-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
-  }
-
-  .hdr-menu {
-    position: absolute;
-    top: calc(100% + 6px);
-    right: 0;
-    min-width: 190px;
-    padding: 5px;
-    border-radius: 10px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
-    z-index: 200;
-  }
-
-  .hdr-menu-item {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 7px 9px;
-    border-radius: 7px;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: 12.5px;
-    cursor: pointer;
-    text-align: left;
-  }
-
-  .hdr-menu-item:hover {
-    background: var(--bg-surface-hover);
-  }
-
-  .hdr-menu-item.danger {
-    color: var(--danger);
-  }
-
-  .hdr-sep {
-    height: 1px;
-    background: var(--border-subtle);
-    margin: 4px;
-  }
-
   .messages-scroll {
     flex: 1;
     overflow-y: auto;
-    padding: 12px 20px 24px;
+    padding: 18px 20px 24px;
   }
 
   .messages-inner {
@@ -918,12 +724,46 @@
   }
 
   .composer-dock {
+    position: relative;
     padding: 8px 20px 16px;
     flex-shrink: 0;
+  }
+
+  .scroll-to-bottom-btn {
+    position: absolute;
+    top: -38px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 30px;
+    min-width: 30px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-medium);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 500;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
+    cursor: pointer;
+    z-index: 20;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .scroll-to-bottom-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+    border-color: var(--accent-border);
   }
 
   .composer-dock-inner {
     max-width: 760px;
     margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
   }
 </style>

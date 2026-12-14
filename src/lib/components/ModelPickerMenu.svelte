@@ -33,8 +33,33 @@
   let open = $state(false);
   let search = $state('');
   let highlightedIndex = $state(0);
+  let triggerEl = $state<HTMLButtonElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let menuEl = $state<HTMLDivElement | null>(null);
+  let popoverStyle = $state('');
+
+  const POPOVER_WIDTH = 296;
+  const EDGE_PAD = 10;
+
+  function updatePopoverPosition() {
+    if (!triggerEl || typeof window === 'undefined') return;
+    const rect = triggerEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const width = Math.min(POPOVER_WIDTH, Math.max(220, vw - EDGE_PAD * 2));
+    const left = Math.max(EDGE_PAD, Math.min(vw - width - EDGE_PAD, rect.right - width));
+    const parts = [`left: ${Math.round(left)}px`, `width: ${Math.round(width)}px`];
+    if (placement === 'down') {
+      const top = Math.round(rect.bottom + 8);
+      const maxHeight = Math.max(180, Math.floor(vh - top - EDGE_PAD));
+      parts.push(`top: ${top}px`, `max-height: ${maxHeight}px`);
+    } else {
+      const bottom = Math.round(vh - rect.top + 10);
+      const maxHeight = Math.max(180, Math.floor(rect.top - 10 - EDGE_PAD));
+      parts.push(`bottom: ${bottom}px`, `max-height: ${maxHeight}px`);
+    }
+    popoverStyle = parts.join('; ');
+  }
 
   const instanceUid = Math.random().toString(36).slice(2, 8);
   const subSelectId = `mpm-sub-${instanceUid}`;
@@ -50,8 +75,8 @@
     return [
       {
         id: 'agy',
-        name: 'Antigravity CLI',
-        description: 'Local Antigravity ACP',
+        name: 'Antigravity ACP',
+        description: 'Local Antigravity coding agent over ACP (`agy acp`).',
         transport: 'acp',
         command: 'agy',
         args: ['acp'],
@@ -60,6 +85,20 @@
         enabled: true,
         builtin: true,
         available: true,
+        resolved_command: null
+      },
+      {
+        id: 'claude',
+        name: 'Claude Code (ACP)',
+        description: 'Claude Code via @agentclientprotocol/claude-agent-acp.',
+        transport: 'acp',
+        command: 'npx',
+        args: ['-y', '@agentclientprotocol/claude-agent-acp'],
+        env: {},
+        default_model: 'sonnet',
+        enabled: true,
+        builtin: true,
+        available: false,
         resolved_command: null
       }
     ];
@@ -184,15 +223,31 @@
     e.stopPropagation();
     open = !open;
     if (open) {
+      updatePopoverPosition();
       window.dispatchEvent(
         new CustomEvent('clankers:close-popovers', { detail: 'model-picker' })
       );
       search = '';
       const activeIdx = families.findIndex((f) => f.key === activeFamily?.key);
       highlightedIndex = activeIdx >= 0 ? activeIdx : 0;
-      requestAnimationFrame(() => searchInputEl?.focus());
+      requestAnimationFrame(() => {
+        updatePopoverPosition();
+        searchInputEl?.focus();
+      });
     }
   }
+
+  $effect(() => {
+    if (!open || !triggerEl) return;
+    updatePopoverPosition();
+    const onViewportChange = () => updatePopoverPosition();
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('scroll', onViewportChange, true);
+    return () => {
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('scroll', onViewportChange, true);
+    };
+  });
 
   function handleWindowClick() {
     if (open) open = false;
@@ -213,6 +268,7 @@
       e.preventDefault();
       e.stopPropagation();
       open = false;
+      requestAnimationFrame(() => triggerEl?.focus());
       return;
     }
     if (
@@ -250,6 +306,7 @@
 
 <div class="mpm-anchor">
   <button
+    bind:this={triggerEl}
     type="button"
     class="mpm-trigger"
     class:compact
@@ -285,6 +342,7 @@
       bind:this={menuEl}
       class="mpm-popover"
       class:down={placement === 'down'}
+      style={popoverStyle}
       role="dialog"
       aria-label="Model, effort, subscription, and permissions selector"
       tabindex="-1"
@@ -390,7 +448,7 @@
                 <select
                   id={subSelectId}
                   class="mpm-sub-select"
-                  value={activeAgentId}
+                  value={activeSubscription?.id ?? 'agy'}
                   aria-label="Subscription"
                   onchange={handleSubscriptionChange}
                 >
@@ -521,9 +579,7 @@
   }
 
   .mpm-popover {
-    position: absolute;
-    bottom: calc(100% + 10px);
-    right: 0;
+    position: fixed;
     width: 296px;
     padding: 8px;
     border-radius: 16px;
@@ -532,14 +588,10 @@
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
     z-index: 260;
     outline: none;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 4px;
-  }
-
-  .mpm-popover.down {
-    bottom: auto;
-    top: calc(100% + 8px);
   }
 
   .mpm-search-wrap {

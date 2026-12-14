@@ -997,6 +997,54 @@ class AppStore {
     }
   }
 
+  async archiveChat(chatId: string) {
+    try {
+      if (this.isChatStreaming(chatId)) {
+        await this.stopGeneration(chatId);
+      }
+      this.clearQueuedMessages(chatId);
+      const targetChat = this.chats.find((c) => c.id === chatId) ?? null;
+      const targetGitDiffBranch =
+        this.activeChatId === chatId ? (this.activeGitDiff?.branch ?? null) : null;
+      const updated = await api.updateChat(chatId, { archived: true });
+      this.upsertChat(updated);
+      if (this.activeChatId === chatId) {
+        if (targetChat) {
+          const inherited = extractChatDefaults(
+            targetChat,
+            this.projects,
+            this.projectBranches,
+            targetGitDiffBranch,
+            'agy',
+            this.settings.antigravity_model || 'neon'
+          );
+          this.applyPendingDefaults(inherited);
+        }
+        this.activeChatId = null;
+        this.persistUiState();
+        this.messages = [];
+        this.activeGitDiff = null;
+        this.persistLastChatDefaults();
+        if (this.pendingProjectId) {
+          void this.refreshProjectBranches(this.pendingProjectId);
+        }
+      }
+      this.showToast('Chat archived');
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to archive chat');
+    }
+  }
+
+  async unarchiveChat(chatId: string) {
+    try {
+      const updated = await api.updateChat(chatId, { archived: false });
+      this.upsertChat(updated);
+      this.showToast('Chat restored');
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to restore chat');
+    }
+  }
+
   async deleteChat(chatId: string) {
     try {
       if (this.isChatStreaming(chatId)) {
@@ -1620,7 +1668,7 @@ class AppStore {
     }
     this.contextDrawerOpen = !this.contextDrawerOpen;
     if (this.contextDrawerOpen) {
-      if (tab) this.contextDrawerTab = tab;
+      this.contextDrawerTab = tab ?? 'home';
       if (this.contextDrawerTab === 'diff') void this.refreshActiveDiff();
     }
     this.persistUiState();

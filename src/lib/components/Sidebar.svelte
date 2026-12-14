@@ -4,6 +4,8 @@
     Search,
     Settings,
     Pin,
+    Archive,
+    ArchiveRestore,
     Trash2,
     Pencil
   } from 'lucide-svelte';
@@ -14,6 +16,8 @@
 
   let renamingChatId = $state<string | null>(null);
   let renameDraft = $state('');
+  let showArchived = $state(false);
+  let confirmingDeleteId = $state<string | null>(null);
 
   const waitingChatIds = $derived.by(() => {
     const ids = new Set<string>();
@@ -24,6 +28,25 @@
       if (a.status === 'pending' && a.chat_id) ids.add(a.chat_id);
     }
     return ids;
+  });
+
+  const projectColorById = $derived.by(() => {
+    const map = new Map<string, string>();
+    for (const p of store.projects) {
+      map.set(p.id, p.color);
+    }
+    return map;
+  });
+
+  const activeChats = $derived(store.chats.filter((c) => !c.archived));
+  const pinnedChats = $derived(activeChats.filter((c) => c.pinned));
+  const recentChats = $derived(activeChats.filter((c) => !c.pinned));
+  const archivedChats = $derived(store.chats.filter((c) => Boolean(c.archived)));
+
+  $effect(() => {
+    if (showArchived && archivedChats.length === 0) {
+      showArchived = false;
+    }
   });
 
   function getChatStatus(chatId: string): ChatStatus {
@@ -38,8 +61,16 @@
     return 'Idle';
   }
 
+  function focusAndSelect(node: HTMLInputElement) {
+    requestAnimationFrame(() => {
+      node.focus();
+      node.select();
+    });
+  }
+
   function startRename(chat: Chat, e: MouseEvent) {
     e.stopPropagation();
+    confirmingDeleteId = null;
     renamingChatId = chat.id;
     renameDraft = chat.title;
   }
@@ -51,7 +82,131 @@
       await store.renameChat(chatId, val);
     }
   }
+
+  async function handlePermanentDelete(chatId: string, e: MouseEvent) {
+    e.stopPropagation();
+    if (confirmingDeleteId !== chatId) {
+      confirmingDeleteId = chatId;
+      return;
+    }
+    confirmingDeleteId = null;
+    await store.deleteChat(chatId);
+  }
 </script>
+
+{#snippet chatRow(chat: Chat, archived: boolean)}
+  {@const active = store.activeChatId === chat.id}
+  {@const status = getChatStatus(chat.id)}
+  {@const statusLabel = getChatStatusLabel(status)}
+  {@const projColor = chat.project_id ? projectColorById.get(chat.project_id) : undefined}
+  <li
+    class="sb-item"
+    class:active
+    onmouseleave={() => {
+      if (confirmingDeleteId === chat.id) confirmingDeleteId = null;
+    }}
+  >
+    {#if renamingChatId === chat.id}
+      <input
+        use:focusAndSelect
+        class="sb-rename-input"
+        bind:value={renameDraft}
+        aria-label="Rename chat"
+        onblur={() => void commitRename(chat.id)}
+        onkeydown={(e) => {
+          if (e.key === 'Enter') void commitRename(chat.id);
+          else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            renamingChatId = null;
+          }
+        }}
+      />
+    {:else}
+      <button
+        type="button"
+        class="sb-chat-btn"
+        aria-current={active ? 'page' : undefined}
+        aria-busy={status === 'responding' ? 'true' : undefined}
+        onclick={() => void store.selectChat(chat.id)}
+      >
+        {#if projColor}
+          <span class="sb-proj-dot" style:background={projColor} aria-hidden="true"></span>
+        {/if}
+        <span class="sb-chat-title">{chat.title}</span>
+        {#if status !== 'idle'}
+          <span
+            class="sb-status-dot {status}"
+            title={statusLabel}
+            aria-label={statusLabel}
+          ></span>
+        {/if}
+      </button>
+      <div class="sb-row-actions">
+        {#if archived}
+          <button
+            type="button"
+            class="sb-mini-btn"
+            title="Restore chat"
+            aria-label={`Restore ${chat.title}`}
+            onclick={(e) => {
+              e.stopPropagation();
+              void store.unarchiveChat(chat.id);
+            }}
+          >
+            <ArchiveRestore size={12} />
+          </button>
+          <button
+            type="button"
+            class="sb-mini-btn danger"
+            class:confirming={confirmingDeleteId === chat.id}
+            title={confirmingDeleteId === chat.id ? 'Click again to delete permanently' : 'Delete permanently'}
+            aria-label={confirmingDeleteId === chat.id
+              ? `Confirm permanent delete of ${chat.title}`
+              : `Delete ${chat.title} permanently`}
+            onclick={(e) => void handlePermanentDelete(chat.id, e)}
+          >
+            <Trash2 size={12} />
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="sb-mini-btn"
+            title={chat.pinned ? 'Unpin' : 'Pin'}
+            aria-label={chat.pinned ? `Unpin ${chat.title}` : `Pin ${chat.title}`}
+            onclick={(e) => {
+              e.stopPropagation();
+              void store.togglePinChat(chat.id);
+            }}
+          >
+            <Pin size={12} />
+          </button>
+          <button
+            type="button"
+            class="sb-mini-btn"
+            title="Rename"
+            aria-label={`Rename ${chat.title}`}
+            onclick={(e) => startRename(chat, e)}
+          >
+            <Pencil size={12} />
+          </button>
+          <button
+            type="button"
+            class="sb-mini-btn"
+            title="Archive"
+            aria-label={`Archive ${chat.title}`}
+            onclick={(e) => {
+              e.stopPropagation();
+              void store.archiveChat(chat.id);
+            }}
+          >
+            <Archive size={12} />
+          </button>
+        {/if}
+      </div>
+    {/if}
+  </li>
+{/snippet}
 
 <aside class="sidebar" style:width={`${store.sidebarWidth}px`} aria-label="Sidebar">
   <div class="sb-top">
@@ -77,87 +232,69 @@
   </div>
 
   <div class="sb-scroll">
-    <div class="sb-section">
-      <div class="sb-section-label">Chats</div>
-      {#if store.chats.length === 0}
-        <div class="sb-empty">No chats yet</div>
-      {:else}
-        <ul class="sb-list" role="list">
-          {#each store.chats as chat (chat.id)}
-            {@const active = store.activeChatId === chat.id}
-            {@const status = getChatStatus(chat.id)}
-            {@const statusLabel = getChatStatusLabel(status)}
-            <li class="sb-item" class:active>
-              {#if renamingChatId === chat.id}
-                <input
-                  class="sb-rename-input"
-                  bind:value={renameDraft}
-                  aria-label="Rename chat"
-                  onblur={() => void commitRename(chat.id)}
-                  onkeydown={(e) => {
-                    if (e.key === 'Enter') void commitRename(chat.id);
-                    else if (e.key === 'Escape') renamingChatId = null;
-                  }}
-                />
-              {:else}
-                <button
-                  type="button"
-                  class="sb-chat-btn"
-                  aria-current={active ? 'page' : undefined}
-                  aria-busy={status === 'responding' ? 'true' : undefined}
-                  onclick={() => void store.selectChat(chat.id)}
-                >
-                  <span class="sb-chat-title">{chat.title}</span>
-                  <span
-                    class="sb-status-dot {status}"
-                    title={statusLabel}
-                    aria-label={statusLabel}
-                  ></span>
-                  {#if chat.pinned}
-                    <Pin size={11} class="sb-pin-ico" />
-                  {/if}
-                </button>
-                <div class="sb-row-actions">
-                  <button
-                    type="button"
-                    class="sb-mini-btn"
-                    title={chat.pinned ? 'Unpin' : 'Pin'}
-                    aria-label={chat.pinned ? `Unpin ${chat.title}` : `Pin ${chat.title}`}
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      void store.togglePinChat(chat.id);
-                    }}
-                  >
-                    <Pin size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    class="sb-mini-btn"
-                    title="Rename"
-                    aria-label={`Rename ${chat.title}`}
-                    onclick={(e) => startRename(chat, e)}
-                  >
-                    <Pencil size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    class="sb-mini-btn danger"
-                    title="Delete"
-                    aria-label={`Delete ${chat.title}`}
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      void store.deleteChat(chat.id);
-                    }}
-                  >
-                    <Trash2 size={12} />
-                  </button>
-                </div>
-              {/if}
-            </li>
-          {/each}
-        </ul>
+    {#if showArchived}
+      <div class="sb-section">
+        <div class="sb-section-hdr">
+          <span class="sb-section-label">Archived ({archivedChats.length})</span>
+          <button
+            type="button"
+            class="sb-filter-btn active"
+            onclick={() => (showArchived = false)}
+          >
+            Back
+          </button>
+        </div>
+        {#if archivedChats.length === 0}
+          <div class="sb-empty">No archived chats</div>
+        {:else}
+          <ul class="sb-list" role="list">
+            {#each archivedChats as chat (chat.id)}
+              {@render chatRow(chat, true)}
+            {/each}
+          </ul>
+        {/if}
+      </div>
+    {:else}
+      {#if pinnedChats.length > 0}
+        <div class="sb-section">
+          <div class="sb-section-hdr">
+            <span class="sb-section-label">Pinned</span>
+          </div>
+          <ul class="sb-list" role="list">
+            {#each pinnedChats as chat (chat.id)}
+              {@render chatRow(chat, false)}
+            {/each}
+          </ul>
+        </div>
       {/if}
-    </div>
+
+      <div class="sb-section">
+        <div class="sb-section-hdr">
+          <span class="sb-section-label">{pinnedChats.length > 0 ? 'Recent' : 'Chats'}</span>
+          {#if archivedChats.length > 0}
+            <button
+              type="button"
+              class="sb-filter-btn"
+              onclick={() => (showArchived = true)}
+              title="View archived chats"
+            >
+              Archived ({archivedChats.length})
+            </button>
+          {/if}
+        </div>
+        {#if recentChats.length === 0 && pinnedChats.length === 0}
+          <div class="sb-empty">No chats yet</div>
+        {:else if recentChats.length === 0}
+          <div class="sb-empty">No other chats</div>
+        {:else}
+          <ul class="sb-list" role="list">
+            {#each recentChats as chat (chat.id)}
+              {@render chatRow(chat, false)}
+            {/each}
+          </ul>
+        {/if}
+      </div>
+    {/if}
   </div>
 
   <div class="sb-footer">
@@ -249,7 +386,7 @@
     overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
     padding-right: 2px;
   }
 
@@ -259,13 +396,36 @@
     gap: 3px;
   }
 
+  .sb-section-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 4px 8px 2px;
+  }
+
   .sb-section-label {
     font-size: 11px;
     font-weight: 600;
     color: var(--text-muted);
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    padding: 4px 8px 2px;
+  }
+
+  .sb-filter-btn {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: transparent;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .sb-filter-btn:hover,
+  .sb-filter-btn.active {
+    background: var(--sidebar-row-hover);
+    color: var(--text-primary);
   }
 
   .sb-empty {
@@ -306,6 +466,7 @@
     gap: 7px;
     padding: 7px 8px;
     border: none;
+    border-radius: 7px;
     background: transparent;
     color: var(--text-primary);
     font-size: 13px;
@@ -313,9 +474,12 @@
     cursor: pointer;
   }
 
-  .sb-chat-btn :global(.sb-pin-ico) {
-    color: var(--accent-color);
+  .sb-proj-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
     flex-shrink: 0;
+    opacity: 0.85;
   }
 
   .sb-chat-title {
@@ -331,19 +495,15 @@
     height: 7px;
     border-radius: 50%;
     flex-shrink: 0;
-    background: var(--text-muted);
-    opacity: 0.45;
   }
 
   .sb-status-dot.responding {
     background: #22c55e;
-    opacity: 1;
     animation: sb-status-pulse 1.2s ease-in-out infinite;
   }
 
   .sb-status-dot.waiting {
     background: #f59e0b;
-    opacity: 1;
     animation: sb-status-pulse 1.2s ease-in-out infinite;
   }
 
@@ -393,6 +553,11 @@
     color: var(--danger);
   }
 
+  .sb-mini-btn.danger.confirming {
+    background: rgba(229, 72, 77, 0.18);
+    color: var(--danger);
+  }
+
   .sb-rename-input {
     width: 100%;
     padding: 5px 8px;
@@ -402,7 +567,6 @@
     border: 1px solid var(--accent-border);
     color: var(--text-primary);
     font-size: 13px;
-    outline: none;
   }
 
   .sb-footer {

@@ -184,6 +184,8 @@ pub struct Chat {
     #[serde(default)]
     pub handoff_from_chat_id: Option<String>,
     pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
     pub last_message_preview: String,
     pub last_message_at: String,
     pub created_at: String,
@@ -216,6 +218,7 @@ pub struct UpdateChatReq {
     /// Pass `Some("")` to clear `worktree_path` to `None`.
     pub worktree_path: Option<String>,
     pub pinned: Option<bool>,
+    pub archived: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

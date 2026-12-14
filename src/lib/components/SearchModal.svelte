@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Search, MessageSquare, X } from 'lucide-svelte';
   import { api } from '../api';
+  import { focusTrap } from '../focusTrap';
   import { store } from '../stores/app.svelte';
   import type { SearchResults } from '../types';
 
@@ -21,13 +22,16 @@
 
   const hits = $derived.by((): FlatHit[] => {
     if (!query.trim()) {
-      return store.chats.slice(0, 12).map((c) => ({
-        key: `c-${c.id}`,
-        chatId: c.id,
-        title: c.title,
-        subtitle: c.last_message_preview || 'Open chat',
-        kind: 'chat'
-      }));
+      return store.chats
+        .filter((c) => !c.archived)
+        .slice(0, 12)
+        .map((c) => ({
+          key: `c-${c.id}`,
+          chatId: c.id,
+          title: c.title,
+          subtitle: c.last_message_preview || 'Open chat',
+          kind: 'chat'
+        }));
     }
     const out: FlatHit[] = [];
     for (const c of results.chats) {
@@ -106,6 +110,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="search-backdrop" onclick={close}>
   <div
+    use:focusTrap
     class="search-card"
     role="dialog"
     aria-modal="true"

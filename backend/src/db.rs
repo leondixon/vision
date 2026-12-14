@@ -150,6 +150,7 @@ impl Database {
                 worktree_path TEXT,
                 handoff_from_chat_id TEXT,
                 pinned INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
                 last_message_preview TEXT NOT NULL DEFAULT '',
                 last_message_at TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
@@ -211,6 +212,7 @@ impl Database {
         Self::ensure_column(&conn, "chats", "branch", "TEXT")?;
         Self::ensure_column(&conn, "chats", "worktree_path", "TEXT")?;
         Self::ensure_column(&conn, "chats", "handoff_from_chat_id", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "archived", "INTEGER NOT NULL DEFAULT 0")?;
         Self::ensure_column(
             &conn,
             "chat_messages",
@@ -270,7 +272,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, last_message_preview, last_message_at, created_at, updated_at
+                "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, archived, last_message_preview, last_message_at, created_at, updated_at
                  FROM chats
                  ORDER BY pinned DESC, COALESCE(NULLIF(last_message_at, ''), updated_at) DESC",
             )
@@ -287,10 +289,11 @@ impl Database {
                     worktree_path: r.get(6)?,
                     handoff_from_chat_id: r.get(7)?,
                     pinned: r.get::<_, i64>(8)? != 0,
-                    last_message_preview: r.get(9)?,
-                    last_message_at: r.get(10)?,
-                    created_at: r.get(11)?,
-                    updated_at: r.get(12)?,
+                    archived: r.get::<_, i64>(9).unwrap_or(0) != 0,
+                    last_message_preview: r.get(10)?,
+                    last_message_at: r.get(11)?,
+                    created_at: r.get(12)?,
+                    updated_at: r.get(13)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -304,7 +307,7 @@ impl Database {
     pub fn get_chat(&self, id: &str) -> Result<Option<Chat>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, last_message_preview, last_message_at, created_at, updated_at
+            "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, archived, last_message_preview, last_message_at, created_at, updated_at
              FROM chats WHERE id = ?1",
             params![id],
             |r| {
@@ -318,10 +321,11 @@ impl Database {
                     worktree_path: r.get(6)?,
                     handoff_from_chat_id: r.get(7)?,
                     pinned: r.get::<_, i64>(8)? != 0,
-                    last_message_preview: r.get(9)?,
-                    last_message_at: r.get(10)?,
-                    created_at: r.get(11)?,
-                    updated_at: r.get(12)?,
+                    archived: r.get::<_, i64>(9).unwrap_or(0) != 0,
+                    last_message_preview: r.get(10)?,
+                    last_message_at: r.get(11)?,
+                    created_at: r.get(12)?,
+                    updated_at: r.get(13)?,
                 })
             },
         )
@@ -380,8 +384,8 @@ impl Database {
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO chats (id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, last_message_preview, last_message_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, '', '', ?9, ?9)",
+            "INSERT INTO chats (id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, archived, last_message_preview, last_message_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 0, '', '', ?9, ?9)",
             params![id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, now],
         )
         .map_err(|e| e.to_string())?;
@@ -396,6 +400,7 @@ impl Database {
             worktree_path,
             handoff_from_chat_id,
             pinned: false,
+            archived: false,
             last_message_preview: String::new(),
             last_message_at: String::new(),
             created_at: now.clone(),
@@ -461,11 +466,17 @@ impl Database {
         if let Some(pinned) = req.pinned {
             chat.pinned = pinned;
         }
+        if let Some(archived) = req.archived {
+            chat.archived = archived;
+            if archived {
+                chat.pinned = false;
+            }
+        }
         chat.updated_at = Utc::now().to_rfc3339();
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE chats SET title = ?1, model = ?2, agent_id = ?3, project_id = ?4, branch = ?5, worktree_path = ?6, pinned = ?7, updated_at = ?8 WHERE id = ?9",
+            "UPDATE chats SET title = ?1, model = ?2, agent_id = ?3, project_id = ?4, branch = ?5, worktree_path = ?6, pinned = ?7, archived = ?8, updated_at = ?9 WHERE id = ?10",
             params![
                 chat.title,
                 chat.model,
@@ -474,6 +485,7 @@ impl Database {
                 chat.branch,
                 chat.worktree_path,
                 if chat.pinned { 1 } else { 0 },
+                if chat.archived { 1 } else { 0 },
                 chat.updated_at,
                 chat.id
             ],

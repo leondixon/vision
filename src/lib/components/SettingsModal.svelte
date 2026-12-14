@@ -15,6 +15,7 @@
     EyeOff
   } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
+  import { focusTrap } from '../focusTrap';
   import { getPermissionModesForAgent } from '../permissions';
   import type { AgentStatusView } from '../types';
 
@@ -216,6 +217,7 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="modal-backdrop" onclick={close}>
   <div
+    use:focusTrap
     class="modal-card"
     role="dialog"
     aria-modal="true"
@@ -400,7 +402,6 @@
               <label for="new-agent-transport">Transport</label>
               <select id="new-agent-transport" bind:value={agentTransport}>
                 <option value="acp">ACP (JSON-RPC stdio)</option>
-                <option value="claude_cli">Claude CLI</option>
               </select>
 
               <label for="new-agent-command">Command</label>

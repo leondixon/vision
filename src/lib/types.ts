@@ -48,6 +48,7 @@ export interface Chat {
   worktree_path: string | null;
   handoff_from_chat_id: string | null;
   pinned: boolean;
+  archived?: boolean;
   last_message_preview: string;
   last_message_at: string;
   created_at: string;

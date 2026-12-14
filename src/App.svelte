@@ -17,6 +17,7 @@
   const isMacElectron =
     typeof window !== 'undefined' &&
     Boolean(window.clankers?.isElectron && window.clankers?.platform === 'darwin');
+  const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
 
   onMount(() => {
     void store.init();
@@ -68,6 +69,9 @@
       } else if (k === ',') {
         e.preventDefault();
         store.settingsOpen = !store.settingsOpen;
+      } else if (e.key === '\\' || k === '.') {
+        e.preventDefault();
+        store.toggleContextDrawer();
       }
     } else if (e.key === 'Escape') {
       if (e.defaultPrevented) return;
@@ -92,6 +96,62 @@
     aria-label="Application title bar"
   >
     <span class="app-titlebar-brand">Clankers</span>
+
+    <div class="titlebar-actions">
+      {#if diffFileCount > 0}
+        <button
+          type="button"
+          class="titlebar-diff-pill"
+          class:active={store.contextDrawerOpen && store.contextDrawerTab === 'diff'}
+          aria-label={`Open Git Diff (${diffFileCount} changed ${diffFileCount === 1 ? 'file' : 'files'})`}
+          title={`View ${diffFileCount} changed ${diffFileCount === 1 ? 'file' : 'files'}`}
+          onclick={() => {
+            store.contextDrawerTab = 'diff';
+            store.contextDrawerOpen = true;
+          }}
+        >
+          <span>{diffFileCount} {diffFileCount === 1 ? 'file' : 'files'}</span>
+        </button>
+      {/if}
+
+      <button
+        type="button"
+        class="titlebar-panel-toggle"
+        class:active={store.contextDrawerOpen}
+        aria-pressed={store.contextDrawerOpen}
+        aria-label={diffFileCount > 0
+          ? `Toggle right panel (${diffFileCount} changed files)`
+          : 'Toggle right panel'}
+        title="Toggle right panel (Cmd+\)"
+        onclick={() => store.toggleContextDrawer()}
+      >
+        <svg
+          width="18"
+          height="18"
+          viewBox="0 0 20 20"
+          fill="none"
+          aria-hidden="true"
+        >
+          <rect
+            x="2.25"
+            y="3.5"
+            width="15.5"
+            height="13"
+            rx="2.75"
+            stroke="currentColor"
+            stroke-width="1.5"
+          />
+          <rect
+            x="12.5"
+            y="6"
+            width="2.5"
+            height="8"
+            rx="1"
+            fill="currentColor"
+          />
+        </svg>
+      </button>
+    </div>
   </header>
 
   <main class="shell" bind:this={shellEl}>
@@ -187,7 +247,8 @@
     flex-shrink: 0;
     display: flex;
     align-items: center;
-    padding: 0 16px;
+    justify-content: space-between;
+    padding: 0 12px 0 16px;
     background: var(--bg-sidebar);
     user-select: none;
     -webkit-app-region: drag;
@@ -202,6 +263,65 @@
     font-weight: 700;
     color: var(--text-strong);
     letter-spacing: -0.02em;
+  }
+
+  .titlebar-actions {
+    -webkit-app-region: no-drag;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .titlebar-diff-pill {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .titlebar-diff-pill:hover,
+  .titlebar-diff-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
+  }
+
+  .titlebar-panel-toggle {
+    -webkit-app-region: no-drag;
+    width: 30px;
+    height: 30px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .titlebar-panel-toggle:hover {
+    background: var(--sidebar-row-hover);
+    color: var(--text-strong);
+  }
+
+  .titlebar-panel-toggle.active {
+    background: var(--bg-selected);
+    color: var(--text-strong);
+  }
+
+  .titlebar-panel-toggle:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
   }
 
   .shell {

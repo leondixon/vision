@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     X,
+    ChevronLeft,
     RefreshCw,
     Search,
     Paperclip,
@@ -11,7 +12,8 @@
     ExternalLink,
     KeyRound,
     Settings,
-    AlertCircle
+    AlertCircle,
+    ArrowRightLeft
   } from 'lucide-svelte';
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
@@ -22,8 +24,8 @@
     SlackMessage
   } from '../types';
 
-  type DrawerTab = 'linear' | 'slack' | 'diff';
-  const TABS: { id: DrawerTab; label: string }[] = [
+  type PanelTab = 'linear' | 'slack' | 'diff';
+  const TABS: { id: PanelTab; label: string }[] = [
     { id: 'linear', label: 'Linear' },
     { id: 'slack', label: 'Slack' },
     { id: 'diff', label: 'Git Diff' }
@@ -57,6 +59,7 @@
   let savingSlackToken = $state(false);
 
   const activeTab = $derived(store.contextDrawerTab);
+  const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
 
   const linearNeedsSetup = $derived(
     Boolean(
@@ -86,8 +89,13 @@
     }
   });
 
-  function selectTab(tab: DrawerTab) {
+  function selectTab(tab: 'home' | PanelTab) {
     store.contextDrawerTab = tab;
+  }
+
+  function openHandoff() {
+    if (!store.activeChat) return;
+    store.handoffModalOpen = true;
   }
 
   function handleTabKeydown(e: KeyboardEvent, idx: number) {
@@ -338,57 +346,147 @@
 <aside
   class="context-drawer"
   style:width={`${store.contextDrawerWidth}px`}
-  aria-label="Context and Diff panel"
+  aria-label="Workspace sidebar"
 >
-  <header class="drawer-hdr">
-    <div
-      bind:this={tablistEl}
-      class="drawer-tabs"
-      role="tablist"
-      aria-label="Context sources"
-    >
-      {#each TABS as tab, idx (tab.id)}
-        {@const selected = activeTab === tab.id}
-        <button
-          type="button"
-          role="tab"
-          id={`ctx-tab-${tab.id}`}
-          aria-selected={selected}
-          aria-controls={`ctx-panel-${tab.id}`}
-          tabindex={selected ? 0 : -1}
-          class="drawer-tab"
-          class:active={selected}
-          onclick={() => selectTab(tab.id)}
-          onkeydown={(e) => handleTabKeydown(e, idx)}
-        >
-          {#if tab.id === 'linear'}
-            <Ticket size={12} />
-          {:else if tab.id === 'slack'}
-            <Hash size={12} />
-          {:else}
-            <GitBranch size={12} />
-          {/if}
-          <span>{tab.label}</span>
-          {#if tab.id === 'diff' && store.activeGitDiff?.files?.length}
-            <span class="tab-badge">{store.activeGitDiff.files.length}</span>
-          {/if}
-        </button>
-      {/each}
-    </div>
+  {#if activeTab === 'home'}
+    <header class="drawer-hdr home-hdr">
+      <span class="drawer-home-title">Workspace</span>
+      <button
+        type="button"
+        class="drawer-close"
+        onclick={() => (store.contextDrawerOpen = false)}
+        aria-label="Close workspace panel"
+        title="Close panel (Cmd+\)"
+      >
+        <X size={15} />
+      </button>
+    </header>
+  {:else}
+    <header class="drawer-hdr">
+      <button
+        type="button"
+        class="drawer-back"
+        onclick={() => selectTab('home')}
+        aria-label="Back to sidebar menu"
+        title="Back"
+      >
+        <ChevronLeft size={15} />
+      </button>
 
-    <button
-      type="button"
-      class="drawer-close"
-      onclick={() => (store.contextDrawerOpen = false)}
-      aria-label="Close context panel"
-      title="Close panel"
-    >
-      <X size={15} />
-    </button>
-  </header>
+      <div
+        bind:this={tablistEl}
+        class="drawer-tabs"
+        role="tablist"
+        aria-label="Context sources"
+      >
+        {#each TABS as tab, idx (tab.id)}
+          {@const selected = activeTab === tab.id}
+          <button
+            type="button"
+            role="tab"
+            id={`ctx-tab-${tab.id}`}
+            aria-selected={selected}
+            aria-controls={`ctx-panel-${tab.id}`}
+            tabindex={selected ? 0 : -1}
+            class="drawer-tab"
+            class:active={selected}
+            onclick={() => selectTab(tab.id)}
+            onkeydown={(e) => handleTabKeydown(e, idx)}
+          >
+            {#if tab.id === 'linear'}
+              <Ticket size={12} />
+            {:else if tab.id === 'slack'}
+              <Hash size={12} />
+            {:else}
+              <GitBranch size={12} />
+            {/if}
+            <span>{tab.label}</span>
+            {#if tab.id === 'diff' && diffFileCount > 0}
+              <span class="tab-badge">{diffFileCount}</span>
+            {/if}
+          </button>
+        {/each}
+      </div>
 
-  <div class="drawer-body">
-    {#if activeTab === 'linear'}
+      <button
+        type="button"
+        class="drawer-close"
+        onclick={() => (store.contextDrawerOpen = false)}
+        aria-label="Close sidebar"
+        title="Close sidebar"
+      >
+        <X size={15} />
+      </button>
+    </header>
+  {/if}
+
+  <div class="drawer-body" class:home-body={activeTab === 'home'}>
+    {#if activeTab === 'home'}
+      <div class="launcher-shell">
+        <div class="launcher-inner">
+          <h2 class="launcher-heading">Open something</h2>
+
+          <div class="launcher-grid" role="group" aria-label="Available panels and tools">
+            <button
+              type="button"
+              class="launcher-item"
+              onclick={() => selectTab('linear')}
+            >
+              <span class="launcher-icon tone-blue" aria-hidden="true">
+                <Ticket size={16} />
+              </span>
+              <span class="launcher-label">Linear</span>
+            </button>
+
+            <button
+              type="button"
+              class="launcher-item"
+              onclick={() => selectTab('slack')}
+            >
+              <span class="launcher-icon tone-purple" aria-hidden="true">
+                <Hash size={16} />
+              </span>
+              <span class="launcher-label">Slack</span>
+            </button>
+
+            <button
+              type="button"
+              class="launcher-item"
+              onclick={openHandoff}
+              disabled={!store.activeChat}
+              title={store.activeChat
+                ? 'Hand off current thread to another agent'
+                : 'Open a chat to hand off'}
+            >
+              <span class="launcher-icon tone-orange" aria-hidden="true">
+                <ArrowRightLeft size={16} />
+              </span>
+              <span class="launcher-label">Hand off</span>
+            </button>
+
+            <button
+              type="button"
+              class="launcher-item"
+              onclick={() => selectTab('diff')}
+            >
+              <span class="launcher-icon tone-green" aria-hidden="true">
+                <GitBranch size={16} />
+              </span>
+              <span class="launcher-label">
+                Git Diff
+                {#if diffFileCount > 0}
+                  <span class="launcher-count">{diffFileCount}</span>
+                {/if}
+              </span>
+            </button>
+          </div>
+
+          <p class="launcher-caption">
+            Open a Linear issue, Slack thread, or git diff to see it here.
+          </p>
+        </div>
+      </div>
+    {:else if activeTab === 'linear'}
       <div
         id="ctx-panel-linear"
         role="tabpanel"
@@ -826,7 +924,7 @@
   }
 
   .drawer-hdr {
-    height: 48px;
+    height: 44px;
     padding: 0 10px;
     border-bottom: 1px solid var(--border-subtle);
     display: flex;
@@ -836,10 +934,22 @@
     flex-shrink: 0;
   }
 
+  .drawer-hdr.home-hdr {
+    padding: 0 10px 0 14px;
+  }
+
+  .drawer-home-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    letter-spacing: -0.01em;
+  }
+
   .drawer-tabs {
     display: flex;
     align-items: center;
     gap: 3px;
+    flex: 1;
     min-width: 0;
     overflow-x: auto;
     scrollbar-width: none;
@@ -879,6 +989,7 @@
     color: #fff;
   }
 
+  .drawer-back,
   .drawer-close,
   .icon-action {
     width: 26px;
@@ -894,6 +1005,7 @@
     flex-shrink: 0;
   }
 
+  .drawer-back:hover,
   .drawer-close:hover,
   .icon-action:hover:not(:disabled) {
     background: var(--bg-surface-hover);
@@ -904,6 +1016,143 @@
     flex: 1;
     overflow-y: auto;
     padding: 12px;
+  }
+
+  .drawer-body.home-body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 28px 24px;
+  }
+
+  .launcher-shell {
+    width: 100%;
+    max-width: 300px;
+  }
+
+  .launcher-inner {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .launcher-heading {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 450;
+    color: var(--text-secondary);
+    letter-spacing: -0.01em;
+  }
+
+  .launcher-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px 20px;
+  }
+
+  .launcher-item {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 6px 8px;
+    margin: -6px -8px;
+    border-radius: 10px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 120ms ease, opacity 120ms ease;
+  }
+
+  .launcher-item:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+  }
+
+  .launcher-item:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+  }
+
+  .launcher-item:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .launcher-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .launcher-icon.tone-blue {
+    background: rgba(59, 130, 246, 0.16);
+    color: #60a5fa;
+  }
+
+  .launcher-icon.tone-purple {
+    background: rgba(168, 85, 247, 0.16);
+    color: #c084fc;
+  }
+
+  .launcher-icon.tone-orange {
+    background: rgba(249, 115, 22, 0.16);
+    color: #fb923c;
+  }
+
+  .launcher-icon.tone-green {
+    background: rgba(34, 197, 94, 0.16);
+    color: #4ade80;
+  }
+
+  :global(:root[data-theme='light']) .launcher-icon.tone-blue {
+    background: rgba(37, 99, 235, 0.12);
+    color: #2563eb;
+  }
+
+  :global(:root[data-theme='light']) .launcher-icon.tone-purple {
+    background: rgba(147, 51, 234, 0.12);
+    color: #9333ea;
+  }
+
+  :global(:root[data-theme='light']) .launcher-icon.tone-orange {
+    background: rgba(234, 88, 12, 0.12);
+    color: #ea580c;
+  }
+
+  :global(:root[data-theme='light']) .launcher-icon.tone-green {
+    background: rgba(22, 163, 74, 0.12);
+    color: #16a34a;
+  }
+
+  .launcher-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 14px;
+    font-weight: 450;
+    color: var(--text-primary);
+    white-space: nowrap;
+  }
+
+  .launcher-count {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-surface-active);
+    color: var(--text-secondary);
+  }
+
+  .launcher-caption {
+    margin: 8px 0 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--text-secondary);
   }
 
   .tab-panel {

@@ -8,6 +8,22 @@
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let popoverEl = $state<HTMLDivElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
+  let popoverStyle = $state('');
+
+  const POPOVER_WIDTH = 300;
+  const EDGE_PAD = 10;
+
+  function updatePopoverPosition() {
+    if (!triggerEl || typeof window === 'undefined') return;
+    const rect = triggerEl.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const width = Math.min(POPOVER_WIDTH, Math.max(220, vw - EDGE_PAD * 2));
+    const left = Math.max(EDGE_PAD, Math.min(vw - width - EDGE_PAD, rect.left));
+    const bottom = Math.round(vh - rect.top + 8);
+    const maxHeight = Math.max(180, Math.floor(rect.top - 8 - EDGE_PAD));
+    popoverStyle = `left: ${Math.round(left)}px; width: ${Math.round(width)}px; bottom: ${bottom}px; max-height: ${maxHeight}px`;
+  }
 
   const activeChat = $derived(store.activeChat);
   const activeProject = $derived(store.activeProject);
@@ -99,6 +115,7 @@
     e.stopPropagation();
     open = !open;
     if (open) {
+      updatePopoverPosition();
       window.dispatchEvent(
         new CustomEvent('clankers:close-popovers', { detail: 'branch-picker' })
       );
@@ -107,6 +124,7 @@
         void store.refreshProjectBranches(activeProject.id);
       }
       requestAnimationFrame(() => {
+        updatePopoverPosition();
         if (showSearch && searchInputEl) {
           searchInputEl.focus();
         } else {
@@ -119,6 +137,18 @@
       });
     }
   }
+
+  $effect(() => {
+    if (!open || !triggerEl) return;
+    updatePopoverPosition();
+    const onViewportChange = () => updatePopoverPosition();
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('scroll', onViewportChange, true);
+    return () => {
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('scroll', onViewportChange, true);
+    };
+  });
 
   function handleWindowClick() {
     if (open) closeMenu(false);
@@ -221,6 +251,7 @@
         <div
           bind:this={popoverEl}
           class="bpm-popover"
+          style={popoverStyle}
           role="menu"
           aria-label={`Branches for ${activeProject.name}`}
           tabindex="-1"
@@ -301,6 +332,7 @@
         <div
           bind:this={popoverEl}
           class="bpm-popover bpm-info-popover"
+          style={popoverStyle}
           role="dialog"
           aria-label="Active chat branch details"
           tabindex="-1"
@@ -415,10 +447,8 @@
   }
 
   .bpm-popover {
-    position: absolute;
-    bottom: calc(100% + 8px);
-    left: 0;
-    min-width: 284px;
+    position: fixed;
+    min-width: 220px;
     max-width: 380px;
     padding: 6px;
     border-radius: 14px;
@@ -427,6 +457,7 @@
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
     z-index: 250;
     outline: none;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 2px;

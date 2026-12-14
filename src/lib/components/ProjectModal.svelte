@@ -1,7 +1,10 @@
 <script lang="ts">
   import { FolderOpen, X, Trash2 } from 'lucide-svelte';
   import { BOT_SWATCHES } from '../colors';
+  import { focusTrap } from '../focusTrap';
   import { store } from '../stores/app.svelte';
+
+  let swatchesEl = $state<HTMLDivElement | null>(null);
 
   const editing = $derived(store.editingProject);
 
@@ -75,12 +78,32 @@
       deleting = false;
     }
   }
+
+  function handleSwatchKeydown(e: KeyboardEvent, idx: number) {
+    let nextIdx = idx;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      nextIdx = (idx + 1) % BOT_SWATCHES.length;
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      nextIdx = (idx - 1 + BOT_SWATCHES.length) % BOT_SWATCHES.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = BOT_SWATCHES.length - 1;
+    } else {
+      return;
+    }
+    e.preventDefault();
+    color = BOT_SWATCHES[nextIdx].hex;
+    const radios = swatchesEl?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+    radios?.[nextIdx]?.focus();
+  }
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="modal-backdrop" onclick={closeModal}>
   <div
+    use:focusTrap
     class="modal-card"
     role="dialog"
     aria-modal="true"
@@ -131,17 +154,20 @@
 
       <div class="field">
         <span>Color</span>
-        <div class="swatches" role="radiogroup" aria-label="Repo color">
-          {#each BOT_SWATCHES as sw}
+        <div bind:this={swatchesEl} class="swatches" role="radiogroup" aria-label="Repo color">
+          {#each BOT_SWATCHES as sw, idx}
+            {@const checked = color === sw.hex}
             <button
               type="button"
               class="swatch"
-              class:selected={color === sw.hex}
+              class:selected={checked}
               style:background={sw.hex}
               role="radio"
-              aria-checked={color === sw.hex}
+              aria-checked={checked}
               aria-label={sw.id}
+              tabindex={checked ? 0 : -1}
               onclick={() => (color = sw.hex)}
+              onkeydown={(e) => handleSwatchKeydown(e, idx)}
             ></button>
           {/each}
         </div>

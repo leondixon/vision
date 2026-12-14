@@ -1,7 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { X, ArrowRightLeft, GitBranch, Loader2 } from 'lucide-svelte';
+  import GitDiffView from './GitDiffView.svelte';
   import { api } from '../api';
+  import { focusTrap } from '../focusTrap';
   import { store } from '../stores/app.svelte';
   import type { GitDiffResponse } from '../types';
 
@@ -84,22 +86,13 @@
       submitting = false;
     }
   }
-
-  function diffLineClass(line: string): string {
-    if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git')) {
-      return 'diff-hdr';
-    }
-    if (line.startsWith('@@')) return 'diff-hunk';
-    if (line.startsWith('+')) return 'diff-add';
-    if (line.startsWith('-')) return 'diff-del';
-    return '';
-  }
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="modal-backdrop" onclick={close}>
   <div
+    use:focusTrap
     class="modal-card"
     role="dialog"
     aria-modal="true"
@@ -143,9 +136,8 @@
                 </option>
               {/each}
               {#if enabledAgents.length === 0}
-                <option value="agy">Antigravity CLI (agy)</option>
-                <option value="claude">Claude Code (claude)</option>
-                <option value="mock">Mock ACP Agent (mock)</option>
+                <option value="agy">Antigravity ACP (agy)</option>
+                <option value="claude">Claude Code (ACP) (claude)</option>
               {/if}
             </select>
           </div>
@@ -209,20 +201,14 @@
             </summary>
 
             {#if gitDiff.available && gitDiff.files.length > 0}
-              <ul class="diff-files">
-                {#each gitDiff.files as f (f.path)}
-                  <li>
-                    <span class="file-status">{f.status}</span>
-                    <span class="file-path selectable">{f.path}</span>
-                    <span class="file-stat add">+{f.additions}</span>
-                    <span class="file-stat del">-{f.deletions}</span>
-                  </li>
-                {/each}
-              </ul>
-              {#if gitDiff.raw_diff}
-                <pre class="diff-code selectable">{#each gitDiff.raw_diff.split('\n') as line}<span class={diffLineClass(line)}>{line}</span>
-{/each}</pre>
-              {/if}
+              <div class="diff-view-wrap">
+                <GitDiffView
+                  rawDiff={gitDiff.raw_diff}
+                  files={gitDiff.files}
+                  compact
+                  maxHeight="220px"
+                />
+              </div>
             {:else}
               <p class="diff-empty">{gitDiff.error || 'Working tree clean or not a git repository.'}</p>
             {/if}
@@ -428,75 +414,8 @@
     color: var(--text-muted);
   }
 
-  .diff-files {
-    list-style: none;
-    margin: 8px 0 6px;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-size: 11.5px;
-    font-family: var(--font-mono);
-  }
-
-  .diff-files li {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .file-status {
-    width: 18px;
-    text-align: center;
-    border-radius: 4px;
-    background: var(--bg-surface-hover);
-    color: var(--text-secondary);
-    font-size: 10.5px;
-  }
-
-  .file-path {
-    flex: 1;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .file-stat.add {
-    color: #22c55e;
-  }
-
-  .file-stat.del {
-    color: var(--danger);
-  }
-
-  .diff-code {
-    margin: 6px 0 0;
-    padding: 8px;
-    border-radius: 8px;
-    background: var(--bg-chat);
-    border: 1px solid var(--border-subtle);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    line-height: 1.45;
-    max-height: 180px;
-    overflow: auto;
-  }
-
-  .diff-code .diff-add {
-    color: #4ade80;
-  }
-
-  .diff-code .diff-del {
-    color: #f87171;
-  }
-
-  .diff-code .diff-hunk {
-    color: #818cf8;
-  }
-
-  .diff-code .diff-hdr {
-    color: var(--text-strong);
-    font-weight: 600;
+  .diff-view-wrap {
+    margin-top: 8px;
   }
 
   .diff-empty {

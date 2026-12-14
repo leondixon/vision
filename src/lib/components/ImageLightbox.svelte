@@ -1,6 +1,7 @@
 <script lang="ts">
   import { X, ZoomIn, ZoomOut, Download, ChevronLeft, ChevronRight, RotateCcw } from 'lucide-svelte';
   import { resolveAttachmentUrl } from '../api';
+  import { focusTrap } from '../focusTrap';
   import { store } from '../stores/app.svelte';
   import type { Attachment } from '../types';
 
@@ -94,6 +95,7 @@
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
+    use:focusTrap
     class="lb-backdrop"
     role="dialog"
     aria-modal="true"
