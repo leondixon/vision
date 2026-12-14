@@ -13,6 +13,7 @@
   import ContextDrawer from './ContextDrawer.svelte';
   import MessageItem from './MessageItem.svelte';
   import PermissionCard from './PermissionCard.svelte';
+  import QuestionOptionsCard from './QuestionOptionsCard.svelte';
   import ResizeHandle from './ResizeHandle.svelte';
   import StreamingStatusRow from './StreamingStatusRow.svelte';
   import TaskPlanCard from './TaskPlanCard.svelte';
@@ -30,6 +31,7 @@
   } from '../panelResize';
   import { store } from '../stores/app.svelte';
   import { deriveChatSessionStatus } from '../chatStatus';
+  import { extractQuestionOptions } from '../questionOptions';
   import type { BrowserScreenshot } from '../types';
 
   let workspaceEl = $state<HTMLElement | null>(null);
@@ -37,6 +39,7 @@
   let composerRef = $state<ReturnType<typeof ChatComposer> | undefined>();
   let dragOver = $state(false);
   let isNearBottom = $state(true);
+  let dismissedOptionMsgIds = $state<Record<string, boolean>>({});
 
   const chat = $derived(store.activeChat);
   const activeProject = $derived(store.activeProject);
@@ -63,6 +66,25 @@
     }
     return [];
   });
+
+  const activeQuestionOptions = $derived.by(() => {
+    if (isStreaming || hasPendingInput) return null;
+    const lastMsg = store.messages[store.messages.length - 1];
+    if (!lastMsg || lastMsg.role !== 'assistant' || !lastMsg.content) return null;
+    if (dismissedOptionMsgIds[lastMsg.id]) return null;
+    const questions = extractQuestionOptions(stripAcpActivityMarkers(lastMsg.content));
+    if (questions.length === 0) return null;
+    return { messageId: lastMsg.id, questions };
+  });
+
+  function dismissQuestionOptions(messageId: string) {
+    dismissedOptionMsgIds = { ...dismissedOptionMsgIds, [messageId]: true };
+  }
+
+  async function submitQuestionOptions(messageId: string, replyText: string) {
+    dismissQuestionOptions(messageId);
+    await store.sendMessage(replyText);
+  }
 
   const trayApprovals = $derived(
     chat ? store.otherPendingApprovals : store.pendingApprovals.filter((a) => a.status === 'pending')
@@ -323,6 +345,15 @@
             </button>
           {/if}
           <div class="composer-dock-inner">
+            {#if activeQuestionOptions}
+              <QuestionOptionsCard
+                questions={activeQuestionOptions.questions}
+                onSubmit={(replyText) =>
+                  submitQuestionOptions(activeQuestionOptions.messageId, replyText)
+                }
+                onDismiss={() => dismissQuestionOptions(activeQuestionOptions.messageId)}
+              />
+            {/if}
             <ChatComposer bind:this={composerRef} placeholder="Reply..." />
           </div>
         </div>

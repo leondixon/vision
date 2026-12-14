@@ -1,0 +1,623 @@
+<script lang="ts">
+  import {
+    CircleHelp,
+    ArrowLeft,
+    ArrowRight,
+    ChevronDown,
+    ChevronUp,
+    X,
+    CornerDownLeft
+  } from 'lucide-svelte';
+  import {
+    formatQuestionAnswers,
+    type ExtractedQuestion,
+    type QuestionAnswer
+  } from '../questionOptions';
+
+  interface Props {
+    questions: ExtractedQuestion[];
+    disabled?: boolean;
+    onSubmit: (replyText: string) => Promise<void> | void;
+    onDismiss: () => void;
+  }
+
+  let { questions, disabled = false, onSubmit, onDismiss }: Props = $props();
+
+  let currentIndex = $state(0);
+  let collapsed = $state(false);
+  let submitting = $state(false);
+  let answers = $state<Record<string, QuestionAnswer>>({});
+  let otherDrafts = $state<Record<string, string>>({});
+  let otherInputEl = $state<HTMLInputElement | null>(null);
+
+  // Reset state if the questions list changes (new assistant message)
+  let prevQuestionsKey = $state('');
+  $effect(() => {
+    const key = questions.map((q) => `${q.id}:${q.question}:${q.options.length}`).join('|');
+    if (key !== prevQuestionsKey) {
+      prevQuestionsKey = key;
+      currentIndex = 0;
+      collapsed = false;
+      submitting = false;
+      answers = {};
+      otherDrafts = {};
+    }
+  });
+
+  const currentQuestion = $derived(questions[currentIndex] ?? questions[0]);
+  const totalQuestions = $derived(questions.length);
+  const isLastQuestion = $derived(currentIndex >= totalQuestions - 1);
+  const currentAnswer = $derived(currentQuestion ? answers[currentQuestion.id] : undefined);
+  const currentOtherText = $derived(currentQuestion ? (otherDrafts[currentQuestion.id] ?? '') : '');
+  const isOtherSelected = $derived(currentAnswer?.kind === 'other');
+
+  const hasCurrentAnswer = $derived.by(() => {
+    if (!currentAnswer) return false;
+    return currentAnswer.text.trim().length > 0;
+  });
+
+  const hasAnyAnswer = $derived.by(() =>
+    questions.some((q) => (answers[q.id]?.text.trim().length ?? 0) > 0)
+  );
+
+  const canContinue = $derived(
+    !disabled && !submitting && (isLastQuestion ? hasAnyAnswer || hasCurrentAnswer : hasCurrentAnswer)
+  );
+
+  function selectPreset(optionIndex: number) {
+    if (!currentQuestion || disabled || submitting) return;
+    const opt = currentQuestion.options[optionIndex];
+    if (!opt) return;
+    answers = {
+      ...answers,
+      [currentQuestion.id]: {
+        kind: 'preset',
+        optionIndex,
+        text: opt.label
+      }
+    };
+  }
+
+  function selectOther() {
+    if (!currentQuestion || disabled || submitting) return;
+    const draft = otherDrafts[currentQuestion.id] ?? '';
+    answers = {
+      ...answers,
+      [currentQuestion.id]: {
+        kind: 'other',
+        text: draft
+      }
+    };
+    requestAnimationFrame(() => otherInputEl?.focus());
+  }
+
+  function handleOtherInput(e: Event) {
+    if (!currentQuestion) return;
+    const val = (e.currentTarget as HTMLInputElement).value;
+    otherDrafts = { ...otherDrafts, [currentQuestion.id]: val };
+    answers = {
+      ...answers,
+      [currentQuestion.id]: {
+        kind: 'other',
+        text: val
+      }
+    };
+  }
+
+  function goPrev() {
+    if (currentIndex > 0) currentIndex -= 1;
+  }
+
+  function goNext() {
+    if (currentIndex < totalQuestions - 1) currentIndex += 1;
+  }
+
+  async function handleContinue() {
+    if (!currentQuestion || disabled || submitting) return;
+    if (!isLastQuestion) {
+      currentIndex += 1;
+      return;
+    }
+    const formatted = formatQuestionAnswers(questions, answers);
+    if (!formatted) return;
+    submitting = true;
+    try {
+      await onSubmit(formatted);
+    } finally {
+      submitting = false;
+    }
+  }
+
+  async function handleSkip() {
+    if (!currentQuestion || disabled || submitting) return;
+    // Clear answer for the skipped question
+    const nextAnswers = { ...answers };
+    delete nextAnswers[currentQuestion.id];
+    answers = nextAnswers;
+
+    if (!isLastQuestion) {
+      currentIndex += 1;
+      return;
+    }
+
+    const formatted = formatQuestionAnswers(questions, nextAnswers);
+    if (formatted) {
+      submitting = true;
+      try {
+        await onSubmit(formatted);
+      } finally {
+        submitting = false;
+      }
+    } else {
+      onDismiss();
+    }
+  }
+
+  function handleCardKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onDismiss();
+      return;
+    }
+    if (!currentQuestion || collapsed) return;
+    const target = e.target as HTMLElement | null;
+    const isTypingInInput = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
+
+    if (e.key === 'Enter' && !e.shiftKey) {
+      if (isTypingInInput) {
+        if (currentOtherText.trim()) {
+          e.preventDefault();
+          void handleContinue();
+        }
+        return;
+      }
+      if (canContinue) {
+        e.preventDefault();
+        void handleContinue();
+      }
+      return;
+    }
+
+    if (isTypingInInput) return;
+
+    const totalRows = currentQuestion.options.length + 1; // +1 for Other
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const currentRow =
+        currentAnswer?.kind === 'other'
+          ? currentQuestion.options.length
+          : currentAnswer?.kind === 'preset' && currentAnswer.optionIndex !== undefined
+            ? currentAnswer.optionIndex
+            : -1;
+      const delta = e.key === 'ArrowDown' ? 1 : -1;
+      const nextRow =
+        currentRow === -1
+          ? delta > 0
+            ? 0
+            : totalRows - 1
+          : (currentRow + delta + totalRows) % totalRows;
+      if (nextRow === currentQuestion.options.length) {
+        selectOther();
+      } else {
+        selectPreset(nextRow);
+      }
+      return;
+    }
+
+    // Number keys 1..9 select corresponding option
+    if (/^[1-9]$/.test(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const idx = Number.parseInt(e.key, 10) - 1;
+      if (idx < currentQuestion.options.length) {
+        e.preventDefault();
+        selectPreset(idx);
+      } else if (idx === currentQuestion.options.length) {
+        e.preventDefault();
+        selectOther();
+      }
+    }
+  }
+</script>
+
+{#if currentQuestion}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <section
+    class="options-card"
+    aria-label={`Suggested options: ${currentQuestion.question}`}
+    onkeydown={handleCardKeydown}
+  >
+    <div class="options-header">
+      <div class="options-title-wrap">
+        <span class="options-icon-wrap" aria-hidden="true">
+          <CircleHelp size={15} />
+          <span class="options-icon-dot"></span>
+        </span>
+        <h2 class="options-question">{currentQuestion.question}</h2>
+      </div>
+
+      <div class="options-header-controls">
+        {#if totalQuestions > 1}
+          <div class="options-pager" role="group" aria-label="Question navigation">
+            <button
+              type="button"
+              class="hdr-icon-btn"
+              onclick={goPrev}
+              disabled={currentIndex === 0}
+              aria-label="Previous question"
+              title="Previous question"
+            >
+              <ArrowLeft size={13} aria-hidden="true" />
+            </button>
+            <span class="pager-count" aria-live="polite">
+              {currentIndex + 1}/{totalQuestions}
+            </span>
+            <button
+              type="button"
+              class="hdr-icon-btn"
+              onclick={goNext}
+              disabled={currentIndex >= totalQuestions - 1}
+              aria-label="Next question"
+              title="Next question"
+            >
+              <ArrowRight size={13} aria-hidden="true" />
+            </button>
+          </div>
+        {/if}
+
+        <button
+          type="button"
+          class="hdr-icon-btn"
+          onclick={() => (collapsed = !collapsed)}
+          aria-expanded={!collapsed}
+          aria-label={collapsed ? 'Expand options' : 'Collapse options'}
+          title={collapsed ? 'Expand' : 'Collapse'}
+        >
+          {#if collapsed}
+            <ChevronUp size={14} aria-hidden="true" />
+          {:else}
+            <ChevronDown size={14} aria-hidden="true" />
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          class="hdr-icon-btn"
+          onclick={onDismiss}
+          aria-label="Dismiss options"
+          title="Dismiss"
+        >
+          <X size={14} aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+
+    {#if !collapsed}
+      <div
+        class="options-list"
+        role="radiogroup"
+        aria-label={currentQuestion.question}
+      >
+        {#each currentQuestion.options as opt, idx (`${currentQuestion.id}-${idx}`)}
+          {@const selected =
+            currentAnswer?.kind === 'preset' && currentAnswer.optionIndex === idx}
+          <button
+            type="button"
+            class="option-row"
+            class:selected
+            role="radio"
+            aria-checked={selected}
+            disabled={disabled || submitting}
+            onclick={() => selectPreset(idx)}
+            ondblclick={() => {
+              selectPreset(idx);
+              void handleContinue();
+            }}
+          >
+            <span class="option-num" class:selected aria-hidden="true">{idx + 1}</span>
+            <span class="option-label">{opt.label}</span>
+          </button>
+        {/each}
+
+        <div class="option-other-row" class:selected={isOtherSelected}>
+          <button
+            type="button"
+            class="option-num-btn"
+            class:selected={isOtherSelected}
+            onclick={selectOther}
+            aria-label="Select Other option"
+            tabindex="-1"
+          >
+            {currentQuestion.options.length + 1}
+          </button>
+
+          <input
+            bind:this={otherInputEl}
+            type="text"
+            class="other-input"
+            value={currentOtherText}
+            placeholder="Other (write your answer)"
+            aria-label="Other (write your answer)"
+            disabled={disabled || submitting}
+            onfocus={() => {
+              if (!isOtherSelected) selectOther();
+            }}
+            oninput={handleOtherInput}
+          />
+
+          <div class="option-actions">
+            <button
+              type="button"
+              class="skip-btn"
+              disabled={disabled || submitting}
+              onclick={() => void handleSkip()}
+            >
+              Skip
+            </button>
+            <button
+              type="button"
+              class="continue-btn"
+              disabled={!canContinue}
+              onclick={() => void handleContinue()}
+            >
+              <span>{isLastQuestion ? 'Send' : 'Continue'}</span>
+              <CornerDownLeft size={12} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
+  </section>
+{/if}
+
+<style>
+  .options-card {
+    margin-bottom: 8px;
+    padding: 12px 14px 10px;
+    border-radius: 14px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-medium);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .options-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .options-title-wrap {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .options-icon-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    margin-top: 2px;
+    flex-shrink: 0;
+  }
+
+  .options-icon-dot {
+    position: absolute;
+    top: -1px;
+    right: -1px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent-color);
+  }
+
+  .options-question {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    line-height: 1.4;
+    color: var(--text-strong);
+    word-break: break-word;
+  }
+
+  .options-header-controls {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .options-pager {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    margin-right: 4px;
+  }
+
+  .pager-count {
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+    padding: 0 3px;
+  }
+
+  .hdr-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .hdr-icon-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .hdr-icon-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  .options-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .option-row {
+    width: 100%;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 7px 8px;
+    border-radius: 9px;
+    text-align: left;
+    color: var(--text-primary);
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .option-row:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+  }
+
+  .option-row.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
+  .option-row:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .option-num,
+  .option-num-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    background: var(--bg-surface-hover);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+    margin-top: 1px;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+
+  .option-num.selected,
+  .option-num-btn.selected {
+    background: var(--accent-color);
+    border-color: var(--accent-color);
+    color: #ffffff;
+  }
+
+  .option-num-btn {
+    cursor: pointer;
+    margin-top: 0;
+  }
+
+  .option-label {
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--text-primary);
+    word-break: break-word;
+  }
+
+  .option-other-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 8px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .option-other-row.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
+  .other-input {
+    flex: 1;
+    min-width: 120px;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text-primary);
+    font-size: 13px;
+    line-height: 1.4;
+    padding: 3px 0;
+  }
+
+  .other-input::placeholder {
+    color: var(--text-muted);
+  }
+
+  .option-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .skip-btn {
+    padding: 5px 10px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .skip-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .skip-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .continue-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    background: var(--accent-color);
+    color: #ffffff;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s ease, opacity 0.12s ease;
+  }
+
+  .continue-btn:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+
+  .continue-btn:disabled {
+    opacity: 0.42;
+    cursor: default;
+  }
+</style>
