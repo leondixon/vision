@@ -316,6 +316,89 @@ export interface GitDiffResponse {
   error: string | null;
 }
 
+export type ChangeGuideScope = 'auto' | 'branch' | 'uncommitted';
+export type ReviewTier = 'must_review' | 'skim' | 'low_priority';
+export type RiskLevel = 'low' | 'typical' | 'high' | 'very_high';
+export type ReversibilityLevel = 'two_way' | 'costly' | 'one_way';
+export type FileCategory =
+  | 'implementation'
+  | 'schema_migration'
+  | 'api_contract'
+  | 'security_auth'
+  | 'infra_config'
+  | 'ui'
+  | 'test'
+  | 'documentation'
+  | 'lockfile'
+  | 'generated'
+  | 'formatting'
+  | 'rename'
+  | 'asset';
+
+export interface ChangeGuideStats {
+  reviewable_additions: number;
+  reviewable_deletions: number;
+  total_additions: number;
+  total_deletions: number;
+  must_review_files: number;
+  skim_files: number;
+  low_priority_files: number;
+}
+
+export interface ChangeGuideFile {
+  path: string;
+  status: string;
+  tier: ReviewTier;
+  category: FileCategory;
+  risk: RiskLevel;
+  reversibility: ReversibilityLevel;
+  additions: number;
+  deletions: number;
+  reason: string;
+  signals: string[];
+  default_collapsed: boolean;
+}
+
+export interface ChangeGuideChapter {
+  id: string;
+  index: number;
+  title: string;
+  tier: ReviewTier;
+  risk: RiskLevel;
+  reversibility: ReversibilityLevel;
+  narrative: string;
+  why_review: string;
+  intent_mismatch: string | null;
+  files: ChangeGuideFile[];
+}
+
+export interface ChangeGuideLowPriority {
+  summary: string;
+  files: ChangeGuideFile[];
+}
+
+export interface ChangeGuideResponse {
+  available: boolean;
+  error: string | null;
+  source: 'deterministic' | 'ai';
+  scope: 'branch' | 'uncommitted';
+  requested_scope: ChangeGuideScope;
+  branch: string | null;
+  base_ref: string | null;
+  diff_fingerprint: string;
+  generated_at: string;
+  title: string;
+  summary: string;
+  overall_risk: RiskLevel;
+  overall_reversibility: ReversibilityLevel;
+  stats: ChangeGuideStats;
+  chapters: ChangeGuideChapter[];
+  low_priority: ChangeGuideLowPriority;
+  reviewed_files: string[];
+  raw_diff: string;
+  truncated: boolean;
+}
+
 export interface HandoffPreviewResponse {
   source_chat_id: string;
   summary: string;

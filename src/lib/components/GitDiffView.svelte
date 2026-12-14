@@ -1,7 +1,16 @@
 <script lang="ts">
+  import { tick, untrack } from 'svelte';
   import { ChevronDown, ChevronRight, Copy, Check, FileCode2 } from 'lucide-svelte';
   import { computeDiffStatBlocks, parseUnifiedDiff, type ParsedDiffFile } from '../diff';
-  import type { GitDiffFile } from '../types';
+  import {
+    DIFF_TIER_FILTERS,
+    filterParsedFilesByTier,
+    parsedFileKey,
+    tierLabel,
+    type DiffTierFilter
+  } from '../changeGuide';
+  import DiffFileBody from './DiffFileBody.svelte';
+  import type { ChangeGuideFile, GitDiffFile } from '../types';
 
   interface Props {
     rawDiff: string;
@@ -9,6 +18,14 @@
     compact?: boolean;
     maxHeight?: string;
     reviewable?: boolean;
+    /** Guide classification per path; enables tier filter and low-priority muting. */
+    fileMeta?: Record<string, ChangeGuideFile>;
+    /** Externally owned reviewed state (e.g. persisted guide state). */
+    reviewedPaths?: Set<string>;
+    onToggleReviewed?: (path: string) => void;
+    /** Path to expand, scroll to and focus; the parent should clear it in `onFocusHandled`. */
+    focusFilePath?: string | null;
+    onFocusHandled?: () => void;
   }
 
   let {
@@ -16,47 +33,94 @@
     files = [],
     compact = false,
     maxHeight = '',
-    reviewable = false
+    reviewable = false,
+    fileMeta,
+    reviewedPaths,
+    onToggleReviewed,
+    focusFilePath = null,
+    onFocusHandled
   }: Props = $props();
 
   const parsedFiles = $derived(parseUnifiedDiff(rawDiff, files));
+  const hasMeta = $derived(Boolean(fileMeta) && Object.keys(fileMeta ?? {}).length > 0);
+  const showReviewToggle = $derived(reviewable || Boolean(onToggleReviewed));
+
+  let tierFilter = $state<DiffTierFilter>('all');
+  let rootEl = $state<HTMLDivElement | null>(null);
 
   let collapsedIds = $state<Record<string, boolean>>({});
   let reviewedKeys = $state<Record<string, boolean>>({});
   let copiedPath = $state<string | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function fileReviewKey(file: ParsedDiffFile): string {
-    return file.newPath || file.displayPath;
+  const reviewedSet = $derived(
+    reviewedPaths ??
+      new Set(
+        Object.entries(reviewedKeys)
+          .filter(([, v]) => v)
+          .map(([k]) => k)
+      )
+  );
+
+  const visibleFiles = $derived(
+    hasMeta && fileMeta
+      ? filterParsedFilesByTier(parsedFiles, fileMeta, tierFilter, reviewedSet)
+      : parsedFiles
+  );
+  const hiddenCount = $derived(parsedFiles.length - visibleFiles.length);
+
+  function metaFor(file: ParsedDiffFile): ChangeGuideFile | undefined {
+    if (!fileMeta) return undefined;
+    return fileMeta[parsedFileKey(file)] ?? fileMeta[file.oldPath];
   }
 
   function isReviewed(file: ParsedDiffFile): boolean {
-    return Boolean(reviewedKeys[fileReviewKey(file)]);
+    return reviewedSet.has(parsedFileKey(file));
   }
 
   function toggleReviewed(file: ParsedDiffFile) {
-    const key = fileReviewKey(file);
-    const nextReviewed = !reviewedKeys[key];
-    reviewedKeys = {
-      ...reviewedKeys,
-      [key]: nextReviewed
-    };
-    collapsedIds = {
-      ...collapsedIds,
-      [file.id]: nextReviewed
-    };
+    const key = parsedFileKey(file);
+    const nextReviewed = !isReviewed(file);
+    if (onToggleReviewed) {
+      onToggleReviewed(key);
+    } else {
+      reviewedKeys = { ...reviewedKeys, [key]: nextReviewed };
+    }
+    collapsedIds = { ...collapsedIds, [file.id]: nextReviewed };
   }
 
-  function isCollapsed(fileId: string): boolean {
-    return Boolean(collapsedIds[fileId]);
+  function defaultCollapsed(file: ParsedDiffFile): boolean {
+    const meta = metaFor(file);
+    if (!meta) return false;
+    if (meta.tier === 'low_priority') return true;
+    return meta.tier === 'skim' && isReviewed(file);
   }
 
-  function toggleFile(fileId: string) {
-    collapsedIds = {
-      ...collapsedIds,
-      [fileId]: !collapsedIds[fileId]
-    };
+  function isCollapsed(file: ParsedDiffFile): boolean {
+    return collapsedIds[file.id] ?? defaultCollapsed(file);
   }
+
+  function toggleFile(file: ParsedDiffFile) {
+    collapsedIds = { ...collapsedIds, [file.id]: !isCollapsed(file) };
+  }
+
+  $effect(() => {
+    const path = focusFilePath;
+    if (!path) return;
+    const target = parsedFiles.find((f) => f.newPath === path || f.oldPath === path || f.displayPath === path);
+    if (!target) return;
+    untrack(() => {
+      if (!visibleFiles.includes(target)) tierFilter = 'all';
+      collapsedIds = { ...collapsedIds, [target.id]: false };
+      // One-shot request: once consumed, later re-parses (e.g. a Reviewed toggle) must not re-expand or re-scroll.
+      onFocusHandled?.();
+    });
+    void tick().then(() => {
+      const card = rootEl?.querySelector<HTMLElement>(`[data-diff-file-id="${CSS.escape(target.id)}"]`);
+      card?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      card?.querySelector<HTMLButtonElement>('.gh-file-toggle')?.focus({ preventScroll: true });
+    });
+  });
 
   function splitDirAndName(path: string): { dir: string; name: string } {
     const idx = path.lastIndexOf('/');
@@ -99,13 +163,41 @@
 </script>
 
 <div
+  bind:this={rootEl}
   class="gh-diff-root"
   class:compact
   style={maxHeight ? `max-height: ${maxHeight}; overflow-y: auto;` : undefined}
 >
-  {#each parsedFiles as file (file.id)}
-    {@const collapsed = isCollapsed(file.id)}
-    {@const reviewed = reviewable && isReviewed(file)}
+  {#if hasMeta}
+    <div class="gh-filter-bar">
+      <div class="gh-filter-group" role="group" aria-label="Filter files by review priority">
+        {#each DIFF_TIER_FILTERS as option (option.id)}
+          <button
+            type="button"
+            class="gh-filter-btn"
+            class:active={tierFilter === option.id}
+            aria-pressed={tierFilter === option.id}
+            title={option.hint}
+            onclick={() => (tierFilter = option.id)}
+          >
+            {option.label}
+          </button>
+        {/each}
+      </div>
+      {#if hiddenCount > 0}
+        <span class="gh-filter-hidden" aria-live="polite">{hiddenCount} hidden</span>
+      {/if}
+    </div>
+    {#if visibleFiles.length === 0}
+      <p class="gh-filter-empty">Nothing left to review here. Switch to <strong>All</strong> to see every file.</p>
+    {/if}
+  {/if}
+
+  {#each visibleFiles as file (file.id)}
+    {@const collapsed = isCollapsed(file)}
+    {@const reviewed = showReviewToggle && isReviewed(file)}
+    {@const meta = metaFor(file)}
+    {@const quiet = meta?.tier === 'low_priority'}
     {@const badge = statusBadge(file)}
     {@const blocks = computeDiffStatBlocks(file.additions, file.deletions)}
     {@const parts = splitDirAndName(file.displayPath)}
@@ -113,6 +205,8 @@
       class="gh-file-card"
       class:reviewed
       class:collapsed
+      class:quiet
+      class:skim={meta?.tier === 'skim'}
       data-diff-file-id={file.id}
       aria-label={`Diff for ${file.displayPath}`}
     >
@@ -125,7 +219,7 @@
           aria-label={collapsed
             ? `Expand diff for ${file.displayPath}`
             : `Collapse diff for ${file.displayPath}`}
-          onclick={() => toggleFile(file.id)}
+          onclick={() => toggleFile(file)}
         >
           <span class="gh-chevron" aria-hidden="true">
             {#if collapsed}
@@ -144,6 +238,11 @@
           </span>
           {#if badge}
             <span class={`gh-status-pill ${badge.kind}`}>{badge.label}</span>
+          {/if}
+          {#if meta && meta.tier !== 'must_review'}
+            <span class="gh-tier-hint" title={meta.reason || tierLabel(meta.tier)}>
+              {tierLabel(meta.tier)}{#if meta.reason}<span class="gh-tier-reason">&nbsp;· {meta.reason}</span>{/if}
+            </span>
           {/if}
         </button>
 
@@ -167,7 +266,7 @@
             </span>
           {/if}
 
-          {#if reviewable}
+          {#if showReviewToggle}
             <label
               class="gh-reviewed-toggle"
               class:checked={reviewed}
@@ -202,64 +301,7 @@
 
       {#if !collapsed}
         <div id={`${file.id}-body`} class="gh-file-body">
-          {#if file.hunks.length === 0}
-            <div class="gh-empty-notice">
-              {file.notice || 'No text changes in this file.'}
-            </div>
-          {:else}
-            <div class="gh-table-scroll">
-              <table class="gh-diff-table" aria-label={`Changes in ${file.displayPath}`}>
-                <colgroup>
-                  <col class="gh-col-ln" />
-                  <col class="gh-col-ln" />
-                  <col class="gh-col-sign" />
-                  <col class="gh-col-code" />
-                </colgroup>
-                <tbody>
-                  {#each file.hunks as hunk}
-                    <tr class="gh-row-hunk">
-                      <td class="gh-ln gh-hunk-ln" colspan="2" aria-hidden="true">···</td>
-                      <td class="gh-sign gh-hunk-sign" aria-hidden="true"></td>
-                      <td class="gh-code gh-hunk-code selectable">
-                        <span class="gh-hunk-range">
-                          @@ -{hunk.oldStart},{hunk.oldCount} +{hunk.newStart},{hunk.newCount} @@
-                        </span>
-                        {#if hunk.sectionHeading}
-                          <span class="gh-hunk-ctx"> {hunk.sectionHeading}</span>
-                        {/if}
-                      </td>
-                    </tr>
-
-                    {#each hunk.lines as line}
-                      {#if line.kind === 'meta'}
-                        <tr class="gh-row-meta">
-                          <td class="gh-ln" aria-hidden="true"></td>
-                          <td class="gh-ln" aria-hidden="true"></td>
-                          <td class="gh-sign" aria-hidden="true"></td>
-                          <td class="gh-code gh-meta-code selectable">{line.text}</td>
-                        </tr>
-                      {:else}
-                        <tr class={`gh-row-${line.kind}`}>
-                          <td class="gh-ln gh-ln-old" data-line-number={line.oldLine ?? ''}>
-                            {line.oldLine ?? ''}
-                          </td>
-                          <td class="gh-ln gh-ln-new" data-line-number={line.newLine ?? ''}>
-                            {line.newLine ?? ''}
-                          </td>
-                          <td class="gh-sign" aria-hidden="true">
-                            {#if line.kind === 'add'}+{:else if line.kind === 'del'}−{:else}&nbsp;{/if}
-                          </td>
-                          <td class="gh-code selectable">
-                            <span class="gh-code-inner">{@html line.html || '&nbsp;'}</span>
-                          </td>
-                        </tr>
-                      {/if}
-                    {/each}
-                  {/each}
-                </tbody>
-              </table>
-            </div>
-          {/if}
+          <DiffFileBody {file} {compact} />
         </div>
       {/if}
     </section>
@@ -268,29 +310,6 @@
 
 <style>
   .gh-diff-root {
-    --diff-bg: #141519;
-    --diff-header-bg: #1a1c22;
-    --diff-border: rgba(255, 255, 255, 0.09);
-    --diff-ln-color: #636b78;
-    --diff-ln-border: rgba(255, 255, 255, 0.05);
-    --diff-code-color: #d4d8e0;
-
-    --diff-add-bg: rgba(46, 160, 67, 0.16);
-    --diff-add-ln-bg: rgba(46, 160, 67, 0.22);
-    --diff-add-ln-color: #68c97a;
-    --diff-add-sign: #3fb950;
-    --diff-add-word-bg: rgba(63, 185, 80, 0.36);
-
-    --diff-del-bg: rgba(248, 81, 73, 0.16);
-    --diff-del-ln-bg: rgba(248, 81, 73, 0.22);
-    --diff-del-ln-color: #e67c76;
-    --diff-del-sign: #f85149;
-    --diff-del-word-bg: rgba(248, 81, 73, 0.38);
-
-    --diff-hunk-bg: rgba(56, 139, 253, 0.11);
-    --diff-hunk-ln-bg: rgba(56, 139, 253, 0.18);
-    --diff-hunk-color: #79b8ff;
-
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -298,6 +317,89 @@
 
   .gh-diff-root.compact {
     gap: 6px;
+  }
+
+  .gh-filter-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .gh-filter-group {
+    display: inline-flex;
+    padding: 2px;
+    gap: 2px;
+    border-radius: 7px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .gh-filter-btn {
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    transition: background 120ms ease, color 120ms ease;
+  }
+
+  .gh-filter-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .gh-filter-btn.active {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+    box-shadow: 0 0 0 1px var(--border-medium) inset;
+  }
+
+  .gh-filter-btn:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+  }
+
+  .gh-filter-hidden {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .gh-filter-empty {
+    margin: 8px 0;
+    font-size: 12px;
+    color: var(--text-muted);
+    text-align: center;
+  }
+
+  /* Low-priority files read as tertiary until the reviewer reaches for them. */
+  .gh-file-card.quiet {
+    opacity: 0.66;
+    border-style: dashed;
+    transition: opacity 140ms ease;
+  }
+
+  .gh-file-card.skim:not(:hover):not(:focus-within) {
+    opacity: 0.86;
+  }
+
+  .gh-file-card.quiet:hover,
+  .gh-file-card.quiet:focus-within,
+  .gh-file-card.quiet:not(.collapsed) {
+    opacity: 1;
+  }
+
+  .gh-tier-hint {
+    flex-shrink: 1;
+    min-width: 0;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .gh-tier-reason {
+    color: var(--text-muted);
   }
 
   .gh-file-card {
@@ -476,9 +578,9 @@
   }
 
   .gh-reviewed-toggle.checked {
-    background: rgba(46, 160, 67, 0.16);
-    border-color: rgba(63, 185, 80, 0.45);
-    color: #56d364;
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--text-strong);
   }
 
   .gh-reviewed-toggle:has(:focus-visible) {
@@ -490,7 +592,7 @@
     margin: 0;
     width: 12px;
     height: 12px;
-    accent-color: #3fb950;
+    accent-color: var(--accent-color);
     cursor: pointer;
   }
 
@@ -510,252 +612,7 @@
     color: var(--text-primary);
   }
 
-  .gh-empty-notice {
-    padding: 12px 14px;
-    font-size: 11.5px;
-    color: var(--text-secondary);
-    font-style: italic;
-  }
-
-  .gh-table-scroll {
-    overflow: hidden;
-    background: var(--diff-bg);
-  }
-
-  .gh-diff-table {
-    width: 100%;
-    table-layout: fixed;
-    border-collapse: collapse;
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-    line-height: 1.55;
-    tab-size: 2;
-  }
-
-  .gh-diff-root.compact .gh-diff-table {
-    font-size: 11px;
-    line-height: 1.48;
-  }
-
-  .gh-col-ln {
-    width: 38px;
-  }
-
-  .gh-col-sign {
-    width: 18px;
-  }
-
-  .gh-col-code {
-    width: auto;
-  }
-
-  .gh-ln {
-    min-width: 34px;
-    padding: 0 7px;
-    text-align: right;
-    vertical-align: top;
-    color: var(--diff-ln-color);
-    font-variant-numeric: tabular-nums;
-    user-select: none;
-    white-space: nowrap;
-    border-right: 1px solid var(--diff-ln-border);
-  }
-
-  .gh-ln-new {
-    border-right-color: transparent;
-  }
-
-  .gh-sign {
-    width: 18px;
-    min-width: 18px;
-    padding: 0 4px 0 6px;
-    text-align: center;
-    vertical-align: top;
-    user-select: none;
-    white-space: nowrap;
-    font-weight: 600;
-  }
-
-  .gh-code {
-    padding: 0 12px 0 4px;
-    vertical-align: top;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    word-break: break-word;
-    color: var(--diff-code-color);
-  }
-
-  .gh-code-inner {
-    display: inline;
-  }
-
-  /* Context rows */
-  .gh-row-context .gh-sign {
-    color: transparent;
-  }
-
-  /* Added rows */
-  .gh-row-add {
-    background: var(--diff-add-bg);
-  }
-
-  .gh-row-add .gh-ln {
-    background: var(--diff-add-ln-bg);
-    color: var(--diff-add-ln-color);
-  }
-
-  .gh-row-add .gh-sign {
-    color: var(--diff-add-sign);
-  }
-
-  /* Deleted rows */
-  .gh-row-del {
-    background: var(--diff-del-bg);
-  }
-
-  .gh-row-del .gh-ln {
-    background: var(--diff-del-ln-bg);
-    color: var(--diff-del-ln-color);
-  }
-
-  .gh-row-del .gh-sign {
-    color: var(--diff-del-sign);
-  }
-
-  /* Hunk header rows */
-  .gh-row-hunk {
-    background: var(--diff-hunk-bg);
-  }
-
-  .gh-row-hunk .gh-hunk-ln {
-    background: var(--diff-hunk-ln-bg);
-    color: var(--diff-hunk-color);
-    text-align: center;
-    letter-spacing: 1px;
-    font-size: 11px;
-  }
-
-  .gh-row-hunk .gh-hunk-code {
-    color: var(--diff-hunk-color);
-    padding-top: 2px;
-    padding-bottom: 2px;
-    font-size: 11px;
-  }
-
-  .gh-hunk-ctx {
-    opacity: 0.78;
-  }
-
-  /* Meta rows (e.g. \ No newline at end of file) */
-  .gh-row-meta .gh-meta-code {
-    color: var(--text-muted);
-    font-style: italic;
-    font-size: 11px;
-  }
-
-  /* Inline word-level diff highlights */
-  .gh-code :global(mark.diff-word-add) {
-    background: var(--diff-add-word-bg);
-    color: inherit;
-    border-radius: 2px;
-    padding: 0;
-  }
-
-  .gh-code :global(mark.diff-word-del) {
-    background: var(--diff-del-word-bg);
-    color: inherit;
-    border-radius: 2px;
-    padding: 0;
-  }
-
-  /* Syntax highlighting (Dark+ / GitHub Dark balanced palette) */
-  .gh-code :global(.hljs-keyword),
-  .gh-code :global(.hljs-selector-tag),
-  .gh-code :global(.hljs-literal),
-  .gh-code :global(.hljs-section) {
-    color: #569cd6;
-  }
-
-  .gh-code :global(.hljs-doctag),
-  .gh-code :global(.hljs-meta),
-  .gh-code :global(.hljs-meta .hljs-keyword) {
-    color: #c586c0;
-  }
-
-  .gh-code :global(.hljs-title),
-  .gh-code :global(.hljs-title.function_),
-  .gh-code :global(.hljs-built_in) {
-    color: #dcdcaa;
-  }
-
-  .gh-code :global(.hljs-title.class_),
-  .gh-code :global(.hljs-type),
-  .gh-code :global(.hljs-class .hljs-title) {
-    color: #4ec9b0;
-  }
-
-  .gh-code :global(.hljs-string),
-  .gh-code :global(.hljs-regexp),
-  .gh-code :global(.hljs-addition) {
-    color: #ce9178;
-  }
-
-  .gh-code :global(.hljs-number),
-  .gh-code :global(.hljs-symbol),
-  .gh-code :global(.hljs-bullet) {
-    color: #b5cea8;
-  }
-
-  .gh-code :global(.hljs-attr),
-  .gh-code :global(.hljs-attribute),
-  .gh-code :global(.hljs-variable),
-  .gh-code :global(.hljs-property),
-  .gh-code :global(.hljs-params) {
-    color: #9cdcfe;
-  }
-
-  .gh-code :global(.hljs-tag),
-  .gh-code :global(.hljs-name) {
-    color: #569cd6;
-  }
-
-  .gh-code :global(.hljs-comment),
-  .gh-code :global(.hljs-quote) {
-    color: #6a9955;
-    font-style: italic;
-  }
-
-  .gh-code :global(.hljs-subst),
-  .gh-code :global(.hljs-punctuation) {
-    color: #d4d8e0;
-  }
-
   /* Light theme overrides */
-  :global(:root[data-theme='light']) .gh-diff-root {
-    --diff-bg: #ffffff;
-    --diff-header-bg: #f6f8fa;
-    --diff-border: #d0d7de;
-    --diff-ln-color: #656d76;
-    --diff-ln-border: rgba(0, 0, 0, 0.06);
-    --diff-code-color: #1f2328;
-
-    --diff-add-bg: #e6ffec;
-    --diff-add-ln-bg: #ccffd8;
-    --diff-add-ln-color: #1a7f37;
-    --diff-add-sign: #1a7f37;
-    --diff-add-word-bg: #abf2bc;
-
-    --diff-del-bg: #ffebe9;
-    --diff-del-ln-bg: #ffd7d5;
-    --diff-del-ln-color: #cf222e;
-    --diff-del-sign: #cf222e;
-    --diff-del-word-bg: #ff818266;
-
-    --diff-hunk-bg: #ddf4ff;
-    --diff-hunk-ln-bg: #b6e3ff;
-    --diff-hunk-color: #0969da;
-  }
-
   :global(:root[data-theme='light']) .gh-stat-add {
     color: #1a7f37;
   }
@@ -791,53 +648,5 @@
     color: #0550ae;
   }
 
-  :global(:root[data-theme='light']) .gh-reviewed-toggle.checked {
-    background: #dafbe1;
-    border-color: rgba(26, 127, 55, 0.35);
-    color: #116329;
-  }
 
-  :global(:root[data-theme='light']) .gh-reviewed-checkbox {
-    accent-color: #1a7f37;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-keyword),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-selector-tag),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-literal) {
-    color: #cf222e;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-title),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-title.function_),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-built_in) {
-    color: #8250df;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-title.class_),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-type) {
-    color: #953800;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-string),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-regexp) {
-    color: #0a3069;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-number),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-attr),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-attribute),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-variable),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-property) {
-    color: #0550ae;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-comment),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-quote) {
-    color: #6e7781;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-subst),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-punctuation) {
-    color: #1f2328;
-  }
 </style>

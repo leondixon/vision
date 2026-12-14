@@ -37,7 +37,7 @@
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
   import { swarmStore } from '../stores/swarm.svelte';
-  import GitDiffView from './GitDiffView.svelte';
+  import ChangesPanel from './ChangesPanel.svelte';
   import SideChatPanel from './SideChatPanel.svelte';
   import SwarmPanel from './swarm/SwarmPanel.svelte';
   import type { SlackChannel } from '../types';
@@ -47,7 +47,7 @@
     { id: 'sidechat', label: 'Side Chat' },
     { id: 'linear', label: 'Linear' },
     { id: 'slack', label: 'Slack' },
-    { id: 'diff', label: 'Git Diff' },
+    { id: 'diff', label: 'Changes' },
     { id: 'swarm', label: 'Clank' }
   ];
 
@@ -464,22 +464,6 @@
       metadata: { channel: selectedChannel, thread_ts: ts }
     });
   }
-
-  function attachGitDiff() {
-    const diff = store.activeGitDiff;
-    if (!diff || !diff.available) return;
-    const branch = diff.branch || 'working-tree';
-    store.attachContextItem({
-      id: `diff:${branch}:${diff.files.length}`,
-      kind: 'diff',
-      ref_id: branch,
-      title: `Git diff (${branch})`,
-      subtitle: `${diff.files.length} changed ${diff.files.length === 1 ? 'file' : 'files'}`,
-      url: null,
-      snippet: `${diff.summary}\n\n${diff.raw_diff.slice(0, 6000)}`,
-      metadata: { branch, file_count: diff.files.length }
-    });
-  }
 </script>
 
 <aside
@@ -643,7 +627,7 @@
                 <GitBranch size={16} />
               </span>
               <span class="launcher-label">
-                Git Diff
+                Changes
                 {#if diffFileCount > 0}
                   <span class="launcher-count">{diffFileCount}</span>
                 {/if}
@@ -1068,65 +1052,7 @@
         aria-labelledby="ctx-tab-diff"
         class="tab-panel"
       >
-        <div class="diff-toolbar">
-          <div class="diff-branch-info">
-            <GitBranch size={13} />
-            <span class="diff-branch-name">
-              {store.activeGitDiff?.branch || 'No active git repo'}
-            </span>
-          </div>
-          <div class="diff-toolbar-actions">
-            {#if store.activeGitDiff?.available && store.activeGitDiff.files.length > 0}
-              <button
-                type="button"
-                class="attach-btn"
-                onclick={attachGitDiff}
-                title="Attach git diff to chat"
-              >
-                <Paperclip size={12} />
-                <span>Attach</span>
-              </button>
-            {/if}
-            <button
-              type="button"
-              class="icon-action"
-              onclick={() => void store.refreshActiveDiff()}
-              disabled={store.loadingGitDiff}
-              aria-label="Refresh git diff"
-              title="Refresh diff"
-            >
-              <RefreshCw size={13} />
-            </button>
-          </div>
-        </div>
-
-        {#if !store.activeChatId}
-          <p class="panel-empty">Open or start a chat to inspect git diff.</p>
-        {:else if store.loadingGitDiff && !store.activeGitDiff}
-          <p class="panel-empty">Loading git diff…</p>
-        {:else if !store.activeGitDiff || !store.activeGitDiff.available}
-          <p class="panel-empty">
-            {store.activeGitDiff?.error || 'No git repository detected for this chat.'}
-          </p>
-        {:else if store.activeGitDiff.files.length === 0}
-          <p class="panel-empty">Working tree is clean — no uncommitted changes.</p>
-        {:else}
-          {#if store.activeGitDiff.summary}
-            <div class="diff-summary-bar">
-              <span class="diff-summary">{store.activeGitDiff.summary}</span>
-            </div>
-          {/if}
-
-          <GitDiffView
-            rawDiff={store.activeGitDiff.raw_diff}
-            files={store.activeGitDiff.files}
-            reviewable
-          />
-
-          {#if store.activeGitDiff.truncated}
-            <p class="detail-muted">Diff output was truncated for display.</p>
-          {/if}
-        {/if}
+        <ChangesPanel />
       </div>
     {/if}
   </div>
@@ -1893,48 +1819,11 @@
     color: var(--text-primary);
   }
 
-  .diff-toolbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
 
-  .diff-branch-info {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--text-strong);
-    min-width: 0;
-  }
 
-  .diff-branch-name {
-    font-family: var(--font-mono);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
 
-  .diff-toolbar-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
 
-  .diff-summary-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
 
-  .diff-summary {
-    margin: 0;
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
 
   .detail-muted {
     margin: 0;

@@ -86,13 +86,13 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+// Git emits a/ b/ by default, and c/ i/ o/ w/ when `diff.mnemonicPrefix` is set.
+const DIFF_PATH_PREFIX = /^[abciow]\//;
+
 function stripDiffPrefix(path: string): string {
   const trimmed = path.trim().replace(/^"|"$/g, '');
   if (trimmed === '/dev/null') return trimmed;
-  if (trimmed.startsWith('a/') || trimmed.startsWith('b/')) {
-    return trimmed.slice(2);
-  }
-  return trimmed;
+  return trimmed.replace(DIFF_PATH_PREFIX, '');
 }
 
 function parseHunkHeader(line: string): {
@@ -415,7 +415,7 @@ export function parseUnifiedDiff(
     }
 
     if (line.startsWith('diff --git ')) {
-      const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      const match = /^diff --git [abciow]\/(.+?) [abciow]\/(.+)$/.exec(line);
       const oldPath = match ? match[1] : line.slice('diff --git '.length).trim();
       const newPath = match ? match[2] : oldPath;
       currentFile = {

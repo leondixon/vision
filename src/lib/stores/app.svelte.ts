@@ -83,6 +83,13 @@ import {
   type SideChatDraft
 } from '../sideChat';
 import { wsClient } from '../ws';
+import {
+  loadDisplayOptions,
+  saveDisplayOptions,
+  toggleReviewedPath,
+  type ChangesView,
+  type GuideDisplayOptions
+} from '../changeGuide';
 import { swarmStore } from './swarm.svelte';
 import type {
   AgentStatusView,
@@ -96,6 +103,8 @@ import type {
   ChatMessage,
   ContextWindowUsage,
   ExternalIntegrationsStatus,
+  ChangeGuideResponse,
+  ChangeGuideScope,
   GitDiffResponse,
   HandoffRequest,
   HandoffResponse,
@@ -165,6 +174,22 @@ class AppStore {
   pendingContextItems = $state<AttachedContextItem[]>([]);
   activeGitDiff = $state<GitDiffResponse | null>(null);
   loadingGitDiff = $state(false);
+
+  // Change Guide (Guide | Diff sub-views of the drawer's diff tab)
+  activeChangeGuide = $state<ChangeGuideResponse | null>(null);
+  loadingChangeGuide = $state(false);
+  generatingChangeGuide = $state(false);
+  changeGuideScope = $state<ChangeGuideScope>('auto');
+  changesView = $state<ChangesView>('guide');
+  guideDisplayOptions = $state<GuideDisplayOptions>(
+    loadDisplayOptions(typeof localStorage !== 'undefined' ? localStorage : null)
+  );
+  diffFocusPath = $state<string | null>(null);
+  guideReviewedSet = $derived(new Set(this.activeChangeGuide?.reviewed_files ?? []));
+  // Separate sequences: a background refresh must never cancel (or be cancelled by) an AI generation.
+  private guideLoadSeq = 0;
+  private guideGenerateSeq = 0;
+  private guideRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   screenshots = $state<BrowserScreenshot[]>([]);
 
   // Side chats (branched from highlighted text or question options in a main chat)
@@ -585,6 +610,7 @@ class AppStore {
         const { chat_id, diff } = event.payload;
         if (this.activeChatId === chat_id) {
           this.activeGitDiff = diff;
+          this.scheduleGuideRefresh();
         }
         break;
       }
@@ -847,6 +873,7 @@ class AppStore {
     this.persistUiState();
     this.messages = [];
     this.activeGitDiff = null;
+    this.resetChangeGuideState();
     this.applyPendingDefaults(next);
     this.persistLastChatDefaults();
     if (next.projectId) {
@@ -1012,6 +1039,7 @@ class AppStore {
       this.messages = [];
     }
     this.activeGitDiff = null;
+    this.resetChangeGuideState();
     void this.refreshSkills();
     try {
       const [msgs, shots] = await Promise.all([
@@ -1245,6 +1273,7 @@ class AppStore {
         this.persistUiState();
         this.messages = [];
         this.activeGitDiff = null;
+        this.resetChangeGuideState();
         this.persistLastChatDefaults();
         if (this.pendingProjectId) {
           void this.refreshProjectBranches(this.pendingProjectId);
@@ -1302,6 +1331,7 @@ class AppStore {
         this.persistUiState();
         this.messages = [];
         this.activeGitDiff = null;
+        this.resetChangeGuideState();
         this.persistLastChatDefaults();
         if (this.pendingProjectId) {
           void this.refreshProjectBranches(this.pendingProjectId);
@@ -2123,6 +2153,7 @@ class AppStore {
     const chatId = this.activeChatId;
     if (!chatId) {
       this.activeGitDiff = null;
+      this.activeChangeGuide = null;
       return;
     }
     this.loadingGitDiff = true;
@@ -2146,7 +2177,150 @@ class AppStore {
       }
     } finally {
       this.loadingGitDiff = false;
+      if (this.activeChatId === chatId && this.isChangesTabOpen()) void this.refreshActiveGuide();
     }
+  }
+
+  private isChangesTabOpen(): boolean {
+    return this.contextDrawerOpen && this.contextDrawerTab === 'diff';
+  }
+
+  /** Live `chat:diff` events arrive in bursts during agent edits; coalesce them. */
+  private scheduleGuideRefresh() {
+    if (!this.isChangesTabOpen()) return;
+    if (this.guideRefreshTimer) clearTimeout(this.guideRefreshTimer);
+    this.guideRefreshTimer = setTimeout(() => {
+      this.guideRefreshTimer = null;
+      void this.refreshActiveGuide();
+    }, 700);
+  }
+
+  /** Drop all guide state for the previous chat so in-flight work can't leak into the next one. */
+  private resetChangeGuideState() {
+    this.guideLoadSeq++;
+    this.guideGenerateSeq++;
+    if (this.guideRefreshTimer) clearTimeout(this.guideRefreshTimer);
+    this.guideRefreshTimer = null;
+    this.activeChangeGuide = null;
+    this.loadingChangeGuide = false;
+    this.generatingChangeGuide = false;
+    this.diffFocusPath = null;
+  }
+
+  async refreshActiveGuide(scope?: ChangeGuideScope) {
+    if (scope) this.changeGuideScope = scope;
+    const chatId = this.activeChatId;
+    if (!chatId) {
+      this.activeChangeGuide = null;
+      return;
+    }
+    const seq = ++this.guideLoadSeq;
+    const requestedScope = this.changeGuideScope;
+    this.loadingChangeGuide = true;
+    try {
+      const guide = await api.getChatGuide(chatId, requestedScope);
+      if (seq !== this.guideLoadSeq || this.activeChatId !== chatId) return;
+      const current = this.activeChangeGuide;
+      // A refresh issued before an AI generation finished can return the stale instant guide for the same diff.
+      const wouldDowngradeAi =
+        current?.source === 'ai' &&
+        guide.source !== 'ai' &&
+        current.diff_fingerprint === guide.diff_fingerprint &&
+        current.requested_scope === guide.requested_scope;
+      this.activeChangeGuide = wouldDowngradeAi
+        ? { ...current, reviewed_files: guide.reviewed_files }
+        : guide;
+    } catch (e: any) {
+      if (seq === this.guideLoadSeq && this.activeChatId === chatId) {
+        this.activeChangeGuide = this.failedGuide(requestedScope, e?.message || 'Failed to load change guide');
+      }
+    } finally {
+      if (seq === this.guideLoadSeq) this.loadingChangeGuide = false;
+    }
+  }
+
+  async generateActiveGuide() {
+    const chatId = this.activeChatId;
+    if (!chatId || this.generatingChangeGuide) return;
+    const seq = ++this.guideGenerateSeq;
+    this.generatingChangeGuide = true;
+    try {
+      const guide = await api.generateChatGuide(chatId, this.changeGuideScope);
+      if (seq !== this.guideGenerateSeq || this.activeChatId !== chatId) return;
+      this.activeChangeGuide = guide;
+      if (guide.source !== 'ai') {
+        this.showToast(guide.error || 'AI guide unavailable — showing instant guide', 4000);
+      }
+    } catch (e: any) {
+      if (seq === this.guideGenerateSeq && this.activeChatId === chatId) {
+        this.showToast(e?.message || 'Failed to generate AI guide', 5000);
+      }
+    } finally {
+      if (seq === this.guideGenerateSeq) this.generatingChangeGuide = false;
+    }
+  }
+
+  async toggleGuideFileReviewed(path: string) {
+    const chatId = this.activeChatId;
+    const guide = this.activeChangeGuide;
+    if (!chatId || !guide?.available) return;
+    const previous = guide.reviewed_files;
+    const next = toggleReviewedPath(previous, path);
+    this.activeChangeGuide = { ...guide, reviewed_files: next };
+    try {
+      await api.updateChatGuideReviewed(chatId, guide.diff_fingerprint, next);
+    } catch (e: any) {
+      const current = this.activeChangeGuide;
+      if (current && current.diff_fingerprint === guide.diff_fingerprint) {
+        this.activeChangeGuide = { ...current, reviewed_files: previous };
+      }
+      this.showToast(e?.message || 'Failed to save reviewed state', 4000);
+    }
+  }
+
+  setGuideDisplayOption<K extends keyof GuideDisplayOptions>(key: K, value: GuideDisplayOptions[K]) {
+    this.guideDisplayOptions = { ...this.guideDisplayOptions, [key]: value };
+    saveDisplayOptions(
+      typeof localStorage !== 'undefined' ? localStorage : null,
+      this.guideDisplayOptions
+    );
+  }
+
+  openFileInDiff(path: string) {
+    this.changesView = 'diff';
+    this.diffFocusPath = path;
+  }
+
+  private failedGuide(scope: ChangeGuideScope, error: string): ChangeGuideResponse {
+    return {
+      available: false,
+      error,
+      source: 'deterministic',
+      scope: scope === 'branch' ? 'branch' : 'uncommitted',
+      requested_scope: scope,
+      branch: null,
+      base_ref: null,
+      diff_fingerprint: '',
+      generated_at: '',
+      title: '',
+      summary: '',
+      overall_risk: 'low',
+      overall_reversibility: 'two_way',
+      stats: {
+        reviewable_additions: 0,
+        reviewable_deletions: 0,
+        total_additions: 0,
+        total_deletions: 0,
+        must_review_files: 0,
+        skim_files: 0,
+        low_priority_files: 0
+      },
+      chapters: [],
+      low_priority: { summary: '', files: [] },
+      reviewed_files: [],
+      raw_diff: '',
+      truncated: false
+    };
   }
 
   async handoffChat(req: HandoffRequest, autoSend = true): Promise<HandoffResponse | null> {

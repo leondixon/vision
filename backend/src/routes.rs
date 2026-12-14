@@ -1,6 +1,7 @@
 use crate::acp_manager::{AcpSessionManager, AcpStreamEvent, AcpTurnRequest, SessionTokenInfo, SessionTokenStore};
 use crate::agent_registry::AgentRegistry;
 use crate::approval_gate::{ApprovalGate, ApprovalOutcome};
+use crate::change_guide;
 use crate::db::Database;
 use crate::external_integrations::{
     BrowserCaptureReq, ExternalIntegrations, LinearCommentReq, LinearUpdateReq, SlackPostReq,
@@ -18,7 +19,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -126,6 +127,9 @@ pub fn build_router(state: AppState) -> Router {
             get(get_chat).patch(update_chat).delete(delete_chat),
         )
         .route("/api/chats/{id}/diff", get(get_chat_diff))
+        .route("/api/chats/{id}/guide", get(get_chat_guide))
+        .route("/api/chats/{id}/guide/generate", post(generate_chat_guide))
+        .route("/api/chats/{id}/guide/reviewed", put(update_chat_guide_reviewed))
         .route("/api/chats/{id}/handoff/preview", post(preview_handoff))
         .route("/api/chats/{id}/handoff", post(execute_handoff))
         .route(
@@ -679,6 +683,139 @@ async fn get_chat_diff(State(state): State<AppState>, Path(id): Path<String>) ->
     let workspace = resolve_chat_workspace(&state, &chat, &settings);
     let diff = git_diff::capture_git_diff(&workspace).await;
     Json(diff).into_response()
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ChangeGuideQuery {
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+async fn get_chat_guide(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ChangeGuideQuery>,
+) -> Response {
+    let chat = match state.db.get_chat(&id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = state.db.get_settings().unwrap_or_default();
+    let workspace = resolve_chat_workspace(&state, &chat, &settings);
+    let requested_scope = git_diff::normalize_guide_scope(q.scope.as_deref());
+    let scoped = git_diff::capture_scoped_git_diff(&workspace, requested_scope).await;
+
+    let reviewed_files = if scoped.available && !scoped.diff_fingerprint.is_empty() {
+        state
+            .db
+            .get_change_guide_reviewed(&chat.id, &scoped.diff_fingerprint)
+            .unwrap_or_default()
+    } else {
+        vec![]
+    };
+
+    if scoped.available && !scoped.diff_fingerprint.is_empty() {
+        if let Ok(Some(mut cached)) =
+            state
+                .db
+                .get_cached_change_guide(&chat.id, &scoped.scope, &scoped.diff_fingerprint)
+        {
+            cached.requested_scope = scoped.requested_scope;
+            cached.reviewed_files = reviewed_files;
+            cached.raw_diff = scoped.raw_diff;
+            cached.truncated = scoped.truncated;
+            return Json(cached).into_response();
+        }
+    }
+
+    let guide = change_guide::build_deterministic_guide(&scoped, reviewed_files);
+    Json(guide).into_response()
+}
+
+async fn generate_chat_guide(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ChangeGuideQuery>,
+    body: Bytes,
+) -> Response {
+    let chat = match state.db.get_chat(&id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let req: GenerateChangeGuideReq = if body.is_empty() {
+        GenerateChangeGuideReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("Invalid JSON body: {e}")),
+        }
+    };
+    let requested_scope =
+        git_diff::normalize_guide_scope(req.scope.as_deref().or(q.scope.as_deref()));
+
+    let settings = state.db.get_settings().unwrap_or_default();
+    let workspace = resolve_chat_workspace(&state, &chat, &settings);
+    let scoped = git_diff::capture_scoped_git_diff(&workspace, requested_scope).await;
+    let reviewed_files = if scoped.available && !scoped.diff_fingerprint.is_empty() {
+        state
+            .db
+            .get_change_guide_reviewed(&chat.id, &scoped.diff_fingerprint)
+            .unwrap_or_default()
+    } else {
+        vec![]
+    };
+    let recent_messages = state.db.list_messages(&chat.id).unwrap_or_default();
+
+    let guide = change_guide::generate_change_guide(
+        &scoped,
+        reviewed_files,
+        &chat.agent_id,
+        &chat.title,
+        &recent_messages,
+        &settings,
+        &workspace,
+    )
+    .await;
+
+    // Only cache AI-synthesized guides so a transient generation failure never overwrites a cached AI guide.
+    if guide.available && guide.source == "ai" && !guide.diff_fingerprint.is_empty() {
+        let _ = state.db.upsert_cached_change_guide(
+            &chat.id,
+            &guide.scope,
+            &guide.diff_fingerprint,
+            &guide,
+        );
+    }
+
+    Json(guide).into_response()
+}
+
+async fn update_chat_guide_reviewed(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateChangeGuideReviewedReq>,
+) -> Response {
+    let chat = match state.db.get_chat(&id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let fp = req.diff_fingerprint.trim();
+    if fp.is_empty() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "diff_fingerprint cannot be empty".into(),
+        );
+    }
+    match state
+        .db
+        .upsert_change_guide_reviewed(&chat.id, fp, &req.reviewed_files)
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 fn build_handoff_summary(chat: &Chat, messages: &[ChatMessage]) -> String {

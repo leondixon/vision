@@ -716,3 +716,134 @@ pub struct BrowserScreenshot {
     pub url: String,
     pub created_at: String,
 }
+
+// ============================================================================
+// Change Guide (Linear-style Review Guide with Risk × Reversibility)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewTier {
+    LowPriority,
+    Skim,
+    MustReview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    Low,
+    Typical,
+    High,
+    VeryHigh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReversibilityLevel {
+    TwoWay,
+    Costly,
+    OneWay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileCategory {
+    Implementation,
+    SchemaMigration,
+    ApiContract,
+    SecurityAuth,
+    InfraConfig,
+    Ui,
+    Test,
+    Documentation,
+    Lockfile,
+    Generated,
+    Formatting,
+    Rename,
+    Asset,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ChangeGuideStats {
+    pub reviewable_additions: usize,
+    pub reviewable_deletions: usize,
+    pub total_additions: usize,
+    pub total_deletions: usize,
+    pub must_review_files: usize,
+    pub skim_files: usize,
+    pub low_priority_files: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeGuideFile {
+    pub path: String,
+    pub status: String,
+    pub tier: ReviewTier,
+    pub category: FileCategory,
+    pub risk: RiskLevel,
+    pub reversibility: ReversibilityLevel,
+    pub additions: usize,
+    pub deletions: usize,
+    pub reason: String,
+    #[serde(default)]
+    pub signals: Vec<String>,
+    pub default_collapsed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeGuideChapter {
+    pub id: String,
+    pub index: usize,
+    pub title: String,
+    pub tier: ReviewTier,
+    pub risk: RiskLevel,
+    pub reversibility: ReversibilityLevel,
+    pub narrative: String,
+    pub why_review: String,
+    pub intent_mismatch: Option<String>,
+    pub files: Vec<ChangeGuideFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeGuideLowPriority {
+    pub summary: String,
+    pub files: Vec<ChangeGuideFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangeGuideResponse {
+    pub available: bool,
+    pub error: Option<String>,
+    pub source: String, // "deterministic" | "ai"
+    pub scope: String,  // "branch" | "uncommitted"
+    pub requested_scope: String, // "auto" | "branch" | "uncommitted"
+    pub branch: Option<String>,
+    pub base_ref: Option<String>,
+    pub diff_fingerprint: String,
+    pub generated_at: String,
+    pub title: String,
+    pub summary: String,
+    pub overall_risk: RiskLevel,
+    pub overall_reversibility: ReversibilityLevel,
+    pub stats: ChangeGuideStats,
+    pub chapters: Vec<ChangeGuideChapter>,
+    pub low_priority: ChangeGuideLowPriority,
+    #[serde(default)]
+    pub reviewed_files: Vec<String>,
+    pub raw_diff: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct GenerateChangeGuideReq {
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateChangeGuideReviewedReq {
+    pub diff_fingerprint: String,
+    #[serde(default)]
+    pub reviewed_files: Vec<String>,
+}

@@ -1,6 +1,7 @@
 mod acp_manager;
 mod agent_registry;
 mod approval_gate;
+mod change_guide;
 mod db;
 #[cfg(test)]
 mod e2e_tests;

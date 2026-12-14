@@ -609,3 +609,54 @@ summary:focus-visible,
   cursor: col-resize !important;
   user-select: none !important;
 }
+
+/* Diff palette shared by GitDiffView, DiffFileBody and ChangeGuideView */
+:root {
+  --diff-bg: #141519;
+  --diff-header-bg: #1a1c22;
+  --diff-border: rgba(255, 255, 255, 0.09);
+  --diff-ln-color: #636b78;
+  --diff-ln-border: rgba(255, 255, 255, 0.05);
+  --diff-code-color: #d4d8e0;
+
+  --diff-add-bg: rgba(46, 160, 67, 0.16);
+  --diff-add-ln-bg: rgba(46, 160, 67, 0.22);
+  --diff-add-ln-color: #68c97a;
+  --diff-add-sign: #3fb950;
+  --diff-add-word-bg: rgba(63, 185, 80, 0.36);
+
+  --diff-del-bg: rgba(248, 81, 73, 0.16);
+  --diff-del-ln-bg: rgba(248, 81, 73, 0.22);
+  --diff-del-ln-color: #e67c76;
+  --diff-del-sign: #f85149;
+  --diff-del-word-bg: rgba(248, 81, 73, 0.38);
+
+  --diff-hunk-bg: rgba(56, 139, 253, 0.11);
+  --diff-hunk-ln-bg: rgba(56, 139, 253, 0.18);
+  --diff-hunk-color: #79b8ff;
+}
+
+:root[data-theme="light"] {
+  --diff-bg: #ffffff;
+  --diff-header-bg: #f6f8fa;
+  --diff-border: #d0d7de;
+  --diff-ln-color: #656d76;
+  --diff-ln-border: rgba(0, 0, 0, 0.06);
+  --diff-code-color: #1f2328;
+
+  --diff-add-bg: #e6ffec;
+  --diff-add-ln-bg: #ccffd8;
+  --diff-add-ln-color: #1a7f37;
+  --diff-add-sign: #1a7f37;
+  --diff-add-word-bg: #abf2bc;
+
+  --diff-del-bg: #ffebe9;
+  --diff-del-ln-bg: #ffd7d5;
+  --diff-del-ln-color: #cf222e;
+  --diff-del-sign: #cf222e;
+  --diff-del-word-bg: #ff818266;
+
+  --diff-hunk-bg: #ddf4ff;
+  --diff-hunk-ln-bg: #b6e3ff;
+  --diff-hunk-color: #0969da;
+}

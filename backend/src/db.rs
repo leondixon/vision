@@ -221,6 +221,24 @@ impl Database {
                 PRIMARY KEY (chat_id, agent_id, cwd)
             );
 
+            CREATE TABLE IF NOT EXISTS change_guides (
+                chat_id TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                diff_fingerprint TEXT NOT NULL,
+                source TEXT NOT NULL,
+                guide_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (chat_id, scope, diff_fingerprint)
+            );
+
+            CREATE TABLE IF NOT EXISTS change_guide_reviewed (
+                chat_id TEXT NOT NULL,
+                diff_fingerprint TEXT NOT NULL,
+                reviewed_files_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (chat_id, diff_fingerprint)
+            );
+
             CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_created
                 ON chat_messages(chat_id, created_at);
 
@@ -1343,6 +1361,110 @@ impl Database {
             .map_err(|e| e.to_string())?;
 
         Ok(SearchResults { chats, messages })
+    }
+
+    // ========================================================================
+    // Change Guides Cache & Reviewed Files Persistence
+    // ========================================================================
+
+    pub fn get_cached_change_guide(
+        &self,
+        chat_id: &str,
+        scope: &str,
+        diff_fingerprint: &str,
+    ) -> Result<Option<ChangeGuideResponse>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT guide_json FROM change_guides
+                 WHERE chat_id = ?1 AND scope = ?2 AND diff_fingerprint = ?3",
+                params![chat_id, scope, diff_fingerprint],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match raw {
+            Some(json_str) => serde_json::from_str::<ChangeGuideResponse>(&json_str)
+                .map(Some)
+                .map_err(|e| format!("decode cached change guide: {e}")),
+            None => Ok(None),
+        }
+    }
+
+    pub fn upsert_cached_change_guide(
+        &self,
+        chat_id: &str,
+        scope: &str,
+        diff_fingerprint: &str,
+        guide: &ChangeGuideResponse,
+    ) -> Result<(), String> {
+        let mut to_store = guide.clone();
+        // Avoid storing duplicate raw_diff blobs in SQLite; hydrated from live git diff on read.
+        to_store.raw_diff = String::new();
+        let guide_json = serde_json::to_string(&to_store).map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO change_guides (chat_id, scope, diff_fingerprint, source, guide_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(chat_id, scope, diff_fingerprint) DO UPDATE SET
+                source = excluded.source,
+                guide_json = excluded.guide_json,
+                updated_at = excluded.updated_at",
+            params![chat_id, scope, diff_fingerprint, guide.source, guide_json, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_change_guide_reviewed(
+        &self,
+        chat_id: &str,
+        diff_fingerprint: &str,
+    ) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT reviewed_files_json FROM change_guide_reviewed
+                 WHERE chat_id = ?1 AND diff_fingerprint = ?2",
+                params![chat_id, diff_fingerprint],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match raw {
+            Some(s) => Ok(serde_json::from_str::<Vec<String>>(&s).unwrap_or_default()),
+            None => Ok(vec![]),
+        }
+    }
+
+    pub fn upsert_change_guide_reviewed(
+        &self,
+        chat_id: &str,
+        diff_fingerprint: &str,
+        reviewed_files: &[String],
+    ) -> Result<(), String> {
+        // Deduplicate while preserving order
+        let mut deduped: Vec<String> = Vec::with_capacity(reviewed_files.len());
+        for f in reviewed_files {
+            let trimmed = f.trim();
+            if !trimmed.is_empty() && !deduped.iter().any(|existing| existing == trimmed) {
+                deduped.push(trimmed.to_string());
+            }
+        }
+        let json_str = serde_json::to_string(&deduped).map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO change_guide_reviewed (chat_id, diff_fingerprint, reviewed_files_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(chat_id, diff_fingerprint) DO UPDATE SET
+                reviewed_files_json = excluded.reviewed_files_json,
+                updated_at = excluded.updated_at",
+            params![chat_id, diff_fingerprint, json_str, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 

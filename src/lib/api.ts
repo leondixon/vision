@@ -11,6 +11,8 @@ import type {
   ChatMessage,
   ContextWindowUsage,
   ExternalIntegrationsStatus,
+  ChangeGuideResponse,
+  ChangeGuideScope,
   GitDiffResponse,
   HandoffPreviewResponse,
   HandoffRequest,
@@ -308,6 +310,20 @@ export const api = {
 
   // Git Diff & Handoff
   getChatDiff: (chatId: string) => req<GitDiffResponse>(`/api/chats/${chatId}/diff`),
+  getChatGuide: (chatId: string, scope: ChangeGuideScope = 'auto') =>
+    req<ChangeGuideResponse>(
+      `/api/chats/${chatId}/guide?scope=${encodeURIComponent(scope)}`
+    ),
+  generateChatGuide: (chatId: string, scope: ChangeGuideScope = 'auto') =>
+    req<ChangeGuideResponse>(`/api/chats/${chatId}/guide/generate`, {
+      method: 'POST',
+      body: JSON.stringify({ scope })
+    }),
+  updateChatGuideReviewed: (chatId: string, diffFingerprint: string, reviewedFiles: string[]) =>
+    req<{ ok: boolean }>(`/api/chats/${chatId}/guide/reviewed`, {
+      method: 'PUT',
+      body: JSON.stringify({ diff_fingerprint: diffFingerprint, reviewed_files: reviewedFiles })
+    }),
   previewHandoff: (chatId: string) =>
     req<HandoffPreviewResponse>(`/api/chats/${chatId}/handoff/preview`, {
       method: 'POST',
