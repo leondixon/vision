@@ -633,6 +633,7 @@ async fn delete_chat(State(state): State<AppState>, Path(id): Path<String>) -> R
     }
     let _ = state.acp_manager.evict_chat_sessions(&id).await;
     let _ = integrations::evict_acp_sessions_by_scope_prefix(&format!("chat:{id}")).await;
+    let _ = state.swarms.stop_for_chat(&id);
     match state.db.delete_chat(&id) {
         Ok(true) => Json(json!({ "deleted": true })).into_response(),
         Ok(false) => err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),

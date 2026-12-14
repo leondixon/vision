@@ -75,15 +75,27 @@ export class SwarmStore {
   /** Recent stall / quota alerts across all swarms (newest last). */
   alerts = $state<SwarmAlert[]>([]);
 
-  // --- Derived ---
+  // --- Chat scoping ---
+  currentChatId = $state<string | null>(null);
+
+  // --- Derived (strictly scoped to currentChatId) ---
+  chatSwarms = $derived<SwarmMeta[]>(
+    this.currentChatId ? this.swarms.filter((s) => s.chat_id === this.currentChatId) : []
+  );
   activeSwarmMeta = $derived<SwarmMeta | null>(
-    this.swarms.find((s) => s.id === this.selectedSwarmId) ??
-      (this.snapshot && this.snapshot.meta.id === this.selectedSwarmId
+    this.chatSwarms.find((s) => s.id === this.selectedSwarmId) ??
+      (this.snapshot &&
+      this.snapshot.meta.id === this.selectedSwarmId &&
+      this.currentChatId !== null &&
+      this.snapshot.meta.chat_id === this.currentChatId
         ? this.snapshot.meta
         : null)
   );
-  liveSwarmCount = $derived(this.swarms.filter((s) => s.status === 'live').length);
+  liveSwarmCount = $derived(this.chatSwarms.filter((s) => s.status === 'live').length);
   hasLiveSwarm = $derived(this.liveSwarmCount > 0);
+  chatAlerts = $derived<SwarmAlert[]>(
+    this.alerts.filter((a) => this.chatSwarms.some((s) => s.id === a.swarm_id))
+  );
   /** Board messages of the active snapshot filtered by `selectedChannel`. */
   boardMessages = $derived<SwarmBoardMessage[]>(
     (this.snapshot?.board ?? []).filter(
@@ -91,17 +103,25 @@ export class SwarmStore {
     )
   );
 
-  private currentChatId: string | null = null;
   private lastAlertAt = 0;
   private autoSelected = false;
   private snapshotRequestId = 0;
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
   private listTimer: ReturnType<typeof setTimeout> | null = null;
+  private selectedByChat = new Map<string, string>();
+  private subTabByChat = new Map<string, SwarmSubTab>();
+  private channelByChat = new Map<string, string>();
 
   /** Newest swarm linked to the given chat, if any. */
   linkedSwarmForChat(chatId: string | null | undefined): SwarmMeta | null {
     if (!chatId) return null;
     return this.swarms.find((s) => s.chat_id === chatId) ?? null;
+  }
+
+  /** All swarms linked to the given chat, newest first. */
+  swarmsForChat(chatId: string | null | undefined): SwarmMeta[] {
+    if (!chatId) return [];
+    return this.swarms.filter((s) => s.chat_id === chatId);
   }
 
   // ---------------------------------------------------------------------------
@@ -129,6 +149,9 @@ export class SwarmStore {
 
   async selectSwarm(id: string | null, opts: { auto?: boolean } = {}): Promise<void> {
     this.autoSelected = !!opts.auto;
+    if (id && this.currentChatId && !opts.auto) {
+      this.selectedByChat.set(this.currentChatId, id);
+    }
     if (id === this.selectedSwarmId) {
       if (id && !this.snapshot) await this.refreshSnapshot(id);
       return;
@@ -136,7 +159,9 @@ export class SwarmStore {
     this.selectedSwarmId = id;
     this.snapshot = null;
     this.snapshotError = null;
-    this.selectedChannel = 'main';
+    this.actionError = null;
+    const savedChannel = this.currentChatId ? this.channelByChat.get(this.currentChatId) : undefined;
+    this.selectedChannel = savedChannel ?? 'main';
     this.clearSnapshotTimer();
     if (id) {
       await this.refreshSnapshot(id);
@@ -146,30 +171,45 @@ export class SwarmStore {
   }
 
   /**
-   * Auto-select the swarm for the active chat: the newest swarm linked to `chatId`; otherwise,
-   * if nothing is selected, the newest live swarm (or newest swarm overall).
+   * Scope the active swarm selection strictly to `chatId`.
+   * If `chatId` has linked swarms, selects the remembered or newest one for this chat.
+   * If `chatId` is null (new chat) or has no linked swarms, clears the selection — never
+   * falls back to another chat's swarm.
    */
   async syncForChat(chatId: string | null | undefined): Promise<void> {
     const nextChat = chatId ?? null;
     const chatChanged = nextChat !== this.currentChatId;
     this.currentChatId = nextChat;
 
-    const linked = this.linkedSwarmForChat(nextChat);
-    if (linked) {
-      const shouldSwitch =
-        chatChanged ||
-        !this.selectedSwarmId ||
-        (this.autoSelected && this.selectedSwarmId !== linked.id);
-      if (shouldSwitch && this.selectedSwarmId !== linked.id) {
-        await this.selectSwarm(linked.id, { auto: true });
-      } else if (shouldSwitch && !this.snapshot) {
-        await this.refreshSnapshot(linked.id);
+    if (chatChanged) {
+      this.activeSubTab = (nextChat ? this.subTabByChat.get(nextChat) : undefined) ?? 'overview';
+      this.selectedChannel = (nextChat ? this.channelByChat.get(nextChat) : undefined) ?? 'main';
+      this.actionError = null;
+    }
+
+    const scoped = this.swarmsForChat(nextChat);
+    if (scoped.length === 0) {
+      if (this.selectedSwarmId !== null || this.snapshot !== null) {
+        await this.selectSwarm(null, { auto: true });
       }
       return;
     }
-    if (!this.selectedSwarmId && this.swarms.length > 0) {
-      const fallback = this.swarms.find((s) => s.status === 'live') ?? this.swarms[0];
-      await this.selectSwarm(fallback.id, { auto: true });
+
+    const rememberedId = nextChat ? this.selectedByChat.get(nextChat) : undefined;
+    const preferred =
+      (rememberedId && scoped.find((s) => s.id === rememberedId)) || scoped[0];
+    const currentStillInChat =
+      this.selectedSwarmId !== null && scoped.some((s) => s.id === this.selectedSwarmId);
+
+    const shouldSwitch =
+      chatChanged ||
+      !currentStillInChat ||
+      (this.autoSelected && this.selectedSwarmId !== preferred.id);
+
+    if (shouldSwitch && this.selectedSwarmId !== preferred.id) {
+      await this.selectSwarm(preferred.id, { auto: true });
+    } else if (this.selectedSwarmId && !this.snapshot) {
+      await this.refreshSnapshot(this.selectedSwarmId);
     }
   }
 
@@ -355,10 +395,22 @@ export class SwarmStore {
 
   setActiveSubTab(tab: SwarmSubTab) {
     this.activeSubTab = tab;
+    if (this.currentChatId) {
+      this.subTabByChat.set(this.currentChatId, tab);
+    }
   }
 
   setSelectedChannel(channel: string) {
     this.selectedChannel = channel || 'main';
+    if (this.currentChatId) {
+      this.channelByChat.set(this.currentChatId, this.selectedChannel);
+    }
+  }
+
+  clearChatViewState(chatId: string) {
+    this.selectedByChat.delete(chatId);
+    this.subTabByChat.delete(chatId);
+    this.channelByChat.delete(chatId);
   }
 
   dismissAlert(at: number) {

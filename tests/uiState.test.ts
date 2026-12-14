@@ -1,10 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
+  CHAT_DRAWER_STATES_STORAGE_KEY,
+  clearChatDrawerState,
   clearComposerDraft,
   COMPOSER_DRAFTS_STORAGE_KEY,
+  DEFAULT_CHAT_DRAWER_STATE,
   DEFAULT_UI_STATE,
+  loadChatDrawerState,
   loadComposerDraft,
   loadUiState,
+  moveChatDrawerState,
+  saveChatDrawerState,
   saveComposerDraft,
   saveUiState,
   UI_STATE_STORAGE_KEY
@@ -129,5 +135,31 @@ describe('uiState persistence helpers', () => {
     clearComposerDraft(null);
     clearComposerDraft('chat-b');
     expect(localStorage.getItem(COMPOSER_DRAFTS_STORAGE_KEY)).toBeNull();
+  });
+
+  test('persists, isolates, moves, and clears side window state per chat', () => {
+    expect(loadChatDrawerState('chat-a')).toEqual(DEFAULT_CHAT_DRAWER_STATE);
+    expect(loadChatDrawerState(null)).toEqual(DEFAULT_CHAT_DRAWER_STATE);
+
+    saveChatDrawerState('chat-a', { open: true, tab: 'swarm' });
+    saveChatDrawerState('chat-b', { open: true, tab: 'linear' });
+    saveChatDrawerState(null, { open: true, tab: 'slack' });
+
+    expect(loadChatDrawerState('chat-a')).toEqual({ open: true, tab: 'swarm' });
+    expect(loadChatDrawerState('chat-b')).toEqual({ open: true, tab: 'linear' });
+    expect(loadChatDrawerState(null)).toEqual({ open: true, tab: 'slack' });
+    expect(loadChatDrawerState('chat-c')).toEqual(DEFAULT_CHAT_DRAWER_STATE);
+
+    // Moving new-chat drawer state when the new chat gets persisted
+    moveChatDrawerState(null, 'chat-new-1');
+    expect(loadChatDrawerState(null)).toEqual(DEFAULT_CHAT_DRAWER_STATE);
+    expect(loadChatDrawerState('chat-new-1')).toEqual({ open: true, tab: 'slack' });
+
+    // Clearing removes entries cleanly
+    clearChatDrawerState('chat-a');
+    clearChatDrawerState('chat-b');
+    clearChatDrawerState('chat-new-1');
+    expect(loadChatDrawerState('chat-a')).toEqual(DEFAULT_CHAT_DRAWER_STATE);
+    expect(localStorage.getItem(CHAT_DRAWER_STATES_STORAGE_KEY)).toBeNull();
   });
 });

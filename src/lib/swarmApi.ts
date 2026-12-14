@@ -56,8 +56,8 @@ function qs(params: Record<string, string | number | boolean | undefined | null>
 
 // --- Lifecycle ---------------------------------------------------------------
 
-export function listSwarms(): Promise<SwarmMeta[]> {
-  return swarmReq<SwarmMeta[]>('/api/swarms');
+export function listSwarms(chatId?: string | null): Promise<SwarmMeta[]> {
+  return swarmReq<SwarmMeta[]>(`/api/swarms${qs({ chat_id: chatId ?? undefined })}`);
 }
 
 export function getSwarm(id: string): Promise<SwarmSnapshot> {

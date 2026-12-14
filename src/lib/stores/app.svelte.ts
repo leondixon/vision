@@ -57,10 +57,16 @@ import {
   SIDEBAR_STORAGE_KEY
 } from '../panelResize';
 import {
+  clearChatDrawerState,
   clearComposerDraft,
+  DEFAULT_CHAT_DRAWER_STATE,
   getInitialThreadIdFromLocation,
+  loadChatDrawerState,
   loadUiState,
+  moveChatDrawerState,
+  saveChatDrawerState,
   saveUiState,
+  type ChatDrawerState,
   type ContextDrawerTab,
   type SettingsTab
 } from '../uiState';
@@ -213,8 +219,18 @@ class AppStore {
   editingProject = $state<Project | null>(null);
   lightboxAttachment = $state<Attachment | null>(null);
   toastText = $state<string | null>(null);
-  contextDrawerOpen = $state(AppStore.initialUiState.contextDrawerOpen);
-  contextDrawerTab = $state<ContextDrawerTab>(AppStore.initialUiState.contextDrawerTab);
+  private static initialActiveChatId =
+    getInitialThreadIdFromLocation() ?? AppStore.initialUiState.activeChatId;
+  private static initialDrawerState = loadChatDrawerState(
+    AppStore.initialActiveChatId,
+    {
+      open: AppStore.initialUiState.contextDrawerOpen,
+      tab: AppStore.initialUiState.contextDrawerTab
+    }
+  );
+  contextDrawerOpen = $state(AppStore.initialDrawerState.open);
+  contextDrawerTab = $state<ContextDrawerTab>(AppStore.initialDrawerState.tab);
+  newChatSessionVersion = $state(0);
   handoffModalOpen = $state(false);
   sidebarWidth = $state<number>(
     loadPanelWidth(SIDEBAR_STORAGE_KEY, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
@@ -270,6 +286,28 @@ class AppStore {
       settingsOpen: this.settingsOpen,
       settingsTab: this.settingsTab
     });
+    saveChatDrawerState(this.activeChatId, {
+      open: this.contextDrawerOpen,
+      tab: this.contextDrawerTab
+    });
+  }
+
+  private saveCurrentDrawerState() {
+    saveChatDrawerState(this.activeChatId, {
+      open: this.contextDrawerOpen,
+      tab: this.contextDrawerTab
+    });
+  }
+
+  private applyDrawerState(state: ChatDrawerState) {
+    this.contextDrawerOpen = state.open;
+    this.contextDrawerTab = state.tab;
+  }
+
+  private resetNewChatDrawerState() {
+    clearChatDrawerState(null);
+    this.applyDrawerState(DEFAULT_CHAT_DRAWER_STATE);
+    this.newChatSessionVersion += 1;
   }
 
   get activeAgentId(): string {
@@ -672,6 +710,12 @@ class AppStore {
           const restoredChatId = resolveRestoredActiveChatId(targetChatId, mainChats);
           if (restoredChatId) {
             this.activeChatId = restoredChatId;
+            this.applyDrawerState(
+              loadChatDrawerState(restoredChatId, {
+                open: this.contextDrawerOpen,
+                tab: this.contextDrawerTab
+              })
+            );
             void swarmStore.syncForChat(this.activeChatId);
             if (restoredMessages !== null) {
               this.messages = mergeLoadedMessages(restoredMessages, this.messages, restoredChatId);
@@ -683,6 +727,7 @@ class AppStore {
             this.persistUiState();
           } else if (targetChatId) {
             this.activeChatId = null;
+            this.resetNewChatDrawerState();
             void swarmStore.syncForChat(this.activeChatId);
             this.messages = [];
             this.screenshots = [];
@@ -770,7 +815,11 @@ class AppStore {
       fallbackAgentId: 'agy',
       fallbackModel: this.settings.antigravity_model || 'neon'
     });
+    if (this.activeChatId !== null) {
+      this.saveCurrentDrawerState();
+    }
     this.activeChatId = null;
+    this.resetNewChatDrawerState();
     this.syncSideChatForActiveChat();
     void swarmStore.syncForChat(this.activeChatId);
     this.persistUiState();
@@ -927,8 +976,12 @@ class AppStore {
   async selectChat(chatId: string) {
     if (this.activeChatId === chatId && this.messages.length > 0) return;
     const switchingChat = this.activeChatId !== chatId;
+    if (switchingChat) {
+      this.saveCurrentDrawerState();
+    }
     this.activeChatId = chatId;
     if (switchingChat) {
+      this.applyDrawerState(loadChatDrawerState(chatId));
       this.syncSideChatForActiveChat();
     }
     void swarmStore.syncForChat(this.activeChatId);
@@ -1150,7 +1203,9 @@ class AppStore {
           );
           this.applyPendingDefaults(inherited);
         }
+        this.saveCurrentDrawerState();
         this.activeChatId = null;
+        this.resetNewChatDrawerState();
         void swarmStore.syncForChat(this.activeChatId);
         this.persistUiState();
         this.messages = [];
@@ -1187,6 +1242,8 @@ class AppStore {
         this.activeChatId === chatId ? (this.activeGitDiff?.branch ?? null) : null;
       await api.deleteChat(chatId);
       clearComposerDraft(chatId);
+      clearChatDrawerState(chatId);
+      swarmStore.clearChatViewState(chatId);
       this.chats = this.chats.filter((c) => c.id !== chatId);
       if (this.activeSideChatId === chatId) {
         this.activeSideChatId = null;
@@ -1205,6 +1262,7 @@ class AppStore {
           this.applyPendingDefaults(inherited);
         }
         this.activeChatId = null;
+        this.resetNewChatDrawerState();
         void swarmStore.syncForChat(this.activeChatId);
         this.persistUiState();
         this.messages = [];
@@ -1594,6 +1652,8 @@ class AppStore {
         });
         this.upsertChat(created);
         if (this.activeChatId === null) {
+          this.saveCurrentDrawerState();
+          moveChatDrawerState(null, created.id);
           this.activeChatId = created.id;
           void swarmStore.syncForChat(this.activeChatId);
           this.persistUiState();

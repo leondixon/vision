@@ -49,7 +49,7 @@
   const boardCount = $derived(overview?.board_count ?? snapshot?.board.length ?? 0);
   const tasksDone = $derived(overview?.tasks_done ?? 0);
   const tasksTotal = $derived(overview?.tasks_total ?? 0);
-  const recentAlerts = $derived(swarmStore.alerts.slice(-3).reverse());
+  const recentAlerts = $derived(swarmStore.chatAlerts.slice(-3).reverse());
   const activeTab = $derived(swarmStore.activeSubTab);
 
   // Reset per-swarm UI state whenever the selected swarm changes (from any source: switcher,
@@ -79,7 +79,7 @@
   }
 
   function swarmTitle(id: string): string {
-    return swarmStore.swarms.find((s) => s.id === id)?.title || id;
+    return swarmStore.chatSwarms.find((s) => s.id === id)?.title || id;
   }
 
   function alertText(a: SwarmAlert): string {
@@ -142,7 +142,7 @@
 </script>
 
 <div class="swarm-panel">
-  {#if swarmStore.swarms.length === 0}
+  {#if swarmStore.chatSwarms.length === 0}
     <div class="swarm-scroll">
       {#if swarmStore.listError}
         <section class="swarm-card error" role="alert">
@@ -203,7 +203,7 @@
           {#if !swarmStore.selectedSwarmId}
             <option value="" disabled>Select a clank…</option>
           {/if}
-          {#each swarmStore.swarms as s (s.id)}
+          {#each swarmStore.chatSwarms as s (s.id)}
             <option value={s.id}>
               {statusGlyph(String(s.status))} {s.title || s.id} · #{s.head_seq}
             </option>

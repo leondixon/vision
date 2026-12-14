@@ -1,3 +1,18 @@
+<script module lang="ts">
+  import type { LinearIssue, SlackMessage } from '../types';
+
+  interface ChatDrawerTabState {
+    linearQuery: string;
+    linearStatus: string;
+    selectedIssue: LinearIssue | null;
+    selectedChannel: string;
+    selectedThreadTs: string | null;
+    threadMessages: SlackMessage[];
+  }
+
+  const chatDrawerTabStates = new Map<string, ChatDrawerTabState>();
+</script>
+
 <script lang="ts">
   import {
     X,
@@ -25,11 +40,7 @@
   import GitDiffView from './GitDiffView.svelte';
   import SideChatPanel from './SideChatPanel.svelte';
   import SwarmPanel from './swarm/SwarmPanel.svelte';
-  import type {
-    LinearIssue,
-    SlackChannel,
-    SlackMessage
-  } from '../types';
+  import type { SlackChannel } from '../types';
 
   type PanelTab = 'linear' | 'slack' | 'diff' | 'swarm' | 'sidechat';
   const TABS: { id: PanelTab; label: string }[] = [
@@ -71,14 +82,108 @@
   const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
   const sideChatCount = $derived(store.activeChatSideChats.length);
 
-  // Swarm card on the home launcher: the swarm linked to this chat, else the newest live, else newest.
-  const homeSwarm = $derived(
-    swarmStore.linkedSwarmForChat(store.activeChatId) ??
-      swarmStore.swarms.find((s) => s.status === 'live') ??
-      swarmStore.swarms[0] ??
-      null
-  );
+  // Swarm card on the home launcher: strictly the swarm linked to the active chat.
+  const homeSwarm = $derived(swarmStore.linkedSwarmForChat(store.activeChatId));
   const homeSwarmLive = $derived(homeSwarm?.status === 'live');
+
+  let activeSessionKey = $state<string | null>(null);
+  let lastNewChatVersion = $state<number>(store.newChatSessionVersion);
+
+  function snapshotTabState(): ChatDrawerTabState {
+    return {
+      linearQuery,
+      linearStatus,
+      selectedIssue,
+      selectedChannel,
+      selectedThreadTs,
+      threadMessages: [...threadMessages]
+    };
+  }
+
+  function applyTabState(saved: ChatDrawerTabState | undefined) {
+    linearQuery = saved?.linearQuery ?? '';
+    linearStatus = saved?.linearStatus ?? '';
+    selectedIssue = saved?.selectedIssue ?? null;
+    selectedChannel = saved?.selectedChannel ?? '';
+    selectedThreadTs = saved?.selectedThreadTs ?? null;
+    threadMessages = saved ? [...saved.threadMessages] : [];
+  }
+
+  // Keep Linear and Slack tab state bespoke per chat session.
+  $effect(() => {
+    const nextKey = store.activeChatId ?? '__new__';
+    const nextVersion = store.newChatSessionVersion;
+    untrack(() => {
+      if (activeSessionKey === null) {
+        activeSessionKey = nextKey;
+        lastNewChatVersion = nextVersion;
+        applyTabState(chatDrawerTabStates.get(nextKey));
+        return;
+      }
+
+      if (nextKey === '__new__' && nextVersion !== lastNewChatVersion) {
+        if (activeSessionKey !== '__new__') {
+          chatDrawerTabStates.set(activeSessionKey, snapshotTabState());
+        }
+        chatDrawerTabStates.delete('__new__');
+        activeSessionKey = '__new__';
+        lastNewChatVersion = nextVersion;
+        applyTabState(undefined);
+        return;
+      }
+
+      if (nextKey !== activeSessionKey) {
+        const currentState = snapshotTabState();
+        if (activeSessionKey === '__new__' && !chatDrawerTabStates.has(nextKey)) {
+          // Brand-new chat just got its persisted ID: carry over its tab state.
+          chatDrawerTabStates.delete('__new__');
+          chatDrawerTabStates.set(nextKey, currentState);
+          activeSessionKey = nextKey;
+          lastNewChatVersion = nextVersion;
+          return;
+        }
+        chatDrawerTabStates.set(activeSessionKey, currentState);
+        activeSessionKey = nextKey;
+        lastNewChatVersion = nextVersion;
+        const prevLinearQuery = linearQuery;
+        const prevLinearStatus = linearStatus;
+        const prevSlackChannel = selectedChannel;
+        applyTabState(chatDrawerTabStates.get(nextKey));
+
+        if (store.contextDrawerOpen) {
+          if (
+            store.contextDrawerTab === 'linear' &&
+            (linearQuery !== prevLinearQuery || linearStatus !== prevLinearStatus)
+          ) {
+            void loadLinear();
+          } else if (store.contextDrawerTab === 'slack' && selectedChannel !== prevSlackChannel) {
+            if (selectedChannel) {
+              void loadSlackHistory(selectedChannel);
+            } else if (slackChannels.length > 0) {
+              selectedChannel = slackChannels[0].id || slackChannels[0].name;
+              void loadSlackHistory(selectedChannel);
+            }
+          }
+        }
+      }
+    });
+  });
+
+  $effect(() => {
+    // Persist current chat's tab state when inputs/selections change or before unmount.
+    const key = store.activeChatId ?? '__new__';
+    const state: ChatDrawerTabState = {
+      linearQuery,
+      linearStatus,
+      selectedIssue,
+      selectedChannel,
+      selectedThreadTs,
+      threadMessages: [...threadMessages]
+    };
+    if (activeSessionKey === key) {
+      chatDrawerTabStates.set(key, state);
+    }
+  });
 
   function swarmStatusLabel(status: string): string {
     if (status === 'live') return 'Live';

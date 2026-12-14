@@ -6,12 +6,24 @@ import {
 
 export const UI_STATE_STORAGE_KEY = 'clankers.uiState';
 export const COMPOSER_DRAFTS_STORAGE_KEY = 'clankers.composerDrafts';
+export const CHAT_DRAWER_STATES_STORAGE_KEY = 'clankers.chatDrawerStates';
 export const NEW_CHAT_DRAFT_KEY = '__new__';
 
 const MAX_STORED_DRAFTS = 50;
+const MAX_STORED_DRAWER_STATES = 100;
 
 export type ContextDrawerTab = 'home' | 'linear' | 'slack' | 'diff' | 'swarm' | 'sidechat';
 export type SettingsTab = 'general' | 'agents' | 'providers' | 'integrations';
+
+export interface ChatDrawerState {
+  open: boolean;
+  tab: ContextDrawerTab;
+}
+
+export const DEFAULT_CHAT_DRAWER_STATE: ChatDrawerState = {
+  open: false,
+  tab: 'home'
+};
 
 export interface PersistedUiState {
   activeChatId: string | null;
@@ -202,4 +214,105 @@ export function clearComposerDraft(
   storageKey = COMPOSER_DRAFTS_STORAGE_KEY
 ): void {
   saveComposerDraft(chatId, '', storageKey);
+}
+
+function normalizeDrawerState(value: unknown): ChatDrawerState | null {
+  if (!value || typeof value !== 'object') return null;
+  const obj = value as Record<string, unknown>;
+  return {
+    open: Boolean(obj.open),
+    tab: isContextDrawerTab(obj.tab) ? obj.tab : DEFAULT_CHAT_DRAWER_STATE.tab
+  };
+}
+
+function loadChatDrawerStateMap(storageKey: string): Record<string, ChatDrawerState> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const result: Record<string, ChatDrawerState> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const normalized = normalizeDrawerState(value);
+      if (normalized) result[key] = normalized;
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function saveChatDrawerStateMap(map: Record<string, ChatDrawerState>, storageKey: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const entries = Object.entries(map);
+    if (entries.length === 0) {
+      localStorage.removeItem(storageKey);
+      return;
+    }
+    const trimmed =
+      entries.length > MAX_STORED_DRAWER_STATES
+        ? Object.fromEntries(entries.slice(entries.length - MAX_STORED_DRAWER_STATES))
+        : map;
+    localStorage.setItem(storageKey, JSON.stringify(trimmed));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadChatDrawerState(
+  chatId: string | null | undefined,
+  fallback: ChatDrawerState = DEFAULT_CHAT_DRAWER_STATE,
+  storageKey = CHAT_DRAWER_STATES_STORAGE_KEY
+): ChatDrawerState {
+  const key = getComposerDraftKey(chatId);
+  const map = loadChatDrawerStateMap(storageKey);
+  return map[key] ? { ...map[key] } : { ...fallback };
+}
+
+export function saveChatDrawerState(
+  chatId: string | null | undefined,
+  state: ChatDrawerState,
+  storageKey = CHAT_DRAWER_STATES_STORAGE_KEY
+): void {
+  const key = getComposerDraftKey(chatId);
+  const normalized: ChatDrawerState = {
+    open: Boolean(state.open),
+    tab: isContextDrawerTab(state.tab) ? state.tab : DEFAULT_CHAT_DRAWER_STATE.tab
+  };
+  const map = loadChatDrawerStateMap(storageKey);
+  if (!normalized.open && normalized.tab === DEFAULT_CHAT_DRAWER_STATE.tab) {
+    if (!(key in map)) return;
+    delete map[key];
+  } else {
+    delete map[key];
+    map[key] = normalized;
+  }
+  saveChatDrawerStateMap(map, storageKey);
+}
+
+export function clearChatDrawerState(
+  chatId: string | null | undefined,
+  storageKey = CHAT_DRAWER_STATES_STORAGE_KEY
+): void {
+  saveChatDrawerState(chatId, DEFAULT_CHAT_DRAWER_STATE, storageKey);
+}
+
+export function moveChatDrawerState(
+  fromChatId: string | null | undefined,
+  toChatId: string | null | undefined,
+  storageKey = CHAT_DRAWER_STATES_STORAGE_KEY
+): void {
+  const fromKey = getComposerDraftKey(fromChatId);
+  const toKey = getComposerDraftKey(toChatId);
+  if (fromKey === toKey) return;
+  const map = loadChatDrawerStateMap(storageKey);
+  const existing = map[fromKey];
+  if (existing) {
+    delete map[fromKey];
+    delete map[toKey];
+    map[toKey] = existing;
+    saveChatDrawerStateMap(map, storageKey);
+  }
 }

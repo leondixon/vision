@@ -1,4 +1,4 @@
-use crate::routes::AppState;
+use crate::routes::{AppState, AuthContext};
 use crate::swarm::backends;
 use crate::swarm::types::{
     AddWorkerRequest, ChannelSubRequest, CreateChannelRequest, CreateSwarmRequest,
@@ -12,7 +12,7 @@ use axum::{
         IntoResponse, Response,
     },
     routing::{delete, get, patch, post, put},
-    Json, Router,
+    Extension, Json, Router,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -68,14 +68,28 @@ fn not_found(id: &str) -> Response {
     err_resp(StatusCode::NOT_FOUND, format!("swarm '{}' not found", id))
 }
 
-async fn list_swarms(State(state): State<AppState>) -> impl IntoResponse {
-    Json(state.swarms.list())
+#[derive(Deserialize, Default)]
+struct ListSwarmsQuery {
+    chat_id: Option<String>,
+}
+
+async fn list_swarms(
+    State(state): State<AppState>,
+    Query(q): Query<ListSwarmsQuery>,
+) -> impl IntoResponse {
+    Json(state.swarms.list_for_chat(q.chat_id.as_deref()))
 }
 
 async fn create_swarm(
     State(state): State<AppState>,
-    Json(req): Json<CreateSwarmRequest>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(mut req): Json<CreateSwarmRequest>,
 ) -> Response {
+    if req.chat_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        if let Some(Extension(AuthContext::AgentSession(info))) = auth_ext {
+            req.chat_id = Some(info.chat_id);
+        }
+    }
     match state.swarms.create_swarm(req) {
         Ok(meta) => (StatusCode::CREATED, Json(meta)).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),

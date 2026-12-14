@@ -1822,7 +1822,14 @@ async fn resolve_swarm_id(
             return Ok(id.trim().to_string());
         }
     }
+    let active_chat_id = env::var("CLANKERS_CHAT_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut req = client.get(format!("{base_url}/api/swarms"));
+    if let Some(ref cid) = active_chat_id {
+        req = req.query(&[("chat_id", cid.as_str())]);
+    }
     if let Some(tok) = token {
         req = req.bearer_auth(tok);
     }
@@ -1834,6 +1841,21 @@ async fn resolve_swarm_id(
         .json()
         .await
         .map_err(|e| format!("Failed to parse swarms list: {e}"))?;
+
+    if let Some(ref cid) = active_chat_id {
+        if let Some(found) = list
+            .iter()
+            .find(|s| s.get("status").and_then(Value::as_str).unwrap_or("") != "stopped")
+        {
+            if let Some(id) = found.get("id").and_then(Value::as_str) {
+                return Ok(id.to_string());
+            }
+        }
+        return Err(format!(
+            "No active clank found for chat `{cid}`; create one with `clankers clank init` or pass `--clank <id>`."
+        ));
+    }
+
     let cwd = env::current_dir()
         .ok()
         .and_then(|p| std::fs::canonicalize(p).ok())

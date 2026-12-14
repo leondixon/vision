@@ -135,14 +135,38 @@ impl SwarmManager {
     }
 
     pub fn list(&self) -> Vec<SwarmMeta> {
+        self.list_for_chat(None)
+    }
+
+    pub fn list_for_chat(&self, chat_id: Option<&str>) -> Vec<SwarmMeta> {
+        let chat_filter = chat_id.map(str::trim).filter(|s| !s.is_empty());
         let insts: Vec<Arc<SwarmInstance>> =
             self.instances.read().unwrap().values().cloned().collect();
         let mut out: Vec<SwarmMeta> = insts
             .into_iter()
             .filter_map(|i| i.store.get_meta().ok())
+            .filter(|m| match chat_filter {
+                Some(cid) => m.chat_id.as_deref() == Some(cid),
+                None => true,
+            })
             .collect();
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         out
+    }
+
+    pub fn stop_for_chat(&self, chat_id: &str) -> usize {
+        let insts: Vec<Arc<SwarmInstance>> =
+            self.instances.read().unwrap().values().cloned().collect();
+        let mut stopped = 0;
+        for inst in insts {
+            if let Ok(meta) = inst.store.get_meta() {
+                if meta.chat_id.as_deref() == Some(chat_id) && meta.status != "stopped" {
+                    inst.stop();
+                    stopped += 1;
+                }
+            }
+        }
+        stopped
     }
 
     pub fn stop_swarm(&self, id: &str) -> Result<SwarmMeta, String> {
@@ -170,5 +194,56 @@ impl SwarmManager {
         for inst in insts {
             inst.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acp_manager::SessionTokenStore;
+    use crate::ws::EventHub;
+
+    #[test]
+    fn lists_and_stops_swarms_scoped_by_chat_id() {
+        let tmp = std::env::temp_dir().join(format!("clankers-swarm-scope-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mgr = SwarmManager::new(tmp.clone(), 47821, EventHub::new(), SessionTokenStore::new());
+
+        let s1 = mgr
+            .create_swarm(CreateSwarmRequest {
+                title: "Chat A clank".into(),
+                id: Some("clank-a".into()),
+                repo_root: Some(tmp.to_string_lossy().to_string()),
+                chat_id: Some("chat-a".into()),
+                stall_secs: 0,
+            })
+            .unwrap();
+        let s2 = mgr
+            .create_swarm(CreateSwarmRequest {
+                title: "Chat B clank".into(),
+                id: Some("clank-b".into()),
+                repo_root: Some(tmp.to_string_lossy().to_string()),
+                chat_id: Some("chat-b".into()),
+                stall_secs: 0,
+            })
+            .unwrap();
+        assert_eq!(s1.chat_id.as_deref(), Some("chat-a"));
+        assert_eq!(s2.chat_id.as_deref(), Some("chat-b"));
+
+        assert_eq!(mgr.list().len(), 2);
+        let a_list = mgr.list_for_chat(Some("chat-a"));
+        assert_eq!(a_list.len(), 1);
+        assert_eq!(a_list[0].id, "clank-a");
+
+        let c_list = mgr.list_for_chat(Some("chat-c"));
+        assert!(c_list.is_empty());
+
+        let stopped = mgr.stop_for_chat("chat-a");
+        assert_eq!(stopped, 1);
+        assert_eq!(mgr.list_for_chat(Some("chat-a"))[0].status, "stopped");
+        assert_eq!(mgr.list_for_chat(Some("chat-b"))[0].status, "live");
+
+        mgr.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

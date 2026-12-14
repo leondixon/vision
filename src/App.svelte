@@ -20,11 +20,8 @@
     Boolean(window.clankers?.isElectron && window.clankers?.platform === 'darwin');
   const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
   const sideChatCount = $derived(store.activeChatSideChats.length);
-  /** Swarm to surface in the titlebar: the one linked to this chat, else the newest live swarm. */
-  const pillSwarm = $derived(
-    swarmStore.linkedSwarmForChat(store.activeChatId) ??
-      (swarmStore.hasLiveSwarm ? (swarmStore.swarms.find((s) => s.status === 'live') ?? null) : null)
-  );
+  /** Swarm to surface in the titlebar: strictly the clank linked to the active chat. */
+  const pillSwarm = $derived(swarmStore.linkedSwarmForChat(store.activeChatId));
   const pillSwarmLive = $derived(pillSwarm?.status === 'live');
   const pillSwarmActive = $derived(pillSwarm?.active_members ?? 0);
 
