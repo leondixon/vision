@@ -2177,3 +2177,372 @@ async fn test_acp_session_persists_and_resumes_across_manager_restart() {
     let _ = restarted_mgr.evict_chat_sessions(&chat_id).await;
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_acp_stop_cancel_keeps_live_session_and_resumes_next_message() {
+    let (_addr, state, server_handle) = spawn_test_server("").await;
+    std::env::set_var("MOCK_ACP_FAST", "1");
+
+    let cwd = std::env::temp_dir();
+    let cwd_str = cwd.to_string_lossy().to_string();
+    let settings = AppSettings {
+        execution_mode: "Off".into(),
+        antigravity_working_dir: cwd_str.clone(),
+        ..Default::default()
+    };
+
+    let chat_id = "chat-acp-stop-keeps-session".to_string();
+
+    // Turn 1: normal turn establishes session + context
+    let (tx1, mut rx1) = mpsc::channel::<AcpStreamEvent>(64);
+    let (_cancel_tx1, cancel_rx1) = oneshot::channel::<()>();
+    let req1 = AcpTurnRequest {
+        chat_id: chat_id.clone(),
+        agent_id: "mock".into(),
+        model: Some("mock-default".into()),
+        project: None,
+        workspace_override: None,
+        branch: None,
+        history: vec![mock_user_message("m1", &chat_id, "INITIAL_CONTEXT_TOKEN_AAA")],
+        context_block: String::new(),
+        settings: settings.clone(),
+        attachments_dir: state.db.attachments_dir.clone(),
+    };
+    state
+        .acp_manager
+        .stream_turn(req1, tx1, cancel_rx1)
+        .await
+        .expect("turn 1 should succeed");
+    while rx1.recv().await.is_some() {}
+
+    let sid1 = state
+        .acp_manager
+        .get_live_session_id(&chat_id, "mock", &cwd_str)
+        .await
+        .expect("turn 1 session should be live");
+
+    // Turn 2: streaming turn cancelled mid-execution (Stop button)
+    let (tx2, mut rx2) = mpsc::channel::<AcpStreamEvent>(64);
+    let (cancel_tx2, cancel_rx2) = oneshot::channel::<()>();
+    let mgr2 = state.acp_manager.clone();
+    let req2 = AcpTurnRequest {
+        chat_id: chat_id.clone(),
+        agent_id: "mock".into(),
+        model: Some("mock-default".into()),
+        project: None,
+        workspace_override: None,
+        branch: None,
+        history: vec![
+            mock_user_message("m1", &chat_id, "INITIAL_CONTEXT_TOKEN_AAA"),
+            mock_user_message("m2", &chat_id, "waitcancel STOPPED_TURN_TOKEN_BBB"),
+        ],
+        context_block: String::new(),
+        settings: settings.clone(),
+        attachments_dir: state.db.attachments_dir.clone(),
+    };
+    let turn2_handle = tokio::spawn(async move { mgr2.stream_turn(req2, tx2, cancel_rx2).await });
+
+    // Wait for partial chunk, then trigger Stop (cancel_tx2)
+    let mut saw_partial = false;
+    while let Some(ev) = rx2.recv().await {
+        if let AcpStreamEvent::Delta(t) = ev {
+            if t.contains("Partial output before cancel") {
+                saw_partial = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_partial, "expected partial output before clicking Stop");
+    let _ = cancel_tx2.send(());
+    while rx2.recv().await.is_some() {}
+    turn2_handle
+        .await
+        .unwrap()
+        .expect("cancelled turn should exit cleanly");
+
+    // Live session must STILL be alive with the exact same sessionId!
+    let sid_after_stop = state
+        .acp_manager
+        .get_live_session_id(&chat_id, "mock", &cwd_str)
+        .await
+        .expect("ACP session must stay live after Stop");
+    assert_eq!(
+        sid1, sid_after_stop,
+        "Stop must keep the same ACP sessionId instead of resetting"
+    );
+
+    // Turn 3: next message resumes on the same session and sends only m3 (not m1/m2)
+    let (tx3, mut rx3) = mpsc::channel::<AcpStreamEvent>(64);
+    let (_cancel_tx3, cancel_rx3) = oneshot::channel::<()>();
+    let req3 = AcpTurnRequest {
+        chat_id: chat_id.clone(),
+        agent_id: "mock".into(),
+        model: Some("mock-default".into()),
+        project: None,
+        workspace_override: None,
+        branch: None,
+        history: vec![
+            mock_user_message("m1", &chat_id, "INITIAL_CONTEXT_TOKEN_AAA"),
+            mock_user_message("m2", &chat_id, "waitcancel STOPPED_TURN_TOKEN_BBB"),
+            mock_user_message("m3", &chat_id, "promptcheck RESUMED_AFTER_STOP_CCC"),
+        ],
+        context_block: String::new(),
+        settings: settings.clone(),
+        attachments_dir: state.db.attachments_dir.clone(),
+    };
+    state
+        .acp_manager
+        .stream_turn(req3, tx3, cancel_rx3)
+        .await
+        .expect("turn 3 after stop should succeed");
+    let mut out3 = String::new();
+    while let Some(ev) = rx3.recv().await {
+        if let AcpStreamEvent::Delta(t) = ev {
+            out3.push_str(&t);
+        }
+    }
+    let sid3 = state
+        .acp_manager
+        .get_live_session_id(&chat_id, "mock", &cwd_str)
+        .await
+        .expect("session should remain live after turn 3");
+    assert_eq!(sid1, sid3, "turn 3 must reuse the exact same session");
+    assert!(out3.contains("RESUMED_AFTER_STOP_CCC"));
+    assert!(
+        !out3.contains("INITIAL_CONTEXT_TOKEN_AAA"),
+        "turn 3 must NOT re-send prior messages after Stop, got: {out3}"
+    );
+    assert!(
+        !out3.contains("STOPPED_TURN_TOKEN_BBB"),
+        "turn 3 must NOT re-send the stopped message, got: {out3}"
+    );
+
+    let _ = state.acp_manager.evict_chat_sessions(&chat_id).await;
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_acp_keeps_session_on_noop_patch_branch_switch_and_transient_error() {
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    std::env::set_var("MOCK_ACP_FAST", "1");
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Create a temp git repo with main and dev branches
+    let repo_dir =
+        std::env::temp_dir().join(format!("clankers-keep-ctx-repo-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@clankers.local"]);
+    run_git(&["config", "user.name", "Clankers Test"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial"]);
+    run_git(&["checkout", "-b", "dev"]);
+    run_git(&["checkout", "main"]);
+
+    let repo_str = repo_dir.to_string_lossy().to_string();
+    let proj = state
+        .db
+        .create_project(CreateProjectReq {
+            name: "KeepCtxRepo".into(),
+            description: String::new(),
+            path: Some(repo_str.clone()),
+            color: String::new(),
+        })
+        .unwrap();
+
+    let chat = state
+        .db
+        .create_chat(CreateChatReq {
+            title: Some("Context Persistence Chat".into()),
+            model: Some("mock-default".into()),
+            agent_id: Some("mock".into()),
+            project_id: Some(proj.id.clone()),
+            branch: Some("main".into()),
+            worktree_path: None,
+            use_worktree: false,
+            worktree_hint: None,
+            handoff_from_chat_id: None,
+            parent_chat_id: None,
+            quoted_text: None,
+        })
+        .unwrap();
+
+    let settings = AppSettings {
+        execution_mode: "Off".into(),
+        antigravity_working_dir: repo_str.clone(),
+        ..Default::default()
+    };
+
+    // Turn 1 establishes session
+    let (tx1, mut rx1) = mpsc::channel::<AcpStreamEvent>(64);
+    let (_cancel_tx1, cancel_rx1) = oneshot::channel::<()>();
+    state
+        .acp_manager
+        .stream_turn(
+            AcpTurnRequest {
+                chat_id: chat.id.clone(),
+                agent_id: "mock".into(),
+                model: Some("mock-default".into()),
+                project: Some(proj.clone()),
+                workspace_override: None,
+                branch: Some("main".into()),
+                history: vec![mock_user_message("m1", &chat.id, "CTX_ORIGIN_111")],
+                context_block: String::new(),
+                settings: settings.clone(),
+                attachments_dir: state.db.attachments_dir.clone(),
+            },
+            tx1,
+            cancel_rx1,
+        )
+        .await
+        .expect("turn 1 should succeed");
+    while rx1.recv().await.is_some() {}
+
+    let sid1 = state
+        .acp_manager
+        .get_live_session_id(&chat.id, "mock", &repo_str)
+        .await
+        .expect("turn 1 session should be live");
+
+    // 1. No-op PATCH with same project_id and agent_id must NOT evict session
+    let noop_resp = client
+        .patch(format!("{base}/api/chats/{}", chat.id))
+        .json(&json!({
+            "project_id": proj.id,
+            "agent_id": "mock"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(noop_resp.status(), 200);
+    assert_eq!(
+        state
+            .acp_manager
+            .get_live_session_id(&chat.id, "mock", &repo_str)
+            .await
+            .as_deref(),
+        Some(sid1.as_str()),
+        "no-op PATCH must not evict live ACP session"
+    );
+
+    // 2. In-place branch switch (main -> dev) must NOT evict session
+    let branch_resp = client
+        .patch(format!("{base}/api/chats/{}", chat.id))
+        .json(&json!({ "branch": "dev" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(branch_resp.status(), 200);
+    assert_eq!(
+        state
+            .acp_manager
+            .get_live_session_id(&chat.id, "mock", &repo_str)
+            .await
+            .as_deref(),
+        Some(sid1.as_str()),
+        "in-place branch checkout must keep ACP session"
+    );
+
+    // 3. Transient turn error must keep persisted session so next turn resumes sid1
+    let (tx_err, mut rx_err) = mpsc::channel::<AcpStreamEvent>(64);
+    let (_cancel_tx_err, cancel_rx_err) = oneshot::channel::<()>();
+    let err_res = state
+        .acp_manager
+        .stream_turn(
+            AcpTurnRequest {
+                chat_id: chat.id.clone(),
+                agent_id: "mock".into(),
+                model: Some("mock-default".into()),
+                project: Some(proj.clone()),
+                workspace_override: None,
+                branch: Some("dev".into()),
+                history: vec![
+                    mock_user_message("m1", &chat.id, "CTX_ORIGIN_111"),
+                    mock_user_message("m2", &chat.id, "trigger_transient_error"),
+                ],
+                context_block: String::new(),
+                settings: settings.clone(),
+                attachments_dir: state.db.attachments_dir.clone(),
+            },
+            tx_err,
+            cancel_rx_err,
+        )
+        .await;
+    while rx_err.recv().await.is_some() {}
+    assert!(err_res.is_err(), "simulated transient error should return Err");
+
+    // Persisted session must STILL be in SQLite!
+    let persisted_after_err = state
+        .db
+        .get_acp_session(&chat.id, "mock", &repo_str)
+        .unwrap()
+        .expect("persisted ACP session must survive transient turn error");
+    assert_eq!(persisted_after_err.session_id, sid1);
+
+    // Next turn recovers and resumes sid1 without re-sending m1
+    let (tx3, mut rx3) = mpsc::channel::<AcpStreamEvent>(64);
+    let (_cancel_tx3, cancel_rx3) = oneshot::channel::<()>();
+    state
+        .acp_manager
+        .stream_turn(
+            AcpTurnRequest {
+                chat_id: chat.id.clone(),
+                agent_id: "mock".into(),
+                model: Some("mock-default".into()),
+                project: Some(proj.clone()),
+                workspace_override: None,
+                branch: Some("dev".into()),
+                history: vec![
+                    mock_user_message("m1", &chat.id, "CTX_ORIGIN_111"),
+                    mock_user_message("m3", &chat.id, "promptcheck RECOVERED_TURN_333"),
+                ],
+                context_block: String::new(),
+                settings: settings.clone(),
+                attachments_dir: state.db.attachments_dir.clone(),
+            },
+            tx3,
+            cancel_rx3,
+        )
+        .await
+        .expect("recovery turn after transient error should succeed");
+    let mut out3 = String::new();
+    while let Some(ev) = rx3.recv().await {
+        if let AcpStreamEvent::Delta(t) = ev {
+            out3.push_str(&t);
+        }
+    }
+    let sid3 = state
+        .acp_manager
+        .get_live_session_id(&chat.id, "mock", &repo_str)
+        .await
+        .expect("recovered session should be live");
+    assert_eq!(
+        sid1, sid3,
+        "recovery turn after transient error must resume the same ACP sessionId"
+    );
+    assert!(out3.contains("RECOVERED_TURN_333"));
+    assert!(
+        !out3.contains("CTX_ORIGIN_111"),
+        "resumed session after transient error should not re-send m1, got: {out3}"
+    );
+
+    let _ = state.acp_manager.evict_chat_sessions(&chat.id).await;
+    let _ = std::fs::remove_dir_all(&repo_dir);
+    server_handle.abort();
+}

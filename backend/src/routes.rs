@@ -520,6 +520,12 @@ async fn update_chat(
     Path(id): Path<String>,
     Json(mut req): Json<UpdateChatReq>,
 ) -> Response {
+    let existing_chat = match state.db.get_chat(&id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
     let wants_worktree = req.use_worktree;
     let requested_branch = req
         .branch
@@ -533,14 +539,18 @@ async fn update_chat(
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
 
-    let mut workspace_changed = false;
+    let existing_wt = existing_chat
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut workspace_changed = match req.worktree_path.as_deref().map(str::trim) {
+        Some("") => existing_wt.is_some(),
+        Some(wt) => existing_wt != Some(wt),
+        None => false,
+    };
 
     if wants_worktree || (requested_branch.is_some() && !has_explicit_wt) {
-        let existing_chat = match state.db.get_chat(&id) {
-            Ok(Some(c)) => c,
-            Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
-            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
         let effective_project_id = match req.project_id.as_deref().map(str::trim) {
             Some("") => None,
             Some(pid) => Some(pid.to_string()),
@@ -600,14 +610,18 @@ async fn update_chat(
                 Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
             }
         } else if let Some(target_branch) = requested_branch {
-            let already_on_same_wt = existing_chat.worktree_path.is_some()
+            let already_on_same_wt = existing_wt.is_some()
                 && existing_chat.branch.as_deref() == Some(target_branch.as_str());
             if !already_on_same_wt {
                 match git_diff::checkout_git_branch(&repo_path, &target_branch).await {
                     Ok(checked_out) => {
                         req.branch = Some(checked_out);
                         req.worktree_path = Some(String::new());
-                        workspace_changed = true;
+                        // Switching branches in-place in the same repo keeps the same cwd
+                        // and chat context; only mark workspace_changed if leaving a worktree.
+                        if existing_wt.is_some() {
+                            workspace_changed = true;
+                        }
                     }
                     Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
                 }
@@ -615,7 +629,16 @@ async fn update_chat(
         }
     }
 
-    let should_evict = req.project_id.is_some() || req.agent_id.is_some() || workspace_changed;
+    let project_changed = match req.project_id.as_deref().map(str::trim) {
+        Some("") => existing_chat.project_id.is_some(),
+        Some(pid) => existing_chat.project_id.as_deref() != Some(pid),
+        None => false,
+    };
+    let agent_changed = match req.agent_id.as_deref().map(str::trim) {
+        Some(aid) if !aid.is_empty() => existing_chat.agent_id != aid,
+        _ => false,
+    };
+    let should_evict = project_changed || agent_changed || workspace_changed;
     match state.db.update_chat(&id, req) {
         Ok(Some(chat)) => {
             if should_evict {

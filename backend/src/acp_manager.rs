@@ -34,6 +34,7 @@ const STRIPPED_CREDENTIAL_ENV_VARS: [&str; 4] = [
 
 const PERMISSION_TIMEOUT_SECS: u64 = 300;
 const HANDSHAKE_TIMEOUT_SECS: u64 = 30;
+const CANCEL_GRACE_SECS: u64 = 5;
 
 // ============================================================================
 // Scoped Agent Session Tokens
@@ -763,34 +764,63 @@ impl AcpSessionManager {
 
         let mut turn_result: Result<(), String> = Ok(());
         let mut saw_error_or_eof = false;
+        let mut cancelled = false;
+        let mut cancel_deadline: Option<tokio::time::Instant> = None;
         let mut emitted_turn_usage = false;
 
         loop {
-            let next_line = tokio::select! {
-                _ = &mut cancel_rx => {
-                    let cancel_sid = session.session_id.clone();
-                    let _ = session.send_json(&json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/cancel",
-                        "params": { "sessionId": cancel_sid }
-                    })).await;
-                    let _ = session.child.kill().await;
-                    saw_error_or_eof = true;
-                    break;
+            let next_line = if cancelled {
+                let deadline = cancel_deadline
+                    .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(CANCEL_GRACE_SECS));
+                match tokio::time::timeout_at(deadline, session.stdout.next_line()).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        // Agent did not finish cancelling within grace window; recycle process
+                        // while still keeping the persisted session_id so the next turn resumes.
+                        saw_error_or_eof = true;
+                        break;
+                    }
                 }
-                res = session.stdout.next_line() => res,
+            } else {
+                tokio::select! {
+                    _ = &mut cancel_rx => {
+                        cancelled = true;
+                        cancel_deadline = Some(
+                            tokio::time::Instant::now() + Duration::from_secs(CANCEL_GRACE_SECS)
+                        );
+                        let cancel_sid = session.session_id.clone();
+                        if session
+                            .send_json(&json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/cancel",
+                                "params": { "sessionId": cancel_sid }
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            saw_error_or_eof = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    res = session.stdout.next_line() => res,
+                }
             };
 
             let line = match next_line {
                 Ok(Some(l)) => l,
                 Ok(None) => {
                     saw_error_or_eof = true;
-                    turn_result = Err("ACP agent process exited unexpectedly".to_string());
+                    if !cancelled {
+                        turn_result = Err("ACP agent process exited unexpectedly".to_string());
+                    }
                     break;
                 }
                 Err(e) => {
                     saw_error_or_eof = true;
-                    turn_result = Err(format!("Failed reading ACP output: {e}"));
+                    if !cancelled {
+                        turn_result = Err(format!("Failed reading ACP output: {e}"));
+                    }
                     break;
                 }
             };
@@ -808,12 +838,14 @@ impl AcpSessionManager {
                 && msg.get("method").is_none()
             {
                 if let Some(err) = msg.get("error") {
-                    let emsg = err
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("ACP session/prompt error")
-                        .to_string();
-                    turn_result = Err(emsg);
+                    if !cancelled {
+                        let emsg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ACP session/prompt error")
+                            .to_string();
+                        turn_result = Err(emsg);
+                    }
                 } else if !emitted_turn_usage {
                     if let Some(usage) = parse_prompt_result_usage(
                         msg.get("result").unwrap_or(&Value::Null),
@@ -839,25 +871,33 @@ impl AcpSessionManager {
 
                     match kind {
                         "agent_message_chunk" => {
-                            if let Some(text) = extract_content_text(update) {
-                                if !text.is_empty() {
-                                    let _ = tx.send(AcpStreamEvent::Delta(text)).await;
+                            if !cancelled {
+                                if let Some(text) = extract_content_text(update) {
+                                    if !text.is_empty() {
+                                        let _ = tx.send(AcpStreamEvent::Delta(text)).await;
+                                    }
                                 }
                             }
                         }
                         "agent_thought_chunk" => {
-                            if let Some(text) = extract_content_text(update) {
-                                if !text.is_empty() {
-                                    let _ = tx.send(AcpStreamEvent::Thought(text)).await;
+                            if !cancelled {
+                                if let Some(text) = extract_content_text(update) {
+                                    if !text.is_empty() {
+                                        let _ = tx.send(AcpStreamEvent::Thought(text)).await;
+                                    }
                                 }
                             }
                         }
                         "plan" | "plan_update" => {
-                            let entries = parse_plan_entries(update);
-                            let _ = tx.send(AcpStreamEvent::Plan(entries)).await;
+                            if !cancelled {
+                                let entries = parse_plan_entries(update);
+                                let _ = tx.send(AcpStreamEvent::Plan(entries)).await;
+                            }
                         }
                         "plan_removed" => {
-                            let _ = tx.send(AcpStreamEvent::Plan(Vec::new())).await;
+                            if !cancelled {
+                                let _ = tx.send(AcpStreamEvent::Plan(Vec::new())).await;
+                            }
                         }
                         "available_commands_update" => {
                             self.record_available_commands(&agent_cfg.id, &cwd_str, update);
@@ -874,6 +914,9 @@ impl AcpSessionManager {
                             }
                         }
                         "tool_call" | "tool_call_update" => {
+                            if cancelled {
+                                continue;
+                            }
                             let tc = parse_tool_call_record(update, kind == "tool_call");
                             let is_mutating_complete = tc.status == "completed"
                                 && matches!(
@@ -970,7 +1013,12 @@ impl AcpSessionManager {
 
                     let auto_allow = is_bypass || session.allow_always;
 
-                    let decision = if auto_allow {
+                    let decision = if cancelled {
+                        PermissionDecisionReq {
+                            outcome: "cancelled".into(),
+                            option_id: None,
+                        }
+                    } else if auto_allow {
                         let chosen = options
                             .iter()
                             .find(|o| o.kind == "allow_once" || o.kind == "allow_always")
@@ -1020,7 +1068,10 @@ impl AcpSessionManager {
                             }
                             _ = &mut cancel_rx => {
                                 self.pending_permissions.lock().await.remove(&perm_id);
-                                saw_error_or_eof = true;
+                                cancelled = true;
+                                cancel_deadline = Some(
+                                    tokio::time::Instant::now() + Duration::from_secs(CANCEL_GRACE_SECS)
+                                );
                                 PermissionDecisionReq {
                                     outcome: "cancelled".into(),
                                     option_id: None,
@@ -1087,13 +1138,26 @@ impl AcpSessionManager {
 
                     if let Err(e) = session.send_json(&rpc_response).await {
                         saw_error_or_eof = true;
-                        turn_result = Err(e);
+                        if !cancelled {
+                            turn_result = Err(e);
+                        }
                         break;
                     }
 
-                    if saw_error_or_eof {
-                        let _ = session.child.kill().await;
-                        break;
+                    if cancelled {
+                        let cancel_sid = session.session_id.clone();
+                        if session
+                            .send_json(&json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/cancel",
+                                "params": { "sessionId": cancel_sid }
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            saw_error_or_eof = true;
+                            break;
+                        }
                     }
                 }
                 _ => {
@@ -1113,7 +1177,7 @@ impl AcpSessionManager {
             }
         }
 
-        if turn_result.is_ok() && !saw_error_or_eof {
+        if turn_result.is_ok() {
             for m in &req.history {
                 session.sent_message_ids.insert(m.id.clone());
             }
@@ -1128,13 +1192,15 @@ impl AcpSessionManager {
                 last_context_size: session.last_context_size,
             };
             let _ = self.db.upsert_acp_session(&persisted);
-        } else {
+        }
+
+        if turn_result.is_err() || saw_error_or_eof {
             let _ = session.child.kill().await;
             drop(session);
             self.sessions.lock().await.remove(&key);
-            if turn_result.is_err() {
-                let _ = self.db.delete_acp_session(&req.chat_id, &agent_cfg.id, &cwd_str);
-            }
+            // Keep any persisted ACP session row in SQLite so transient turn errors
+            // (rate limits, network hiccups, subprocess crashes) can resume on the next turn;
+            // stale/expired sessions are pruned only if session/resume + session/load both fail.
         }
 
         // Refresh git diff at turn end
@@ -1460,6 +1526,23 @@ impl AcpSessionManager {
         };
         let _ = session_resp;
         session.session_id = session_id.clone();
+
+        // Persist the session ID immediately after creation/resume so even a restart
+        // during turn 1 retains the ACP session.
+        let initial_persisted = PersistedAcpSession {
+            chat_id: chat_id.to_string(),
+            agent_id: agent_cfg.id.clone(),
+            cwd: cwd_str.clone(),
+            session_id: session_id.clone(),
+            sent_message_ids: session.sent_message_ids.iter().cloned().collect(),
+            model: if !effective_model.is_empty() {
+                effective_model.to_string()
+            } else {
+                session.current_model.clone()
+            },
+            last_context_size: session.last_context_size,
+        };
+        let _ = self.db.upsert_acp_session(&initial_persisted);
 
         // 3. Best-effort `session/set_mode`
         // Note: `agy acp` enables bypass/Turbo via `--dangerously-skip-permissions` at spawn time

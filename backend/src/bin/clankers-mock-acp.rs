@@ -272,6 +272,9 @@ fn main() {
                     send_json(&mut out, &json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }));
                 }
             }
+            "session/cancel" => {
+                // Notification received outside an active prompt; keep session alive.
+            }
             "session/prompt" => {
                 let sid = params
                     .get("sessionId")
@@ -280,6 +283,59 @@ fn main() {
                     .to_string();
                 let prompt_text = extract_prompt_text(&params);
                 let lower = prompt_text.to_lowercase();
+
+                if lower.contains("trigger_transient_error") {
+                    if let Some(req_id) = id {
+                        send_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": "Simulated transient rate limit error"
+                                }
+                            }),
+                        );
+                    }
+                    continue;
+                }
+
+                if lower.contains("waitcancel") {
+                    send_update(
+                        &mut out,
+                        &sid,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": "Partial output before cancel" }
+                        }),
+                    );
+                    let mut cancel_line = String::new();
+                    loop {
+                        cancel_line.clear();
+                        let n = reader.read_line(&mut cancel_line).unwrap_or_default();
+                        if n == 0 {
+                            break;
+                        }
+                        let Ok(cv) = serde_json::from_str::<Value>(cancel_line.trim()) else {
+                            continue;
+                        };
+                        if cv.get("method").and_then(Value::as_str) == Some("session/cancel") {
+                            break;
+                        }
+                    }
+                    if let Some(req_id) = id {
+                        send_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": { "stopReason": "cancelled" }
+                            }),
+                        );
+                    }
+                    continue;
+                }
 
                 // 1. Emit initial ACP plan (task breakdown)
                 send_update(
