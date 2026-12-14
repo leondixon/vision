@@ -92,6 +92,7 @@ export class SwarmStore {
   );
 
   private currentChatId: string | null = null;
+  private lastAlertAt = 0;
   private autoSelected = false;
   private snapshotRequestId = 0;
   private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
@@ -218,8 +219,8 @@ export class SwarmStore {
     const swarmId = this.selectedSwarmId;
     const body = text.trim();
     if (!swarmId || !body) return false;
-    const resolvedChannel =
-      channel ?? (this.selectedChannel && this.selectedChannel !== 'all' ? this.selectedChannel : undefined);
+    const rawChannel = channel ?? this.selectedChannel;
+    const resolvedChannel = rawChannel && rawChannel !== 'all' ? rawChannel : undefined;
     this.actionError = null;
     if (wsClient.isConnected) {
       const sent = wsClient.sendSwarmPost({
@@ -411,7 +412,9 @@ export class SwarmStore {
   // ---------------------------------------------------------------------------
 
   private pushAlert(alert: SwarmAlert) {
-    this.alerts = [...this.alerts, alert].slice(-MAX_ALERTS);
+    // `at` doubles as a unique key, so keep it strictly monotonic.
+    this.lastAlertAt = Math.max(Date.now(), this.lastAlertAt + 1);
+    this.alerts = [...this.alerts, { ...alert, at: this.lastAlertAt }].slice(-MAX_ALERTS);
   }
 
   private applyMeta(meta: SwarmMeta) {
@@ -525,7 +528,10 @@ export class SwarmStore {
         for (const node of snap.graph.nodes) {
           if (node.id === event.name) node.state = event.state;
         }
-        if (event.state === 'killed') this.syncActiveMemberCount(swarmId);
+        if (event.state === 'killed') {
+          this.syncActiveMemberCount(swarmId);
+          this.scheduleSnapshotRefresh(swarmId);
+        }
         break;
       }
       case 'member_activity':
@@ -554,6 +560,8 @@ export class SwarmStore {
             node.model = event.model;
           }
         }
+        // The event carries no `family`; re-fetch so cross-family switches stay accurate.
+        this.scheduleSnapshotRefresh(swarmId);
         break;
       case 'member_usage':
         this.updateMember(snap, event.name, (m) => {

@@ -20,7 +20,9 @@ import type {
 } from './swarmTypes';
 
 async function swarmReq<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = {};
+  // Only declare JSON when a body is sent: axum rejects an empty body with a JSON content-type.
+  if (init?.body !== undefined && init?.body !== null) headers['Content-Type'] = 'application/json';
   const token = getAuthToken();
   if (token) headers['Authorization'] = `Bearer ${token}`;
   const res = await fetch(`${getApiBase()}${path}`, {
@@ -160,8 +162,15 @@ export function changeSwarmMemberModel(
   });
 }
 
-export function killSwarmMember(id: string, name: string): Promise<{ killed: string[] }> {
-  return swarmReq(`/api/swarms/${enc(id)}/members/${enc(name)}`, { method: 'DELETE' });
+export function killSwarmMember(
+  id: string,
+  name: string,
+  caller?: string
+): Promise<{ killed: string[] }> {
+  return swarmReq(`/api/swarms/${enc(id)}/members/${enc(name)}`, {
+    method: 'DELETE',
+    body: JSON.stringify(caller ? { caller } : {})
+  });
 }
 
 // --- Graph -------------------------------------------------------------------
