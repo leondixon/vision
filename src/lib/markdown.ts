@@ -409,7 +409,29 @@ function renderListBlock(
   const parts: string[] = [];
   let i = startIndex;
 
+  const openListTag = (tag: 'ul' | 'ol', isTask: boolean, startNum: number | null): string => {
+    const attrs: string[] = [];
+    if (isTask) attrs.push('class="task-list"');
+    if (tag === 'ol' && startNum !== null && Number.isFinite(startNum) && startNum !== 1) {
+      attrs.push(`start="${startNum}"`);
+    }
+    return attrs.length > 0 ? `<${tag} ${attrs.join(' ')}>` : `<${tag}>`;
+  };
+
   while (i < lines.length) {
+    if (lines[i].trim() === '') {
+      // Allow loose lists (blank lines between list items) without splitting into separate <ol>/<ul> blocks
+      let nextNonBlank = i + 1;
+      while (nextNonBlank < lines.length && lines[nextNonBlank].trim() === '') {
+        nextNonBlank += 1;
+      }
+      if (nextNonBlank < lines.length && LIST_ITEM_RE.test(lines[nextNonBlank])) {
+        i = nextNonBlank;
+        continue;
+      }
+      break;
+    }
+
     const match = lines[i].match(LIST_ITEM_RE);
     if (!match) break;
 
@@ -417,6 +439,7 @@ function renderListBlock(
     const marker = match[2];
     const body = match[3];
     const tag: 'ul' | 'ol' = marker.endsWith('.') ? 'ol' : 'ul';
+    const startNum = tag === 'ol' ? Number.parseInt(marker, 10) : null;
 
     const taskMatch = tag === 'ul' ? body.match(TASK_ITEM_RE) : null;
     const liHtml = taskMatch
@@ -427,15 +450,13 @@ function renderListBlock(
       : `<li>${formatInline(body, imageBaseUrl, inlineCodeRaw)}`;
 
     if (stack.length === 0) {
-      const cls = taskMatch ? ' class="task-list"' : '';
-      parts.push(`<${tag}${cls}>`);
+      parts.push(openListTag(tag, Boolean(taskMatch), startNum));
       stack.push({ indent, tag, liOpen: false });
     } else {
       let top = stack[stack.length - 1];
       if (indent > top.indent) {
         // Nest inside the currently open <li>
-        const cls = taskMatch ? ' class="task-list"' : '';
-        parts.push(`<${tag}${cls}>`);
+        parts.push(openListTag(tag, Boolean(taskMatch), startNum));
         stack.push({ indent, tag, liOpen: false });
       } else {
         // Close deeper levels
@@ -452,8 +473,7 @@ function renderListBlock(
         if (top.tag !== tag) {
           parts.push(`</${top.tag}>`);
           stack.pop();
-          const cls = taskMatch ? ' class="task-list"' : '';
-          parts.push(`<${tag}${cls}>`);
+          parts.push(openListTag(tag, Boolean(taskMatch), startNum));
           stack.push({ indent, tag, liOpen: false });
         }
       }
