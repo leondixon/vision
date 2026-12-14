@@ -207,23 +207,14 @@
               <MessageItem message={msg} isLastAssistant={msg.id === lastAssistantId} />
             {/each}
 
-            {#if isStreaming}
+            {#if isStreaming && streamHtml}
               <article class="streaming-row" aria-label="Assistant responding" aria-busy="true">
-                <StreamingStatusRow
-                  label={store.streamingStatusLabel}
-                  startedAt={store.streamingStartedAt ?? Date.now()}
-                  toolCalls={store.streamingToolCalls}
-                  thoughts={store.streamingThoughts}
-                />
-
-                {#if streamHtml}
-                  <!-- svelte-ignore a11y_click_events_have_key_events -->
-                  <!-- svelte-ignore a11y_no_static_element_interactions -->
-                  <div
-                    class="md-content streaming-content selectable"
-                    onclick={handleStreamingMarkdownClick}
-                  >{@html streamHtml}</div>
-                {/if}
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <div
+                  class="md-content streaming-content selectable"
+                  onclick={handleStreamingMarkdownClick}
+                >{@html streamHtml}</div>
               </article>
             {/if}
 
@@ -289,6 +280,17 @@
 
             {#if activePlan.length > 0}
               <TaskPlanCard entries={activePlan} live={isStreaming} />
+            {/if}
+
+            {#if isStreaming}
+              <div class="streaming-status-row" aria-busy="true">
+                <StreamingStatusRow
+                  label={store.streamingStatusLabel}
+                  startedAt={store.streamingStartedAt ?? Date.now()}
+                  toolCalls={store.streamingToolCalls}
+                  thoughts={store.streamingThoughts}
+                />
+              </div>
             {/if}
           </div>
         </div>
@@ -496,7 +498,7 @@
   .messages-body {
     flex: 1 0 auto;
     min-width: 0;
-    padding: 10px 20px 30px;
+    padding: 10px 20px 14px;
   }
 
   .messages-inner {
@@ -515,6 +517,12 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
+  }
+
+  .streaming-status-row {
+    padding: 5px 0;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .streaming-content {
