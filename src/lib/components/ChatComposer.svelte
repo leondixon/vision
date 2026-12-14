@@ -1261,12 +1261,6 @@
   }
 
   .skill-token {
-    display: inline;
-    padding: 3px 8px;
-    margin: 0 2px;
-    border-radius: 6px;
-    background: var(--skill-blue-bg);
-    border: 1px solid var(--skill-blue-border);
     color: var(--skill-blue);
     font-weight: 500;
   }
@@ -1422,14 +1416,8 @@
   }
 
   .composer-skill-mark {
-    background: var(--skill-blue-bg);
+    background: transparent;
     color: var(--skill-blue);
-    border-radius: 6px;
-    box-shadow: inset 0 0 0 1px var(--skill-blue-border);
-    padding: 3px 5px;
-    margin: 0 -5px;
-    -webkit-box-decoration-break: clone;
-    box-decoration-break: clone;
   }
 
   .composer-input {

@@ -341,16 +341,8 @@
   }
 
   .skill-token {
-    display: inline;
-    padding: 3px 9px;
-    margin: 0 2px;
-    border-radius: 7px;
-    background: var(--skill-blue-bg);
-    border: 1px solid var(--skill-blue-border);
     color: var(--skill-blue);
     font-weight: 500;
-    -webkit-box-decoration-break: clone;
-    box-decoration-break: clone;
   }
 
   .assistant-content {
