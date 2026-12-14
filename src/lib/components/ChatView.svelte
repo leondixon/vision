@@ -5,12 +5,7 @@
     Camera,
     ExternalLink,
     ArrowDown,
-    Pin,
-    Archive,
-    ArchiveRestore,
-    ArrowRightLeft,
-    Loader2,
-    GitBranch
+    Loader2
   } from 'lucide-svelte';
   import ApprovalCard from './ApprovalCard.svelte';
   import ChatComposer from './ChatComposer.svelte';
@@ -197,60 +192,7 @@
       </div>
     {:else}
       <header class="chat-header" aria-label="Active chat header">
-        <div class="chat-header-main">
-          <h1 class="chat-header-title" title={chat.title}>{chat.title}</h1>
-          {#if chat.archived}
-            <span class="chat-header-badge archived">Archived</span>
-          {/if}
-          {#if activeProject}
-            <span class="chat-header-meta" title={activeProject.path || activeProject.name}>
-              <span class="chat-header-dot" style:background={activeProject.color} aria-hidden="true"></span>
-              <span>{activeProject.name}</span>
-              {#if chat.branch}
-                <GitBranch size={11} aria-hidden="true" />
-                <span class="chat-header-branch">{chat.branch}</span>
-              {/if}
-            </span>
-          {/if}
-        </div>
-        <div class="chat-header-actions">
-          <button
-            type="button"
-            class="chat-hdr-btn"
-            onclick={() => (store.handoffModalOpen = true)}
-            title="Hand off thread to another agent"
-            aria-label="Hand off thread to another agent"
-          >
-            <ArrowRightLeft size={14} aria-hidden="true" />
-          </button>
-          {#if !chat.archived}
-            <button
-              type="button"
-              class="chat-hdr-btn"
-              class:active={chat.pinned}
-              aria-pressed={chat.pinned}
-              onclick={() => void store.togglePinChat(chat.id)}
-              title={chat.pinned ? 'Unpin chat' : 'Pin chat'}
-              aria-label={chat.pinned ? 'Unpin chat' : 'Pin chat'}
-            >
-              <Pin size={14} aria-hidden="true" />
-            </button>
-          {/if}
-          <button
-            type="button"
-            class="chat-hdr-btn"
-            onclick={() =>
-              void (chat.archived ? store.unarchiveChat(chat.id) : store.archiveChat(chat.id))}
-            title={chat.archived ? 'Restore from archive' : 'Archive chat'}
-            aria-label={chat.archived ? 'Restore chat from archive' : 'Archive chat'}
-          >
-            {#if chat.archived}
-              <ArchiveRestore size={14} aria-hidden="true" />
-            {:else}
-              <Archive size={14} aria-hidden="true" />
-            {/if}
-          </button>
-        </div>
+        <h1 class="chat-header-title" title={chat.title}>{chat.title}</h1>
       </header>
 
       <div
@@ -451,21 +393,11 @@
   .chat-header {
     height: 44px;
     flex-shrink: 0;
-    padding: 0 14px 0 18px;
+    padding: 0 18px;
     border-bottom: 1px solid var(--border-subtle);
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
     background: var(--bg-chat);
-  }
-
-  .chat-header-main {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    flex: 1;
   }
 
   .chat-header-title {
@@ -478,78 +410,6 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
-  }
-
-  .chat-header-badge {
-    font-size: 10.5px;
-    font-weight: 500;
-    padding: 1px 7px;
-    border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    flex-shrink: 0;
-  }
-
-  .chat-header-meta {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 240px;
-    flex-shrink: 1;
-  }
-
-  .chat-header-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    flex-shrink: 0;
-  }
-
-  .chat-header-branch {
-    font-family: var(--font-mono);
-    font-size: 11px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .chat-header-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    flex-shrink: 0;
-  }
-
-  .chat-hdr-btn {
-    width: 28px;
-    height: 28px;
-    border-radius: 7px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    transition: background-color 120ms ease, color 120ms ease;
-  }
-
-  .chat-hdr-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-strong);
-  }
-
-  .chat-hdr-btn.active {
-    color: var(--accent-color);
   }
 
   .drop-overlay {
