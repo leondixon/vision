@@ -215,7 +215,11 @@
             {/each}
 
             {#if isStreaming && streamHtml}
-              <article class="streaming-row" aria-label="Assistant responding" aria-busy="true">
+              <article
+                class="streaming-row"
+                aria-label={hasPendingInput ? 'Assistant waiting for your input' : 'Assistant responding'}
+                aria-busy={hasPendingInput ? undefined : 'true'}
+              >
                 <!-- svelte-ignore a11y_click_events_have_key_events -->
                 <!-- svelte-ignore a11y_no_static_element_interactions -->
                 <div

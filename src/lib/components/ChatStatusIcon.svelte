@@ -199,9 +199,11 @@
     }
   }
 
+  /* fill-box would use the unclipped full-gear bbox, so pivot explicitly on the
+     inner fracture hinge (near the hub) in viewBox units. */
   .cs-chip {
-    transform-box: fill-box;
-    transform-origin: 0% 100%;
+    transform-box: view-box;
+    transform-origin: 10px 6px;
     animation: cs-chip 2.8s ease-in-out infinite;
     animation-delay: var(--cs-delay, 0s);
   }

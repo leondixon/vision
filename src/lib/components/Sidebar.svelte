@@ -482,6 +482,7 @@
   }
 
   .sb-item:hover :global(.sb-status-icon.ready),
+  .sb-item:has(:focus-visible) :global(.sb-status-icon.ready),
   .sb-item.active :global(.sb-status-icon.ready) {
     opacity: 1;
     color: var(--text-primary);
