@@ -1389,21 +1389,36 @@
     width: 100%;
   }
 
+  .composer-highlight-backdrop,
+  .composer-input {
+    font-family: inherit;
+    font-size: 15px;
+    font-weight: 400;
+    font-style: normal;
+    line-height: 1.5;
+    letter-spacing: normal;
+    word-spacing: normal;
+    font-kerning: auto;
+    font-variant-ligatures: normal;
+    text-align: left;
+    text-indent: 0;
+    text-transform: none;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    overflow-wrap: break-word;
+    tab-size: 4;
+    margin: 0;
+    padding: 4px 6px;
+    box-sizing: border-box;
+    border: none;
+  }
+
   .composer-highlight-backdrop {
     position: absolute;
     inset: 0;
     pointer-events: none;
     overflow: hidden;
     color: var(--text-primary);
-    font-family: inherit;
-    font-size: 15px;
-    line-height: 1.5;
-    padding: 4px 6px;
-    white-space: pre-wrap;
-    word-wrap: break-word;
-    overflow-wrap: break-word;
-    box-sizing: border-box;
-    border: none;
   }
 
   .composer-skill-mark {
@@ -1421,18 +1436,12 @@
     position: relative;
     display: block;
     width: 100%;
-    border: none;
     outline: none;
     background: transparent;
     color: var(--text-primary);
-    font-family: inherit;
-    font-size: 15px;
-    line-height: 1.5;
     resize: none;
     min-height: 36px;
     max-height: 220px;
-    padding: 4px 6px;
-    box-sizing: border-box;
   }
 
   .composer-input.has-skill-highlight {
