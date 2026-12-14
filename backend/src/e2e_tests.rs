@@ -1547,9 +1547,23 @@ async fn test_acp_skills_endpoint_returns_available_commands() {
         .iter()
         .filter_map(|s| s["name"].as_str())
         .collect();
-    assert_eq!(names, vec!["plan", "review"]);
+    assert_eq!(names, vec!["plan", "review", "clank"]);
     assert_eq!(skills[0]["source"], "acp");
     assert_eq!(skills[1]["argument_hint"], "[branch]");
+    assert_eq!(skills[2]["source"], "builtin");
+
+    // Non-ACP agents (e.g. Claude Code) still receive built-in `/clank`
+    let claude_resp = client
+        .get(format!("{base}/api/skills?agent_id=claude"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claude_resp.status(), 200);
+    let claude_body: Value = claude_resp.json().await.unwrap();
+    let claude_skills = claude_body["skills"].as_array().expect("skills array");
+    assert!(claude_skills
+        .iter()
+        .any(|s| s["name"] == "clank" && s["source"] == "builtin"));
 
     server_handle.abort();
 }

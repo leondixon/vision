@@ -119,6 +119,7 @@ pub fn build_system_prompt_with_workspace(
     let mut parts = vec![
         "You are a helpful, concise AI assistant in Clankers.".to_string(),
         "Respond clearly using markdown when helpful.".to_string(),
+        "Built-in skill `/clank` is available in every chat to orchestrate multi-provider swarms via the `clankers swarm` CLI.".to_string(),
     ];
     if let Some(proj) = project {
         let effective_path = workspace_override

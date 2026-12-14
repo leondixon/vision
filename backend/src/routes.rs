@@ -934,15 +934,28 @@ fn spawn_sse_chat_stream(
             .and_then(|pid| state.db.get_project(pid).ok().flatten());
         let workspace = resolve_chat_workspace(&state, &chat, &settings);
 
-        // Pre-fetch attached context items into a clean prompt block
-        let context_block = if !attached_context_items.is_empty() {
-            state
+        // Pre-fetch attached context items into a clean prompt block, and inject the
+        // built-in `/clank` swarm skill whenever the user invokes `/clank` in any chat.
+        let mut context_parts: Vec<String> = Vec::new();
+        let latest_user_invokes_clank = history
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| crate::skills::invokes_clank_skill(&m.content))
+            .unwrap_or(false);
+        if latest_user_invokes_clank {
+            context_parts.push(crate::skills::build_clank_injection_block(&chat.id));
+        }
+        if !attached_context_items.is_empty() {
+            let fetched = state
                 .external
                 .fetch_context_prompt_block(&attached_context_items, Some(&workspace), &settings)
-                .await
-        } else {
-            String::new()
-        };
+                .await;
+            if !fetched.trim().is_empty() {
+                context_parts.push(fetched);
+            }
+        }
+        let context_block = context_parts.join("\n\n");
 
         let (acp_tx, mut acp_rx) = mpsc::channel::<AcpStreamEvent>(128);
         let workspace_override = chat
@@ -2183,7 +2196,7 @@ async fn list_skills(
         .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir()))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let res = state
+    let mut res = state
         .acp_manager
         .get_available_commands(
             effective_agent_id.as_deref(),
@@ -2192,6 +2205,7 @@ async fn list_skills(
             q.refresh,
         )
         .await;
+    res.skills = crate::skills::merge_builtin_skills(res.skills);
 
     Json(res).into_response()
 }

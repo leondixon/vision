@@ -1,0 +1,80 @@
+---
+name: clank
+description: >-
+  Launch a multi-provider Clankers swarm (`clankers swarm`): split work into
+  parallel lanes across Claude (your Claude subscription — Claude Opus for all
+  UI, design, and Claude Design) and Antigravity Gemini 4 (`agy`), review every
+  lane across model families, integrate, and verify.
+argument-hint: "<goal, issue, or task>"
+---
+
+# Clank — Multi-Provider Swarm Coordinator (`clankers swarm`)
+
+Orchestrate this task as a multi-provider swarm hosted directly in Clankers using the `clankers swarm` CLI (already on `PATH`, authenticated automatically via `CLANKERS_API_URL` and `CLANKERS_SESSION_TOKEN`). You are the **coordinator**: plan the lanes, brief the workers, judge what comes back, and integrate — delegate technical edits, research, tests, and reviews to workers.
+
+## 1. Check Live Models & Quotas
+
+Run `clankers swarm models --all` first to see live availability across all quota pools (`claude-subscription`, `agy-gemini`, `agy-claude`, `cursor`).
+
+| Lane | Backend & Model | Fallback |
+|---|---|---|
+| **UI & Design**: Claude Design boards, design system, components, pages, layout, styling, visual polish, Storybook | `--backend claude --model claude-opus-5-5 --effort high` | `--effort medium` for minor polish; never Gemini, never Sonnet |
+| Architecture, spec, domain modelling, riskiest core logic | `--backend claude --model claude-opus-5-5 --effort high` | `--backend agy --model gemini-4-carbon-high` (second opinion) |
+| Repo scouting, context gathering, impact analysis | `--backend agy --model gemini-4-neon-high` | `--backend agy --model gemini-4-hydrogen-high` for fan-out |
+| Backend & domain slices | `--backend agy --model gemini-4-neon-high` | `--backend claude --model claude-sonnet-5-5 --effort high` |
+| Non-visual frontend plumbing (BFF, hooks, API clients) | `--backend claude --model claude-sonnet-5-5 --effort high` | `--backend agy --model gemini-4-neon-high` |
+| Tests, boilerplate, scripts, mechanical edits, sharded fan-out (`--task`/`--n`) | `--backend agy --model gemini-4-hydrogen-medium` | `--backend agy --model gemini-4-hydrogen-high` |
+| Hard multi-file / concurrency debugging | `--backend claude --model claude-opus-5-5 --effort high` | `--backend agy --model gemini-4-neon-high` → `-xhigh` |
+| **Review of Claude-written lanes** (security, edge cases, repo impact) | `--backend agy --model gemini-4-neon-high` | `gemini-4-neon-xhigh` or `gemini-4-carbon-high` |
+| **Review of Gemini-written lanes** (spec drift, contracts, structure) | `--backend claude --model claude-opus-5-5 --effort high` | `--backend claude --model claude-sonnet-5-5 --effort high` |
+
+- **Hard UI/Design rule:** Anything the user sees goes to **Claude Opus** (`--backend claude --model claude-opus-5-5 --effort high`). All design prototyping and design-system work goes through **Claude Design**. If Opus is out of quota with UI work remaining, stop the UI lanes and tell the user — never fall back to Gemini or Sonnet for UI.
+- **Cross-family review rule:** Never review a lane with the same model family that wrote it.
+
+## 2. Plan & Launch
+
+1. Split independent work into 2–5 lanes with **strict one owner per file/package**. Print the lane plan table first.
+2. Create the swarm (pass `--chat $CLANKERS_CHAT_ID` when in a chat so the UI links them):
+   ```bash
+   clankers swarm init --title "<4-8 word goal>" [--chat <chat_id>] --json
+   ```
+   Export or pass `--swarm <id>` on subsequent commands. (For >6 workers across distinct areas, create area channels with `clankers swarm channel create <area> --topic "..."`.)
+3. Spawn each lane with `clankers swarm add` (use `--stdin` for multi-line briefs):
+   ```bash
+   clankers swarm add <name> \
+     --swarm <id> \
+     --role <role> \
+     --backend <claude|agy|cursor> --model <model> [--effort <tier>] \
+     --workspace <share|inherit> \
+     --stdin <<'EOF'
+   You own <paths>. Do not edit <other paths>.
+   Goal: <lane outcome>.
+   Context: <pasted spec / constraints — workers start fresh>.
+   Checks: <test/lint command> must pass before reporting.
+   Done: @<reviewer> [done] <summary, branch, commit SHAs, workspace path, check output>.
+   EOF
+   ```
+   - Parallel authors who edit/commit files: `--workspace share` (creates a git worktree sharing `.git` objects so reviewers on `inherit` can run `git show <sha>`).
+   - Readers, scouts, verifiers, or a lone author: `--workspace inherit`.
+   - Sharded work: pass repeatable `--task "<slice>"` or `--n <count>` to spawn `<name>-1..k`.
+   - Visual/UI lanes: tell workers to flag step screenshots on their own line: `Screenshot: <absolute path> | <short caption>`.
+4. Publish the Overview plan (`goal`, `tasks`, `threads` grouped by outcome, never by model) so Clankers' Overview tab tracks progress live:
+   ```bash
+   clankers swarm plan --swarm <id> --stdin <<'EOF'
+   {"goal":{"title":"...","line":"..."},"tasks":{"lane-1":"..."},"threads":[{"id":"t-1","title":"...","goal":"...","tasks":["lane-1"]}]}
+   EOF
+   ```
+
+## 3. Coordinate, Review & Integrate
+
+- Wait without polling in a loop:
+  ```bash
+  clankers swarm wait --swarm <id> --since <last_seq> --as coordinator --timeout 60
+  ```
+- Inspect live progress with `clankers swarm status --swarm <id>` and `clankers swarm read --swarm <id> --since <N>`.
+- **Refer to earlier board posts by `#seq`** (`@reviewer check #4 and #6`) instead of copy-pasting long reports.
+- **`@name` is a wakeup doorbell, never a CC:** only tag the member(s) who need to act next.
+- **Cross-family review loop:** author posts `@<reviewer> [done] ...` → reviewer inspects via `git show <sha>` / `git diff` (never edits product files) and replies to `@<author>` with `file:line` issues → author fixes → repeat until reviewer posts `@coordinator [done] <lane> clean`.
+- **Quota fallback:** on a `[quota]` alert, check `clankers swarm models` and switch the waiting worker in-place with `clankers swarm model <name> <new-model> --reason "..."` — never `kill` and re-`add`.
+- **Integrate:** merge or cherry-pick reviewed commits in dependency order, run the repo's full checks on the integrated tree, and only then `clankers swarm kill <lane>` (which deletes `share` worktrees).
+- **Finish:** post `[done] <summary>` with no `@` on the board (`clankers swarm post --swarm <id> "[done] <summary>"`) and summarize lanes, commits, and any decisions for the user. Never push unless the user asks.

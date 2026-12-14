@@ -249,7 +249,7 @@ impl AcpSessionManager {
     }
 
     fn record_available_commands(&self, agent_id: &str, cwd: &str, update: &Value) -> Vec<SkillInfo> {
-        let parsed = skills::parse_available_commands(update);
+        let parsed = skills::merge_builtin_skills(skills::parse_available_commands(update));
         if let Ok(mut guard) = self.available_commands.write() {
             guard.insert((agent_id.to_string(), cwd.to_string()), parsed.clone());
         }
@@ -278,7 +278,7 @@ impl AcpSessionManager {
             .or_else(|| self.registry.get("agy"))
         else {
             return SkillsResponse {
-                skills: Vec::new(),
+                skills: skills::merge_builtin_skills(Vec::new()),
                 workspace_dir: Some(cwd.to_string_lossy().to_string()),
             };
         };
@@ -286,7 +286,7 @@ impl AcpSessionManager {
         let cwd_str = cwd.to_string_lossy().to_string();
         if agent_cfg.transport != "acp" || !agent_cfg.enabled {
             return SkillsResponse {
-                skills: Vec::new(),
+                skills: skills::merge_builtin_skills(Vec::new()),
                 workspace_dir: Some(cwd_str),
             };
         }
@@ -296,7 +296,7 @@ impl AcpSessionManager {
             if let Ok(guard) = self.available_commands.read() {
                 if let Some(cached) = guard.get(&cache_key) {
                     return SkillsResponse {
-                        skills: cached.clone(),
+                        skills: skills::merge_builtin_skills(cached.clone()),
                         workspace_dir: Some(cwd_str),
                     };
                 }
@@ -316,7 +316,7 @@ impl AcpSessionManager {
             if let Ok(guard) = self.available_commands.read() {
                 if let Some(cached) = guard.get(&cache_key) {
                     return SkillsResponse {
-                        skills: cached.clone(),
+                        skills: skills::merge_builtin_skills(cached.clone()),
                         workspace_dir: Some(cwd_str),
                     };
                 }
@@ -325,14 +325,13 @@ impl AcpSessionManager {
 
         let probed = match self.probe_available_commands(&agent_cfg, cwd, settings).await {
             Ok(cmds) => {
-                if !cmds.is_empty() {
-                    if let Ok(mut guard) = self.available_commands.write() {
-                        guard.insert(cache_key, cmds.clone());
-                    }
+                let merged = skills::merge_builtin_skills(cmds);
+                if let Ok(mut guard) = self.available_commands.write() {
+                    guard.insert(cache_key, merged.clone());
                 }
-                cmds
+                merged
             }
-            Err(_) => Vec::new(),
+            Err(_) => skills::merge_builtin_skills(Vec::new()),
         };
 
         SkillsResponse {
