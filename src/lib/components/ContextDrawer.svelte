@@ -13,22 +13,28 @@
     KeyRound,
     Settings,
     AlertCircle,
-    ArrowRightLeft
+    ArrowRightLeft,
+    Network,
+    ChevronRight
   } from 'lucide-svelte';
+  import { untrack } from 'svelte';
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
+  import { swarmStore } from '../stores/swarm.svelte';
   import GitDiffView from './GitDiffView.svelte';
+  import SwarmPanel from './swarm/SwarmPanel.svelte';
   import type {
     LinearIssue,
     SlackChannel,
     SlackMessage
   } from '../types';
 
-  type PanelTab = 'linear' | 'slack' | 'diff';
+  type PanelTab = 'linear' | 'slack' | 'diff' | 'swarm';
   const TABS: { id: PanelTab; label: string }[] = [
     { id: 'linear', label: 'Linear' },
     { id: 'slack', label: 'Slack' },
-    { id: 'diff', label: 'Git Diff' }
+    { id: 'diff', label: 'Git Diff' },
+    { id: 'swarm', label: 'Swarm' }
   ];
 
   let tablistEl = $state<HTMLDivElement | null>(null);
@@ -61,6 +67,22 @@
   const activeTab = $derived(store.contextDrawerTab);
   const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
 
+  // Swarm card on the home launcher: the swarm linked to this chat, else the newest live, else newest.
+  const homeSwarm = $derived(
+    swarmStore.linkedSwarmForChat(store.activeChatId) ??
+      swarmStore.swarms.find((s) => s.status === 'live') ??
+      swarmStore.swarms[0] ??
+      null
+  );
+  const homeSwarmLive = $derived(homeSwarm?.status === 'live');
+
+  function swarmStatusLabel(status: string): string {
+    if (status === 'live') return 'Live';
+    if (status === 'done') return 'Done';
+    if (status === 'stopped') return 'Stopped';
+    return status;
+  }
+
   const linearNeedsSetup = $derived(
     Boolean(
       (store.externalStatus && !store.externalStatus.linear.configured) ||
@@ -86,6 +108,14 @@
       void loadSlackChannels();
     } else if (activeTab === 'diff') {
       void store.refreshActiveDiff();
+    } else if (activeTab === 'swarm') {
+      untrack(() => {
+        void swarmStore.refreshSwarms().then(() => {
+          if (swarmStore.selectedSwarmId) {
+            void swarmStore.refreshSnapshot(swarmStore.selectedSwarmId, { quiet: true });
+          }
+        });
+      });
     }
   });
 
@@ -397,12 +427,22 @@
               <Ticket size={12} />
             {:else if tab.id === 'slack'}
               <Hash size={12} />
+            {:else if tab.id === 'swarm'}
+              <Network size={12} />
             {:else}
               <GitBranch size={12} />
             {/if}
             <span>{tab.label}</span>
             {#if tab.id === 'diff' && diffFileCount > 0}
               <span class="tab-badge">{diffFileCount}</span>
+            {:else if tab.id === 'swarm' && swarmStore.hasLiveSwarm}
+              <span class="tab-live-dot" aria-hidden="true"></span>
+              {#if swarmStore.liveSwarmCount > 1}
+                <span class="tab-badge live">{swarmStore.liveSwarmCount}</span>
+              {/if}
+              <span class="sr-only">
+                ({swarmStore.liveSwarmCount} live {swarmStore.liveSwarmCount === 1 ? 'swarm' : 'swarms'})
+              </span>
             {/if}
           </button>
         {/each}
@@ -420,7 +460,11 @@
     </header>
   {/if}
 
-  <div class="drawer-body" class:home-body={activeTab === 'home'}>
+  <div
+    class="drawer-body"
+    class:home-body={activeTab === 'home'}
+    class:swarm-body={activeTab === 'swarm'}
+  >
     {#if activeTab === 'home'}
       <div class="launcher-shell">
         <div class="launcher-inner">
@@ -481,8 +525,43 @@
             </button>
           </div>
 
+          <button
+            type="button"
+            class="launcher-swarm"
+            class:live={homeSwarmLive}
+            onclick={() => selectTab('swarm')}
+            aria-label={homeSwarm
+              ? `Open Swarm: ${homeSwarm.title || homeSwarm.id}, ${swarmStatusLabel(String(homeSwarm.status))}, ${homeSwarm.active_members} active`
+              : 'Open Swarm. Launch a multi-agent swarm with /clank'}
+          >
+            <span class="launcher-icon tone-pink" aria-hidden="true">
+              <Network size={16} />
+            </span>
+            <span class="swarm-card-text">
+              <span class="swarm-card-title">
+                Swarm
+                {#if homeSwarm}
+                  <span class="swarm-card-status" class:live={homeSwarmLive}>
+                    {#if homeSwarmLive}<span class="swarm-live-dot" aria-hidden="true"></span>{/if}
+                    {swarmStatusLabel(String(homeSwarm.status))}
+                  </span>
+                {/if}
+              </span>
+              <span class="swarm-card-sub">
+                {#if homeSwarm}
+                  {homeSwarm.title || homeSwarm.id}{homeSwarm.active_members > 0
+                    ? ` · ${homeSwarm.active_members} active`
+                    : ''}
+                {:else}
+                  Launch a multi-agent swarm with <code>/clank</code>
+                {/if}
+              </span>
+            </span>
+            <ChevronRight size={14} class="swarm-card-chev" aria-hidden="true" />
+          </button>
+
           <p class="launcher-caption">
-            Open a Linear issue, Slack thread, or git diff to see it here.
+            Open a Linear issue, Slack thread, git diff, or swarm to see it here.
           </p>
         </div>
       </div>
@@ -838,6 +917,15 @@
           </ul>
         {/if}
       </div>
+    {:else if activeTab === 'swarm'}
+      <div
+        id="ctx-panel-swarm"
+        role="tabpanel"
+        aria-labelledby="ctx-tab-swarm"
+        class="swarm-tab-panel"
+      >
+        <SwarmPanel />
+      </div>
     {:else}
       <div
         id="ctx-panel-diff"
@@ -987,6 +1075,128 @@
     border-radius: 999px;
     background: var(--accent-color);
     color: #fff;
+  }
+
+  .tab-badge.live {
+    background: #3fb950;
+  }
+
+  .tab-live-dot,
+  .swarm-live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #3fb950;
+    flex-shrink: 0;
+    animation: pulse-dot 1.6s ease-in-out infinite;
+  }
+
+  .drawer-body.swarm-body {
+    padding: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .swarm-tab-panel {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .launcher-swarm {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    width: 100%;
+    padding: 10px 10px;
+    border-radius: 11px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+
+  .launcher-swarm:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .launcher-swarm.live {
+    border-color: rgba(63, 185, 80, 0.35);
+  }
+
+  .launcher-swarm:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+  }
+
+  .launcher-swarm :global(.swarm-card-chev) {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .swarm-card-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .swarm-card-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 14px;
+    font-weight: 450;
+    color: var(--text-primary);
+  }
+
+  .swarm-card-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--bg-surface-active);
+    color: var(--text-secondary);
+  }
+
+  .swarm-card-status.live {
+    background: rgba(63, 185, 80, 0.14);
+    color: #3fb950;
+  }
+
+  .swarm-card-sub {
+    font-size: 12px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .swarm-card-sub code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 0 4px;
+    border-radius: 4px;
+    background: var(--accent-soft);
+    color: var(--accent-color);
+  }
+
+  .launcher-icon.tone-pink {
+    background: rgba(236, 72, 153, 0.16);
+    color: #f472b6;
+  }
+
+  :global(:root[data-theme='light']) .launcher-icon.tone-pink {
+    background: rgba(219, 39, 119, 0.12);
+    color: #db2777;
   }
 
   .drawer-back,

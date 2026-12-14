@@ -11,6 +11,7 @@
     SIDEBAR_MIN_WIDTH
   } from './lib/panelResize';
   import { store } from './lib/stores/app.svelte';
+  import { swarmStore } from './lib/stores/swarm.svelte';
 
   let shellEl = $state<HTMLElement | null>(null);
 
@@ -18,6 +19,21 @@
     typeof window !== 'undefined' &&
     Boolean(window.clankers?.isElectron && window.clankers?.platform === 'darwin');
   const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
+  /** Swarm to surface in the titlebar: the one linked to this chat, else the newest live swarm. */
+  const pillSwarm = $derived(
+    swarmStore.linkedSwarmForChat(store.activeChatId) ??
+      (swarmStore.hasLiveSwarm ? (swarmStore.swarms.find((s) => s.status === 'live') ?? null) : null)
+  );
+  const pillSwarmLive = $derived(pillSwarm?.status === 'live');
+  const pillSwarmActive = $derived(pillSwarm?.active_members ?? 0);
+
+  function openSwarmPanel() {
+    if (pillSwarm && pillSwarm.id !== swarmStore.selectedSwarmId) {
+      void swarmStore.selectSwarm(pillSwarm.id);
+    }
+    store.contextDrawerTab = 'swarm';
+    store.contextDrawerOpen = true;
+  }
 
   onMount(() => {
     void store.init();
@@ -111,6 +127,23 @@
           }}
         >
           <span>{diffFileCount} {diffFileCount === 1 ? 'file' : 'files'}</span>
+        </button>
+      {/if}
+
+      {#if pillSwarm}
+        <button
+          type="button"
+          class="titlebar-swarm-pill"
+          class:live={pillSwarmLive}
+          class:active={store.contextDrawerOpen && store.contextDrawerTab === 'swarm'}
+          aria-label={`Open Swarm: ${pillSwarm.title || pillSwarm.id} (${pillSwarmLive ? 'live' : String(pillSwarm.status)}${pillSwarmActive > 0 ? `, ${pillSwarmActive} active` : ''})`}
+          title={pillSwarm.title || 'Swarm'}
+          onclick={openSwarmPanel}
+        >
+          {#if pillSwarmLive}
+            <span class="swarm-pill-dot" aria-hidden="true"></span>
+          {/if}
+          <span>Swarm{pillSwarmLive && pillSwarmActive > 0 ? ` · ${pillSwarmActive}` : ''}</span>
         </button>
       {/if}
 
@@ -292,6 +325,60 @@
     background: var(--accent-soft);
     border-color: var(--accent-border);
     color: var(--accent-color);
+  }
+
+  .titlebar-swarm-pill {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    font-variant-numeric: tabular-nums;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .titlebar-swarm-pill.live {
+    border-color: rgba(63, 185, 80, 0.32);
+    color: var(--text-primary);
+  }
+
+  .titlebar-swarm-pill:hover,
+  .titlebar-swarm-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
+  }
+
+  .titlebar-swarm-pill:focus-visible,
+  .titlebar-diff-pill:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+  }
+
+  .swarm-pill-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #3fb950;
+    box-shadow: 0 0 0 0 rgba(63, 185, 80, 0.5);
+    animation: swarm-pill-ring 1.8s ease-out infinite;
+  }
+
+  @keyframes swarm-pill-ring {
+    0% {
+      box-shadow: 0 0 0 0 rgba(63, 185, 80, 0.55);
+    }
+    80%,
+    100% {
+      box-shadow: 0 0 0 5px rgba(63, 185, 80, 0);
+    }
   }
 
   .titlebar-panel-toggle {
