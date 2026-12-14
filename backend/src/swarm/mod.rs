@@ -8,9 +8,9 @@ pub mod workspace;
 
 use crate::acp_manager::SessionTokenStore;
 use crate::swarm::engine::SwarmInstance;
-use crate::swarm::types::{CreateSwarmRequest, SwarmMeta};
+use crate::swarm::types::{CreateSwarmRequest, SwarmEvent, SwarmMeta};
 use crate::swarm::workspace::detect_repo_root;
-use crate::ws::EventHub;
+use crate::ws::{EventHub, ServerEvent};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -127,6 +127,12 @@ impl SwarmManager {
         )?;
         let meta = inst.store.get_meta()?;
         self.instances.write().unwrap().insert(id, inst);
+        self.hub.publish(ServerEvent::SwarmEvent {
+            swarm_id: meta.id.clone(),
+            event: SwarmEvent::SwarmStatus {
+                status: meta.status.clone(),
+            },
+        });
         Ok(meta)
     }
 
@@ -242,6 +248,40 @@ mod tests {
         assert_eq!(stopped, 1);
         assert_eq!(mgr.list_for_chat(Some("chat-a"))[0].status, "stopped");
         assert_eq!(mgr.list_for_chat(Some("chat-b"))[0].status, "live");
+
+        mgr.shutdown_all();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn create_swarm_emits_live_status_event() {
+        let tmp = std::env::temp_dir().join(format!("clankers-swarm-event-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let hub = EventHub::new();
+        let mut rx = hub.subscribe();
+        let mgr = SwarmManager::new(tmp.clone(), 47821, hub, SessionTokenStore::new());
+
+        let meta = mgr
+            .create_swarm(CreateSwarmRequest {
+                title: "Event check".into(),
+                id: Some("clank-ev".into()),
+                repo_root: Some(tmp.to_string_lossy().to_string()),
+                chat_id: Some("chat-ev".into()),
+                stall_secs: 0,
+            })
+            .unwrap();
+
+        let ev = rx.try_recv().expect("expected swarm creation event");
+        match ev {
+            ServerEvent::SwarmEvent { swarm_id, event } => {
+                assert_eq!(swarm_id, meta.id);
+                match event {
+                    SwarmEvent::SwarmStatus { status } => assert_eq!(status, "live"),
+                    other => panic!("unexpected swarm event: {:?}", other),
+                }
+            }
+            other => panic!("unexpected server event: {:?}", other),
+        }
 
         mgr.shutdown_all();
         let _ = std::fs::remove_dir_all(&tmp);

@@ -33,7 +33,7 @@ Run `clankers clank models --all` first to see live availability across all quot
 
 ## 2. Plan & Launch
 
-1. Split independent work into 2–5 lanes with **strict one owner per file/package**. Print the lane plan table first.
+1. Split independent work into 2–5 lanes with **strict one owner per file/package**. Do **not** print lane plan tables or live state updates in the main chat — Clankers renders a clickable **Open Clank** card in the chat so the user can open the Clank UI whenever they want to inspect live state.
 2. Create the clank (pass `--chat $CLANKERS_CHAT_ID` when in a chat so the UI links them):
    ```bash
    clankers clank init --title "<4-8 word goal>" [--chat <chat_id>] --json
@@ -67,6 +67,7 @@ Run `clankers clank models --all` first to see live availability across all quot
 
 ## 3. Coordinate, Review & Integrate
 
+- **Keep the main chat quiet:** Publish plans and progress to the Clank UI (`clankers clank plan` and board posts) rather than echoing lane status, worker activity, or board messages into the main chat. Only message the main chat for decisions/blockers that need the user, and a concise final summary when done.
 - Wait without polling in a loop:
   ```bash
   clankers clank wait --clank <id> --since <last_seq> --as coordinator --timeout 60

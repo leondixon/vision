@@ -10,6 +10,7 @@
   import ApprovalCard from './ApprovalCard.svelte';
   import ChatComposer from './ChatComposer.svelte';
   import ChatStatusIcon from './ChatStatusIcon.svelte';
+  import ClankLaunchCard from './ClankLaunchCard.svelte';
   import ContextDrawer from './ContextDrawer.svelte';
   import MessageItem from './MessageItem.svelte';
   import PermissionCard from './PermissionCard.svelte';
@@ -31,6 +32,8 @@
     MIN_MAIN_WIDTH
   } from '../panelResize';
   import { store } from '../stores/app.svelte';
+  import { swarmStore } from '../stores/swarm.svelte';
+  import { sortChatClanksForFeed } from '../clankCard';
   import { deriveChatSessionStatus } from '../chatStatus';
   import { extractQuestionOptionsWithRemainder } from '../questionOptions';
   import { computeSelectionPopoverPosition } from '../sideChat';
@@ -103,9 +106,24 @@
   const trayApprovals = $derived(
     chat ? store.otherPendingApprovals : store.pendingApprovals.filter((a) => a.status === 'pending')
   );
+  const chatClanks = $derived(sortChatClanksForFeed(swarmStore.swarmsForChat(store.activeChatId)));
+
+  function toggleClankDrawer(swarmId: string) {
+    const alreadyOpen =
+      store.contextDrawerOpen &&
+      store.contextDrawerTab === 'swarm' &&
+      swarmStore.selectedSwarmId === swarmId;
+    if (alreadyOpen) {
+      store.contextDrawerOpen = false;
+      return;
+    }
+    void swarmStore.selectSwarm(swarmId);
+    store.contextDrawerTab = 'swarm';
+    store.contextDrawerOpen = true;
+  }
 
   $effect(() => {
-    // Auto-scroll when messages, streaming content, thoughts, tools, or cards grow
+    // Auto-scroll when messages, streaming content, thoughts, tools, clanks, or cards grow
     void store.messages.length;
     void store.streamingContent;
     void store.streamingPlan;
@@ -114,6 +132,7 @@
     void store.streamingToolCalls.length;
     void store.activeChatPermissions.length;
     void store.activeChatApprovals.length;
+    void chatClanks.length;
     if (isNearBottom && scrollEl) {
       requestAnimationFrame(() => {
         if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
@@ -458,6 +477,21 @@
 
             {#if activePlan.length > 0}
               <TaskPlanCard entries={activePlan} live={isStreaming} />
+            {/if}
+
+            {#if chatClanks.length > 0}
+              <div class="inline-cards" role="region" aria-label="Active clanks">
+                {#each chatClanks as clank (clank.id)}
+                  <ClankLaunchCard
+                    swarm={clank}
+                    snapshot={swarmStore.snapshot?.meta.id === clank.id ? swarmStore.snapshot : null}
+                    isOpen={store.contextDrawerOpen &&
+                      store.contextDrawerTab === 'swarm' &&
+                      swarmStore.selectedSwarmId === clank.id}
+                    onToggle={() => toggleClankDrawer(clank.id)}
+                  />
+                {/each}
+              </div>
             {/if}
 
             {#if isStreaming}

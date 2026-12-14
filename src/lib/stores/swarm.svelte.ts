@@ -21,7 +21,7 @@ export type SwarmAlert =
   | { kind: 'quota'; swarm_id: string; member: string; pool: string; detail: string; at: number };
 
 const SNAPSHOT_REFRESH_DEBOUNCE_MS = 500;
-const LIST_REFRESH_DEBOUNCE_MS = 800;
+const LIST_REFRESH_DEBOUNCE_MS = 200;
 const MAX_ALERTS = 50;
 
 function errMsg(e: unknown, fallback: string): string {
