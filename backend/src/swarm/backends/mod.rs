@@ -339,7 +339,7 @@ pub async fn discover_models(all: bool) -> ModelsResponse {
     if all {
         models.push(ModelInfo {
             id: "mock".to_string(),
-            display_name: "Mock Worker (offline testing)".to_string(),
+            display_name: "Mock Clanker (offline testing)".to_string(),
             backend: BackendKind::Mock,
             family: ModelFamily::Other,
             effort: None,
@@ -347,7 +347,7 @@ pub async fn discover_models(all: bool) -> ModelsResponse {
             quota_remaining: Some("unlimited".to_string()),
             quota_resets: None,
             available: true,
-            notes: Some("Zero-token deterministic worker for testing & UI prototyping".to_string()),
+            notes: Some("Zero-token deterministic clanker for testing & UI prototyping".to_string()),
         });
     }
 

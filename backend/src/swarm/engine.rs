@@ -394,7 +394,7 @@ impl SwarmInstance {
 
             let member = Member {
                 name: name.clone(),
-                role: req.role.clone().unwrap_or_else(|| "worker".to_string()),
+                role: req.role.clone().unwrap_or_else(|| "clanker".to_string()),
                 group_name,
                 added_by: caller.clone(),
                 backend,
@@ -603,7 +603,7 @@ impl SwarmInstance {
         for m in &targets {
             if caller != "coordinator" && caller != m.added_by {
                 return Err(format!(
-                    "'{}' may only kill workers it added ('{}' was added by '{}')",
+                    "'{}' may only kill clankers it added ('{}' was added by '{}')",
                     caller, m.name, m.added_by
                 ));
             }
@@ -904,7 +904,7 @@ impl SwarmInstance {
                     "monitor",
                     Some("main"),
                     &format!(
-                        "@coordinator [quota] worker '{}' hit quota/rate-limit on {} ({}): {}. Switch its model with `clankers clank model {} <new-model>`.",
+                        "@coordinator [quota] clanker '{}' hit quota/rate-limit on {} ({}): {}. Switch its model with `clankers clank model {} <new-model>`.",
                         member_name, after_member.model, after_member.backend.as_str(), detail, member_name
                     ),
                 );
@@ -949,7 +949,7 @@ impl SwarmInstance {
         fork_digest: Option<&str>,
     ) -> String {
         let mut s = format!(
-            "You are worker `@{name}` in multi-provider clank `{swarm_id}` hosted by Clankers.\n\
+            "You are clanker `@{name}` in multi-provider clank `{swarm_id}` hosted by Clankers.\n\
              Your backend/model: `{backend}` / `{model}`.\n\
              Your workspace ({ws_mode}): `{ws_path}`{branch_note}.\n\
              Your default board channel: `#{ch}`.\n\n\
@@ -1098,7 +1098,7 @@ impl SwarmInstance {
                         (
                             "coordinator".to_string(),
                             format!(
-                                "All {} live worker(s) are waiting and board head #{} has not moved since {}",
+                                "All {} live clanker(s) are waiting and board head #{} has not moved since {}",
                                 members.len(),
                                 msg.seq,
                                 msg.created_at.format("%H:%M")

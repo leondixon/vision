@@ -154,7 +154,7 @@
         resetAdd();
         addOpen = false;
       } else {
-        addError = swarmStore.actionError ?? 'Failed to add worker';
+        addError = swarmStore.actionError ?? 'Failed to add clanker';
       }
     } finally {
       adding = false;
@@ -348,7 +348,7 @@
         aria-controls="swarm-add-worker-form"
         onclick={toggleAdd}
       >
-        {addOpen ? 'Close' : '+ Add Worker'}
+        {addOpen ? 'Close' : '+ Add Clanker'}
       </button>
     {/if}
   </div>
@@ -365,7 +365,7 @@
     <form
       id="swarm-add-worker-form"
       class="add-form"
-      aria-label="Add worker"
+      aria-label="Add clanker"
       onsubmit={(e) => {
         e.preventDefault();
         void submitAdd();
@@ -420,7 +420,7 @@
           bind:value={addBrief} onkeydown={onAddEscape}
           rows="4"
           required
-          placeholder="What this worker owns and what done looks like…"
+          placeholder="What this clanker owns and what done looks like…"
         ></textarea>
       </div>
       {#if addError}
@@ -436,7 +436,7 @@
           }}>Cancel</button
         >
         <button type="submit" class="btn primary small" disabled={!canSubmitAdd}>
-          {adding ? 'Adding…' : 'Add worker'}
+          {adding ? 'Adding…' : 'Add clanker'}
         </button>
       </div>
     </form>
@@ -465,7 +465,7 @@
         <div class="stats">
           <span>{coordinatorPosts} posts</span>
           <span aria-hidden="true">·</span>
-          <span>{workers.length - killedCount} active workers</span>
+          <span>{workers.length - killedCount} active clankers</span>
         </div>
         {#if onJumpToBoard}
           <div class="actions">
@@ -571,7 +571,7 @@
                   aria-expanded={switchOpenFor === m.name}
                   aria-controls={`swarm-switch-${m.name}`}
                   disabled={!canSwitch(m) || pending[m.name]}
-                  title={canSwitch(m) ? 'Switch model' : 'Only waiting or stopped workers can switch model'}
+                  title={canSwitch(m) ? 'Switch model' : 'Only waiting or stopped clankers can switch model'}
                   onclick={() => openSwitch(m)}
                 >Switch Model</button>
                 {#if onJumpToBoard}
@@ -624,9 +624,9 @@
         {#if !snapshot}
           {swarmStore.loadingSnapshot ? 'Loading members…' : 'No clank selected'}
         {:else if workers.length > 0}
-          All workers are killed. Toggle “Show killed” to see them.
+          All clankers are killed. Toggle “Show killed” to see them.
         {:else}
-          No workers yet.{isStopped ? '' : ' Use “+ Add Worker” to bring one in.'}
+          No clankers yet.{isStopped ? '' : ' Use “+ Add Clanker” to bring one in.'}
         {/if}
       </li>
     {/each}

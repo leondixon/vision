@@ -25,7 +25,7 @@ pub async fn run_mock_turn(req: TurnRequest, on_activity: ActivityCallback) -> T
     on_activity(make_activity("responding", "Posting result to board"));
 
     let reply = format!(
-        "@coordinator [done] Mock worker '{}' completed turn on model '{}' in {}.",
+        "@coordinator [done] Mock clanker '{}' completed turn on model '{}' in {}.",
         req.member_name, req.model, req.workspace_path
     );
 

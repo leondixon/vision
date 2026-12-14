@@ -53,7 +53,7 @@ impl SwarmStore {
 
             CREATE TABLE IF NOT EXISTS members (
                 name TEXT PRIMARY KEY,
-                role TEXT NOT NULL DEFAULT 'worker',
+                role TEXT NOT NULL DEFAULT 'clanker',
                 group_name TEXT,
                 added_by TEXT NOT NULL,
                 backend TEXT NOT NULL,

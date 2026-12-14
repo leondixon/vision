@@ -365,7 +365,7 @@
         <div class="empty-state">
           {#if board.length === 0}
             <p class="empty-title">The board is empty</p>
-            <p class="empty-sub">Posts from the coordinator and workers will appear here live.</p>
+            <p class="empty-sub">Posts from the coordinator and clankers will appear here live.</p>
           {:else if query.trim()}
             <p class="empty-title">No messages match “{query.trim()}”</p>
             <button type="button" class="link-btn" onclick={() => (query = '')}>Clear filter</button>

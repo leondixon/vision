@@ -452,7 +452,7 @@
     </div>
 
     {#if graph.nodes.length === 1}
-      <p class="hint">No workers spawned yet — they appear here as the coordinator adds them.</p>
+      <p class="hint">No clankers spawned yet — they appear here as the coordinator adds them.</p>
     {/if}
 
     {#if selectedNode}

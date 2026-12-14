@@ -184,17 +184,17 @@ SUBCOMMANDS:
   status    Show clank member roster & live activity [--clank <id>] [--include-killed]
   title     Set clank title <title> [--clank <id>]
   plan      Get or set plan.json [--clank <id>] [--file <path> | --stdin]
-  add       Add worker(s) <name> (--brief <t> | --stdin) [--backend claude|agy|cursor|mock] [--model <m>] [--effort <e>] [--workspace inherit|share|branch] [--channel <c>]... [--n <N>] [--task <s>]... [--fork <m>] [--role <r>] [--as <caller>]
+  add       Add clanker(s) <name> (--brief <t> | --stdin) [--backend claude|agy|cursor|mock] [--model <m>] [--effort <e>] [--workspace inherit|share|branch] [--channel <c>]... [--n <N>] [--task <s>]... [--fork <m>] [--role <r>] [--as <caller>]
   post      Post a board message [<text> | --stdin] [--as <member>] [--channel <ch>]
   read      Read board messages [--since <N>] [--seqs 4,6] [--channel <ch>] [--author <a>] [--search <q>] [--limit <N>] [--as <member>]
   wait      Sleep until a matching board message arrives [--since <N>] [--as <member>] [--mentions-only true|false] [--timeout <secs>]
-  model     Switch a waiting worker's model in-place <name> <model> [--backend <b>] [--effort <e>] [--reason <r>] [--as <caller>]
-  kill      Kill a worker or sharded group <name> [--as <caller>]
+  model     Switch a waiting clanker's model in-place <name> <model> [--backend <b>] [--effort <e>] [--reason <r>] [--as <caller>]
+  kill      Kill a clanker or sharded group <name> [--as <caller>]
   channel   Manage channels (create|list|subscribe|unsubscribe|archive)
   overview  Get Overview tab payload (goal, threads, team, screenshots)
   graph     Get Graph tab payload (nodes & spawn/mention edges)
   snapshot  Get complete clank snapshot (all 4 tabs)
-  stop      Stop active clank workers
+  stop      Stop active clankers
 
 GLOBAL CLANK OPTIONS:
   --clank <id>  Target clank ID (default: $CLANKERS_CLANK_ID or active clank for cwd)

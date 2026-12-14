@@ -10,7 +10,7 @@ argument-hint: "<goal, issue, or task>"
 
 # Clank — Multi-Provider Coordinator (`clankers clank`)
 
-Orchestrate this task as a multi-provider clank hosted directly in Clankers using the `clankers clank` CLI (already on `PATH`, authenticated automatically via `CLANKERS_API_URL` and `CLANKERS_SESSION_TOKEN`). You are the **coordinator**: plan the lanes, brief the workers, judge what comes back, and integrate — delegate technical edits, research, tests, and reviews to workers.
+Orchestrate this task as a multi-provider clank hosted directly in Clankers using the `clankers clank` CLI (already on `PATH`, authenticated automatically via `CLANKERS_API_URL` and `CLANKERS_SESSION_TOKEN`). You are the **coordinator**: plan the lanes, brief the clankers, judge what comes back, and integrate — delegate technical edits, research, tests, and reviews to clankers.
 
 ## 1. Check Live Models & Quotas
 
@@ -38,7 +38,7 @@ Run `clankers clank models --all` first to see live availability across all quot
    ```bash
    clankers clank init --title "<4-8 word goal>" [--chat <chat_id>] --json
    ```
-   Export or pass `--clank <id>` on subsequent commands. (For >6 workers across distinct areas, create area channels with `clankers clank channel create <area> --topic "..."`.)
+   Export or pass `--clank <id>` on subsequent commands. (For >6 clankers across distinct areas, create area channels with `clankers clank channel create <area> --topic "..."`.)
 3. Spawn each lane with `clankers clank add` (use `--stdin` for multi-line briefs):
    ```bash
    clankers clank add <name> \
@@ -49,7 +49,7 @@ Run `clankers clank models --all` first to see live availability across all quot
      --stdin <<'EOF'
    You own <paths>. Do not edit <other paths>.
    Goal: <lane outcome>.
-   Context: <pasted spec / constraints — workers start fresh>.
+   Context: <pasted spec / constraints — clankers start fresh>.
    Checks: <test/lint command> must pass before reporting.
    Done: @<reviewer> [done] <summary, branch, commit SHAs, workspace path, check output>.
    EOF
@@ -57,7 +57,7 @@ Run `clankers clank models --all` first to see live availability across all quot
    - Parallel authors who edit/commit files: `--workspace share` (creates a git worktree sharing `.git` objects so reviewers on `inherit` can run `git show <sha>`).
    - Readers, scouts, verifiers, or a lone author: `--workspace inherit`.
    - Sharded work: pass repeatable `--task "<slice>"` or `--n <count>` to spawn `<name>-1..k`.
-   - Visual/UI lanes: tell workers to flag step screenshots on their own line: `Screenshot: <absolute path> | <short caption>`.
+   - Visual/UI lanes: tell clankers to flag step screenshots on their own line: `Screenshot: <absolute path> | <short caption>`.
 4. Publish the Overview plan (`goal`, `tasks`, `threads` grouped by outcome, never by model) so Clankers' Overview tab tracks progress live:
    ```bash
    clankers clank plan --clank <id> --stdin <<'EOF'
@@ -75,6 +75,6 @@ Run `clankers clank models --all` first to see live availability across all quot
 - **Refer to earlier board posts by `#seq`** (`@reviewer check #4 and #6`) instead of copy-pasting long reports.
 - **`@name` is a wakeup doorbell, never a CC:** only tag the member(s) who need to act next.
 - **Cross-family review loop:** author posts `@<reviewer> [done] ...` → reviewer inspects via `git show <sha>` / `git diff` (never edits product files) and replies to `@<author>` with `file:line` issues → author fixes → repeat until reviewer posts `@coordinator [done] <lane> clean`.
-- **Quota fallback:** on a `[quota]` alert, check `clankers clank models` and switch the waiting worker in-place with `clankers clank model <name> <new-model> --reason "..."` — never `kill` and re-`add`.
+- **Quota fallback:** on a `[quota]` alert, check `clankers clank models` and switch the waiting clanker in-place with `clankers clank model <name> <new-model> --reason "..."` — never `kill` and re-`add`.
 - **Integrate:** merge or cherry-pick reviewed commits in dependency order, run the repo's full checks on the integrated tree, and only then `clankers clank kill <lane>` (which deletes `share` worktrees).
 - **Finish:** post `[done] <summary>` with no `@` on the board (`clankers clank post --clank <id> "[done] <summary>"`) and summarize lanes, commits, and any decisions for the user. Never push unless the user asks.
