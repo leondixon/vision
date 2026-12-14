@@ -250,6 +250,8 @@
   .msg-row {
     display: flex;
     flex-direction: column;
+    min-width: 0;
+    max-width: 100%;
     padding: 12px 0;
   }
 
@@ -260,6 +262,7 @@
   .msg-body {
     max-width: min(760px, 100%);
     width: 100%;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -298,6 +301,7 @@
     line-height: 1.55;
     white-space: pre-wrap;
     word-break: break-word;
+    overflow-wrap: anywhere;
     max-width: min(620px, 90%);
   }
 
@@ -315,6 +319,9 @@
   }
 
   .assistant-content {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     font-size: 14px;
     line-height: 1.6;
     color: var(--text-primary);

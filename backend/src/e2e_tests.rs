@@ -157,12 +157,14 @@ async fn test_acp_lifecycle_thoughts_tools_permissions_reuse_and_env_stripping()
     let mut thoughts1 = Vec::new();
     let mut tools1 = Vec::new();
     let mut plans1 = Vec::new();
+    let mut usages1 = Vec::new();
     while let Some(ev) = rx1.recv().await {
         match ev {
             AcpStreamEvent::Delta(t) => deltas1.push_str(&t),
             AcpStreamEvent::Thought(t) => thoughts1.push(t),
             AcpStreamEvent::ToolCall(tc) => tools1.push(tc),
             AcpStreamEvent::Plan(entries) => plans1.push(entries),
+            AcpStreamEvent::Usage(u) => usages1.push(u),
             AcpStreamEvent::Error(e) => panic!("unexpected stream error: {e}"),
         }
     }
@@ -170,6 +172,9 @@ async fn test_acp_lifecycle_thoughts_tools_permissions_reuse_and_env_stripping()
 
     assert!(!thoughts1.is_empty(), "expected agent_thought_chunk events");
     assert!(!plans1.is_empty(), "expected ACP plan updates");
+    assert!(!usages1.is_empty(), "expected ACP usage_update events");
+    assert!(usages1.last().unwrap().used > 0);
+    assert_eq!(usages1.last().unwrap().size, 200_000);
     assert!(
         plans1
             .last()
@@ -1546,5 +1551,87 @@ async fn test_acp_skills_endpoint_returns_available_commands() {
     assert_eq!(skills[0]["source"], "acp");
     assert_eq!(skills[1]["argument_hint"], "[branch]");
 
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_context_window_usage_streams_persists_and_resets() {
+    let _ = clankers_cli_bin();
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let chat: crate::models::Chat = client
+        .post(format!("{base}/api/chats"))
+        .json(&json!({
+            "title": "Context Window Test",
+            "agent_id": "mock",
+            "model": "mock-default"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(chat.context_usage.is_none());
+
+    let sse_resp = client
+        .post(format!("{base}/api/chats/{}/messages/stream", chat.id))
+        .json(&json!({
+            "content": "Summarize repository status",
+            "agent_id": "mock",
+            "model": "mock-default"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    let sse_body = sse_resp.text().await.unwrap();
+    assert!(
+        sse_body.contains("event: usage"),
+        "expected SSE usage event in stream body, got: {sse_body}"
+    );
+
+    // Persisted on the chat record
+    let fetched: crate::models::Chat = client
+        .get(format!("{base}/api/chats/{}", chat.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let usage = fetched
+        .context_usage
+        .expect("expected context_usage persisted on chat");
+    assert!(usage.used > 0);
+    assert_eq!(usage.size, 200_000);
+    assert_eq!(usage.source, "acp");
+    assert!(usage.input_tokens.unwrap_or(0) > 0);
+    assert!(usage.output_tokens.unwrap_or(0) > 0);
+
+    // Resetting chat context clears persisted context_usage
+    let reset_resp = client
+        .post(format!("{base}/api/chats/{}/context/reset", chat.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_resp.status(), 200);
+
+    let after_reset: crate::models::Chat = client
+        .get(format!("{base}/api/chats/{}", chat.id))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        after_reset.context_usage.is_none(),
+        "expected context_usage to be cleared after context reset"
+    );
+
+    let _ = state.acp_manager.evict_chat_sessions(&chat.id).await;
     server_handle.abort();
 }

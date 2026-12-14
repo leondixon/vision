@@ -4,8 +4,9 @@ use crate::integrations;
 use crate::llm;
 use crate::models::{
     normalize_acp_permission_mode, normalize_antigravity_permission_mode,
-    normalize_claude_permission_mode, AgentConfig, AppSettings, ChatMessage, PermissionDecisionReq,
-    PermissionOption, PermissionRequestEvent, PlanEntry, Project, ToolCallRecord,
+    normalize_claude_permission_mode, AgentConfig, AppSettings, ChatMessage, ContextWindowUsage,
+    PermissionDecisionReq, PermissionOption, PermissionRequestEvent, PlanEntry, Project,
+    ToolCallRecord,
 };
 use crate::skills::{self, SkillInfo, SkillsResponse};
 use crate::ws::{EventHub, ServerEvent};
@@ -115,6 +116,7 @@ pub enum AcpStreamEvent {
     Thought(String),
     ToolCall(ToolCallRecord),
     Plan(Vec<PlanEntry>),
+    Usage(ContextWindowUsage),
     Error(String),
 }
 
@@ -177,6 +179,7 @@ struct LiveAcpSession {
     current_model: String,
     current_permission_mode: String,
     skip_permissions: bool,
+    last_context_size: Option<u64>,
     token: String,
     last_used: Instant,
 }
@@ -756,6 +759,7 @@ impl AcpSessionManager {
 
         let mut turn_result: Result<(), String> = Ok(());
         let mut saw_error_or_eof = false;
+        let mut emitted_turn_usage = false;
 
         loop {
             let next_line = tokio::select! {
@@ -806,6 +810,14 @@ impl AcpSessionManager {
                         .unwrap_or("ACP session/prompt error")
                         .to_string();
                     turn_result = Err(emsg);
+                } else if !emitted_turn_usage {
+                    if let Some(usage) = parse_prompt_result_usage(
+                        msg.get("result").unwrap_or(&Value::Null),
+                        session.last_context_size,
+                        &session.current_model,
+                    ) {
+                        let _ = tx.send(AcpStreamEvent::Usage(usage)).await;
+                    }
                 }
                 break;
             }
@@ -845,6 +857,17 @@ impl AcpSessionManager {
                         }
                         "available_commands_update" => {
                             self.record_available_commands(&agent_cfg.id, &cwd_str, update);
+                        }
+                        "usage_update" => {
+                            if let Some(usage) = parse_acp_usage_update(update) {
+                                if usage.size > 0 {
+                                    session.last_context_size = Some(usage.size);
+                                }
+                                if usage.used > 0 || usage.input_tokens.is_some() {
+                                    emitted_turn_usage = true;
+                                }
+                                let _ = tx.send(AcpStreamEvent::Usage(usage)).await;
+                            }
                         }
                         "tool_call" | "tool_call_update" => {
                             let tc = parse_tool_call_record(update, kind == "tool_call");
@@ -1210,6 +1233,7 @@ impl AcpSessionManager {
             current_model: effective_model.to_string(),
             current_permission_mode: effective_mode.clone(),
             skip_permissions: is_bypass,
+            last_context_size: None,
             token: token_info.token,
             last_used: Instant::now(),
         };
@@ -1356,10 +1380,18 @@ impl AcpSessionManager {
                     if val.get("method").and_then(Value::as_str) == Some("session/update") {
                         let params = val.get("params").unwrap_or(&Value::Null);
                         let update = params.get("update").unwrap_or(params);
-                        if update.get("sessionUpdate").and_then(Value::as_str)
-                            == Some("available_commands_update")
-                        {
-                            self.record_available_commands(agent_id, cwd_str, update);
+                        match update.get("sessionUpdate").and_then(Value::as_str) {
+                            Some("available_commands_update") => {
+                                self.record_available_commands(agent_id, cwd_str, update);
+                            }
+                            Some("usage_update") => {
+                                if let Some(size) = update.get("size").and_then(Value::as_u64) {
+                                    if size > 0 {
+                                        session.last_context_size = Some(size);
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     if val.get("id").and_then(Value::as_u64) == Some(target_id)
@@ -1458,6 +1490,22 @@ impl AcpSessionManager {
         };
         drop(raw_tx);
         let _ = forward_handle.await;
+
+        let scope_usage = integrations::get_scope_context_usage(&session_req.scope).await;
+        if scope_usage.active_tokens > 0 {
+            let _ = tx
+                .send(AcpStreamEvent::Usage(ContextWindowUsage {
+                    used: scope_usage.active_tokens as u64,
+                    size: infer_default_context_size(resolved_model),
+                    input_tokens: Some(scope_usage.active_tokens as u64),
+                    output_tokens: None,
+                    cached_read_tokens: None,
+                    cached_write_tokens: None,
+                    thought_tokens: None,
+                    source: "claude_cli".to_string(),
+                }))
+                .await;
+        }
 
         let diff = git_diff::capture_git_diff(cwd).await;
         if diff.available {
@@ -1735,6 +1783,104 @@ pub(crate) fn extract_plan_entries_from_tool_call(update: &Value) -> Option<Vec<
     (!entries.is_empty()).then_some(entries)
 }
 
+pub(crate) fn infer_default_context_size(model: &str) -> u64 {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("gemini")
+        || lower.contains("neon")
+        || lower.contains("carbon")
+        || lower.contains("hydrogen")
+        || lower.contains("argon")
+    {
+        return 1_048_576;
+    }
+    if lower.contains("opus-5") || lower.contains("opus 5") || lower.contains("1m") {
+        return 1_000_000;
+    }
+    200_000
+}
+
+fn read_u64_field(obj: &Value, keys: &[&str]) -> Option<u64> {
+    for k in keys {
+        if let Some(v) = obj.get(*k).and_then(Value::as_u64) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_acp_usage_update(update: &Value) -> Option<ContextWindowUsage> {
+    let used = read_u64_field(update, &["used", "usedTokens", "used_tokens"])?;
+    let size = read_u64_field(update, &["size", "maxTokens", "max_tokens", "contextWindow"])?;
+    if size == 0 {
+        return None;
+    }
+    let turn_usage = update
+        .pointer("/_meta/antigravity/turnUsage")
+        .or_else(|| update.pointer("/_meta/turnUsage"))
+        .or_else(|| update.pointer("/_meta/usage"))
+        .or_else(|| update.get("usage"));
+
+    let input_tokens =
+        turn_usage.and_then(|u| read_u64_field(u, &["inputTokens", "input_tokens"]));
+    let output_tokens =
+        turn_usage.and_then(|u| read_u64_field(u, &["outputTokens", "output_tokens"]));
+    let cached_read_tokens = turn_usage
+        .and_then(|u| read_u64_field(u, &["cachedReadTokens", "cached_read_tokens", "cacheReadInputTokens"]));
+    let cached_write_tokens = turn_usage.and_then(|u| {
+        read_u64_field(
+            u,
+            &["cachedWriteTokens", "cached_write_tokens", "cacheCreationInputTokens"],
+        )
+    });
+    let thought_tokens =
+        turn_usage.and_then(|u| read_u64_field(u, &["thoughtTokens", "thought_tokens"]));
+
+    Some(ContextWindowUsage {
+        used,
+        size,
+        input_tokens,
+        output_tokens,
+        cached_read_tokens,
+        cached_write_tokens,
+        thought_tokens,
+        source: "acp".to_string(),
+    })
+}
+
+pub(crate) fn parse_prompt_result_usage(
+    result: &Value,
+    known_context_size: Option<u64>,
+    model: &str,
+) -> Option<ContextWindowUsage> {
+    let usage = result.get("usage")?;
+    let input_tokens = read_u64_field(usage, &["inputTokens", "input_tokens"]);
+    let output_tokens = read_u64_field(usage, &["outputTokens", "output_tokens"]);
+    let cached_read_tokens =
+        read_u64_field(usage, &["cachedReadTokens", "cached_read_tokens", "cacheReadInputTokens"]);
+    let cached_write_tokens = read_u64_field(
+        usage,
+        &["cachedWriteTokens", "cached_write_tokens", "cacheCreationInputTokens"],
+    );
+    let thought_tokens = read_u64_field(usage, &["thoughtTokens", "thought_tokens"]);
+    let total_tokens = read_u64_field(usage, &["totalTokens", "total_tokens"]).or_else(|| {
+        let sum = input_tokens.unwrap_or(0) + output_tokens.unwrap_or(0);
+        (sum > 0).then_some(sum)
+    })?;
+    let size = known_context_size
+        .filter(|&s| s > 0)
+        .unwrap_or_else(|| infer_default_context_size(model));
+    Some(ContextWindowUsage {
+        used: total_tokens,
+        size,
+        input_tokens,
+        output_tokens,
+        cached_read_tokens,
+        cached_write_tokens,
+        thought_tokens,
+        source: "acp".to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1885,5 +2031,49 @@ mod tests {
             "rawInput": { "path": "src/main.rs" }
         });
         assert!(extract_plan_entries_from_tool_call(&unrelated).is_none());
+    }
+
+    #[test]
+    fn test_parse_acp_usage_update_and_prompt_result() {
+        let update = json!({
+            "sessionUpdate": "usage_update",
+            "used": 11927,
+            "size": 1048576,
+            "_meta": {
+                "antigravity": {
+                    "turnUsage": {
+                        "inputTokens": 11906,
+                        "outputTokens": 21,
+                        "cachedReadTokens": 500,
+                        "cachedWriteTokens": 0,
+                        "thoughtTokens": 19,
+                        "totalTokens": 11927
+                    }
+                }
+            }
+        });
+        let parsed = parse_acp_usage_update(&update).expect("usage parsed");
+        assert_eq!(parsed.used, 11927);
+        assert_eq!(parsed.size, 1048576);
+        assert_eq!(parsed.input_tokens, Some(11906));
+        assert_eq!(parsed.output_tokens, Some(21));
+        assert_eq!(parsed.cached_read_tokens, Some(500));
+        assert_eq!(parsed.thought_tokens, Some(19));
+        assert_eq!(parsed.source, "acp");
+
+        let result = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 4200,
+                "outputTokens": 300,
+                "totalTokens": 4500
+            }
+        });
+        let fallback = parse_prompt_result_usage(&result, Some(1_000_000), "claude-opus-5-5-high")
+            .expect("prompt result usage parsed");
+        assert_eq!(fallback.used, 4500);
+        assert_eq!(fallback.size, 1_000_000);
+        assert_eq!(fallback.input_tokens, Some(4200));
+        assert_eq!(fallback.output_tokens, Some(300));
     }
 }

@@ -96,6 +96,7 @@ fn main() {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| ".".to_string());
     let mut current_model = "mock-default".to_string();
+    let mut cumulative_used_tokens: u64 = 0;
     let mut line = String::new();
 
     loop {
@@ -483,7 +484,9 @@ fn main() {
                     chunks.push(format!("\n{note}\n"));
                 }
 
+                let mut response_chars: u64 = 0;
                 for chunk in chunks {
+                    response_chars += chunk.len() as u64;
                     send_update(
                         &mut out,
                         &sid,
@@ -496,6 +499,31 @@ fn main() {
                         thread::sleep(Duration::from_millis(12));
                     }
                 }
+
+                let input_tokens = ((prompt_text.len() as u64) / 4).max(120);
+                let output_tokens = (response_chars / 4).max(32);
+                cumulative_used_tokens = cumulative_used_tokens.saturating_add(input_tokens + output_tokens);
+                send_update(
+                    &mut out,
+                    &sid,
+                    json!({
+                        "sessionUpdate": "usage_update",
+                        "used": cumulative_used_tokens,
+                        "size": 200_000,
+                        "_meta": {
+                            "antigravity": {
+                                "turnUsage": {
+                                    "inputTokens": input_tokens,
+                                    "outputTokens": output_tokens,
+                                    "cachedReadTokens": 0,
+                                    "cachedWriteTokens": 0,
+                                    "thoughtTokens": 24,
+                                    "totalTokens": input_tokens + output_tokens
+                                }
+                            }
+                        }
+                    }),
+                );
 
                 send_update(
                     &mut out,

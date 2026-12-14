@@ -281,6 +281,15 @@ summary:focus-visible,
 }
 
 /* Inline markdown styling inside bubbles */
+.md-content {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.md-content img {
+  max-width: 100%;
+  height: auto;
+}
 .md-content p {
   margin: 0 0 8px;
 }
@@ -301,6 +310,7 @@ summary:focus-visible,
   background: #141414;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 10px;
+  max-width: 100%;
   overflow-x: auto;
 }
 .md-content pre code {
@@ -313,6 +323,7 @@ summary:focus-visible,
   background: #141414;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 10px;
+  max-width: 100%;
   overflow: hidden;
 }
 .md-content .code-block pre {
@@ -388,6 +399,8 @@ summary:focus-visible,
 }
 .md-content table {
   width: 100%;
+  max-width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   margin: 8px 0;
   font-size: 12.5px;
@@ -400,6 +413,7 @@ summary:focus-visible,
   padding: 6px 10px;
   border: 1px solid var(--border-subtle);
   text-align: left;
+  overflow-wrap: break-word;
 }
 .md-content th {
   background: rgba(255, 255, 255, 0.05);

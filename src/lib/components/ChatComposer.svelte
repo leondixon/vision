@@ -16,6 +16,7 @@
     Sparkles
   } from 'lucide-svelte';
   import BranchPickerMenu from './BranchPickerMenu.svelte';
+  import ContextWindowPopover from './ContextWindowPopover.svelte';
   import ModelPickerMenu from './ModelPickerMenu.svelte';
   import UsagePopover from './UsagePopover.svelte';
   import { api, resolveAttachmentUrl } from '../api';
@@ -920,6 +921,8 @@
     </div>
 
     <div class="composer-right">
+      <ContextWindowPopover />
+
       <UsagePopover />
 
       <ModelPickerMenu />

@@ -383,7 +383,6 @@ async fn record_live_scope_usage(scope: &str, active_tokens: usize, source: &str
     );
 }
 
-#[cfg(test)]
 pub async fn get_scope_context_usage(prefix: &str) -> ScopeContextUsage {
     let map = live_scope_usage().lock().await;
     map.iter()

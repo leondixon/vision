@@ -125,6 +125,8 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 8px;
+    min-width: 0;
+    width: 100%;
     max-width: 100%;
   }
 
@@ -225,7 +227,9 @@
   }
 
   .live-status-panel {
-    width: 100%;
+    align-self: stretch;
+    min-width: 0;
+    max-width: 100%;
     margin-left: 4px;
     padding: 4px 0 4px 12px;
     border-left: 1.5px solid var(--border-subtle);
@@ -238,9 +242,13 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .activity-tool {
+    min-width: 0;
+    max-width: 100%;
     border: 1px solid var(--border-subtle);
     border-radius: 8px;
     background: var(--bg-surface);
@@ -310,6 +318,8 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .activity-tool-body pre {
@@ -320,6 +330,7 @@
     border: 1px solid var(--border-subtle);
     font-family: var(--font-mono);
     font-size: 11px;
+    max-width: 100%;
     overflow-x: auto;
     max-height: 180px;
   }
@@ -328,6 +339,8 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
+    min-width: 0;
+    max-width: 100%;
     color: var(--text-secondary);
     font-size: 12px;
     line-height: 1.5;
@@ -337,6 +350,7 @@
   .activity-empty {
     margin: 0;
     white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   .activity-empty {

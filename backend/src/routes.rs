@@ -728,7 +728,12 @@ async fn clear_chat_messages(State(state): State<AppState>, Path(id): Path<Strin
     let _ = state.acp_manager.evict_chat_sessions(&id).await;
     let _ = integrations::evict_acp_sessions_by_scope_prefix(&format!("chat:{id}")).await;
     match state.db.clear_chat_messages(&id) {
-        Ok(()) => Json(json!({ "cleared": true })).into_response(),
+        Ok(()) => {
+            if let Ok(Some(updated)) = state.db.get_chat(&id) {
+                state.events.publish(ServerEvent::ChatUpdated(updated));
+            }
+            Json(json!({ "cleared": true })).into_response()
+        }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -783,6 +788,10 @@ async fn reset_chat_context(State(state): State<AppState>, Path(id): Path<String
     let acp_evicted = state.acp_manager.evict_chat_sessions(&id).await;
     let legacy_evicted =
         integrations::evict_acp_sessions_by_scope_prefix(&format!("chat:{id}")).await;
+    let _ = state.db.set_chat_context_usage(&id, None);
+    if let Ok(Some(updated)) = state.db.get_chat(&id) {
+        state.events.publish(ServerEvent::ChatUpdated(updated));
+    }
     Json(json!({ "reset": true, "evicted": acp_evicted + legacy_evicted })).into_response()
 }
 
@@ -852,6 +861,7 @@ fn spawn_sse_chat_stream(
                 thoughts: Vec::new(),
                 tool_calls: Vec::new(),
                 plan: Vec::new(),
+                context_usage: chat.context_usage.clone(),
                 started_at_ms,
             };
             let mut map = state.active_streams.lock().await;
@@ -1026,6 +1036,26 @@ fn spawn_sse_chat_stream(
                     let _ = sse_tx
                         .send(Ok(Event::default().event("plan").data(payload)))
                         .await;
+                }
+                AcpStreamEvent::Usage(usage) => {
+                    let _ = state.db.set_chat_context_usage(&chat.id, Some(&usage));
+                    {
+                        let mut map = state.active_streams.lock().await;
+                        if let Some(entry) = map.get_mut(&chat.id) {
+                            if entry.stream_id == stream_id {
+                                entry.snapshot.context_usage = Some(usage.clone());
+                                state.events.publish(ServerEvent::ChatUsage {
+                                    chat_id: chat.id.clone(),
+                                    usage: usage.clone(),
+                                });
+                            }
+                        }
+                    }
+                    if let Ok(payload) = serde_json::to_string(&usage) {
+                        let _ = sse_tx
+                            .send(Ok(Event::default().event("usage").data(payload)))
+                            .await;
+                    }
                 }
                 AcpStreamEvent::Error(err) => {
                     stream_err = Some(err);

@@ -67,6 +67,7 @@
     void store.messages.length;
     void store.streamingContent;
     void store.streamingPlan;
+    void activePlan.length;
     void store.streamingStatusLabel;
     void store.streamingToolCalls.length;
     void store.activeChatPermissions.length;
@@ -191,122 +192,125 @@
         </div>
       </div>
     {:else}
-      <header class="chat-header" aria-label="Active chat header">
-        <h1 class="chat-header-title" title={chat.title}>{chat.title}</h1>
-      </header>
-
       <div
         bind:this={scrollEl}
         class="messages-scroll"
         onscroll={handleScroll}
       >
-        <div class="messages-inner">
-          {#each store.messages as msg (msg.id)}
-            <MessageItem message={msg} isLastAssistant={msg.id === lastAssistantId} />
-          {/each}
+        <header class="chat-header" aria-label="Active chat header">
+          <h1 class="chat-header-title" title={chat.title}>{chat.title}</h1>
+        </header>
 
-          {#if isStreaming}
-            <article class="streaming-row" aria-label="Assistant responding" aria-busy="true">
-              <StreamingStatusRow
-                label={store.streamingStatusLabel}
-                startedAt={store.streamingStartedAt ?? Date.now()}
-                toolCalls={store.streamingToolCalls}
-                thoughts={store.streamingThoughts}
-              />
+        <div class="messages-body">
+          <div class="messages-inner">
+            {#each store.messages as msg (msg.id)}
+              <MessageItem message={msg} isLastAssistant={msg.id === lastAssistantId} />
+            {/each}
 
-              {#if streamHtml}
-                <!-- svelte-ignore a11y_click_events_have_key_events -->
-                <!-- svelte-ignore a11y_no_static_element_interactions -->
-                <div
-                  class="md-content streaming-content selectable"
-                  onclick={handleStreamingMarkdownClick}
-                >{@html streamHtml}</div>
-              {/if}
-            </article>
-          {/if}
+            {#if isStreaming}
+              <article class="streaming-row" aria-label="Assistant responding" aria-busy="true">
+                <StreamingStatusRow
+                  label={store.streamingStatusLabel}
+                  startedAt={store.streamingStartedAt ?? Date.now()}
+                  toolCalls={store.streamingToolCalls}
+                  thoughts={store.streamingThoughts}
+                />
 
-          {#if store.activeChatPermissions.length > 0}
-            <div class="inline-cards" aria-label="Pending permission requests">
-              {#each store.activeChatPermissions as perm (perm.id)}
-                <PermissionCard permission={perm} />
-              {/each}
-            </div>
-          {/if}
+                {#if streamHtml}
+                  <!-- svelte-ignore a11y_click_events_have_key_events -->
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div
+                    class="md-content streaming-content selectable"
+                    onclick={handleStreamingMarkdownClick}
+                  >{@html streamHtml}</div>
+                {/if}
+              </article>
+            {/if}
 
-          {#if store.activeChatApprovals.length > 0}
-            <div class="inline-cards" aria-label="Pending approval requests">
-              {#each store.activeChatApprovals as appr (appr.id)}
-                <ApprovalCard approval={appr} />
-              {/each}
-            </div>
-          {/if}
-
-          {#if store.activeChatScreenshots.length > 0}
-            <section class="screenshots-section" aria-label="Captured browser screenshots">
-              <div class="screenshots-hdr">
-                <Camera size={13} />
-                <span>Browser screenshots ({store.activeChatScreenshots.length})</span>
-              </div>
-              <div class="screenshots-grid">
-                {#each store.activeChatScreenshots as shot (shot.id)}
-                  <div class="shot-card">
-                    <button
-                      type="button"
-                      class="shot-img-btn"
-                      onclick={() => openScreenshotLightbox(shot)}
-                      aria-label={`Preview screenshot ${shot.title || shot.filename}`}
-                    >
-                      <img
-                        src={resolveAttachmentUrl(shot.url)}
-                        alt={shot.title || shot.page_url}
-                        loading="lazy"
-                      />
-                    </button>
-                    <div class="shot-meta">
-                      <span class="shot-title" title={shot.title || shot.page_url}>
-                        {shot.title || shot.filename}
-                      </span>
-                      {#if shot.page_url}
-                        <a
-                          class="shot-url"
-                          href={shot.page_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          title={shot.page_url}
-                        >
-                          <ExternalLink size={10} />
-                          <span>{shot.page_url}</span>
-                        </a>
-                      {/if}
-                    </div>
-                  </div>
+            {#if store.activeChatPermissions.length > 0}
+              <div class="inline-cards" aria-label="Pending permission requests">
+                {#each store.activeChatPermissions as perm (perm.id)}
+                  <PermissionCard permission={perm} />
                 {/each}
               </div>
-            </section>
-          {/if}
-        </div>
-      </div>
-
-      <div class="composer-dock">
-        {#if !isNearBottom}
-          <button
-            type="button"
-            class="scroll-to-bottom-btn"
-            onclick={() => scrollToBottom(true)}
-            aria-label="Scroll to latest messages"
-            title="Scroll to bottom"
-          >
-            <ArrowDown size={14} aria-hidden="true" />
-            {#if isStreaming}
-              <span>New messages</span>
             {/if}
-          </button>
-        {/if}
-        <div class="composer-dock-inner">
-          {#if activePlan.length > 0}
-            <TaskPlanCard entries={activePlan} live={isStreaming} />
+
+            {#if store.activeChatApprovals.length > 0}
+              <div class="inline-cards" aria-label="Pending approval requests">
+                {#each store.activeChatApprovals as appr (appr.id)}
+                  <ApprovalCard approval={appr} />
+                {/each}
+              </div>
+            {/if}
+
+            {#if store.activeChatScreenshots.length > 0}
+              <section class="screenshots-section" aria-label="Captured browser screenshots">
+                <div class="screenshots-hdr">
+                  <Camera size={13} />
+                  <span>Browser screenshots ({store.activeChatScreenshots.length})</span>
+                </div>
+                <div class="screenshots-grid">
+                  {#each store.activeChatScreenshots as shot (shot.id)}
+                    <div class="shot-card">
+                      <button
+                        type="button"
+                        class="shot-img-btn"
+                        onclick={() => openScreenshotLightbox(shot)}
+                        aria-label={`Preview screenshot ${shot.title || shot.filename}`}
+                      >
+                        <img
+                          src={resolveAttachmentUrl(shot.url)}
+                          alt={shot.title || shot.page_url}
+                          loading="lazy"
+                        />
+                      </button>
+                      <div class="shot-meta">
+                        <span class="shot-title" title={shot.title || shot.page_url}>
+                          {shot.title || shot.filename}
+                        </span>
+                        {#if shot.page_url}
+                          <a
+                            class="shot-url"
+                            href={shot.page_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={shot.page_url}
+                          >
+                            <ExternalLink size={10} />
+                            <span>{shot.page_url}</span>
+                          </a>
+                        {/if}
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+
+            {#if activePlan.length > 0}
+              <TaskPlanCard entries={activePlan} live={isStreaming} />
+            {/if}
+          </div>
+        </div>
+
+        <div class="composer-dock">
+          {#if !isNearBottom}
+            <button
+              type="button"
+              class="scroll-to-bottom-btn"
+              onclick={() => scrollToBottom(true)}
+              aria-label="Scroll to latest messages"
+              title="Scroll to bottom"
+            >
+              <ArrowDown size={14} aria-hidden="true" />
+              {#if isStreaming}
+                <span>New messages</span>
+              {/if}
+            </button>
           {/if}
-          <ChatComposer bind:this={composerRef} placeholder="Reply..." />
+          <div class="composer-dock-inner">
+            <ChatComposer bind:this={composerRef} placeholder="Reply..." />
+          </div>
         </div>
       </div>
     {/if}
@@ -350,6 +354,7 @@
     display: flex;
     flex-direction: column;
     position: relative;
+    overflow: hidden;
   }
 
   .approval-tray {
@@ -358,6 +363,7 @@
     background: var(--bg-elevated);
     max-height: 260px;
     overflow-y: auto;
+    overflow-x: hidden;
     flex-shrink: 0;
   }
 
@@ -391,8 +397,12 @@
   }
 
   .chat-header {
+    position: sticky;
+    top: 0;
+    z-index: 15;
     height: 44px;
     flex-shrink: 0;
+    min-width: 0;
     padding: 0 18px;
     border-bottom: 1px solid var(--border-subtle);
     display: flex;
@@ -433,10 +443,13 @@
 
   .empty-shell {
     flex: 1;
+    min-height: 0;
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 24px;
+    overflow-y: auto;
+    overflow-x: hidden;
   }
 
   .empty-inner {
@@ -471,12 +484,25 @@
 
   .messages-scroll {
     flex: 1;
+    min-height: 0;
+    min-width: 0;
     overflow-y: auto;
-    padding: 18px 20px 24px;
+    overflow-x: hidden;
+    overscroll-behavior-x: none;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .messages-body {
+    flex: 1 0 auto;
+    min-width: 0;
+    padding: 18px 20px 16px;
   }
 
   .messages-inner {
+    width: 100%;
     max-width: 760px;
+    min-width: 0;
     margin: 0 auto;
     display: flex;
     flex-direction: column;
@@ -484,18 +510,25 @@
 
   .streaming-row {
     padding: 12px 0;
+    min-width: 0;
+    max-width: 100%;
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
 
   .streaming-content {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
     font-size: 14px;
     line-height: 1.6;
     color: var(--text-primary);
   }
 
   .inline-cards {
+    min-width: 0;
+    max-width: 100%;
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -503,6 +536,8 @@
   }
 
   .screenshots-section {
+    min-width: 0;
+    max-width: 100%;
     margin-top: 14px;
     padding-top: 12px;
     border-top: 1px solid var(--border-subtle);
@@ -584,14 +619,22 @@
   }
 
   .composer-dock {
-    position: relative;
-    padding: 8px 20px 16px;
+    position: sticky;
+    bottom: 0;
+    z-index: 25;
+    padding: 12px 20px 16px;
     flex-shrink: 0;
+    min-width: 0;
+    background: linear-gradient(
+      to bottom,
+      color-mix(in srgb, var(--bg-chat) 0%, transparent) 0%,
+      var(--bg-chat) 14px
+    );
   }
 
   .scroll-to-bottom-btn {
     position: absolute;
-    top: -38px;
+    top: -34px;
     left: 50%;
     transform: translateX(-50%);
     display: inline-flex;
@@ -609,7 +652,7 @@
     font-weight: 500;
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
     cursor: pointer;
-    z-index: 20;
+    z-index: 30;
     transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
   }
 
@@ -620,7 +663,9 @@
   }
 
   .composer-dock-inner {
+    width: 100%;
     max-width: 760px;
+    min-width: 0;
     margin: 0 auto;
     display: flex;
     flex-direction: column;

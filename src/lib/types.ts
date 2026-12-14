@@ -38,6 +38,17 @@ export interface AttachedContextItem {
   metadata?: unknown;
 }
 
+export interface ContextWindowUsage {
+  used: number;
+  size: number;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cached_read_tokens?: number | null;
+  cached_write_tokens?: number | null;
+  thought_tokens?: number | null;
+  source: 'acp' | 'claude_cli' | 'estimated' | string;
+}
+
 export interface Chat {
   id: string;
   title: string;
@@ -49,6 +60,7 @@ export interface Chat {
   handoff_from_chat_id: string | null;
   pinned: boolean;
   archived?: boolean;
+  context_usage?: ContextWindowUsage | null;
   last_message_preview: string;
   last_message_at: string;
   created_at: string;
@@ -409,6 +421,7 @@ export interface ActiveStreamSnapshot {
   thoughts: string[];
   tool_calls: ToolCallRecord[];
   plan: PlanEntry[];
+  context_usage?: ContextWindowUsage | null;
   started_at_ms: number;
 }
 
@@ -420,6 +433,7 @@ export type ServerWsEvent =
   | { type: 'chat:thought'; payload: { chat_id: string; text: string } }
   | { type: 'chat:tool_call'; payload: { chat_id: string; tool_call: ToolCallRecord } }
   | { type: 'chat:plan'; payload: { chat_id: string; entries: PlanEntry[] } }
+  | { type: 'chat:usage'; payload: { chat_id: string; usage: ContextWindowUsage } }
   | { type: 'chat:diff'; payload: { chat_id: string; diff: GitDiffResponse } }
   | { type: 'chat:done'; payload: { chat_id: string; message: ChatMessage | null } }
   | { type: 'chat:error'; payload: { chat_id: string; error: string } }

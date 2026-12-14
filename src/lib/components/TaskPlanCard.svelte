@@ -70,10 +70,10 @@
 
 <style>
   .plan-status {
-    padding: 2px 4px;
+    padding: 8px 0 4px;
     font-size: 12.5px;
-    max-height: 160px;
-    overflow-y: auto;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .plan-list {
@@ -136,6 +136,7 @@
     flex: 1;
     min-width: 0;
     word-break: break-word;
+    overflow-wrap: anywhere;
   }
 
   .plan-priority {

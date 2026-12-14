@@ -151,6 +151,7 @@ impl Database {
                 handoff_from_chat_id TEXT,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 archived INTEGER NOT NULL DEFAULT 0,
+                context_usage_json TEXT,
                 last_message_preview TEXT NOT NULL DEFAULT '',
                 last_message_at TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
@@ -213,6 +214,7 @@ impl Database {
         Self::ensure_column(&conn, "chats", "worktree_path", "TEXT")?;
         Self::ensure_column(&conn, "chats", "handoff_from_chat_id", "TEXT")?;
         Self::ensure_column(&conn, "chats", "archived", "INTEGER NOT NULL DEFAULT 0")?;
+        Self::ensure_column(&conn, "chats", "context_usage_json", "TEXT")?;
         Self::ensure_column(
             &conn,
             "chat_messages",
@@ -272,13 +274,17 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, archived, last_message_preview, last_message_at, created_at, updated_at
+                "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, archived, context_usage_json, last_message_preview, last_message_at, created_at, updated_at
                  FROM chats
                  ORDER BY pinned DESC, COALESCE(NULLIF(last_message_at, ''), updated_at) DESC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
+                let usage_json: Option<String> = r.get(10)?;
+                let context_usage = usage_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<ContextWindowUsage>(s).ok());
                 Ok(Chat {
                     id: r.get(0)?,
                     title: r.get(1)?,
@@ -290,10 +296,11 @@ impl Database {
                     handoff_from_chat_id: r.get(7)?,
                     pinned: r.get::<_, i64>(8)? != 0,
                     archived: r.get::<_, i64>(9).unwrap_or(0) != 0,
-                    last_message_preview: r.get(10)?,
-                    last_message_at: r.get(11)?,
-                    created_at: r.get(12)?,
-                    updated_at: r.get(13)?,
+                    context_usage,
+                    last_message_preview: r.get(11)?,
+                    last_message_at: r.get(12)?,
+                    created_at: r.get(13)?,
+                    updated_at: r.get(14)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -307,10 +314,14 @@ impl Database {
     pub fn get_chat(&self, id: &str) -> Result<Option<Chat>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, archived, last_message_preview, last_message_at, created_at, updated_at
+            "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, pinned, archived, context_usage_json, last_message_preview, last_message_at, created_at, updated_at
              FROM chats WHERE id = ?1",
             params![id],
             |r| {
+                let usage_json: Option<String> = r.get(10)?;
+                let context_usage = usage_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<ContextWindowUsage>(s).ok());
                 Ok(Chat {
                     id: r.get(0)?,
                     title: r.get(1)?,
@@ -322,10 +333,11 @@ impl Database {
                     handoff_from_chat_id: r.get(7)?,
                     pinned: r.get::<_, i64>(8)? != 0,
                     archived: r.get::<_, i64>(9).unwrap_or(0) != 0,
-                    last_message_preview: r.get(10)?,
-                    last_message_at: r.get(11)?,
-                    created_at: r.get(12)?,
-                    updated_at: r.get(13)?,
+                    context_usage,
+                    last_message_preview: r.get(11)?,
+                    last_message_at: r.get(12)?,
+                    created_at: r.get(13)?,
+                    updated_at: r.get(14)?,
                 })
             },
         )
@@ -401,6 +413,7 @@ impl Database {
             handoff_from_chat_id,
             pinned: false,
             archived: false,
+            context_usage: None,
             last_message_preview: String::new(),
             last_message_at: String::new(),
             created_at: now.clone(),
@@ -514,6 +527,24 @@ impl Database {
         conn.execute(
             "UPDATE chats SET last_message_preview = ?1, last_message_at = ?2, updated_at = ?2 WHERE id = ?3",
             params![preview, now, chat_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn set_chat_context_usage(
+        &self,
+        chat_id: &str,
+        usage: Option<&ContextWindowUsage>,
+    ) -> Result<(), String> {
+        let usage_json = match usage {
+            Some(u) => Some(serde_json::to_string(u).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE chats SET context_usage_json = ?1 WHERE id = ?2",
+            params![usage_json, chat_id],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -691,7 +722,7 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE chats SET last_message_preview = '', last_message_at = '', updated_at = ?1 WHERE id = ?2",
+            "UPDATE chats SET last_message_preview = '', last_message_at = '', context_usage_json = NULL, updated_at = ?1 WHERE id = ?2",
             params![now, chat_id],
         )
         .map_err(|e| e.to_string())?;

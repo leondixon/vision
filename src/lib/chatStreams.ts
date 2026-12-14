@@ -1,4 +1,10 @@
-import type { ActiveStreamSnapshot, ChatMessage, PlanEntry, ToolCallRecord } from './types';
+import type {
+  ActiveStreamSnapshot,
+  ChatMessage,
+  ContextWindowUsage,
+  PlanEntry,
+  ToolCallRecord
+} from './types';
 
 export const ACTIVE_CHAT_STORAGE_KEY = 'clankers.activeChatId';
 
@@ -10,6 +16,7 @@ export interface ChatStreamState {
   thoughts: string[];
   toolCalls: ToolCallRecord[];
   plan: PlanEntry[];
+  contextUsage?: ContextWindowUsage | null;
   source: StreamSource;
   startedAt: number;
 }
@@ -129,6 +136,39 @@ export function setChatStreamPlan(
     [chatId]: {
       ...existing,
       plan: entries
+    }
+  };
+}
+
+export function setChatStreamUsage(
+  streams: ChatStreamMap,
+  chatId: string,
+  usage: ContextWindowUsage,
+  createSource?: StreamSource,
+  now = Date.now()
+): ChatStreamMap {
+  const existing = streams[chatId];
+  if (!existing) {
+    if (!createSource) return streams;
+    return {
+      ...streams,
+      [chatId]: {
+        chatId,
+        content: '',
+        thoughts: [],
+        toolCalls: [],
+        plan: [],
+        contextUsage: usage,
+        source: createSource,
+        startedAt: now
+      }
+    };
+  }
+  return {
+    ...streams,
+    [chatId]: {
+      ...existing,
+      contextUsage: usage
     }
   };
 }
@@ -554,6 +594,7 @@ export function hydrateChatStreamSnapshot(
       thoughts: Array.isArray(snapshot.thoughts) ? [...snapshot.thoughts] : [],
       toolCalls: Array.isArray(snapshot.tool_calls) ? [...snapshot.tool_calls] : [],
       plan: Array.isArray(snapshot.plan) ? [...snapshot.plan] : [],
+      ...(snapshot.context_usage ? { contextUsage: snapshot.context_usage } : {}),
       source: 'ws',
       startedAt
     }

@@ -19,6 +19,7 @@ import {
   mergeLoadedMessages,
   resolveRestoredActiveChatId,
   setChatStreamPlan,
+  setChatStreamUsage,
   startChatStream,
   upsertChatStreamToolCall,
   type ChatStreamMap,
@@ -74,6 +75,7 @@ import type {
   BrowserScreenshot,
   Chat,
   ChatMessage,
+  ContextWindowUsage,
   ExternalIntegrationsStatus,
   GitDiffResponse,
   HandoffRequest,
@@ -312,6 +314,10 @@ class AppStore {
     return this.activeStream?.plan ?? [];
   }
 
+  get activeChatContextUsage(): ContextWindowUsage | null {
+    return this.activeStream?.contextUsage ?? this.activeChat?.context_usage ?? null;
+  }
+
   get streamingStartedAt(): number | null {
     return this.activeStream?.startedAt ?? null;
   }
@@ -459,6 +465,13 @@ class AppStore {
         const { chat_id, entries } = event.payload;
         if (this.sseStreamingChatIds.has(chat_id)) return;
         this.activeStreams = setChatStreamPlan(this.activeStreams, chat_id, entries, 'ws');
+        break;
+      }
+      case 'chat:usage': {
+        const { chat_id, usage } = event.payload;
+        this.updateChatContextUsage(chat_id, usage);
+        if (this.sseStreamingChatIds.has(chat_id)) return;
+        this.activeStreams = setChatStreamUsage(this.activeStreams, chat_id, usage, 'ws');
         break;
       }
       case 'chat:diff': {
@@ -840,6 +853,13 @@ class AppStore {
     this.sortChats();
   }
 
+  private updateChatContextUsage(chatId: string, usage: ContextWindowUsage | null) {
+    const idx = this.chats.findIndex((c) => c.id === chatId);
+    if (idx < 0) return;
+    const updated: Chat = { ...this.chats[idx], context_usage: usage };
+    this.chats = [...this.chats.slice(0, idx), updated, ...this.chats.slice(idx + 1)];
+  }
+
   private sortChats() {
     this.chats = [...this.chats].sort((a, b) => {
       if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -1096,7 +1116,12 @@ class AppStore {
       }
       const chat = this.chats.find((c) => c.id === chatId);
       if (chat) {
-        this.upsertChat({ ...chat, last_message_preview: '', last_message_at: '' });
+        this.upsertChat({
+          ...chat,
+          context_usage: null,
+          last_message_preview: '',
+          last_message_at: ''
+        });
       }
       this.showToast('Messages cleared');
     } catch (e: any) {
@@ -1107,6 +1132,7 @@ class AppStore {
   async resetChatContext(chatId: string) {
     try {
       await api.resetChatContext(chatId);
+      this.updateChatContextUsage(chatId, null);
       this.showToast('Session context reset');
     } catch (e: any) {
       this.showToast(e?.message || 'Failed to reset context');
@@ -1351,6 +1377,10 @@ class AppStore {
           onPlan: (entries) => {
             this.activeStreams = setChatStreamPlan(this.activeStreams, chatId, entries);
           },
+          onUsage: (usage) => {
+            this.updateChatContextUsage(chatId, usage);
+            this.activeStreams = setChatStreamUsage(this.activeStreams, chatId, usage);
+          },
           onDone: (assistantMsg) => {
             if (assistantMsg && this.activeChatId === chatId) {
               if (!this.messages.some((m) => m.id === assistantMsg.id)) {
@@ -1438,6 +1468,10 @@ class AppStore {
           },
           onPlan: (entries) => {
             this.activeStreams = setChatStreamPlan(this.activeStreams, chatId, entries);
+          },
+          onUsage: (usage) => {
+            this.updateChatContextUsage(chatId, usage);
+            this.activeStreams = setChatStreamUsage(this.activeStreams, chatId, usage);
           },
           onDone: (assistantMsg) => {
             if (assistantMsg && this.activeChatId === chatId) {

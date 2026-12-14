@@ -1,7 +1,7 @@
 use crate::models::{
     ActiveStreamSnapshot, ApprovalDecisionReq, ApprovalRequestRecord, BrowserScreenshot, Chat,
-    ChatMessage, GitDiffResponse, PermissionDecisionReq, PermissionRequestEvent, PlanEntry,
-    ToolCallRecord,
+    ChatMessage, ContextWindowUsage, GitDiffResponse, PermissionDecisionReq,
+    PermissionRequestEvent, PlanEntry, ToolCallRecord,
 };
 use crate::routes::AppState;
 use crate::skills::SkillInfo;
@@ -39,6 +39,11 @@ pub enum ServerEvent {
     ChatPlan {
         chat_id: String,
         entries: Vec<PlanEntry>,
+    },
+    #[serde(rename = "chat:usage")]
+    ChatUsage {
+        chat_id: String,
+        usage: ContextWindowUsage,
     },
     #[serde(rename = "chat:diff")]
     ChatDiff {

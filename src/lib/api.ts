@@ -9,6 +9,7 @@ import type {
   BrowserScreenshot,
   Chat,
   ChatMessage,
+  ContextWindowUsage,
   ExternalIntegrationsStatus,
   GitDiffResponse,
   HandoffPreviewResponse,
@@ -129,6 +130,7 @@ export interface ChatStreamHandlers {
   onThought?: (text: string) => void;
   onToolCall?: (toolCall: ToolCallRecord) => void;
   onPlan?: (entries: PlanEntry[]) => void;
+  onUsage?: (usage: ContextWindowUsage) => void;
   onDone?: (msg: ChatMessage | null) => void;
   onError?: (err: string) => void;
 }
@@ -197,6 +199,10 @@ async function readSseStream(
       } else if (eventName === 'plan') {
         if (Array.isArray(parsed?.entries)) {
           handlers.onPlan?.(parsed.entries as PlanEntry[]);
+        }
+      } else if (eventName === 'usage') {
+        if (parsed && typeof parsed === 'object' && typeof parsed.size === 'number') {
+          handlers.onUsage?.(parsed as ContextWindowUsage);
         }
       } else if (eventName === 'done') {
         handlers.onDone?.(parsed as ChatMessage | null);

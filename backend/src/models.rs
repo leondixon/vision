@@ -169,6 +169,28 @@ pub struct PatchSettingsReq {
 // Chats, Messages & Attachments
 // ============================================================================
 
+fn default_context_usage_source() -> String {
+    "acp".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextWindowUsage {
+    pub used: u64,
+    pub size: u64,
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub cached_read_tokens: Option<u64>,
+    #[serde(default)]
+    pub cached_write_tokens: Option<u64>,
+    #[serde(default)]
+    pub thought_tokens: Option<u64>,
+    #[serde(default = "default_context_usage_source")]
+    pub source: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Chat {
     pub id: String,
@@ -186,6 +208,8 @@ pub struct Chat {
     pub pinned: bool,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub context_usage: Option<ContextWindowUsage>,
     pub last_message_preview: String,
     pub last_message_at: String,
     pub created_at: String,
@@ -338,6 +362,8 @@ pub struct ActiveStreamSnapshot {
     pub tool_calls: Vec<ToolCallRecord>,
     #[serde(default)]
     pub plan: Vec<PlanEntry>,
+    #[serde(default)]
+    pub context_usage: Option<ContextWindowUsage>,
     pub started_at_ms: i64,
 }
 
