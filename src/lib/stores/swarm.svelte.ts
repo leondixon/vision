@@ -1,0 +1,624 @@
+import { untrack } from 'svelte';
+import * as swarmApi from '../swarmApi';
+import type {
+  AddSwarmMemberRequest,
+  AddSwarmMemberResponse,
+  SwarmBackendKind,
+  SwarmBoardMessage,
+  SwarmChannel,
+  SwarmEvent,
+  SwarmEventPayload,
+  SwarmMember,
+  SwarmMeta,
+  SwarmModelsResponse,
+  SwarmSnapshot,
+  SwarmSubTab
+} from '../swarmTypes';
+import { wsClient } from '../ws';
+
+export type SwarmAlert =
+  | { kind: 'stall'; swarm_id: string; seq: number; target: string; reason: string; at: number }
+  | { kind: 'quota'; swarm_id: string; member: string; pool: string; detail: string; at: number };
+
+const SNAPSHOT_REFRESH_DEBOUNCE_MS = 500;
+const LIST_REFRESH_DEBOUNCE_MS = 800;
+const MAX_ALERTS = 50;
+
+function errMsg(e: unknown, fallback: string): string {
+  return (e as { message?: string } | null)?.message || fallback;
+}
+
+function timeOf(iso: string | undefined): number {
+  const t = iso ? Date.parse(iso) : NaN;
+  return Number.isNaN(t) ? 0 : t;
+}
+
+function sortSwarms(list: SwarmMeta[]): SwarmMeta[] {
+  return [...list].sort((a, b) => {
+    const d = timeOf(b.created_at) - timeOf(a.created_at);
+    if (d !== 0) return d;
+    return timeOf(b.updated_at) - timeOf(a.updated_at);
+  });
+}
+
+function upsertByName<T extends { name: string }>(list: T[], item: T): T[] {
+  const idx = list.findIndex((x) => x.name === item.name);
+  if (idx < 0) return [...list, item];
+  return [...list.slice(0, idx), item, ...list.slice(idx + 1)];
+}
+
+export class SwarmStore {
+  // --- Swarm list ---
+  swarms = $state<SwarmMeta[]>([]);
+  loadingList = $state(false);
+  listError = $state<string | null>(null);
+
+  // --- Selected swarm snapshot ---
+  selectedSwarmId = $state<string | null>(null);
+  snapshot = $state<SwarmSnapshot | null>(null);
+  loadingSnapshot = $state(false);
+  snapshotError = $state<string | null>(null);
+
+  // --- Model catalog ---
+  modelsCatalog = $state<SwarmModelsResponse | null>(null);
+  loadingModels = $state(false);
+  modelsError = $state<string | null>(null);
+
+  // --- View state ---
+  activeSubTab = $state<SwarmSubTab>('overview');
+  /** Board channel filter: a channel name (default `main`) or `all`. */
+  selectedChannel = $state<string>('main');
+
+  // --- Misc ---
+  /** Last error from a user-triggered action (post / stop / kill / ...). */
+  actionError = $state<string | null>(null);
+  /** Recent stall / quota alerts across all swarms (newest last). */
+  alerts = $state<SwarmAlert[]>([]);
+
+  // --- Derived ---
+  activeSwarmMeta = $derived<SwarmMeta | null>(
+    this.swarms.find((s) => s.id === this.selectedSwarmId) ??
+      (this.snapshot && this.snapshot.meta.id === this.selectedSwarmId
+        ? this.snapshot.meta
+        : null)
+  );
+  liveSwarmCount = $derived(this.swarms.filter((s) => s.status === 'live').length);
+  hasLiveSwarm = $derived(this.liveSwarmCount > 0);
+  /** Board messages of the active snapshot filtered by `selectedChannel`. */
+  boardMessages = $derived<SwarmBoardMessage[]>(
+    (this.snapshot?.board ?? []).filter(
+      (m) => this.selectedChannel === 'all' || m.channel === this.selectedChannel
+    )
+  );
+
+  private currentChatId: string | null = null;
+  private autoSelected = false;
+  private snapshotRequestId = 0;
+  private snapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  private listTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Newest swarm linked to the given chat, if any. */
+  linkedSwarmForChat(chatId: string | null | undefined): SwarmMeta | null {
+    if (!chatId) return null;
+    return this.swarms.find((s) => s.chat_id === chatId) ?? null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Loading
+  // ---------------------------------------------------------------------------
+
+  async refreshSwarms(): Promise<void> {
+    this.loadingList = true;
+    try {
+      const list = await swarmApi.listSwarms();
+      this.swarms = sortSwarms(list);
+      this.listError = null;
+      if (this.selectedSwarmId && !this.swarms.some((s) => s.id === this.selectedSwarmId)) {
+        this.selectedSwarmId = null;
+        this.snapshot = null;
+        this.autoSelected = false;
+      }
+      await this.syncForChat(this.currentChatId);
+    } catch (e) {
+      this.listError = errMsg(e, 'Failed to load swarms');
+    } finally {
+      this.loadingList = false;
+    }
+  }
+
+  async selectSwarm(id: string | null, opts: { auto?: boolean } = {}): Promise<void> {
+    this.autoSelected = !!opts.auto;
+    if (id === this.selectedSwarmId) {
+      if (id && !this.snapshot) await this.refreshSnapshot(id);
+      return;
+    }
+    this.selectedSwarmId = id;
+    this.snapshot = null;
+    this.snapshotError = null;
+    this.selectedChannel = 'main';
+    this.clearSnapshotTimer();
+    if (id) {
+      await this.refreshSnapshot(id);
+    } else {
+      this.loadingSnapshot = false;
+    }
+  }
+
+  /**
+   * Auto-select the swarm for the active chat: the newest swarm linked to `chatId`; otherwise,
+   * if nothing is selected, the newest live swarm (or newest swarm overall).
+   */
+  async syncForChat(chatId: string | null | undefined): Promise<void> {
+    const nextChat = chatId ?? null;
+    const chatChanged = nextChat !== this.currentChatId;
+    this.currentChatId = nextChat;
+
+    const linked = this.linkedSwarmForChat(nextChat);
+    if (linked) {
+      const shouldSwitch =
+        chatChanged ||
+        !this.selectedSwarmId ||
+        (this.autoSelected && this.selectedSwarmId !== linked.id);
+      if (shouldSwitch && this.selectedSwarmId !== linked.id) {
+        await this.selectSwarm(linked.id, { auto: true });
+      } else if (shouldSwitch && !this.snapshot) {
+        await this.refreshSnapshot(linked.id);
+      }
+      return;
+    }
+    if (!this.selectedSwarmId && this.swarms.length > 0) {
+      const fallback = this.swarms.find((s) => s.status === 'live') ?? this.swarms[0];
+      await this.selectSwarm(fallback.id, { auto: true });
+    }
+  }
+
+  /** Reload the full snapshot. `quiet` skips loading flags (used for debounced WS-driven syncs). */
+  async refreshSnapshot(id?: string, opts: { quiet?: boolean } = {}): Promise<void> {
+    const swarmId = id ?? this.selectedSwarmId;
+    if (!swarmId) return;
+    const requestId = ++this.snapshotRequestId;
+    const showLoading = !opts.quiet && this.snapshot?.meta.id !== swarmId;
+    if (showLoading) this.loadingSnapshot = true;
+    try {
+      const snap = await swarmApi.getSwarm(swarmId);
+      if (requestId !== this.snapshotRequestId || this.selectedSwarmId !== swarmId) return;
+      this.snapshot = snap;
+      this.snapshotError = null;
+      this.applyMeta(snap.meta);
+    } catch (e) {
+      if (requestId !== this.snapshotRequestId || this.selectedSwarmId !== swarmId) return;
+      this.snapshotError = errMsg(e, 'Failed to load swarm');
+    } finally {
+      if (requestId === this.snapshotRequestId) this.loadingSnapshot = false;
+    }
+  }
+
+  async refreshModels(all = false): Promise<void> {
+    this.loadingModels = true;
+    try {
+      this.modelsCatalog = await swarmApi.listSwarmModels(all);
+      this.modelsError = null;
+    } catch (e) {
+      this.modelsError = errMsg(e, 'Failed to load swarm models');
+    } finally {
+      this.loadingModels = false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Actions
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Post a board message to the selected swarm. Uses WS `swarm:post` when connected
+   * (the `board_post` event echoes back), otherwise REST. `channel` defaults to the selected
+   * channel (or the swarm default when viewing `all`).
+   */
+  async postMessage(text: string, channel?: string, author = 'coordinator'): Promise<boolean> {
+    const swarmId = this.selectedSwarmId;
+    const body = text.trim();
+    if (!swarmId || !body) return false;
+    const resolvedChannel =
+      channel ?? (this.selectedChannel && this.selectedChannel !== 'all' ? this.selectedChannel : undefined);
+    this.actionError = null;
+    if (wsClient.isConnected) {
+      const sent = wsClient.sendSwarmPost({
+        swarm_id: swarmId,
+        author,
+        text: body,
+        channel: resolvedChannel ?? null
+      });
+      if (sent) return true;
+    }
+    try {
+      const msg = await swarmApi.postBoardMessage(swarmId, {
+        author,
+        text: body,
+        channel: resolvedChannel ?? null
+      });
+      this.applyBoardPost(swarmId, msg);
+      return true;
+    } catch (e) {
+      this.actionError = errMsg(e, 'Failed to post message');
+      return false;
+    }
+  }
+
+  async stopActiveSwarm(): Promise<void> {
+    const swarmId = this.selectedSwarmId;
+    if (!swarmId) return;
+    this.actionError = null;
+    try {
+      const meta = await swarmApi.stopSwarm(swarmId);
+      this.applyMeta(meta);
+      this.patchSnapshot(swarmId, (s) => {
+        s.meta = { ...s.meta, ...meta };
+        s.overview.status = meta.status;
+      });
+      void this.refreshSnapshot(swarmId, { quiet: true });
+    } catch (e) {
+      this.actionError = errMsg(e, 'Failed to stop swarm');
+    }
+  }
+
+  async renameActiveSwarm(title: string): Promise<void> {
+    const swarmId = this.selectedSwarmId;
+    const next = title.trim();
+    if (!swarmId || !next) return;
+    this.actionError = null;
+    try {
+      const meta = await swarmApi.updateSwarmTitle(swarmId, next);
+      this.applyMeta(meta);
+      this.patchSnapshot(swarmId, (s) => {
+        s.meta.title = meta.title;
+        s.overview.title = meta.title;
+      });
+    } catch (e) {
+      this.actionError = errMsg(e, 'Failed to rename swarm');
+    }
+  }
+
+  async deleteSwarm(id: string): Promise<void> {
+    this.actionError = null;
+    try {
+      await swarmApi.deleteSwarm(id);
+      this.swarms = this.swarms.filter((s) => s.id !== id);
+      if (this.selectedSwarmId === id) {
+        this.selectedSwarmId = null;
+        this.snapshot = null;
+        this.autoSelected = false;
+        await this.syncForChat(this.currentChatId);
+      }
+    } catch (e) {
+      this.actionError = errMsg(e, 'Failed to delete swarm');
+    }
+  }
+
+  async killMember(name: string): Promise<void> {
+    const swarmId = this.selectedSwarmId;
+    if (!swarmId) return;
+    this.actionError = null;
+    try {
+      await swarmApi.killSwarmMember(swarmId, name);
+      void this.refreshSnapshot(swarmId, { quiet: true });
+    } catch (e) {
+      this.actionError = errMsg(e, `Failed to kill ${name}`);
+    }
+  }
+
+  async changeMemberModel(
+    name: string,
+    model: string,
+    backend?: SwarmBackendKind,
+    effort?: string,
+    reason?: string
+  ): Promise<void> {
+    const swarmId = this.selectedSwarmId;
+    if (!swarmId) return;
+    this.actionError = null;
+    try {
+      const member = await swarmApi.changeSwarmMemberModel(swarmId, name, {
+        model,
+        backend,
+        effort,
+        reason
+      });
+      this.patchSnapshot(swarmId, (s) => {
+        s.members = upsertByName(s.members, member);
+      });
+      this.scheduleSnapshotRefresh(swarmId);
+    } catch (e) {
+      this.actionError = errMsg(e, `Failed to change model for ${name}`);
+    }
+  }
+
+  async addMember(req: AddSwarmMemberRequest): Promise<AddSwarmMemberResponse | null> {
+    const swarmId = this.selectedSwarmId;
+    if (!swarmId) return null;
+    this.actionError = null;
+    try {
+      const res = await swarmApi.addSwarmMember(swarmId, req);
+      this.patchSnapshot(swarmId, (s) => {
+        for (const m of res.members) s.members = upsertByName(s.members, m);
+        for (const p of res.posts) {
+          if (!s.board.some((b) => b.seq === p.seq)) s.board = [...s.board, p];
+        }
+      });
+      this.scheduleSnapshotRefresh(swarmId);
+      return res;
+    } catch (e) {
+      this.actionError = errMsg(e, 'Failed to add member');
+      return null;
+    }
+  }
+
+  setActiveSubTab(tab: SwarmSubTab) {
+    this.activeSubTab = tab;
+  }
+
+  setSelectedChannel(channel: string) {
+    this.selectedChannel = channel || 'main';
+  }
+
+  dismissAlert(at: number) {
+    this.alerts = this.alerts.filter((a) => a.at !== at);
+  }
+
+  // ---------------------------------------------------------------------------
+  // WebSocket events
+  // ---------------------------------------------------------------------------
+
+  /** Handle a `swarm:event` payload (`{ swarm_id, event }`). */
+  handleWsEvent(payload: SwarmEventPayload): void {
+    if (!payload || typeof payload.swarm_id !== 'string' || !payload.event) return;
+    const { swarm_id: swarmId, event } = payload;
+
+    this.applyEventToList(swarmId, event);
+
+    if (event.type === 'stall_alert') {
+      this.pushAlert({
+        kind: 'stall',
+        swarm_id: swarmId,
+        seq: event.seq,
+        target: event.target,
+        reason: event.reason,
+        at: Date.now()
+      });
+    } else if (event.type === 'quota_warning') {
+      this.pushAlert({
+        kind: 'quota',
+        swarm_id: swarmId,
+        member: event.member,
+        pool: event.pool,
+        detail: event.detail,
+        at: Date.now()
+      });
+    }
+
+    if (swarmId === this.selectedSwarmId && this.snapshot) {
+      this.applyEventToSnapshot(swarmId, event);
+    }
+  }
+
+  /** Re-sync everything after a WS reconnect (events may have been missed). */
+  resyncAfterReconnect(): void {
+    void this.refreshSwarms();
+    if (this.selectedSwarmId) void this.refreshSnapshot(this.selectedSwarmId, { quiet: true });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internals
+  // ---------------------------------------------------------------------------
+
+  private pushAlert(alert: SwarmAlert) {
+    this.alerts = [...this.alerts, alert].slice(-MAX_ALERTS);
+  }
+
+  private applyMeta(meta: SwarmMeta) {
+    const idx = this.swarms.findIndex((s) => s.id === meta.id);
+    if (idx < 0) {
+      this.swarms = sortSwarms([...this.swarms, meta]);
+    } else {
+      this.swarms = [...this.swarms.slice(0, idx), { ...this.swarms[idx], ...meta }, ...this.swarms.slice(idx + 1)];
+    }
+  }
+
+  private patchMeta(swarmId: string, patch: (m: SwarmMeta) => SwarmMeta): boolean {
+    const idx = this.swarms.findIndex((s) => s.id === swarmId);
+    if (idx < 0) return false;
+    this.swarms = [...this.swarms.slice(0, idx), patch(this.swarms[idx]), ...this.swarms.slice(idx + 1)];
+    return true;
+  }
+
+  private patchSnapshot(swarmId: string, fn: (s: SwarmSnapshot) => void) {
+    if (!this.snapshot || this.snapshot.meta.id !== swarmId) return;
+    fn(this.snapshot);
+  }
+
+  private applyBoardPost(swarmId: string, message: SwarmBoardMessage) {
+    this.patchMeta(swarmId, (m) => ({
+      ...m,
+      head_seq: Math.max(m.head_seq, message.seq),
+      updated_at: message.created_at || m.updated_at
+    }));
+    this.patchSnapshot(swarmId, (s) => {
+      if (s.board.some((b) => b.seq === message.seq)) return;
+      s.board = [...s.board, message].sort((a, b) => a.seq - b.seq);
+      s.meta.head_seq = Math.max(s.meta.head_seq, message.seq);
+      s.overview.board_count = s.board.length;
+    });
+  }
+
+  /** Update list metadata (status, head_seq, active_members, title) for any swarm. */
+  private applyEventToList(swarmId: string, event: SwarmEvent) {
+    const known = this.swarms.some((s) => s.id === swarmId);
+    if (!known) {
+      // Swarm created elsewhere (CLI / another client): pull the list.
+      this.scheduleListRefresh();
+      return;
+    }
+    switch (event.type) {
+      case 'title_updated':
+        this.patchMeta(swarmId, (m) => ({ ...m, title: event.title }));
+        break;
+      case 'swarm_status':
+        this.patchMeta(swarmId, (m) => ({ ...m, status: event.status }));
+        break;
+      case 'board_post':
+        this.patchMeta(swarmId, (m) => ({
+          ...m,
+          head_seq: Math.max(m.head_seq, event.message.seq),
+          updated_at: event.message.created_at || m.updated_at
+        }));
+        break;
+      case 'member_added':
+        this.patchMeta(swarmId, (m) => ({ ...m, active_members: m.active_members + 1 }));
+        break;
+      case 'member_state':
+        if (event.state === 'killed') {
+          if (swarmId === this.selectedSwarmId && this.snapshot) {
+            // recomputed from the snapshot in applyEventToSnapshot
+          } else {
+            this.scheduleListRefresh();
+          }
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  private applyEventToSnapshot(swarmId: string, event: SwarmEvent) {
+    const snap = this.snapshot;
+    if (!snap) return;
+    switch (event.type) {
+      case 'title_updated':
+        snap.meta.title = event.title;
+        snap.overview.title = event.title;
+        break;
+      case 'plan_updated':
+        snap.plan = event.plan;
+        snap.overview = event.overview;
+        break;
+      case 'board_post':
+        this.applyBoardPost(swarmId, event.message);
+        this.scheduleSnapshotRefresh(swarmId);
+        break;
+      case 'member_added':
+        snap.members = upsertByName(snap.members, event.member);
+        this.syncActiveMemberCount(swarmId);
+        this.scheduleSnapshotRefresh(swarmId);
+        break;
+      case 'member_state': {
+        this.updateMember(snap, event.name, (m) => {
+          m.state = event.state;
+          m.last_error = event.last_error;
+          m.quota_exhausted = event.quota_exhausted;
+          if (event.state !== 'working') m.activity = null;
+        });
+        for (const card of snap.overview.team) {
+          if (card.name === event.name) {
+            card.state = event.state;
+            if (event.state !== 'working') card.activity = null;
+          }
+        }
+        for (const node of snap.graph.nodes) {
+          if (node.id === event.name) node.state = event.state;
+        }
+        if (event.state === 'killed') this.syncActiveMemberCount(swarmId);
+        break;
+      }
+      case 'member_activity':
+        this.updateMember(snap, event.name, (m) => {
+          m.activity = event.activity;
+        });
+        for (const card of snap.overview.team) {
+          if (card.name === event.name) card.activity = event.activity;
+        }
+        break;
+      case 'member_model_changed':
+        this.updateMember(snap, event.name, (m) => {
+          m.backend = event.backend;
+          m.model = event.model;
+          m.effort = event.effort;
+        });
+        for (const card of snap.overview.team) {
+          if (card.name === event.name) {
+            card.backend = event.backend;
+            card.model = event.model;
+          }
+        }
+        for (const node of snap.graph.nodes) {
+          if (node.id === event.name) {
+            node.backend = event.backend;
+            node.model = event.model;
+          }
+        }
+        break;
+      case 'member_usage':
+        this.updateMember(snap, event.name, (m) => {
+          m.usage = event.usage;
+        });
+        break;
+      case 'channel_created':
+      case 'channel_updated':
+        snap.channels = this.upsertChannel(snap.channels, event.channel);
+        break;
+      case 'swarm_status':
+        snap.meta.status = event.status;
+        snap.overview.status = event.status;
+        break;
+      default:
+        break;
+    }
+  }
+
+  private updateMember(snap: SwarmSnapshot, name: string, fn: (m: SwarmMember) => void) {
+    const member = snap.members.find((m) => m.name === name);
+    if (member) fn(member);
+  }
+
+  private upsertChannel(list: SwarmChannel[], channel: SwarmChannel): SwarmChannel[] {
+    const idx = list.findIndex((c) => c.name === channel.name);
+    if (idx < 0) return [...list, channel];
+    return [...list.slice(0, idx), channel, ...list.slice(idx + 1)];
+  }
+
+  private syncActiveMemberCount(swarmId: string) {
+    const snap = this.snapshot;
+    if (!snap || snap.meta.id !== swarmId) return;
+    const active = snap.members.filter((m) => m.state !== 'killed').length;
+    snap.meta.active_members = active;
+    snap.overview.active_member_count = active;
+    this.patchMeta(swarmId, (m) => ({ ...m, active_members: active }));
+  }
+
+  private scheduleSnapshotRefresh(swarmId: string) {
+    if (this.snapshotTimer) clearTimeout(this.snapshotTimer);
+    this.snapshotTimer = setTimeout(() => {
+      this.snapshotTimer = null;
+      if (this.selectedSwarmId === swarmId) {
+        void this.refreshSnapshot(swarmId, { quiet: true });
+      }
+    }, SNAPSHOT_REFRESH_DEBOUNCE_MS);
+  }
+
+  private clearSnapshotTimer() {
+    if (this.snapshotTimer) {
+      clearTimeout(this.snapshotTimer);
+      this.snapshotTimer = null;
+    }
+  }
+
+  private scheduleListRefresh() {
+    if (this.listTimer) return;
+    this.listTimer = setTimeout(() => {
+      this.listTimer = null;
+      untrack(() => {
+        void this.refreshSwarms();
+      });
+    }, LIST_REFRESH_DEBOUNCE_MS);
+  }
+}
+
+export const swarmStore = new SwarmStore();

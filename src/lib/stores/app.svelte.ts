@@ -65,6 +65,7 @@ import {
   type SettingsTab
 } from '../uiState';
 import { wsClient } from '../ws';
+import { swarmStore } from './swarm.svelte';
 import type {
   AgentStatusView,
   AntigravityUsageResponse,
@@ -392,6 +393,7 @@ class AppStore {
         if (this.hasConnectedWsOnce) {
           void this.refreshPermissions();
           void this.refreshApprovals();
+          swarmStore.resyncAfterReconnect();
           const chatId = this.activeChatId;
           if (chatId && !this.sseStreamingChatIds.has(chatId)) {
             void this.refreshActiveChatMessages(chatId);
@@ -402,6 +404,9 @@ class AppStore {
     });
     wsClient.onEvent((event) => {
       this.handleWsEvent(event);
+    });
+    wsClient.onSwarmEvent((payload) => {
+      swarmStore.handleWsEvent(payload);
     });
   }
 
@@ -619,6 +624,7 @@ class AppStore {
           const restoredChatId = resolveRestoredActiveChatId(targetChatId, chats);
           if (restoredChatId) {
             this.activeChatId = restoredChatId;
+            void swarmStore.syncForChat(this.activeChatId);
             if (restoredMessages !== null) {
               this.messages = mergeLoadedMessages(restoredMessages, this.messages, restoredChatId);
               this.screenshots = restoredScreenshots;
@@ -629,6 +635,7 @@ class AppStore {
             this.persistUiState();
           } else if (targetChatId) {
             this.activeChatId = null;
+            void swarmStore.syncForChat(this.activeChatId);
             this.messages = [];
             this.screenshots = [];
             this.persistUiState();
@@ -645,6 +652,8 @@ class AppStore {
         void this.refreshProviderModels(false);
         void this.refreshAntigravityUsage(false);
         void this.refreshSkills();
+        // Swarm API is optional: never block or fail init if it's unavailable.
+        void swarmStore.refreshSwarms().catch(() => {});
       } catch (e: any) {
         this.initError = e?.message || 'Failed to connect to Clankers backend';
         this.ready = true;
@@ -714,6 +723,7 @@ class AppStore {
       fallbackModel: this.settings.antigravity_model || 'neon'
     });
     this.activeChatId = null;
+    void swarmStore.syncForChat(this.activeChatId);
     this.persistUiState();
     this.messages = [];
     this.activeGitDiff = null;
@@ -822,6 +832,7 @@ class AppStore {
     if (this.activeChatId === chatId && this.messages.length > 0) return;
     const switchingChat = this.activeChatId !== chatId;
     this.activeChatId = chatId;
+    void swarmStore.syncForChat(this.activeChatId);
     this.persistUiState();
     if (switchingChat) {
       this.messages = [];
@@ -1041,6 +1052,7 @@ class AppStore {
           this.applyPendingDefaults(inherited);
         }
         this.activeChatId = null;
+        void swarmStore.syncForChat(this.activeChatId);
         this.persistUiState();
         this.messages = [];
         this.activeGitDiff = null;
@@ -1090,6 +1102,7 @@ class AppStore {
           this.applyPendingDefaults(inherited);
         }
         this.activeChatId = null;
+        void swarmStore.syncForChat(this.activeChatId);
         this.persistUiState();
         this.messages = [];
         this.activeGitDiff = null;
@@ -1305,6 +1318,7 @@ class AppStore {
         this.upsertChat(created);
         if (this.activeChatId === null) {
           this.activeChatId = created.id;
+          void swarmStore.syncForChat(this.activeChatId);
           this.persistUiState();
           this.messages = [];
         }

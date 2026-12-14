@@ -1,13 +1,16 @@
 import { getWsUrl } from './api';
+import type { SwarmEventPayload, SwarmPostWsPayload } from './swarmTypes';
 import type { ServerWsEvent } from './types';
 
 export type WsEventListener = (event: ServerWsEvent) => void;
+export type WsSwarmEventListener = (payload: SwarmEventPayload) => void;
 export type WsStatusListener = (connected: boolean) => void;
 
 export class ClankersWsClient {
   private ws: WebSocket | null = null;
   private listeners = new Set<WsEventListener>();
   private statusListeners = new Set<WsStatusListener>();
+  private swarmListeners = new Set<WsSwarmEventListener>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectAttempts = 0;
@@ -23,6 +26,19 @@ export class ClankersWsClient {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  /** Subscribe to `swarm:event` frames (`{ swarm_id, event }`) broadcast on /api/ws. */
+  onSwarmEvent(listener: WsSwarmEventListener): () => void {
+    this.swarmListeners.add(listener);
+    return () => {
+      this.swarmListeners.delete(listener);
+    };
+  }
+
+  /** Send a board message over the WS (`swarm:post`). Returns false if the socket is not open. */
+  sendSwarmPost(payload: SwarmPostWsPayload): boolean {
+    return this.send('swarm:post', payload);
   }
 
   onStatus(listener: WsStatusListener): () => void {
@@ -66,6 +82,19 @@ export class ClankersWsClient {
         try {
           const parsed = JSON.parse(ev.data) as ServerWsEvent;
           if (!parsed || typeof parsed.type !== 'string') return;
+          if ((parsed.type as string) === 'swarm:event') {
+            const payload = (parsed as unknown as { payload?: SwarmEventPayload }).payload;
+            if (payload && typeof payload.swarm_id === 'string' && payload.event) {
+              for (const listener of this.swarmListeners) {
+                try {
+                  listener(payload);
+                } catch {
+                  // isolate individual listener errors
+                }
+              }
+            }
+            return;
+          }
           for (const listener of this.listeners) {
             try {
               listener(parsed);
