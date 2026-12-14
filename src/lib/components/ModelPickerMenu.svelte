@@ -2,7 +2,7 @@
   import { ChevronDown, Check, Shield, Zap } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
   import {
-    buildModelFamiliesForAgent,
+    buildUnifiedModelFamilies,
     findFamilyForModel,
     parseModelEffort,
     resolveEffortForModel,
@@ -17,7 +17,6 @@
     onChange?: (modelId: string) => void;
     compact?: boolean;
     placement?: 'up' | 'down';
-    showSubscription?: boolean;
     showPermissions?: boolean;
   }
 
@@ -26,7 +25,6 @@
     onChange = undefined,
     compact = false,
     placement = 'up',
-    showSubscription = true,
     showPermissions = true
   }: Props = $props();
 
@@ -62,51 +60,11 @@
   }
 
   const instanceUid = Math.random().toString(36).slice(2, 8);
-  const subSelectId = `mpm-sub-${instanceUid}`;
   const permSelectId = `mpm-perm-${instanceUid}`;
   const permDescId = `mpm-perm-desc-${instanceUid}`;
 
   const selectedModelId = $derived((value ?? store.activeModel ?? 'neon').trim() || 'neon');
   const activeAgentId = $derived(store.activeAgentId);
-
-  const subscriptions = $derived.by(() => {
-    const enabled = store.agents.filter((a) => a.enabled);
-    if (enabled.length > 0) return enabled;
-    return [
-      {
-        id: 'agy',
-        name: 'Antigravity ACP',
-        description: 'Local Antigravity coding agent over ACP (`agy acp`).',
-        transport: 'acp',
-        command: 'agy',
-        args: ['acp'],
-        env: {},
-        default_model: 'neon',
-        enabled: true,
-        builtin: true,
-        available: true,
-        resolved_command: null
-      },
-      {
-        id: 'claude',
-        name: 'Claude Code (ACP)',
-        description: 'Claude Code via @agentclientprotocol/claude-agent-acp.',
-        transport: 'acp',
-        command: 'npx',
-        args: ['-y', '@agentclientprotocol/claude-agent-acp'],
-        env: {},
-        default_model: 'sonnet',
-        enabled: true,
-        builtin: true,
-        available: false,
-        resolved_command: null
-      }
-    ];
-  });
-
-  const activeSubscription = $derived(
-    subscriptions.find((a) => a.id === activeAgentId) ?? subscriptions[0] ?? null
-  );
 
   const permissionModes = $derived(
     getPermissionModesForAgent(activeAgentId, store.providerModels, store.agents)
@@ -117,7 +75,7 @@
   );
 
   const families = $derived(
-    buildModelFamiliesForAgent(activeAgentId, store.providerModels, store.agents)
+    buildUnifiedModelFamilies(store.providerModels, store.agents, store.integrations)
   );
 
   const filteredFamilies = $derived.by(() => {
@@ -133,7 +91,9 @@
     );
   });
 
-  const activeFamily = $derived(findFamilyForModel(selectedModelId, families) ?? families[0] ?? null);
+  const activeFamily = $derived(
+    findFamilyForModel(selectedModelId, families, activeAgentId) ?? families[0] ?? null
+  );
 
   const activeFamilyLabel = $derived.by(() => {
     if (activeFamily) return activeFamily.label;
@@ -167,19 +127,19 @@
     }
   });
 
-  function selectModelId(modelId: string) {
+  function selectModelId(modelId: string, agentId?: string) {
     if (onChange) {
       onChange(modelId);
     } else {
-      void store.setModel(modelId);
+      void store.setModel(modelId, agentId);
     }
   }
 
   function pickFamily(fam: ModelFamily) {
-    const alreadySelected = activeFamily?.key === fam.key;
+    const alreadySelected = activeFamily?.key === fam.key && activeFamily?.agentId === fam.agentId;
     const desired = activeEffortVariant?.id ?? store.effort;
     const resolved = resolveModelForEffort(fam, desired);
-    selectModelId(resolved);
+    selectModelId(resolved, fam.agentId);
     search = '';
 
     // Keep popover open when switching to a model with effort levels so the user
@@ -192,7 +152,7 @@
   function pickEffortVariant(variant: EffortVariant) {
     store.setEffort(variant.id);
     if (variant.modelId !== selectedModelId) {
-      selectModelId(variant.modelId);
+      selectModelId(variant.modelId, activeFamily?.agentId);
     }
   }
 
@@ -207,11 +167,6 @@
       const prevIdx = Math.max(0, activeEffortIndex - 1);
       pickEffortVariant(supportedEfforts[prevIdx]);
     }
-  }
-
-  function handleSubscriptionChange(e: Event) {
-    const nextAgentId = (e.currentTarget as HTMLSelectElement).value;
-    void store.setAgent(nextAgentId);
   }
 
   function handlePermissionChange(e: Event) {
@@ -271,10 +226,7 @@
       requestAnimationFrame(() => triggerEl?.focus());
       return;
     }
-    if (
-      document.activeElement?.id === subSelectId ||
-      document.activeElement?.id === permSelectId
-    ) {
+    if (document.activeElement?.id === permSelectId) {
       return;
     }
 
@@ -294,7 +246,7 @@
       const fam = filteredFamilies[highlightedIndex];
       if (fam) {
         const desired = activeEffortVariant?.id ?? store.effort;
-        selectModelId(resolveModelForEffort(fam, desired));
+        selectModelId(resolveModelForEffort(fam, desired), fam.agentId);
         open = false;
         search = '';
       }
@@ -314,11 +266,11 @@
     aria-haspopup="menu"
     aria-expanded={open}
     aria-label={activeEffortVariant
-      ? `Model: ${activeFamilyLabel}, ${activeEffortVariant.label} effort, ${activeSubscription?.name ?? activeAgentId}, ${activePermissionMode.name} permissions`
-      : `Model: ${activeFamilyLabel}, ${activeSubscription?.name ?? activeAgentId}, ${activePermissionMode.name} permissions`}
+      ? `Model: ${activeFamilyLabel}, ${activeEffortVariant.label} effort, ${activePermissionMode.name} permissions`
+      : `Model: ${activeFamilyLabel}, ${activePermissionMode.name} permissions`}
     title={activeEffortVariant
-      ? `${activeFamilyLabel} (${activeEffortVariant.label}) · ${activeSubscription?.name ?? activeAgentId} · ${activePermissionMode.name}`
-      : `${activeFamilyLabel} · ${activeSubscription?.name ?? activeAgentId} · ${activePermissionMode.name}`}
+      ? `${activeFamilyLabel} (${activeEffortVariant.label}) · ${activePermissionMode.name}`
+      : `${activeFamilyLabel} · ${activePermissionMode.name}`}
     onclick={toggleMenu}
   >
     <span class="mpm-name">{activeFamilyLabel}</span>
@@ -344,7 +296,7 @@
       class:down={placement === 'down'}
       style={popoverStyle}
       role="dialog"
-      aria-label="Model, effort, subscription, and permissions selector"
+      aria-label="Model, effort, and permissions selector"
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}
       onkeydown={handleMenuKeydown}
@@ -366,8 +318,9 @@
         {#if filteredFamilies.length === 0}
           <div class="mpm-empty">No matching models</div>
         {:else}
-          {#each filteredFamilies as fam, idx (fam.key)}
-            {@const isSelected = activeFamily?.key === fam.key}
+          {#each filteredFamilies as fam, idx (`${fam.agentId ?? 'default'}:${fam.key}`)}
+            {@const isSelected =
+              activeFamily?.key === fam.key && activeFamily?.agentId === fam.agentId}
             <button
               type="button"
               class="mpm-item"
@@ -430,72 +383,41 @@
         </div>
       {/if}
 
-      {#if showSubscription || (showPermissions && permissionModes.length > 0)}
+      {#if showPermissions && permissionModes.length > 0}
         <div class="mpm-divider"></div>
 
         <div class="mpm-sub-section">
-          {#if showSubscription}
+          <div class="mpm-perm-block">
             <div class="mpm-sub-row">
-              <label for={subSelectId} class="mpm-sub-label">
-                <span
-                  class="mpm-sub-dot"
-                  class:online={activeSubscription?.available ?? false}
-                  aria-hidden="true"
-                ></span>
-                <span>Subscription</span>
+              <label for={permSelectId} class="mpm-sub-label">
+                {#if activePermissionMode.isBypass}
+                  <Zap size={12} class="mpm-perm-ico bypass" aria-hidden="true" />
+                {:else}
+                  <Shield size={12} class="mpm-perm-ico" aria-hidden="true" />
+                {/if}
+                <span>Permissions</span>
               </label>
               <div class="mpm-sub-select-wrap">
                 <select
-                  id={subSelectId}
+                  id={permSelectId}
                   class="mpm-sub-select"
-                  value={activeSubscription?.id ?? 'agy'}
-                  aria-label="Subscription"
-                  onchange={handleSubscriptionChange}
+                  class:bypass={Boolean(activePermissionMode.isBypass)}
+                  value={activePermissionMode.id}
+                  aria-label="Permissions mode"
+                  aria-describedby={activePermissionMode.description ? permDescId : undefined}
+                  onchange={handlePermissionChange}
                 >
-                  {#each subscriptions as sub (sub.id)}
-                    <option value={sub.id}>
-                      {sub.name}{sub.available ? '' : ' (unavailable)'}
-                    </option>
+                  {#each permissionModes as mode (mode.id)}
+                    <option value={mode.id}>{mode.name}</option>
                   {/each}
                 </select>
                 <ChevronDown size={12} class="mpm-sub-caret" />
               </div>
             </div>
-          {/if}
-
-          {#if showPermissions && permissionModes.length > 0}
-            <div class="mpm-perm-block">
-              <div class="mpm-sub-row">
-                <label for={permSelectId} class="mpm-sub-label">
-                  {#if activePermissionMode.isBypass}
-                    <Zap size={12} class="mpm-perm-ico bypass" aria-hidden="true" />
-                  {:else}
-                    <Shield size={12} class="mpm-perm-ico" aria-hidden="true" />
-                  {/if}
-                  <span>Permissions</span>
-                </label>
-                <div class="mpm-sub-select-wrap">
-                  <select
-                    id={permSelectId}
-                    class="mpm-sub-select"
-                    class:bypass={Boolean(activePermissionMode.isBypass)}
-                    value={activePermissionMode.id}
-                    aria-label="Permissions mode"
-                    aria-describedby={activePermissionMode.description ? permDescId : undefined}
-                    onchange={handlePermissionChange}
-                  >
-                    {#each permissionModes as mode (mode.id)}
-                      <option value={mode.id}>{mode.name}</option>
-                    {/each}
-                  </select>
-                  <ChevronDown size={12} class="mpm-sub-caret" />
-                </div>
-              </div>
-              {#if activePermissionMode.description}
-                <p id={permDescId} class="mpm-perm-desc">{activePermissionMode.description}</p>
-              {/if}
-            </div>
-          {/if}
+            {#if activePermissionMode.description}
+              <p id={permDescId} class="mpm-perm-desc">{activePermissionMode.description}</p>
+            {/if}
+          </div>
         </div>
       {/if}
     </div>
@@ -568,9 +490,9 @@
   }
 
   .mpm-perm-pill.bypass {
-    background: rgba(245, 158, 11, 0.14);
-    border-color: rgba(245, 158, 11, 0.35);
-    color: #f59e0b;
+    background: rgba(245, 158, 11, 0.06);
+    border-color: rgba(245, 158, 11, 0.16);
+    color: color-mix(in srgb, #f59e0b 42%, var(--text-secondary));
   }
 
   .mpm-trigger :global(.mpm-caret) {
@@ -804,7 +726,7 @@
   }
 
   .mpm-sub-label :global(.mpm-perm-ico.bypass) {
-    color: #f59e0b;
+    color: color-mix(in srgb, #f59e0b 45%, var(--text-secondary));
   }
 
   .mpm-perm-desc {
@@ -828,17 +750,6 @@
     font-size: 12.5px;
     color: var(--text-secondary);
     flex-shrink: 0;
-  }
-
-  .mpm-sub-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--text-muted);
-  }
-
-  .mpm-sub-dot.online {
-    background: #22c55e;
   }
 
   .mpm-sub-select-wrap {
@@ -868,8 +779,8 @@
   }
 
   .mpm-sub-select.bypass {
-    border-color: rgba(245, 158, 11, 0.4);
-    color: #f59e0b;
+    border-color: color-mix(in srgb, #f59e0b 18%, var(--border-subtle));
+    color: color-mix(in srgb, #f59e0b 38%, var(--text-primary));
   }
 
   .mpm-sub-select:hover,

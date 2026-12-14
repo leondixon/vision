@@ -38,7 +38,10 @@ import {
 import {
   buildModelFamiliesForAgent,
   findFamilyForModel,
+  isAntigravityProviderDetected,
+  isClaudeProviderDetected,
   parseModelEffort,
+  resolveClaudeAgentId,
   resolveModelForEffort,
   type EffortLevel
 } from '../models';
@@ -1088,16 +1091,26 @@ class AppStore {
     void this.refreshSkills();
   }
 
-  async setModel(modelId: string) {
+  async setModel(modelId: string, agentId?: string) {
     const trimmed = modelId.trim() || 'neon';
+    const nextAgentId = agentId?.trim();
+    const agentChanged = Boolean(nextAgentId && nextAgentId !== this.activeAgentId);
+
     this.pendingModel = trimmed;
+    if (nextAgentId) {
+      this.pendingAgentId = nextAgentId;
+    }
     const parsedEffort = parseModelEffort(trimmed).effort;
     if (parsedEffort) {
       this.setEffort(parsedEffort);
     }
     if (this.activeChatId) {
       try {
-        const updated = await api.updateChat(this.activeChatId, { model: trimmed });
+        const body: { model: string; agent_id?: string } = { model: trimmed };
+        if (agentChanged && nextAgentId) {
+          body.agent_id = nextAgentId;
+        }
+        const updated = await api.updateChat(this.activeChatId, body);
         this.upsertChat(updated);
         this.persistLastChatDefaults();
       } catch (e: any) {
@@ -1105,6 +1118,9 @@ class AppStore {
       }
     } else {
       this.persistLastChatDefaults();
+    }
+    if (agentChanged) {
+      void this.refreshSkills();
     }
   }
 
@@ -2177,6 +2193,20 @@ class AppStore {
   async refreshProviderModels(refresh = false) {
     try {
       this.providerModels = await api.getIntegrationsModels(refresh);
+      if (
+        !this.activeChatId &&
+        this.pendingAgentId === 'agy' &&
+        !isAntigravityProviderDetected(this.providerModels, this.agents, this.integrations) &&
+        isClaudeProviderDetected(this.providerModels, this.agents, this.integrations)
+      ) {
+        const claudeId = resolveClaudeAgentId(this.agents);
+        const claudeFamilies = buildModelFamiliesForAgent(claudeId, this.providerModels, this.agents);
+        const defaultFamily = claudeFamilies.find((f) => f.isDefault) ?? claudeFamilies[0];
+        this.pendingAgentId = claudeId;
+        if (defaultFamily) {
+          this.pendingModel = resolveModelForEffort(defaultFamily, this.effort);
+        }
+      }
     } catch {
       // ignore background error
     }

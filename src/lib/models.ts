@@ -1,6 +1,7 @@
 import type {
   AgentStatusView,
   IntegrationsModelsResponse,
+  IntegrationsStatusResponse,
   ProviderModelOption,
   ProviderModelsGroup
 } from './types';
@@ -44,6 +45,7 @@ export interface ModelSelectGroup {
 export interface ModelFamily {
   key: string;
   label: string;
+  agentId?: string;
   isDefault: boolean;
   variants: Partial<Record<EffortLevel, string>>;
   supportedEfforts: EffortVariant[];
@@ -56,6 +58,17 @@ export function isOrchestratorModel(model: Pick<ProviderModelOption, 'id' | 'nam
 
 export function isGeminiModel(model: Pick<ProviderModelOption, 'id' | 'name'>): boolean {
   return /gemini/i.test(model.id) || /gemini/i.test(model.name);
+}
+
+export function isClaudeModel(model: {
+  id?: string;
+  name?: string;
+  key?: string;
+  label?: string;
+  fallbackModelId?: string;
+}): boolean {
+  const hay = `${model.id ?? ''} ${model.name ?? ''} ${model.key ?? ''} ${model.label ?? ''} ${model.fallbackModelId ?? ''}`;
+  return /\b(claude|opus|sonnet|haiku)\b/i.test(hay);
 }
 
 export function groupAntigravityModels(models: ProviderModelOption[]): ModelSelectGroup[] | null {
@@ -159,7 +172,10 @@ function familyKey(label: string): string {
     .replace(/^-|-$/g, '');
 }
 
-function groupOptionsIntoFamilies(options: ProviderModelOption[]): ModelFamily[] {
+function groupOptionsIntoFamilies(
+  options: ProviderModelOption[],
+  agentId?: string
+): ModelFamily[] {
   const byKey = new Map<string, ModelFamily>();
   const order: string[] = [];
 
@@ -177,6 +193,7 @@ function groupOptionsIntoFamilies(options: ProviderModelOption[]): ModelFamily[]
       fam = {
         key,
         label,
+        ...(agentId ? { agentId } : {}),
         isDefault: Boolean(opt.is_default),
         variants: {},
         supportedEfforts: [],
@@ -225,6 +242,7 @@ export function buildModelFamiliesForAgent(
       {
         key: 'mock-acp-agent',
         label: 'Mock ACP Agent',
+        agentId: 'mock',
         isDefault: true,
         variants: {},
         supportedEfforts: [],
@@ -233,6 +251,7 @@ export function buildModelFamiliesForAgent(
       {
         key: 'mock-fast',
         label: 'Mock Fast',
+        agentId: 'mock',
         isDefault: false,
         variants: {},
         supportedEfforts: [],
@@ -244,7 +263,7 @@ export function buildModelFamiliesForAgent(
   if (id === 'claude' || id === 'claude-cli') {
     const live = providerModels?.claude_code?.models ?? [];
     if (live.length > 0) {
-      const fams = groupOptionsIntoFamilies(live);
+      const fams = groupOptionsIntoFamilies(live, id);
       if (!fams.some((f) => f.isDefault) && fams.length > 0) {
         const sonnet = fams.find((f) => /sonnet/i.test(f.label));
         (sonnet ?? fams[0]).isDefault = true;
@@ -255,6 +274,7 @@ export function buildModelFamiliesForAgent(
       {
         key: 'claude-sonnet',
         label: 'Claude Sonnet',
+        agentId: id,
         isDefault: true,
         variants: {},
         supportedEfforts: [],
@@ -263,6 +283,7 @@ export function buildModelFamiliesForAgent(
       {
         key: 'claude-opus',
         label: 'Claude Opus',
+        agentId: id,
         isDefault: false,
         variants: {},
         supportedEfforts: [],
@@ -271,6 +292,7 @@ export function buildModelFamiliesForAgent(
       {
         key: 'claude-haiku',
         label: 'Claude Haiku',
+        agentId: id,
         isDefault: false,
         variants: {},
         supportedEfforts: [],
@@ -282,7 +304,7 @@ export function buildModelFamiliesForAgent(
   if (id === 'agy') {
     const live = getAntigravityModels(providerModels)?.models ?? [];
     if (live.length > 0) {
-      const fams = groupOptionsIntoFamilies(live);
+      const fams = groupOptionsIntoFamilies(live, 'agy');
       if (!fams.some((f) => f.isDefault) && fams.length > 0) {
         const neon = fams.find((f) => /neon/i.test(f.label));
         (neon ?? fams[0]).isDefault = true;
@@ -293,6 +315,7 @@ export function buildModelFamiliesForAgent(
       {
         key: 'gemini-4-neon',
         label: 'Gemini 4 Neon',
+        agentId: 'agy',
         isDefault: true,
         variants: {},
         supportedEfforts: [],
@@ -301,6 +324,7 @@ export function buildModelFamiliesForAgent(
       {
         key: 'gemini-4-carbon',
         label: 'Gemini 4 Carbon',
+        agentId: 'agy',
         isDefault: false,
         variants: {},
         supportedEfforts: [],
@@ -309,6 +333,7 @@ export function buildModelFamiliesForAgent(
       {
         key: 'gemini-4-hydrogen',
         label: 'Gemini 4 Hydrogen',
+        agentId: 'agy',
         isDefault: false,
         variants: {},
         supportedEfforts: [],
@@ -325,12 +350,115 @@ export function buildModelFamiliesForAgent(
     {
       key: familyKey(parsed.baseName || defModel),
       label: parsed.baseName || defModel,
+      agentId,
       isDefault: true,
       variants: {},
       supportedEfforts: [],
       fallbackModelId: defModel
     }
   ];
+}
+
+function isAgentEnabled(agents: AgentStatusView[], id: string): boolean {
+  const normalized = id.trim().toLowerCase();
+  const match = agents.find((a) => a.id.trim().toLowerCase() === normalized);
+  return match ? match.enabled : true;
+}
+
+export function isAntigravityProviderDetected(
+  providerModels: IntegrationsModelsResponse | null,
+  agents: AgentStatusView[] = [],
+  integrations: IntegrationsStatusResponse | null = null
+): boolean {
+  if (!isAgentEnabled(agents, 'agy')) return false;
+  if (providerModels?.antigravity) return Boolean(providerModels.antigravity.available);
+  if (integrations?.antigravity) return Boolean(integrations.antigravity.available);
+  const agyAgent = agents.find((a) => a.id.trim().toLowerCase() === 'agy');
+  if (agyAgent) return Boolean(agyAgent.available);
+  return true;
+}
+
+export function isClaudeProviderDetected(
+  providerModels: IntegrationsModelsResponse | null,
+  agents: AgentStatusView[] = [],
+  integrations: IntegrationsStatusResponse | null = null
+): boolean {
+  const claudeAgent = agents.find((a) => {
+    const id = a.id.trim().toLowerCase();
+    return id === 'claude' || id === 'claude-cli';
+  });
+  if (claudeAgent && !claudeAgent.enabled) return false;
+  if (providerModels?.claude_code) return Boolean(providerModels.claude_code.available);
+  if (integrations?.claude_code) return Boolean(integrations.claude_code.available);
+  return false;
+}
+
+export function resolveClaudeAgentId(agents: AgentStatusView[] = []): string {
+  const match = agents.find((a) => {
+    const id = a.id.trim().toLowerCase();
+    return (id === 'claude' || id === 'claude-cli') && a.enabled;
+  });
+  return match?.id ?? 'claude';
+}
+
+/**
+ * Combines models across all detected providers:
+ * - Only Antigravity (Gemini) detected -> all Antigravity models (including Claude models via its membership).
+ * - Both Antigravity and Claude detected -> non-Claude models from Antigravity + Claude models from Claude Code.
+ * - Only Claude detected -> Claude models from Claude Code.
+ * - Any additional enabled & available custom ACP agents are appended.
+ */
+export function buildUnifiedModelFamilies(
+  providerModels: IntegrationsModelsResponse | null,
+  agents: AgentStatusView[] = [],
+  integrations: IntegrationsStatusResponse | null = null
+): ModelFamily[] {
+  const agyDetected = isAntigravityProviderDetected(providerModels, agents, integrations);
+  const claudeDetected = isClaudeProviderDetected(providerModels, agents, integrations);
+  const claudeAgentId = resolveClaudeAgentId(agents);
+
+  const combined: ModelFamily[] = [];
+
+  if (agyDetected && claudeDetected) {
+    const agyFamilies = buildModelFamiliesForAgent('agy', providerModels, agents).filter(
+      (f) => !isClaudeModel(f)
+    );
+    const claudeFamilies = buildModelFamiliesForAgent(claudeAgentId, providerModels, agents).map(
+      (f) => ({ ...f, isDefault: false })
+    );
+    combined.push(...agyFamilies, ...claudeFamilies);
+  } else if (agyDetected) {
+    combined.push(...buildModelFamiliesForAgent('agy', providerModels, agents));
+  } else if (claudeDetected) {
+    combined.push(...buildModelFamiliesForAgent(claudeAgentId, providerModels, agents));
+  }
+
+  for (const agent of agents) {
+    const id = agent.id.trim().toLowerCase();
+    if (!agent.enabled || !agent.available) continue;
+    if (id === 'agy' || id === 'claude' || id === 'claude-cli') continue;
+    const extra = buildModelFamiliesForAgent(agent.id, providerModels, agents).map((f) => ({
+      ...f,
+      isDefault: false
+    }));
+    combined.push(...extra);
+  }
+
+  if (combined.length === 0) {
+    combined.push(...buildModelFamiliesForAgent('agy', providerModels, agents));
+  }
+
+  let seenDefault = false;
+  return combined.map((fam) => {
+    if (fam.isDefault && !seenDefault) {
+      seenDefault = true;
+      return fam;
+    }
+    if (fam.isDefault) {
+      return { ...fam, isDefault: false };
+    }
+    return fam;
+  });
 }
 
 function closestEffortVariant(
@@ -381,13 +509,22 @@ export function resolveEffortForModel(
 
 export function findFamilyForModel(
   modelId: string,
-  families: ModelFamily[]
+  families: ModelFamily[],
+  preferredAgentId?: string
 ): ModelFamily | null {
   const target = modelId.trim();
   if (!target) return families.find((f) => f.isDefault) ?? families[0] ?? null;
   const lower = target.toLowerCase();
+  const pref = preferredAgentId?.trim().toLowerCase();
 
-  for (const fam of families) {
+  const ordered = pref
+    ? [
+        ...families.filter((f) => f.agentId?.toLowerCase() === pref),
+        ...families.filter((f) => f.agentId?.toLowerCase() !== pref)
+      ]
+    : families;
+
+  for (const fam of ordered) {
     if (fam.fallbackModelId.toLowerCase() === lower) return fam;
     for (const v of fam.supportedEfforts) {
       if (v.modelId.toLowerCase() === lower) return fam;
@@ -396,11 +533,21 @@ export function findFamilyForModel(
 
   const parsed = parseModelEffort(target);
   const targetKey = familyKey(parsed.baseName);
-  return (
-    families.find((f) => f.key === targetKey) ??
-    families.find((f) => f.label.toLowerCase().includes(lower) || lower.includes(f.key)) ??
-    null
-  );
+  const byKey =
+    ordered.find((f) => f.key === targetKey) ??
+    ordered.find((f) => f.label.toLowerCase().includes(lower) || lower.includes(f.key));
+  if (byKey) return byKey;
+
+  // Cross-provider Claude tier fallback (e.g. "claude-opus-5-5-high" -> "Claude Opus")
+  const parsedLower = parsed.baseName.toLowerCase();
+  for (const tier of ['opus', 'sonnet', 'haiku']) {
+    if (parsedLower.includes(tier)) {
+      const match = ordered.find((f) => f.label.toLowerCase().includes(tier));
+      if (match) return match;
+    }
+  }
+
+  return null;
 }
 
 export function formatModelLabel(

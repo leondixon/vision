@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import {
   buildModelFamiliesForAgent,
+  buildUnifiedModelFamilies,
+  findFamilyForModel,
   formatEffortLabel,
   parseModelEffort,
   resolveEffortForModel,
@@ -121,5 +123,94 @@ describe('model family & supported effort grouping', () => {
       baseName: 'Gemini 4 Neon',
       effort: 'max'
     });
+  });
+});
+
+describe('unified multi-provider model routing', () => {
+  test('only Gemini/Antigravity detected routes Claude models through Antigravity membership', () => {
+    const agyOnly: IntegrationsModelsResponse = {
+      ...liveAgyModels,
+      claude_code: {
+        ...liveAgyModels.claude_code,
+        available: false,
+        models: []
+      }
+    };
+
+    const families = buildUnifiedModelFamilies(agyOnly, []);
+    expect(families.map((f) => ({ label: f.label, agentId: f.agentId }))).toEqual([
+      { label: 'Gemini 4 Neon', agentId: 'agy' },
+      { label: 'Gemini 4 Carbon', agentId: 'agy' },
+      { label: 'Gemini 4 Hydrogen', agentId: 'agy' },
+      { label: 'Claude Opus 5.5', agentId: 'agy' },
+      { label: 'Claude Sonnet 5.5', agentId: 'agy' }
+    ]);
+    expect(families.filter((f) => f.isDefault).map((f) => f.label)).toEqual(['Gemini 4 Neon']);
+  });
+
+  test('both Gemini/Antigravity and Claude detected uses Antigravity for Gemini and Claude subscription for Claude', () => {
+    const bothDetected: IntegrationsModelsResponse = {
+      ...liveAgyModels,
+      claude_code: {
+        provider: 'claude_code',
+        available: true,
+        source: 'static',
+        current_model_id: 'sonnet',
+        error: null,
+        models: [
+          { id: 'sonnet', name: 'Claude Sonnet (latest)', provider: 'claude_code', is_default: true },
+          { id: 'opus', name: 'Claude Opus (latest)', provider: 'claude_code' },
+          { id: 'haiku', name: 'Claude Haiku (latest)', provider: 'claude_code' }
+        ]
+      }
+    };
+
+    const families = buildUnifiedModelFamilies(bothDetected, []);
+    expect(families.map((f) => ({ label: f.label, agentId: f.agentId }))).toEqual([
+      { label: 'Gemini 4 Neon', agentId: 'agy' },
+      { label: 'Gemini 4 Carbon', agentId: 'agy' },
+      { label: 'Gemini 4 Hydrogen', agentId: 'agy' },
+      { label: 'Claude Sonnet', agentId: 'claude' },
+      { label: 'Claude Opus', agentId: 'claude' },
+      { label: 'Claude Haiku', agentId: 'claude' }
+    ]);
+    // Only a single Default badge across the unified list
+    expect(families.filter((f) => f.isDefault).map((f) => f.label)).toEqual(['Gemini 4 Neon']);
+
+    // Cross-provider fallback matches an older Antigravity Claude ID to the Claude Opus family
+    const matched = findFamilyForModel('claude-opus-5-5-high', families, 'claude');
+    expect(matched?.label).toBe('Claude Opus');
+    expect(matched?.agentId).toBe('claude');
+  });
+
+  test('only Claude detected exposes Claude models routed to claude', () => {
+    const claudeOnly: IntegrationsModelsResponse = {
+      antigravity: {
+        ...liveAgyModels.antigravity,
+        available: false,
+        models: []
+      },
+      claude_code: {
+        provider: 'claude_code',
+        available: true,
+        source: 'static',
+        current_model_id: 'sonnet',
+        error: null,
+        models: [
+          { id: 'sonnet', name: 'Claude Sonnet (latest)', provider: 'claude_code', is_default: true },
+          { id: 'opus', name: 'Claude Opus (latest)', provider: 'claude_code' },
+          { id: 'haiku', name: 'Claude Haiku (latest)', provider: 'claude_code' }
+        ]
+      },
+      fetched_at: '2026-12-13T00:00:00Z'
+    };
+
+    const families = buildUnifiedModelFamilies(claudeOnly, []);
+    expect(families.map((f) => ({ label: f.label, agentId: f.agentId }))).toEqual([
+      { label: 'Claude Sonnet', agentId: 'claude' },
+      { label: 'Claude Opus', agentId: 'claude' },
+      { label: 'Claude Haiku', agentId: 'claude' }
+    ]);
+    expect(families.filter((f) => f.isDefault).map((f) => f.label)).toEqual(['Claude Sonnet']);
   });
 });
