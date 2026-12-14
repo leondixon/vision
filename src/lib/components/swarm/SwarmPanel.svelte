@@ -31,11 +31,13 @@
   let confirmingStop = $state(false);
   let stopping = $state(false);
   let refreshing = $state(false);
-  let stopConfirmBtn = $state<HTMLButtonElement | null>(null);
+  let stopCancelBtn = $state<HTMLButtonElement | null>(null);
+  // Non-reactive: last swarm id seen, to reset per-swarm UI state on any selection change.
+  let lastSwarmId: string | null = null;
 
-  // Move focus onto the confirm button when the inline confirmation opens.
+  // Move focus onto the safe Cancel button when the inline confirmation opens.
   $effect(() => {
-    if (confirmingStop && stopConfirmBtn) stopConfirmBtn.focus();
+    if (confirmingStop && stopCancelBtn) stopCancelBtn.focus();
   });
 
   const meta = $derived(swarmStore.activeSwarmMeta);
@@ -50,9 +52,15 @@
   const recentAlerts = $derived(swarmStore.alerts.slice(-3).reverse());
   const activeTab = $derived(swarmStore.activeSubTab);
 
-  // Reset the inline stop confirmation whenever the selected swarm changes or stops being live.
+  // Reset per-swarm UI state whenever the selected swarm changes (from any source: switcher,
+  // syncForChat, titlebar pill) and disarm Stop once the swarm is no longer live.
   $effect(() => {
-    void swarmStore.selectedSwarmId;
+    const id = swarmStore.selectedSwarmId;
+    if (id !== lastSwarmId) {
+      lastSwarmId = id;
+      confirmingStop = false;
+      highlightedMember = null;
+    }
     if (!isLive) confirmingStop = false;
   });
 
@@ -232,7 +240,6 @@
           <span id="swarm-stop-q">Stop every agent in this swarm?</span>
           <div class="stop-actions">
             <button
-              bind:this={stopConfirmBtn}
               type="button"
               class="btn danger"
               aria-describedby="swarm-stop-q"
@@ -243,6 +250,7 @@
               {stopping ? 'Stopping…' : 'Stop swarm'}
             </button>
             <button
+              bind:this={stopCancelBtn}
               type="button"
               class="btn secondary"
               onclick={() => (confirmingStop = false)}
@@ -362,7 +370,7 @@
       role="tabpanel"
       aria-labelledby={`swarm-tab-${activeTab}`}
       class="swarm-scroll"
-      class:flush={activeTab === 'board'}
+      class:flush={activeTab === 'board' || activeTab === 'members'}
     >
       {#if !snapshot}
         {#if swarmStore.loadingSnapshot}
@@ -885,6 +893,15 @@
 
   .swarm-panel :global(.swarm-spin) {
     animation: swarm-spin 0.9s linear infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .live-dot,
+    .mini-fill,
+    .swarm-panel :global(.swarm-spin) {
+      animation: none;
+      transition: none;
+    }
   }
 
   @keyframes swarm-spin {

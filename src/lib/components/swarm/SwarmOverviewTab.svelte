@@ -8,6 +8,7 @@
     Copy,
     Target
   } from 'lucide-svelte';
+  import { onDestroy } from 'svelte';
   import { swarmStore } from '../../stores/swarm.svelte';
   import { resolveAttachmentUrl } from '../../api';
   import type { SwarmMemberState, SwarmScreenshotRef, SwarmTaskProgress } from '../../swarmTypes';
@@ -34,6 +35,11 @@
   let collapsed = $state<Record<string, boolean>>({});
   let failedShots = $state<Record<string, boolean>>({});
   let copiedKey = $state<string | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+  onDestroy(() => {
+    if (copiedTimer) clearTimeout(copiedTimer);
+  });
 
   function threadStatusLabel(s: string): string {
     if (s === 'done') return 'Done';
@@ -67,8 +73,9 @@
     return detail ? `${k}: ${detail}` : k;
   }
 
-  function shotKey(s: SwarmScreenshotRef): string {
-    return `${s.seq}:${s.path}`;
+  // Index is part of the key: one post may repeat the same screenshot path (or an empty one).
+  function shotKey(s: SwarmScreenshotRef, i: number): string {
+    return `${s.seq}:${s.path}:${i}`;
   }
 
   function shotSrc(path: string): string | null {
@@ -86,12 +93,14 @@
     return parts[parts.length - 1] || path;
   }
 
-  async function copyPath(s: SwarmScreenshotRef) {
+  async function copyPath(s: SwarmScreenshotRef, key: string) {
     try {
       await navigator.clipboard.writeText(s.path);
-      copiedKey = shotKey(s);
-      setTimeout(() => {
-        if (copiedKey === shotKey(s)) copiedKey = null;
+      copiedKey = key;
+      if (copiedTimer) clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => {
+        copiedTimer = null;
+        if (copiedKey === key) copiedKey = null;
       }, 1500);
     } catch {
       // clipboard unavailable — ignore
@@ -268,8 +277,8 @@
           Screenshots <span class="section-count">{overview.screenshots.length}</span>
         </h4>
         <ul class="shots" role="list">
-          {#each overview.screenshots as shot (shotKey(shot))}
-            {@const key = shotKey(shot)}
+          {#each overview.screenshots as shot, i (shotKey(shot, i))}
+            {@const key = shotKey(shot, i)}
             {@const src = shotSrc(shot.path)}
             <li class="shot">
               <button
@@ -300,7 +309,7 @@
                   <button
                     type="button"
                     class="copy-btn"
-                    onclick={() => void copyPath(shot)}
+                    onclick={() => void copyPath(shot, key)}
                     aria-label={`Copy screenshot path ${shot.path}`}
                     title={shot.path}
                   >
@@ -998,6 +1007,19 @@
     height: 17px;
     padding: 0 5px;
     font-size: 10px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .bar-fill,
+    .bar-fill:not(.complete)::after,
+    .pill-dot,
+    .dot.st-working,
+    .task-icon :global(.ic-working),
+    .shot-media img,
+    .chev {
+      animation: none;
+      transition: none;
+    }
   }
 
   .sr-only {

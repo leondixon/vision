@@ -371,6 +371,12 @@
     animation: swarm-pill-ring 1.8s ease-out infinite;
   }
 
+  @media (prefers-reduced-motion: reduce) {
+    .swarm-pill-dot {
+      animation: none;
+    }
+  }
+
   @keyframes swarm-pill-ring {
     0% {
       box-shadow: 0 0 0 0 rgba(63, 185, 80, 0.55);

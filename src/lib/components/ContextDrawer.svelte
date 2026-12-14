@@ -1091,6 +1091,13 @@
     animation: pulse-dot 1.6s ease-in-out infinite;
   }
 
+  @media (prefers-reduced-motion: reduce) {
+    .tab-live-dot,
+    .swarm-live-dot {
+      animation: none;
+    }
+  }
+
   .drawer-body.swarm-body {
     padding: 0;
     overflow: hidden;

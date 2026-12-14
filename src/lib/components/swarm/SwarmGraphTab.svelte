@@ -1033,6 +1033,19 @@
     background: var(--fam);
   }
 
+  @media (prefers-reduced-motion: reduce) {
+    .pulse {
+      animation: none;
+      opacity: 0;
+    }
+    .spawn,
+    .mention,
+    .node,
+    .node-bg {
+      transition: none;
+    }
+  }
+
   .sr-only {
     position: absolute;
     width: 1px;
