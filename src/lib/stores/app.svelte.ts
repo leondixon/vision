@@ -122,6 +122,35 @@ import type {
   UpsertAgentRequest
 } from '../types';
 
+export type ToastVariant = 'info' | 'success' | 'error';
+
+export interface Toast {
+  id: string;
+  message: string;
+  variant: ToastVariant;
+  actionLabel?: string;
+  onAction?: () => void;
+  durationMs: number;
+}
+
+export interface ToastOptions {
+  variant?: ToastVariant;
+  actionLabel?: string;
+  onAction?: () => void;
+  durationMs?: number;
+}
+
+const TOAST_DEFAULT_MS = 4000;
+// Undo/Retry toasts stay longer so there is time to reach the action.
+const TOAST_ACTION_MS = 6000;
+const TOAST_MAX_QUEUE = 3;
+
+interface ToastTimer {
+  handle: ReturnType<typeof setTimeout> | null;
+  remainingMs: number;
+  startedAt: number;
+}
+
 const DEFAULT_SETTINGS: AppSettings = {
   user_name: 'Local User',
   theme: 'Follow system',
@@ -258,7 +287,7 @@ class AppStore {
   projectModalOpen = $state(false);
   editingProject = $state<Project | null>(null);
   lightboxAttachment = $state<Attachment | null>(null);
-  toastText = $state<string | null>(null);
+  toasts = $state<Toast[]>([]);
   private static initialActiveChatId =
     getInitialThreadIdFromLocation() ?? AppStore.initialUiState.activeChatId;
   private static initialDrawerState = loadChatDrawerState(
@@ -279,7 +308,8 @@ class AppStore {
     loadPanelWidth(DRAWER_STORAGE_KEY, DRAWER_DEFAULT_WIDTH, DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH)
   );
 
-  private toastTimer: ReturnType<typeof setTimeout> | null = null;
+  private toastTimers = new Map<string, ToastTimer>();
+  private toastSeq = 0;
   private streamAborts = new Map<string, AbortController>();
   private sseStreamingChatIds = new Set<string>();
   private initPromise: Promise<void> | null = null;
@@ -482,12 +512,74 @@ class AppStore {
     );
   }
 
-  showToast(text: string, durationMs = 2600) {
-    this.toastText = text;
-    if (this.toastTimer) clearTimeout(this.toastTimer);
-    this.toastTimer = setTimeout(() => {
-      this.toastText = null;
-    }, durationMs);
+  /** Most recent toast; the one a single-slot renderer should show. */
+  get toast(): Toast | null {
+    return this.toasts.at(-1) ?? null;
+  }
+
+  /** Legacy single-string accessor kept for App.svelte until it renders `toasts`. */
+  get toastText(): string | null {
+    return this.toast?.message ?? null;
+  }
+
+  /**
+   * `options` may be a number for the legacy `showToast(text, durationMs)` signature.
+   * Returns the toast id so callers can dismiss it early.
+   */
+  showToast(message: string, options: ToastOptions | number = {}): string {
+    const opts: ToastOptions = typeof options === 'number' ? { durationMs: options } : options;
+    const toast: Toast = {
+      id: `toast-${++this.toastSeq}`,
+      message,
+      variant: opts.variant ?? 'info',
+      actionLabel: opts.onAction ? opts.actionLabel : undefined,
+      onAction: opts.onAction,
+      durationMs: opts.durationMs ?? (opts.onAction ? TOAST_ACTION_MS : TOAST_DEFAULT_MS)
+    };
+
+    const overflow = this.toasts.length + 1 - TOAST_MAX_QUEUE;
+    if (overflow > 0) {
+      for (const old of this.toasts.slice(0, overflow)) this.clearToastTimer(old.id);
+    }
+    this.toasts = [...this.toasts.slice(Math.max(0, overflow)), toast];
+    this.toastTimers.set(toast.id, { handle: null, remainingMs: toast.durationMs, startedAt: 0 });
+    this.resumeToast(toast.id);
+    return toast.id;
+  }
+
+  dismissToast(id: string) {
+    this.clearToastTimer(id);
+    this.toasts = this.toasts.filter((t) => t.id !== id);
+  }
+
+  /** Runs the toast's action (e.g. Undo) and dismisses it. */
+  runToastAction(id: string) {
+    const toast = this.toasts.find((t) => t.id === id);
+    if (!toast) return;
+    this.dismissToast(id);
+    toast.onAction?.();
+  }
+
+  /** Call on hover/focus so the user has time to read or act. */
+  pauseToast(id: string) {
+    const timer = this.toastTimers.get(id);
+    if (!timer?.handle) return;
+    clearTimeout(timer.handle);
+    timer.handle = null;
+    timer.remainingMs = Math.max(0, timer.remainingMs - (Date.now() - timer.startedAt));
+  }
+
+  resumeToast(id: string) {
+    const timer = this.toastTimers.get(id);
+    if (!timer || timer.handle) return;
+    timer.startedAt = Date.now();
+    timer.handle = setTimeout(() => this.dismissToast(id), timer.remainingMs);
+  }
+
+  private clearToastTimer(id: string) {
+    const timer = this.toastTimers.get(id);
+    if (timer?.handle) clearTimeout(timer.handle);
+    this.toastTimers.delete(id);
   }
 
   setSidebarWidth(width: number, persist = false) {
