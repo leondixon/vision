@@ -1238,11 +1238,54 @@ async fn test_project_git_branches_defaults_and_worktree_chat() {
         .unwrap();
     assert_eq!(direct_chat_resp.status(), 201);
     let direct_chat: Value = direct_chat_resp.json().await.unwrap();
+    let direct_chat_id = direct_chat["id"].as_str().unwrap();
     assert_eq!(direct_chat["branch"], "dev");
     assert!(direct_chat["worktree_path"].is_null());
     assert!(repo_dir.join("dev.txt").is_file());
 
+    // 5. PATCH /api/chats/{id} with branch: "main" checks out main in repo_dir
+    let switched_resp = client
+        .patch(format!("{base}/api/chats/{direct_chat_id}"))
+        .json(&json!({ "branch": "main" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switched_resp.status(), 200);
+    let switched_chat: Value = switched_resp.json().await.unwrap();
+    assert_eq!(switched_chat["branch"], "main");
+    assert!(switched_chat["worktree_path"].is_null());
+    assert!(!repo_dir.join("dev.txt").exists());
+
+    // 6. PATCH /api/chats/{id} with use_worktree: true creates a new worktree for the active chat
+    let moved_wt_resp = client
+        .patch(format!("{base}/api/chats/{direct_chat_id}"))
+        .json(&json!({ "use_worktree": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(moved_wt_resp.status(), 200);
+    let moved_wt_chat: Value = moved_wt_resp.json().await.unwrap();
+    let moved_wt_branch = moved_wt_chat["branch"].as_str().unwrap();
+    let moved_wt_path = PathBuf::from(moved_wt_chat["worktree_path"].as_str().unwrap());
+    assert!(moved_wt_branch.starts_with("clankers/direct-checkout-chat-"));
+    assert!(moved_wt_path.is_dir());
+    assert!(moved_wt_path.join("README.md").is_file());
+
+    // 7. PATCH /api/chats/{id} with branch: "dev" switches the worktree chat back to checkout on dev
+    let back_to_checkout_resp = client
+        .patch(format!("{base}/api/chats/{direct_chat_id}"))
+        .json(&json!({ "branch": "dev" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(back_to_checkout_resp.status(), 200);
+    let back_to_checkout: Value = back_to_checkout_resp.json().await.unwrap();
+    assert_eq!(back_to_checkout["branch"], "dev");
+    assert!(back_to_checkout["worktree_path"].is_null());
+    assert!(repo_dir.join("dev.txt").is_file());
+
     let _ = std::fs::remove_dir_all(&repo_dir);
+    let _ = std::fs::remove_dir_all(&moved_wt_path);
     let _ = std::fs::remove_dir_all(&state.db.worktrees_dir);
     server_handle.abort();
 }

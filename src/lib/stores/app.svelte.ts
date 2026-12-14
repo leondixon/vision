@@ -828,6 +828,53 @@ class AppStore {
     }
   }
 
+  async switchActiveChatBranch(branch: string): Promise<boolean> {
+    const chat = this.activeChat;
+    const trimmed = branch.trim();
+    if (!chat || !trimmed) return false;
+    if (!chat.worktree_path && (chat.branch || this.activeGitDiff?.branch) === trimmed) {
+      return true;
+    }
+    try {
+      const updated = await api.updateChat(chat.id, { branch: trimmed });
+      this.upsertChat(updated);
+      if (updated.project_id) {
+        void this.refreshProjectBranches(updated.project_id);
+      }
+      void this.refreshActiveDiff();
+      this.showToast(`Switched to ${updated.branch || trimmed}`);
+      return true;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to switch branch');
+      return false;
+    }
+  }
+
+  async moveActiveChatToNewWorktree(baseBranch?: string | null): Promise<boolean> {
+    const chat = this.activeChat;
+    if (!chat) return false;
+    try {
+      const updated = await api.updateChat(chat.id, {
+        use_worktree: true,
+        branch: baseBranch?.trim() || chat.branch || this.activeGitDiff?.branch || undefined
+      });
+      this.upsertChat(updated);
+      if (updated.project_id) {
+        void this.refreshProjectBranches(updated.project_id);
+      }
+      void this.refreshActiveDiff();
+      this.showToast(
+        updated.branch
+          ? `Switched to new worktree (${updated.branch})`
+          : 'Switched to new worktree'
+      );
+      return true;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to create worktree');
+      return false;
+    }
+  }
+
   async selectChat(chatId: string) {
     if (this.activeChatId === chatId && this.messages.length > 0) return;
     const switchingChat = this.activeChatId !== chatId;

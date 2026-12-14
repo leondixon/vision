@@ -5,6 +5,7 @@
 
   let open = $state(false);
   let search = $state('');
+  let switching = $state(false);
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let popoverEl = $state<HTMLDivElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
@@ -33,7 +34,7 @@
   const isNewChat = $derived(!activeChat);
   const allBranches = $derived(branchInfo?.branches ?? []);
   const filteredBranches = $derived(filterBranches(allBranches, search));
-  const showSearch = $derived(isNewChat && allBranches.length > 8);
+  const showSearch = $derived(allBranches.length > 8);
 
   const selectedBranch = $derived.by(() => {
     if (activeChat) {
@@ -55,7 +56,12 @@
   const visible = $derived.by(() => {
     if (!activeProject) return false;
     if (activeChat) {
-      return Boolean(activeChat.branch || activeChat.worktree_path || store.activeGitDiff?.branch);
+      return Boolean(
+        activeChat.branch ||
+          activeChat.worktree_path ||
+          store.activeGitDiff?.branch ||
+          branchInfo?.is_git_repo
+      );
     }
     if (branchInfo) {
       return branchInfo.is_git_repo;
@@ -120,7 +126,7 @@
         new CustomEvent('clankers:close-popovers', { detail: 'branch-picker' })
       );
       search = '';
-      if (isNewChat && activeProject) {
+      if (activeProject) {
         void store.refreshProjectBranches(activeProject.id);
       }
       requestAnimationFrame(() => {
@@ -129,7 +135,7 @@
           searchInputEl.focus();
         } else {
           const firstItem = popoverEl?.querySelector<HTMLButtonElement>(
-            'button[role="menuitemradio"][aria-checked="true"], button[role="menuitemradio"], button[role="menuitemcheckbox"]'
+            'button[role="menuitemradio"][aria-checked="true"], button[role="menuitemradio"], button[role="menuitemcheckbox"], button[role="menuitem"]'
           );
           if (firstItem) firstItem.focus();
           else popoverEl?.focus();
@@ -154,13 +160,39 @@
     if (open) closeMenu(false);
   }
 
-  function selectBranch(name: string) {
-    void store.setPendingBranch(name);
-    closeMenu(true);
+  async function selectBranch(name: string) {
+    if (isNewChat) {
+      void store.setPendingBranch(name);
+      closeMenu(true);
+      return;
+    }
+    if (switching) return;
+    if (!activeChat?.worktree_path && selectedBranch === name) {
+      closeMenu(true);
+      return;
+    }
+    switching = true;
+    try {
+      const ok = await store.switchActiveChatBranch(name);
+      if (ok) closeMenu(true);
+    } finally {
+      switching = false;
+    }
   }
 
-  function toggleWorktree() {
-    void store.setPendingUseWorktree(!store.pendingUseWorktree);
+  async function handleWorktreeAction() {
+    if (isNewChat) {
+      void store.setPendingUseWorktree(!store.pendingUseWorktree);
+      return;
+    }
+    if (switching) return;
+    switching = true;
+    try {
+      const ok = await store.moveActiveChatToNewWorktree(selectedBranch);
+      if (ok) closeMenu(true);
+    } finally {
+      switching = false;
+    }
   }
 
   async function copyWorktreePath() {
@@ -185,11 +217,10 @@
       closeMenu(true);
       return;
     }
-    if (!isNewChat) return;
 
     const items = Array.from(
       popoverEl?.querySelectorAll<HTMLButtonElement>(
-        'button[role="menuitemradio"], button[role="menuitemcheckbox"]'
+        'button[role="menuitemradio"], button[role="menuitemcheckbox"], button[role="menuitem"]'
       ) ?? []
     );
     if (items.length === 0) return;
@@ -225,7 +256,7 @@
       class="bpm-trigger"
       class:open
       class:worktree-active={isWorktreeMode}
-      aria-haspopup={isNewChat ? 'menu' : 'dialog'}
+      aria-haspopup="menu"
       aria-expanded={open}
       aria-label={triggerAriaLabel}
       title={triggerTitle}
@@ -246,76 +277,99 @@
     </button>
 
     {#if open}
-      {#if isNewChat}
-        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <div
-          bind:this={popoverEl}
-          class="bpm-popover"
-          style={popoverStyle}
-          role="menu"
-          aria-label={`Branches for ${activeProject.name}`}
-          tabindex="-1"
-          onclick={(e) => e.stopPropagation()}
-          onkeydown={handlePopoverKeydown}
-        >
-          <div class="bpm-header">
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        bind:this={popoverEl}
+        class="bpm-popover"
+        style={popoverStyle}
+        role="menu"
+        aria-label={`Branches for ${activeProject.name}`}
+        tabindex="-1"
+        onclick={(e) => e.stopPropagation()}
+        onkeydown={handlePopoverKeydown}
+      >
+        <div class="bpm-header">
+          <span class="bpm-header-left">
             <Folder size={14} class="bpm-hdr-ico" />
             <span class="bpm-hdr-name">{activeProject.name}</span>
-          </div>
-
-          {#if showSearch}
-            <div class="bpm-search-wrap">
-              <input
-                bind:this={searchInputEl}
-                type="text"
-                class="bpm-search"
-                bind:value={search}
-                placeholder="Filter branches..."
-                aria-label="Filter branches"
-                autocomplete="off"
-                spellcheck="false"
-              />
-            </div>
+          </span>
+          {#if activeChat?.worktree_path}
+            <span class="bpm-mode-pill">Worktree</span>
           {/if}
+        </div>
 
-          <div class="bpm-list">
-            {#if loading && allBranches.length === 0}
-              <div class="bpm-empty">Loading branches…</div>
-            {:else if filteredBranches.length === 0}
-              <div class="bpm-empty">No matching branches</div>
-            {:else}
-              {#each filteredBranches as branch (branch.name)}
-                {@const checked = selectedBranch === branch.name}
-                <button
-                  type="button"
-                  class="bpm-item"
-                  class:selected={checked}
-                  role="menuitemradio"
-                  aria-checked={checked}
-                  title={branch.name}
-                  onclick={() => selectBranch(branch.name)}
-                >
-                  <span class="bpm-item-left">
-                    <GitBranch size={14} class="bpm-item-ico" />
-                    <span class="bpm-item-name">{branch.name}</span>
-                  </span>
-                  {#if checked}
-                    <Check size={15} class="bpm-check" />
-                  {/if}
-                </button>
-              {/each}
-            {/if}
+        {#if activeChat?.worktree_path}
+          <div class="bpm-path-row">
+            <code class="bpm-path" title={activeChat.worktree_path}>
+              {activeChat.worktree_path}
+            </code>
+            <button
+              type="button"
+              class="bpm-copy-btn"
+              onclick={() => void copyWorktreePath()}
+              aria-label="Copy worktree path"
+              title="Copy worktree path"
+            >
+              <Copy size={12} />
+            </button>
           </div>
+        {/if}
 
-          <div class="bpm-divider" role="separator"></div>
+        {#if showSearch}
+          <div class="bpm-search-wrap">
+            <input
+              bind:this={searchInputEl}
+              type="text"
+              class="bpm-search"
+              bind:value={search}
+              placeholder="Filter branches..."
+              aria-label="Filter branches"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+        {/if}
 
+        <div class="bpm-list">
+          {#if loading && allBranches.length === 0}
+            <div class="bpm-empty">Loading branches…</div>
+          {:else if filteredBranches.length === 0}
+            <div class="bpm-empty">No matching branches</div>
+          {:else}
+            {#each filteredBranches as branch (branch.name)}
+              {@const checked = selectedBranch === branch.name}
+              <button
+                type="button"
+                class="bpm-item"
+                class:selected={checked}
+                role="menuitemradio"
+                aria-checked={checked}
+                disabled={switching}
+                title={branch.name}
+                onclick={() => void selectBranch(branch.name)}
+              >
+                <span class="bpm-item-left">
+                  <GitBranch size={14} class="bpm-item-ico" />
+                  <span class="bpm-item-name">{branch.name}</span>
+                </span>
+                {#if checked}
+                  <Check size={15} class="bpm-check" />
+                {/if}
+              </button>
+            {/each}
+          {/if}
+        </div>
+
+        <div class="bpm-divider" role="separator"></div>
+
+        {#if isNewChat}
           <button
             type="button"
             class="bpm-worktree-item"
             class:selected={store.pendingUseWorktree}
             role="menuitemcheckbox"
             aria-checked={store.pendingUseWorktree}
-            onclick={toggleWorktree}
+            onclick={() => void handleWorktreeAction()}
           >
             <GitFork size={15} class="bpm-wt-ico" />
             <span class="bpm-wt-copy">
@@ -326,62 +380,30 @@
               <Check size={15} class="bpm-check" />
             {/if}
           </button>
-        </div>
-      {:else}
-        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <div
-          bind:this={popoverEl}
-          class="bpm-popover bpm-info-popover"
-          style={popoverStyle}
-          role="dialog"
-          aria-label="Active chat branch details"
-          tabindex="-1"
-          onclick={(e) => e.stopPropagation()}
-          onkeydown={handlePopoverKeydown}
-        >
-          <div class="bpm-header">
-            <Folder size={14} class="bpm-hdr-ico" />
-            <span class="bpm-hdr-name">{activeProject.name}</span>
-          </div>
-
-          <div class="bpm-info-row">
-            <span class="bpm-item-left">
-              {#if activeChat?.worktree_path}
-                <GitFork size={14} class="bpm-item-ico wt" />
-              {:else}
-                <GitBranch size={14} class="bpm-item-ico" />
-              {/if}
-              <span class="bpm-info-branch" title={selectedBranch || ''}>
-                {selectedBranch || 'HEAD'}
+        {:else}
+          <button
+            type="button"
+            class="bpm-worktree-item"
+            role="menuitem"
+            disabled={switching}
+            onclick={() => void handleWorktreeAction()}
+          >
+            <GitFork size={15} class="bpm-wt-ico" />
+            <span class="bpm-wt-copy">
+              <span class="bpm-wt-title">Work in a New Worktree</span>
+              <span class="bpm-wt-sub">
+                {#if switching}
+                  Updating workspace…
+                {:else if activeChat?.worktree_path}
+                  Create a fresh isolated worktree
+                {:else}
+                  Keeps your checkout untouched
+                {/if}
               </span>
             </span>
-            <span class="bpm-mode-pill">
-              {activeChat?.worktree_path ? 'Worktree' : 'Checkout'}
-            </span>
-          </div>
-
-          {#if activeChat?.worktree_path}
-            <div class="bpm-path-row">
-              <code class="bpm-path" title={activeChat.worktree_path}>
-                {activeChat.worktree_path}
-              </code>
-              <button
-                type="button"
-                class="bpm-copy-btn"
-                onclick={() => void copyWorktreePath()}
-                aria-label="Copy worktree path"
-                title="Copy worktree path"
-              >
-                <Copy size={12} />
-              </button>
-            </div>
-          {/if}
-
-          <div class="bpm-info-hint">
-            Start a new chat to switch branches or create a new worktree.
-          </div>
-        </div>
-      {/if}
+          </button>
+        {/if}
+      </div>
     {/if}
   </div>
 {/if}
@@ -466,11 +488,19 @@
   .bpm-header {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 8px;
     padding: 6px 9px 4px;
     color: var(--text-secondary);
     font-size: 12.5px;
     font-weight: 500;
+  }
+
+  .bpm-header-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
   }
 
   .bpm-header :global(.bpm-hdr-ico) {
@@ -631,26 +661,10 @@
     line-height: 1.25;
   }
 
-  .bpm-info-popover {
-    gap: 6px;
-    padding: 8px;
-  }
-
-  .bpm-info-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 2px 6px;
-  }
-
-  .bpm-info-branch {
-    font-size: 13px;
-    font-weight: 550;
-    color: var(--text-strong);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .bpm-item:disabled,
+  .bpm-worktree-item:disabled {
+    opacity: 0.6;
+    cursor: wait;
   }
 
   .bpm-mode-pill {
@@ -668,6 +682,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    margin: 2px 4px 4px;
     padding: 5px 8px;
     border-radius: 8px;
     background: var(--bg-surface);
@@ -702,12 +717,5 @@
   .bpm-copy-btn:hover {
     background: var(--bg-surface-hover);
     color: var(--text-strong);
-  }
-
-  .bpm-info-hint {
-    padding: 0 6px 2px;
-    font-size: 11.5px;
-    color: var(--text-muted);
-    line-height: 1.35;
   }
 </style>

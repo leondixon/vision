@@ -251,6 +251,10 @@ export const api = {
       model?: string;
       agent_id?: string;
       project_id?: string;
+      branch?: string | null;
+      worktree_path?: string | null;
+      use_worktree?: boolean;
+      worktree_hint?: string | null;
       pinned?: boolean;
       archived?: boolean;
     }

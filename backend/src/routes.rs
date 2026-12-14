@@ -508,9 +508,104 @@ async fn get_chat(State(state): State<AppState>, Path(id): Path<String>) -> Resp
 async fn update_chat(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(req): Json<UpdateChatReq>,
+    Json(mut req): Json<UpdateChatReq>,
 ) -> Response {
-    let should_evict = req.project_id.is_some() || req.agent_id.is_some();
+    let wants_worktree = req.use_worktree;
+    let requested_branch = req
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let has_explicit_wt = req
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    let mut workspace_changed = false;
+
+    if wants_worktree || (requested_branch.is_some() && !has_explicit_wt) {
+        let existing_chat = match state.db.get_chat(&id) {
+            Ok(Some(c)) => c,
+            Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        let effective_project_id = match req.project_id.as_deref().map(str::trim) {
+            Some("") => None,
+            Some(pid) => Some(pid.to_string()),
+            None => existing_chat.project_id.clone(),
+        };
+        let Some(project_id) = effective_project_id else {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "Cannot switch branch or create worktree: chat has no repo selected".into(),
+            );
+        };
+        let project = match state.db.get_project(&project_id) {
+            Ok(Some(p)) => p,
+            Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Project not found".into()),
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        let repo_path = PathBuf::from(project.path.trim());
+        if project.path.trim().is_empty() || !repo_path.is_dir() {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "Cannot switch branch or create worktree: selected repo has no valid folder path"
+                    .into(),
+            );
+        }
+
+        if wants_worktree {
+            let base_branch = requested_branch
+                .as_deref()
+                .or(existing_chat.branch.as_deref());
+            let hint = req
+                .worktree_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let t = existing_chat.title.trim();
+                    if !t.is_empty() && t != "New Chat" {
+                        Some(t)
+                    } else {
+                        None
+                    }
+                });
+            match git_diff::create_git_worktree(
+                &repo_path,
+                &state.db.worktrees_dir,
+                &project.name,
+                base_branch,
+                hint,
+            )
+            .await
+            {
+                Ok(wt) => {
+                    req.branch = Some(wt.branch);
+                    req.worktree_path = Some(wt.path.to_string_lossy().to_string());
+                    workspace_changed = true;
+                }
+                Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+            }
+        } else if let Some(target_branch) = requested_branch {
+            let already_on_same_wt = existing_chat.worktree_path.is_some()
+                && existing_chat.branch.as_deref() == Some(target_branch.as_str());
+            if !already_on_same_wt {
+                match git_diff::checkout_git_branch(&repo_path, &target_branch).await {
+                    Ok(checked_out) => {
+                        req.branch = Some(checked_out);
+                        req.worktree_path = Some(String::new());
+                        workspace_changed = true;
+                    }
+                    Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+                }
+            }
+        }
+    }
+
+    let should_evict = req.project_id.is_some() || req.agent_id.is_some() || workspace_changed;
     match state.db.update_chat(&id, req) {
         Ok(Some(chat)) => {
             if should_evict {

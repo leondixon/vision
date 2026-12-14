@@ -241,6 +241,12 @@ pub struct UpdateChatReq {
     pub branch: Option<String>,
     /// Pass `Some("")` to clear `worktree_path` to `None`.
     pub worktree_path: Option<String>,
+    /// When true, create a new git worktree for this chat (using `branch` or the chat's current branch as base).
+    #[serde(default)]
+    pub use_worktree: bool,
+    /// Optional slug hint for the generated worktree directory & branch name.
+    #[serde(default)]
+    pub worktree_hint: Option<String>,
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
 }
