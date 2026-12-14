@@ -269,8 +269,8 @@ fn parse_args(raw_args: &[String], default_chat_id: Option<String>) -> Result<Ac
     }
 
     match raw_args[0].as_str() {
-        "-h" | "--help" | "help" => return Ok(Action::Help(TOP_HELP)),
-        "-V" | "--version" => return Ok(Action::Version),
+        "-h" | "--help" | "help" => Ok(Action::Help(TOP_HELP)),
+        "-V" | "--version" => Ok(Action::Version),
         "linear" => parse_linear(&raw_args[1..]),
         "slack" => parse_slack(&raw_args[1..]),
         "browser" => parse_browser(&raw_args[1..], default_chat_id),

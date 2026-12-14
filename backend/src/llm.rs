@@ -1,16 +1,19 @@
 use crate::integrations;
-use crate::models::{AppSettings, ChatMessage, Project};
-use std::path::{Path, PathBuf};
-use tokio::sync::mpsc;
+#[cfg(test)]
+use crate::models::AppSettings;
+use crate::models::{ChatMessage, Project};
+use std::path::Path;
 
 const MAX_HISTORY_TURNS: usize = 24;
 const MAX_HISTORY_MESSAGE_CHARS: usize = 6_000;
 
+#[cfg(test)]
 pub fn is_claude_model_id(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     m.starts_with("claude") || matches!(m.as_str(), "opus" | "sonnet" | "haiku")
 }
 
+#[cfg(test)]
 pub fn resolve_provider_and_model(
     requested: Option<&str>,
     settings: &AppSettings,
@@ -108,27 +111,6 @@ pub fn build_chat_history_turns(
         .collect()
 }
 
-fn format_prompt_from_turns(turns: &[integrations::AcpHistoryTurn]) -> String {
-    if turns.len() == 1 {
-        return turns[0].formatted.clone();
-    }
-    turns
-        .iter()
-        .map(|t| {
-            if t.is_self_assistant {
-                t.formatted.clone()
-            } else {
-                format!("User: {}", t.formatted)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-pub fn build_system_prompt(project: Option<&Project>) -> String {
-    build_system_prompt_with_workspace(project, None, None)
-}
-
 pub fn build_system_prompt_with_workspace(
     project: Option<&Project>,
     workspace_override: Option<&Path>,
@@ -158,83 +140,6 @@ pub fn build_system_prompt_with_workspace(
         }
     }
     parts.join("\n")
-}
-
-pub fn stream_chat_reply(
-    chat_id: String,
-    model: Option<String>,
-    project: Option<Project>,
-    history: Vec<ChatMessage>,
-    settings: AppSettings,
-    attachments_dir: PathBuf,
-) -> mpsc::Receiver<Result<String, String>> {
-    let (tx, rx) = mpsc::channel(64);
-    tokio::spawn(async move {
-        let (provider, resolved_model) = resolve_provider_and_model(model.as_deref(), &settings);
-        let sys = build_system_prompt(project.as_ref());
-        let turns = build_chat_history_turns(&history, &attachments_dir);
-        let prompt = format_prompt_from_turns(&turns);
-
-        let model_opt = (!resolved_model.trim().is_empty()).then_some(resolved_model.as_str());
-        let working_dir: Option<String> = project
-            .as_ref()
-            .map(|p| p.path.trim())
-            .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-            .map(str::to_string);
-        let extra_dirs: Vec<String> = Vec::new();
-        let scope = format!("chat:{chat_id}");
-
-        if provider == "claude_code" {
-            let session_req = integrations::ClaudeSessionRequest {
-                scope,
-                history_turns: turns,
-                delta_suffix: None,
-            };
-            let result = integrations::stream_claude_code_with_session(
-                &sys,
-                &prompt,
-                model_opt,
-                working_dir.as_deref(),
-                &extra_dirs,
-                &settings,
-                Some(&session_req),
-                &tx,
-            )
-            .await;
-            if let Err(err) = result {
-                let _ = tx.send(Err(err)).await;
-            }
-            return;
-        }
-
-        let key = integrations::build_acp_session_key(
-            scope,
-            model_opt,
-            &sys,
-            working_dir.as_deref(),
-            &settings,
-        );
-        let session_req = integrations::AcpSessionRequest {
-            key,
-            history_turns: turns,
-            delta_suffix: None,
-        };
-        let result = integrations::stream_antigravity_acp_with_session(
-            &sys,
-            &prompt,
-            model_opt,
-            working_dir.as_deref(),
-            &extra_dirs,
-            &settings,
-            Some(&session_req),
-            &tx,
-        )
-        .await;
-        if let Err(err) = result {
-            let _ = tx.send(Err(err)).await;
-        }
-    });
-    rx
 }
 
 #[cfg(test)]

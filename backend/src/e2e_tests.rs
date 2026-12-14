@@ -100,9 +100,11 @@ async fn test_acp_lifecycle_thoughts_tools_permissions_reuse_and_env_stripping()
 
     let cwd = std::env::temp_dir();
     let cwd_str = cwd.to_string_lossy().to_string();
-    let mut settings = AppSettings::default();
-    settings.execution_mode = "Ask every time".into();
-    settings.antigravity_working_dir = cwd_str.clone();
+    let settings = AppSettings {
+        execution_mode: "Ask every time".into(),
+        antigravity_working_dir: cwd_str.clone(),
+        ..Default::default()
+    };
 
     let chat_id = "chat-acp-e2e".to_string();
 

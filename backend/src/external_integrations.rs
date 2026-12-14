@@ -1126,9 +1126,11 @@ mod tests {
     #[tokio::test]
     async fn test_linear_slack_and_context_prefetch() {
         let (ext, stub_handle) = test_stub::spawn_external_api_stub().await;
-        let mut settings = AppSettings::default();
-        settings.linear_api_key = "lin_test_key".into();
-        settings.slack_bot_token = "xoxb-test-token".into();
+        let settings = AppSettings {
+            linear_api_key: "lin_test_key".into(),
+            slack_bot_token: "xoxb-test-token".into(),
+            ..Default::default()
+        };
 
         let issues = ext.list_linear_issues(None, None, &settings).await.unwrap();
         assert_eq!(issues.len(), 1);

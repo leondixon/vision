@@ -211,6 +211,9 @@ struct PendingPermission {
     tx: oneshot::Sender<PermissionDecisionReq>,
 }
 
+type AvailableCommandsMap = Arc<RwLock<HashMap<(String, String), Vec<SkillInfo>>>>;
+type CommandProbeLocksMap = Arc<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>>;
+
 #[derive(Clone)]
 pub struct AcpSessionManager {
     registry: AgentRegistry,
@@ -219,8 +222,8 @@ pub struct AcpSessionManager {
     port: u16,
     sessions: Arc<Mutex<HashMap<SessionKey, Arc<Mutex<LiveAcpSession>>>>>,
     pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
-    available_commands: Arc<RwLock<HashMap<(String, String), Vec<SkillInfo>>>>,
-    command_probe_locks: Arc<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>>,
+    available_commands: AvailableCommandsMap,
+    command_probe_locks: CommandProbeLocksMap,
 }
 
 impl AcpSessionManager {
@@ -1753,11 +1756,13 @@ mod tests {
 
     #[test]
     fn test_resolve_effective_permission_mode_per_subscription() {
-        let mut settings = AppSettings::default();
-        settings.execution_mode = "Ask every time".to_string();
-        settings.antigravity_permission_mode = "auto".to_string();
-        settings.claude_permission_mode = "bypassPermissions".to_string();
-        settings.acp_permission_mode = "bypass".to_string();
+        let mut settings = AppSettings {
+            execution_mode: "Ask every time".to_string(),
+            antigravity_permission_mode: "auto".to_string(),
+            claude_permission_mode: "bypassPermissions".to_string(),
+            acp_permission_mode: "bypass".to_string(),
+            ..Default::default()
+        };
 
         assert_eq!(
             resolve_effective_permission_mode(&mk_agent("agy", "acp"), &settings),

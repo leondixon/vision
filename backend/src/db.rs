@@ -593,6 +593,7 @@ impl Database {
         .map_err(|e| e.to_string())
     }
 
+    #[cfg(test)]
     pub fn create_message(
         &self,
         chat_id: &str,

@@ -334,10 +334,7 @@ fn main() {
                     let mut perm_outcome_desc = "cancelled".to_string();
                     loop {
                         perm_resp_line.clear();
-                        let n = match reader.read_line(&mut perm_resp_line) {
-                            Ok(n) => n,
-                            Err(_) => 0,
-                        };
+                        let n = reader.read_line(&mut perm_resp_line).unwrap_or_default();
                         if n == 0 {
                             break;
                         }

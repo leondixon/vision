@@ -53,12 +53,7 @@ pub fn resolve_antigravity_cli(settings: &AppSettings) -> Option<PathBuf> {
         fallbacks.push(home.join(".antigravity/bin/agy"));
         fallbacks.push(home.join(".gemini/antigravity/bin/agy"));
     }
-    for cand in fallbacks {
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+    fallbacks.into_iter().find(|cand| cand.is_file())
 }
 
 async fn run_version_check(bin: &Path) -> Result<String, String> {
@@ -388,6 +383,7 @@ async fn record_live_scope_usage(scope: &str, active_tokens: usize, source: &str
     );
 }
 
+#[cfg(test)]
 pub async fn get_scope_context_usage(prefix: &str) -> ScopeContextUsage {
     let map = live_scope_usage().lock().await;
     map.iter()
@@ -481,6 +477,7 @@ pub fn build_claude_code_args_with_resume(
     args
 }
 
+#[cfg(test)]
 pub fn build_claude_code_args(
     system_prompt: &str,
     model: Option<&str>,
@@ -937,6 +934,7 @@ pub async fn stream_claude_code_with_session(
     Ok(())
 }
 
+#[cfg(test)]
 pub async fn stream_claude_code(
     system_prompt: &str,
     prompt: &str,
@@ -1061,8 +1059,7 @@ async fn check_antigravity_acp(settings: &AppSettings) -> Result<IntegrationChec
         .and_then(|r| r.get("agentInfo"))
         .and_then(|a| a.get("version"))
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .or_else(|| None);
+        .map(|s| s.to_string());
 
     let version = match version {
         Some(v) if !v.trim().is_empty() => Some(v),
@@ -1119,6 +1116,7 @@ pub async fn check_antigravity(settings: &AppSettings) -> IntegrationCheck {
     }
 }
 
+#[allow(dead_code)]
 fn find_matching_acp_model_id(arr: &[Value], desired: &str) -> Option<String> {
     let desired_trimmed = desired.trim();
     if desired_trimmed.is_empty() {
@@ -1156,6 +1154,7 @@ fn find_matching_acp_model_id(arr: &[Value], desired: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[allow(dead_code)]
 fn match_acp_available_model(session_resp: &Value, desired: &str) -> Option<String> {
     let desired_trimmed = desired.trim();
     if desired_trimmed.is_empty() {
@@ -1192,6 +1191,7 @@ fn match_acp_available_model(session_resp: &Value, desired: &str) -> Option<Stri
     Some(matched)
 }
 
+#[allow(dead_code)]
 fn extract_acp_chunk_texts(content: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(obj) = content.as_object() {
@@ -1235,8 +1235,11 @@ async fn send_acp_jsonrpc(
 
 const MAX_IDLE_ACP_WORKERS: usize = 6;
 const IDLE_ACP_WORKER_TTL: Duration = Duration::from_secs(15 * 60);
+#[allow(dead_code)]
 const MAX_SESSIONS_PER_WORKER: usize = 32;
+#[allow(dead_code)]
 const ACP_SESSION_MAX_TURNS: u32 = 20;
+#[allow(dead_code)]
 const ACP_SESSION_MAX_ESTIMATED_TOKENS: usize = 160_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1268,6 +1271,7 @@ pub struct AcpHistoryTurn {
     pub is_self_assistant: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct AcpSessionRequest {
     pub key: AcpSessionKey,
@@ -1275,6 +1279,7 @@ pub struct AcpSessionRequest {
     pub delta_suffix: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct CachedAcpSession {
     session_id: String,
@@ -1285,6 +1290,7 @@ struct CachedAcpSession {
     estimated_tokens: usize,
 }
 
+#[allow(dead_code)]
 struct AcpWorker {
     child: tokio::process::Child,
     stdin: tokio::process::ChildStdin,
@@ -1296,6 +1302,7 @@ struct AcpWorker {
     sessions: HashMap<AcpSessionKey, CachedAcpSession>,
 }
 
+#[allow(dead_code)]
 impl AcpWorker {
     fn alloc_rpc_id(&mut self) -> u64 {
         let id = self.next_rpc_id;
@@ -1394,6 +1401,7 @@ impl AcpPool {
         evicted
     }
 
+    #[allow(dead_code)]
     fn lease(
         &mut self,
         pool_key: &AcpPoolKey,
@@ -1509,6 +1517,7 @@ pub fn resolve_acp_working_dir(working_dir: Option<&str>, settings: &AppSettings
     }
 }
 
+#[allow(dead_code)]
 pub fn build_acp_session_key(
     scope: impl Into<String>,
     model_override: Option<&str>,
@@ -1598,6 +1607,7 @@ fn compute_delta_from_history(
     Some(parts.join("\n\n"))
 }
 
+#[allow(dead_code)]
 fn compute_delta_prompt(cached: &CachedAcpSession, req: &AcpSessionRequest) -> Option<String> {
     if cached.turn_count >= ACP_SESSION_MAX_TURNS
         || cached.estimated_tokens >= ACP_SESSION_MAX_ESTIMATED_TOKENS
@@ -1612,12 +1622,14 @@ fn compute_delta_prompt(cached: &CachedAcpSession, req: &AcpSessionRequest) -> O
     )
 }
 
+#[allow(dead_code)]
 async fn kill_acp_worker(mut worker: AcpWorker) {
     drop(worker.stdin);
     let _ = worker.child.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(1), worker.child.wait()).await;
 }
 
+#[allow(dead_code)]
 async fn lease_acp_worker(
     pool_key: &AcpPoolKey,
     session_key: Option<&AcpSessionKey>,
@@ -1755,9 +1767,10 @@ async fn spawn_acp_worker(pool_key: &AcpPoolKey) -> Result<AcpWorker, String> {
     })
 }
 
+#[allow(dead_code)]
 enum AcpTurnOutcome {
     Completed {
-        worker: AcpWorker,
+        worker: Box<AcpWorker>,
         session_id: String,
         prompt_chars: usize,
         response_chars: usize,
@@ -1771,7 +1784,7 @@ enum AcpTurnOutcome {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 async fn run_acp_turn(
     mut worker: AcpWorker,
     pool_key: &AcpPoolKey,
@@ -2228,7 +2241,7 @@ async fn run_acp_turn(
     }
 
     AcpTurnOutcome::Completed {
-        worker,
+        worker: Box::new(worker),
         session_id,
         prompt_chars: prompt_to_send.len(),
         response_chars,
@@ -2237,7 +2250,7 @@ async fn run_acp_turn(
 
 /// Streams a response from Antigravity via the warm `agy acp` process pool,
 /// optionally reusing a live cached ACP session and sending only delta turns.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub async fn stream_antigravity_acp_with_session(
     system_prompt: &str,
     full_prompt: &str,
@@ -2360,7 +2373,7 @@ pub async fn stream_antigravity_acp_with_session(
                         .await;
                 }
             }
-            release_acp_worker(pool_key, worker).await;
+            release_acp_worker(pool_key, *worker).await;
             Ok(())
         }
         AcpTurnOutcome::ClientCancelled => Ok(()),
@@ -2970,8 +2983,10 @@ mod tests {
 
     #[test]
     fn test_build_claude_code_args_minimal_mode_opus() {
-        let mut settings = AppSettings::default();
-        settings.claude_minimal_mode = true;
+        let settings = AppSettings {
+            claude_minimal_mode: true,
+            ..Default::default()
+        };
 
         let args = build_claude_code_args("Be concise", Some("opus"), &[], &settings);
         assert!(args.iter().any(|a| a == "--no-session-persistence"));
@@ -2992,8 +3007,10 @@ mod tests {
 
     #[test]
     fn test_build_claude_code_args_minimal_mode_non_frontier_falls_back() {
-        let mut settings = AppSettings::default();
-        settings.claude_minimal_mode = true;
+        let settings = AppSettings {
+            claude_minimal_mode: true,
+            ..Default::default()
+        };
 
         for model in [Some("sonnet"), Some("haiku"), None] {
             let args = build_claude_code_args("Be terse", model, &[], &settings);
@@ -3011,8 +3028,10 @@ mod tests {
 
     #[test]
     fn test_build_claude_code_args_minimal_mode_disabled_preserves_opus() {
-        let mut settings = AppSettings::default();
-        settings.claude_minimal_mode = false;
+        let settings = AppSettings {
+            claude_minimal_mode: false,
+            ..Default::default()
+        };
 
         let args = build_claude_code_args("Be terse", Some("opus"), &[], &settings);
         assert!(args.iter().any(|a| a == "--no-session-persistence"));
@@ -3115,8 +3134,10 @@ print(json.dumps({"type": "result", "is_error": False, "result": "dup"}), flush=
         std::fs::write(&script_path, script).unwrap();
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut settings = AppSettings::default();
-        settings.claude_cli_path = script_path.to_string_lossy().to_string();
+        let settings = AppSettings {
+            claude_cli_path: script_path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
 
         std::env::set_var("ANTHROPIC_API_KEY", "sk-test-should-be-stripped");
         let (tx, mut rx) = mpsc::channel(32);
@@ -3212,9 +3233,11 @@ for raw in sys.stdin:
         perms.set_mode(0o755);
         std::fs::set_permissions(&script_path, perms).unwrap();
 
-        let mut settings = AppSettings::default();
-        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
-        settings.antigravity_model = "gemini-4-neon-high".to_string();
+        let settings = AppSettings {
+            antigravity_cli_path: script_path.to_string_lossy().to_string(),
+            antigravity_model: "gemini-4-neon-high".to_string(),
+            ..Default::default()
+        };
 
         let (tx, mut rx) = mpsc::channel(16);
         stream_antigravity_acp_with_session(
@@ -3334,9 +3357,11 @@ for raw in sys.stdin:
         perms.set_mode(0o755);
         std::fs::set_permissions(&script_path, perms).unwrap();
 
-        let mut settings = AppSettings::default();
-        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
-        settings.antigravity_permission_mode = "accept-edits".to_string();
+        let mut settings = AppSettings {
+            antigravity_cli_path: script_path.to_string_lossy().to_string(),
+            antigravity_permission_mode: "accept-edits".to_string(),
+            ..Default::default()
+        };
 
         // Explicit nonexistent working dir must fail fast before spawning
         let (tx0, _rx0) = mpsc::channel(4);
@@ -3456,8 +3481,10 @@ for raw in sys.stdin:
         perms.set_mode(0o755);
         std::fs::set_permissions(&script_path, perms).unwrap();
 
-        let mut settings = AppSettings::default();
-        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
+        let settings = AppSettings {
+            antigravity_cli_path: script_path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
 
         let check = check_antigravity(&settings).await;
         assert!(check.available, "expected ACP check available, got: {:?}", check);
@@ -3738,9 +3765,11 @@ for raw in sys.stdin:
         let log_path = dir.join("events.jsonl");
         write_mock_script(&script_path, &warm_mock_script(&log_path));
 
-        let mut settings = AppSettings::default();
-        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
-        settings.antigravity_permission_mode = "default".to_string();
+        let settings = AppSettings {
+            antigravity_cli_path: script_path.to_string_lossy().to_string(),
+            antigravity_permission_mode: "default".to_string(),
+            ..Default::default()
+        };
         let wd = dir.to_string_lossy().to_string();
 
         let out1 = collect_stream("Sys", "First turn", None, Some(&wd), &settings, None).await;
@@ -3778,9 +3807,11 @@ for raw in sys.stdin:
         let log_path = dir.join("events.jsonl");
         write_mock_script(&script_path, &warm_mock_script(&log_path));
 
-        let mut settings = AppSettings::default();
-        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
-        settings.antigravity_permission_mode = "accept-edits".to_string();
+        let settings = AppSettings {
+            antigravity_cli_path: script_path.to_string_lossy().to_string(),
+            antigravity_permission_mode: "accept-edits".to_string(),
+            ..Default::default()
+        };
         let wd = dir.to_string_lossy().to_string();
 
         let key = build_acp_session_key("dm:bot-1", Some("pro"), "You are helpful.", Some(&wd), &settings);
@@ -3871,8 +3902,10 @@ for raw in sys.stdin:
         let log_path = dir.join("events.jsonl");
         write_mock_script(&script_path, &warm_mock_script(&log_path));
 
-        let mut settings = AppSettings::default();
-        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
+        let settings = AppSettings {
+            antigravity_cli_path: script_path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
         let wd = dir.to_string_lossy().to_string();
 
         // Turn 1: baseline session
@@ -4063,8 +4096,10 @@ for raw in sys.stdin:
         );
         write_mock_script(&script_path, &crash_script);
 
-        let mut settings = AppSettings::default();
-        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
+        let settings = AppSettings {
+            antigravity_cli_path: script_path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
         let wd = dir.to_string_lossy().to_string();
 
         let key = build_acp_session_key("dm:bot-crash", None, "Sys", Some(&wd), &settings);
@@ -4193,8 +4228,10 @@ for raw in sys.stdin:
         );
         write_mock_script(&script_path, &conc_script);
 
-        let mut settings = AppSettings::default();
-        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
+        let settings = AppSettings {
+            antigravity_cli_path: script_path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
         let wd = dir.to_string_lossy().to_string();
 
         let (out_a, out_b) = tokio::join!(
@@ -4306,8 +4343,10 @@ for raw in sys.stdin:
         let log_path = dir.join("events.jsonl");
         write_mock_script(&script_path, &warm_mock_script(&log_path));
 
-        let mut settings = AppSettings::default();
-        settings.antigravity_cli_path = script_path.to_string_lossy().to_string();
+        let settings = AppSettings {
+            antigravity_cli_path: script_path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
         let wd = dir.to_string_lossy().to_string();
 
         // Populate warm worker with multiple DM and thread scopes.
@@ -4630,8 +4669,10 @@ print(json.dumps({{
         );
         write_mock_script(&script_path, &script);
 
-        let mut settings = AppSettings::default();
-        settings.claude_cli_path = script_path.to_string_lossy().to_string();
+        let settings = AppSettings {
+            claude_cli_path: script_path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
         let wd = dir.to_string_lossy().to_string();
         let scope = format!("dm:claude-test-{}", uuid::Uuid::new_v4());
 
