@@ -1,0 +1,1239 @@
+use crate::db::Database;
+use crate::models::AttachedContextItem;
+use crate::team::models::{
+    derive_initials, is_valid_card_status, is_valid_outcome_status, is_valid_persona_status,
+    CreatePersonaReq, NewActionCard, TeamActionCardRecord, TeamChatOutcomeRecord,
+    TeamMessageRecord, TeamPersonaRecord, UpdatePersonaReq, UpsertChatOutcomeReq,
+};
+use chrono::{Duration, Utc};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeletePersonaError {
+    NotFound,
+    IsBuiltin,
+    Db(String),
+}
+
+pub fn init_team_tables(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS team_personas (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            role TEXT NOT NULL,
+            initials TEXT NOT NULL,
+            accent TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'online',
+            system_prompt TEXT NOT NULL DEFAULT '',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            schedule_minutes INTEGER NOT NULL DEFAULT 0,
+            sources_json TEXT NOT NULL DEFAULT '[\"linear\",\"chats\"]',
+            last_run_at TEXT,
+            is_builtin INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 100,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS team_messages (
+            id TEXT PRIMARY KEY,
+            author_kind TEXT NOT NULL,
+            persona_id TEXT,
+            text TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS team_action_cards (
+            id TEXT PRIMARY KEY,
+            message_id TEXT NOT NULL UNIQUE REFERENCES team_messages(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            ref_code TEXT NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            suggested_prompt TEXT NOT NULL DEFAULT '',
+            context_item_json TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            started_chat_id TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS team_chat_outcomes (
+            chat_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            project_name TEXT,
+            status TEXT NOT NULL DEFAULT 'started',
+            summary TEXT,
+            card_id TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_team_messages_created
+            ON team_messages(created_at);
+        CREATE INDEX IF NOT EXISTS idx_team_cards_ref_code
+            ON team_action_cards(ref_code);
+        ",
+    )
+    .map_err(|e| format!("init team tables: {e}"))?;
+
+    seed_builtin_personas(conn)?;
+
+    let msg_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM team_messages", [], |r| r.get(0))
+        .map_err(|e| format!("count team_messages: {e}"))?;
+    if msg_count == 0 {
+        seed_starter_messages(conn)?;
+    }
+
+    Ok(())
+}
+
+fn seed_builtin_personas(conn: &Connection) -> Result<(), String> {
+    let now = Utc::now().to_rfc3339();
+    let defaults = [
+        (
+            "pm",
+            "Maya",
+            "PM",
+            "MY",
+            "#5e6ad2",
+            "online",
+            "You are Maya, a pragmatic Product Manager on the user's Personal AI Team. Scan Linear issues and recent chat outcomes to surface high-leverage, unblocked, well-scoped work ready to start.",
+            1i64,
+            30i64,
+            r#"["linear","chats"]"#,
+            1i64,
+            1i64,
+        ),
+        (
+            "eng",
+            "Devon",
+            "Tech Lead",
+            "DV",
+            "#3fb950",
+            "online",
+            "You are Devon, a sharp Tech Lead on the user's Personal AI Team. Watch for architectural risks, reliability gaps, WebSocket/sync edge cases, and PR follow-ups across Linear and recent engineering chats.",
+            1i64,
+            60i64,
+            r#"["linear","chats"]"#,
+            1i64,
+            2i64,
+        ),
+        (
+            "qa",
+            "Sora",
+            "QA",
+            "SR",
+            "#f59e0b",
+            "idle",
+            "You are Sora, a thorough QA Engineer on the user's Personal AI Team. Focus on accessibility, keyboard navigation, regression checks, and test coverage for recently completed chats and open bugs.",
+            1i64,
+            0i64,
+            r#"["linear","chats"]"#,
+            1i64,
+            3i64,
+        ),
+    ];
+
+    for (
+        id,
+        name,
+        role,
+        initials,
+        accent,
+        status,
+        prompt,
+        enabled,
+        schedule_minutes,
+        sources_json,
+        is_builtin,
+        sort_order,
+    ) in defaults
+    {
+        conn.execute(
+            "INSERT OR IGNORE INTO team_personas
+             (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, ?13)",
+            params![
+                id,
+                name,
+                role,
+                initials,
+                accent,
+                status,
+                prompt,
+                enabled,
+                schedule_minutes,
+                sources_json,
+                is_builtin,
+                sort_order,
+                now,
+            ],
+        )
+        .map_err(|e| format!("seed builtin persona {id}: {e}"))?;
+    }
+
+    Ok(())
+}
+
+pub fn seed_starter_messages(conn: &Connection) -> Result<(), String> {
+    let now = Utc::now();
+    let t1 = (now - Duration::minutes(28)).to_rfc3339();
+    let t2 = (now - Duration::minutes(16)).to_rfc3339();
+    let t3 = (now - Duration::minutes(4)).to_rfc3339();
+
+    struct StarterItem<'a> {
+        msg_id: &'a str,
+        persona_id: &'a str,
+        text: &'a str,
+        created_at: String,
+        card_id: &'a str,
+        kind: &'a str,
+        ref_code: &'a str,
+        title: &'a str,
+        summary: &'a str,
+        tags: &'a [&'a str],
+        suggested_prompt: &'a str,
+        context_item: AttachedContextItem,
+    }
+
+    let starters = vec![
+        StarterItem {
+            msg_id: "team-msg-1",
+            persona_id: "pm",
+            text: "Morning! I scanned your Linear queue overnight. This one was just unblocked and looks like a clean, self-contained win to start the day.",
+            created_at: t1,
+            card_id: "card-eng-142",
+            kind: "linear",
+            ref_code: "ENG-142",
+            title: "Add keyboard shortcut to jump between unread chats",
+            summary: "Users with 5+ active threads want Cmd+Shift+U to cycle unread chats without leaving the composer.",
+            tags: &["Unblocked", "Small", "UX"],
+            suggested_prompt: "Let's tackle ENG-142: add a keyboard shortcut (Cmd+Shift+U) to cycle through unread chats in the sidebar, with accessible focus management and tests.",
+            context_item: AttachedContextItem {
+                id: "team:linear:ENG-142".into(),
+                kind: "linear".into(),
+                ref_id: "ENG-142".into(),
+                title: "ENG-142 Add keyboard shortcut to jump between unread chats".into(),
+                subtitle: "Suggested by Maya (PM)".into(),
+                url: None,
+                snippet: "ENG-142: Add keyboard shortcut to jump between unread chats\nStatus: Todo (Unblocked)\nScope: Small, frontend-only in App.svelte / Sidebar.svelte.".into(),
+                metadata: None,
+            },
+        },
+        StarterItem {
+            msg_id: "team-msg-2",
+            persona_id: "eng",
+            text: "Spotted a reliability gap while reviewing the WebSocket stream handler — reconnects after laptop sleep can leave a stale streaming indicator until refresh.",
+            created_at: t2,
+            card_id: "card-eng-156",
+            kind: "linear",
+            ref_code: "ENG-156",
+            title: "Clean up stale streaming state on WS reconnect",
+            summary: "Reconcile active chat stream status with backend on socket reconnect so interrupted runs never look stuck.",
+            tags: &["Reliability", "Medium"],
+            suggested_prompt: "Investigate ENG-156: inspect how src/lib/ws.ts and src/lib/stores/app.svelte.ts handle WebSocket reconnects and ensure stale streaming indicators are reconciled with backend state.",
+            context_item: AttachedContextItem {
+                id: "team:linear:ENG-156".into(),
+                kind: "linear".into(),
+                ref_id: "ENG-156".into(),
+                title: "ENG-156 Clean up stale streaming state on WS reconnect".into(),
+                subtitle: "Suggested by Devon (Tech Lead)".into(),
+                url: None,
+                snippet: "ENG-156: Clean up stale streaming state on WS reconnect\nArea: src/lib/ws.ts and src/lib/stores/app.svelte.ts.".into(),
+                metadata: None,
+            },
+        },
+        StarterItem {
+            msg_id: "team-msg-3",
+            persona_id: "qa",
+            text: "Quick heads-up before the next build: we haven't re-verified modal focus traps and ARIA labels since the recent Settings updates.",
+            created_at: t3,
+            card_id: "card-qa-19",
+            kind: "qa",
+            ref_code: "QA-19",
+            title: "Audit modal focus traps & keyboard navigation",
+            summary: "Verify Escape handling, Tab cycling, and ARIA attributes across Settings, Search, and Project modals.",
+            tags: &["A11y", "Quick pass"],
+            suggested_prompt: "Run a quick accessibility audit for QA-19 across SettingsModal, SearchModal, and ProjectModal: check focus traps, Escape dismissal, and ARIA semantics, and fix any gaps.",
+            context_item: AttachedContextItem {
+                id: "team:qa:QA-19".into(),
+                kind: "linear".into(),
+                ref_id: "QA-19".into(),
+                title: "QA-19 Audit modal focus traps & keyboard navigation".into(),
+                subtitle: "Suggested by Sora (QA)".into(),
+                url: None,
+                snippet: "QA-19: Audit modal focus traps & keyboard navigation\nTargets: SettingsModal.svelte, SearchModal.svelte, ProjectModal.svelte.".into(),
+                metadata: None,
+            },
+        },
+    ];
+
+    for item in starters {
+        conn.execute(
+            "INSERT OR REPLACE INTO team_messages (id, author_kind, persona_id, text, created_at)
+             VALUES (?1, 'persona', ?2, ?3, ?4)",
+            params![item.msg_id, item.persona_id, item.text, item.created_at],
+        )
+        .map_err(|e| format!("seed team message {}: {e}", item.msg_id))?;
+
+        let tags_json = serde_json::to_string(&item.tags).unwrap_or_else(|_| "[]".to_string());
+        let ctx_json = serde_json::to_string(&item.context_item).ok();
+
+        conn.execute(
+            "INSERT OR REPLACE INTO team_action_cards
+             (id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10, ?10)",
+            params![
+                item.card_id,
+                item.msg_id,
+                item.kind,
+                item.ref_code,
+                item.title,
+                item.summary,
+                tags_json,
+                item.suggested_prompt,
+                ctx_json,
+                item.created_at,
+            ],
+        )
+        .map_err(|e| format!("seed team action card {}: {e}", item.card_id))?;
+    }
+
+    Ok(())
+}
+
+fn row_to_persona(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPersonaRecord> {
+    let sources_json: String = r.get(9)?;
+    let sources: Vec<String> = serde_json::from_str(&sources_json).unwrap_or_default();
+    Ok(TeamPersonaRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        role: r.get(2)?,
+        initials: r.get(3)?,
+        accent: r.get(4)?,
+        status: r.get(5)?,
+        system_prompt: r.get(6)?,
+        enabled: r.get::<_, i64>(7)? != 0,
+        schedule_minutes: r.get(8)?,
+        sources,
+        last_run_at: r.get(10)?,
+        is_builtin: r.get::<_, i64>(11)? != 0,
+    })
+}
+
+fn row_to_card(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamActionCardRecord> {
+    let tags_json: String = r.get(6)?;
+    let ctx_json: Option<String> = r.get(8)?;
+    let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let context_item: Option<AttachedContextItem> = ctx_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    Ok(TeamActionCardRecord {
+        id: r.get(0)?,
+        message_id: r.get(1)?,
+        kind: r.get(2)?,
+        ref_code: r.get(3)?,
+        title: r.get(4)?,
+        summary: r.get(5)?,
+        tags,
+        suggested_prompt: r.get(7)?,
+        context_item,
+        status: r.get(9)?,
+        started_chat_id: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
+    })
+}
+
+pub fn list_personas(db: &Database) -> Result<Vec<TeamPersonaRecord>, String> {
+    db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin
+                 FROM team_personas
+                 ORDER BY sort_order ASC, created_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], row_to_persona)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    })
+}
+
+const MAX_TEAM_MESSAGES: i64 = 200;
+
+pub fn normalize_and_validate_sources(raw: Vec<String>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let norm = item.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if !matches!(norm.as_str(), "linear" | "chats") {
+            return Err(format!(
+                "Invalid persona source '{norm}': expected 'linear' or 'chats'"
+            ));
+        }
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+fn get_persona_on_conn(conn: &Connection, id: &str) -> Result<Option<TeamPersonaRecord>, String> {
+    conn.query_row(
+        "SELECT id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin
+         FROM team_personas WHERE id = ?1",
+        params![id],
+        row_to_persona,
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+pub fn get_persona(db: &Database, id: &str) -> Result<Option<TeamPersonaRecord>, String> {
+    db.with_conn(|conn| get_persona_on_conn(conn, id))
+}
+
+pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPersonaRecord, String> {
+    let name = req.name.trim().to_string();
+    let role = req.role.trim().to_string();
+    if name.is_empty() {
+        return Err("Persona name is required".to_string());
+    }
+    if role.is_empty() {
+        return Err("Persona role is required".to_string());
+    }
+
+    let initials = req
+        .initials
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(3).collect::<String>().to_uppercase())
+        .unwrap_or_else(|| derive_initials(&name));
+
+    let accent = req
+        .accent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("#5e6ad2")
+        .to_string();
+
+    let enabled = req.enabled.unwrap_or(true);
+    let schedule_minutes = req.schedule_minutes.unwrap_or(0).max(0);
+    let sources = normalize_and_validate_sources(
+        req.sources
+            .unwrap_or_else(|| vec!["linear".to_string(), "chats".to_string()]),
+    )?;
+    let status = if enabled {
+        if schedule_minutes > 0 {
+            "online"
+        } else {
+            "idle"
+        }
+    } else {
+        "idle"
+    }
+    .to_string();
+
+    let slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(20)
+        .collect();
+    let short_id = &Uuid::new_v4().to_string()[..6];
+    let id = if slug.is_empty() {
+        format!("persona-{short_id}")
+    } else {
+        format!("{slug}-{short_id}")
+    };
+
+    let now = Utc::now().to_rfc3339();
+    let sources_json = serde_json::to_string(&sources).unwrap_or_else(|_| "[]".to_string());
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO team_personas
+             (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, 100, ?11, ?11)",
+            params![
+                id,
+                name,
+                role,
+                initials,
+                accent,
+                status,
+                req.system_prompt.trim(),
+                if enabled { 1i64 } else { 0i64 },
+                schedule_minutes,
+                sources_json,
+                now,
+            ],
+        )
+        .map_err(|e| format!("insert team persona: {e}"))?;
+        Ok(())
+    })?;
+
+    Ok(TeamPersonaRecord {
+        id,
+        name,
+        role,
+        initials,
+        accent,
+        status,
+        system_prompt: req.system_prompt.trim().to_string(),
+        enabled,
+        schedule_minutes,
+        sources,
+        last_run_at: None,
+        is_builtin: false,
+    })
+}
+
+pub fn update_persona(
+    db: &Database,
+    id: &str,
+    req: UpdatePersonaReq,
+) -> Result<Option<TeamPersonaRecord>, String> {
+    // Pre-validate fields outside the DB lock
+    if let Some(ref name) = req.name {
+        if name.trim().is_empty() {
+            return Err("Persona name cannot be empty".to_string());
+        }
+    }
+    if let Some(ref role) = req.role {
+        if role.trim().is_empty() {
+            return Err("Persona role cannot be empty".to_string());
+        }
+    }
+    let validated_sources = match req.sources {
+        Some(s) => Some(normalize_and_validate_sources(s)?),
+        None => None,
+    };
+    let explicit_status = match req.status {
+        Some(s) => {
+            let trimmed = s.trim();
+            if !is_valid_persona_status(trimmed) {
+                return Err(format!(
+                    "Invalid persona status '{trimmed}': expected online, idle, or running"
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let now = Utc::now().to_rfc3339();
+
+    db.with_conn(|conn| {
+        let Some(mut cur) = get_persona_on_conn(conn, id)? else {
+            return Ok(None);
+        };
+
+        if let Some(name) = req.name {
+            cur.name = name.trim().to_string();
+        }
+        if let Some(role) = req.role {
+            cur.role = role.trim().to_string();
+        }
+        if let Some(initials) = req.initials {
+            let trimmed = initials.trim();
+            if trimmed.is_empty() {
+                cur.initials = derive_initials(&cur.name);
+            } else {
+                cur.initials = trimmed.chars().take(3).collect::<String>().to_uppercase();
+            }
+        }
+        if let Some(accent) = req.accent {
+            let trimmed = accent.trim();
+            if !trimmed.is_empty() {
+                cur.accent = trimmed.to_string();
+            }
+        }
+        if let Some(prompt) = req.system_prompt {
+            cur.system_prompt = prompt.trim().to_string();
+        }
+        if let Some(schedule) = req.schedule_minutes {
+            cur.schedule_minutes = schedule.max(0);
+        }
+        if let Some(sources) = validated_sources {
+            cur.sources = sources;
+        }
+
+        // Only mutate `status` when explicitly requested or when `enabled` changes
+        // (and never overwrite an active "running" status on an unrelated PATCH).
+        let mut update_status = false;
+        if let Some(enabled) = req.enabled {
+            cur.enabled = enabled;
+            if cur.status != "running" {
+                cur.status = if enabled && cur.schedule_minutes > 0 {
+                    "online".to_string()
+                } else {
+                    "idle".to_string()
+                };
+                update_status = true;
+            }
+        }
+        if let Some(status) = explicit_status {
+            cur.status = status;
+            update_status = true;
+        }
+
+        let sources_json = serde_json::to_string(&cur.sources).unwrap_or_else(|_| "[]".to_string());
+
+        if update_status {
+            conn.execute(
+                "UPDATE team_personas
+                 SET name = ?2, role = ?3, initials = ?4, accent = ?5, status = ?6,
+                     system_prompt = ?7, enabled = ?8, schedule_minutes = ?9, sources_json = ?10, updated_at = ?11
+                 WHERE id = ?1",
+                params![
+                    cur.id,
+                    cur.name,
+                    cur.role,
+                    cur.initials,
+                    cur.accent,
+                    cur.status,
+                    cur.system_prompt,
+                    if cur.enabled { 1i64 } else { 0i64 },
+                    cur.schedule_minutes,
+                    sources_json,
+                    now,
+                ],
+            )
+            .map_err(|e| format!("update team persona: {e}"))?;
+        } else {
+            conn.execute(
+                "UPDATE team_personas
+                 SET name = ?2, role = ?3, initials = ?4, accent = ?5,
+                     system_prompt = ?6, enabled = ?7, schedule_minutes = ?8, sources_json = ?9, updated_at = ?10
+                 WHERE id = ?1",
+                params![
+                    cur.id,
+                    cur.name,
+                    cur.role,
+                    cur.initials,
+                    cur.accent,
+                    cur.system_prompt,
+                    if cur.enabled { 1i64 } else { 0i64 },
+                    cur.schedule_minutes,
+                    sources_json,
+                    now,
+                ],
+            )
+            .map_err(|e| format!("update team persona: {e}"))?;
+        }
+
+        get_persona_on_conn(conn, id)
+    })
+}
+
+pub fn update_persona_run_state(
+    db: &Database,
+    id: &str,
+    status: &str,
+    last_run_at: Option<&str>,
+) -> Result<Option<TeamPersonaRecord>, String> {
+    if !is_valid_persona_status(status) {
+        return Err(format!("Invalid persona status '{status}'"));
+    }
+    let now = Utc::now().to_rfc3339();
+    db.with_conn(|conn| {
+        if let Some(run_at) = last_run_at {
+            conn.execute(
+                "UPDATE team_personas SET status = ?2, last_run_at = ?3, updated_at = ?4 WHERE id = ?1",
+                params![id, status, run_at, now],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "UPDATE team_personas SET status = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, status, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        get_persona_on_conn(conn, id)
+    })
+}
+
+/// Atomically computes the post-run persona status from the current DB row
+/// (respecting any mid-run enable/disable or schedule updates) and records `last_run_at`.
+pub fn finish_persona_run_state(
+    db: &Database,
+    id: &str,
+    finished_at: &str,
+) -> Result<Option<TeamPersonaRecord>, String> {
+    let now = Utc::now().to_rfc3339();
+    db.with_conn(|conn| {
+        let Some(cur) = get_persona_on_conn(conn, id)? else {
+            return Ok(None);
+        };
+        let next_status = if cur.enabled && cur.schedule_minutes > 0 {
+            "online"
+        } else {
+            "idle"
+        };
+        conn.execute(
+            "UPDATE team_personas SET status = ?2, last_run_at = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, next_status, finished_at, now],
+        )
+        .map_err(|e| e.to_string())?;
+        get_persona_on_conn(conn, id)
+    })
+}
+
+pub fn delete_persona(db: &Database, id: &str) -> Result<(), DeletePersonaError> {
+    let existing = get_persona(db, id).map_err(DeletePersonaError::Db)?;
+    let Some(persona) = existing else {
+        return Err(DeletePersonaError::NotFound);
+    };
+    if persona.is_builtin {
+        return Err(DeletePersonaError::IsBuiltin);
+    }
+    db.with_conn(|conn| {
+        conn.execute("DELETE FROM team_personas WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .map_err(DeletePersonaError::Db)?;
+    Ok(())
+}
+
+pub fn list_messages(db: &Database) -> Result<Vec<TeamMessageRecord>, String> {
+    db.with_conn(|conn| {
+        let mut msg_stmt = conn
+            .prepare(
+                "SELECT id, author_kind, persona_id, text, created_at
+                 FROM (
+                     SELECT id, author_kind, persona_id, text, created_at, rowid AS rid
+                     FROM team_messages
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT ?1
+                 )
+                 ORDER BY created_at ASC, rid ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let raw_msgs: Vec<(String, String, Option<String>, String, String)> = msg_stmt
+            .query_map(params![MAX_TEAM_MESSAGES], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+
+        let mut card_stmt = conn
+            .prepare(
+                "SELECT id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at
+                 FROM team_action_cards
+                 WHERE message_id IN (
+                     SELECT id FROM team_messages ORDER BY created_at DESC, rowid DESC LIMIT ?1
+                 )",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut cards_by_msg = std::collections::HashMap::new();
+        let card_rows = card_stmt
+            .query_map(params![MAX_TEAM_MESSAGES], row_to_card)
+            .map_err(|e| e.to_string())?;
+        for c in card_rows {
+            let card = c.map_err(|e| e.to_string())?;
+            cards_by_msg.insert(card.message_id.clone(), card);
+        }
+
+        let messages = raw_msgs
+            .into_iter()
+            .map(|(id, author_kind, persona_id, text, created_at)| {
+                let action_card = cards_by_msg.remove(&id);
+                TeamMessageRecord {
+                    id,
+                    author_kind,
+                    persona_id,
+                    text,
+                    created_at,
+                    action_card,
+                }
+            })
+            .collect();
+
+        Ok(messages)
+    })
+}
+
+pub fn create_message(
+    db: &Database,
+    author_kind: &str,
+    persona_id: Option<&str>,
+    text: &str,
+    card: Option<NewActionCard>,
+) -> Result<TeamMessageRecord, String> {
+    let now = Utc::now().to_rfc3339();
+    let msg_id = format!("team-msg-{}", Uuid::new_v4());
+
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO team_messages (id, author_kind, persona_id, text, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![msg_id, author_kind, persona_id, text, now],
+        )
+        .map_err(|e| format!("insert team message: {e}"))?;
+
+        let action_card = if let Some(c) = card {
+            let card_id = c.id.unwrap_or_else(|| format!("card-{}", Uuid::new_v4()));
+            let tags_json = serde_json::to_string(&c.tags).unwrap_or_else(|_| "[]".to_string());
+            let ctx_json = c
+                .context_item
+                .as_ref()
+                .and_then(|ci| serde_json::to_string(ci).ok());
+            conn.execute(
+                "INSERT INTO team_action_cards
+                 (id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10, ?10)",
+                params![
+                    card_id,
+                    msg_id,
+                    c.kind,
+                    c.ref_code,
+                    c.title,
+                    c.summary,
+                    tags_json,
+                    c.suggested_prompt,
+                    ctx_json,
+                    now,
+                ],
+            )
+            .map_err(|e| format!("insert team action card: {e}"))?;
+
+            Some(TeamActionCardRecord {
+                id: card_id,
+                message_id: msg_id.clone(),
+                kind: c.kind,
+                ref_code: c.ref_code,
+                title: c.title,
+                summary: c.summary,
+                tags: c.tags,
+                suggested_prompt: c.suggested_prompt,
+                context_item: c.context_item,
+                status: "pending".to_string(),
+                started_chat_id: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+        } else {
+            None
+        };
+
+        Ok(TeamMessageRecord {
+            id: msg_id,
+            author_kind: author_kind.to_string(),
+            persona_id: persona_id.map(str::to_string),
+            text: text.to_string(),
+            created_at: now,
+            action_card,
+        })
+    })
+}
+
+pub fn get_card(db: &Database, card_id: &str) -> Result<Option<TeamActionCardRecord>, String> {
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at
+             FROM team_action_cards WHERE id = ?1",
+            params![card_id],
+            row_to_card,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    })
+}
+
+pub fn update_card_status(
+    db: &Database,
+    card_id: &str,
+    status: &str,
+    started_chat_id: Option<String>,
+) -> Result<Option<TeamActionCardRecord>, String> {
+    let status = status.trim();
+    if !is_valid_card_status(status) {
+        return Err(format!(
+            "Invalid card status '{status}': expected pending, started, or dismissed"
+        ));
+    }
+    let Some(existing) = get_card(db, card_id)? else {
+        return Ok(None);
+    };
+    let next_started_chat_id = match status {
+        "started" => started_chat_id.or(existing.started_chat_id),
+        "pending" => started_chat_id,
+        _ => existing.started_chat_id,
+    };
+    let now = Utc::now().to_rfc3339();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE team_action_cards
+             SET status = ?2, started_chat_id = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![card_id, status, next_started_chat_id, now],
+        )
+        .map_err(|e| format!("update team card status: {e}"))?;
+        Ok(())
+    })?;
+    get_card(db, card_id)
+}
+
+pub fn list_existing_card_ref_codes(db: &Database) -> Result<HashSet<String>, String> {
+    db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare("SELECT ref_code FROM team_action_cards")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut set = HashSet::new();
+        for r in rows {
+            if let Ok(code) = r {
+                set.insert(code.trim().to_uppercase());
+            }
+        }
+        Ok(set)
+    })
+}
+
+pub fn list_chat_outcomes(db: &Database) -> Result<Vec<TeamChatOutcomeRecord>, String> {
+    db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(
+                "SELECT chat_id, title, project_name, status, summary, card_id, updated_at
+                 FROM team_chat_outcomes
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(TeamChatOutcomeRecord {
+                    chat_id: r.get(0)?,
+                    title: r.get(1)?,
+                    project_name: r.get(2)?,
+                    status: r.get(3)?,
+                    summary: r.get(4)?,
+                    card_id: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    })
+}
+
+pub fn upsert_chat_outcome(
+    db: &Database,
+    req: UpsertChatOutcomeReq,
+) -> Result<(TeamChatOutcomeRecord, Option<TeamActionCardRecord>), String> {
+    let chat_id = req.chat_id.trim().to_string();
+    if chat_id.is_empty() {
+        return Err("chat_id is required".to_string());
+    }
+    let status = req.status.trim().to_string();
+    if !is_valid_outcome_status(&status) {
+        return Err(format!(
+            "Invalid chat outcome status '{status}': expected started, active, completed, or blocked"
+        ));
+    }
+    let title = if req.title.trim().is_empty() {
+        "Untitled Chat".to_string()
+    } else {
+        req.title.trim().to_string()
+    };
+    let project_name = req
+        .project_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let summary = req
+        .summary
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let card_id = req
+        .card_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let now = Utc::now().to_rfc3339();
+
+    db.with_conn(|conn| {
+        // Preserve existing card_id or project_name if omitted on a subsequent update (e.g. completed)
+        let existing: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT project_name, card_id FROM team_chat_outcomes WHERE chat_id = ?1",
+                params![chat_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let effective_project = project_name.clone().or_else(|| existing.as_ref().and_then(|e| e.0.clone()));
+        let effective_card = card_id.clone().or_else(|| existing.as_ref().and_then(|e| e.1.clone()));
+
+        conn.execute(
+            "INSERT INTO team_chat_outcomes (chat_id, title, project_name, status, summary, card_id, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(chat_id) DO UPDATE SET
+               title = excluded.title,
+               project_name = excluded.project_name,
+               status = excluded.status,
+               summary = COALESCE(excluded.summary, team_chat_outcomes.summary),
+               card_id = COALESCE(excluded.card_id, team_chat_outcomes.card_id),
+               updated_at = excluded.updated_at",
+            params![
+                chat_id,
+                title,
+                effective_project,
+                status,
+                summary,
+                effective_card,
+                now,
+            ],
+        )
+        .map_err(|e| format!("upsert team chat outcome: {e}"))?;
+
+        let record = conn
+            .query_row(
+                "SELECT chat_id, title, project_name, status, summary, card_id, updated_at
+                 FROM team_chat_outcomes WHERE chat_id = ?1",
+                params![chat_id],
+                |r| {
+                    Ok(TeamChatOutcomeRecord {
+                        chat_id: r.get(0)?,
+                        title: r.get(1)?,
+                        project_name: r.get(2)?,
+                        status: r.get(3)?,
+                        summary: r.get(4)?,
+                        card_id: r.get(5)?,
+                        updated_at: r.get(6)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+        Ok(record)
+    })
+    .and_then(|record| {
+        let updated_card = if status == "started" {
+            if let Some(ref cid) = card_id {
+                update_card_status(db, cid, "started", Some(record.chat_id.clone()))?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok((record, updated_card))
+    })
+}
+
+pub fn reset_messages_and_seed(db: &Database) -> Result<(), String> {
+    db.with_conn(|conn| {
+        conn.execute("DELETE FROM team_action_cards", [])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM team_messages", [])
+            .map_err(|e| e.to_string())?;
+        seed_starter_messages(conn)?;
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_seed_idempotent_and_persona_crud() {
+        let db = Database::open_in_memory().unwrap();
+        let personas = list_personas(&db).unwrap();
+        assert_eq!(personas.len(), 3);
+        assert_eq!(personas[0].id, "pm");
+        assert_eq!(personas[1].id, "eng");
+        assert_eq!(personas[2].id, "qa");
+        assert!(personas.iter().all(|p| p.is_builtin));
+
+        let messages = list_messages(&db).unwrap();
+        assert_eq!(messages.len(), 3);
+        assert!(messages.iter().all(|m| m.action_card.is_some()));
+
+        // Re-running init_team_tables must not duplicate starter messages
+        db.with_conn(|c| init_team_tables(c)).unwrap();
+        assert_eq!(list_messages(&db).unwrap().len(), 3);
+
+        // Builtin persona cannot be deleted
+        assert_eq!(delete_persona(&db, "pm"), Err(DeletePersonaError::IsBuiltin));
+        assert_eq!(delete_persona(&db, "nope"), Err(DeletePersonaError::NotFound));
+
+        // Create, update, delete custom persona
+        let created = create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Alex Mercer".into(),
+                role: "Security".into(),
+                initials: None,
+                accent: None,
+                system_prompt: "Watch for auth regressions".into(),
+                enabled: Some(true),
+                schedule_minutes: Some(45),
+                sources: Some(vec!["chats".into()]),
+            },
+        )
+        .unwrap();
+        assert_eq!(created.initials, "AM");
+        assert!(!created.is_builtin);
+        assert_eq!(created.schedule_minutes, 45);
+
+        let updated = update_persona(
+            &db,
+            &created.id,
+            UpdatePersonaReq {
+                role: Some("SecOps".into()),
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(updated.role, "SecOps");
+        assert!(!updated.enabled);
+        assert_eq!(updated.status, "idle");
+
+        delete_persona(&db, &created.id).unwrap();
+        assert!(get_persona(&db, &created.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_chat_outcomes_and_card_status_linkage() {
+        let db = Database::open_in_memory().unwrap();
+        let card_id = "card-eng-142";
+
+        let (outcome, linked_card) = upsert_chat_outcome(
+            &db,
+            UpsertChatOutcomeReq {
+                chat_id: "chat-abc".into(),
+                title: "ENG-142 Shortcut".into(),
+                project_name: Some("Clankers".into()),
+                status: "started".into(),
+                summary: None,
+                card_id: Some(card_id.into()),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(outcome.chat_id, "chat-abc");
+        assert_eq!(outcome.status, "started");
+        let card = linked_card.expect("linked card should be updated");
+        assert_eq!(card.status, "started");
+        assert_eq!(card.started_chat_id.as_deref(), Some("chat-abc"));
+
+        // Updating outcome to completed preserves project_name and card_id
+        let (completed, _) = upsert_chat_outcome(
+            &db,
+            UpsertChatOutcomeReq {
+                chat_id: "chat-abc".into(),
+                title: "ENG-142 Shortcut".into(),
+                project_name: None,
+                status: "completed".into(),
+                summary: Some("Implemented Cmd+Shift+U with tests".into()),
+                card_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(completed.status, "completed");
+        assert_eq!(completed.project_name.as_deref(), Some("Clankers"));
+        assert_eq!(completed.card_id.as_deref(), Some(card_id));
+        assert_eq!(
+            completed.summary.as_deref(),
+            Some("Implemented Cmd+Shift+U with tests")
+        );
+
+        // Reset clears cards/messages and re-seeds 3 starters
+        create_message(&db, "user", None, "hello team", None).unwrap();
+        assert_eq!(list_messages(&db).unwrap().len(), 4);
+        reset_messages_and_seed(&db).unwrap();
+        let after_reset = list_messages(&db).unwrap();
+        assert_eq!(after_reset.len(), 3);
+        assert_eq!(
+            after_reset[0].action_card.as_ref().unwrap().status,
+            "pending"
+        );
+    }
+
+    #[test]
+    fn test_sources_validation_and_mid_run_status_race() {
+        let db = Database::open_in_memory().unwrap();
+
+        // Reject unknown source on create and update
+        assert!(create_persona(
+            &db,
+            CreatePersonaReq {
+                name: "Bad Source".into(),
+                role: "Ops".into(),
+                initials: None,
+                accent: None,
+                system_prompt: String::new(),
+                enabled: None,
+                schedule_minutes: None,
+                sources: Some(vec!["linear".into(), "slack_unknown".into()]),
+            },
+        )
+        .is_err());
+
+        assert!(update_persona(
+            &db,
+            "pm",
+            UpdatePersonaReq {
+                sources: Some(vec!["invalid".into()]),
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+        // Simulate PM entering "running", then user disables PM mid-run & edits name
+        update_persona_run_state(&db, "pm", "running", None).unwrap();
+        let mid_patch = update_persona(
+            &db,
+            "pm",
+            UpdatePersonaReq {
+                name: Some("Maya Updated".into()),
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(mid_patch.name, "Maya Updated");
+        assert!(!mid_patch.enabled);
+        // Status remains "running" until the active run completes
+        assert_eq!(mid_patch.status, "running");
+
+        // When the run completes, finish_persona_run_state derives "idle" from the current DB row
+        let finished = finish_persona_run_state(&db, "pm", "2026-12-14T22:00:00Z")
+            .unwrap()
+            .unwrap();
+        assert_eq!(finished.status, "idle");
+        assert_eq!(
+            finished.last_run_at.as_deref(),
+            Some("2026-12-14T22:00:00Z")
+        );
+    }
+}

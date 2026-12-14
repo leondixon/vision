@@ -61,6 +61,7 @@ pub struct AppState {
     pub external: ExternalIntegrations,
     pub approval_gate: ApprovalGate,
     pub swarms: SwarmManager,
+    pub team: crate::team::runner::TeamRunner,
     pub port: u16,
 }
 
@@ -89,6 +90,7 @@ impl AppState {
         let external = ExternalIntegrations::new();
         let approval_gate = ApprovalGate::new();
         let swarms = SwarmManager::new(data_dir, port, events.clone(), session_tokens.clone());
+        let team = crate::team::runner::TeamRunner::new();
         Self {
             db,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
@@ -99,6 +101,7 @@ impl AppState {
             external,
             approval_gate,
             swarms,
+            team,
             port,
         }
     }
@@ -211,6 +214,7 @@ pub fn build_router(state: AppState) -> Router {
             get(list_browser_screenshots),
         )
         .merge(crate::swarm::routes::swarm_router())
+        .merge(crate::team::routes::team_router())
         .with_state(state)
 }
 

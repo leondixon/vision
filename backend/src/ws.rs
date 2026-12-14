@@ -83,6 +83,20 @@ pub enum ServerEvent {
         swarm_id: String,
         event: crate::swarm::types::SwarmEvent,
     },
+    #[serde(rename = "team:event")]
+    Team(crate::team::models::TeamWsEvent),
+}
+
+impl ServerEvent {
+    /// Serializes the event to WebSocket JSON.
+    /// Team events serialize as flat top-level `{ "type": "team_*", ... }` frames
+    /// to match the Team wire contract, while existing events keep `{ "type", "payload" }`.
+    pub fn to_ws_json(&self) -> Result<String, serde_json::Error> {
+        match self {
+            ServerEvent::Team(ev) => serde_json::to_string(ev),
+            other => serde_json::to_string(other),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -184,7 +198,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
-                    if let Ok(txt) = serde_json::to_string(&ev) {
+                    if let Ok(txt) = ev.to_ws_json() {
                         if sender.send(Message::Text(txt.into())).await.is_err() {
                             break;
                         }

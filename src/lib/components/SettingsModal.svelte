@@ -12,19 +12,24 @@
     Plug,
     KeyRound,
     Eye,
-    EyeOff
+    EyeOff,
+    Cloud,
+    Laptop
   } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
+  import { teamStore } from '../stores/team.svelte';
+  import type { TeamBrainConfig, TeamBrainMode, TeamConnectionTestResult } from '../teamTypes';
   import { focusTrap } from '../focusTrap';
   import { getPermissionModesForAgent } from '../permissions';
   import type { AgentStatusView } from '../types';
 
-  type SettingsTab = 'general' | 'agents' | 'providers' | 'integrations';
+  type SettingsTab = 'general' | 'agents' | 'providers' | 'integrations' | 'brain';
   const TABS: { id: SettingsTab; label: string }[] = [
     { id: 'general', label: 'General' },
     { id: 'agents', label: 'Agents' },
     { id: 'providers', label: 'Models & Providers' },
-    { id: 'integrations', label: 'Integrations' }
+    { id: 'integrations', label: 'Integrations' },
+    { id: 'brain', label: 'Cloud Brain' }
   ];
 
   let activeTab = $derived(store.settingsTab);
@@ -45,6 +50,116 @@
     linearKeyDraft = store.settings.linear_api_key ?? '';
     slackTokenDraft = store.settings.slack_bot_token ?? '';
   });
+
+  // Cloud Brain (Team VM) form state
+  let brainMode = $state<TeamBrainMode>(teamStore.brainConfig.mode);
+  let brainUrl = $state(teamStore.brainConfig.remoteUrl);
+  let brainToken = $state(teamStore.brainConfig.authToken);
+  let showBrainToken = $state(false);
+  let testingBrain = $state(false);
+  let savingBrain = $state(false);
+  let brainTestResult = $state<TeamConnectionTestResult | null>(null);
+  let brainError = $state<string | null>(null);
+
+  $effect(() => {
+    const config = teamStore.brainConfig;
+    brainMode = config.mode;
+    brainUrl = config.remoteUrl;
+    brainToken = config.authToken;
+  });
+
+  const brainDirty = $derived(
+    brainMode !== teamStore.brainConfig.mode ||
+      (brainMode === 'remote' &&
+        (brainUrl.trim() !== teamStore.brainConfig.remoteUrl ||
+          brainToken.trim() !== teamStore.brainConfig.authToken))
+  );
+
+  const BRAIN_STATUS_LABELS = {
+    connected: 'Connected',
+    connecting: 'Connecting…',
+    disconnected: 'Disconnected',
+    error: 'Connection error'
+  } as const;
+
+  function normalizeBrainUrl(raw: string): { url: string } | { error: string } {
+    const trimmed = raw.trim();
+    if (!trimmed) return { error: 'Enter the VM backend URL.' };
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { error: 'Enter a full URL, e.g. http://my-vm.tailnet:47821.' };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { error: 'URL must use http:// or https://.' };
+    }
+    if (parsed.username || parsed.password) {
+      return { error: 'Remove credentials from the URL; use the Auth Token field instead.' };
+    }
+    if (parsed.search || parsed.hash) {
+      return { error: 'URL must not include a query string or #fragment.' };
+    }
+    return { url: `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}` };
+  }
+
+  function buildBrainConfig(): TeamBrainConfig | null {
+    let remoteUrl = brainUrl.trim();
+    if (brainMode === 'remote') {
+      const result = normalizeBrainUrl(brainUrl);
+      if ('error' in result) {
+        brainError = result.error;
+        return null;
+      }
+      remoteUrl = result.url;
+    }
+    brainError = null;
+    return { mode: brainMode, remoteUrl, authToken: brainToken.trim() };
+  }
+
+  function resetBrainFeedback() {
+    brainTestResult = null;
+    brainError = null;
+  }
+
+  async function testBrainConnection() {
+    const config = buildBrainConfig();
+    if (!config) return;
+    testingBrain = true;
+    brainTestResult = null;
+    try {
+      brainTestResult = await teamStore.testConnection(config);
+    } catch (err: any) {
+      brainTestResult = { ok: false, latencyMs: 0, message: err?.message || 'Connection test failed' };
+    } finally {
+      testingBrain = false;
+    }
+  }
+
+  async function saveBrainConfig(e: SubmitEvent) {
+    e.preventDefault();
+    const config = buildBrainConfig();
+    if (!config) return;
+    savingBrain = true;
+    try {
+      await teamStore.setBrainConfig(config);
+      brainUrl = config.remoteUrl;
+      brainToken = config.authToken;
+      // setBrainConfig reports connection failures via connectionStatus rather than throwing.
+      if (teamStore.connectionStatus === 'error') {
+        brainError = teamStore.connectionError || 'Saved, but the team backend could not be reached.';
+        store.showToast('Saved, but could not connect to the team backend', 4000);
+      } else if (teamStore.connectionStatus === 'connected') {
+        store.showToast(config.mode === 'remote' ? 'Team connected to Cloud VM' : 'Team running on this Mac');
+      } else {
+        store.showToast(config.mode === 'remote' ? 'Saved — connecting to Cloud VM…' : 'Team running on this Mac');
+      }
+    } catch (err: any) {
+      brainError = err?.message || 'Failed to save Cloud Brain settings';
+    } finally {
+      savingBrain = false;
+    }
+  }
 
   // Add custom ACP agent form state
   let agentId = $state('');
@@ -648,7 +763,7 @@
             </div>
           </section>
         </div>
-      {:else}
+      {:else if activeTab === 'integrations'}
         <div id="settings-panel-integrations" role="tabpanel" aria-labelledby="settings-tab-integrations" class="tab-content">
           <div class="provider-toolbar">
             <span class="hint">External tools available to agents via the Clankers CLI &amp; approval gate.</span>
@@ -782,6 +897,172 @@
               </div>
             </div>
           </section>
+        </div>
+      {:else if activeTab === 'brain'}
+        <div id="settings-panel-brain" role="tabpanel" aria-labelledby="settings-tab-brain" class="tab-content">
+          <div class="provider-toolbar">
+            <span class="hint">
+              Choose where your Team personas think. Coding chats always run locally on this Mac.
+            </span>
+            <span
+              class="status-pill"
+              class:ok={teamStore.connectionStatus === 'connected'}
+              class:warn={teamStore.connectionStatus === 'connecting'}
+              role="status"
+              aria-live="polite"
+            >
+              {#if teamStore.connectionStatus === 'connected'}
+                <CheckCircle2 size={11} aria-hidden="true" />
+              {:else}
+                <AlertCircle size={11} aria-hidden="true" />
+              {/if}
+              {teamStore.brainConfig.mode === 'remote' ? 'Cloud VM' : 'Local'} ·
+              {BRAIN_STATUS_LABELS[teamStore.connectionStatus]}
+            </span>
+          </div>
+
+          {#if teamStore.connectionStatus === 'error' && teamStore.connectionError}
+            <p class="form-err" role="alert">{teamStore.connectionError}</p>
+          {/if}
+
+          <form class="provider-card" aria-labelledby="brain-card-title" onsubmit={(e) => void saveBrainConfig(e)}>
+            <div class="provider-title">
+              <Cloud size={14} aria-hidden="true" />
+              <strong id="brain-card-title">Cloud Brain (Team VM)</strong>
+            </div>
+
+            <fieldset class="brain-modes">
+              <legend class="sr-only">Team brain location</legend>
+              <label class="brain-mode" class:selected={brainMode === 'local'}>
+                <input
+                  type="radio"
+                  name="brain-mode"
+                  value="local"
+                  bind:group={brainMode}
+                  onchange={resetBrainFeedback}
+                />
+                <span class="brain-mode-icon" aria-hidden="true"><Laptop size={15} /></span>
+                <span class="brain-mode-text">
+                  <strong>Local Backend</strong>
+                  <span>Runs personas on this Mac. Default — no setup required.</span>
+                </span>
+              </label>
+              <label class="brain-mode" class:selected={brainMode === 'remote'}>
+                <input
+                  type="radio"
+                  name="brain-mode"
+                  value="remote"
+                  bind:group={brainMode}
+                  onchange={resetBrainFeedback}
+                />
+                <span class="brain-mode-icon" aria-hidden="true"><Cloud size={15} /></span>
+                <span class="brain-mode-text">
+                  <strong>Remote Cloud VM</strong>
+                  <span>Team rail connects to your always-on VM over Tailscale/HTTPS; coding chats stay local.</span>
+                </span>
+              </label>
+            </fieldset>
+
+            {#if brainMode === 'remote'}
+              <div class="field-grid">
+                <label for="brain-url">VM Backend URL</label>
+                <input
+                  id="brain-url"
+                  type="url"
+                  inputmode="url"
+                  placeholder="http://my-vm.tailnet:47821"
+                  autocomplete="off"
+                  spellcheck="false"
+                  required
+                  aria-invalid={brainError ? 'true' : undefined}
+                  aria-describedby={brainError ? 'brain-error' : undefined}
+                  bind:value={brainUrl}
+                  oninput={resetBrainFeedback}
+                />
+
+                <label for="brain-token">Auth Token</label>
+                <div class="secret-input-row">
+                  <input
+                    id="brain-token"
+                    type={showBrainToken ? 'text' : 'password'}
+                    placeholder="Optional bearer token"
+                    autocomplete="off"
+                    spellcheck="false"
+                    bind:value={brainToken}
+                    oninput={resetBrainFeedback}
+                  />
+                  <button
+                    type="button"
+                    class="icon-toggle"
+                    onclick={() => (showBrainToken = !showBrainToken)}
+                    aria-label={showBrainToken ? 'Hide auth token' : 'Show auth token'}
+                    aria-pressed={showBrainToken}
+                  >
+                    {#if showBrainToken}
+                      <EyeOff size={13} aria-hidden="true" />
+                    {:else}
+                      <Eye size={13} aria-hidden="true" />
+                    {/if}
+                  </button>
+                </div>
+              </div>
+            {/if}
+
+            {#if brainError}
+              <p id="brain-error" class="form-err" role="alert">{brainError}</p>
+            {/if}
+
+            <div class="form-actions brain-actions">
+              <div class="brain-test-result" role="status" aria-live="polite">
+                {#if testingBrain}
+                  <span class="hint">Testing connection…</span>
+                {:else if brainTestResult}
+                  <span class="status-pill" class:ok={brainTestResult.ok}>
+                    {#if brainTestResult.ok}
+                      <CheckCircle2 size={11} aria-hidden="true" /> Reachable · {Math.round(brainTestResult.latencyMs)} ms
+                    {:else}
+                      <AlertCircle size={11} aria-hidden="true" /> Unreachable
+                    {/if}
+                  </span>
+                  {#if brainTestResult.message}
+                    <span class="hint">{brainTestResult.message}</span>
+                  {/if}
+                {/if}
+              </div>
+
+              {#if brainMode === 'remote'}
+                <button
+                  type="button"
+                  class="btn-secondary"
+                  disabled={testingBrain || savingBrain}
+                  aria-busy={testingBrain}
+                  onclick={() => void testBrainConnection()}
+                >
+                  <Plug size={13} aria-hidden="true" />
+                  <span>{testingBrain ? 'Testing…' : 'Test Connection'}</span>
+                </button>
+              {/if}
+              <button
+                type="submit"
+                class="btn-primary"
+                disabled={savingBrain || testingBrain || (!brainDirty && teamStore.connectionStatus === 'connected')}
+                aria-busy={savingBrain}
+              >
+                <span>
+                  {savingBrain
+                    ? 'Saving…'
+                    : brainMode === 'remote'
+                      ? 'Save & Connect'
+                      : 'Use Local Backend'}
+                </span>
+              </button>
+            </div>
+          </form>
+
+          <p class="provider-detail brain-note">
+            New to the Team VM? See <code>docs/team-vm-setup.md</code> to run the Clankers backend on an
+            always-on VM and reach it privately over Tailscale (or HTTPS behind an auth token).
+          </p>
         </div>
       {/if}
     </div>
@@ -1182,5 +1463,126 @@
   .icon-toggle:hover {
     background: var(--bg-surface-hover);
     color: var(--text-primary);
+  }
+
+  .status-pill.warn {
+    background: rgba(245, 158, 11, 0.14);
+    color: #f59e0b;
+  }
+
+  .brain-modes {
+    margin: 0;
+    padding: 0;
+    border: none;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .brain-mode {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 10px 11px;
+    border-radius: 9px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-elevated);
+    cursor: pointer;
+    transition: border-color 120ms ease, background-color 120ms ease;
+  }
+
+  .brain-mode:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .brain-mode.selected {
+    border-color: var(--accent-color);
+    background: var(--accent-soft);
+  }
+
+  .brain-mode input {
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+  }
+
+  .brain-mode:has(input:focus-visible) {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+  }
+
+  .brain-mode-icon {
+    width: 26px;
+    height: 26px;
+    flex-shrink: 0;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-surface-active);
+    color: var(--text-secondary);
+  }
+
+  .brain-mode.selected .brain-mode-icon {
+    background: var(--accent-color);
+    color: #ffffff;
+  }
+
+  .brain-mode-text {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .brain-mode-text strong {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .brain-mode-text span {
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--text-secondary);
+  }
+
+  .brain-test-result {
+    margin-right: auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .brain-actions {
+    align-items: center;
+    gap: 8px;
+  }
+
+  .brain-note {
+    line-height: 1.45;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  @media (max-width: 560px) {
+    .brain-modes {
+      grid-template-columns: 1fr;
+    }
   }
 </style>

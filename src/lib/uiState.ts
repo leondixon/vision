@@ -12,8 +12,8 @@ export const NEW_CHAT_DRAFT_KEY = '__new__';
 const MAX_STORED_DRAFTS = 50;
 const MAX_STORED_DRAWER_STATES = 100;
 
-export type ContextDrawerTab = 'home' | 'linear' | 'slack' | 'diff' | 'swarm' | 'sidechat';
-export type SettingsTab = 'general' | 'agents' | 'providers' | 'integrations';
+export type ContextDrawerTab = 'home' | 'team' | 'linear' | 'slack' | 'diff' | 'swarm' | 'sidechat';
+export type SettingsTab = 'general' | 'agents' | 'providers' | 'integrations' | 'brain';
 
 export interface ChatDrawerState {
   open: boolean;
@@ -44,6 +44,7 @@ export const DEFAULT_UI_STATE: PersistedUiState = {
 function isContextDrawerTab(value: unknown): value is ContextDrawerTab {
   return (
     value === 'home' ||
+    value === 'team' ||
     value === 'linear' ||
     value === 'slack' ||
     value === 'diff' ||
@@ -57,7 +58,8 @@ function isSettingsTab(value: unknown): value is SettingsTab {
     value === 'general' ||
     value === 'agents' ||
     value === 'providers' ||
-    value === 'integrations'
+    value === 'integrations' ||
+    value === 'brain'
   );
 }
 

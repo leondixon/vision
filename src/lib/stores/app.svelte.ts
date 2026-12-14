@@ -91,6 +91,7 @@ import {
   type GuideDisplayOptions
 } from '../changeGuide';
 import { swarmStore } from './swarm.svelte';
+import { teamStore } from './team.svelte';
 import type {
   AgentStatusView,
   AntigravityUsageResponse,
@@ -515,6 +516,7 @@ class AppStore {
           void this.refreshPermissions();
           void this.refreshApprovals();
           swarmStore.resyncAfterReconnect();
+          if (teamStore.brainConfig.mode === 'local') void teamStore.refresh();
           const chatId = this.activeChatId;
           if (chatId && !this.sseStreamingChatIds.has(chatId)) {
             void this.refreshActiveChatMessages(chatId);
@@ -544,6 +546,10 @@ class AppStore {
   }
 
   private handleWsEvent(event: ServerWsEvent) {
+    if (typeof event.type === 'string' && (event.type as string).startsWith('team_')) {
+      if (teamStore.brainConfig.mode === 'local') teamStore.handleWsEvent(event);
+      return;
+    }
     switch (event.type) {
       case 'chat:user_message': {
         const msg = event.payload;
@@ -645,6 +651,7 @@ class AppStore {
         if (this.activeAgentId === 'agy') {
           void this.refreshAntigravityUsage(true);
         }
+        this.reportTeamChatOutcome(chat_id, 'completed');
         this.drainNextQueuedMessage(chat_id);
         break;
       }
@@ -652,6 +659,7 @@ class AppStore {
         const { chat_id, error } = event.payload;
         if (this.sseStreamingChatIds.has(chat_id)) return;
         this.activeStreams = endChatStream(this.activeStreams, chat_id);
+        this.reportTeamChatOutcome(chat_id, 'blocked', error);
         if (this.activeChatId === chat_id) {
           void this.refreshActiveDiff();
         }
@@ -795,6 +803,8 @@ class AppStore {
         void this.refreshSkills();
         // Swarm API is optional: never block or fail init if it's unavailable.
         void swarmStore.refreshSwarms().catch(() => {});
+        // Team Brain is optional: never block or fail init if it's unreachable.
+        void teamStore.init().catch(() => {});
       } catch (e: any) {
         this.initError = e?.message || 'Failed to connect to Clankers backend';
         this.ready = true;
@@ -1701,6 +1711,22 @@ class AppStore {
     return true;
   }
 
+  /** Only chats launched from Team cards are synced back to the Team Brain. */
+  private reportTeamChatOutcome(chatId: string, status: 'completed' | 'blocked', detail?: string) {
+    if (!teamStore.isTrackedChat(chatId)) return;
+    const chat = this.chats.find((c) => c.id === chatId);
+    if (!chat) return;
+    const projectName = this.projects.find((p) => p.id === chat.project_id)?.name ?? null;
+    void teamStore.reportChatOutcome({
+      chatId,
+      title: chat.title,
+      projectName,
+      status,
+      summary: detail || chat.last_message_preview || null,
+      cardId: teamStore.cardIdForChat(chatId)
+    });
+  }
+
   private drainNextQueuedMessage(chatId: string) {
     if (!chatId || this.isChatStreaming(chatId)) return;
     if (!this.chats.some((c) => c.id === chatId)) {
@@ -1943,6 +1969,9 @@ class AppStore {
         } catch {
           // ignore
         }
+      }
+      if (isCurrentStream && !abort.signal.aborted) {
+        this.reportTeamChatOutcome(chatId, streamErrored ? 'blocked' : 'completed');
       }
       if (isCurrentStream && !abort.signal.aborted && !streamErrored) {
         this.drainNextQueuedMessage(chatId);

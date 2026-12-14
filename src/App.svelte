@@ -12,6 +12,7 @@
   } from './lib/panelResize';
   import { store } from './lib/stores/app.svelte';
   import { swarmStore } from './lib/stores/swarm.svelte';
+  import { teamStore } from './lib/stores/team.svelte';
 
   let shellEl = $state<HTMLElement | null>(null);
 
@@ -127,6 +128,29 @@
           <span>{sideChatCount} side {sideChatCount === 1 ? 'chat' : 'chats'}</span>
         </button>
       {/if}
+
+      <button
+        type="button"
+        class="titlebar-team-pill"
+        class:active={store.contextDrawerOpen && store.contextDrawerTab === 'team'}
+        aria-label={teamStore.pendingCount > 0
+          ? `Open Team chat (${teamStore.pendingCount} pending ${teamStore.pendingCount === 1 ? 'suggestion' : 'suggestions'})`
+          : 'Open Team chat'}
+        title="Open Team chat"
+        onclick={() => {
+          if (store.contextDrawerOpen && store.contextDrawerTab === 'team') {
+            store.contextDrawerOpen = false;
+          } else {
+            store.contextDrawerTab = 'team';
+            store.contextDrawerOpen = true;
+          }
+        }}
+      >
+        {#if teamStore.pendingCount > 0}
+          <span class="team-pill-dot" aria-hidden="true"></span>
+        {/if}
+        <span>Team{teamStore.pendingCount > 0 ? ` · ${teamStore.pendingCount}` : ''}</span>
+      </button>
 
       {#if diffFileCount > 0}
         <button
@@ -317,6 +341,42 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
+  }
+
+  .titlebar-team-pill {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    font-variant-numeric: tabular-nums;
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  }
+
+  .titlebar-team-pill:hover,
+  .titlebar-team-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-color);
+  }
+
+  .titlebar-team-pill:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+  }
+
+  .team-pill-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent-color);
   }
 
   .titlebar-diff-pill {

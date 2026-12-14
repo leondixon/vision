@@ -13,6 +13,7 @@ mod models;
 mod routes;
 mod skills;
 mod swarm;
+mod team;
 mod ws;
 
 use crate::acp_manager::SessionTokenStore;
@@ -28,7 +29,7 @@ use axum::{
 };
 use serde_json::json;
 use std::env;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -161,16 +162,74 @@ async fn auth_middleware(
     }
 }
 
+pub(crate) fn validate_bind_auth(bind_ip: IpAddr, auth_token: &str) -> Result<(), String> {
+    if !bind_ip.is_loopback() && auth_token.trim().is_empty() {
+        return Err(format!(
+            "Refusing to bind to non-loopback address {bind_ip} without CLANKERS_AUTH_TOKEN set. \
+             Set CLANKERS_AUTH_TOKEN to a strong bearer secret before exposing the backend on a network interface."
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_cors_origin_allowed(
+    origin: &str,
+    port: u16,
+    allow_remote: bool,
+    extra_origins: &[String],
+) -> bool {
+    if allow_remote {
+        return true;
+    }
+    let o = origin.trim();
+    if o.is_empty() {
+        return false;
+    }
+    let port_127 = format!("http://127.0.0.1:{port}");
+    let port_localhost = format!("http://localhost:{port}");
+    if o == "null"
+        || o == "http://127.0.0.1:4000"
+        || o == "http://localhost:4000"
+        || o == port_127
+        || o == port_localhost
+        || o.starts_with("file://")
+        || o.starts_with("app://")
+    {
+        return true;
+    }
+    extra_origins
+        .iter()
+        .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(o))
+}
+
 fn build_cors_layer(port: u16) -> CorsLayer {
-    let origins: Vec<HeaderValue> = vec![
-        "http://127.0.0.1:4000".parse().unwrap(),
-        "http://localhost:4000".parse().unwrap(),
-        "null".parse().unwrap(),
-        format!("http://127.0.0.1:{port}").parse().unwrap(),
-    ];
+    let allow_remote = env::var("CLANKERS_ALLOW_REMOTE_ORIGINS")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+
+    let extra_origins: Vec<String> = env::var("CLANKERS_CORS_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let wildcard = allow_remote || extra_origins.iter().any(|o| o == "*");
+
+    let allow_origin = if wildcard {
+        AllowOrigin::any()
+    } else {
+        AllowOrigin::predicate(move |origin: &HeaderValue, _| {
+            origin
+                .to_str()
+                .map(|o| is_cors_origin_allowed(o, port, false, &extra_origins))
+                .unwrap_or(false)
+        })
+    };
 
     CorsLayer::new()
-        .allow_origin(AllowOrigin::list(origins))
+        .allow_origin(allow_origin)
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -242,15 +301,32 @@ async fn main() {
             .to_string(),
     );
 
+    let bind_ip: IpAddr = env::var("CLANKERS_BIND")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            raw.parse::<IpAddr>().unwrap_or_else(|e| {
+                panic!("Invalid CLANKERS_BIND '{raw}': {e}");
+            })
+        })
+        .unwrap_or_else(|| IpAddr::from([127, 0, 0, 1]));
+
+    if let Err(msg) = validate_bind_auth(bind_ip, &auth_token) {
+        eprintln!("ERROR: {msg}");
+        std::process::exit(1);
+    }
+
     let db = Database::open(&data_dir).expect("Failed to initialize SQLite database");
     let agents = AgentRegistry::open(&data_dir).expect("Failed to initialize AgentRegistry");
     integrations::spawn_acp_prewarm(db.get_settings().unwrap_or_default());
 
     let state = AppState::new_with_data_dir(db, agents, data_dir, port);
+    let _team_scheduler = crate::team::runner::spawn_scheduler(state.clone());
     let swarms_shutdown = state.swarms.clone();
     let app = build_app(state, auth_token);
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let addr = SocketAddr::from((bind_ip, port));
     println!("clankers-backend listening on http://{addr}");
 
     let listener = tokio::net::TcpListener::bind(addr)
@@ -312,6 +388,46 @@ mod auth_tests {
         assert!(!is_agent_session_allowed_route(
             &Method::POST,
             "/api/approvals/123/respond"
+        ));
+    }
+
+    #[test]
+    fn test_validate_bind_auth() {
+        assert!(validate_bind_auth(IpAddr::from([127, 0, 0, 1]), "").is_ok());
+        assert!(validate_bind_auth("::1".parse().unwrap(), "").is_ok());
+        assert!(validate_bind_auth(IpAddr::from([0, 0, 0, 0]), "").is_err());
+        assert!(validate_bind_auth(IpAddr::from([100, 64, 0, 10]), "   ").is_err());
+        assert!(validate_bind_auth(IpAddr::from([0, 0, 0, 0]), "secret-token").is_ok());
+        assert!(validate_bind_auth(IpAddr::from([100, 64, 0, 10]), "secret-token").is_ok());
+    }
+
+    #[test]
+    fn test_cors_origin_matching() {
+        assert!(is_cors_origin_allowed("http://localhost:4000", 47821, false, &[]));
+        assert!(is_cors_origin_allowed("http://127.0.0.1:4000", 47821, false, &[]));
+        assert!(is_cors_origin_allowed("http://127.0.0.1:47821", 47821, false, &[]));
+        assert!(is_cors_origin_allowed("file://", 47821, false, &[]));
+        assert!(is_cors_origin_allowed("app://clankers", 47821, false, &[]));
+        assert!(is_cors_origin_allowed("null", 47821, false, &[]));
+        assert!(!is_cors_origin_allowed("http://localhost:5173", 47821, false, &[]));
+        assert!(!is_cors_origin_allowed("https://evil.example", 47821, false, &[]));
+        assert!(is_cors_origin_allowed(
+            "https://my-vm.tailnet.ts.net",
+            47821,
+            true,
+            &[]
+        ));
+        assert!(is_cors_origin_allowed(
+            "http://100.64.0.12:4000",
+            47821,
+            false,
+            &["http://100.64.0.12:4000".to_string()]
+        ));
+        assert!(is_cors_origin_allowed(
+            "https://anything.example",
+            47821,
+            false,
+            &["*".to_string()]
         ));
     }
 }

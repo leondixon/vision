@@ -287,7 +287,16 @@ impl Database {
             "context_items_json",
             "TEXT NOT NULL DEFAULT '[]'",
         )?;
+        crate::team::db::init_team_tables(&conn)?;
         Ok(())
+    }
+
+    pub(crate) fn with_conn<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&Connection) -> Result<T, String>,
+    {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        f(&conn)
     }
 
     fn ensure_column(
