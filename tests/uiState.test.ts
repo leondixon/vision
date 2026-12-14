@@ -106,7 +106,7 @@ describe('uiState persistence helpers', () => {
     expect(loadUiState()).toEqual({
       activeChatId: 'chat-9',
       contextDrawerOpen: true,
-      contextDrawerTab: 'linear',
+      contextDrawerTab: 'home',
       settingsOpen: false,
       settingsTab: 'general'
     });

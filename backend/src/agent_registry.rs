@@ -92,7 +92,7 @@ pub fn default_agents() -> Vec<AgentConfig> {
     vec![
         AgentConfig {
             id: "agy".to_string(),
-            name: "Antigravity CLI".to_string(),
+            name: "Antigravity ACP".to_string(),
             description: "Local Antigravity coding agent over ACP (`agy acp`).".to_string(),
             transport: "acp".to_string(),
             command: "agy".to_string(),
@@ -114,34 +114,25 @@ pub fn default_agents() -> Vec<AgentConfig> {
             enabled: true,
             builtin: true,
         },
-        AgentConfig {
-            id: "claude-cli".to_string(),
-            name: "Claude Code (CLI)".to_string(),
-            description: "Direct Claude Code CLI (`claude -p`) using your subscription login."
-                .to_string(),
-            transport: "claude_cli".to_string(),
-            command: "claude".to_string(),
-            args: vec![],
-            env: HashMap::new(),
-            default_model: "sonnet".to_string(),
-            enabled: true,
-            builtin: true,
-        },
-        AgentConfig {
-            id: "mock".to_string(),
-            name: "Mock ACP Agent".to_string(),
-            description:
-                "Lightweight built-in ACP agent for automated tests and offline UI development."
-                    .to_string(),
-            transport: "acp".to_string(),
-            command: "clankers-mock-acp".to_string(),
-            args: vec![],
-            env: HashMap::new(),
-            default_model: "mock-default".to_string(),
-            enabled: true,
-            builtin: true,
-        },
     ]
+}
+
+#[cfg(test)]
+fn test_mock_agent() -> AgentConfig {
+    AgentConfig {
+        id: "mock".to_string(),
+        name: "Mock ACP Agent".to_string(),
+        description:
+            "Lightweight built-in ACP agent for automated tests and offline UI development."
+                .to_string(),
+        transport: "acp".to_string(),
+        command: "clankers-mock-acp".to_string(),
+        args: vec![],
+        env: HashMap::new(),
+        default_model: "mock-default".to_string(),
+        enabled: true,
+        builtin: true,
+    }
 }
 
 impl AgentRegistry {
@@ -160,9 +151,22 @@ impl AgentRegistry {
             default_agents()
         };
 
-        // Ensure all built-in agents are present without clobbering user customizations
+        // Sync built-in agents with defaults: prune retired built-ins (e.g. claude-cli, mock)
+        // and ensure current built-ins are present without clobbering user customizations.
+        let defaults = default_agents();
         let mut changed = !path.is_file();
-        for def in default_agents() {
+        let before_len = agents.len();
+        agents.retain(|a| !a.builtin || defaults.iter().any(|d| d.id == a.id));
+        if agents.len() != before_len {
+            changed = true;
+        }
+        for existing in &mut agents {
+            if existing.builtin && existing.id == "agy" && existing.name == "Antigravity CLI" {
+                existing.name = "Antigravity ACP".to_string();
+                changed = true;
+            }
+        }
+        for def in defaults {
             if !agents.iter().any(|a| a.id == def.id) {
                 agents.push(def);
                 changed = true;
@@ -182,7 +186,14 @@ impl AgentRegistry {
     #[cfg(test)]
     pub fn open_in_temp() -> Result<Self, String> {
         let dir = env::temp_dir().join(format!("clankers-agents-test-{}", uuid::Uuid::new_v4()));
-        Self::open(&dir)
+        let reg = Self::open(&dir)?;
+        {
+            let mut guard = reg.agents.write().map_err(|e| e.to_string())?;
+            if !guard.iter().any(|a| a.id == "mock") {
+                guard.push(test_mock_agent());
+            }
+        }
+        Ok(reg)
     }
 
     fn persist(&self) -> Result<(), String> {
@@ -335,9 +346,11 @@ mod tests {
         let dir = env::temp_dir().join(format!("clankers-reg-{}", uuid::Uuid::new_v4()));
         let reg = AgentRegistry::open(&dir).unwrap();
         let list = reg.list();
+        assert_eq!(list.len(), 2);
         assert!(list.iter().any(|a| a.id == "agy"));
         assert!(list.iter().any(|a| a.id == "claude"));
-        assert!(list.iter().any(|a| a.id == "mock"));
+        assert!(!list.iter().any(|a| a.id == "claude-cli"));
+        assert!(!list.iter().any(|a| a.id == "mock"));
 
         let custom = reg
             .upsert(UpsertAgentReq {
@@ -360,10 +373,70 @@ mod tests {
         assert!(reg2.get("my-acp").is_some());
 
         // Cannot delete builtin
-        assert!(reg2.delete("mock").is_err());
+        assert!(reg2.delete("agy").is_err());
+        assert!(reg2.delete("claude").is_err());
         // Can delete custom
         assert!(reg2.delete("my-acp").unwrap());
         assert!(reg2.get("my-acp").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_agent_registry_prunes_retired_builtins_on_open() {
+        let dir = env::temp_dir().join(format!("clankers-reg-prune-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = serde_json::json!([
+            {
+                "id": "agy",
+                "name": "Antigravity CLI",
+                "description": "Local Antigravity",
+                "transport": "acp",
+                "command": "agy",
+                "args": ["acp"],
+                "env": {},
+                "default_model": "neon",
+                "enabled": true,
+                "builtin": true
+            },
+            {
+                "id": "claude-cli",
+                "name": "Claude Code (CLI)",
+                "description": "Legacy CLI",
+                "transport": "claude_cli",
+                "command": "claude",
+                "args": [],
+                "env": {},
+                "default_model": "sonnet",
+                "enabled": true,
+                "builtin": true
+            },
+            {
+                "id": "mock",
+                "name": "Mock ACP Agent",
+                "description": "Mock",
+                "transport": "acp",
+                "command": "clankers-mock-acp",
+                "args": [],
+                "env": {},
+                "default_model": "mock-default",
+                "enabled": true,
+                "builtin": true
+            }
+        ]);
+        fs::write(
+            dir.join("agents.json"),
+            serde_json::to_string_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let reg = AgentRegistry::open(&dir).unwrap();
+        let list = reg.list();
+        assert_eq!(list.len(), 2);
+        assert_eq!(reg.get("agy").unwrap().name, "Antigravity ACP");
+        assert!(reg.get("claude").is_some());
+        assert!(reg.get("claude-cli").is_none());
+        assert!(reg.get("mock").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -170,20 +170,20 @@
       var(--text-secondary) 65%,
       var(--text-secondary) 100%
     );
-    background-size: 240% 100%;
-    background-position: 100% 0;
+    background-size: 200% 100%;
+    background-position: 150% 0;
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
-    animation: live-status-shimmer 2.1s linear infinite;
+    animation: live-status-shimmer 2s linear infinite;
   }
 
   @keyframes live-status-shimmer {
     0% {
-      background-position: 110% 0;
+      background-position: 150% 0;
     }
     100% {
-      background-position: -110% 0;
+      background-position: -50% 0;
     }
   }
 

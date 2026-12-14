@@ -7,7 +7,6 @@
     RefreshCw,
     Paperclip,
     Download,
-    Brain,
     Ticket,
     Hash,
     GitBranch,
@@ -21,7 +20,6 @@
   } from '../markdown';
   import { tokenizeSlashSkills } from '../slashSkills';
   import { store } from '../stores/app.svelte';
-  import TaskPlanCard from './TaskPlanCard.svelte';
   import type { ChatMessage } from '../types';
 
   interface Props {
@@ -43,8 +41,6 @@
   const userSegments = $derived(
     isUser ? tokenizeSlashSkills(displayContent, store.skills) : []
   );
-  const thoughts = $derived(message.thoughts ?? []);
-  const planEntries = $derived(message.plan ?? []);
   const contextItems = $derived(message.context_items ?? []);
 
   function formatBytes(bytes: number): string {
@@ -153,24 +149,6 @@
           {/if}
         {/each}
       </div>
-    {/if}
-
-    {#if !isUser && planEntries.length > 0}
-      <TaskPlanCard entries={planEntries} />
-    {/if}
-
-    {#if !isUser && thoughts.length > 0}
-      <details class="acp-details thoughts-box">
-        <summary>
-          <Brain size={13} />
-          <span>Thinking ({thoughts.length})</span>
-        </summary>
-        <div class="thoughts-body selectable">
-          {#each thoughts as thought, i (i)}
-            <p class="thought-line">{thought}</p>
-          {/each}
-        </div>
-      </details>
     {/if}
 
     {#if editing}
@@ -308,45 +286,6 @@
     color: var(--accent-color);
     font-size: 11px;
     font-weight: 500;
-  }
-
-  .acp-details {
-    border: 1px solid var(--border-subtle);
-    border-radius: 10px;
-    background: var(--bg-surface);
-    padding: 7px 10px;
-    font-size: 12px;
-  }
-
-  .acp-details summary {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    color: var(--text-secondary);
-    font-weight: 500;
-    list-style: none;
-  }
-
-  .acp-details summary::-webkit-details-marker {
-    display: none;
-  }
-
-  .thoughts-body {
-    margin-top: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    color: var(--text-secondary);
-    font-size: 12px;
-    line-height: 1.5;
-  }
-
-  .thought-line {
-    margin: 0;
-    white-space: pre-wrap;
   }
 
   .user-bubble {
