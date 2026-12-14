@@ -138,7 +138,11 @@ fn main() {
                                     "version": "0.1.0"
                                 },
                                 "agentCapabilities": {
-                                    "loadSession": false
+                                    "loadSession": true,
+                                    "sessionCapabilities": {
+                                        "resume": {},
+                                        "load": {}
+                                    }
                                 }
                             }
                         }),
@@ -152,7 +156,8 @@ fn main() {
                         current_cwd = cwd.trim().to_string();
                     }
                 }
-                let sid = format!("mock-sess-{session_counter}");
+                let pid = std::process::id();
+                let sid = format!("mock-sess-{pid}-{session_counter}");
                 if let Some(req_id) = id {
                     send_json(
                         &mut out,
@@ -189,6 +194,69 @@ fn main() {
                             ]
                         }),
                     );
+                }
+            }
+            "session/resume" | "session/load" => {
+                if let Some(cwd) = params.get("cwd").and_then(Value::as_str) {
+                    if !cwd.trim().is_empty() {
+                        current_cwd = cwd.trim().to_string();
+                    }
+                }
+                let sid = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let reject_env = env::var("MOCK_ACP_REJECT_RESUME")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                if let Some(req_id) = id {
+                    if reject_env || sid.is_empty() || sid.starts_with("expired-") {
+                        send_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32603,
+                                    "message": format!("Session '{sid}' not found")
+                                }
+                            }),
+                        );
+                    } else {
+                        if method == "session/load" {
+                            // Simulate replayed history update prior to session/load response
+                            send_update(
+                                &mut out,
+                                &sid,
+                                json!({
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "replayed-history" }
+                                }),
+                            );
+                        }
+                        send_json(
+                            &mut out,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "sessionId": sid,
+                                    "models": {
+                                        "currentModelId": current_model,
+                                        "availableModels": [
+                                            { "modelId": "mock-default", "name": "Mock ACP Agent" },
+                                            { "modelId": "mock-fast", "name": "Mock Fast" }
+                                        ]
+                                    },
+                                    "modes": {
+                                        "currentModeId": "default"
+                                    }
+                                }
+                            }),
+                        );
+                    }
                 }
             }
             "session/set_mode" => {
@@ -393,6 +461,10 @@ fn main() {
                     extra_notes.push(format!(
                         "Env check: session_token={has_session_token}, api_url={has_api_url}, linear_stripped={linear_stripped}, slack_stripped={slack_stripped}."
                     ));
+                }
+
+                if lower.contains("promptcheck") {
+                    extra_notes.push(format!("Prompt echo: {prompt_text}"));
                 }
 
                 // 5. Optional CLI invocation (`cli: linear list --json`)

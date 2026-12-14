@@ -78,8 +78,13 @@ impl AppState {
     ) -> Self {
         let events = EventHub::new();
         let session_tokens = SessionTokenStore::new();
-        let acp_manager =
-            AcpSessionManager::new(agents.clone(), session_tokens.clone(), events.clone(), port);
+        let acp_manager = AcpSessionManager::new(
+            db.clone(),
+            agents.clone(),
+            session_tokens.clone(),
+            events.clone(),
+            port,
+        );
         let external = ExternalIntegrations::new();
         let approval_gate = ApprovalGate::new();
         let swarms = SwarmManager::new(data_dir, port, events.clone(), session_tokens.clone());

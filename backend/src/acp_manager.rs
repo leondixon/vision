@@ -1,4 +1,5 @@
 use crate::agent_registry::{self, AgentRegistry};
+use crate::db::{Database, PersistedAcpSession};
 use crate::git_diff;
 use crate::integrations;
 use crate::llm;
@@ -219,6 +220,7 @@ type CommandProbeLocksMap = Arc<Mutex<HashMap<(String, String), Arc<Mutex<()>>>>
 
 #[derive(Clone)]
 pub struct AcpSessionManager {
+    db: Database,
     registry: AgentRegistry,
     session_tokens: SessionTokenStore,
     events: EventHub,
@@ -231,12 +233,14 @@ pub struct AcpSessionManager {
 
 impl AcpSessionManager {
     pub fn new(
+        db: Database,
         registry: AgentRegistry,
         session_tokens: SessionTokenStore,
         events: EventHub,
         port: u16,
     ) -> Self {
         Self {
+            db,
             registry,
             session_tokens,
             events,
@@ -534,8 +538,9 @@ impl AcpSessionManager {
             let mut guard = sess.lock().await;
             let _ = guard.child.kill().await;
         }
+        let db_removed = self.db.delete_acp_sessions_for_chat(chat_id).unwrap_or(0);
         self.session_tokens.revoke_for_chat(chat_id);
-        count
+        count.max(db_removed)
     }
 
     #[cfg(test)]
@@ -1113,10 +1118,23 @@ impl AcpSessionManager {
                 session.sent_message_ids.insert(m.id.clone());
             }
             session.last_used = Instant::now();
+            let persisted = PersistedAcpSession {
+                chat_id: req.chat_id.clone(),
+                agent_id: agent_cfg.id.clone(),
+                cwd: cwd_str.clone(),
+                session_id: session.session_id.clone(),
+                sent_message_ids: session.sent_message_ids.iter().cloned().collect(),
+                model: session.current_model.clone(),
+                last_context_size: session.last_context_size,
+            };
+            let _ = self.db.upsert_acp_session(&persisted);
         } else {
             let _ = session.child.kill().await;
             drop(session);
             self.sessions.lock().await.remove(&key);
+            if turn_result.is_err() {
+                let _ = self.db.delete_acp_session(&req.chat_id, &agent_cfg.id, &cwd_str);
+            }
         }
 
         // Refresh git diff at turn end
@@ -1272,44 +1290,183 @@ impl AcpSessionManager {
             return Err(format!("ACP initialize error: {err}"));
         }
 
-        // 2. ACP `session/new`
-        let new_id = session.next_id();
-        session
-            .send_json(&json!({
-                "jsonrpc": "2.0",
-                "id": new_id,
-                "method": "session/new",
-                "params": {
-                    "cwd": cwd_str,
-                    "mcpServers": []
-                }
-            }))
-            .await?;
+        // 2. Try to resume or load a persisted ACP session so backend restarts/refreshes
+        //    preserve conversation state and LLM prompt cache.
+        let caps = init_resp.pointer("/result/agentCapabilities");
+        let supports_resume = caps
+            .and_then(|c| {
+                c.pointer("/sessionCapabilities/resume")
+                    .or_else(|| c.pointer("/session_capabilities/resume"))
+            })
+            .is_some();
+        let supports_load = caps
+            .and_then(|c| {
+                c.get("loadSession")
+                    .or_else(|| c.get("load_session"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false)
+            || caps
+                .and_then(|c| {
+                    c.pointer("/sessionCapabilities/load")
+                        .or_else(|| c.pointer("/session_capabilities/load"))
+                })
+                .is_some();
 
-        let new_resp = self
-            .read_until_response(
-                &mut session,
-                new_id,
-                Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
-                &agent_cfg.id,
-                &cwd_str,
-            )
-            .await?;
-        if let Some(err) = new_resp.get("error") {
-            let _ = session.child.kill().await;
-            return Err(format!("ACP session/new error: {err}"));
+        let persisted = self
+            .db
+            .get_acp_session(chat_id, &agent_cfg.id, &cwd_str)
+            .ok()
+            .flatten()
+            .filter(|s| !s.session_id.trim().is_empty());
+
+        let mut resumed_resp: Option<Value> = None;
+        if let Some(ref saved) = persisted {
+            if supports_resume {
+                let resume_id = session.next_id();
+                if session
+                    .send_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": resume_id,
+                        "method": "session/resume",
+                        "params": {
+                            "sessionId": saved.session_id,
+                            "cwd": cwd_str,
+                            "mcpServers": []
+                        }
+                    }))
+                    .await
+                    .is_ok()
+                {
+                    if let Ok(resp) = self
+                        .read_until_response(
+                            &mut session,
+                            resume_id,
+                            Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+                            &agent_cfg.id,
+                            &cwd_str,
+                        )
+                        .await
+                    {
+                        if resp.get("error").is_none() {
+                            resumed_resp = Some(resp);
+                        }
+                    }
+                }
+            }
+
+            if resumed_resp.is_none() && supports_load {
+                let load_id = session.next_id();
+                if session
+                    .send_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": load_id,
+                        "method": "session/load",
+                        "params": {
+                            "sessionId": saved.session_id,
+                            "cwd": cwd_str,
+                            "mcpServers": []
+                        }
+                    }))
+                    .await
+                    .is_ok()
+                {
+                    if let Ok(resp) = self
+                        .read_until_response(
+                            &mut session,
+                            load_id,
+                            Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+                            &agent_cfg.id,
+                            &cwd_str,
+                        )
+                        .await
+                    {
+                        if resp.get("error").is_none() {
+                            resumed_resp = Some(resp);
+                        }
+                    }
+                }
+            }
         }
-        let session_id = new_resp
-            .pointer("/result/sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "ACP session/new response missing sessionId".to_string())?
-            .to_string();
+
+        let (session_id, session_resp) = if let (Some(saved), Some(resp)) = (persisted.as_ref(), resumed_resp) {
+            let sid = resp
+                .pointer("/result/sessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&saved.session_id)
+                .to_string();
+            session.sent_message_ids = saved.sent_message_ids.iter().cloned().collect();
+            session.last_context_size = saved.last_context_size;
+            session.current_model = resp
+                .pointer("/result/models/currentModelId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| saved.model.clone());
+            session.current_permission_mode = resp
+                .pointer("/result/modes/currentModeId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| "default".to_string());
+            (sid, resp)
+        } else {
+            if persisted.is_some() {
+                let _ = self.db.delete_acp_session(chat_id, &agent_cfg.id, &cwd_str);
+            }
+
+            // Fallback / fresh ACP `session/new`
+            let new_id = session.next_id();
+            session
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": new_id,
+                    "method": "session/new",
+                    "params": {
+                        "cwd": cwd_str,
+                        "mcpServers": []
+                    }
+                }))
+                .await?;
+
+            let new_resp = self
+                .read_until_response(
+                    &mut session,
+                    new_id,
+                    Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+                    &agent_cfg.id,
+                    &cwd_str,
+                )
+                .await?;
+            if let Some(err) = new_resp.get("error") {
+                let _ = session.child.kill().await;
+                return Err(format!("ACP session/new error: {err}"));
+            }
+            let sid = new_resp
+                .pointer("/result/sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "ACP session/new response missing sessionId".to_string())?
+                .to_string();
+            session.current_model = new_resp
+                .pointer("/result/models/currentModelId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_default();
+            session.current_permission_mode = new_resp
+                .pointer("/result/modes/currentModeId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| "default".to_string());
+            (sid, new_resp)
+        };
+        let _ = session_resp;
         session.session_id = session_id.clone();
 
         // 3. Best-effort `session/set_mode`
         // Note: `agy acp` enables bypass/Turbo via `--dangerously-skip-permissions` at spawn time
         // and rejects `session/set_mode` with `"bypass"`.
-        if effective_mode != "default" && !(agent_cfg.id == "agy" && is_bypass) {
+        if session.current_permission_mode != effective_mode
+            && !(agent_cfg.id == "agy" && is_bypass)
+        {
             let mid = session.next_id();
             let _ = session
                 .send_json(&json!({
@@ -1332,9 +1489,10 @@ impl AcpSessionManager {
                 )
                 .await;
         }
+        session.current_permission_mode = effective_mode.clone();
 
         // 4. Best-effort `session/set_model`
-        if !effective_model.is_empty() {
+        if !effective_model.is_empty() && session.current_model != effective_model {
             let model_rpc = session.next_id();
             let _ = session
                 .send_json(&json!({
@@ -1356,6 +1514,9 @@ impl AcpSessionManager {
                     &cwd_str,
                 )
                 .await;
+        }
+        if !effective_model.is_empty() {
+            session.current_model = effective_model.to_string();
         }
 
         Ok(session)

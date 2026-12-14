@@ -1989,3 +1989,191 @@ async fn test_swarm_quota_exhaustion_and_in_place_model_switch() {
     state.swarms.shutdown_all();
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_acp_session_persists_and_resumes_across_manager_restart() {
+    let (_addr, state, server_handle) = spawn_test_server("").await;
+    std::env::set_var("MOCK_ACP_FAST", "1");
+
+    let cwd = std::env::temp_dir();
+    let cwd_str = cwd.to_string_lossy().to_string();
+    let settings = AppSettings {
+        execution_mode: "Off".into(),
+        antigravity_working_dir: cwd_str.clone(),
+        ..Default::default()
+    };
+
+    let chat_id = "chat-acp-persist-test".to_string();
+
+    // Turn 1 on the initial AcpSessionManager
+    let (tx1, mut rx1) = mpsc::channel::<AcpStreamEvent>(64);
+    let (_cancel_tx1, cancel_rx1) = oneshot::channel::<()>();
+    let req1 = AcpTurnRequest {
+        chat_id: chat_id.clone(),
+        agent_id: "mock".into(),
+        model: Some("mock-default".into()),
+        project: None,
+        workspace_override: None,
+        branch: None,
+        history: vec![mock_user_message("m1", &chat_id, "FIRST_UNIQUE_TOKEN_111")],
+        context_block: String::new(),
+        settings: settings.clone(),
+        attachments_dir: state.db.attachments_dir.clone(),
+    };
+    state
+        .acp_manager
+        .stream_turn(req1, tx1, cancel_rx1)
+        .await
+        .expect("turn 1 should succeed");
+    let mut out1 = String::new();
+    while let Some(ev) = rx1.recv().await {
+        if let AcpStreamEvent::Delta(t) = ev {
+            out1.push_str(&t);
+        }
+    }
+    assert!(out1.contains("FIRST_UNIQUE_TOKEN_111"));
+
+    let sid1 = state
+        .acp_manager
+        .get_live_session_id(&chat_id, "mock", &cwd_str)
+        .await
+        .expect("turn 1 live session should exist");
+
+    let persisted = state
+        .db
+        .get_acp_session(&chat_id, "mock", &cwd_str)
+        .unwrap()
+        .expect("session should be persisted to SQLite after turn 1");
+    assert_eq!(persisted.session_id, sid1);
+    assert!(persisted.sent_message_ids.contains(&"m1".to_string()));
+    assert_eq!(persisted.last_context_size, Some(200_000));
+
+    // Simulate a backend restart / refresh: brand-new AcpSessionManager sharing the same DB
+    let restarted_mgr = crate::acp_manager::AcpSessionManager::new(
+        state.db.clone(),
+        state.agents.clone(),
+        crate::acp_manager::SessionTokenStore::new(),
+        crate::ws::EventHub::new(),
+        state.port,
+    );
+
+    // Turn 2 on restarted manager should resume sid1 and send ONLY m2 (not re-send m1)
+    let (tx2, mut rx2) = mpsc::channel::<AcpStreamEvent>(64);
+    let (_cancel_tx2, cancel_rx2) = oneshot::channel::<()>();
+    let req2 = AcpTurnRequest {
+        chat_id: chat_id.clone(),
+        agent_id: "mock".into(),
+        model: Some("mock-default".into()),
+        project: None,
+        workspace_override: None,
+        branch: None,
+        history: vec![
+            mock_user_message("m1", &chat_id, "FIRST_UNIQUE_TOKEN_111"),
+            mock_user_message("m2", &chat_id, "promptcheck SECOND_UNIQUE_TOKEN_222"),
+        ],
+        context_block: String::new(),
+        settings: settings.clone(),
+        attachments_dir: state.db.attachments_dir.clone(),
+    };
+    restarted_mgr
+        .stream_turn(req2, tx2, cancel_rx2)
+        .await
+        .expect("turn 2 on restarted manager should succeed");
+    let mut out2 = String::new();
+    while let Some(ev) = rx2.recv().await {
+        if let AcpStreamEvent::Delta(t) = ev {
+            out2.push_str(&t);
+        }
+    }
+    let sid2 = restarted_mgr
+        .get_live_session_id(&chat_id, "mock", &cwd_str)
+        .await
+        .expect("restarted manager should have live resumed session");
+    assert_eq!(
+        sid1, sid2,
+        "restarted manager should resume the persisted ACP sessionId"
+    );
+    assert!(
+        out2.contains("SECOND_UNIQUE_TOKEN_222"),
+        "turn 2 should include new message"
+    );
+    assert!(
+        !out2.contains("FIRST_UNIQUE_TOKEN_111"),
+        "resumed session should NOT re-send already-sent message m1 (keeps prompt cache), got: {out2}"
+    );
+
+    // Expired persisted session should gracefully fall back to session/new with full history
+    let expired = crate::db::PersistedAcpSession {
+        chat_id: chat_id.clone(),
+        agent_id: "mock".into(),
+        cwd: cwd_str.clone(),
+        session_id: "expired-sess-999".into(),
+        sent_message_ids: vec!["m1".into(), "m2".into()],
+        model: "mock-default".into(),
+        last_context_size: Some(200_000),
+    };
+    state.db.upsert_acp_session(&expired).unwrap();
+
+    let restarted_mgr2 = crate::acp_manager::AcpSessionManager::new(
+        state.db.clone(),
+        state.agents.clone(),
+        crate::acp_manager::SessionTokenStore::new(),
+        crate::ws::EventHub::new(),
+        state.port,
+    );
+    let (tx3, mut rx3) = mpsc::channel::<AcpStreamEvent>(64);
+    let (_cancel_tx3, cancel_rx3) = oneshot::channel::<()>();
+    let req3 = AcpTurnRequest {
+        chat_id: chat_id.clone(),
+        agent_id: "mock".into(),
+        model: Some("mock-default".into()),
+        project: None,
+        workspace_override: None,
+        branch: None,
+        history: vec![
+            mock_user_message("m1", &chat_id, "FIRST_UNIQUE_TOKEN_111"),
+            mock_user_message("m3", &chat_id, "promptcheck THIRD_UNIQUE_TOKEN_333"),
+        ],
+        context_block: String::new(),
+        settings: settings.clone(),
+        attachments_dir: state.db.attachments_dir.clone(),
+    };
+    restarted_mgr2
+        .stream_turn(req3, tx3, cancel_rx3)
+        .await
+        .expect("turn 3 should fall back to session/new");
+    let mut out3 = String::new();
+    while let Some(ev) = rx3.recv().await {
+        if let AcpStreamEvent::Delta(t) = ev {
+            out3.push_str(&t);
+        }
+    }
+    let sid3 = restarted_mgr2
+        .get_live_session_id(&chat_id, "mock", &cwd_str)
+        .await
+        .expect("fallback session should be live");
+    assert_ne!(
+        sid3, "expired-sess-999",
+        "expired session must fall back to a fresh session/new"
+    );
+    assert!(
+        out3.contains("FIRST_UNIQUE_TOKEN_111") && out3.contains("THIRD_UNIQUE_TOKEN_333"),
+        "fallback fresh session should receive full history"
+    );
+
+    // Evicting chat sessions must also clear persisted SQLite rows
+    let evicted = restarted_mgr2.evict_chat_sessions(&chat_id).await;
+    assert_eq!(evicted, 1);
+    assert!(
+        state
+            .db
+            .get_acp_session(&chat_id, "mock", &cwd_str)
+            .unwrap()
+            .is_none(),
+        "evict_chat_sessions must remove persisted ACP session from SQLite"
+    );
+
+    let _ = state.acp_manager.evict_chat_sessions(&chat_id).await;
+    let _ = restarted_mgr.evict_chat_sessions(&chat_id).await;
+    server_handle.abort();
+}
