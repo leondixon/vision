@@ -27,14 +27,6 @@
     collectChatIdsNeedingInput(store.pendingPermissions, store.pendingApprovals)
   );
 
-  const projectColorById = $derived.by(() => {
-    const map = new Map<string, string>();
-    for (const p of store.projects) {
-      map.set(p.id, p.color);
-    }
-    return map;
-  });
-
   const activeChats = $derived(store.chats.filter((c) => !c.archived));
   const pinnedChats = $derived(activeChats.filter((c) => c.pinned));
   const recentChats = $derived(activeChats.filter((c) => !c.pinned));
@@ -89,7 +81,6 @@
 {#snippet chatRow(chat: Chat, archived: boolean)}
   {@const active = store.activeChatId === chat.id}
   {@const status = getChatStatus(chat.id)}
-  {@const projColor = chat.project_id ? projectColorById.get(chat.project_id) : undefined}
   <li
     class="sb-item"
     class:active
@@ -121,11 +112,8 @@
         aria-busy={status === 'running' ? 'true' : undefined}
         onclick={() => void store.selectChat(chat.id)}
       >
-        {#if projColor}
-          <span class="sb-proj-dot" style:background={projColor} aria-hidden="true"></span>
-        {/if}
-        <span class="sb-chat-title">{chat.title}</span>
         <ChatStatusIcon {status} seed={chat.id} size={15} class="sb-status-icon" />
+        <span class="sb-chat-title">{chat.title}</span>
       </button>
       <div class="sb-row-actions">
         {#if archived}
@@ -457,14 +445,6 @@
     font-size: 13px;
     text-align: left;
     cursor: pointer;
-  }
-
-  .sb-proj-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    opacity: 0.85;
   }
 
   .sb-chat-title {
