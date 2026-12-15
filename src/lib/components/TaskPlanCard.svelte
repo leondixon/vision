@@ -346,7 +346,7 @@
     height: 13px;
     border-radius: 50%;
     border: 1.5px solid var(--border-medium);
-    border-top-color: var(--accent-color);
+    border-top-color: var(--spark, var(--accent-color));
     animation: plan-spin var(--dur-spin, 1s) linear infinite;
   }
 
