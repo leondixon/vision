@@ -32,6 +32,67 @@ pub fn is_markdown_extension(path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
 }
 
+/// Returns true for internal agent/skill instruction markdown files (e.g. `SKILL.md`, `AGENTS.md`,
+/// `AGENT.md`, `CLAUDE.md`, or files under `.agents/`, `.claude/`, `.gemini/`, etc.) that should
+/// not be auto-listed as chat docs when merely read or referenced.
+pub fn is_internal_agent_markdown_path(path: &Path) -> bool {
+    let segments: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let Some(base) = segments.last() else {
+        return false;
+    };
+
+    if matches!(
+        base.as_str(),
+        "skill.md"
+            | "skills.md"
+            | "agent.md"
+            | "agents.md"
+            | "claude.md"
+            | "claude.local.md"
+            | "gemini.md"
+            | "cursor.md"
+            | "copilot.md"
+            | "copilot-instructions.md"
+            | "instructions.md"
+    ) {
+        return true;
+    }
+
+    for i in 0..segments.len().saturating_sub(1) {
+        let seg = segments[i].as_str();
+        if matches!(
+            seg,
+            ".agents"
+                | ".claude"
+                | ".codex"
+                | ".cursor"
+                | ".gemini"
+                | ".opencode"
+                | ".windsurf"
+                | ".clankers"
+        ) {
+            return true;
+        }
+        if seg == ".github"
+            && i + 1 < segments.len().saturating_sub(1)
+            && matches!(
+                segments[i + 1].as_str(),
+                "instructions" | "skills" | "agents" | "prompts"
+            )
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 pub fn is_allowed_external_extension(path: &str) -> bool {
     is_markdown_extension(path) || path.trim().to_ascii_lowercase().ends_with(".txt")
 }
@@ -1021,6 +1082,9 @@ pub async fn list_chat_markdown_files(
                 } else {
                     canonical_workspace.join(&p)
                 };
+                if src == "referenced" && is_internal_agent_markdown_path(&target) {
+                    continue;
+                }
                 let require_exists = src == "referenced";
                 upsert_discovered(
                     &mut entries,
@@ -1041,6 +1105,9 @@ pub async fn list_chat_markdown_files(
             } else {
                 canonical_workspace.join(&p)
             };
+            if is_internal_agent_markdown_path(&target) {
+                continue;
+            }
             // Only add as "referenced" if it exists on disk (or already exists in entries from tool calls/git)
             upsert_discovered(
                 &mut entries,
@@ -2327,5 +2394,90 @@ fake/in-code-block.md
 
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn test_internal_agent_markdown_files_skipped_when_only_read_or_referenced() {
+        let tmp = make_temp_dir("internal-agent-md");
+        let workspace = tmp.join("ws");
+        std::fs::create_dir_all(workspace.join(".agents/skills/spec")).unwrap();
+        std::fs::create_dir_all(workspace.join("docs")).unwrap();
+        std::fs::write(workspace.join("AGENTS.md"), "# Agent Rules\n").unwrap();
+        std::fs::write(workspace.join("AGENT.md"), "# Agent\n").unwrap();
+        std::fs::write(workspace.join(".agents/skills/spec/SKILL.md"), "# Spec Skill\n").unwrap();
+        std::fs::write(workspace.join("CLAUDE.md"), "# Claude\n").unwrap();
+        std::fs::write(workspace.join("docs/real.md"), "# Real Doc\n").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let chat = db
+            .create_chat(CreateChatReq {
+                title: Some("Internal MD test".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let read_calls = vec![
+            ToolCallRecord {
+                id: "tc1".into(),
+                title: "Read AGENTS.md".into(),
+                kind: "read".into(),
+                status: "completed".into(),
+                input: Some(json!({ "file_path": "AGENTS.md" })),
+                output: None,
+                diff: None,
+            },
+            ToolCallRecord {
+                id: "tc2".into(),
+                title: "Read SKILL.md".into(),
+                kind: "read".into(),
+                status: "completed".into(),
+                input: Some(json!({ "file_path": ".agents/skills/spec/SKILL.md" })),
+                output: None,
+                diff: None,
+            },
+            ToolCallRecord {
+                id: "tc3".into(),
+                title: "Read docs/real.md".into(),
+                kind: "read".into(),
+                status: "completed".into(),
+                input: Some(json!({ "file_path": "docs/real.md" })),
+                output: None,
+                diff: None,
+            },
+            ToolCallRecord {
+                id: "tc4".into(),
+                title: "Edit CLAUDE.md".into(),
+                kind: "edit".into(),
+                status: "completed".into(),
+                input: Some(json!({ "file_path": "CLAUDE.md" })),
+                output: None,
+                diff: None,
+            },
+        ];
+
+        db.create_message_full(
+            &chat.id,
+            "assistant",
+            "Followed AGENTS.md, AGENT.md, and .agents/skills/spec/SKILL.md. See docs/real.md.",
+            Some("claude"),
+            vec![],
+            vec![],
+            read_calls,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+
+        let resp = list_chat_markdown_files(&db, &chat.id, &workspace)
+            .await
+            .unwrap();
+        let paths: Vec<&str> = resp.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"docs/real.md"));
+        assert!(paths.contains(&"CLAUDE.md"));
+        assert!(!paths.contains(&"AGENTS.md"));
+        assert!(!paths.contains(&"AGENT.md"));
+        assert!(!paths.contains(&".agents/skills/spec/SKILL.md"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

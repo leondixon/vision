@@ -202,8 +202,60 @@ export function extractDocCommentIds(items: AttachedContextItem[]): string[] {
 }
 
 const TOOL_PATH_KEYS = ['file_path', 'path', 'filePath', 'abs_path', 'target_file', 'notebook_path'];
-const MARKDOWN_TOOL_KINDS = new Set(['edit', 'write', 'create', 'read', 'multiedit', 'move']);
+const MUTATING_MARKDOWN_TOOL_KINDS = new Set(['edit', 'write', 'create', 'multiedit', 'move']);
+const MARKDOWN_TOOL_KINDS = new Set([...MUTATING_MARKDOWN_TOOL_KINDS, 'read']);
 const TOKEN_SPLIT_RE = /[\s()[\]<>"'`,;|]+/;
+
+const INTERNAL_AGENT_DOC_BASENAMES = new Set([
+  'skill.md',
+  'skills.md',
+  'agent.md',
+  'agents.md',
+  'claude.md',
+  'claude.local.md',
+  'gemini.md',
+  'cursor.md',
+  'copilot.md',
+  'copilot-instructions.md',
+  'instructions.md'
+]);
+
+const INTERNAL_AGENT_CONFIG_DIRS = new Set([
+  '.agents',
+  '.claude',
+  '.codex',
+  '.cursor',
+  '.gemini',
+  '.opencode',
+  '.windsurf',
+  '.clankers'
+]);
+
+const GITHUB_AGENT_SUBDIRS = new Set(['instructions', 'skills', 'agents', 'prompts']);
+
+/**
+ * Returns true for internal agent/skill instruction markdown files (e.g. `SKILL.md`, `AGENTS.md`,
+ * `AGENT.md`, `CLAUDE.md`, or files under `.agents/`, `.claude/`, `.gemini/`, etc.) that should
+ * not be auto-attached as clickable doc chips when merely read or referenced.
+ */
+export function isInternalAgentMarkdownPath(path: string): boolean {
+  const normalized = path.trim().replace(/\\/g, '/').toLowerCase();
+  if (!normalized) return false;
+  const segments = normalized.split('/').filter(Boolean);
+  if (segments.length === 0) return false;
+
+  const base = segments[segments.length - 1];
+  if (INTERNAL_AGENT_DOC_BASENAMES.has(base)) return true;
+
+  for (let i = 0; i < segments.length - 1; i++) {
+    const seg = segments[i];
+    if (INTERNAL_AGENT_CONFIG_DIRS.has(seg)) return true;
+    if (seg === '.github' && i + 1 < segments.length - 1 && GITHUB_AGENT_SUBDIRS.has(segments[i + 1])) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function cleanToken(token: string): string {
   return token.replace(/^[*~_]+/, '').replace(/[*~_.:!?]+$/, '');
@@ -217,10 +269,12 @@ function markdownPathFromToken(rawToken: string): string | null {
   return parsed.filePath;
 }
 
-function collectMarkdownPaths(text: string, into: Set<string>): void {
+function collectMarkdownPaths(text: string, into: Set<string>, skipInternal: boolean): void {
   for (const token of text.split(TOKEN_SPLIT_RE)) {
     const path = markdownPathFromToken(token);
-    if (path) into.add(path);
+    if (!path) continue;
+    if (skipInternal && isInternalAgentMarkdownPath(path)) continue;
+    into.add(path);
   }
 }
 
@@ -229,18 +283,25 @@ export function extractMessageMarkdownPaths(message: ChatMessage): string[] {
   const found = new Set<string>();
 
   for (const call of message.tool_calls ?? []) {
-    if (!MARKDOWN_TOOL_KINDS.has((call.kind || '').toLowerCase().trim())) continue;
+    const kind = (call.kind || '').toLowerCase().trim();
+    if (!MARKDOWN_TOOL_KINDS.has(kind)) continue;
+    const skipInternal = !MUTATING_MARKDOWN_TOOL_KINDS.has(kind);
     if (call.input && typeof call.input === 'object') {
       const input = call.input as Record<string, unknown>;
       for (const key of TOOL_PATH_KEYS) {
         const value = input[key];
-        if (typeof value === 'string' && isMarkdownFilePath(value)) found.add(value.trim());
+        if (typeof value === 'string' && isMarkdownFilePath(value)) {
+          const trimmed = value.trim();
+          if (!skipInternal || !isInternalAgentMarkdownPath(trimmed)) {
+            found.add(trimmed);
+          }
+        }
       }
     }
-    if (call.title) collectMarkdownPaths(call.title, found);
+    if (call.title) collectMarkdownPaths(call.title, found, skipInternal);
   }
 
-  if (message.content) collectMarkdownPaths(message.content, found);
+  if (message.content) collectMarkdownPaths(message.content, found, true);
 
   return [...found];
 }

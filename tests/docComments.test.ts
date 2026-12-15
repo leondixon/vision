@@ -5,6 +5,7 @@ import {
   extractDocCommentIds,
   extractMessageMarkdownPaths,
   groupCommentsByBlock,
+  isInternalAgentMarkdownPath,
   isMarkdownPath,
   matchCommentToBlock,
   splitMarkdownIntoBlocks,
@@ -285,6 +286,46 @@ describe('extractMessageMarkdownPaths', () => {
       ]
     });
     expect(extractMessageMarkdownPaths(msg)).toEqual(['docs/spec.md']);
+  });
+
+  test('given internal skill or agent markdown files read or referenced, when extracted, then omitted', () => {
+    const msg = message({
+      content:
+        'Followed AGENTS.md, AGENT.md, CLAUDE.md, and /Users/leon/.agents/skills/spec/SKILL.md. See docs/spec.md.',
+      tool_calls: [
+        { id: '1', title: 'Read', kind: 'read', status: 'completed', input: { file_path: '/ws/AGENTS.md' } },
+        { id: '2', title: 'Read', kind: 'read', status: 'completed', input: { file_path: '/Users/leon/.agents/skills/spec/SKILL.md' } },
+        { id: '3', title: 'Read /ws/.claude/commands/review.md', kind: 'read', status: 'completed' },
+        { id: '4', title: 'Read', kind: 'read', status: 'completed', input: { path: '.github/instructions/style.md' } },
+        { id: '5', title: 'Read', kind: 'read', status: 'completed', input: { path: 'docs/architecture.md' } }
+      ]
+    });
+    expect(extractMessageMarkdownPaths(msg)).toEqual(['docs/architecture.md', 'docs/spec.md']);
+  });
+
+  test('given internal skill or agent markdown files edited or created, when extracted, then kept', () => {
+    const msg = message({
+      tool_calls: [
+        { id: '1', title: 'Edit', kind: 'edit', status: 'completed', input: { file_path: 'AGENTS.md' } },
+        { id: '2', title: 'Write', kind: 'write', status: 'completed', input: { file_path: '.agents/skills/foo/SKILL.md' } }
+      ]
+    });
+    expect(extractMessageMarkdownPaths(msg)).toEqual(['AGENTS.md', '.agents/skills/foo/SKILL.md']);
+  });
+});
+
+describe('isInternalAgentMarkdownPath', () => {
+  test('matches agent instruction files and config directories but not regular docs', () => {
+    expect(isInternalAgentMarkdownPath('AGENTS.md')).toBe(true);
+    expect(isInternalAgentMarkdownPath('/repo/AGENT.md')).toBe(true);
+    expect(isInternalAgentMarkdownPath('/repo/CLAUDE.md')).toBe(true);
+    expect(isInternalAgentMarkdownPath('/home/.agents/skills/tdd/SKILL.md')).toBe(true);
+    expect(isInternalAgentMarkdownPath('/home/.agents/skills/tdd/notes.md')).toBe(true);
+    expect(isInternalAgentMarkdownPath('/home/.gemini/antigravity-cli/builtin/skills/x/SKILL.md')).toBe(true);
+    expect(isInternalAgentMarkdownPath('.github/instructions/testing.md')).toBe(true);
+    expect(isInternalAgentMarkdownPath('docs/spec.md')).toBe(false);
+    expect(isInternalAgentMarkdownPath('README.md')).toBe(false);
+    expect(isInternalAgentMarkdownPath('.github/PULL_REQUEST_TEMPLATE.md')).toBe(false);
   });
 });
 
