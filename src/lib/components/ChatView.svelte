@@ -205,7 +205,8 @@
   async function proceedWithPlan(messageId: string, comments: PlanStepComment[]) {
     if (!targetChatId) return;
     proceededPlanIds = { ...proceededPlanIds, [messageId]: true };
-    const sent = store.sendMessageToChat(targetChatId, formatProceedMessage(comments));
+    // Explicit empties so approving a plan never sweeps unrelated composer context into the message.
+    const sent = store.sendMessageToChat(targetChatId, formatProceedMessage(comments), [], []);
     followOwnSend();
     if (!(await sent)) {
       const { [messageId]: _restored, ...rest } = proceededPlanIds;
@@ -394,6 +395,7 @@
       };
       stick?.update(stickParams(null));
       leftBottomAtCount = null;
+      heldPlan = [];
       activeSelection = null;
       showEarlierClanks = false;
       introChatId = null;
@@ -985,10 +987,12 @@
 
             {#if showLivePlan}
               <!-- Holds ~1s on the final ticks after chat:done, then collapses so a pinned transcript glides. -->
+              <!-- When the turn ends on a proposal, the interactive card replaces this one at once instead of stacking. -->
+              {@const holdExit = canAnimateIn(targetChatId) && !proposedPlan}
               <div
                 out:slide|global={{
-                  duration: canAnimateIn(targetChatId) ? ms(280) : 0,
-                  delay: canAnimateIn(targetChatId) ? ms(1000) : 0,
+                  duration: holdExit ? ms(280) : 0,
+                  delay: holdExit ? ms(1000) : 0,
                   easing: cubicOut
                 }}
               >
