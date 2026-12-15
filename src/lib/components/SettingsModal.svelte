@@ -304,8 +304,8 @@
 
   function handleNavKeydown(e: KeyboardEvent, idx: number) {
     let nextIdx = idx;
-    if (e.key === 'ArrowDown') nextIdx = (idx + 1) % SECTIONS.length;
-    else if (e.key === 'ArrowUp') nextIdx = (idx - 1 + SECTIONS.length) % SECTIONS.length;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowRight') nextIdx = (idx + 1) % SECTIONS.length;
+    else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') nextIdx = (idx - 1 + SECTIONS.length) % SECTIONS.length;
     else if (e.key === 'Home') nextIdx = 0;
     else if (e.key === 'End') nextIdx = SECTIONS.length - 1;
     else return;
@@ -589,6 +589,7 @@
 
   async function stopRecording() {
     recordingShortcut = false;
+    recordHint = null;
     await tick();
     document.getElementById('quick-entry-change')?.focus();
   }
@@ -606,6 +607,8 @@
   function handleRecorderKeydown(e: KeyboardEvent) {
     if (e.key === 'Tab' || e.key === 'Escape') return;
     e.preventDefault();
+    // App's window keydown ignores defaultPrevented, so a recorded combo would also fire its command.
+    e.stopPropagation();
     if (['Meta', 'Control', 'Shift', 'Alt', 'OS'].includes(e.key)) return;
     const key = acceleratorKey(e);
     const mods: string[] = [];
@@ -622,6 +625,7 @@
       return;
     }
     recordingShortcut = false;
+    recordHint = null;
     void updateQuickEntry({ shortcut: [...mods, key].join('+') }).then(async () => {
       await tick();
       document.getElementById('quick-entry-change')?.focus();
@@ -1448,7 +1452,10 @@
                 aria-labelledby="quick-entry-shortcut-label"
                 aria-describedby="quick-entry-note"
                 onkeydown={handleRecorderKeydown}
-                onblur={() => (recordingShortcut = false)}
+                onblur={() => {
+                  recordingShortcut = false;
+                  recordHint = null;
+                }}
               >
                 Press new shortcut… <span class="qe-esc">Esc to cancel</span>
               </button>
