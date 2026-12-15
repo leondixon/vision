@@ -12,9 +12,13 @@
     ArrowDown,
     ChevronRight,
     Loader2,
-    Sparkles
+    Sparkles,
+    CircleAlert,
+    ArrowLeftRight,
+    X
   } from 'lucide-svelte';
   import { tick, untrack } from 'svelte';
+  import { cubicOut } from 'svelte/easing';
   import { fade, fly, slide } from 'svelte/transition';
   import ApprovalCard from './ApprovalCard.svelte';
   import ChatComposer from './ChatComposer.svelte';
@@ -27,8 +31,10 @@
   import ResizeHandle from './ResizeHandle.svelte';
   import SelectionToolbar from './SelectionToolbar.svelte';
   import StreamingStatusRow from './StreamingStatusRow.svelte';
-  import TaskPlanCard from './TaskPlanCard.svelte';
+  import TaskPlanCard, { type PlanStepComment } from './TaskPlanCard.svelte';
   import { resolveAttachmentUrl } from '../api';
+  import { deriveLiveStatusLabel } from '../chatStreams';
+  import { ms } from '../motion';
   import { stripAcpActivityMarkers } from '../markdown';
   import {
     DRAWER_DEFAULT_WIDTH,
@@ -53,7 +59,17 @@
     type StickToBottomParams,
     type StickToBottomState
   } from '../stickToBottom';
-  import type { BrowserScreenshot, ChatMessage } from '../types';
+  import type { BrowserScreenshot, ChatMessage, PlanEntry } from '../types';
+
+  let {
+    chatId,
+    isSplitPane = false,
+    onCloseSplit
+  }: {
+    chatId?: string;
+    isSplitPane?: boolean;
+    onCloseSplit?: () => void;
+  } = $props();
 
   let workspaceEl = $state<HTMLElement | null>(null);
   let emblemFailed = $state(false);
@@ -65,7 +81,7 @@
   let dragOver = $state(false);
   let stick: StickToBottomController | null = null;
   let showJumpPill = $state(false);
-  /** `store.messages.length` when the reader scrolled away from the bottom; drives the "↓ N new" pill. */
+  /** `messages.length` when the reader scrolled away from the bottom; drives the "↓ N new" pill. */
   let leftBottomAtCount = $state<number | null>(null);
   let flashMessageId = $state<string | null>(null);
   let completionAnnouncement = $state('');
@@ -82,42 +98,60 @@
   }
   let activeSelection = $state<ActiveSelection | null>(null);
 
-  const chat = $derived(store.activeChat);
+  // #18: every read goes through targetChatId so a split pane is a full, independent instance.
+  const targetChatId = $derived<string | null>(chatId ?? store.activeChatId);
+  /** Selection quoting and side chats act on the active chat's composer, so only its pane offers them. */
+  const isPrimaryPane = $derived(Boolean(targetChatId) && targetChatId === store.activeChatId);
+  const chat = $derived(store.getChat(targetChatId));
   const activeProject = $derived(store.activeProject);
-  const isStreaming = $derived(store.isActiveChatStreaming);
-  const hasPendingInput = $derived(
-    store.activeChatPermissions.length > 0 || store.activeChatApprovals.length > 0
+  const chatProject = $derived(
+    chat?.project_id ? (store.projects.find((p) => p.id === chat.project_id) ?? null) : null
   );
+  const messages = $derived(store.getChatMessages(targetChatId));
+  const stream = $derived(store.getChatStream(targetChatId));
+  const isStreaming = $derived(Boolean(stream));
+  const chatPermissions = $derived(store.getChatPermissions(targetChatId));
+  const chatApprovals = $derived(
+    store.getChatApprovals(targetChatId).filter((a) => a.status === 'pending')
+  );
+  const chatScreenshots = $derived(
+    isPrimaryPane
+      ? store.activeChatScreenshots
+      : store.screenshots.filter((s) => s.chat_id === targetChatId)
+  );
+  // A null target is the new-chat draft, whose creation failures must surface in the empty state.
+  const sendFailure = $derived(store.getSendFailure(targetChatId));
+  const hasPendingInput = $derived(chatPermissions.length > 0 || chatApprovals.length > 0);
   const sessionStatus = $derived(deriveChatSessionStatus({ isStreaming, hasPendingInput }));
 
   // Same shape as the persisted reply so MessageItem renders identical structure before and after chat:done.
   const streamingShell = $derived.by((): ChatMessage | null => {
-    if (!isStreaming || !chat) return null;
+    if (!stream || !chat) return null;
     return {
       id: `streaming-${chat.id}`,
       chat_id: chat.id,
       role: 'assistant',
-      content: store.streamingContent,
+      content: stream.content,
       model: null,
       attachments: [],
-      thoughts: store.streamingThoughts,
-      tool_calls: store.streamingToolCalls,
-      plan: store.streamingPlan,
+      thoughts: stream.thoughts,
+      tool_calls: stream.toolCalls,
+      plan: stream.plan,
       context_items: [],
       created_at: ''
     };
   });
 
   const lastAssistantId = $derived.by(() => {
-    for (let i = store.messages.length - 1; i >= 0; i--) {
-      if (store.messages[i].role === 'assistant') return store.messages[i].id;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'assistant') return messages[i].id;
     }
     return null;
   });
 
   const lastUserId = $derived.by(() => {
-    for (let i = store.messages.length - 1; i >= 0; i--) {
-      if (store.messages[i].role === 'user') return store.messages[i].id;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') return messages[i].id;
     }
     return null;
   });
@@ -126,7 +160,7 @@
   const turnStartById = $derived.by(() => {
     const map = new Map<string, string>();
     let turnStart: string | null = null;
-    for (const m of store.messages) {
+    for (const m of messages) {
       if (m.role === 'user') turnStart = m.created_at;
       else if (turnStart) map.set(m.id, turnStart);
     }
@@ -134,11 +168,77 @@
   });
 
   // After a turn ends its plan lives in the final message's activity panel; only show the live plan here.
-  const activePlan = $derived(isStreaming ? store.streamingPlan : []);
+  const showLivePlan = $derived((stream?.plan.length ?? 0) > 0);
+  // Held past chat:done so the card keeps its final ticks on screen while its delayed exit plays.
+  let heldPlan = $state<PlanEntry[]>([]);
+  $effect(() => {
+    const plan = stream?.plan;
+    if (plan && plan.length > 0) heldPlan = plan;
+  });
+  const livePlanEntries = $derived(stream?.plan.length ? stream.plan : heldPlan);
+
+  // #12: a turn that ended with open plan steps is a proposal the user can comment on and approve.
+  let proceededPlanIds = $state<Record<string, boolean>>({});
+  const proposedPlan = $derived.by(() => {
+    if (isStreaming || hasPendingInput || sendFailure) return null;
+    const lastMsg = messages.at(-1);
+    if (!lastMsg || lastMsg.role !== 'assistant' || lastMsg.pending) return null;
+    const plan = lastMsg.plan ?? [];
+    if (plan.length === 0 || proceededPlanIds[lastMsg.id]) return null;
+    if (!plan.some((e) => isOpenPlanStatus(e.status))) return null;
+    return { messageId: lastMsg.id, entries: plan };
+  });
+
+  function isOpenPlanStatus(raw: string): boolean {
+    const s = (raw || '').toLowerCase();
+    return s === '' || s === 'pending' || s === 'in_progress' || s === 'in-progress' || s === 'proposed';
+  }
+
+  function formatProceedMessage(comments: PlanStepComment[]): string {
+    if (comments.length === 0) return 'Proceed with the plan.';
+    const lines = comments.map(
+      (c) => `- **${c.step}**: ${c.comment.replace(/\n+/g, '\n  ')}`
+    );
+    return `Proceed with the plan, taking these step comments into account:\n\n${lines.join('\n')}`;
+  }
+
+  async function proceedWithPlan(messageId: string, comments: PlanStepComment[]) {
+    if (!targetChatId) return;
+    proceededPlanIds = { ...proceededPlanIds, [messageId]: true };
+    const sent = store.sendMessageToChat(targetChatId, formatProceedMessage(comments));
+    followOwnSend();
+    if (!(await sent)) {
+      const { [messageId]: _restored, ...rest } = proceededPlanIds;
+      proceededPlanIds = rest;
+    }
+  }
+
+  // #1: inline failure row; scrolled into view when a new failure lands.
+  let failureEl = $state<HTMLDivElement | null>(null);
+  let retrying = $state(false);
+  $effect(() => {
+    const id = sendFailure?.id;
+    if (!id) return;
+    void tick().then(() =>
+      failureEl?.scrollIntoView({ block: 'nearest', behavior: scrollBehavior(true) })
+    );
+  });
+
+  async function retrySendFailure() {
+    if (retrying) return;
+    retrying = true;
+    try {
+      const sent = store.retrySendFailure(targetChatId);
+      followOwnSend();
+      await sent;
+    } finally {
+      retrying = false;
+    }
+  }
 
   const lastQuestionOptions = $derived.by(() => {
     if (isStreaming || hasPendingInput) return null;
-    const lastMsg = store.messages[store.messages.length - 1];
+    const lastMsg = messages[messages.length - 1];
     if (!lastMsg || lastMsg.role !== 'assistant' || !lastMsg.content) return null;
     const { questions, remainingMarkdown } = extractQuestionOptionsWithRemainder(
       stripAcpActivityMarkers(lastMsg.content)
@@ -170,15 +270,21 @@
 
   async function submitQuestionOptions(messageId: string, replyText: string) {
     dismissQuestionOptions(messageId);
-    const sent = store.sendMessage(replyText);
+    if (!targetChatId) return;
+    const sent = store.sendMessageToChat(targetChatId, replyText);
     followOwnSend();
     await sent;
   }
 
+  // Only the primary pane hosts the tray, and the split chat's approvals already render inline beside it.
   const trayApprovals = $derived(
-    chat ? store.otherPendingApprovals : store.pendingApprovals.filter((a) => a.status === 'pending')
+    isSplitPane
+      ? []
+      : chat
+        ? store.otherPendingApprovals.filter((a) => a.chat_id !== store.splitChatId)
+        : store.pendingApprovals.filter((a) => a.status === 'pending')
   );
-  const chatClanks = $derived(sortChatClanksForFeed(swarmStore.swarmsForChat(store.activeChatId)));
+  const chatClanks = $derived(sortChatClanksForFeed(swarmStore.swarmsForChat(targetChatId)));
 
   function isClankOpen(swarmId: string): boolean {
     return (
@@ -215,19 +321,19 @@
   }
 
   const reduceMotion = prefersReducedMotion();
-  const motionMs = (ms: number) => (reduceMotion ? 0 : ms);
+  const motionMs = (n: number) => (reduceMotion ? 0 : n);
 
   /** Chat id whose cards/rows may animate; set shortly after a switch so history never animates in. */
   let introChatId: string | null = null;
   let introTimer: ReturnType<typeof setTimeout> | null = null;
   function canAnimateIn(chatId: string | null | undefined): boolean {
-    return !reduceMotion && Boolean(chatId) && chatId === introChatId && chatId === store.activeChatId;
+    return !reduceMotion && Boolean(chatId) && chatId === introChatId && chatId === targetChatId;
   }
   function cardIn(chatId: string | null | undefined) {
     return { y: 4, duration: canAnimateIn(chatId) ? 160 : 0 };
   }
   function cardOut(chatId: string | null | undefined) {
-    return { duration: !reduceMotion && chatId === store.activeChatId ? 110 : 0 };
+    return { duration: !reduceMotion && chatId === targetChatId ? 110 : 0 };
   }
 
   // Only optimistic sends animate: history loads, confirmed swaps and the final reply never do.
@@ -245,7 +351,7 @@
 
   function handleStickState(state: StickToBottomState) {
     showJumpPill = state.showJumpPill;
-    leftBottomAtCount = state.pinned ? null : (leftBottomAtCount ?? store.messages.length);
+    leftBottomAtCount = state.pinned ? null : (leftBottomAtCount ?? messages.length);
   }
 
   // `update()` replaces every param, so always pass the full set (including the state callback).
@@ -277,7 +383,7 @@
 
   // Before the DOM swaps chats: stop persisting under the old key and capture the new chat's saved state.
   $effect.pre(() => {
-    const chatId = store.activeChatId;
+    const chatId = targetChatId;
     untrack(() => {
       if (chatId === scrollChatId) return;
       scrollChatId = chatId;
@@ -306,8 +412,8 @@
   // Once the switched-to chat has rendered: pin if streaming or anything changed while away,
   // otherwise restore where the reader left an idle chat.
   $effect(() => {
-    const chatId = store.activeChatId;
-    const msgs = store.messages;
+    const chatId = targetChatId;
+    const msgs = messages;
     const last = msgs.at(-1);
     const hasScroller = Boolean(scrollEl);
     untrack(() => {
@@ -320,7 +426,7 @@
           const forcePin =
             isStreaming || !unchanged || !restore.saved || restore.saved.pinned;
           void tick().then(() => {
-            if (!stick || store.activeChatId !== chatId) return;
+            if (!stick || targetChatId !== chatId) return;
             stick.update(stickParams(chatId));
             if (store.highlightedMessageId) return;
             if (!forcePin && chatId && restore.saved) {
@@ -345,7 +451,7 @@
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   $effect(() => {
     const targetId = store.highlightedMessageId;
-    const present = targetId ? store.messages.some((m) => m.id === targetId) : false;
+    const present = targetId ? messages.some((m) => m.id === targetId) : false;
     if (!targetId || !present || !scrollEl) return;
     untrack(() => {
       void tick().then(() => {
@@ -374,7 +480,7 @@
   let streamWatch: { chatId: string | null; streaming: boolean } = { chatId: null, streaming: false };
   let stopRequestedFor: string | null = null;
   $effect(() => {
-    const chatId = store.activeChatId;
+    const chatId = targetChatId;
     const streaming = isStreaming;
     untrack(() => {
       if (streamWatch.chatId === chatId && streamWatch.streaming && !streaming) {
@@ -421,15 +527,15 @@
   const unseenAssistantCount = $derived(
     leftBottomAtCount === null
       ? 0
-      : store.messages.slice(leftBottomAtCount).filter((m) => m.role === 'assistant').length
+      : messages.slice(leftBottomAtCount).filter((m) => m.role === 'assistant').length
   );
 
   const pendingCards = $derived([
-    ...store.activeChatPermissions.map((p) => ({
+    ...chatPermissions.map((p) => ({
       id: p.id,
       text: `Permission required: ${p.title}`
     })),
-    ...store.activeChatApprovals.map((a) => ({
+    ...chatApprovals.map((a) => ({
       id: a.id,
       text: `Approval required: ${a.summary}`
     }))
@@ -488,7 +594,7 @@
   }
 
   function updateSelectionToolbar() {
-    if (!chatColumnEl || !messagesInnerEl || !store.activeChatId) {
+    if (!chatColumnEl || !messagesInnerEl || !isPrimaryPane) {
       activeSelection = null;
       return;
     }
@@ -615,20 +721,58 @@
 
 {#snippet liveStatus()}
   <StreamingStatusRow
-    label={store.streamingStatusLabel}
-    startedAt={store.streamingStartedAt ?? Date.now()}
-    toolCalls={store.streamingToolCalls}
-    thoughts={store.streamingThoughts}
+    label={stream ? deriveLiveStatusLabel(stream) : 'Thinking'}
+    startedAt={stream?.startedAt ?? Date.now()}
+    toolCalls={stream?.toolCalls ?? []}
+    thoughts={stream?.thoughts ?? []}
     {hasPendingInput}
     onJumpToPending={() => void jumpToPendingInput()}
   />
+{/snippet}
+
+{#snippet failureRow()}
+  {#if sendFailure}
+    <div
+      bind:this={failureEl}
+      class="send-failure"
+      role="alert"
+      in:fly|global={{ y: 4, duration: ms(160), easing: cubicOut }}
+    >
+      <CircleAlert size={15} class="send-failure-icon" aria-hidden="true" />
+      <div class="send-failure-body">
+        <p class="send-failure-title">
+          {sendFailure.kind === 'agent' ? 'The agent stopped with an error' : "Your message wasn't sent"}
+        </p>
+        <p class="send-failure-reason selectable">{sendFailure.reason}</p>
+      </div>
+      <div class="send-failure-actions">
+        <button
+          type="button"
+          class="send-failure-btn quiet"
+          onclick={() => store.clearSendFailure(targetChatId)}
+        >
+          Dismiss
+        </button>
+        <button
+          type="button"
+          class="send-failure-btn primary"
+          disabled={retrying || isStreaming}
+          aria-busy={retrying}
+          title={isStreaming ? 'Wait for the current reply to finish' : undefined}
+          onclick={() => void retrySendFailure()}
+        >
+          {retrying ? 'Retrying…' : 'Retry'}
+        </button>
+      </div>
+    </div>
+  {/if}
 {/snippet}
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <section
   bind:this={workspaceEl}
   class="chat-workspace"
-  aria-label="Chat workspace"
+  aria-label={isSplitPane ? `Split chat: ${chat?.title ?? 'loading'}` : 'Chat workspace'}
   ondragover={(e) => {
     e.preventDefault();
     dragOver = true;
@@ -667,7 +811,7 @@
       </div>
     {/if}
 
-    {#if !chat && store.restoringChat}
+    {#if !chat && (store.restoringChat || isSplitPane)}
       <div class="restoring-shell" role="status" aria-live="polite" aria-label="Loading chat">
         <Loader2 size={18} class="restoring-spin" aria-hidden="true" />
         <span>Loading chat…</span>
@@ -694,6 +838,7 @@
               <span>{activeProject.name}</span>
             </div>
           {/if}
+          {@render failureRow()}
           <ChatComposer bind:this={composerRef} placeholder="Ask anything…" autofocus />
         </div>
       </div>
@@ -703,16 +848,50 @@
         class="messages-scroll"
         onscroll={handleScroll}
       >
-        <header class="chat-header" aria-label="Active chat header">
+        <header
+          class="chat-header"
+          aria-label={isSplitPane ? 'Split chat header' : 'Active chat header'}
+        >
           <!-- The live status row is this surface's single animated busy indicator while streaming. -->
           <ChatStatusIcon status={sessionStatus} seed={chat.id} size={16} still={isStreaming} />
-          <h1 class="chat-header-title" title={chat.title}>{chat.title}</h1>
+          {#if isSplitPane}
+            <h2 class="chat-header-title" title={chat.title}>{chat.title}</h2>
+            {#if chatProject}
+              <span class="pane-project-badge" title={chatProject.name}>
+                <Folder size={11} aria-hidden="true" />
+                <span>{chatProject.name}</span>
+              </span>
+            {/if}
+            <div class="pane-actions">
+              <button
+                type="button"
+                class="pane-btn"
+                onclick={() => void store.swapSplitChats()}
+                aria-label={`Focus ${chat.title} and swap panes`}
+                title="Swap panes"
+              >
+                <ArrowLeftRight size={13} aria-hidden="true" />
+                <span>Focus</span>
+              </button>
+              <button
+                type="button"
+                class="pane-icon-btn"
+                onclick={() => (onCloseSplit ? onCloseSplit() : store.closeSplitView())}
+                aria-label="Close split"
+                title="Close split"
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          {:else}
+            <h1 class="chat-header-title" title={chat.title}>{chat.title}</h1>
+          {/if}
         </header>
 
         <div class="messages-body">
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div class="messages-inner" bind:this={messagesInnerEl} onwheel={containNestedWheel}>
-            {#each store.messages as msg (msg.id)}
+            {#each messages as msg (msg.id)}
               <div class="msg-slot" in:fly={messageIn(msg)}>
                 <MessageItem
                   message={msg}
@@ -738,9 +917,11 @@
               </div>
             {/if}
 
-            {#if store.activeChatPermissions.length > 0}
+            {@render failureRow()}
+
+            {#if chatPermissions.length > 0}
               <div class="inline-cards" role="group" aria-label="Pending permission requests">
-                {#each store.activeChatPermissions as perm (perm.id)}
+                {#each chatPermissions as perm (perm.id)}
                   <div in:fly|global={cardIn(perm.chat_id)} out:fade|global={cardOut(perm.chat_id)}>
                     <PermissionCard permission={perm} />
                   </div>
@@ -748,9 +929,9 @@
               </div>
             {/if}
 
-            {#if store.activeChatApprovals.length > 0}
+            {#if chatApprovals.length > 0}
               <div class="inline-cards" role="group" aria-label="Pending approval requests">
-                {#each store.activeChatApprovals as appr (appr.id)}
+                {#each chatApprovals as appr (appr.id)}
                   <div in:fly|global={cardIn(appr.chat_id)} out:fade|global={cardOut(appr.chat_id)}>
                     <ApprovalCard approval={appr} />
                   </div>
@@ -758,14 +939,14 @@
               </div>
             {/if}
 
-            {#if store.activeChatScreenshots.length > 0}
+            {#if chatScreenshots.length > 0}
               <section class="screenshots-section" aria-label="Captured browser screenshots">
                 <div class="screenshots-hdr">
                   <Camera size={13} />
-                  <span>Browser screenshots ({store.activeChatScreenshots.length})</span>
+                  <span>Browser screenshots ({chatScreenshots.length})</span>
                 </div>
                 <div class="screenshots-grid">
-                  {#each store.activeChatScreenshots as shot (shot.id)}
+                  {#each chatScreenshots as shot (shot.id)}
                     <div class="shot-card">
                       <button
                         type="button"
@@ -802,10 +983,27 @@
               </section>
             {/if}
 
-            {#if activePlan.length > 0}
-              <!-- Collapses (rather than vanishing) at chat:done so a pinned transcript glides instead of jumping. -->
-              <div out:slide|global={{ duration: canAnimateIn(store.activeChatId) ? 180 : 0 }}>
-                <TaskPlanCard entries={activePlan} live={isStreaming} />
+            {#if showLivePlan}
+              <!-- Holds ~1s on the final ticks after chat:done, then collapses so a pinned transcript glides. -->
+              <div
+                out:slide|global={{
+                  duration: canAnimateIn(targetChatId) ? ms(280) : 0,
+                  delay: canAnimateIn(targetChatId) ? ms(1000) : 0,
+                  easing: cubicOut
+                }}
+              >
+                <TaskPlanCard entries={livePlanEntries} live />
+              </div>
+            {/if}
+
+            {#if proposedPlan}
+              {@const plan = proposedPlan}
+              <div class="inline-cards" in:fly|global={cardIn(targetChatId)}>
+                <TaskPlanCard
+                  entries={plan.entries}
+                  canProceed
+                  onProceed={(comments) => void proceedWithPlan(plan.messageId, comments)}
+                />
               </div>
             {/if}
 
@@ -910,23 +1108,29 @@
                 }
                 onDismiss={() => dismissQuestionOptions(activeQuestionOptions.messageId)}
                 onOutcomeConsumed={(seq) => store.clearQuestionSideChatOutcome(seq)}
-                onSideChat={(payload) =>
-                  store.startQuestionSideChat({
-                    messageId: activeQuestionOptions.messageId,
-                    ...payload
-                  })
-                }
+                onSideChat={isPrimaryPane
+                  ? (payload) =>
+                      store.startQuestionSideChat({
+                        messageId: activeQuestionOptions.messageId,
+                        ...payload
+                      })
+                  : undefined}
               />
               </div>
             {/if}
-            <ChatComposer bind:this={composerRef} placeholder="Reply..." onSent={followOwnSend} />
+            <ChatComposer
+              bind:this={composerRef}
+              chatId={isSplitPane ? (targetChatId ?? undefined) : undefined}
+              placeholder="Reply..."
+              onSent={followOwnSend}
+            />
           </div>
         </div>
       </div>
     {/if}
   </div>
 
-  {#if store.contextDrawerOpen}
+  {#if store.contextDrawerOpen && !isSplitPane}
     <ResizeHandle
       label="Resize Context and Diff panel"
       side="right"
@@ -1019,6 +1223,139 @@
     align-items: center;
     gap: 8px;
     background: var(--bg-chat);
+  }
+
+  .pane-project-badge {
+    flex-shrink: 1;
+    min-width: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .pane-actions {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .pane-btn,
+  .pane-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    border-radius: 6px;
+    color: var(--text-secondary);
+    font-size: 12px;
+    transition: background var(--dur-fast, 100ms) ease, color var(--dur-fast, 100ms) ease;
+  }
+
+  .pane-btn {
+    padding: 0 8px;
+  }
+
+  .pane-icon-btn {
+    width: 26px;
+    justify-content: center;
+  }
+
+  .pane-btn:hover,
+  .pane-icon-btn:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .pane-btn:focus-visible,
+  .pane-icon-btn:focus-visible,
+  .send-failure-btn:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 1px;
+  }
+
+  .send-failure {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin: 4px 0;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--danger-border);
+    background: var(--danger-soft);
+    color: var(--text-primary);
+    font-size: 12.5px;
+    text-align: left;
+  }
+
+  .send-failure :global(.send-failure-icon) {
+    flex-shrink: 0;
+    margin-top: 1px;
+    color: var(--danger);
+  }
+
+  .send-failure-body {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .send-failure-title {
+    margin: 0;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .send-failure-reason {
+    margin: 2px 0 0;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
+
+  .send-failure-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .send-failure-btn {
+    padding: 4px 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .send-failure-btn.quiet {
+    color: var(--text-secondary);
+  }
+
+  .send-failure-btn.quiet:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .send-failure-btn.primary {
+    background: var(--accent-color);
+    color: var(--text-on-accent);
+  }
+
+  .send-failure-btn.primary:hover:not(:disabled) {
+    filter: brightness(1.08);
+  }
+
+  .send-failure-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
   }
 
   .chat-header-title {
