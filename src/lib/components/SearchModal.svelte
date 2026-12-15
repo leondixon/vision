@@ -25,6 +25,8 @@
   const TABPANEL_ID = 'search-tabpanel';
   const HINT_ID = 'search-keyboard-hint';
   const WIDE_QUERY = '(min-width: 820px)';
+  // Must match `.search-listbox` max-height so the height transition never animates through the clip.
+  const LISTBOX_MAX_HEIGHT = 360;
 
   type Filter = 'all' | 'chats' | 'messages' | 'commands';
 
@@ -62,6 +64,9 @@
     title: string;
     subtitle: string;
     chatId?: string;
+    /** From the hit itself, for search results whose chat isn't loaded in `store.chats`. */
+    chatTitle?: string;
+    projectId?: string | null;
     messageId?: string;
     archived?: boolean;
     command?: PaletteCommand;
@@ -229,6 +234,8 @@
       optionId: optionIdFor(key),
       kind: 'chat',
       chatId: id,
+      chatTitle: title,
+      projectId,
       title,
       subtitle: joinParts(
         archived ? 'Archived' : null,
@@ -293,6 +300,7 @@
             optionId: optionIdFor(key),
             kind: 'message',
             chatId: m.chat_id,
+            chatTitle: m.chat_title,
             messageId: m.id,
             title: m.snippet,
             subtitle: joinParts(m.chat_title, relativeTime(m.created_at, nowMs)),
@@ -356,11 +364,14 @@
 
   const hits = $derived(groups.flatMap((g) => g.hits));
   const activeHit = $derived(hits[Math.min(activeIdx, hits.length - 1)] ?? null);
-  // Highlight against the query that produced the visible results, not one still in flight.
-  // Commands filter locally, so they can highlight the live query.
-  const highlightQuery = $derived(!trimmed ? '' : filter === 'commands' ? trimmed : resultsQuery);
+  // Chats/messages highlight against the query that produced them, not one still in flight;
+  // commands filter locally, so they always match the live query.
+  const remoteQuery = $derived(trimmed ? resultsQuery : '');
   const filterMeta = $derived(FILTERS.find((f) => f.id === filter) ?? FILTERS[0]);
-  const showEmpty = $derived(!error && !loading && hits.length === 0);
+  // The Commands tab never shows backend search state.
+  const remoteLoading = $derived(loading && filter !== 'commands');
+  const remoteError = $derived(filter === 'commands' ? null : error);
+  const showEmpty = $derived(!remoteError && !remoteLoading && hits.length === 0);
   const previewVisible = $derived(wide && activeHit !== null);
 
   const emptyText = $derived.by(() => {
@@ -373,8 +384,8 @@
   });
 
   const statusText = $derived.by(() => {
-    if (error) return `Search failed. ${error}`;
-    if (loading && filter !== 'commands') return 'Searching…';
+    if (remoteError) return `Search failed. ${remoteError}`;
+    if (remoteLoading) return 'Searching…';
     const scope = filter === 'all' ? '' : `${filterMeta.label}: `;
     if (!trimmed && filter === 'all') return '';
     if (hits.length === 0) return `${scope}${emptyText}`;
@@ -407,7 +418,7 @@
       if (seq !== requestSeq) return;
       results = next;
       resultsQuery = q;
-      activeIdx = 0;
+      if (filter !== 'commands') activeIdx = 0;
     } catch (e) {
       if (seq !== requestSeq) return;
       error = e instanceof Error && e.message ? e.message : 'Something went wrong.';
@@ -441,6 +452,8 @@
       activeIdx = 0;
       return;
     }
+    // Command hits update synchronously, so the highlight must follow them now.
+    activeIdx = 0;
     // Previous results stay rendered while the next request is pending.
     loading = true;
     timer = setTimeout(() => void runSearch(q), DEBOUNCE_MS);
@@ -453,7 +466,7 @@
   $effect(() => {
     const inner = listInnerEl;
     if (!inner || typeof ResizeObserver === 'undefined') return;
-    const measure = () => (listHeight = inner.offsetHeight);
+    const measure = () => (listHeight = Math.min(inner.offsetHeight, LISTBOX_MAX_HEIGHT));
     measure();
     const ro = new ResizeObserver(measure);
     ro.observe(inner);
@@ -551,8 +564,8 @@
   }
 </script>
 
-{#snippet highlighted(text: string)}
-  {#each segments(text, highlightQuery) as seg, i (i)}
+{#snippet highlighted(text: string, q: string)}
+  {#each segments(text, q) as seg, i (i)}
     {#if seg.match}<mark>{seg.text}</mark>{:else}{seg.text}{/if}
   {/each}
 {/snippet}
@@ -564,16 +577,16 @@
       <h3 class="preview-title">{hit.command.title}</h3>
     </div>
     <p class="preview-desc">{hit.command.description}</p>
-    <dl class="preview-meta">
-      {#if hit.command.shortcut}
+    {#if hit.command.shortcut}
+      <dl class="preview-meta text-terms">
         <dt>Shortcut</dt>
         <dd><kbd>{hit.command.shortcut}</kbd></dd>
-      {/if}
-    </dl>
+      </dl>
+    {/if}
     <p class="preview-foot">Press <kbd>↵</kbd> to run</p>
   {:else}
     {@const chat = hit.chatId ? chatById.get(hit.chatId) : undefined}
-    {@const project = projectFor(chat?.project_id)}
+    {@const project = projectFor(chat?.project_id ?? hit.projectId)}
     <div class="preview-head">
       {#if hit.kind === 'message'}
         <MessageSquareText size={15} class="preview-ico" aria-hidden="true" />
@@ -582,7 +595,7 @@
       {:else}
         <MessageSquare size={15} class="preview-ico" aria-hidden="true" />
       {/if}
-      <h3 class="preview-title">{chat?.title ?? (hit.kind === 'chat' ? hit.title : 'Chat')}</h3>
+      <h3 class="preview-title">{chat?.title ?? hit.chatTitle ?? 'Chat'}</h3>
     </div>
     <dl class="preview-meta">
       <dt><Folder size={12} aria-hidden="true" /><span class="sr-only">Project</span></dt>
@@ -612,7 +625,7 @@
         <span class="preview-label">
           {hit.kind === 'message' ? roleLabel(hit.role) || 'Message' : 'Last message'}
         </span>
-        <p>{@render highlighted(hit.snippet)}</p>
+        <p>{@render highlighted(hit.snippet, remoteQuery)}</p>
       </div>
     {/if}
     {#if hit.archived}
@@ -679,16 +692,16 @@
     role="tabpanel"
     aria-labelledby="search-tab-{filter}"
   >
-    <div class="search-results" aria-busy={loading}>
-      {#if loading && filter !== 'commands'}
+    <div class="search-results" aria-busy={remoteLoading}>
+      {#if remoteLoading}
         <div class="search-progress" aria-hidden="true"><span></span></div>
       {/if}
 
-      {#if error && filter !== 'commands'}
+      {#if remoteError}
         <div class="search-error" role="alert">
           <div class="search-error-text">
             <strong>Search failed</strong>
-            <span>{error}</span>
+            <span>{remoteError}</span>
           </div>
           <button type="button" class="btn btn-secondary" onclick={retry}>
             <RotateCw size={13} aria-hidden="true" />
@@ -704,7 +717,7 @@
         role="listbox"
         aria-label="Search results"
         bind:this={listboxEl}
-        class:stale={loading && hits.length > 0 && filter !== 'commands'}
+        class:stale={remoteLoading && hits.length > 0}
         style:height={listHeight === null ? undefined : `${listHeight}px`}
       >
         <div class="search-listbox-inner" role="presentation" bind:this={listInnerEl}>
@@ -713,6 +726,7 @@
               <div id={group.id} class="hit-group-label" role="presentation">{group.label}</div>
               {#each group.hits as hit (hit.key)}
                 {@const idx = hits.indexOf(hit)}
+                {@const q = hit.kind === 'command' ? trimmed : remoteQuery}
                 <!-- svelte-ignore a11y_click_events_have_key_events -->
                 <div
                   id={hit.optionId}
@@ -735,8 +749,8 @@
                     <MessageSquareText size={14} class="hit-ico" aria-hidden="true" />
                   {/if}
                   <div class="hit-text">
-                    <div class="hit-title">{@render highlighted(hit.title)}</div>
-                    <div class="hit-sub">{@render highlighted(hit.subtitle)}</div>
+                    <div class="hit-title">{@render highlighted(hit.title, q)}</div>
+                    <div class="hit-sub">{@render highlighted(hit.subtitle, q)}</div>
                   </div>
                   {#if hit.command?.shortcut}
                     <kbd class="hit-kbd" aria-label="Shortcut {hit.command.shortcut}">{hit.command.shortcut}</kbd>
@@ -1093,6 +1107,10 @@
     gap: 5px 8px;
     align-items: center;
     margin: 10px 0 0;
+  }
+
+  .preview-meta.text-terms {
+    grid-template-columns: auto minmax(0, 1fr);
   }
 
   .preview-meta dt {
