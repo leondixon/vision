@@ -23,6 +23,7 @@
     GitBranch,
     Paperclip,
     RefreshCw,
+    Filter,
     SlidersHorizontal,
     Sparkles
   } from 'lucide-svelte';
@@ -37,6 +38,7 @@
   } from '../changeGuide';
   import ChangeGuideView from './ChangeGuideView.svelte';
   import GitDiffView from './GitDiffView.svelte';
+  import { matchesTurnFile } from '../turnDiffFilter';
 
   const ATTACH_SNIPPET_BYTES = 6000;
   const OPTIONS_POPOVER_ID = 'changes-display-options';
@@ -86,6 +88,18 @@
           }
         : null
   );
+  const turnFilter = $derived(
+    store.diffTurnFilter && store.diffTurnFilter.chatId === store.activeChatId
+      ? store.diffTurnFilter
+      : null
+  );
+  const turnFiles = $derived(
+    turnFilter && diffSource
+      ? diffSource.files.filter((f) => matchesTurnFile(f.path, turnFilter.files))
+      : []
+  );
+  const turnAdditions = $derived(turnFiles.reduce((sum, f) => sum + f.additions, 0));
+  const turnDeletions = $derived(turnFiles.reduce((sum, f) => sum + f.deletions, 0));
   const canAttach = $derived(Boolean(diffSource && diffSource.files.length > 0));
   const branchLabel = $derived(guide?.branch || diff?.branch || 'No active git repo');
   const liveMessage = $derived(
@@ -105,8 +119,8 @@
     untrack(() => {
       if (chatId === viewChatId) return;
       viewChatId = chatId;
-      // An "Open in Diff" request already chose the view; don't override it.
-      if (store.diffFocusPath) return;
+      // An "Open in Diff" or per-turn diff request already chose the view; don't override it.
+      if (store.diffFocusPath || store.diffTurnFilter?.chatId === chatId) return;
       store.changesView = (chatId && viewByChat.get(chatId)) || 'guide';
     });
   });
@@ -165,7 +179,11 @@
 
   function selectView(next: ChangesView) {
     store.changesView = next;
-    if (next === 'guide') store.diffFocusPath = null;
+    if (next === 'guide') {
+      store.diffFocusPath = null;
+      // The guide always covers the whole change set, so a turn filter would only linger unseen.
+      store.clearDiffTurnFilter();
+    }
   }
 
   function handleViewKeydown(e: KeyboardEvent, idx: number) {
@@ -231,6 +249,18 @@
 </script>
 
 <div class="changes-panel">
+  {#if turnFilter}
+    <div class="cp-turn-filter" role="region" aria-label="Turn diff filter">
+      <Filter size={12} aria-hidden="true" />
+      <span class="cp-turn-label" aria-live="polite">
+        Filtered to {turnFilter.label || 'turn'} ·
+        {turnFiles.length} {turnFiles.length === 1 ? 'file' : 'files'}
+      </span>
+      <button type="button" class="cp-btn" onclick={() => store.clearDiffTurnFilter()}>
+        Show all changes
+      </button>
+    </div>
+  {/if}
   <div class="cp-toolbar">
     <div class="cp-row">
       <div
@@ -424,7 +454,13 @@
           <GitBranch size={12} aria-hidden="true" />
           <span>{branchLabel}</span>
         </span>
-        {#if guideReady && guide}
+        {#if turnFilter}
+          <span class="cp-muted">
+            {turnFiles.length} of {diffSource?.files.length ?? 0} files ·
+            <span class="cp-add">+{formatCount(turnAdditions)}</span>
+            <span class="cp-del">−{formatCount(turnDeletions)}</span>
+          </span>
+        {:else if guideReady && guide}
           <span class="cp-muted">
             {guideFiles(guide).length} files ·
             <span class="cp-add">+{formatCount(guide.stats.total_additions)}</span>
@@ -438,6 +474,18 @@
         <p class="cp-empty">Loading git diff…</p>
       {:else if !diffSource}
         <p class="cp-empty">{diff?.error || guide?.error || 'No git repository detected for this chat.'}</p>
+      {:else if turnFilter && turnFiles.length === 0}
+        <div class="cp-turn-empty" role="status">
+          <p>
+            None of the {turnFilter.files.length}
+            {turnFilter.files.length === 1 ? 'file' : 'files'} this turn touched
+            {turnFilter.files.length === 1 ? 'has' : 'have'} uncommitted changes. They may already be
+            committed or reverted.
+          </p>
+          <button type="button" class="cp-btn" onclick={() => store.clearDiffTurnFilter()}>
+            Show all changes
+          </button>
+        </div>
       {:else if diffSource.files.length === 0}
         <p class="cp-empty">Working tree is clean — no changes.</p>
       {:else}
@@ -453,6 +501,7 @@
           focusFilePath={store.diffFocusPath}
           onFocusHandled={() => (store.diffFocusPath = null)}
           truncated={diffSource.truncated}
+          pathFilter={turnFilter?.files ?? null}
         />
       {/if}
     </div>
@@ -460,6 +509,42 @@
 </div>
 
 <style>
+  .cp-turn-filter {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px 6px 10px;
+    border-radius: 8px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-size: 12px;
+    min-width: 0;
+  }
+
+  .cp-turn-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-primary);
+  }
+
+  .cp-turn-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 16px 4px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
+
+  .cp-turn-empty p {
+    margin: 0;
+  }
+
   .changes-panel {
     display: flex;
     flex-direction: column;

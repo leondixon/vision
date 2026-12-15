@@ -26,6 +26,7 @@
     type DiffTierFilter
   } from '../changeGuide';
   import { store } from '../stores/app.svelte';
+  import { filterByTurnFiles } from '../turnDiffFilter';
   import DiffFileBody from './DiffFileBody.svelte';
   import type { ChangeGuideFile, GitDiffFile } from '../types';
 
@@ -45,6 +46,8 @@
     onFocusHandled?: () => void;
     /** Backend cut the raw diff at its size limit; files past the cut render a notice. */
     truncated?: boolean;
+    /** Only render files matching these paths (e.g. the files one chat turn touched). */
+    pathFilter?: string[] | null;
   }
 
   // Mounting hundreds of highlighted tables at once stalls the drawer; past this many files,
@@ -63,10 +66,16 @@
     onToggleReviewed,
     focusFilePath = null,
     onFocusHandled,
-    truncated = false
+    truncated = false,
+    pathFilter = null
   }: Props = $props();
 
-  const parsedFiles = $derived(parseUnifiedDiff(rawDiff, files, { truncated }));
+  const allParsedFiles = $derived(parseUnifiedDiff(rawDiff, files, { truncated }));
+  const parsedFiles = $derived(
+    pathFilter
+      ? filterByTurnFiles(allParsedFiles, pathFilter, (f) => [f.newPath, f.oldPath, f.displayPath])
+      : allParsedFiles
+  );
   const isLargeDiff = $derived(parsedFiles.length > LARGE_DIFF_FILE_COUNT);
   const fileOrder = $derived(new Map(parsedFiles.map((f, i) => [f.id, i])));
   const hasMeta = $derived(Boolean(fileMeta) && Object.keys(fileMeta ?? {}).length > 0);
