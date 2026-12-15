@@ -13,6 +13,7 @@
   import ChatView from './lib/components/ChatView.svelte';
   import TeamPanel from './lib/components/TeamPanel.svelte';
   import ResizeHandle from './lib/components/ResizeHandle.svelte';
+  import RobotAvatar from './lib/components/RobotAvatar.svelte';
   import {
     DRAWER_MIN_WIDTH,
     MIN_MAIN_WIDTH,
@@ -202,12 +203,16 @@
     {#if teamView}
       <nav class="titlebar-breadcrumb" aria-label="Current view">
         {#if teamCrumbPersona}
-          <span class="crumb-project">
-            <span class="crumb-project-dot" style:background={teamCrumbPersona.accent} aria-hidden="true"
-            ></span>
-            Team
-          </span>
+          <span class="crumb-project">Team</span>
           <span class="crumb-sep" aria-hidden="true">›</span>
+          <RobotAvatar
+            avatar={teamCrumbPersona.avatar}
+            personaId={teamCrumbPersona.id}
+            name={teamCrumbPersona.name}
+            initials={teamCrumbPersona.initials}
+            accent={teamCrumbPersona.accent}
+            size={16}
+          />
           <span class="crumb-chat" aria-current="page">{teamCrumbPersona.name}</span>
         {:else}
           <span class="crumb-chat" aria-current="page">Team</span>

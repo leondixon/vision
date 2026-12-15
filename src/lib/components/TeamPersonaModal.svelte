@@ -6,6 +6,8 @@
   import { teamStore } from '../stores/team.svelte';
   import type { PersonaRuntime, TeamPersona, UpsertPersonaInput } from '../teamTypes';
   import { personaRuntimeLabel } from '../teamDisplay';
+  import { ROBOT_AVATARS, resolvePersonaAvatar, type RobotAvatarId } from '../robotAvatars';
+  import RobotAvatar from './RobotAvatar.svelte';
 
   interface Props {
     initialPersonaId?: string | null;
@@ -48,6 +50,8 @@
 
   let listEl = $state<HTMLUListElement | null>(null);
   let swatchesEl = $state<HTMLDivElement | null>(null);
+  let avatarsEl = $state<HTMLDivElement | null>(null);
+  const AVATAR_COLUMNS = 4;
 
   let editingId = $state<string | null>(
     untrack(() => (openAsNew ? null : (initialPersonaId ?? teamStore.personas[0]?.id ?? null)))
@@ -59,6 +63,7 @@
   let role = $state('');
   let initials = $state('');
   let accent = $state(ACCENTS[0].hex);
+  let avatar = $state<RobotAvatarId>(ROBOT_AVATARS[0].id);
   let scheduleMinutes = $state(0);
   let sources = $state<string[]>(['linear']);
   let enabled = $state(true);
@@ -103,6 +108,9 @@
     role = persona?.role ?? '';
     initials = persona?.initials ?? '';
     accent = persona?.accent ?? ACCENTS[teamStore.personas.length % ACCENTS.length].hex;
+    avatar = persona
+      ? resolvePersonaAvatar(persona)
+      : ROBOT_AVATARS[teamStore.personas.length % ROBOT_AVATARS.length].id;
     scheduleMinutes = persona?.scheduleMinutes ?? 0;
     sources = persona ? [...persona.sources] : ['linear'];
     enabled = persona?.enabled ?? true;
@@ -214,6 +222,7 @@
       role: trimmedRole,
       initials: (initials.trim() || derivedInitials).toUpperCase(),
       accent,
+      avatar,
       systemPrompt: trimmedPrompt,
       enabled,
       scheduleMinutes,
@@ -320,6 +329,22 @@
     swatchesEl?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIdx]?.focus();
   }
 
+  function handleAvatarKeydown(e: KeyboardEvent, idx: number) {
+    const count = ROBOT_AVATARS.length;
+    let nextIdx = idx;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % count;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + count) % count;
+    else if (e.key === 'ArrowDown') nextIdx = (idx + AVATAR_COLUMNS) % count;
+    else if (e.key === 'ArrowUp') nextIdx = (idx - AVATAR_COLUMNS + count) % count;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = count - 1;
+    else if (e.key === 'Enter' || e.key === ' ') nextIdx = idx;
+    else return;
+    e.preventDefault();
+    avatar = ROBOT_AVATARS[nextIdx].id;
+    avatarsEl?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIdx]?.focus();
+  }
+
   // Rendered at <body> so `position: fixed` is never
   // clipped by an ancestor that establishes a containing block (backdrop-filter, transforms).
   function portal(node: HTMLElement) {
@@ -378,8 +403,16 @@
                 aria-label={`Edit ${persona.name}, ${persona.role}. ${persona.enabled ? 'Enabled' : 'Disabled'}, schedule ${scheduleBadge(persona.scheduleMinutes)}, ${formatLastRun(persona.lastRunAt)}`}
                 onclick={() => editPersona(persona.id)}
               >
-                <span class="avatar" style:background={persona.accent} aria-hidden="true">
-                  {persona.initials}
+                <span class="avatar" aria-hidden="true">
+                  <RobotAvatar
+                    avatar={persona.avatar}
+                    personaId={persona.id}
+                    name={persona.name}
+                    initials={persona.initials}
+                    accent={persona.accent}
+                    size={28}
+                    rounded="rounded"
+                  />
                   {#if running}<span class="running-ring"></span>{/if}
                 </span>
                 <span class="persona-text">
@@ -565,6 +598,44 @@
         {/if}
 
         <div class="field">
+          <span id="persona-avatar-label">Robot avatar</span>
+          <div
+            bind:this={avatarsEl}
+            class="avatar-options"
+            role="radiogroup"
+            aria-label="Robot avatar"
+          >
+            {#each ROBOT_AVATARS as opt, idx (opt.id)}
+              {@const checked = avatar === opt.id}
+              <button
+                type="button"
+                class="avatar-option"
+                class:selected={checked}
+                style:--option-accent={checked ? accent : null}
+                role="radio"
+                aria-checked={checked}
+                aria-label={`${opt.name}, ${opt.archetype}: ${opt.tagline}`}
+                title={opt.tagline}
+                tabindex={checked ? 0 : -1}
+                onclick={() => (avatar = opt.id)}
+                onkeydown={(e) => handleAvatarKeydown(e, idx)}
+              >
+                <RobotAvatar
+                  avatar={opt.id}
+                  name={opt.name}
+                  initials={opt.name.slice(0, 2)}
+                  accent={checked ? accent : opt.defaultAccent}
+                  size={44}
+                  rounded="rounded"
+                />
+                <span class="avatar-option-name">{opt.name}</span>
+                <span class="avatar-option-archetype">{opt.archetype}</span>
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="field">
           <span id="persona-accent-label">Accent color</span>
           <div
             bind:this={swatchesEl}
@@ -587,8 +658,15 @@
                 onkeydown={(e) => handleSwatchKeydown(e, idx)}
               ></button>
             {/each}
-            <span class="preview-avatar" style:background={accent} aria-hidden="true">
-              {(initials.trim() || derivedInitials || '··').toUpperCase()}
+            <span class="preview-avatar" aria-hidden="true">
+              <RobotAvatar
+                {avatar}
+                name={name.trim() || undefined}
+                initials={(initials.trim() || derivedInitials || '··').toUpperCase()}
+                {accent}
+                size={28}
+                rounded="rounded"
+              />
             </span>
           </div>
         </div>
@@ -1071,6 +1149,70 @@
 
   .preview-avatar {
     margin-left: auto;
+  }
+
+  .avatar-options {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .avatar-option {
+    --option-accent: var(--accent-color);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    padding: 8px 4px 7px;
+    border-radius: 9px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    cursor: pointer;
+    transition:
+      border-color 120ms ease,
+      background-color 120ms ease,
+      transform 120ms ease;
+  }
+
+  .avatar-option:hover {
+    background: var(--bg-surface-hover);
+    transform: translateY(-1px);
+  }
+
+  .avatar-option.selected {
+    border-color: var(--option-accent);
+    background: color-mix(in srgb, var(--option-accent) 14%, var(--bg-surface));
+    box-shadow: 0 0 0 1px var(--option-accent);
+  }
+
+  .avatar-option:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .avatar-option-name {
+    margin-top: 3px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-strong);
+    line-height: 1.2;
+  }
+
+  .avatar-option-archetype {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    line-height: 1.2;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .avatar-option,
+    .avatar-option:hover {
+      transition: none;
+      transform: none;
+    }
   }
 
   .sources {

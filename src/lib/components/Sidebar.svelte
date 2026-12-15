@@ -18,6 +18,7 @@
     UserPlus
   } from 'lucide-svelte';
   import ChatStatusIcon from './ChatStatusIcon.svelte';
+  import RobotAvatar from './RobotAvatar.svelte';
   import TeamPersonaModal from './TeamPersonaModal.svelte';
   import { teamStore } from '../stores/team.svelte';
   import {
@@ -719,8 +720,16 @@
                 title={persona.lastError ? `Last run failed: ${persona.lastError}` : undefined}
                 onclick={() => store.openTeam(persona.id)}
               >
-                <span class="sb-team-avatar" style:background={persona.accent} aria-hidden="true">
-                  {persona.initials}
+                <span class="sb-team-avatar" aria-hidden="true">
+                  <RobotAvatar
+                    avatar={persona.avatar}
+                    personaId={persona.id}
+                    name={persona.name}
+                    initials={persona.initials}
+                    accent={persona.accent}
+                    size={26}
+                    rounded="rounded"
+                  />
                   <span class="sb-team-dot" data-health={health}></span>
                 </span>
                 <span class="sb-team-text">

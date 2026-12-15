@@ -42,6 +42,7 @@
   } from '../teamDisplay';
   import type { TeamActionCard, TeamTrigger } from '../teamTypes';
   import PermissionCard from './PermissionCard.svelte';
+  import RobotAvatar from './RobotAvatar.svelte';
   import TeamPersonaModal from './TeamPersonaModal.svelte';
 
   interface Props {
@@ -377,8 +378,16 @@
         {@const persona = selectedPersona}
         <header class="persona-header" aria-labelledby="team-persona-heading">
           <div class="ph-main">
-            <span class="ph-avatar" style:background={persona.accent} aria-hidden="true">
-              {persona.initials}
+            <span class="ph-avatar persona-avatar" aria-hidden="true">
+              <RobotAvatar
+                avatar={persona.avatar}
+                personaId={persona.id}
+                name={persona.name}
+                initials={persona.initials}
+                accent={persona.accent}
+                size={40}
+                rounded="rounded"
+              />
               <span class="ph-status" data-health={selectedHealth}></span>
             </span>
             <div class="ph-text">
@@ -692,9 +701,19 @@
               aria-label={`Message from ${authorName}${persona ? `, ${persona.role}` : ''}`}
             >
               <div class="avatar-wrap" aria-hidden="true">
-                <span class="avatar" style:background={persona?.accent ?? 'var(--bg-surface-active)'}>
-                  {persona?.initials ?? '··'}
-                </span>
+                {#if persona}
+                  <RobotAvatar
+                    avatar={persona.avatar}
+                    personaId={persona.id}
+                    name={persona.name}
+                    initials={persona.initials}
+                    accent={persona.accent}
+                    size={26}
+                    rounded="rounded"
+                  />
+                {:else}
+                  <span class="avatar" style:background="var(--bg-surface-active)">··</span>
+                {/if}
                 {#if persona}
                   <span
                     class="status-dot"
@@ -758,9 +777,19 @@
     <div class="team-column">
       <div class="activity-row" class:active={Boolean(activityText || triggerActivity)} aria-live="polite" role="status">
         {#if activityText}
-          <span class="activity-avatar" style:background={activityPersona?.accent ?? 'var(--accent-color)'} aria-hidden="true">
-            {activityPersona?.initials ?? '··'}
-          </span>
+          {#if activityPersona}
+            <RobotAvatar
+              avatar={activityPersona.avatar}
+              personaId={activityPersona.id}
+              name={activityPersona.name}
+              initials={activityPersona.initials}
+              accent={activityPersona.accent}
+              size={18}
+              rounded="rounded"
+            />
+          {:else}
+            <span class="activity-avatar" style:background="var(--accent-color)" aria-hidden="true">··</span>
+          {/if}
           <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
           <span class="activity-text">{activityText}</span>
         {:else if triggerActivity}
@@ -1076,6 +1105,10 @@
     align-items: center;
     justify-content: center;
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  }
+
+  .ph-avatar.persona-avatar {
+    box-shadow: none;
   }
 
   .ph-avatar.team-avatar {
