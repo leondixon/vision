@@ -5,6 +5,7 @@ import type {
   PlanEntry,
   ToolCallRecord
 } from './types';
+import { isInternalSchedulerToolCall } from './toolSteps';
 
 export const ACTIVE_CHAT_STORAGE_KEY = 'clankers.activeChatId';
 
@@ -266,12 +267,16 @@ export function isToolCallActive(toolCall: ToolCallRecord): boolean {
 
 export function getLatestToolCall(toolCalls: ToolCallRecord[]): ToolCallRecord | null {
   if (toolCalls.length === 0) return null;
+  let lastVisible: ToolCallRecord | null = null;
   for (let i = toolCalls.length - 1; i >= 0; i--) {
-    if (isToolCallActive(toolCalls[i])) {
-      return toolCalls[i];
+    const tc = toolCalls[i];
+    if (isInternalSchedulerToolCall(tc)) continue;
+    if (!lastVisible) lastVisible = tc;
+    if (isToolCallActive(tc)) {
+      return tc;
     }
   }
-  return toolCalls[toolCalls.length - 1];
+  return lastVisible;
 }
 
 export function formatElapsedDuration(elapsedMs: number): string {
@@ -548,6 +553,7 @@ export function deriveLiveStatusLabel(
 ): string {
   for (let i = stream.toolCalls.length - 1; i >= 0; i--) {
     const tc = stream.toolCalls[i];
+    if (isInternalSchedulerToolCall(tc)) continue;
     if (isToolCallActive(tc)) {
       const label = summarizeToolCall(tc);
       if (label) return label;
@@ -566,9 +572,10 @@ export function deriveLiveStatusLabel(
     if (headline) return headline;
   }
 
-  if (stream.toolCalls.length > 0) {
-    const last = stream.toolCalls[stream.toolCalls.length - 1];
-    const label = summarizeToolCall(last);
+  for (let i = stream.toolCalls.length - 1; i >= 0; i--) {
+    const tc = stream.toolCalls[i];
+    if (isInternalSchedulerToolCall(tc)) continue;
+    const label = summarizeToolCall(tc);
     if (label) return label;
   }
 

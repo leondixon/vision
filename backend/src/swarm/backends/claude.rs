@@ -91,8 +91,10 @@ pub async fn run_claude_turn(
                                         .get("name")
                                         .and_then(|n| n.as_str())
                                         .unwrap_or("tool");
-                                    let detail = summarize_tool_input(tool, block.get("input"));
-                                    on_activity(make_activity("tool", &detail));
+                                    if !is_internal_scheduler_tool(tool) {
+                                        let detail = summarize_tool_input(tool, block.get("input"));
+                                        on_activity(make_activity("tool", &detail));
+                                    }
                                 }
                                 Some("thinking") => {
                                     on_activity(make_activity("thinking", "Reasoning..."));
@@ -192,6 +194,24 @@ pub async fn run_claude_turn(
     }
 
     result
+}
+
+fn is_internal_scheduler_tool(tool: &str) -> bool {
+    matches!(
+        tool.trim().to_ascii_lowercase().as_str(),
+        "schedule"
+            | "manage_task"
+            | "schedulewakeup"
+            | "schedule_wakeup"
+            | "croncreate"
+            | "cron_create"
+            | "cronlist"
+            | "cron_list"
+            | "crondelete"
+            | "cron_delete"
+            | "taskoutput"
+            | "task_output"
+    )
 }
 
 fn summarize_tool_input(tool: &str, input: Option<&Value>) -> String {

@@ -39,6 +39,20 @@ const PENDING_STATUSES = new Set(['pending', 'in_progress', 'running']);
 const EDIT_KINDS = new Set(['edit', 'write', 'create', 'delete', 'move']);
 const EXECUTE_KINDS = new Set(['execute', 'bash', 'shell', 'terminal']);
 const PATH_KEYS = ['file_path', 'path', 'filePath', 'abs_path', 'target_file', 'notebook_path'];
+const INTERNAL_SCHEDULER_TOOL_RE =
+  /^(?:run\s+)?(?:schedule|manage_task|schedule_?wakeup|cron_?(?:create|list|delete)|task_?output)(?:\s*[:(].*)?$/i;
+
+/** Internal agent scheduling / background-task polling tools that clutter work status. */
+export function isInternalSchedulerToolCall(tc: ToolCallRecord): boolean {
+  const kind = (tc.kind ?? '').toLowerCase().trim();
+  if (kind && kind !== 'other') return false;
+  const title = (tc.title ?? '').trim();
+  return INTERNAL_SCHEDULER_TOOL_RE.test(title);
+}
+
+export function filterVisibleToolCalls(toolCalls: ToolCallRecord[]): ToolCallRecord[] {
+  return toolCalls.filter((tc) => !isInternalSchedulerToolCall(tc));
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -220,6 +234,7 @@ export function summarizeToolSteps(toolCalls: ToolCallRecord[]): string {
   const counts = new Map<ToolStepKind, number>();
   const editedPaths = new Set<string>();
   for (const tc of toolCalls) {
+    if (isInternalSchedulerToolCall(tc)) continue;
     const kind = classifyToolCall(tc);
     if (kind === 'think') continue;
     if (!counts.has(kind)) order.push(kind);

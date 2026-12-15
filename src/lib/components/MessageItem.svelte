@@ -34,7 +34,7 @@
   } from '../markdown';
   import { registerEscapeLayer } from '../escapeStack';
   import { listenOutsideClick } from '../outsideClick';
-  import { extractEditedFiles, fileBasename, isFailedStatus, summarizeToolSteps } from '../toolSteps';
+  import { extractEditedFiles, fileBasename, filterVisibleToolCalls, isFailedStatus, summarizeToolSteps } from '../toolSteps';
   import { parseFormattedQuestionAnswers } from '../questionOptions';
   import { tokenizeSlashSkills } from '../slashSkills';
   import { store } from '../stores/app.svelte';
@@ -194,7 +194,7 @@
     return chips;
   });
 
-  const toolCalls = $derived(isUser ? [] : (message.tool_calls ?? []));
+  const toolCalls = $derived(isUser ? [] : filterVisibleToolCalls(message.tool_calls ?? []));
   const thoughts = $derived(
     isUser ? [] : (message.thoughts ?? []).filter((t) => t.trim().length > 0)
   );

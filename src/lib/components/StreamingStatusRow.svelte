@@ -4,6 +4,7 @@
   import ToolStepList from './ToolStepList.svelte';
   import WorkingSpark from './WorkingSpark.svelte';
   import { formatElapsedDuration } from '../chatStreams';
+  import { filterVisibleToolCalls } from '../toolSteps';
   import { stickToBottom } from '../stickToBottom';
   import { store } from '../stores/app.svelte';
   import type { ToolCallRecord } from '../types';
@@ -58,7 +59,8 @@
       : null
   );
   const panelThoughts = $derived(detailMode === 'thinking' ? [] : visibleThoughts);
-  const hasActivity = $derived(toolCalls.length > 0 || panelThoughts.length > 0);
+  const visibleToolCalls = $derived(filterVisibleToolCalls(toolCalls));
+  const hasActivity = $derived(visibleToolCalls.length > 0 || panelThoughts.length > 0);
   // The shimmer is the motion; a trailing ellipsis would double it up.
   const displayLabel = $derived(
     hasPendingInput ? 'Waiting for your input' : label.replace(/(?:\.{3}|…)\s*$/, '')
@@ -130,8 +132,8 @@
         use:stickToBottom={{ contentEl: panelInnerEl }}
       >
         <div class="live-status-panel-inner" bind:this={panelInnerEl}>
-          {#if toolCalls.length > 0}
-            <ToolStepList {toolCalls} defaultOpen={detailMode === 'verbose'} />
+          {#if visibleToolCalls.length > 0}
+            <ToolStepList toolCalls={visibleToolCalls} defaultOpen={detailMode === 'verbose'} />
           {/if}
 
           {#if panelThoughts.length > 0}

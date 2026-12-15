@@ -11,7 +11,7 @@
   } from 'lucide-svelte';
   import GitDiffView from './GitDiffView.svelte';
   import { isUnifiedDiff } from '../diff';
-  import { faviconUrl, fileBasename, toolStep, type ToolStep } from '../toolSteps';
+  import { faviconUrl, fileBasename, filterVisibleToolCalls, toolStep, type ToolStep } from '../toolSteps';
   import type { ToolCallRecord } from '../types';
 
   interface Props {
@@ -30,7 +30,7 @@
   });
   let brokenFavicons = $state<Record<string, boolean>>({});
 
-  const steps = $derived(toolCalls.map(toolStep));
+  const steps = $derived(filterVisibleToolCalls(toolCalls).map(toolStep));
 
   function isOpen(id: string): boolean {
     return toggled[id] ?? defaultOpen;

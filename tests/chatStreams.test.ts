@@ -20,6 +20,7 @@ import {
   upsertChatStreamToolCall,
   type ChatStreamMap
 } from '../src/lib/chatStreams';
+import { filterVisibleToolCalls, summarizeToolSteps } from '../src/lib/toolSteps';
 import type { ChatMessage } from '../src/lib/types';
 
 function makeMessage(id: string, chatId: string, content: string): ChatMessage {
@@ -414,5 +415,52 @@ describe('chatStreams per-chat state helpers', () => {
     // mergeLoadedMessages ignores client-side pending placeholders when DB messages arrive
     const merged = mergeLoadedMessages([existing, confirmed], [existing, pending], 'chat-1');
     expect(merged.map((m) => m.id)).toEqual(['msg-1', 'msg-2']);
+  });
+
+  test('hides internal scheduler and task-polling tool calls from live status and summaries', () => {
+    const readTool = { id: 't1', title: 'Read src/lib/schedule.ts', kind: 'read', status: 'completed' };
+    const execTool = { id: 't2', title: 'rg schedule src/', kind: 'execute', status: 'completed' };
+    const scheduleActive = { id: 't3', title: 'Run schedule', kind: 'other', status: 'in_progress' };
+    const manageTaskActive = { id: 't4', title: 'Run manage_task', kind: 'other', status: 'in_progress' };
+    const cronCreate = { id: 't5', title: 'CronCreate', kind: 'other', status: 'completed' };
+    const wakeup = { id: 't6', title: 'ScheduleWakeup: check job', kind: '', status: 'in_progress' };
+
+    // Live status skips active scheduler/polling tools and shows the active plan step instead
+    expect(
+      deriveLiveStatusLabel({
+        toolCalls: [readTool, scheduleActive, manageTaskActive, wakeup],
+        plan: [{ content: 'Build prototype UI', status: 'in_progress' }],
+        thoughts: [],
+        content: ''
+      })
+    ).toBe('Build prototype UI');
+
+    // Without an active plan or thought, falls back to the last real tool call
+    expect(
+      deriveLiveStatusLabel({
+        toolCalls: [readTool, { ...scheduleActive, status: 'completed' }, cronCreate],
+        plan: [],
+        thoughts: [],
+        content: ''
+      })
+    ).toBe('Reading schedule.ts');
+
+    // getLatestToolCall ignores scheduler tools
+    expect(getLatestToolCall([readTool, scheduleActive, manageTaskActive])).toEqual(readTool);
+    expect(getLatestToolCall([scheduleActive])).toBeNull();
+
+    // filterVisibleToolCalls and summarizeToolSteps keep real tools mentioning "schedule"
+    const visible = filterVisibleToolCalls([
+      readTool,
+      execTool,
+      scheduleActive,
+      manageTaskActive,
+      cronCreate,
+      wakeup
+    ]);
+    expect(visible).toEqual([readTool, execTool]);
+    expect(
+      summarizeToolSteps([readTool, execTool, scheduleActive, manageTaskActive, cronCreate, wakeup])
+    ).toBe('Read 1 file, ran 1 command');
   });
 });
