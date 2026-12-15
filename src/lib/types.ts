@@ -25,7 +25,14 @@ export interface ToolCallRecord {
   diff?: string | null;
 }
 
-export type ContextItemKind = 'linear' | 'slack' | 'diff' | 'quote' | 'side_chat' | 'custom';
+export type ContextItemKind =
+  | 'linear'
+  | 'slack'
+  | 'diff'
+  | 'quote'
+  | 'side_chat'
+  | 'doc_comments'
+  | 'custom';
 
 export interface AttachedContextItem {
   id: string;
@@ -582,4 +589,78 @@ declare global {
       platform: string;
     };
   }
+}
+
+export type MarkdownFileSource = 'generated' | 'modified' | 'referenced';
+
+export interface ChatMarkdownFile {
+  path: string;
+  resolved_path: string;
+  display_path: string;
+  name: string;
+  source: MarkdownFileSource;
+  exists: boolean;
+  modified_at: string | null;
+  byte_size: number | null;
+  open_comment_count: number;
+  total_comment_count: number;
+  message_id: string | null;
+}
+
+export interface ChatMarkdownFilesResponse {
+  chat_id: string;
+  workspace_root: string;
+  files: ChatMarkdownFile[];
+}
+
+export interface MarkdownFileContent {
+  path: string;
+  resolved_path: string;
+  display_path: string;
+  name: string;
+  content: string;
+  modified_at: string | null;
+  byte_size: number;
+  line_count: number;
+  content_hash: string;
+  is_markdown: boolean;
+  outside_workspace: boolean;
+}
+
+export type DocCommentStatus = 'open' | 'sent' | 'resolved';
+
+export interface DocComment {
+  id: string;
+  chat_id: string;
+  file_path: string;
+  quote: string;
+  heading: string | null;
+  block_index: number | null;
+  line_start: number | null;
+  line_end: number | null;
+  body: string;
+  status: DocCommentStatus;
+  sent_message_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateDocCommentInput {
+  file_path: string;
+  quote?: string;
+  heading?: string | null;
+  block_index?: number | null;
+  line_start?: number | null;
+  line_end?: number | null;
+  body: string;
+}
+
+export interface UpdateDocCommentInput {
+  body?: string;
+  status?: DocCommentStatus;
+  quote?: string;
+  heading?: string | null;
+  block_index?: number | null;
+  line_start?: number | null;
+  line_end?: number | null;
 }

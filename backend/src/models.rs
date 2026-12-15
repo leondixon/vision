@@ -315,7 +315,7 @@ pub struct ToolCallRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttachedContextItem {
     pub id: String,
-    pub kind: String, // "linear" | "slack" | "diff" | "custom"
+    pub kind: String, // "linear" | "slack" | "diff" | "quote" | "side_chat" | "doc_comments" | "custom"
     pub ref_id: String,
     pub title: String,
     #[serde(default)]
@@ -859,4 +859,109 @@ pub struct UpdateChangeGuideReviewedReq {
     pub diff_fingerprint: String,
     #[serde(default)]
     pub reviewed_files: Vec<String>,
+}
+
+// ============================================================================
+// Markdown Files & Inline Document Comments
+// ============================================================================
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMarkdownFile {
+    pub path: String,
+    pub resolved_path: String,
+    pub display_path: String,
+    pub name: String,
+    pub source: String, // "generated" | "modified" | "referenced"
+    pub exists: bool,
+    pub modified_at: Option<String>,
+    pub byte_size: Option<u64>,
+    pub open_comment_count: usize,
+    pub total_comment_count: usize,
+    pub message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMarkdownFilesResponse {
+    pub chat_id: String,
+    pub workspace_root: String,
+    pub files: Vec<ChatMarkdownFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarkdownFileContent {
+    pub path: String,
+    pub resolved_path: String,
+    pub display_path: String,
+    pub name: String,
+    pub content: String,
+    pub modified_at: Option<String>,
+    pub byte_size: u64,
+    pub line_count: usize,
+    pub content_hash: String,
+    pub is_markdown: bool,
+    pub outside_workspace: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DocComment {
+    pub id: String,
+    pub chat_id: String,
+    pub file_path: String,
+    pub quote: String,
+    pub heading: Option<String>,
+    pub block_index: Option<i64>,
+    pub line_start: Option<i64>,
+    pub line_end: Option<i64>,
+    pub body: String,
+    pub status: String, // "open" | "sent" | "resolved"
+    pub sent_message_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateDocCommentReq {
+    pub file_path: String,
+    #[serde(default)]
+    pub quote: String,
+    #[serde(default)]
+    pub heading: Option<String>,
+    #[serde(default)]
+    pub block_index: Option<i64>,
+    #[serde(default)]
+    pub line_start: Option<i64>,
+    #[serde(default)]
+    pub line_end: Option<i64>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UpdateDocCommentReq {
+    pub body: Option<String>,
+    pub status: Option<String>,
+    pub quote: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub heading: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub block_index: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub line_start: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub line_end: Option<Option<i64>>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct MarkDocCommentsSentReq {
+    #[serde(default)]
+    pub comment_ids: Vec<String>,
+    #[serde(default)]
+    pub sent_message_id: Option<String>,
 }

@@ -1,0 +1,2606 @@
+<script lang="ts">
+  import { onDestroy, tick, untrack } from 'svelte';
+  import {
+    ArrowLeft,
+    Check,
+    CircleAlert,
+    Code,
+    Eye,
+    FileText,
+    ListTree,
+    LoaderCircle,
+    MessageSquarePlus,
+    MessageSquareText,
+    Pencil,
+    RefreshCw,
+    RotateCcw,
+    Send,
+    Trash2,
+    X
+  } from 'lucide-svelte';
+  import { store } from '../stores/app.svelte';
+  import {
+    groupCommentsByBlock,
+    matchCommentToBlock,
+    splitMarkdownIntoBlocks,
+    type MarkdownDocBlock
+  } from '../docComments';
+  import {
+    extractMarkdownHeadings,
+    handleMarkdownClickEvent,
+    stripMarkdownForPlainText
+  } from '../markdown';
+  import { listenOutsideClick } from '../outsideClick';
+  import { computeSelectionPopoverPosition } from '../sideChat';
+  import type { DocComment, DocCommentStatus, MarkdownFileSource } from '../types';
+
+  type ViewMode = 'rendered' | 'source';
+  type CommentFilter = 'all' | DocCommentStatus;
+
+  interface CommentAnchor {
+    quote: string;
+    heading: string | null;
+    block_index: number | null;
+    line_start: number | null;
+    line_end: number | null;
+  }
+
+  interface ComposerState {
+    /** `block:<index>` in rendered view, `line:<n>` in source view: where the composer renders. */
+    slot: string;
+    anchor: CommentAnchor;
+    body: string;
+  }
+
+  interface SelectionPopover {
+    top: number;
+    left: number;
+    anchor: CommentAnchor;
+    slot: string;
+  }
+
+  const QUOTE_MAX_CHARS = 240;
+  const UPDATED_PILL_MS = 6000;
+  const FLASH_MS = 2200;
+  const FILTERS: { id: CommentFilter; label: string }[] = [
+    { id: 'all', label: 'All' },
+    { id: 'open', label: 'Open' },
+    { id: 'sent', label: 'Sent' },
+    { id: 'resolved', label: 'Resolved' }
+  ];
+  const SOURCE_LABELS: Record<MarkdownFileSource, string> = {
+    generated: 'Generated',
+    modified: 'Modified',
+    referenced: 'Referenced'
+  };
+  const STATUS_LABELS: Record<DocCommentStatus, string> = {
+    open: 'Draft',
+    sent: 'Sent',
+    resolved: 'Resolved'
+  };
+
+  const uid = Math.random().toString(36).slice(2, 9);
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+  const modKey = isMac ? '⌘' : 'Ctrl+';
+
+  let rootEl = $state<HTMLDivElement | null>(null);
+  let stageEl = $state<HTMLDivElement | null>(null);
+  let scrollEl = $state<HTMLDivElement | null>(null);
+  let outlineBtnEl = $state<HTMLButtonElement | null>(null);
+  let outlinePanelEl = $state<HTMLElement | null>(null);
+
+  let view = $state<ViewMode>('rendered');
+  let filter = $state<CommentFilter>('all');
+  let outlineOpen = $state(false);
+  let composer = $state<ComposerState | null>(null);
+  let composerBusy = $state(false);
+  let editingId = $state<string | null>(null);
+  let editDraft = $state('');
+  let confirmDeleteId = $state<string | null>(null);
+  let busyCommentIds = $state<Record<string, boolean>>({});
+  let footerBusy = $state<'send' | 'stage' | null>(null);
+  let reloading = $state(false);
+  let selectionPopover = $state<SelectionPopover | null>(null);
+  let sourceAnchorLine = $state<number | null>(null);
+  let focusedLine = $state(1);
+  let flashBlocks = $state<number[]>([]);
+  let flashSeq = 0;
+  /** Bumped on every doc switch so in-flight saves can't touch state that belongs to the next doc. */
+  let docEpoch = 0;
+  let composerReturnFocus: HTMLElement | null = null;
+
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  function later(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
+    const id = setTimeout(() => {
+      timers.delete(id);
+      fn();
+    }, ms);
+    timers.add(id);
+    return id;
+  }
+  onDestroy(() => {
+    for (const id of timers) clearTimeout(id);
+    timers.clear();
+  });
+  let flashLines = $state<{ start: number; end: number } | null>(null);
+  let updatedVisible = $state(false);
+
+  const file = $derived(store.activeDocFile);
+  const isMarkdown = $derived(file?.is_markdown ?? false);
+  const blocks = $derived(file && file.is_markdown ? splitMarkdownIntoBlocks(file.content) : []);
+  const headings = $derived(file && file.is_markdown ? extractMarkdownHeadings(file.content) : []);
+  const sourceLines = $derived(file ? file.content.replace(/\r\n/g, '\n').split('\n') : []);
+  // A reload can shrink the file; keep exactly one line button in the tab order.
+  const tabbableLine = $derived(Math.min(Math.max(1, focusedLine), Math.max(1, sourceLines.length)));
+  const comments = $derived(store.activeDocComments);
+  const filteredComments = $derived(
+    filter === 'all' ? comments : comments.filter((c) => c.status === filter)
+  );
+  const filterCounts = $derived({
+    all: comments.length,
+    open: comments.filter((c) => c.status === 'open').length,
+    sent: comments.filter((c) => c.status === 'sent').length,
+    resolved: comments.filter((c) => c.status === 'resolved').length
+  });
+  const grouped = $derived(groupCommentsByBlock(filteredComments, blocks));
+  const openCount = $derived(store.activeDocOpenCommentCount);
+  const fileOptions = $derived.by(() => {
+    const options = store.chatMarkdownFiles.map((f) => ({ path: f.path, label: f.display_path || f.name }));
+    if (file && !options.some((o) => o.path === file.path)) {
+      options.unshift({ path: file.path, label: file.display_path || file.name });
+    }
+    return options;
+  });
+
+  /** Source view: comments sit under the line they anchor to (line_end, else line_start). */
+  const sourceGrouping = $derived.by(() => {
+    const byLine = new Map<number, DocComment[]>();
+    const unanchored: DocComment[] = [];
+    const lineCount = sourceLines.length;
+    for (const comment of filteredComments) {
+      let line = comment.line_end ?? comment.line_start;
+      if (line === null && blocks.length > 0) {
+        const blockIndex = matchCommentToBlock(comment, blocks);
+        line = blockIndex === null ? null : blocks[blockIndex].lineEnd;
+      }
+      if (line === null || line < 1 || line > lineCount) {
+        unanchored.push(comment);
+        continue;
+      }
+      const bucket = byLine.get(line);
+      if (bucket) bucket.push(comment);
+      else byLine.set(line, [comment]);
+    }
+    return { byLine, unanchored };
+  });
+
+  const unanchoredComments = $derived(
+    view === 'rendered' && isMarkdown ? grouped.unanchored : sourceGrouping.unanchored
+  );
+
+  const sourceSelection = $derived.by(() => {
+    if (!composer || !composer.slot.startsWith('line:')) return null;
+    const start = composer.anchor.line_start;
+    const end = composer.anchor.line_end;
+    if (start === null || end === null) return null;
+    return { start, end };
+  });
+
+  // Reset per-document UI state whenever a different file is opened.
+  let lastDocPath: string | null = null;
+  $effect(() => {
+    const path = file?.path ?? null;
+    const markdown = file?.is_markdown ?? false;
+    if (path === lastDocPath) return;
+    lastDocPath = path;
+    untrack(() => {
+      docEpoch++;
+      flashSeq++;
+      for (const id of timers) clearTimeout(id);
+      timers.clear();
+      view = markdown ? 'rendered' : 'source';
+      composer = null;
+      composerBusy = false;
+      composerReturnFocus = null;
+      editingId = null;
+      editDraft = '';
+      busyCommentIds = {};
+      confirmDeleteId = null;
+      flashBlocks = [];
+      flashLines = null;
+      selectionPopover = null;
+      sourceAnchorLine = null;
+      outlineOpen = false;
+      focusedLine = 1;
+      scrollEl?.scrollTo({ top: 0 });
+    });
+  });
+
+  $effect(() => {
+    if (!store.activeDocUpdatedAt) {
+      updatedVisible = false;
+      return;
+    }
+    updatedVisible = true;
+    const timer = setTimeout(() => (updatedVisible = false), UPDATED_PILL_MS);
+    return () => clearTimeout(timer);
+  });
+
+  function prefersReducedMotion(): boolean {
+    return (
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
+    );
+  }
+
+  function scrollIntoViewEl(el: Element | null | undefined, block: ScrollLogicalPosition = 'center') {
+    el?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block });
+  }
+
+  // `#L10-L20` links: scroll to and briefly flash the matching block or source lines.
+  let lastHighlight: object | null = null;
+  $effect(() => {
+    const range = store.activeDocHighlightRange;
+    const loaded = file;
+    if (!range || !loaded || range === lastHighlight) return;
+    lastHighlight = range;
+    const start = range.start;
+    const end = Math.max(range.end ?? start, start);
+    untrack(() => {
+      void flashRange(start, end);
+    });
+  });
+
+  async function flashRange(start: number, end: number) {
+    await tick();
+    if (view === 'rendered' && isMarkdown) {
+      let targets = blocks.filter((b) => b.lineStart <= end && b.lineEnd >= start);
+      if (targets.length === 0) {
+        const next = blocks.find((b) => b.lineStart >= start);
+        targets = next ? [next] : [];
+      }
+      if (targets.length === 0) return;
+      const indices = targets.map((b) => b.blockIndex);
+      const seq = ++flashSeq;
+      flashBlocks = indices;
+      scrollIntoViewEl(
+        scrollEl?.querySelector(`[data-block-index="${indices[0]}"]`),
+        indices.length > 1 ? 'start' : 'center'
+      );
+      later(() => {
+        if (seq === flashSeq) flashBlocks = [];
+      }, FLASH_MS);
+      return;
+    }
+    const clampedStart = Math.min(Math.max(1, start), sourceLines.length);
+    const clampedEnd = Math.min(Math.max(clampedStart, end), sourceLines.length);
+    const seq = ++flashSeq;
+    flashLines = { start: clampedStart, end: clampedEnd };
+    focusedLine = clampedStart;
+    scrollIntoViewEl(scrollEl?.querySelector(`[data-line="${clampedStart}"]`));
+    later(() => {
+      if (seq === flashSeq) flashLines = null;
+    }, FLASH_MS);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Anchors & quotes
+  // ---------------------------------------------------------------------------
+
+  /** Truncated without an ellipsis so the quote stays a substring of the block for re-anchoring. */
+  function clipQuote(text: string): string {
+    const clean = text.replace(/[ \t]+\n/g, '\n').trim();
+    if (clean.length <= QUOTE_MAX_CHARS) return clean;
+    const cut = clean.slice(0, QUOTE_MAX_CHARS);
+    const lastSpace = cut.lastIndexOf(' ');
+    return (lastSpace > QUOTE_MAX_CHARS * 0.6 ? cut.slice(0, lastSpace) : cut).trim();
+  }
+
+  function blockQuote(block: MarkdownDocBlock): string {
+    if (block.kind === 'hr') return '';
+    if (block.kind === 'code') {
+      return clipQuote(block.raw.split('\n').slice(1, -1).join('\n') || block.raw);
+    }
+    return clipQuote(stripMarkdownForPlainText(block.raw));
+  }
+
+  function blockAnchor(block: MarkdownDocBlock): CommentAnchor {
+    return {
+      quote: blockQuote(block),
+      heading: block.heading,
+      block_index: block.blockIndex,
+      line_start: block.lineStart,
+      line_end: block.lineEnd
+    };
+  }
+
+  function lineAnchor(start: number, end: number): CommentAnchor {
+    const lo = Math.min(start, end);
+    const hi = Math.max(start, end);
+    const block = blocks.find((b) => b.lineStart <= lo && b.lineEnd >= lo) ?? null;
+    return {
+      quote: clipQuote(sourceLines.slice(lo - 1, hi).join('\n')),
+      heading: block?.heading ?? null,
+      block_index: block?.blockIndex ?? null,
+      line_start: lo,
+      line_end: hi
+    };
+  }
+
+  function formatLines(start: number | null, end: number | null): string {
+    if (start === null) return '';
+    if (end === null || end === start) return `L${start}`;
+    return `L${start}–${end}`;
+  }
+
+  function locationLabel(a: { heading: string | null; line_start: number | null; line_end: number | null }): string {
+    return [a.heading ? `§ ${a.heading}` : '', formatLines(a.line_start, a.line_end)]
+      .filter(Boolean)
+      .join(' · ');
+  }
+
+  function blockAriaLabel(block: MarkdownDocBlock): string {
+    const where = locationLabel({
+      heading: block.heading,
+      line_start: block.lineStart,
+      line_end: block.lineEnd
+    })
+      .replace('§ ', 'section ')
+      .replace(' · ', ', ')
+      .replace(/L(\d+)–(\d+)/, 'lines $1 to $2')
+      .replace(/L(\d+)/, 'line $1');
+    return `Add comment on ${block.kind}${where ? `, ${where}` : ''}`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Composer
+  // ---------------------------------------------------------------------------
+
+  async function openComposer(slot: string, anchor: CommentAnchor, returnFocus?: HTMLElement | null) {
+    const active = document.activeElement;
+    composerReturnFocus =
+      returnFocus ??
+      (active instanceof HTMLElement && rootEl?.contains(active) && !active.closest('.composer')
+        ? active
+        : composerReturnFocus);
+    selectionPopover = null;
+    outlineOpen = false;
+    const keepBody = composer?.body ?? '';
+    composer = { slot, anchor, body: keepBody };
+    await tick();
+    const textarea = rootEl?.querySelector<HTMLTextAreaElement>('.composer textarea');
+    textarea?.focus();
+    scrollIntoViewEl(textarea?.closest('.composer'), 'nearest');
+  }
+
+  function slotFocusTarget(slot: string): HTMLElement | null {
+    const [kind, value] = slot.split(':');
+    const selector =
+      kind === 'block'
+        ? `[data-block-index="${value}"] .block-comment-btn`
+        : `[data-line="${value}"] .ln`;
+    return rootEl?.querySelector<HTMLElement>(selector) ?? null;
+  }
+
+  function closeComposer(restoreFocus = true) {
+    const slot = composer?.slot ?? null;
+    const target = composerReturnFocus;
+    composer = null;
+    composerReturnFocus = null;
+    sourceAnchorLine = null;
+    if (!restoreFocus || !slot) return;
+    void tick().then(() => {
+      const el = target?.isConnected ? target : slotFocusTarget(slot);
+      el?.focus({ preventScroll: true });
+    });
+  }
+
+  async function submitComposer() {
+    if (!composer || !file || composerBusy) return;
+    const body = composer.body.trim();
+    if (!body) return;
+    composerBusy = true;
+    const epoch = docEpoch;
+    const { anchor } = composer;
+    const created = await store.addDocComment({
+      file_path: file.path,
+      quote: anchor.quote,
+      heading: anchor.heading,
+      block_index: anchor.block_index,
+      line_start: anchor.line_start,
+      line_end: anchor.line_end,
+      body
+    });
+    if (epoch !== docEpoch) return;
+    composerBusy = false;
+    if (!created) return;
+    closeComposer();
+    if (filter !== 'all' && filter !== 'open') filter = 'all';
+  }
+
+  function handleComposerKeydown(e: KeyboardEvent) {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      void submitComposer();
+    } else if (e.key === 'Escape') {
+      // Keep Escape from also closing the drawer.
+      e.preventDefault();
+      e.stopPropagation();
+      closeComposer();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Text selection → "Add comment"
+  // ---------------------------------------------------------------------------
+
+  function closestBlockEl(node: Node | null): HTMLElement | null {
+    const el = node instanceof HTMLElement ? node : node?.parentElement;
+    return el?.closest<HTMLElement>('[data-block-index]') ?? null;
+  }
+
+  function updateSelectionPopover() {
+    if (!stageEl || !scrollEl || view !== 'rendered' || !isMarkdown) {
+      selectionPopover = null;
+      return;
+    }
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      selectionPopover = null;
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    // Both ends must sit in document prose; a drag into a comment card would quote its UI labels.
+    const ends = [range.startContainer, range.endContainer].map((node) =>
+      node instanceof Element ? node : node.parentElement
+    );
+    if (
+      ends.some(
+        (el) =>
+          !el ||
+          !el.closest('.block-body') ||
+          !scrollEl!.contains(el) ||
+          el.closest('textarea, input, button, .comment-card, .composer')
+      )
+    ) {
+      selectionPopover = null;
+      return;
+    }
+    const startBlockEl = closestBlockEl(range.startContainer);
+    const endBlockEl = closestBlockEl(range.endContainer) ?? startBlockEl;
+    if (!startBlockEl) {
+      selectionPopover = null;
+      return;
+    }
+    const text = sel.toString().trim();
+    if (!text) {
+      selectionPopover = null;
+      return;
+    }
+    const startBlock = blocks[Number(startBlockEl.dataset.blockIndex)];
+    const endBlock = blocks[Number(endBlockEl?.dataset.blockIndex)] ?? startBlock;
+    if (!startBlock) {
+      selectionPopover = null;
+      return;
+    }
+    const rect = range.getBoundingClientRect();
+    const stageRect = stageEl.getBoundingClientRect();
+    if (rect.bottom < stageRect.top || rect.top > stageRect.bottom) {
+      selectionPopover = null;
+      return;
+    }
+    const pos = computeSelectionPopoverPosition(rect, stageRect, { width: 136, height: 30 });
+    selectionPopover = {
+      top: pos.top,
+      left: pos.left,
+      slot: `block:${endBlock.blockIndex}`,
+      anchor: {
+        quote: clipQuote(text),
+        heading: startBlock.heading,
+        block_index: startBlock.blockIndex,
+        line_start: startBlock.lineStart,
+        line_end: Math.max(endBlock.lineEnd, startBlock.lineEnd)
+      }
+    };
+  }
+
+  function commentOnSelection() {
+    const pending = selectionPopover;
+    if (!pending) return;
+    window.getSelection()?.removeAllRanges();
+    void openComposer(pending.slot, pending.anchor, slotFocusTarget(pending.slot));
+  }
+
+  /** App-level modals own Escape and shortcuts while open; the viewer's capture listeners stand down. */
+  const appModalOpen = $derived(
+    store.settingsOpen ||
+      store.searchOpen ||
+      store.projectModalOpen ||
+      store.handoffModalOpen ||
+      store.lightboxAttachment !== null
+  );
+
+  $effect(() => {
+    if (!appModalOpen) return;
+    untrack(() => {
+      selectionPopover = null;
+      outlineOpen = false;
+    });
+  });
+
+  $effect(() => {
+    if (!file) return;
+    const onSelectionChange = () => updateSelectionPopover();
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => document.removeEventListener('selectionchange', onSelectionChange);
+  });
+
+  // Capture phase so the shortcut and Escape win over the app-level drawer toggle.
+  $effect(() => {
+    if (!selectionPopover) return;
+    const onKeydown = (e: KeyboardEvent) => {
+      if (appModalOpen) return;
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.code === 'KeyC') {
+        e.preventDefault();
+        e.stopPropagation();
+        commentOnSelection();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        selectionPopover = null;
+        window.getSelection()?.removeAllRanges();
+      }
+    };
+    window.addEventListener('keydown', onKeydown, true);
+    return () => window.removeEventListener('keydown', onKeydown, true);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Outline popover
+  // ---------------------------------------------------------------------------
+
+  $effect(() => {
+    if (!outlineOpen) return;
+    const stopOutside = listenOutsideClick(
+      () => [outlinePanelEl, outlineBtnEl],
+      () => (outlineOpen = false)
+    );
+    const onKeydown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || appModalOpen) return;
+      e.preventDefault();
+      e.stopPropagation();
+      outlineOpen = false;
+      outlineBtnEl?.focus();
+    };
+    window.addEventListener('keydown', onKeydown, true);
+    void tick().then(() => outlinePanelEl?.querySelector<HTMLButtonElement>('button')?.focus());
+    return () => {
+      stopOutside();
+      window.removeEventListener('keydown', onKeydown, true);
+    };
+  });
+
+  function jumpToHeading(id: string) {
+    outlineOpen = false;
+    if (view !== 'rendered') view = 'rendered';
+    void tick().then(() => {
+      const target = scrollEl?.querySelector<HTMLElement>(`#${CSS.escape(id)}`);
+      if (!target) return;
+      scrollIntoViewEl(target, 'start');
+      // The outline item that had focus is gone; land keyboard users on the heading itself.
+      target.setAttribute('tabindex', '-1');
+      target.focus({ preventScroll: true });
+      const blockEl = target.closest<HTMLElement>('[data-block-index]');
+      if (blockEl) {
+        const seq = ++flashSeq;
+        flashBlocks = [Number(blockEl.dataset.blockIndex)];
+        later(() => {
+          if (seq === flashSeq) flashBlocks = [];
+        }, FLASH_MS);
+      }
+    });
+  }
+
+  function handleOutlineKeydown(e: KeyboardEvent) {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return;
+    const items = Array.from(outlinePanelEl?.querySelectorAll<HTMLButtonElement>('button') ?? []);
+    if (items.length === 0) return;
+    e.preventDefault();
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    let next = 0;
+    if (e.key === 'End') next = items.length - 1;
+    else if (e.key === 'ArrowDown') next = Math.min(items.length - 1, current + 1);
+    else if (e.key === 'ArrowUp') next = Math.max(0, current - 1);
+    items[next].focus();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendered content clicks (links, anchors, copy buttons)
+  // ---------------------------------------------------------------------------
+
+  /** `./x.md` / `../x.md` inside a doc are relative to that doc, not the workspace root. */
+  function resolveDocRelative(target: string): string {
+    if (!file || !/^\.\.?[\\/]/.test(target)) return target;
+    const base = file.path.replace(/\\/g, '/');
+    const isAbsolute = base.startsWith('/');
+    const segments = base.split('/').filter(Boolean);
+    segments.pop();
+    // `..` never climbs above `/` or a Windows drive root.
+    const drive = !isAbsolute && /^[A-Za-z]:$/.test(segments[0] ?? '') ? segments.shift()! : null;
+    const rooted = isAbsolute || drive !== null;
+    for (const part of target.replace(/\\/g, '/').split('/')) {
+      if (!part || part === '.') continue;
+      if (part !== '..') segments.push(part);
+      else if (segments.length > 0 && segments[segments.length - 1] !== '..') segments.pop();
+      else if (!rooted) segments.push('..');
+    }
+    const joined = [drive, ...segments].filter(Boolean).join('/');
+    return isAbsolute ? `/${joined}` : joined;
+  }
+
+  async function copyCode(code: string): Promise<boolean> {
+    try {
+      if (window.clankers?.copyText) await window.clankers.copyText(code);
+      else await navigator.clipboard.writeText(code);
+      store.showToast('Code copied', { variant: 'success' });
+      return true;
+    } catch (err) {
+      const reason = err instanceof Error && err.message ? `: ${err.message}` : '';
+      store.showToast(`Couldn't copy code${reason}`, { variant: 'error' });
+      return false;
+    }
+  }
+
+  function handleRenderedClick(e: MouseEvent) {
+    handleMarkdownClickEvent(e, {
+      onCopyCode: copyCode,
+      onOpenFile: (filePath, lineStart, lineEnd) =>
+        void store.openDocFile(resolveDocRelative(filePath), lineStart, lineEnd),
+      onOpenUrl: (url) => {
+        if (window.clankers?.openExternal) void window.clankers.openExternal(url);
+        else window.open(url, '_blank', 'noopener,noreferrer');
+      },
+      onAnchor: (id) => jumpToHeading(id)
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Source view line selection
+  // ---------------------------------------------------------------------------
+
+  function handleLineClick(e: MouseEvent, line: number) {
+    focusedLine = line;
+    if (e.shiftKey && sourceAnchorLine !== null) {
+      const lo = Math.min(sourceAnchorLine, line);
+      const hi = Math.max(sourceAnchorLine, line);
+      void openComposer(`line:${hi}`, lineAnchor(lo, hi));
+      return;
+    }
+    sourceAnchorLine = line;
+    void openComposer(`line:${line}`, lineAnchor(line, line));
+  }
+
+  function handleLineKeydown(e: KeyboardEvent, line: number) {
+    let next = line;
+    if (e.key === 'ArrowDown') next = Math.min(sourceLines.length, line + 1);
+    else if (e.key === 'ArrowUp') next = Math.max(1, line - 1);
+    else if (e.key === 'Home') next = 1;
+    else if (e.key === 'End') next = sourceLines.length;
+    else if (e.key === 'PageDown') next = Math.min(sourceLines.length, line + 20);
+    else if (e.key === 'PageUp') next = Math.max(1, line - 20);
+    else return;
+    e.preventDefault();
+    focusedLine = next;
+    const btn = scrollEl?.querySelector<HTMLButtonElement>(`[data-line="${next}"] .ln`);
+    btn?.focus();
+    btn?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function lineInRange(line: number, range: { start: number; end: number } | null): boolean {
+    return range !== null && line >= range.start && line <= range.end;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Comment actions
+  // ---------------------------------------------------------------------------
+
+  function setBusy(id: string, busy: boolean) {
+    busyCommentIds = { ...busyCommentIds, [id]: busy };
+  }
+
+  async function startEdit(comment: DocComment) {
+    editingId = comment.id;
+    editDraft = comment.body;
+    confirmDeleteId = null;
+    await tick();
+    rootEl?.querySelector<HTMLTextAreaElement>(`#edit-${uid}-${comment.id}`)?.focus();
+  }
+
+  function stopEdit(commentId: string) {
+    if (editingId !== commentId) return;
+    editingId = null;
+    editDraft = '';
+    void tick().then(() =>
+      rootEl
+        ?.querySelector<HTMLElement>(`[data-comment-id="${CSS.escape(commentId)}"] .c-act-edit`)
+        ?.focus({ preventScroll: true })
+    );
+  }
+
+  async function saveEdit(comment: DocComment) {
+    const body = editDraft.trim();
+    if (!body) return;
+    if (body === comment.body.trim()) {
+      stopEdit(comment.id);
+      return;
+    }
+    const epoch = docEpoch;
+    setBusy(comment.id, true);
+    const updated = await store.updateDocComment(comment.id, { body });
+    if (epoch !== docEpoch) return;
+    setBusy(comment.id, false);
+    if (updated) stopEdit(comment.id);
+  }
+
+  function handleEditKeydown(e: KeyboardEvent, comment: DocComment) {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      void saveEdit(comment);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      stopEdit(comment.id);
+    }
+  }
+
+  async function withCommentBusy(commentId: string, work: () => Promise<unknown>) {
+    const epoch = docEpoch;
+    setBusy(commentId, true);
+    try {
+      await work();
+    } finally {
+      if (epoch === docEpoch) setBusy(commentId, false);
+    }
+  }
+
+  function setStatus(comment: DocComment, status: DocCommentStatus) {
+    return withCommentBusy(comment.id, () => store.updateDocComment(comment.id, { status }));
+  }
+
+  function sendOne(comment: DocComment) {
+    return withCommentBusy(comment.id, () => store.sendDocCommentsToChat([comment]));
+  }
+
+  let deleteConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+  async function requestDelete(comment: DocComment) {
+    if (deleteConfirmTimer) clearTimeout(deleteConfirmTimer);
+    if (confirmDeleteId !== comment.id) {
+      confirmDeleteId = comment.id;
+      deleteConfirmTimer = later(() => {
+        if (confirmDeleteId === comment.id) confirmDeleteId = null;
+      }, 4000);
+      return;
+    }
+    confirmDeleteId = null;
+    await withCommentBusy(comment.id, () => store.deleteDocComment(comment.id));
+  }
+
+  async function sendAll() {
+    footerBusy = 'send';
+    await store.sendDocCommentsToChat();
+    footerBusy = null;
+  }
+
+  function stageAll() {
+    footerBusy = 'stage';
+    store.stageDocCommentsInComposer();
+    footerBusy = null;
+  }
+
+  async function reload() {
+    if (reloading) return;
+    reloading = true;
+    try {
+      // Lists first (comments + counts), then a non-silent read so a deleted/unreadable file surfaces its error.
+      if (store.activeDocFile) await store.refreshChatMarkdownFiles();
+      await store.reloadActiveDoc();
+    } finally {
+      reloading = false;
+    }
+  }
+
+  function switchFile(path: string) {
+    if (!path || path === file?.path) return;
+    void store.openDocFile(path);
+  }
+
+  function formatBytes(bytes: number | null): string {
+    if (bytes === null) return '';
+    if (bytes < 1024) return `${bytes} B`;
+    return `${(bytes / 1024).toFixed(bytes < 10240 ? 1 : 0)} KB`;
+  }
+
+  function relativeTime(iso: string | null): string {
+    if (!iso) return '';
+    const ms = Date.now() - new Date(iso).getTime();
+    if (!Number.isFinite(ms)) return '';
+    const min = Math.round(ms / 60000);
+    if (min < 1) return 'just now';
+    if (min < 60) return `${min}m ago`;
+    const hr = Math.round(min / 60);
+    if (hr < 24) return `${hr}h ago`;
+    return new Date(iso).toLocaleDateString();
+  }
+
+  const readyLabel = $derived(
+    openCount === 1 ? '1 inline comment ready' : `${openCount} inline comments ready`
+  );
+</script>
+
+{#snippet commentComposer(state: ComposerState)}
+  {@const textareaId = `doc-composer-${uid}`}
+  {@const location = locationLabel(state.anchor)}
+  <form
+    class="composer"
+    aria-label="New inline comment"
+    onsubmit={(e) => {
+      e.preventDefault();
+      void submitComposer();
+    }}
+  >
+    <div class="composer-head">
+      <MessageSquarePlus size={13} aria-hidden="true" />
+      <label for={textareaId}>New comment</label>
+      {#if location}
+        <span class="loc-badge">{location}</span>
+      {/if}
+    </div>
+    {#if state.anchor.quote}
+      <blockquote class="comment-quote">{state.anchor.quote}</blockquote>
+    {/if}
+    <textarea
+      id={textareaId}
+      rows="3"
+      placeholder="What should change here?"
+      bind:value={state.body}
+      onkeydown={handleComposerKeydown}
+      disabled={composerBusy}
+      aria-describedby={`${textareaId}-hint`}
+    ></textarea>
+    <div class="composer-actions">
+      <span id={`${textareaId}-hint`} class="kbd-hint">{modKey}↵ to add · Esc to cancel</span>
+      <button type="button" class="btn btn-ghost btn-sm" onclick={() => closeComposer()}>
+        Cancel
+      </button>
+      <button
+        type="submit"
+        class="btn btn-primary btn-sm"
+        disabled={composerBusy || !state.body.trim()}
+      >
+        {#if composerBusy}<LoaderCircle size={12} class="spin" aria-hidden="true" />{/if}
+        Comment
+      </button>
+    </div>
+  </form>
+{/snippet}
+
+{#snippet commentCard(comment: DocComment)}
+  {@const busy = busyCommentIds[comment.id] ?? false}
+  {@const location = locationLabel(comment)}
+  {@const editing = editingId === comment.id}
+  <article
+    data-comment-id={comment.id}
+    class="comment-card status-{comment.status}"
+    aria-label={`${STATUS_LABELS[comment.status]} comment${location ? ` on ${location}` : ''}`}
+    aria-busy={busy}
+  >
+    <header class="comment-head">
+      <span class="status-pill status-{comment.status}">{STATUS_LABELS[comment.status]}</span>
+      {#if location}
+        <span class="loc-badge" title={location}>{location}</span>
+      {/if}
+      <time class="comment-time" datetime={comment.updated_at} title={new Date(comment.updated_at).toLocaleString()}>
+        {relativeTime(comment.updated_at)}
+      </time>
+    </header>
+    {#if comment.quote.trim()}
+      <blockquote class="comment-quote">{comment.quote}</blockquote>
+    {/if}
+    {#if editing}
+      <div class="edit-box">
+        <label for={`edit-${uid}-${comment.id}`} class="sr-only">Edit comment</label>
+        <textarea
+          id={`edit-${uid}-${comment.id}`}
+          rows="3"
+          bind:value={editDraft}
+          onkeydown={(e) => handleEditKeydown(e, comment)}
+          disabled={busy}
+        ></textarea>
+        <div class="composer-actions">
+          <span class="kbd-hint">{modKey}↵ to save · Esc to cancel</span>
+          <button type="button" class="btn btn-ghost btn-sm" onclick={() => stopEdit(comment.id)}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            disabled={busy || !editDraft.trim()}
+            onclick={() => void saveEdit(comment)}
+          >
+            Save
+          </button>
+        </div>
+      </div>
+    {:else}
+      <p class="comment-body selectable">{comment.body}</p>
+      <div class="comment-actions" role="group" aria-label="Comment actions">
+        {#if comment.status === 'open'}
+          <button
+            type="button"
+            class="c-act primary"
+            disabled={busy}
+            onclick={() => void sendOne(comment)}
+            title="Send this comment to the chat"
+          >
+            <Send size={12} aria-hidden="true" /> Send
+          </button>
+        {/if}
+        <button type="button" class="c-act c-act-edit" disabled={busy} onclick={() => void startEdit(comment)}>
+          <Pencil size={12} aria-hidden="true" /> Edit
+        </button>
+        {#if comment.status === 'resolved'}
+          <button
+            type="button"
+            class="c-act"
+            disabled={busy}
+            onclick={() => void setStatus(comment, 'open')}
+          >
+            <RotateCcw size={12} aria-hidden="true" /> Reopen
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="c-act"
+            disabled={busy}
+            onclick={() => void setStatus(comment, 'resolved')}
+          >
+            <Check size={12} aria-hidden="true" /> Resolve
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="c-act danger"
+          class:confirming={confirmDeleteId === comment.id}
+          disabled={busy}
+          aria-label={confirmDeleteId === comment.id ? 'Confirm delete comment' : 'Delete comment'}
+          onclick={() => void requestDelete(comment)}
+        >
+          <Trash2 size={12} aria-hidden="true" />
+          {confirmDeleteId === comment.id ? 'Confirm' : 'Delete'}
+        </button>
+      </div>
+    {/if}
+  </article>
+{/snippet}
+
+<div class="doc-viewer" bind:this={rootEl}>
+  {#if store.activeDocError && !file}
+    <div class="doc-state" role="alert">
+      <CircleAlert size={20} aria-hidden="true" />
+      <p class="state-title">Couldn't open document</p>
+      <p class="state-desc selectable">{store.activeDocError}</p>
+      {#if store.activeDocPath}
+        <code class="state-path selectable">{store.activeDocPath}</code>
+      {/if}
+      <div class="state-actions">
+        <button type="button" class="btn btn-secondary" onclick={() => store.closeActiveDoc()}>
+          <ArrowLeft size={13} aria-hidden="true" /> All documents
+        </button>
+        <button type="button" class="btn btn-primary" onclick={() => void reload()} disabled={reloading}>
+          <RefreshCw size={13} aria-hidden="true" /> Retry
+        </button>
+      </div>
+    </div>
+  {:else if store.activeDocLoading && !file}
+    <div class="doc-loading" role="status" aria-live="polite">
+      <span class="sr-only">Loading document…</span>
+      <div class="skeleton bar w40" aria-hidden="true"></div>
+      <div class="skeleton bar w90" aria-hidden="true"></div>
+      <div class="skeleton bar w75" aria-hidden="true"></div>
+      <div class="skeleton bar w85" aria-hidden="true"></div>
+      <div class="skeleton bar w60" aria-hidden="true"></div>
+    </div>
+  {:else if file}
+    <div class="doc-topbar">
+      <div class="topbar-row">
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => store.closeActiveDoc()}
+          aria-label="Back to all documents"
+          title="All documents"
+        >
+          <ArrowLeft size={14} />
+        </button>
+        {#if fileOptions.length > 1}
+          <label for={`doc-switch-${uid}`} class="sr-only">Switch document</label>
+          <select
+            id={`doc-switch-${uid}`}
+            class="file-switch"
+            value={file.path}
+            title={file.display_path}
+            onchange={(e) => switchFile((e.currentTarget as HTMLSelectElement).value)}
+          >
+            {#each fileOptions as option (option.path)}
+              <option value={option.path}>{option.label}</option>
+            {/each}
+          </select>
+        {:else}
+          <span class="file-title" title={file.display_path}>
+            <FileText size={13} aria-hidden="true" />
+            <span class="file-name">{file.name}</span>
+          </span>
+        {/if}
+        {#if updatedVisible}
+          <span class="updated-pill" role="status">
+            Updated
+            <button
+              type="button"
+              class="updated-dismiss"
+              aria-label="Dismiss updated notice"
+              onclick={() => (updatedVisible = false)}
+            >
+              <X size={10} />
+            </button>
+          </span>
+        {/if}
+        <span class="topbar-spacer"></span>
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => void reload()}
+          disabled={reloading || store.activeDocLoading}
+          aria-label="Reload document"
+          title="Reload"
+        >
+          <RefreshCw size={13} class={reloading || store.activeDocLoading ? 'spin' : ''} />
+        </button>
+      </div>
+
+      <div class="topbar-row tools">
+        <div class="segmented" role="group" aria-label="Document view">
+          <button
+            type="button"
+            class="seg"
+            class:active={view === 'rendered'}
+            aria-pressed={view === 'rendered'}
+            disabled={!isMarkdown}
+            title={isMarkdown ? 'Rendered markdown' : 'Only markdown files can be rendered'}
+            onclick={() => {
+              view = 'rendered';
+              closeComposer(false);
+            }}
+          >
+            <Eye size={12} aria-hidden="true" /> Rendered
+          </button>
+          <button
+            type="button"
+            class="seg"
+            class:active={view === 'source'}
+            aria-pressed={view === 'source'}
+            onclick={() => {
+              view = 'source';
+              selectionPopover = null;
+              closeComposer(false);
+            }}
+          >
+            <Code size={12} aria-hidden="true" /> Source
+          </button>
+        </div>
+
+        {#if headings.length > 0}
+          <div class="outline-wrap">
+            <button
+              bind:this={outlineBtnEl}
+              type="button"
+              class="tool-btn"
+              class:active={outlineOpen}
+              aria-expanded={outlineOpen}
+              aria-controls={`doc-outline-${uid}`}
+              onclick={() => (outlineOpen = !outlineOpen)}
+            >
+              <ListTree size={12} aria-hidden="true" /> Outline
+            </button>
+            {#if outlineOpen}
+              <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+              <nav
+                bind:this={outlinePanelEl}
+                id={`doc-outline-${uid}`}
+                class="outline-pop"
+                aria-label="Document outline"
+                onkeydown={handleOutlineKeydown}
+              >
+                <ul>
+                  {#each headings as h (h.id)}
+                    <li>
+                      <button
+                        type="button"
+                        class="outline-item lvl-{Math.min(h.level, 4)}"
+                        onclick={() => jumpToHeading(h.id)}
+                      >
+                        {h.text}
+                      </button>
+                    </li>
+                  {/each}
+                </ul>
+              </nav>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="segmented filters" role="group" aria-label="Filter comments">
+          {#each FILTERS as f (f.id)}
+            <button
+              type="button"
+              class="seg"
+              class:active={filter === f.id}
+              aria-pressed={filter === f.id}
+              aria-label={`${f.label} comments (${filterCounts[f.id]})`}
+              onclick={() => (filter = f.id)}
+            >
+              {f.label}
+              {#if filterCounts[f.id] > 0}
+                <span class="seg-count" aria-hidden="true">{filterCounts[f.id]}</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      </div>
+    </div>
+
+    <div class="doc-stage" bind:this={stageEl}>
+      <div
+        class="doc-scroll"
+        bind:this={scrollEl}
+        onscroll={() => {
+          if (selectionPopover) updateSelectionPopover();
+        }}
+      >
+        <p class="doc-path selectable" title={file.resolved_path}>
+          {file.display_path}
+          {#if file.outside_workspace}<span class="meta-tag">outside workspace</span>{/if}
+          <span class="meta-dim">· {file.line_count} lines · {formatBytes(file.byte_size)}</span>
+        </p>
+
+        {#if view === 'rendered' && isMarkdown}
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="doc-rendered" onclick={handleRenderedClick}>
+            {#each blocks as block (block.blockIndex)}
+              {@const blockComments = grouped.byBlock.get(block.blockIndex) ?? []}
+              {@const slot = `block:${block.blockIndex}`}
+              <div
+                class="doc-block kind-{block.kind}"
+                class:flash={flashBlocks.includes(block.blockIndex)}
+                class:targeted={composer?.slot === slot}
+                data-block-index={block.blockIndex}
+              >
+                <div class="md-content block-body selectable">{@html block.html}</div>
+                <button
+                  type="button"
+                  class="block-comment-btn"
+                  aria-label={blockAriaLabel(block)}
+                  title="Comment on this block"
+                  onclick={() => void openComposer(slot, blockAnchor(block))}
+                >
+                  <MessageSquarePlus size={12} aria-hidden="true" />
+                  <span>Comment</span>
+                </button>
+              </div>
+              {#if blockComments.length > 0 || composer?.slot === slot}
+                <div class="inline-thread">
+                  {#each blockComments as comment (comment.id)}
+                    {@render commentCard(comment)}
+                  {/each}
+                  {#if composer && composer.slot === slot}
+                    {@render commentComposer(composer)}
+                  {/if}
+                </div>
+              {/if}
+            {:else}
+              <p class="empty-doc">This document is empty.</p>
+            {/each}
+          </div>
+        {:else}
+          <div class="doc-source" role="group" aria-label={`Source of ${file.name}`}>
+            <p class="src-hint">Click a line number to comment · Shift+click to select a range</p>
+            {#each sourceLines as text, i (i)}
+              {@const line = i + 1}
+              {@const lineComments = sourceGrouping.byLine.get(line) ?? []}
+              <div
+                class="src-row"
+                class:selected={lineInRange(line, sourceSelection)}
+                class:flash={lineInRange(line, flashLines)}
+                data-line={line}
+              >
+                <button
+                  type="button"
+                  class="ln"
+                  tabindex={line === tabbableLine ? 0 : -1}
+                  aria-label={`Comment on line ${line}`}
+                  onclick={(e) => handleLineClick(e, line)}
+                  onkeydown={(e) => handleLineKeydown(e, line)}
+                >
+                  {line}
+                </button>
+                <code class="src-text selectable">{text || ' '}</code>
+              </div>
+              {#if lineComments.length > 0 || composer?.slot === `line:${line}`}
+                <div class="inline-thread source-thread">
+                  {#each lineComments as comment (comment.id)}
+                    {@render commentCard(comment)}
+                  {/each}
+                  {#if composer && composer.slot === `line:${line}`}
+                    {@render commentComposer(composer)}
+                  {/if}
+                </div>
+              {/if}
+            {/each}
+          </div>
+        {/if}
+
+        {#if unanchoredComments.length > 0}
+          <section class="unanchored" aria-labelledby={`unanchored-${uid}`}>
+            <h3 id={`unanchored-${uid}`} class="section-title">
+              General & unanchored comments
+              <span class="section-count">{unanchoredComments.length}</span>
+            </h3>
+            <p class="section-desc">
+              These comments no longer match a spot in the current version of the document.
+            </p>
+            <div class="inline-thread">
+              {#each unanchoredComments as comment (comment.id)}
+                {@render commentCard(comment)}
+              {/each}
+            </div>
+          </section>
+        {/if}
+
+        {#if filter !== 'all' && filteredComments.length === 0 && comments.length > 0}
+          <p class="filter-empty" role="status">
+            No {filter === 'open' ? 'draft' : filter} comments.
+            <button type="button" class="link-btn" onclick={() => (filter = 'all')}>Show all</button>
+          </p>
+        {/if}
+      </div>
+
+      {#if selectionPopover}
+        <button
+          type="button"
+          class="selection-pop"
+          style:top={`${selectionPopover.top}px`}
+          style:left={`${selectionPopover.left}px`}
+          aria-keyshortcuts="Meta+Shift+C Control+Shift+C"
+          title={`Add comment (${isMac ? '⌘⇧' : 'Ctrl+Shift+'}C)`}
+          onmousedown={(e) => e.preventDefault()}
+          onclick={commentOnSelection}
+        >
+          <MessageSquarePlus size={13} aria-hidden="true" />
+          Add comment
+        </button>
+      {/if}
+    </div>
+
+    {#if openCount > 0}
+      <div class="refine-bar" role="region" aria-label="Draft comments">
+        <span class="refine-count" aria-live="polite">
+          <MessageSquareText size={13} aria-hidden="true" />
+          {readyLabel}
+        </span>
+        <span class="topbar-spacer"></span>
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          disabled={footerBusy !== null}
+          onclick={stageAll}
+          title="Attach comments to the chat composer so you can add instructions"
+        >
+          Add to composer
+        </button>
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          disabled={footerBusy !== null || store.isActiveChatStreaming}
+          onclick={() => void sendAll()}
+          title={store.isActiveChatStreaming ? 'Wait for the current reply to finish' : 'Ask the agent to refine this document'}
+        >
+          {#if footerBusy === 'send'}
+            <LoaderCircle size={12} class="spin" aria-hidden="true" />
+          {:else}
+            <Send size={12} aria-hidden="true" />
+          {/if}
+          Send to chat
+        </button>
+      </div>
+    {/if}
+  {:else}
+    <div class="doc-list-wrap">
+      <div class="list-head">
+        <h2 class="list-title">Documents</h2>
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => {
+            reloading = true;
+            void store.refreshChatMarkdownFiles().finally(() => (reloading = false));
+          }}
+          disabled={reloading}
+          aria-label="Refresh document list"
+          title="Refresh"
+        >
+          <RefreshCw size={13} class={reloading ? 'spin' : ''} />
+        </button>
+      </div>
+
+      {#if store.chatMarkdownFilesLoading && store.chatMarkdownFiles.length === 0}
+        <div class="doc-loading" role="status" aria-live="polite">
+          <span class="sr-only">Loading documents…</span>
+          <div class="skeleton card" aria-hidden="true"></div>
+          <div class="skeleton card" aria-hidden="true"></div>
+        </div>
+      {:else if store.chatMarkdownFiles.length === 0}
+        <div class="doc-state">
+          <span class="state-icon" aria-hidden="true"><FileText size={20} /></span>
+          <p class="state-title">No documents yet</p>
+          <p class="state-desc">
+            Markdown files created, edited, or referenced in this chat appear here. Open one to read
+            it side by side and leave inline comments for the agent.
+          </p>
+        </div>
+      {:else}
+        <ul class="doc-list" aria-label="Markdown documents in this chat">
+          {#each store.chatMarkdownFiles as f (f.path)}
+            <li>
+              <button
+                type="button"
+                class="doc-item"
+                class:missing={!f.exists}
+                onclick={() => void store.openDocFile(f.path)}
+                title={f.resolved_path}
+              >
+                <span class="doc-item-icon" aria-hidden="true"><FileText size={15} /></span>
+                <span class="doc-item-text">
+                  <span class="doc-item-name">{f.name}</span>
+                  <span class="doc-item-path">{f.display_path}</span>
+                </span>
+                <span class="doc-item-meta">
+                  <span class="source-badge source-{f.source}">{SOURCE_LABELS[f.source]}</span>
+                  {#if !f.exists}
+                    <span class="source-badge missing-badge">Missing</span>
+                  {/if}
+                  {#if f.open_comment_count > 0}
+                    <span
+                      class="count-badge"
+                      title={`${f.open_comment_count} draft ${f.open_comment_count === 1 ? 'comment' : 'comments'}`}
+                    >
+                      <MessageSquareText size={11} aria-hidden="true" />
+                      {f.open_comment_count}
+                      <span class="sr-only">draft {f.open_comment_count === 1 ? 'comment' : 'comments'}</span>
+                    </span>
+                  {/if}
+                  {#if f.modified_at}
+                    <span class="doc-item-time">{relativeTime(f.modified_at)}</span>
+                  {/if}
+                </span>
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
+</div>
+
+<style>
+  .doc-viewer {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-surface);
+  }
+
+  /* ---------- Top bar ---------- */
+  .doc-topbar {
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    position: relative;
+    z-index: 3;
+  }
+
+  .topbar-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .topbar-row.tools {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .topbar-spacer {
+    flex: 1;
+  }
+
+  .icon-btn {
+    width: 26px;
+    height: 26px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .icon-btn:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .icon-btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+  }
+
+  .icon-btn:focus-visible,
+  .seg:focus-visible,
+  .tool-btn:focus-visible,
+  .file-switch:focus-visible,
+  .doc-item:focus-visible,
+  .c-act:focus-visible,
+  .outline-item:focus-visible,
+  .updated-dismiss:focus-visible,
+  .link-btn:focus-visible,
+  .selection-pop:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .file-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .file-title :global(svg) {
+    color: var(--accent-text);
+    flex-shrink: 0;
+  }
+
+  .file-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .file-switch {
+    min-width: 0;
+    max-width: 100%;
+    flex: 0 1 auto;
+    height: 26px;
+    padding: 0 26px 0 8px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background-color: var(--bg-elevated);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+
+  .file-switch:hover {
+    border-color: var(--border-medium);
+  }
+
+  .updated-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+    padding: 0 3px 0 8px;
+    border-radius: 999px;
+    background: var(--success-soft);
+    border: 1px solid var(--success-border);
+    color: var(--success);
+    font-size: 10.5px;
+    font-weight: 600;
+    flex-shrink: 0;
+    animation: pill-in 180ms ease-out;
+  }
+
+  .updated-dismiss {
+    width: 16px;
+    height: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .updated-dismiss:hover {
+    background: var(--success-soft);
+  }
+
+  @keyframes pill-in {
+    from {
+      opacity: 0;
+      transform: translateY(-2px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .segmented {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    gap: 2px;
+    border-radius: 8px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .seg,
+  .tool-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .seg:hover:not(:disabled),
+  .tool-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-surface-hover);
+  }
+
+  .seg.active {
+    background: var(--bg-surface-active);
+    color: var(--text-primary);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  }
+
+  .seg:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .seg-count {
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+  }
+
+  .seg.active .seg-count {
+    color: var(--accent-text);
+  }
+
+  .filters {
+    margin-left: auto;
+  }
+
+  .tool-btn {
+    height: 26px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    background: var(--bg-elevated);
+  }
+
+  .tool-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+
+  .outline-wrap {
+    position: relative;
+  }
+
+  .outline-pop {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    z-index: var(--z-popover);
+    width: 280px;
+    max-height: min(420px, 60vh);
+    overflow-y: auto;
+    padding: 6px;
+    border-radius: 10px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-elevated);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+  }
+
+  .outline-pop ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .outline-item {
+    display: block;
+    width: 100%;
+    padding: 5px 8px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 12.5px;
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .outline-item:hover,
+  .outline-item:focus-visible {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .outline-item.lvl-1 {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .outline-item.lvl-2 {
+    padding-left: 18px;
+  }
+
+  .outline-item.lvl-3 {
+    padding-left: 28px;
+    font-size: 12px;
+  }
+
+  .outline-item.lvl-4 {
+    padding-left: 38px;
+    font-size: 12px;
+  }
+
+  /* ---------- Body ---------- */
+  .doc-stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .doc-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 14px 18px 28px;
+    scroll-padding: 16px;
+  }
+
+  .doc-path {
+    margin: 0 0 14px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .meta-dim {
+    color: var(--text-muted);
+    opacity: 0.8;
+  }
+
+  .meta-tag {
+    margin-left: 4px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--warning-soft);
+    color: var(--warning);
+    font-family: var(--font-sans);
+    font-size: 10px;
+  }
+
+  .doc-rendered {
+    max-width: 760px;
+    margin: 0 auto;
+  }
+
+  .doc-block {
+    position: relative;
+    margin: 0 -10px;
+    padding: 3px 10px;
+    border-radius: 8px;
+    border-left: 2px solid transparent;
+    transition: background-color 160ms ease, border-color 160ms ease;
+  }
+
+  .doc-block:hover {
+    background: var(--glass-card-bg);
+  }
+
+  .doc-block.targeted {
+    background: var(--accent-soft);
+    border-left-color: var(--accent-color);
+  }
+
+  .doc-block.flash {
+    animation: block-flash 2.2s ease-out;
+  }
+
+  @keyframes block-flash {
+    0%,
+    35% {
+      background: color-mix(in srgb, var(--warning) 22%, transparent);
+      border-left-color: var(--warning);
+    }
+    100% {
+      background: transparent;
+      border-left-color: transparent;
+    }
+  }
+
+  .block-body {
+    font-size: 13.5px;
+    line-height: 1.65;
+    color: var(--text-primary);
+  }
+
+  .doc-block.kind-heading {
+    padding-top: 14px;
+  }
+
+  .doc-block.kind-heading:first-child {
+    padding-top: 3px;
+  }
+
+  .doc-block.kind-heading .block-body :global(h1) {
+    font-size: 1.55em;
+    letter-spacing: -0.02em;
+  }
+
+  .doc-block.kind-heading .block-body :global(h2) {
+    font-size: 1.3em;
+    letter-spacing: -0.01em;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .doc-block.kind-heading .block-body :global(h3) {
+    font-size: 1.12em;
+  }
+
+  .doc-block .block-body :global(h1),
+  .doc-block .block-body :global(h2),
+  .doc-block .block-body :global(h3),
+  .doc-block .block-body :global(h4) {
+    margin: 0;
+    scroll-margin-top: 16px;
+  }
+
+  .doc-block .block-body :global(p),
+  .doc-block .block-body :global(ul),
+  .doc-block .block-body :global(ol),
+  .doc-block .block-body :global(pre),
+  .doc-block .block-body :global(table),
+  .doc-block .block-body :global(blockquote) {
+    margin-top: 4px;
+    margin-bottom: 4px;
+  }
+
+  .block-comment-btn {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 6px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    opacity: 0;
+    transform: translateY(1px);
+    transition: opacity 120ms ease, transform 120ms ease, color 120ms ease, border-color 120ms ease;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+  }
+
+  .doc-block:hover .block-comment-btn,
+  .doc-block:focus-within .block-comment-btn,
+  .block-comment-btn:focus-visible {
+    opacity: 1;
+    transform: none;
+  }
+
+  .block-comment-btn:hover {
+    color: var(--accent-text);
+    border-color: var(--accent-border);
+  }
+
+  .block-comment-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  @media (hover: none) {
+    .block-comment-btn {
+      opacity: 0.75;
+    }
+  }
+
+  .empty-doc,
+  .filter-empty {
+    margin: 24px 0;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    text-align: center;
+  }
+
+  .link-btn {
+    border: none;
+    background: none;
+    padding: 0;
+    color: var(--accent-text);
+    font: inherit;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  /* ---------- Source view ---------- */
+  .doc-source {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.6;
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    padding: 6px 0;
+    overflow-x: auto;
+  }
+
+  .src-hint {
+    margin: 0 0 4px;
+    padding: 0 12px 6px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .src-row {
+    display: flex;
+    align-items: flex-start;
+    min-width: 100%;
+  }
+
+  .src-row.selected {
+    background: var(--accent-soft);
+  }
+
+  .src-row.flash {
+    animation: line-flash 2.2s ease-out;
+  }
+
+  @keyframes line-flash {
+    0%,
+    35% {
+      background: color-mix(in srgb, var(--warning) 24%, transparent);
+    }
+    100% {
+      background: transparent;
+    }
+  }
+
+  .ln {
+    position: sticky;
+    left: 0;
+    flex-shrink: 0;
+    width: 48px;
+    padding: 0 10px 0 0;
+    border: none;
+    background: var(--bg-elevated);
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 11px;
+    line-height: inherit;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .src-row.selected .ln {
+    color: var(--accent-text);
+    background: color-mix(in srgb, var(--accent-color) 14%, var(--bg-elevated));
+  }
+
+  .ln:hover {
+    color: var(--accent-text);
+  }
+
+  .ln:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+    border-radius: 3px;
+  }
+
+  .src-text {
+    flex: 1;
+    padding: 0 14px 0 8px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--text-primary);
+    font: inherit;
+    background: none;
+  }
+
+  .source-thread {
+    margin: 4px 10px 6px 48px;
+    font-family: var(--font-sans);
+  }
+
+  /* ---------- Comments ---------- */
+  .inline-thread {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 6px 0 12px;
+  }
+
+  .comment-card,
+  .composer {
+    border: 1px solid var(--border-subtle);
+    border-left: 3px solid var(--accent-color);
+    border-radius: 10px;
+    background: var(--bg-elevated);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 12.5px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+  }
+
+  .comment-card.status-sent {
+    border-left-color: var(--text-muted);
+  }
+
+  .comment-card.status-resolved {
+    border-left-color: var(--success);
+    opacity: 0.78;
+  }
+
+  .comment-card[aria-busy='true'] {
+    opacity: 0.6;
+  }
+
+  .comment-head,
+  .composer-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .composer-head {
+    color: var(--accent-text);
+    font-weight: 600;
+    font-size: 12px;
+  }
+
+  .composer-head label {
+    cursor: pointer;
+  }
+
+  .status-pill {
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    flex-shrink: 0;
+  }
+
+  .status-pill.status-open {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .status-pill.status-sent {
+    background: var(--bg-surface-active);
+    color: var(--text-secondary);
+  }
+
+  .status-pill.status-resolved {
+    background: var(--success-soft);
+    color: var(--success);
+  }
+
+  .loc-badge {
+    min-width: 0;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+  }
+
+  .comment-time {
+    margin-left: auto;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .comment-quote {
+    margin: 0;
+    padding: 4px 9px;
+    border-left: 2px solid var(--border-medium);
+    border-radius: 0 6px 6px 0;
+    background: var(--glass-card-bg);
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 7.5em;
+    overflow: hidden;
+    -webkit-mask-image: linear-gradient(to bottom, #000 75%, transparent);
+    mask-image: linear-gradient(to bottom, #000 75%, transparent);
+  }
+
+  .comment-body {
+    margin: 0;
+    color: var(--text-primary);
+    line-height: 1.55;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .comment-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .c-act {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .c-act:hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .c-act.primary {
+    color: var(--accent-text);
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .c-act.primary:hover:not(:disabled) {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    filter: brightness(1.12);
+  }
+
+  .c-act.danger:hover:not(:disabled),
+  .c-act.danger.confirming {
+    color: var(--danger);
+    background: var(--danger-soft);
+  }
+
+  .c-act:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .composer {
+    border-color: var(--accent-border);
+    border-left-color: var(--accent-color);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .composer textarea,
+  .edit-box textarea {
+    width: 100%;
+    min-height: 64px;
+    resize: vertical;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 13px;
+    line-height: 1.5;
+    box-sizing: border-box;
+  }
+
+  .composer textarea:focus,
+  .edit-box textarea:focus {
+    outline: none;
+    border-color: var(--accent-color);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+
+  .edit-box {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .composer-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .kbd-hint {
+    margin-right: auto;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .btn-sm {
+    padding: 4px 10px;
+    font-size: 12px;
+  }
+
+  .unanchored {
+    max-width: 760px;
+    margin: 28px auto 0;
+    padding-top: 14px;
+    border-top: 1px dashed var(--border-medium);
+  }
+
+  .section-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .section-count {
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--bg-surface-active);
+    font-size: 10.5px;
+    letter-spacing: 0;
+  }
+
+  .section-desc {
+    margin: 4px 0 0;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  /* ---------- Selection popover ---------- */
+  .selection-pop {
+    position: absolute;
+    z-index: 5;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 8px;
+    border: 1px solid var(--accent-border);
+    background: var(--bg-elevated);
+    color: var(--accent-text);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+    animation: pill-in 120ms ease-out;
+  }
+
+  .selection-pop:hover {
+    background: var(--accent-soft);
+  }
+
+  /* ---------- Refinement bar ---------- */
+  .refine-bar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    border-top: 1px solid var(--accent-border);
+    background: linear-gradient(0deg, var(--accent-soft), var(--accent-soft)), var(--bg-surface);
+    animation: bar-in 180ms ease-out;
+  }
+
+  .refine-count {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .refine-count :global(svg) {
+    color: var(--accent-text);
+  }
+
+  @keyframes bar-in {
+    from {
+      transform: translateY(6px);
+      opacity: 0;
+    }
+    to {
+      transform: none;
+      opacity: 1;
+    }
+  }
+
+  /* ---------- List ---------- */
+  .doc-list-wrap {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px;
+  }
+
+  .list-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 2px 2px 10px;
+  }
+
+  .list-title {
+    margin: 0;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .doc-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .doc-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+
+  .doc-item:hover {
+    background: var(--bg-surface-hover);
+    border-color: var(--border-medium);
+  }
+
+  .doc-item.missing {
+    opacity: 0.6;
+  }
+
+  .doc-item-icon {
+    width: 30px;
+    height: 30px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 8px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .doc-item-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .doc-item-name {
+    font-size: 13px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .doc-item-path {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .doc-item-meta {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .source-badge {
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    background: var(--bg-surface-hover);
+  }
+
+  .source-badge.source-generated {
+    color: var(--success);
+    background: var(--success-soft);
+    border-color: var(--success-border);
+  }
+
+  .source-badge.source-modified {
+    color: var(--warning);
+    background: var(--warning-soft);
+    border-color: var(--warning-border);
+  }
+
+  .source-badge.missing-badge {
+    color: var(--danger);
+    background: var(--danger-soft);
+    border-color: var(--danger-border);
+  }
+
+  .count-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--accent-color);
+    color: var(--text-on-accent);
+    font-size: 10px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .doc-item-time {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  /* ---------- States ---------- */
+  .doc-state {
+    margin: auto;
+    max-width: 320px;
+    padding: 36px 20px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    text-align: center;
+    color: var(--text-secondary);
+  }
+
+  .state-icon {
+    width: 40px;
+    height: 40px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 4px;
+    border-radius: 12px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .doc-state > :global(svg) {
+    color: var(--danger);
+  }
+
+  .state-title {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .state-desc {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+
+  .state-path {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow-wrap: anywhere;
+  }
+
+  .state-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  .doc-loading {
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .skeleton {
+    border-radius: 6px;
+    background: linear-gradient(
+      90deg,
+      var(--bg-surface-hover) 0%,
+      var(--bg-surface-active) 50%,
+      var(--bg-surface-hover) 100%
+    );
+    background-size: 200% 100%;
+    animation: shimmer 1.3s ease-in-out infinite;
+  }
+
+  .skeleton.bar {
+    height: 12px;
+  }
+
+  .skeleton.card {
+    height: 52px;
+    border-radius: 10px;
+  }
+
+  .skeleton.bar.w40 {
+    width: 40%;
+    height: 18px;
+  }
+  .w60 {
+    width: 60%;
+  }
+  .w75 {
+    width: 75%;
+  }
+  .w85 {
+    width: 85%;
+  }
+  .w90 {
+    width: 90%;
+  }
+
+  @keyframes shimmer {
+    from {
+      background-position: 200% 0;
+    }
+    to {
+      background-position: -200% 0;
+    }
+  }
+
+  .doc-viewer :global(.spin) {
+    animation: doc-spin 0.9s linear infinite;
+  }
+
+  @keyframes doc-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .doc-block.flash,
+    .src-row.flash,
+    .skeleton,
+    .refine-bar,
+    .updated-pill,
+    .selection-pop {
+      animation: none;
+    }
+    .doc-block.flash,
+    .src-row.flash {
+      background: color-mix(in srgb, var(--warning) 18%, transparent);
+    }
+  }
+
+  :global(:root[data-theme='light']) .outline-pop,
+  :global(:root[data-theme='light']) .selection-pop {
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.12);
+  }
+
+  :global(:root[data-theme='light']) .seg.active {
+    background: var(--bg-surface);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+  }
+</style>

@@ -15,11 +15,13 @@
     Quote,
     MessagesSquare,
     ChevronRight,
-    Wrench
+    Wrench,
+    MessageSquareText
   } from 'lucide-svelte';
   import GitDiffView from './GitDiffView.svelte';
   import { resolveAttachmentUrl } from '../api';
   import { formatElapsedDuration } from '../chatStreams';
+  import { extractMessageMarkdownPaths } from '../docComments';
   import { isUnifiedDiff } from '../diff';
   import {
     formatClockTime,
@@ -30,7 +32,7 @@
   import { parseFormattedQuestionAnswers } from '../questionOptions';
   import { tokenizeSlashSkills } from '../slashSkills';
   import { store } from '../stores/app.svelte';
-  import type { ChatMessage, ToolCallRecord } from '../types';
+  import type { ChatMarkdownFile, ChatMessage, ToolCallRecord } from '../types';
 
   interface Props {
     message: ChatMessage;
@@ -77,6 +79,52 @@
     isUser && !parsedQaAnswers ? tokenizeSlashSkills(displayContent, store.skills) : []
   );
   const contextItems = $derived(message.context_items ?? []);
+
+  function normalizeDocPath(path: string): string {
+    return path.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  }
+
+  function findChatMarkdownFile(path: string): ChatMarkdownFile | null {
+    const needle = normalizeDocPath(path);
+    for (const file of store.chatMarkdownFiles) {
+      const keys = [file.path, file.resolved_path, file.display_path].map(normalizeDocPath);
+      if (keys.some((key) => key === needle || key.endsWith(`/${needle}`) || needle.endsWith(`/${key}`))) {
+        return file;
+      }
+    }
+    return null;
+  }
+
+  function docBasename(path: string): string {
+    const segments = path.split(/[\\/]/).filter(Boolean);
+    return segments[segments.length - 1] || path;
+  }
+
+  function sameDocPath(a: string, b: string): boolean {
+    return a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+  }
+
+  // Tool calls often carry absolute paths while prose names the relative one; show one chip per file.
+  const markdownChips = $derived.by(() => {
+    if (isUser || (!message.content && !(message.tool_calls?.length ?? 0))) return [];
+    const chips: { path: string; name: string; openComments: number; generated: boolean }[] = [];
+    for (const raw of extractMessageMarkdownPaths(message)) {
+      const file = findChatMarkdownFile(raw);
+      const path = file?.path ?? normalizeDocPath(raw);
+      const existing = chips.findIndex((chip) => sameDocPath(chip.path, path));
+      if (existing !== -1) {
+        if (!file && path.length > chips[existing].path.length) chips[existing].path = path;
+        continue;
+      }
+      chips.push({
+        path,
+        name: docBasename(path),
+        openComments: file?.open_comment_count ?? 0,
+        generated: file?.source === 'generated' || file?.source === 'modified'
+      });
+    }
+    return chips;
+  });
 
   const toolCalls = $derived(isUser ? [] : (message.tool_calls ?? []));
   const thoughts = $derived(
@@ -312,6 +360,8 @@
 
   function handleMarkdownClick(e: MouseEvent) {
     handleMarkdownClickEvent(e, {
+      onOpenFile: (filePath, lineStart, lineEnd) =>
+        void store.openDocFile(filePath, lineStart, lineEnd),
       onCopyCode: async (code) => {
         const ok = await writeClipboard(code);
         if (ok) store.showToast('Code copied', { variant: 'success' });
@@ -423,7 +473,18 @@
         <div class="msg-ctx-pills" aria-label="Attached context">
           {#each contextItems as ctx (ctx.id)}
             {@const linkedSideChatId = ctx.kind === 'side_chat' ? getSideChatId(ctx.metadata) : null}
-            {#if linkedSideChatId}
+            {#if ctx.kind === 'doc_comments' && ctx.ref_id}
+              <button
+                type="button"
+                class="msg-ctx-pill clickable doc-comments-pill"
+                title={ctx.snippet || ctx.title}
+                aria-label={`Open document with comments: ${ctx.title}`}
+                onclick={() => void store.openDocFile(ctx.ref_id)}
+              >
+                <MessageSquareText size={11} aria-hidden="true" />
+                <span>{ctx.title}</span>
+              </button>
+            {:else if linkedSideChatId}
               <button
                 type="button"
                 class="msg-ctx-pill clickable side-chat-pill"
@@ -560,6 +621,29 @@
             {@html renderedHtml}
           </div>
         {/if}
+      {/if}
+
+      {#if markdownChips.length > 0 && !editing}
+        <div class="msg-doc-chips" role="list" aria-label="Markdown documents in this message">
+          {#each markdownChips as chip (chip.path)}
+            <div role="listitem">
+              <button
+                type="button"
+                class="msg-doc-chip"
+                class:generated={chip.generated}
+                title={chip.path}
+                aria-label={`Open ${chip.name} in document viewer${chip.openComments > 0 ? ` (${chip.openComments} open ${chip.openComments === 1 ? 'comment' : 'comments'})` : ''}`}
+                onclick={() => void store.openDocFile(chip.path)}
+              >
+                <FileText size={12} aria-hidden="true" />
+                <span class="msg-doc-chip-name">{chip.name}</span>
+                {#if chip.openComments > 0}
+                  <span class="msg-doc-chip-badge" aria-hidden="true">{chip.openComments}</span>
+                {/if}
+              </button>
+            </div>
+          {/each}
+        </div>
       {/if}
     </div>
 
@@ -746,6 +830,71 @@
 
   .msg-ctx-pill.clickable:hover {
     filter: brightness(1.1);
+  }
+
+  .msg-doc-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 2px;
+  }
+
+  .msg-doc-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 280px;
+    height: 26px;
+    padding: 0 10px 0 8px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+
+  .msg-doc-chip.generated {
+    color: var(--text-primary);
+  }
+
+  .msg-doc-chip :global(svg) {
+    flex-shrink: 0;
+    color: var(--accent-text);
+  }
+
+  .msg-doc-chip:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+
+  .msg-doc-chip:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .msg-doc-chip-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .msg-doc-chip-badge {
+    min-width: 16px;
+    height: 16px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--accent-color);
+    color: var(--text-on-accent);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 16px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
   }
 
   .msg-ctx-pill.clickable:focus-visible {

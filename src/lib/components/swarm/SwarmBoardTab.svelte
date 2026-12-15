@@ -370,6 +370,8 @@
       return;
     }
     handleMarkdownClickEvent(e, {
+      onOpenFile: (filePath, lineStart, lineEnd) =>
+        void store.openDocFile(filePath, lineStart, lineEnd),
       onCopyCode: (code) => copyText(code, 'Code copied'),
       onOpenUrl: (url) => {
         if (window.clankers?.openExternal) void window.clankers.openExternal(url);

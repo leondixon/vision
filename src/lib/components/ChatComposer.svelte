@@ -16,6 +16,7 @@
     Sparkles,
     Quote,
     MessagesSquare,
+    MessageSquareText,
     RotateCcw,
     AlertCircle,
     Users
@@ -739,6 +740,7 @@
           class="ctx-card"
           class:ctx-quote={item.kind === 'quote'}
           class:ctx-side-chat={item.kind === 'side_chat'}
+          class:ctx-doc-comments={item.kind === 'doc_comments'}
           class:ctx-flash={flashCtxIds[item.id]}
           title={item.snippet}
         >
@@ -753,16 +755,33 @@
               <Quote size={12} />
             {:else if item.kind === 'side_chat'}
               <MessagesSquare size={12} />
+            {:else if item.kind === 'doc_comments'}
+              <MessageSquareText size={12} />
             {:else}
               <FileText size={12} />
             {/if}
           </span>
-          <span class="ctx-info">
-            <span class="ctx-title">{item.title}</span>
-            {#if item.subtitle}
-              <span class="ctx-sub">{item.subtitle}</span>
-            {/if}
-          </span>
+          {#if item.kind === 'doc_comments' && item.ref_id}
+            <button
+              type="button"
+              class="ctx-info ctx-open"
+              aria-label={`Open ${item.title} in document viewer`}
+              title={item.snippet}
+              onclick={() => void store.openDocFile(item.ref_id)}
+            >
+              <span class="ctx-title">{item.title}</span>
+              {#if item.subtitle}
+                <span class="ctx-sub">{item.subtitle}</span>
+              {/if}
+            </button>
+          {:else}
+            <span class="ctx-info">
+              <span class="ctx-title">{item.title}</span>
+              {#if item.subtitle}
+                <span class="ctx-sub">{item.subtitle}</span>
+              {/if}
+            </span>
+          {/if}
           <button
             type="button"
             class="att-remove"
@@ -1501,8 +1520,30 @@
   }
 
   .ctx-card.ctx-quote,
-  .ctx-card.ctx-side-chat {
+  .ctx-card.ctx-side-chat,
+  .ctx-card.ctx-doc-comments {
     max-width: 340px;
+  }
+
+  .ctx-open {
+    padding: 0;
+    border: none;
+    background: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    border-radius: 4px;
+  }
+
+  .ctx-open:hover .ctx-title {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .ctx-open:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
   }
 
   .ctx-icon {

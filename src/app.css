@@ -621,6 +621,51 @@ summary:focus-visible,
   text-decoration: underline;
 }
 
+/* Clickable .md references open in the Docs viewer; dotted underline + doc tint sets them apart from web links. */
+.md-content a.md-file-link {
+  color: var(--accent-text);
+  text-decoration: underline dotted;
+  text-decoration-color: var(--accent-border);
+  text-underline-offset: 3px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background-color 120ms ease, text-decoration-color 120ms ease;
+}
+.md-content a.md-file-link:hover {
+  background: var(--accent-soft);
+  text-decoration: underline solid;
+  text-decoration-color: currentColor;
+}
+.md-content a.md-file-link:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.md-content a.md-file-link--code {
+  text-decoration: none;
+}
+.md-content a.md-file-link--code code {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+  transition: background-color 120ms ease, box-shadow 120ms ease;
+}
+.md-content a.md-file-link--code:hover {
+  background: transparent;
+  text-decoration: none;
+}
+.md-content a.md-file-link--code:hover code {
+  box-shadow: inset 0 0 0 1px var(--accent-color);
+  background: color-mix(in srgb, var(--accent-color) 22%, transparent);
+}
+/* Light theme's `.md-content code` rule out-specifies the base, so restate the link treatment. */
+:root[data-theme="light"] .md-content a.md-file-link--code code {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+:root[data-theme="light"] .md-content a.md-file-link--code:hover code {
+  background: color-mix(in srgb, var(--accent-color) 18%, transparent);
+}
+
 .md-content .mention-pill {
   display: inline-block;
   padding: 0 5px;

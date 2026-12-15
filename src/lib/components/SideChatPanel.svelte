@@ -243,6 +243,8 @@
 
   function handleMarkdownClick(e: MouseEvent) {
     handleMarkdownClickEvent(e, {
+      onOpenFile: (filePath, lineStart, lineEnd) =>
+        void store.openDocFile(filePath, lineStart, lineEnd),
       onCopyCode: async (code) => {
         try {
           if (window.clankers?.copyText) {

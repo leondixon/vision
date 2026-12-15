@@ -27,6 +27,12 @@ import {
   type ChatStreamState,
   type StreamSource
 } from '../chatStreams';
+import {
+  buildDocCommentsContextItem,
+  buildDocRefinementPrompt,
+  extractDocCommentIds,
+  upsertDocRefinementPrompt
+} from '../docComments';
 import { buildWorktreeHint, resolveInitialBranch } from '../gitBranches';
 import {
   clearChatQueue,
@@ -67,6 +73,7 @@ import {
   DEFAULT_CHAT_DRAWER_STATE,
   getInitialThreadIdFromLocation,
   loadChatDrawerState,
+  loadComposerDraft,
   loadUiState,
   moveChatDrawerState,
   saveChatDrawerState,
@@ -107,8 +114,11 @@ import type {
   Attachment,
   BrowserScreenshot,
   Chat,
+  ChatMarkdownFile,
   ChatMessage,
   ContextWindowUsage,
+  CreateDocCommentInput,
+  DocComment,
   ExternalIntegrationsStatus,
   ChangeGuideResponse,
   ChangeGuideScope,
@@ -118,6 +128,7 @@ import type {
   IntegrationCheck,
   IntegrationsModelsResponse,
   IntegrationsStatusResponse,
+  MarkdownFileContent,
   PermissionRequestEvent,
   PlanEntry,
   Project,
@@ -125,6 +136,7 @@ import type {
   ServerWsEvent,
   SkillInfo,
   ToolCallRecord,
+  UpdateDocCommentInput,
   UpsertAgentRequest
 } from '../types';
 
@@ -141,6 +153,19 @@ export interface ChatPreset {
 export interface TeamCardLink {
   cardId: string;
   title: string;
+}
+
+function docFileKeys(file: { path: string; resolved_path: string; display_path: string }): string[] {
+  return [file.path, file.resolved_path, file.display_path];
+}
+
+function docCommentBelongsTo(
+  comment: DocComment,
+  file: MarkdownFileContent | null,
+  fallbackPath: string | null
+): boolean {
+  if (file) return docFileKeys(file).includes(comment.file_path);
+  return fallbackPath !== null && comment.file_path === fallbackPath;
 }
 
 export interface ComposerPrefill {
@@ -337,6 +362,29 @@ class AppStore {
   /** One-shot text for ChatComposer to load (consumed by the composer). */
   composerPrefill = $state<ComposerPrefill | null>(null);
   private composerPrefillSeq = 0;
+
+  // Markdown docs & inline comments
+  chatMarkdownFiles = $state<ChatMarkdownFile[]>([]);
+  chatMarkdownFilesLoading = $state(false);
+  activeDocPath = $state<string | null>(null);
+  activeDocFile = $state<MarkdownFileContent | null>(null);
+  activeDocLoading = $state(false);
+  activeDocError = $state<string | null>(null);
+  activeDocHighlightRange = $state<{ start: number; end?: number } | null>(null);
+  /** Set when an open doc was silently reloaded after its content changed (agent edit). */
+  activeDocUpdatedAt = $state<number | null>(null);
+  /** Every doc comment for the active chat, across files. */
+  docComments = $state<DocComment[]>([]);
+  docCommentsLoading = $state(false);
+  private docListSeq = 0;
+  private docLoadSeq = 0;
+  activeDocComments = $derived(
+    this.docComments.filter((c) => docCommentBelongsTo(c, this.activeDocFile, this.activeDocPath))
+  );
+  activeDocOpenCommentCount = $derived(
+    this.activeDocComments.filter((c) => c.status === 'open').length
+  );
+  totalOpenDocCommentCount = $derived(this.docComments.filter((c) => c.status === 'open').length);
   private static initialActiveChatId =
     getInitialThreadIdFromLocation() ?? AppStore.initialUiState.activeChatId;
   private static initialDrawerState = loadChatDrawerState(
@@ -979,6 +1027,7 @@ class AppStore {
         if (this.activeChatId === chat_id) {
           this.activeGitDiff = diff;
           this.scheduleGuideRefresh();
+          void this.refreshChatMarkdownFiles(chat_id);
         }
         break;
       }
@@ -1000,6 +1049,7 @@ class AppStore {
         this.markChatUnread(chat_id);
         if (this.activeChatId === chat_id) {
           void this.refreshActiveDiff();
+          void this.refreshChatMarkdownFiles(chat_id);
         }
         if (message) {
           const existing = this.chats.find((c) => c.id === chat_id);
@@ -1142,6 +1192,7 @@ class AppStore {
               this.messages = mergeLoadedMessages(restoredMessages, this.messages, restoredChatId);
               this.screenshots = restoredScreenshots;
               void this.refreshActiveDiff();
+              void this.refreshChatMarkdownFiles(restoredChatId);
             } else {
               void this.selectChat(restoredChatId);
             }
@@ -1257,6 +1308,7 @@ class AppStore {
     this.messages = [];
     this.activeGitDiff = null;
     this.resetChangeGuideState();
+    this.resetDocState();
     this.applyPendingDefaults(next);
     this.persistLastChatDefaults();
     if (next.projectId) {
@@ -1439,6 +1491,7 @@ class AppStore {
     }
     this.activeGitDiff = null;
     this.resetChangeGuideState();
+    this.resetDocState();
     void this.refreshSkills();
     try {
       const [msgs, shots] = await Promise.all([
@@ -1449,6 +1502,7 @@ class AppStore {
         this.messages = mergeLoadedMessages(msgs, this.messages, chatId);
         this.screenshots = shots;
         void this.refreshActiveDiff();
+        void this.refreshChatMarkdownFiles(chatId);
       }
     } catch (e: any) {
       if (seq === this.selectChatSeq && this.activeChatId === chatId) {
@@ -1680,6 +1734,7 @@ class AppStore {
         this.messages = [];
         this.activeGitDiff = null;
         this.resetChangeGuideState();
+        this.resetDocState();
         this.persistLastChatDefaults();
         if (this.pendingProjectId) {
           void this.refreshProjectBranches(this.pendingProjectId);
@@ -1749,6 +1804,7 @@ class AppStore {
         this.messages = [];
         this.activeGitDiff = null;
         this.resetChangeGuideState();
+        this.resetDocState();
         this.persistLastChatDefaults();
         if (this.pendingProjectId) {
           void this.refreshProjectBranches(this.pendingProjectId);
@@ -1769,6 +1825,7 @@ class AppStore {
       await api.clearMessages(chatId);
       if (this.activeChatId === chatId) {
         this.messages = [];
+        void this.refreshChatMarkdownFiles(chatId);
       }
       const chat = this.chats.find((c) => c.id === chatId);
       if (chat) {
@@ -2535,6 +2592,7 @@ class AppStore {
         {
           onUserMessage: (msg) => {
             userMessageConfirmed = true;
+            void this.markDocCommentsSentFor(chatId, payload.contextItems, msg.id);
             if (this.activeChatId === chatId) {
               this.messages = reconcileOptimisticUserMessage(this.messages, pendingId, msg);
             }
@@ -2620,6 +2678,7 @@ class AppStore {
       }
       if (this.activeChatId === chatId) {
         void this.refreshActiveDiff();
+        void this.refreshChatMarkdownFiles(chatId);
       }
       if (payload.agentId === 'agy') {
         void this.refreshAntigravityUsage(true);
@@ -2724,6 +2783,7 @@ class AppStore {
       }
       if (this.activeChatId === chatId) {
         void this.refreshActiveDiff();
+        void this.refreshChatMarkdownFiles(chatId);
       }
       if (this.activeAgentId === 'agy') {
         void this.refreshAntigravityUsage(true);
@@ -2912,6 +2972,243 @@ class AppStore {
     }, 700);
   }
 
+  // Markdown docs & inline comments
+  private resetDocState() {
+    this.docListSeq++;
+    this.docLoadSeq++;
+    this.chatMarkdownFiles = [];
+    this.chatMarkdownFilesLoading = false;
+    this.activeDocPath = null;
+    this.activeDocFile = null;
+    this.activeDocLoading = false;
+    this.activeDocError = null;
+    this.activeDocHighlightRange = null;
+    this.activeDocUpdatedAt = null;
+    this.docComments = [];
+    this.docCommentsLoading = false;
+    this.pendingContextItems = this.pendingContextItems.filter((c) => c.kind !== 'doc_comments');
+  }
+
+  private async fetchDocLists(chatId: string): Promise<boolean> {
+    const seq = ++this.docListSeq;
+    if (this.chatMarkdownFiles.length === 0) this.chatMarkdownFilesLoading = true;
+    if (this.docComments.length === 0) this.docCommentsLoading = true;
+    try {
+      const [response, comments] = await Promise.all([
+        api.listChatMarkdownFiles(chatId),
+        api.listDocComments(chatId)
+      ]);
+      if (this.activeChatId !== chatId || seq !== this.docListSeq) return false;
+      this.chatMarkdownFiles = response.files;
+      this.docComments = comments;
+      return true;
+    } catch {
+      // background refresh; the list keeps its previous contents
+      return false;
+    } finally {
+      if (seq === this.docListSeq) {
+        this.chatMarkdownFilesLoading = false;
+        this.docCommentsLoading = false;
+      }
+    }
+  }
+
+  private async loadActiveDoc(chatId: string, path: string, silent: boolean) {
+    const seq = ++this.docLoadSeq;
+    if (!silent) {
+      this.activeDocLoading = true;
+      this.activeDocError = null;
+    }
+    const isStale = () => this.activeChatId !== chatId || seq !== this.docLoadSeq;
+    try {
+      const file = await api.readChatMarkdownFile(chatId, path);
+      if (isStale()) return;
+      const previous = this.activeDocFile;
+      this.activeDocFile = file;
+      // Link aliases (./a.md, absolute paths) collapse to the canonical path the backend reports.
+      this.activeDocPath = file.path;
+      this.activeDocError = null;
+      if (silent && previous && previous.content_hash !== file.content_hash) {
+        this.activeDocUpdatedAt = Date.now();
+      }
+    } catch (e: any) {
+      // A failed background refresh keeps whatever is on screen, unless nothing is.
+      if (isStale() || (silent && this.activeDocFile)) return;
+      this.activeDocFile = null;
+      this.activeDocError = e?.message || 'Failed to load document';
+    } finally {
+      if (seq === this.docLoadSeq) this.activeDocLoading = false;
+    }
+  }
+
+  /** Reloads the markdown file list and comments; silently refreshes the open doc if there is one. */
+  async refreshChatMarkdownFiles(chatId?: string) {
+    const id = chatId ?? this.activeChatId;
+    if (!id || this.activeChatId !== id) return;
+    const loaded = await this.fetchDocLists(id);
+    if (!loaded || this.activeChatId !== id) return;
+    if (this.activeDocPath) {
+      await this.loadActiveDoc(id, this.activeDocPath, true);
+    }
+  }
+
+  async openDocFile(filePath: string, lineStart?: number, lineEnd?: number) {
+    const chatId = this.activeChatId;
+    if (!chatId) {
+      this.showToast('Open a chat to view its documents');
+      return;
+    }
+    this.openContextDrawer('docs');
+    const alreadyOpen =
+      this.activeDocFile !== null && docFileKeys(this.activeDocFile).includes(filePath);
+    if (!alreadyOpen) {
+      this.activeDocFile = null;
+    }
+    this.activeDocPath = alreadyOpen ? this.activeDocFile!.path : filePath;
+    this.activeDocUpdatedAt = null;
+    this.activeDocHighlightRange =
+      lineStart !== undefined ? { start: lineStart, end: lineEnd } : null;
+    await this.loadActiveDoc(chatId, filePath, false);
+  }
+
+  closeActiveDoc() {
+    this.docLoadSeq++;
+    this.activeDocPath = null;
+    this.activeDocFile = null;
+    this.activeDocLoading = false;
+    this.activeDocError = null;
+    this.activeDocHighlightRange = null;
+    this.activeDocUpdatedAt = null;
+  }
+
+  async reloadActiveDoc() {
+    const chatId = this.activeChatId;
+    if (!chatId || !this.activeDocPath) return;
+    await this.loadActiveDoc(chatId, this.activeDocPath, false);
+  }
+
+  private syncMarkdownFileCommentCounts() {
+    this.chatMarkdownFiles = this.chatMarkdownFiles.map((file) => {
+      const keys = docFileKeys(file);
+      const own = this.docComments.filter((c) => keys.includes(c.file_path));
+      return {
+        ...file,
+        total_comment_count: own.length,
+        open_comment_count: own.filter((c) => c.status === 'open').length
+      };
+    });
+  }
+
+  private mergeDocComments(updated: DocComment[]) {
+    const byId = new Map(updated.map((c) => [c.id, c]));
+    this.docComments = this.docComments.map((c) => byId.get(c.id) ?? c);
+    this.syncMarkdownFileCommentCounts();
+  }
+
+  async addDocComment(input: CreateDocCommentInput): Promise<DocComment | null> {
+    const chatId = this.activeChatId;
+    if (!chatId) return null;
+    try {
+      const created = await api.createDocComment(chatId, input);
+      if (this.activeChatId === chatId) {
+        this.docComments = [...this.docComments, created];
+        this.syncMarkdownFileCommentCounts();
+      }
+      return created;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to add comment');
+      return null;
+    }
+  }
+
+  async updateDocComment(
+    commentId: string,
+    input: UpdateDocCommentInput
+  ): Promise<DocComment | null> {
+    try {
+      const updated = await api.updateDocComment(commentId, input);
+      this.mergeDocComments([updated]);
+      return updated;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to update comment');
+      return null;
+    }
+  }
+
+  async deleteDocComment(commentId: string): Promise<boolean> {
+    try {
+      await api.deleteDocComment(commentId);
+      this.docComments = this.docComments.filter((c) => c.id !== commentId);
+      this.syncMarkdownFileCommentCounts();
+      return true;
+    } catch (e: any) {
+      this.showToast(e?.message || 'Failed to delete comment');
+      return false;
+    }
+  }
+
+  private openCommentsForActiveDoc(comments?: DocComment[]): DocComment[] {
+    return comments ?? this.activeDocComments.filter((c) => c.status === 'open');
+  }
+
+  /** Comments only become `sent` once the backend has accepted the user message carrying them. */
+  private async markDocCommentsSentFor(
+    chatId: string,
+    items: AttachedContextItem[],
+    messageId: string
+  ) {
+    const commentIds = extractDocCommentIds(items);
+    if (commentIds.length === 0) return;
+    try {
+      const marked = await api.markDocCommentsSent(chatId, commentIds, messageId);
+      if (this.activeChatId === chatId) this.mergeDocComments(marked);
+    } catch (e: any) {
+      this.showToast(e?.message || 'Sent, but failed to mark comments as sent');
+    }
+  }
+
+  async sendDocCommentsToChat(comments?: DocComment[], customPrompt?: string): Promise<boolean> {
+    const file = this.activeDocFile;
+    if (!this.activeChatId || !file) return false;
+    const targets = this.openCommentsForActiveDoc(comments);
+    if (targets.length === 0) return false;
+
+    const contextItem = buildDocCommentsContextItem(file.path, file.display_path, targets);
+    const prompt = customPrompt?.trim() || buildDocRefinementPrompt(file.display_path, targets);
+    const sent = await this.sendMessage(prompt, [], [contextItem]);
+    if (!sent) return false;
+    // This send supersedes any chip previously staged for the file.
+    this.pendingContextItems = this.pendingContextItems.filter(
+      (c) => !(c.kind === 'doc_comments' && c.ref_id === file.path)
+    );
+    return true;
+  }
+
+  stageDocCommentsInComposer(comments?: DocComment[]): boolean {
+    const chatId = this.activeChatId;
+    const file = this.activeDocFile;
+    if (!chatId || !file) return false;
+    const targets = this.openCommentsForActiveDoc(comments);
+    if (targets.length === 0) return false;
+
+    const contextItem = buildDocCommentsContextItem(file.path, file.display_path, targets);
+    // Re-staging replaces the earlier chip so newly added comments are included.
+    this.pendingContextItems = [
+      ...this.pendingContextItems.filter(
+        (c) => c.id !== contextItem.id && !(c.kind === contextItem.kind && c.ref_id === contextItem.ref_id)
+      ),
+      contextItem
+    ];
+
+    const prompt = buildDocRefinementPrompt(file.display_path, targets);
+    const text = upsertDocRefinementPrompt(loadComposerDraft(chatId), file.display_path, prompt);
+    saveComposerDraft(chatId, text);
+    this.composerPrefill = { text, version: ++this.composerPrefillSeq };
+    this.showToast(`Attached ${contextItem.title}`);
+    this.focusMainComposer();
+    return true;
+  }
+
   /** Drop all guide state for the previous chat so in-flight work can't leak into the next one. */
   private resetChangeGuideState() {
     this.guideLoadSeq++;
@@ -3079,6 +3376,9 @@ class AppStore {
     if (this.contextDrawerTab === 'diff') {
       void this.refreshActiveDiff();
     }
+    if (this.contextDrawerTab === 'docs') {
+      void this.refreshChatMarkdownFiles();
+    }
   }
 
   toggleContextDrawer(tab?: ContextDrawerTab) {
@@ -3089,18 +3389,21 @@ class AppStore {
       if (tab) this.contextDrawerTab = tab;
       this.persistUiState();
       if (this.contextDrawerTab === 'diff') void this.refreshActiveDiff();
+      if (this.contextDrawerTab === 'docs') void this.refreshChatMarkdownFiles();
       return;
     }
     if (tab && this.contextDrawerOpen && this.contextDrawerTab !== tab) {
       this.contextDrawerTab = tab;
       this.persistUiState();
       if (tab === 'diff') void this.refreshActiveDiff();
+      if (tab === 'docs') void this.refreshChatMarkdownFiles();
       return;
     }
     this.contextDrawerOpen = !this.contextDrawerOpen;
     if (this.contextDrawerOpen) {
       this.contextDrawerTab = tab ?? 'home';
       if (this.contextDrawerTab === 'diff') void this.refreshActiveDiff();
+      if (this.contextDrawerTab === 'docs') void this.refreshChatMarkdownFiles();
     }
     this.persistUiState();
   }

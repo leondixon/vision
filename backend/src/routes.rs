@@ -8,6 +8,7 @@ use crate::external_integrations::{
 };
 use crate::git_diff;
 use crate::integrations;
+use crate::markdown_files::{self, ReadMarkdownError};
 use crate::models::*;
 use crate::swarm::SwarmManager;
 use crate::ws::{self, EventHub, ServerEvent};
@@ -135,6 +136,23 @@ pub fn build_router(state: AppState) -> Router {
             get(get_chat).patch(update_chat).delete(delete_chat),
         )
         .route("/api/chats/{id}/diff", get(get_chat_diff))
+        .route("/api/chats/{id}/markdown-files", get(list_chat_markdown_files))
+        .route(
+            "/api/chats/{id}/markdown-files/read",
+            get(read_chat_markdown_file),
+        )
+        .route(
+            "/api/chats/{id}/doc-comments",
+            get(list_doc_comments).post(create_doc_comment),
+        )
+        .route(
+            "/api/chats/{id}/doc-comments/mark-sent",
+            post(mark_doc_comments_sent),
+        )
+        .route(
+            "/api/doc-comments/{comment_id}",
+            patch(update_doc_comment).delete(delete_doc_comment),
+        )
         .route("/api/chats/{id}/guide", get(get_chat_guide))
         .route("/api/chats/{id}/guide/generate", post(generate_chat_guide))
         .route("/api/chats/{id}/guide/reviewed", put(update_chat_guide_reviewed))
@@ -829,6 +847,205 @@ async fn get_chat_diff(State(state): State<AppState>, Path(id): Path<String>) ->
     let workspace = resolve_chat_workspace(&state, &chat, &settings);
     let diff = git_diff::capture_git_diff(&workspace).await;
     Json(diff).into_response()
+}
+
+// ============================================================================
+// Chat Markdown Files & Inline Document Comments
+// ============================================================================
+
+async fn list_chat_markdown_files(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let chat = match state.db.get_chat(&id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = state.db.get_settings().unwrap_or_default();
+    let workspace = resolve_chat_workspace(&state, &chat, &settings);
+    match markdown_files::list_chat_markdown_files(&state.db, &chat.id, &workspace).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ReadMarkdownFileQuery {
+    #[serde(default)]
+    path: String,
+}
+
+async fn read_chat_markdown_file(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ReadMarkdownFileQuery>,
+) -> Response {
+    let chat = match state.db.get_chat(&id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = state.db.get_settings().unwrap_or_default();
+    let workspace = resolve_chat_workspace(&state, &chat, &settings);
+    match markdown_files::read_chat_markdown_file(&state.db, &chat.id, &workspace, &q.path).await {
+        Ok(doc) => Json(doc).into_response(),
+        Err(ReadMarkdownError::BadRequest(msg)) => err_resp(StatusCode::BAD_REQUEST, msg),
+        Err(ReadMarkdownError::Forbidden(msg)) => err_resp(StatusCode::FORBIDDEN, msg),
+        Err(ReadMarkdownError::NotFound(msg)) => err_resp(StatusCode::NOT_FOUND, msg),
+        Err(ReadMarkdownError::PayloadTooLarge(msg)) => {
+            err_resp(StatusCode::PAYLOAD_TOO_LARGE, msg)
+        }
+        Err(ReadMarkdownError::Internal(msg)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ListDocCommentsQuery {
+    #[serde(default)]
+    file_path: Option<String>,
+}
+
+async fn list_doc_comments(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ListDocCommentsQuery>,
+) -> Response {
+    let chat = match state.db.get_chat(&id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let settings = state.db.get_settings().unwrap_or_default();
+    let workspace = resolve_chat_workspace(&state, &chat, &settings);
+    let normalized_filter = q
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|fp| {
+            let norm = markdown_files::normalize_doc_path_key(&workspace, fp);
+            if norm.is_empty() {
+                fp.to_string()
+            } else {
+                norm
+            }
+        });
+    match state
+        .db
+        .list_doc_comments(&chat.id, normalized_filter.as_deref())
+    {
+        Ok(comments) => Json(json!({ "comments": comments })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn create_doc_comment(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(mut req): Json<CreateDocCommentReq>,
+) -> Response {
+    let chat = match state.db.get_chat(&id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    if req.file_path.trim().is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "file_path is required".into());
+    }
+    if req.body.trim().is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "body is required".into());
+    }
+    let settings = state.db.get_settings().unwrap_or_default();
+    let workspace = resolve_chat_workspace(&state, &chat, &settings);
+    let validated_path =
+        match markdown_files::validate_comment_file_path(&state.db, &chat.id, &workspace, &req.file_path) {
+            Ok(p) => p,
+            Err(ReadMarkdownError::BadRequest(msg)) => {
+                return err_resp(StatusCode::BAD_REQUEST, msg);
+            }
+            Err(ReadMarkdownError::Forbidden(msg)) => return err_resp(StatusCode::FORBIDDEN, msg),
+            Err(ReadMarkdownError::NotFound(msg)) => return err_resp(StatusCode::NOT_FOUND, msg),
+            Err(ReadMarkdownError::PayloadTooLarge(msg)) => {
+                return err_resp(StatusCode::PAYLOAD_TOO_LARGE, msg);
+            }
+            Err(ReadMarkdownError::Internal(msg)) => {
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, msg);
+            }
+        };
+    if let Err(msg) = Database::validate_doc_comment_ranges(req.block_index, req.line_start, req.line_end) {
+        return err_resp(StatusCode::BAD_REQUEST, msg);
+    }
+    req.file_path = validated_path;
+    match state.db.create_doc_comment(&chat.id, req) {
+        Ok(comment) => (StatusCode::CREATED, Json(comment)).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn update_doc_comment(
+    State(state): State<AppState>,
+    Path(comment_id): Path<String>,
+    Json(req): Json<UpdateDocCommentReq>,
+) -> Response {
+    if let Some(ref body) = req.body {
+        if body.trim().is_empty() {
+            return err_resp(StatusCode::BAD_REQUEST, "body cannot be empty".into());
+        }
+    }
+    if let Some(ref status) = req.status {
+        let trimmed = status.trim();
+        if !Database::is_valid_doc_comment_status(trimmed) {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid status '{trimmed}': expected open, sent, or resolved"),
+            );
+        }
+    }
+    match state.db.update_doc_comment(&comment_id, req) {
+        Ok(Some(comment)) => Json(comment).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "Document comment not found".into()),
+        Err(e)
+            if e.contains("cannot be negative")
+                || e.contains("cannot be less than")
+                || e.contains("cannot be empty")
+                || e.contains("Invalid status") =>
+        {
+            err_resp(StatusCode::BAD_REQUEST, e)
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn delete_doc_comment(
+    State(state): State<AppState>,
+    Path(comment_id): Path<String>,
+) -> Response {
+    match state.db.delete_doc_comment(&comment_id) {
+        Ok(true) => Json(json!({ "deleted": true })).into_response(),
+        Ok(false) => err_resp(StatusCode::NOT_FOUND, "Document comment not found".into()),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn mark_doc_comments_sent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<MarkDocCommentsSentReq>,
+) -> Response {
+    let chat = match state.db.get_chat(&id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    match state.db.mark_doc_comments_sent(
+        &chat.id,
+        &req.comment_ids,
+        req.sent_message_id.as_deref(),
+    ) {
+        Ok(comments) => Json(json!({ "comments": comments })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]

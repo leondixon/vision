@@ -3,6 +3,7 @@
   import {
     CircleAlert,
     CircleCheck,
+    FileText,
     GitBranch,
     Info,
     MessagesSquare,
@@ -87,6 +88,27 @@
   const pillSwarm = $derived(swarmStore.linkedSwarmForChat(store.activeChatId));
   const pillSwarmLive = $derived(pillSwarm?.status === 'live');
   const pillSwarmActive = $derived(pillSwarm?.active_members ?? 0);
+  const docFileCount = $derived(store.chatMarkdownFiles.length);
+  const docOpenCommentCount = $derived(store.totalOpenDocCommentCount);
+  const docsTabOpen = $derived(
+    !teamView && store.contextDrawerOpen && store.contextDrawerTab === 'docs'
+  );
+  const showDocsPill = $derived(
+    Boolean(store.activeChatId) && (docFileCount > 0 || docOpenCommentCount > 0 || docsTabOpen)
+  );
+  const docsPillLabel = $derived.by(() => {
+    const files = `${docFileCount} markdown ${docFileCount === 1 ? 'document' : 'documents'}`;
+    const comments =
+      docOpenCommentCount > 0
+        ? `, ${docOpenCommentCount} draft ${docOpenCommentCount === 1 ? 'comment' : 'comments'}`
+        : '';
+    return `Open Docs (${files}${comments})`;
+  });
+
+  function openDocsPanel() {
+    store.showChatWorkspace();
+    store.openContextDrawer('docs');
+  }
 
   /** Drawer controls belong to the chat workspace; using them from Team switches back first. */
   function openDrawerTab(tab: 'sidechat' | 'diff' | 'swarm') {
@@ -283,6 +305,23 @@
         {/if}
         <span>Team{teamStore.pendingCount > 0 ? ` · ${teamStore.pendingCount}` : ''}</span>
       </button>
+
+      {#if showDocsPill}
+        <button
+          type="button"
+          class="titlebar-diff-pill"
+          class:active={docsTabOpen}
+          aria-label={docsPillLabel}
+          title={docsPillLabel.replace(/^Open /, '')}
+          onclick={openDocsPanel}
+        >
+          <FileText size={13} aria-hidden="true" />
+          <span>Docs{docFileCount > 0 ? ` · ${docFileCount}` : ''}</span>
+          {#if docOpenCommentCount > 0}
+            <span class="docs-pill-count" aria-hidden="true">{docOpenCommentCount}</span>
+          {/if}
+        </button>
+      {/if}
 
       {#if diffFileCount > 0}
         <button
@@ -651,6 +690,20 @@
     background: var(--accent-soft);
     border-color: var(--accent-border);
     color: var(--accent-color);
+  }
+
+  .docs-pill-count {
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--accent-color);
+    color: var(--text-on-accent);
+    font-size: 9.5px;
+    font-weight: 600;
+    line-height: 15px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
   }
 
   .titlebar-swarm-pill {

@@ -508,6 +508,13 @@ async fn test_external_integrations_and_session_token_least_privilege() {
         ("DELETE", "/api/chats/some-chat"),
         ("PATCH", "/api/chats/some-chat"),
         ("POST", "/api/chats/some-chat/messages/stream"),
+        ("GET", "/api/chats/some-chat/markdown-files"),
+        ("GET", "/api/chats/some-chat/markdown-files/read"),
+        ("GET", "/api/chats/some-chat/doc-comments"),
+        ("POST", "/api/chats/some-chat/doc-comments"),
+        ("POST", "/api/chats/some-chat/doc-comments/mark-sent"),
+        ("PATCH", "/api/doc-comments/dcmt-1"),
+        ("DELETE", "/api/doc-comments/dcmt-1"),
         ("POST", "/api/team/personas"),
         ("POST", "/api/team/messages"),
         ("POST", "/api/team/reset"),
@@ -3281,5 +3288,415 @@ async fn test_non_sse_chat_send_202_409_ws_broadcast_and_cli_roundtrip() {
         .await;
     let _ = state.acp_manager.evict_chat_sessions(&chat_id).await;
     let _ = state.acp_manager.evict_chat_sessions(&cli_chat_id).await;
+    server_handle.abort();
+}
+
+// ============================================================================
+// Markdown Files Discovery, Safe Reading, and Inline Doc Comments HTTP E2E
+// ============================================================================
+
+#[tokio::test]
+async fn test_markdown_files_and_doc_comments_http_e2e() {
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Prepare a temp git repo workspace + an external directory
+    let workspace = std::env::temp_dir().join(format!(
+        "clankers-e2e-md-ws-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let outside = std::env::temp_dir().join(format!(
+        "clankers-e2e-md-out-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(workspace.join("docs")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&workspace)
+            .status()
+            .expect("git must be installed");
+        assert!(status.success(), "git {:?} failed", args);
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+
+    std::fs::write(workspace.join("README.md"), "# Initial README\n").unwrap();
+    std::fs::write(workspace.join("docs/guide.md"), "# Guide\nStep 1\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    // Modify README.md and create untracked docs/spec-audit.md + literal percent filename + .env + huge file > 2MB
+    std::fs::write(workspace.join("README.md"), "# Updated README\nLine 2\n").unwrap();
+    std::fs::write(
+        workspace.join("docs/spec-audit.md"),
+        "# Spec Audit\n\n## Findings\n- Finding 1\n",
+    )
+    .unwrap();
+    std::fs::write(workspace.join("docs/a%20b.md"), "# Literal Percent\n").unwrap();
+    std::fs::write(workspace.join(".env"), "API_SECRET=do-not-leak\n").unwrap();
+    std::fs::write(
+        workspace.join("docs/oversized.md"),
+        vec![b'x'; (crate::markdown_files::MAX_READ_BYTES as usize) + 128],
+    )
+    .unwrap();
+
+    let ext_allowed = outside.join("plan.md");
+    std::fs::write(&ext_allowed, "# External Plan\nDetails\n").unwrap();
+    let ext_secret = outside.join("unreferenced.md");
+    std::fs::write(&ext_secret, "# Secret\n").unwrap();
+    let ext_passwords = outside.join("passwords.txt");
+    std::fs::write(&ext_passwords, "top-secret\n").unwrap();
+
+    // Create project & chat pointing at this workspace
+    let proj = state
+        .db
+        .create_project(CreateProjectReq {
+            name: "Spec Repo".into(),
+            description: String::new(),
+            path: Some(workspace.to_string_lossy().to_string()),
+            color: "#1884fc".into(),
+        })
+        .unwrap();
+    let chat = state
+        .db
+        .create_chat(CreateChatReq {
+            title: Some("Audit Chat".into()),
+            project_id: Some(proj.id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Persist an assistant message referencing docs/guide.md + external plan.md
+    let msg = state
+        .db
+        .create_message_full(
+            &chat.id,
+            "assistant",
+            &format!(
+                "Reviewed `docs/guide.md` and external plan [Plan](file://{}).",
+                ext_allowed.to_string_lossy()
+            ),
+            Some("neon"),
+            vec![],
+            vec![],
+            vec![crate::models::ToolCallRecord {
+                id: "tc-spec".into(),
+                title: "write_file".into(),
+                kind: "write".into(),
+                status: "completed".into(),
+                input: Some(json!({ "file_path": "docs/spec-audit.md" })),
+                output: None,
+                diff: None,
+            }],
+            vec![],
+            vec![],
+        )
+        .unwrap();
+
+    // 1. POST /api/chats/{id}/doc-comments (validation, security boundary, + creation)
+    let bad_resp = client
+        .post(format!("{base}/api/chats/{}/doc-comments", chat.id))
+        .json(&json!({ "file_path": "docs/spec-audit.md", "body": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), 400);
+
+    // Invalid line range (line_end < line_start) -> 400
+    let bad_range = client
+        .post(format!("{base}/api/chats/{}/doc-comments", chat.id))
+        .json(&json!({
+            "file_path": "docs/spec-audit.md",
+            "line_start": 10,
+            "line_end": 5,
+            "body": "Bad range"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_range.status(), 400);
+
+    // Security: cannot use POST /doc-comments to allowlist an unreferenced outside file -> 403
+    let evil_comment_txt = client
+        .post(format!("{base}/api/chats/{}/doc-comments", chat.id))
+        .json(&json!({
+            "file_path": ext_passwords.to_string_lossy(),
+            "body": "try to allowlist passwords.txt"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_comment_txt.status(), 403);
+
+    // Subsequent read of that outside file must STILL be 403
+    let still_forbidden = client
+        .get(format!("{base}/api/chats/{}/markdown-files/read", chat.id))
+        .query(&[("path", ext_passwords.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still_forbidden.status(), 403);
+
+    // Security: cannot comment on non-markdown/text files inside workspace (.env) -> 403
+    let evil_comment_env = client
+        .post(format!("{base}/api/chats/{}/doc-comments", chat.id))
+        .json(&json!({
+            "file_path": ".env",
+            "body": "secret"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_comment_env.status(), 403);
+
+    // Valid comment on explicitly referenced external file -> 201
+    let ext_comment_resp = client
+        .post(format!("{base}/api/chats/{}/doc-comments", chat.id))
+        .json(&json!({
+            "file_path": ext_allowed.to_string_lossy(),
+            "body": "Refine external plan details"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ext_comment_resp.status(), 201);
+
+    let create_resp = client
+        .post(format!("{base}/api/chats/{}/doc-comments", chat.id))
+        .json(&json!({
+            "file_path": "./docs/spec-audit.md",
+            "quote": "- Finding 1",
+            "heading": "Findings",
+            "block_index": 2,
+            "line_start": 4,
+            "line_end": 4,
+            "body": "Add concrete repro steps."
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), 201);
+    let created: Value = create_resp.json().await.unwrap();
+    let comment_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["file_path"], "docs/spec-audit.md");
+    assert_eq!(created["status"], "open");
+    assert_eq!(created["body"], "Add concrete repro steps.");
+
+    // 2. GET /api/chats/{id}/markdown-files
+    let list_resp = client
+        .get(format!("{base}/api/chats/{}/markdown-files", chat.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), 200);
+    let listed: Value = list_resp.json().await.unwrap();
+    assert_eq!(listed["chat_id"], chat.id);
+    let files = listed["files"].as_array().unwrap();
+
+    let spec_entry = files
+        .iter()
+        .find(|f| f["path"] == "docs/spec-audit.md")
+        .expect("docs/spec-audit.md should be discovered");
+    assert_eq!(spec_entry["source"], "generated");
+    assert_eq!(spec_entry["open_comment_count"], 1);
+    assert_eq!(spec_entry["total_comment_count"], 1);
+    assert_eq!(spec_entry["message_id"], msg.id);
+
+    let readme_entry = files
+        .iter()
+        .find(|f| f["path"] == "README.md")
+        .expect("README.md should be discovered from git diff");
+    assert_eq!(readme_entry["source"], "modified");
+
+    let guide_entry = files
+        .iter()
+        .find(|f| f["path"] == "docs/guide.md")
+        .expect("docs/guide.md should be discovered from message content");
+    assert_eq!(guide_entry["source"], "referenced");
+
+    let ext_canon = std::fs::canonicalize(&ext_allowed)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert!(
+        files.iter().any(|f| f["path"] == ext_canon),
+        "external referenced plan.md should be discovered"
+    );
+
+    // 3. GET /api/chats/{id}/markdown-files/read
+    let read_ws = client
+        .get(format!("{base}/api/chats/{}/markdown-files/read", chat.id))
+        .query(&[("path", "docs/spec-audit.md#L1-L4")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_ws.status(), 200);
+    let ws_doc: Value = read_ws.json().await.unwrap();
+    assert_eq!(ws_doc["path"], "docs/spec-audit.md");
+    assert_eq!(ws_doc["is_markdown"], true);
+    assert_eq!(ws_doc["outside_workspace"], false);
+    assert_eq!(ws_doc["line_count"], 4);
+    assert!(ws_doc["content"].as_str().unwrap().contains("Finding 1"));
+
+    // Read explicitly referenced external file -> 200 OK
+    let read_ext = client
+        .get(format!("{base}/api/chats/{}/markdown-files/read", chat.id))
+        .query(&[("path", ext_allowed.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_ext.status(), 200);
+    let ext_doc: Value = read_ext.json().await.unwrap();
+    assert_eq!(ext_doc["outside_workspace"], true);
+    assert_eq!(ext_doc["name"], "plan.md");
+
+    // Security: traversal -> 403
+    let trav = client
+        .get(format!("{base}/api/chats/{}/markdown-files/read", chat.id))
+        .query(&[("path", "../../../etc/passwd")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trav.status(), 403);
+
+    // Security: unreferenced external .md -> 403
+    let unref = client
+        .get(format!("{base}/api/chats/{}/markdown-files/read", chat.id))
+        .query(&[("path", ext_secret.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unref.status(), 403);
+
+    // Security: non-markdown/text file inside workspace (.env) -> 403
+    let env_read = client
+        .get(format!("{base}/api/chats/{}/markdown-files/read", chat.id))
+        .query(&[("path", ".env")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(env_read.status(), 403);
+
+    // Literal percent-encoded filename `a%20b.md` is not double-decoded -> 200
+    let pct_read = client
+        .get(format!("{base}/api/chats/{}/markdown-files/read", chat.id))
+        .query(&[("path", "docs/a%20b.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pct_read.status(), 200);
+    let pct_doc: Value = pct_read.json().await.unwrap();
+    assert_eq!(pct_doc["name"], "a%20b.md");
+    assert_eq!(pct_doc["content"], "# Literal Percent\n");
+
+    // Size cap > 2MB -> 413
+    let big = client
+        .get(format!("{base}/api/chats/{}/markdown-files/read", chat.id))
+        .query(&[("path", "docs/oversized.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big.status(), 413);
+
+    // Missing file inside workspace -> 404
+    let missing = client
+        .get(format!("{base}/api/chats/{}/markdown-files/read", chat.id))
+        .query(&[("path", "docs/nope.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
+    // 4. GET /api/chats/{id}/doc-comments (filtered + unfiltered)
+    let list_c = client
+        .get(format!("{base}/api/chats/{}/doc-comments", chat.id))
+        .query(&[("file_path", "docs/spec-audit.md")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_c.status(), 200);
+    let comments_json: Value = list_c.json().await.unwrap();
+    assert_eq!(comments_json["comments"].as_array().unwrap().len(), 1);
+
+    // 5. PATCH /api/doc-comments/{comment_id}
+    let bad_patch = client
+        .patch(format!("{base}/api/doc-comments/{comment_id}"))
+        .json(&json!({ "status": "bogus" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_patch.status(), 400);
+
+    let ok_patch = client
+        .patch(format!("{base}/api/doc-comments/{comment_id}"))
+        .json(&json!({
+            "body": "Add concrete repro steps and severity.",
+            "heading": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_patch.status(), 200);
+    let patched: Value = ok_patch.json().await.unwrap();
+    assert_eq!(patched["body"], "Add concrete repro steps and severity.");
+    assert!(patched["heading"].is_null());
+
+    // 6. POST /api/chats/{id}/doc-comments/mark-sent
+    let mark_resp = client
+        .post(format!("{base}/api/chats/{}/doc-comments/mark-sent", chat.id))
+        .json(&json!({
+            "comment_ids": [comment_id],
+            "sent_message_id": msg.id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mark_resp.status(), 200);
+    let marked: Value = mark_resp.json().await.unwrap();
+    let marked_arr = marked["comments"].as_array().unwrap();
+    assert_eq!(marked_arr.len(), 1);
+    assert_eq!(marked_arr[0]["status"], "sent");
+    assert_eq!(marked_arr[0]["sent_message_id"], msg.id);
+
+    // 7. DELETE /api/doc-comments/{comment_id}
+    let del_resp = client
+        .delete(format!("{base}/api/doc-comments/{comment_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), 200);
+    let del_json: Value = del_resp.json().await.unwrap();
+    assert_eq!(del_json["deleted"], true);
+
+    let del_again = client
+        .delete(format!("{base}/api/doc-comments/{comment_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_again.status(), 404);
+
+    // 8. After clearing chat messages, previously commented external file remains readable via comment allowlist
+    let clear_resp = client
+        .delete(format!("{base}/api/chats/{}/messages", chat.id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_resp.status(), 200);
+
+    let read_ext_after_clear = client
+        .get(format!("{base}/api/chats/{}/markdown-files/read", chat.id))
+        .query(&[("path", ext_allowed.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read_ext_after_clear.status(), 200);
+
+    let _ = std::fs::remove_dir_all(&workspace);
+    let _ = std::fs::remove_dir_all(&outside);
     server_handle.abort();
 }

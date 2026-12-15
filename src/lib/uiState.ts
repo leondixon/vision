@@ -12,7 +12,7 @@ export const NEW_CHAT_DRAFT_KEY = '__new__';
 const MAX_STORED_DRAFTS = 50;
 const MAX_STORED_DRAWER_STATES = 100;
 
-export type ContextDrawerTab = 'home' | 'linear' | 'slack' | 'diff' | 'swarm' | 'sidechat';
+export type ContextDrawerTab = 'home' | 'linear' | 'slack' | 'diff' | 'swarm' | 'sidechat' | 'docs';
 export type SettingsTab = 'general' | 'agents' | 'providers' | 'integrations' | 'brain';
 export type WorkspaceView = 'chat' | 'team';
 export type SidebarTab = 'chats' | 'team';
@@ -55,7 +55,8 @@ function isContextDrawerTab(value: unknown): value is ContextDrawerTab {
     value === 'slack' ||
     value === 'diff' ||
     value === 'swarm' ||
-    value === 'sidechat'
+    value === 'sidechat' ||
+    value === 'docs'
   );
 }
 

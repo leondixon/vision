@@ -868,6 +868,9 @@ impl ExternalIntegrations {
                         item.title, item.snippet
                     ));
                 }
+                "doc_comments" => {
+                    sections.push(format_doc_comments_context_item(item));
+                }
                 _ => {
                     sections.push(format!(
                         "### Context ({}): {}\n{}",
@@ -878,6 +881,118 @@ impl ExternalIntegrations {
         }
         format!("<attached_context>\n{}\n</attached_context>", sections.join("\n\n"))
     }
+}
+
+fn format_doc_comments_context_item(item: &AttachedContextItem) -> String {
+    let meta = item.metadata.as_ref();
+    let file_path = meta
+        .and_then(|m| m.get("file_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let display_path = meta
+        .and_then(|m| m.get("display_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let label = display_path
+        .or(file_path)
+        .or_else(|| {
+            let s = item.subtitle.trim();
+            if s.is_empty() { None } else { Some(s) }
+        })
+        .or_else(|| {
+            let r = item.ref_id.trim();
+            if r.is_empty() { None } else { Some(r) }
+        })
+        .unwrap_or_else(|| item.title.trim());
+
+    let mut lines: Vec<String> = Vec::new();
+    if !label.is_empty() {
+        lines.push(format!("### Inline Review Comments on `{label}`"));
+    } else {
+        lines.push(format!("### Inline Review Comments: {}", item.title));
+    }
+    if let Some(fp) = file_path {
+        if display_path.is_some_and(|dp| dp != fp) {
+            lines.push(format!("File path: `{fp}`"));
+        }
+    }
+    if !label.is_empty() {
+        lines.push(format!(
+            "Note: These are inline review comments on `{label}` in the workspace. Address each comment when refining the document."
+        ));
+    } else {
+        lines.push(
+            "Note: These are inline review comments on the referenced markdown document in the workspace. Address each comment when refining the document."
+                .to_string(),
+        );
+    }
+
+    let comments = meta
+        .and_then(|m| m.get("comments"))
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty());
+
+    if let Some(arr) = comments {
+        for (idx, c) in arr.iter().enumerate() {
+            let heading = c
+                .get("heading")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let line_start = c.get("line_start").and_then(Value::as_i64);
+            let line_end = c.get("line_end").and_then(Value::as_i64);
+            let quote = c
+                .get("quote")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let body = c
+                .get("body")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+
+            let mut loc_parts: Vec<String> = Vec::new();
+            if let Some(h) = heading {
+                loc_parts.push(format!("Section: {h}"));
+            }
+            match (line_start, line_end) {
+                (Some(s), Some(e)) if e > s => loc_parts.push(format!("Lines {s}-{e}")),
+                (Some(s), _) => loc_parts.push(format!("Line {s}")),
+                (None, Some(e)) => loc_parts.push(format!("Line {e}")),
+                (None, None) => {}
+            }
+
+            let num = idx + 1;
+            if loc_parts.is_empty() {
+                lines.push(format!("\n{num}."));
+            } else {
+                lines.push(format!("\n{num}. [{}]", loc_parts.join(" | ")));
+            }
+            if !quote.is_empty() {
+                for qline in quote.lines() {
+                    lines.push(format!("   > {qline}"));
+                }
+            }
+            if !body.is_empty() {
+                let mut body_lines = body.lines();
+                if let Some(first) = body_lines.next() {
+                    lines.push(format!("   Feedback: {first}"));
+                    for rest in body_lines {
+                        lines.push(format!("   {rest}"));
+                    }
+                }
+            }
+        }
+    } else if !item.snippet.trim().is_empty() {
+        lines.push(String::new());
+        lines.push(item.snippet.trim().to_string());
+    }
+
+    lines.join("\n")
 }
 
 fn parse_linear_issue_node(node: &Value) -> LinearIssue {
@@ -1236,5 +1351,87 @@ mod tests {
         let list = db.list_screenshots(Some("chat-99")).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, shot.id);
+    }
+
+    #[tokio::test]
+    async fn test_doc_comments_prompt_block_formatting() {
+        let ext = ExternalIntegrations::new();
+        let settings = AppSettings::default();
+
+        // Structured metadata path
+        let block = ext
+            .fetch_context_prompt_block(
+                &[AttachedContextItem {
+                    id: "ctx-doc-1".into(),
+                    kind: "doc_comments".into(),
+                    ref_id: "docs/spec-audit.md".into(),
+                    title: "spec-audit.md (2 comments)".into(),
+                    subtitle: "docs/spec-audit.md".into(),
+                    url: None,
+                    snippet: "fallback snippet".into(),
+                    metadata: Some(json!({
+                        "file_path": "/Users/alice/repo/docs/spec-audit.md",
+                        "display_path": "docs/spec-audit.md",
+                        "comments": [
+                            {
+                                "quote": "We poll every 100ms.",
+                                "heading": "Sync Strategy",
+                                "line_start": 12,
+                                "line_end": 16,
+                                "body": "Switch to event-driven push instead of tight polling.\n### Keep section formatting intact\nAlso note backpressure."
+                            },
+                            {
+                                "quote": "",
+                                "heading": null,
+                                "line_start": 40,
+                                "line_end": 40,
+                                "body": "Add a rollback plan section."
+                            }
+                        ]
+                    })),
+                }],
+                None,
+                &settings,
+            )
+            .await;
+
+        assert!(block.contains("<attached_context>"));
+        assert!(block.contains("</attached_context>"));
+        assert!(block.contains("Inline Review Comments on `docs/spec-audit.md`"));
+        assert!(block.contains("File path: `/Users/alice/repo/docs/spec-audit.md`"));
+        assert!(block.contains("Section: Sync Strategy | Lines 12-16"));
+        assert!(block.contains("> We poll every 100ms."));
+        assert!(block.contains("   Feedback: Switch to event-driven push instead of tight polling."));
+        assert!(block.contains("\n   ### Keep section formatting intact\n   Also note backpressure."));
+        assert!(
+            !block.contains("\n### Keep section formatting intact"),
+            "multi-line comment body must not start at column 0"
+        );
+        assert!(block.contains("2. [Line 40]"));
+        assert!(block.contains("   Feedback: Add a rollback plan section."));
+        assert!(block.contains(
+            "Note: These are inline review comments on `docs/spec-audit.md` in the workspace. Address each comment when refining the document."
+        ));
+
+        // Fallback when metadata is missing
+        let fallback = ext
+            .fetch_context_prompt_block(
+                &[AttachedContextItem {
+                    id: "ctx-doc-2".into(),
+                    kind: "doc_comments".into(),
+                    ref_id: "SPEC.md".into(),
+                    title: "SPEC.md (1 comment)".into(),
+                    subtitle: "SPEC.md".into(),
+                    url: None,
+                    snippet: "Line 5: Clarify auth flow.".into(),
+                    metadata: None,
+                }],
+                None,
+                &settings,
+            )
+            .await;
+        assert!(fallback.contains("Inline Review Comments on `SPEC.md`"));
+        assert!(fallback.contains("on `SPEC.md` in the workspace"));
+        assert!(fallback.contains("Line 5: Clarify auth flow."));
     }
 }

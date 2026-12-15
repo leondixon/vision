@@ -120,6 +120,91 @@ export function parseFileLinkHref(rawHref: string): ParsedFileLink | null {
   };
 }
 
+const MD_EXT_PATTERN = '(?:md|markdown|mdx)';
+const MD_PATH_PATTERN = `(?:~/|\\.{1,2}/|/)?(?:[\\p{L}\\p{N}_.@+-]+/)*[\\p{L}\\p{N}_.@+-]+\\.${MD_EXT_PATTERN}`;
+const MD_LINE_SUFFIX_PATTERN = '(?:#L?\\d+(?:-L?\\d+)?|:\\d+(?:-\\d+)?)';
+const MD_PATH_REF_RE = new RegExp(
+  `^(${MD_PATH_PATTERN})(?:#(L?\\d+(?:-L?\\d+)?)|:(\\d+(?:-\\d+)?))?$`,
+  'iu'
+);
+const BARE_MD_PATH_RE = new RegExp(
+  `(^|[\\s(\\[*'])(${MD_PATH_PATTERN})(${MD_LINE_SUFFIX_PATTERN})?(?![\\p{L}\\p{N}_/-])(?!\\.[\\p{L}\\p{N}])`,
+  'giu'
+);
+const MD_FILE_EXT_RE = /\.(?:md|markdown|mdx)$/i;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+const HAS_URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+export function isMarkdownFilePath(path: string): boolean {
+  return MD_FILE_EXT_RE.test(path.trim());
+}
+
+function parseLineRange(spec: string): { lineStart?: number; lineEnd?: number } {
+  const match = spec.match(/^L?(\d+)(?:-L?(\d+))?$/i);
+  if (!match) return {};
+  const start = Number.parseInt(match[1], 10);
+  if (!(start > 0)) return {};
+  const end = match[2] ? Number.parseInt(match[2], 10) : undefined;
+  if (end !== undefined && end > 0) {
+    return { lineStart: Math.min(start, end), lineEnd: Math.max(start, end) };
+  }
+  return { lineStart: start };
+}
+
+function buildMarkdownFileRef(
+  href: string,
+  filePath: string,
+  range: { lineStart?: number; lineEnd?: number }
+): ParsedFileLink {
+  const { lineStart, lineEnd } = range;
+  const segments = filePath.split(/[\\/]/).filter(Boolean);
+  const basename = segments[segments.length - 1] || filePath;
+  const title =
+    lineStart !== undefined && lineEnd !== undefined
+      ? `${filePath}:${lineStart}-${lineEnd}`
+      : lineStart !== undefined
+        ? `${filePath}:${lineStart}`
+        : filePath;
+  return { href, filePath, lineStart, lineEnd, basename, title };
+}
+
+/**
+ * Strict parse of a bare path token (prose or inline code): a `.md`/`.markdown`/`.mdx`
+ * path with an optional `#L10-L20` or `:10-20` suffix and nothing else.
+ */
+export function parseMarkdownPathRef(raw: string): ParsedFileLink | null {
+  const clean = unescapeBasicEntities(raw).trim();
+  const match = clean.match(MD_PATH_REF_RE);
+  if (!match) return null;
+  const range = parseLineRange(match[2] ?? match[3] ?? '');
+  return buildMarkdownFileRef(clean, match[1], range);
+}
+
+/**
+ * Lenient parse of a markdown link target (`docs/a.md`, `./A.md#L3-L9`, `../x.md#heading`).
+ * Rejects anything with a URL scheme; non-line fragments are dropped.
+ */
+export function parseMarkdownFileHref(rawHref: string): ParsedFileLink | null {
+  const clean = unescapeBasicEntities(rawHref).trim();
+  // URL parsers strip C0 controls, so "\x01javascript:" would otherwise slip past the scheme check.
+  if (!clean || CONTROL_CHARS_RE.test(clean)) return null;
+  if (HAS_URL_SCHEME_RE.test(clean) || clean.startsWith('//')) return null;
+  const hashIdx = clean.indexOf('#');
+  const pathPart = hashIdx >= 0 ? clean.slice(0, hashIdx) : clean;
+  const fragment = hashIdx >= 0 ? clean.slice(hashIdx + 1) : '';
+  let decodedPath = pathPart;
+  try {
+    decodedPath = decodeURIComponent(pathPart);
+  } catch {
+    decodedPath = pathPart;
+  }
+  if (!decodedPath || CONTROL_CHARS_RE.test(decodedPath) || HAS_URL_SCHEME_RE.test(decodedPath)) {
+    return null;
+  }
+  if (!isMarkdownFilePath(decodedPath)) return null;
+  return buildMarkdownFileRef(clean, decodedPath, parseLineRange(fragment));
+}
+
 function formatFileLinkLabel(
   rawLabel: string,
   parsed: ParsedFileLink,
@@ -144,13 +229,14 @@ function formatFileLinkLabel(
 
 function buildFileLinkHtml(
   parsed: ParsedFileLink,
-  displayHtml: string
+  displayHtml: string,
+  extraClass = ''
 ): string {
   const lineStartAttr =
     parsed.lineStart !== undefined ? ` data-line-start="${parsed.lineStart}"` : '';
   const lineEndAttr =
     parsed.lineEnd !== undefined ? ` data-line-end="${parsed.lineEnd}"` : '';
-  return `<a href="${escapeAttr(parsed.href)}" class="md-file-link" data-md-file="true" data-file-path="${escapeAttr(parsed.filePath)}"${lineStartAttr}${lineEndAttr} title="${escapeAttr(parsed.title)}">${displayHtml}</a>`;
+  return `<a href="${escapeAttr(parsed.href)}" class="md-file-link${extraClass}" data-md-file="true" data-file-path="${escapeAttr(parsed.filePath)}"${lineStartAttr}${lineEndAttr} title="${escapeAttr(parsed.title)}">${displayHtml}</a>`;
 }
 
 const MD_CACHE_MAX = 512;
@@ -292,7 +378,7 @@ function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: strin
 
   // Markdown links: file://, http(s)://, or same-doc #anchor
   out = out.replace(
-    /\[([^\]]+)\]\(((?:https?|file):\/\/[^\s)]+|mailto:[^\s)]+|#[A-Za-z0-9_-]+)\)/gi,
+    /\[([^\]]+)\]\(((?:https?|file):\/\/[^\s)]+|mailto:[^\s)]+|#[A-Za-z0-9_-]+|(?![a-z][a-z0-9+.-]*:)[^\s)]+?\.(?:md|markdown|mdx)(?:#[^\s)]*)?)\)/gi,
     (full, label: string, href: string) => {
       if (href.startsWith('#')) {
         const idx = linkPlaceholders.length;
@@ -305,6 +391,15 @@ function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: strin
         const idx = linkPlaceholders.length;
         const displayHtml = formatFileLinkLabel(label, parsed, inlineCodeRaw);
         linkPlaceholders.push(buildFileLinkHtml(parsed, displayHtml));
+        return `@@MDLINK_${idx}@@`;
+      }
+      if (!/^(?:https?:|mailto:)/i.test(href)) {
+        const parsed = parseMarkdownFileHref(href);
+        if (!parsed) return full;
+        const idx = linkPlaceholders.length;
+        linkPlaceholders.push(
+          buildFileLinkHtml(parsed, formatFileLinkLabel(label, parsed, inlineCodeRaw))
+        );
         return `@@MDLINK_${idx}@@`;
       }
       const idx = linkPlaceholders.length;
@@ -340,6 +435,29 @@ function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: strin
       return `${prefix}@@MDLINK_${idx}@@`;
     }
   );
+
+  // Bare .md/.markdown/.mdx paths in prose (URLs are already placeholders by now)
+  out = out.replace(
+    BARE_MD_PATH_RE,
+    (_m, prefix: string, path: string, suffix: string | undefined) => {
+      const parsed = parseMarkdownPathRef(`${path}${suffix ?? ''}`);
+      if (!parsed) return _m;
+      const idx = linkPlaceholders.length;
+      linkPlaceholders.push(buildFileLinkHtml(parsed, escapeHtml(`${path}${suffix ?? ''}`)));
+      return `${prefix}@@MDLINK_${idx}@@`;
+    }
+  );
+
+  // Inline-code .md paths (`docs/spec.md`, `SPEC.md#L12`) become links wrapping the <code>
+  if (inlineCodeRaw) {
+    out = out.replace(/@@INLINECODE_(\d+)@@/g, (full, idxStr: string) => {
+      const parsed = parseMarkdownPathRef(inlineCodeRaw[Number(idxStr)] ?? '');
+      if (!parsed) return full;
+      const idx = linkPlaceholders.length;
+      linkPlaceholders.push(buildFileLinkHtml(parsed, full, ' md-file-link--code'));
+      return `@@MDLINK_${idx}@@`;
+    });
+  }
 
   // Bold
   out = out.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>');
@@ -1055,6 +1173,179 @@ export function extractMarkdownHeadings(input: string): MarkdownHeading[] {
   }
 
   return headings;
+}
+
+export type MarkdownDocBlockKind =
+  | 'heading'
+  | 'paragraph'
+  | 'list'
+  | 'code'
+  | 'blockquote'
+  | 'table'
+  | 'hr';
+
+export interface MarkdownDocBlock {
+  blockIndex: number;
+  kind: MarkdownDocBlockKind;
+  /** 1-based, inclusive */
+  lineStart: number;
+  lineEnd: number;
+  /** Nearest heading text at or above this block (the block's own text for headings). */
+  heading: string | null;
+  /** Slug of `heading`, identical to `extractMarkdownHeadings` ids. */
+  headingId: string | null;
+  raw: string;
+  html: string;
+}
+
+const BLOCK_FENCE_OPEN_RE = /^[ \t]*(`{3,})[^`]*$/;
+
+/** Backtick count of an opening fence line (info string allowed, no further backticks), else 0. */
+function fenceOpenLength(line: string): number {
+  return line.match(BLOCK_FENCE_OPEN_RE)?.[1].length ?? 0;
+}
+
+function isFenceClose(line: string, fenceLen: number): boolean {
+  const run = line.match(/^[ \t]*(`+)[ \t]*$/)?.[1].length ?? 0;
+  return run >= fenceLen;
+}
+const BLOCK_QUOTE_RE = /^\s*>/;
+
+/**
+ * Splits a document into top-level blocks mirroring how `renderMarkdown` groups lines,
+ * with exact 1-based line ranges so inline comments can anchor deterministically.
+ */
+export function splitMarkdownIntoBlocks(content: string): MarkdownDocBlock[] {
+  if (!content) return [];
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  const blocks: MarkdownDocBlock[] = [];
+  const usedHeadingIds = new Map<string, number>();
+  let currentHeading: string | null = null;
+  let currentHeadingId: string | null = null;
+  let i = 0;
+
+  const pushBlock = (kind: MarkdownDocBlockKind, start: number, end: number) => {
+    const raw = lines.slice(start, end + 1).join('\n');
+    let html = renderMarkdown(raw);
+    if (kind === 'heading') {
+      const match = raw.trim().match(HEADING_RE);
+      const plain = match ? stripInlineSyntaxForPlainText(match[2].trim()) : '';
+      if (plain) {
+        currentHeading = plain;
+        currentHeadingId = slugifyHeading(plain, usedHeadingIds);
+        html = html.replace(/^<h([1-6]) id="[^"]*"/, `<h$1 id="${escapeAttr(currentHeadingId)}"`);
+      }
+    }
+    blocks.push({
+      blockIndex: blocks.length,
+      kind,
+      lineStart: start + 1,
+      lineEnd: end + 1,
+      heading: currentHeading,
+      headingId: currentHeadingId,
+      raw,
+      html
+    });
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+
+    const fenceLen = fenceOpenLength(line);
+    if (fenceLen > 0) {
+      const start = i;
+      i += 1;
+      while (i < lines.length && !isFenceClose(lines[i], fenceLen)) i += 1;
+      const end = Math.min(i, lines.length - 1);
+      i = end + 1;
+      pushBlock('code', start, end);
+      continue;
+    }
+
+    if (HR_RE.test(trimmed)) {
+      pushBlock('hr', i, i);
+      i += 1;
+      continue;
+    }
+
+    if (HEADING_RE.test(trimmed)) {
+      pushBlock('heading', i, i);
+      i += 1;
+      continue;
+    }
+
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const start = i;
+      i += 2;
+      while (i < lines.length) {
+        const row = lines[i].trim();
+        if (!row || !row.includes('|') || fenceOpenLength(lines[i]) > 0) break;
+        i += 1;
+      }
+      pushBlock('table', start, i - 1);
+      continue;
+    }
+
+    if (BLOCK_QUOTE_RE.test(line)) {
+      const start = i;
+      while (i < lines.length && BLOCK_QUOTE_RE.test(lines[i])) i += 1;
+      pushBlock('blockquote', start, i - 1);
+      continue;
+    }
+
+    if (LIST_ITEM_RE.test(line)) {
+      const start = i;
+      let end = i;
+      while (i < lines.length) {
+        if (LIST_ITEM_RE.test(lines[i])) {
+          end = i;
+          i += 1;
+          continue;
+        }
+        if (lines[i].trim() === '') {
+          let next = i + 1;
+          while (next < lines.length && lines[next].trim() === '') next += 1;
+          if (next < lines.length && LIST_ITEM_RE.test(lines[next])) {
+            i = next;
+            continue;
+          }
+        }
+        break;
+      }
+      pushBlock('list', start, end);
+      continue;
+    }
+
+    const start = i;
+    while (i < lines.length) {
+      const cur = lines[i];
+      const curTrim = cur.trim();
+      if (
+        !curTrim ||
+        fenceOpenLength(cur) > 0 ||
+        HR_RE.test(curTrim) ||
+        HEADING_RE.test(curTrim) ||
+        BLOCK_QUOTE_RE.test(cur) ||
+        LIST_ITEM_RE.test(cur) ||
+        (curTrim.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+      ) {
+        break;
+      }
+      i += 1;
+    }
+    pushBlock('paragraph', start, i - 1);
+  }
+
+  return blocks;
+}
+
+export function stripMarkdownForPlainText(raw: string): string {
+  return stripInlineSyntaxForPlainText(raw);
 }
 
 export function handleMarkdownClickEvent(

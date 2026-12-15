@@ -9,6 +9,7 @@ mod external_integrations;
 mod git_diff;
 mod integrations;
 mod llm;
+mod markdown_files;
 mod models;
 mod routes;
 mod skills;
@@ -551,6 +552,13 @@ mod auth_tests {
             (Method::GET, "/api/chats/c1/guide"),
             (Method::POST, "/api/chats/c1/guide/generate"),
             (Method::PUT, "/api/chats/c1/guide/reviewed"),
+            (Method::GET, "/api/chats/c1/markdown-files"),
+            (Method::GET, "/api/chats/c1/markdown-files/read"),
+            (Method::GET, "/api/chats/c1/doc-comments"),
+            (Method::POST, "/api/chats/c1/doc-comments"),
+            (Method::POST, "/api/chats/c1/doc-comments/mark-sent"),
+            (Method::PATCH, "/api/doc-comments/dcmt-1"),
+            (Method::DELETE, "/api/doc-comments/dcmt-1"),
             (Method::POST, "/api/chats/c1/context/reset"),
             (Method::PATCH, "/api/messages/m1"),
             (Method::DELETE, "/api/messages/m1"),

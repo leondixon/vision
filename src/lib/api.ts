@@ -8,8 +8,11 @@ import type {
   Attachment,
   BrowserScreenshot,
   Chat,
+  ChatMarkdownFilesResponse,
   ChatMessage,
   ContextWindowUsage,
+  CreateDocCommentInput,
+  DocComment,
   ExternalIntegrationsStatus,
   ChangeGuideResponse,
   ChangeGuideScope,
@@ -22,6 +25,7 @@ import type {
   IntegrationsStatusResponse,
   LinearIssueDetailResponse,
   LinearIssuesResponse,
+  MarkdownFileContent,
   PermissionRequestEvent,
   PlanEntry,
   Project,
@@ -31,6 +35,7 @@ import type {
   SlackChannelsResponse,
   SlackHistoryResponse,
   ToolCallRecord,
+  UpdateDocCommentInput,
   UpsertAgentRequest
 } from './types';
 
@@ -265,6 +270,48 @@ export const api = {
     }
   ) => req<Chat>(`/api/chats/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteChat: (id: string) => req<{ deleted: boolean }>(`/api/chats/${id}`, { method: 'DELETE' }),
+
+  // Markdown docs & inline comments
+  listChatMarkdownFiles: (chatId: string) =>
+    req<ChatMarkdownFilesResponse>(`/api/chats/${chatId}/markdown-files`),
+  readChatMarkdownFile: (chatId: string, path: string) =>
+    req<MarkdownFileContent>(
+      `/api/chats/${chatId}/markdown-files/read?path=${encodeURIComponent(path)}`
+    ),
+  listDocComments: async (chatId: string, filePath?: string): Promise<DocComment[]> => {
+    const suffix = filePath ? `?file_path=${encodeURIComponent(filePath)}` : '';
+    const res = await req<{ comments: DocComment[] }>(
+      `/api/chats/${chatId}/doc-comments${suffix}`
+    );
+    return res.comments;
+  },
+  createDocComment: (chatId: string, input: CreateDocCommentInput) =>
+    req<DocComment>(`/api/chats/${chatId}/doc-comments`, {
+      method: 'POST',
+      body: JSON.stringify(input)
+    }),
+  updateDocComment: (commentId: string, input: UpdateDocCommentInput) =>
+    req<DocComment>(`/api/doc-comments/${commentId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(input)
+    }),
+  deleteDocComment: async (commentId: string): Promise<void> => {
+    await req<unknown>(`/api/doc-comments/${commentId}`, { method: 'DELETE' });
+  },
+  markDocCommentsSent: async (
+    chatId: string,
+    commentIds: string[],
+    sentMessageId?: string | null
+  ): Promise<DocComment[]> => {
+    const res = await req<{ comments: DocComment[] }>(
+      `/api/chats/${chatId}/doc-comments/mark-sent`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ comment_ids: commentIds, sent_message_id: sentMessageId ?? null })
+      }
+    );
+    return res.comments;
+  },
 
   // Messages
   listMessages: (chatId: string) => req<ChatMessage[]>(`/api/chats/${chatId}/messages`),

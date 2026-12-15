@@ -240,11 +240,31 @@ impl Database {
                 PRIMARY KEY (chat_id, diff_fingerprint)
             );
 
+            CREATE TABLE IF NOT EXISTS doc_comments (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                quote TEXT NOT NULL DEFAULT '',
+                heading TEXT,
+                block_index INTEGER,
+                line_start INTEGER,
+                line_end INTEGER,
+                body TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                sent_message_id TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
+            );
+
             CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_created
                 ON chat_messages(chat_id, created_at);
 
             CREATE INDEX IF NOT EXISTS idx_acp_sessions_chat
                 ON acp_sessions(chat_id);
+
+            CREATE INDEX IF NOT EXISTS idx_doc_comments_chat_file
+                ON doc_comments(chat_id, file_path, created_at);
             ",
         )
         .map_err(|e| format!("init schema: {e}"))?;
@@ -1486,6 +1506,311 @@ impl Database {
         .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    // ========================================================================
+    // Inline Document Comments
+    // ========================================================================
+
+    pub fn is_valid_doc_comment_status(status: &str) -> bool {
+        matches!(status, "open" | "sent" | "resolved")
+    }
+
+    pub fn validate_doc_comment_ranges(
+        block_index: Option<i64>,
+        line_start: Option<i64>,
+        line_end: Option<i64>,
+    ) -> Result<(), String> {
+        if let Some(bi) = block_index {
+            if bi < 0 {
+                return Err("block_index cannot be negative".to_string());
+            }
+        }
+        if let Some(ls) = line_start {
+            if ls < 0 {
+                return Err("line_start cannot be negative".to_string());
+            }
+        }
+        if let Some(le) = line_end {
+            if le < 0 {
+                return Err("line_end cannot be negative".to_string());
+            }
+        }
+        if let (Some(ls), Some(le)) = (line_start, line_end) {
+            if le < ls {
+                return Err("line_end cannot be less than line_start".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn map_doc_comment_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DocComment> {
+        Ok(DocComment {
+            id: r.get(0)?,
+            chat_id: r.get(1)?,
+            file_path: r.get(2)?,
+            quote: r.get(3)?,
+            heading: r.get(4)?,
+            block_index: r.get(5)?,
+            line_start: r.get(6)?,
+            line_end: r.get(7)?,
+            body: r.get(8)?,
+            status: r.get(9)?,
+            sent_message_id: r.get(10)?,
+            created_at: r.get(11)?,
+            updated_at: r.get(12)?,
+        })
+    }
+
+    pub fn list_doc_comments(
+        &self,
+        chat_id: &str,
+        file_path: Option<&str>,
+    ) -> Result<Vec<DocComment>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let filter_path = file_path.map(str::trim).filter(|s| !s.is_empty());
+        let mut out = Vec::new();
+        if let Some(fp) = filter_path {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, chat_id, file_path, quote, heading, block_index, line_start, line_end, body, status, sent_message_id, created_at, updated_at
+                     FROM doc_comments
+                     WHERE chat_id = ?1 AND file_path = ?2
+                     ORDER BY created_at ASC, rowid ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![chat_id, fp], Self::map_doc_comment_row)
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, chat_id, file_path, quote, heading, block_index, line_start, line_end, body, status, sent_message_id, created_at, updated_at
+                     FROM doc_comments
+                     WHERE chat_id = ?1
+                     ORDER BY created_at ASC, rowid ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![chat_id], Self::map_doc_comment_row)
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn create_doc_comment(
+        &self,
+        chat_id: &str,
+        req: CreateDocCommentReq,
+    ) -> Result<DocComment, String> {
+        let file_path = req.file_path.trim().to_string();
+        if file_path.is_empty() {
+            return Err("file_path cannot be empty".to_string());
+        }
+        let body = req.body.trim().to_string();
+        if body.is_empty() {
+            return Err("body cannot be empty".to_string());
+        }
+        Self::validate_doc_comment_ranges(req.block_index, req.line_start, req.line_end)?;
+        let heading = req
+            .heading
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let id = format!("dcmt-{}", Uuid::new_v4());
+        let now = Utc::now().to_rfc3339();
+        let status = "open".to_string();
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO doc_comments (
+                id, chat_id, file_path, quote, heading, block_index, line_start, line_end,
+                body, status, sent_message_id, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?11)",
+            params![
+                id,
+                chat_id,
+                file_path,
+                req.quote,
+                heading,
+                req.block_index,
+                req.line_start,
+                req.line_end,
+                body,
+                status,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(DocComment {
+            id,
+            chat_id: chat_id.to_string(),
+            file_path,
+            quote: req.quote,
+            heading,
+            block_index: req.block_index,
+            line_start: req.line_start,
+            line_end: req.line_end,
+            body,
+            status,
+            sent_message_id: None,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn get_doc_comment(&self, id: &str) -> Result<Option<DocComment>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT id, chat_id, file_path, quote, heading, block_index, line_start, line_end, body, status, sent_message_id, created_at, updated_at
+             FROM doc_comments WHERE id = ?1",
+            params![id],
+            Self::map_doc_comment_row,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn update_doc_comment(
+        &self,
+        id: &str,
+        req: UpdateDocCommentReq,
+    ) -> Result<Option<DocComment>, String> {
+        let Some(mut comment) = self.get_doc_comment(id)? else {
+            return Ok(None);
+        };
+        if let Some(body) = req.body {
+            let trimmed = body.trim();
+            if trimmed.is_empty() {
+                return Err("body cannot be empty".to_string());
+            }
+            comment.body = trimmed.to_string();
+        }
+        if let Some(status) = req.status {
+            let trimmed = status.trim();
+            if !Self::is_valid_doc_comment_status(trimmed) {
+                return Err(format!(
+                    "Invalid status '{trimmed}': expected one of open, sent, resolved"
+                ));
+            }
+            comment.status = trimmed.to_string();
+        }
+        if let Some(quote) = req.quote {
+            comment.quote = quote;
+        }
+        if let Some(heading_opt) = req.heading {
+            comment.heading = heading_opt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        if let Some(block_index) = req.block_index {
+            comment.block_index = block_index;
+        }
+        if let Some(line_start) = req.line_start {
+            comment.line_start = line_start;
+        }
+        if let Some(line_end) = req.line_end {
+            comment.line_end = line_end;
+        }
+        Self::validate_doc_comment_ranges(
+            comment.block_index,
+            comment.line_start,
+            comment.line_end,
+        )?;
+        comment.updated_at = Utc::now().to_rfc3339();
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE doc_comments
+             SET quote = ?1, heading = ?2, block_index = ?3, line_start = ?4, line_end = ?5,
+                 body = ?6, status = ?7, updated_at = ?8
+             WHERE id = ?9",
+            params![
+                comment.quote,
+                comment.heading,
+                comment.block_index,
+                comment.line_start,
+                comment.line_end,
+                comment.body,
+                comment.status,
+                comment.updated_at,
+                comment.id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Some(comment))
+    }
+
+    pub fn delete_doc_comment(&self, id: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let affected = conn
+            .execute("DELETE FROM doc_comments WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(affected > 0)
+    }
+
+    pub fn mark_doc_comments_sent(
+        &self,
+        chat_id: &str,
+        comment_ids: &[String],
+        sent_message_id: Option<&str>,
+    ) -> Result<Vec<DocComment>, String> {
+        let mut unique_ids: Vec<String> = Vec::new();
+        for cid in comment_ids {
+            let trimmed = cid.trim();
+            if !trimmed.is_empty() && !unique_ids.iter().any(|existing| existing == trimmed) {
+                unique_ids.push(trimmed.to_string());
+            }
+        }
+        if unique_ids.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let clean_msg_id = sent_message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let now = Utc::now().to_rfc3339();
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut updated: Vec<DocComment> = Vec::new();
+        for cid in &unique_ids {
+            let affected = conn
+                .execute(
+                    "UPDATE doc_comments
+                     SET status = 'sent',
+                         sent_message_id = COALESCE(?1, sent_message_id),
+                         updated_at = ?2
+                     WHERE id = ?3 AND chat_id = ?4",
+                    params![clean_msg_id, now, cid, chat_id],
+                )
+                .map_err(|e| e.to_string())?;
+            if affected > 0 {
+                if let Some(comment) = conn
+                    .query_row(
+                        "SELECT id, chat_id, file_path, quote, heading, block_index, line_start, line_end, body, status, sent_message_id, created_at, updated_at
+                         FROM doc_comments WHERE id = ?1 AND chat_id = ?2",
+                        params![cid, chat_id],
+                        Self::map_doc_comment_row,
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?
+                {
+                    updated.push(comment);
+                }
+            }
+        }
+        Ok(updated)
+    }
 }
 
 #[cfg(test)]
@@ -1701,5 +2026,194 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(updated.created_by.as_deref(), Some("team:pm"));
+    }
+
+    #[test]
+    fn test_doc_comments_crud_cascade_and_mark_sent() {
+        let db = Database::open_in_memory().unwrap();
+        let chat1 = db
+            .create_chat(CreateChatReq {
+                title: Some("Spec Chat 1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let chat2 = db
+            .create_chat(CreateChatReq {
+                title: Some("Spec Chat 2".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Validation errors on empty file_path or body
+        assert!(db
+            .create_doc_comment(
+                &chat1.id,
+                CreateDocCommentReq {
+                    file_path: "   ".into(),
+                    quote: String::new(),
+                    heading: None,
+                    block_index: None,
+                    line_start: None,
+                    line_end: None,
+                    body: "note".into(),
+                }
+            )
+            .is_err());
+        assert!(db
+            .create_doc_comment(
+                &chat1.id,
+                CreateDocCommentReq {
+                    file_path: "docs/spec.md".into(),
+                    quote: String::new(),
+                    heading: None,
+                    block_index: None,
+                    line_start: None,
+                    line_end: None,
+                    body: "   ".into(),
+                }
+            )
+            .is_err());
+
+        // Create two comments on docs/spec.md and one on docs/other.md in chat1, plus one in chat2
+        let c1 = db
+            .create_doc_comment(
+                &chat1.id,
+                CreateDocCommentReq {
+                    file_path: "docs/spec.md".into(),
+                    quote: "Use polling".into(),
+                    heading: Some("Architecture".into()),
+                    block_index: Some(2),
+                    line_start: Some(12),
+                    line_end: Some(15),
+                    body: "Prefer WebSockets here".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(c1.status, "open");
+        assert_eq!(c1.sent_message_id, None);
+        assert_eq!(c1.heading.as_deref(), Some("Architecture"));
+
+        let c2 = db
+            .create_doc_comment(
+                &chat1.id,
+                CreateDocCommentReq {
+                    file_path: "docs/spec.md".into(),
+                    quote: "Retry forever".into(),
+                    heading: Some("Reliability".into()),
+                    block_index: Some(5),
+                    line_start: Some(30),
+                    line_end: Some(32),
+                    body: "Cap retries at 3".into(),
+                },
+            )
+            .unwrap();
+        let c3 = db
+            .create_doc_comment(
+                &chat1.id,
+                CreateDocCommentReq {
+                    file_path: "docs/other.md".into(),
+                    quote: String::new(),
+                    heading: None,
+                    block_index: None,
+                    line_start: None,
+                    line_end: None,
+                    body: "Check formatting".into(),
+                },
+            )
+            .unwrap();
+        let c_other_chat = db
+            .create_doc_comment(
+                &chat2.id,
+                CreateDocCommentReq {
+                    file_path: "docs/spec.md".into(),
+                    quote: String::new(),
+                    heading: None,
+                    block_index: None,
+                    line_start: None,
+                    line_end: None,
+                    body: "Other chat comment".into(),
+                },
+            )
+            .unwrap();
+
+        // List all vs filtered by file_path
+        assert_eq!(db.list_doc_comments(&chat1.id, None).unwrap().len(), 3);
+        let spec_comments = db
+            .list_doc_comments(&chat1.id, Some("docs/spec.md"))
+            .unwrap();
+        assert_eq!(spec_comments.len(), 2);
+        assert_eq!(spec_comments[0].id, c1.id);
+        assert_eq!(spec_comments[1].id, c2.id);
+
+        // Get single
+        assert_eq!(db.get_doc_comment(&c1.id).unwrap().unwrap(), c1);
+
+        // Update body, status, and clear heading
+        let updated = db
+            .update_doc_comment(
+                &c1.id,
+                UpdateDocCommentReq {
+                    body: Some("Use SSE or WebSockets".into()),
+                    status: Some("resolved".into()),
+                    heading: Some(None),
+                    line_end: Some(Some(16)),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.body, "Use SSE or WebSockets");
+        assert_eq!(updated.status, "resolved");
+        assert_eq!(updated.heading, None);
+        assert_eq!(updated.line_end, Some(16));
+
+        // Reject invalid status and empty body
+        assert!(db
+            .update_doc_comment(
+                &c1.id,
+                UpdateDocCommentReq {
+                    status: Some("archived".into()),
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        assert!(db
+            .update_doc_comment(
+                &c1.id,
+                UpdateDocCommentReq {
+                    body: Some("  ".into()),
+                    ..Default::default()
+                }
+            )
+            .is_err());
+
+        // mark_doc_comments_sent only updates matching chat_id comments
+        let marked = db
+            .mark_doc_comments_sent(
+                &chat1.id,
+                &[c1.id.clone(), c2.id.clone(), c_other_chat.id.clone()],
+                Some("msg-999"),
+            )
+            .unwrap();
+        assert_eq!(marked.len(), 2);
+        assert!(marked.iter().all(|c| c.status == "sent"));
+        assert!(marked
+            .iter()
+            .all(|c| c.sent_message_id.as_deref() == Some("msg-999")));
+        // chat2 comment must remain untouched
+        assert_eq!(
+            db.get_doc_comment(&c_other_chat.id).unwrap().unwrap().status,
+            "open"
+        );
+
+        // Delete single comment
+        assert!(db.delete_doc_comment(&c3.id).unwrap());
+        assert!(!db.delete_doc_comment(&c3.id).unwrap());
+        assert_eq!(db.list_doc_comments(&chat1.id, None).unwrap().len(), 2);
+
+        // Cascade delete when chat1 is deleted
+        assert!(db.delete_chat(&chat1.id).unwrap());
+        assert!(db.list_doc_comments(&chat1.id, None).unwrap().is_empty());
+        assert_eq!(db.list_doc_comments(&chat2.id, None).unwrap().len(), 1);
     }
 }

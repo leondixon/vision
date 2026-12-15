@@ -11,6 +11,9 @@
   }
 
   const chatDrawerTabStates = new Map<string, ChatDrawerTabState>();
+
+  /** Width to return to from the expanded state; module-level so it survives the drawer unmounting. */
+  let widthBeforeExpand: number | null = null;
 </script>
 
 <script lang="ts">
@@ -32,7 +35,10 @@
     Network,
     ChevronRight,
     MessagesSquare,
-    Users
+    Users,
+    FileText,
+    Maximize2,
+    Minimize2
   } from 'lucide-svelte';
   import { untrack } from 'svelte';
   import { api } from '../api';
@@ -40,13 +46,21 @@
   import { swarmStore } from '../stores/swarm.svelte';
   import { teamStore } from '../stores/team.svelte';
   import ChangesPanel from './ChangesPanel.svelte';
+  import MarkdownDocViewer from './MarkdownDocViewer.svelte';
+  import {
+    DRAWER_DEFAULT_WIDTH,
+    DRAWER_MAX_WIDTH,
+    DRAWER_MIN_WIDTH,
+    MIN_MAIN_WIDTH
+  } from '../panelResize';
   import SideChatPanel from './SideChatPanel.svelte';
   import SwarmPanel from './swarm/SwarmPanel.svelte';
   import type { SlackChannel } from '../types';
 
-  type PanelTab = 'sidechat' | 'linear' | 'slack' | 'diff' | 'swarm';
+  type PanelTab = 'sidechat' | 'docs' | 'linear' | 'slack' | 'diff' | 'swarm';
   const TABS: { id: PanelTab; label: string }[] = [
     { id: 'sidechat', label: 'Side Chat' },
+    { id: 'docs', label: 'Docs' },
     { id: 'linear', label: 'Linear' },
     { id: 'slack', label: 'Slack' },
     { id: 'diff', label: 'Changes' },
@@ -118,6 +132,69 @@
   });
   const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
   const sideChatCount = $derived(store.activeChatSideChats.length);
+  const docFileCount = $derived(store.chatMarkdownFiles.length);
+  const docOpenCommentCount = $derived(store.totalOpenDocCommentCount);
+
+  // Specs read poorly in a 360px column, so the Docs tab widens a narrow drawer and offers a wide mode.
+  const DOCS_COMFORT_WIDTH = 560;
+  // Expanded is derived from the actual width, so manual resizes and remounts can't desync the toggle.
+  const EXPANDED_TOLERANCE = 8;
+  let drawerEl = $state<HTMLElement | null>(null);
+  let availableWidth = $state(DRAWER_MAX_WIDTH);
+
+  function availableDrawerWidth(): number {
+    const containerW = drawerEl?.parentElement?.clientWidth ?? window.innerWidth;
+    return Math.min(DRAWER_MAX_WIDTH, Math.max(DRAWER_MIN_WIDTH, containerW - MIN_MAIN_WIDTH));
+  }
+
+  $effect(() => {
+    const container = drawerEl?.parentElement;
+    if (!container) return;
+    availableWidth = availableDrawerWidth();
+    const ro = new ResizeObserver(() => (availableWidth = availableDrawerWidth()));
+    ro.observe(container);
+    return () => ro.disconnect();
+  });
+
+  const drawerExpanded = $derived(
+    store.contextDrawerWidth >= availableWidth - EXPANDED_TOLERANCE
+  );
+
+  $effect(() => {
+    if (!drawerExpanded) widthBeforeExpand = null;
+  });
+
+  // Expand/restore is a temporary reading mode: only drag-resizes persist the user's width.
+  function toggleDrawerExpanded() {
+    if (drawerExpanded) {
+      const previous = widthBeforeExpand;
+      widthBeforeExpand = null;
+      const target =
+        previous !== null && previous < availableWidth - EXPANDED_TOLERANCE
+          ? previous
+          : DRAWER_DEFAULT_WIDTH;
+      store.setContextDrawerWidth(target, false);
+      return;
+    }
+    widthBeforeExpand = store.contextDrawerWidth;
+    store.setContextDrawerWidth(availableWidth, false);
+  }
+
+  let docsWidened = false;
+  $effect(() => {
+    const onDocs = store.contextDrawerOpen && activeTab === 'docs';
+    if (!onDocs) {
+      docsWidened = false;
+      return;
+    }
+    if (docsWidened || !drawerEl) return;
+    docsWidened = true;
+    untrack(() => {
+      if (store.contextDrawerWidth >= DOCS_COMFORT_WIDTH) return;
+      const target = Math.min(DOCS_COMFORT_WIDTH, availableDrawerWidth());
+      if (target > store.contextDrawerWidth) store.setContextDrawerWidth(target, false);
+    });
+  });
 
   // Swarm card on the home launcher: strictly the swarm linked to the active chat.
   const homeSwarm = $derived(swarmStore.linkedSwarmForChat(store.activeChatId));
@@ -266,7 +343,9 @@
   });
 
   function selectTab(tab: 'home' | PanelTab) {
+    const changed = store.contextDrawerTab !== tab;
     store.contextDrawerTab = tab;
+    if (changed && tab === 'docs') void store.refreshChatMarkdownFiles();
   }
 
   function openHandoff() {
@@ -504,6 +583,7 @@
 </script>
 
 <aside
+  bind:this={drawerEl}
   class="context-drawer"
   style:width={`${store.contextDrawerWidth}px`}
   aria-label="Workspace panel"
@@ -566,6 +646,8 @@
               <Network size={12} />
             {:else if tab.id === 'sidechat'}
               <MessagesSquare size={12} />
+            {:else if tab.id === 'docs'}
+              <FileText size={12} />
             {:else}
               <GitBranch size={12} />
             {/if}
@@ -574,6 +656,14 @@
               <span class="tab-badge">{diffFileCount}</span>
             {:else if tab.id === 'sidechat' && sideChatCount > 0}
               <span class="tab-badge">{sideChatCount}</span>
+            {:else if tab.id === 'docs' && docOpenCommentCount > 0}
+              <span class="tab-badge" aria-hidden="true">{docOpenCommentCount}</span>
+              <span class="sr-only">
+                ({docOpenCommentCount} draft {docOpenCommentCount === 1 ? 'comment' : 'comments'})
+              </span>
+            {:else if tab.id === 'docs' && docFileCount > 0}
+              <span class="tab-badge muted" aria-hidden="true">{docFileCount}</span>
+              <span class="sr-only">({docFileCount} {docFileCount === 1 ? 'file' : 'files'})</span>
             {:else if tab.id === 'swarm' && swarmStore.hasLiveSwarm}
               <span class="tab-live-dot" aria-hidden="true"></span>
               {#if swarmStore.liveSwarmCount > 1}
@@ -590,6 +680,21 @@
       <button
         type="button"
         class="drawer-close"
+        onclick={toggleDrawerExpanded}
+        aria-pressed={drawerExpanded}
+        aria-label={drawerExpanded ? 'Restore panel width' : 'Expand panel width'}
+        title={drawerExpanded ? 'Restore panel width' : 'Expand panel for comfortable reading'}
+      >
+        {#if drawerExpanded}
+          <Minimize2 size={14} />
+        {:else}
+          <Maximize2 size={14} />
+        {/if}
+      </button>
+
+      <button
+        type="button"
+        class="drawer-close"
         onclick={() => (store.contextDrawerOpen = false)}
         aria-label="Close workspace panel"
         title="Close workspace panel (Cmd+\)"
@@ -602,7 +707,7 @@
   <div
     class="drawer-body"
     class:home-body={activeTab === 'home'}
-    class:swarm-body={activeTab === 'swarm' || activeTab === 'sidechat'}
+    class:swarm-body={activeTab === 'swarm' || activeTab === 'sidechat' || activeTab === 'docs'}
   >
     {#if activeTab === 'home'}
       <div class="launcher-shell">
@@ -620,6 +725,22 @@
               </span>
               <span class="launcher-label">
                 Side Chat{#if sideChatCount > 0} ({sideChatCount}){/if}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              class="launcher-item"
+              onclick={() => selectTab('docs')}
+            >
+              <span class="launcher-icon tone-green" aria-hidden="true">
+                <FileText size={16} />
+              </span>
+              <span class="launcher-label">
+                Docs
+                {#if docFileCount > 0}
+                  <span class="launcher-count">{docFileCount}</span>
+                {/if}
               </span>
             </button>
 
@@ -1106,6 +1227,15 @@
       >
         <SideChatPanel />
       </div>
+    {:else if activeTab === 'docs'}
+      <div
+        id="ctx-panel-docs"
+        role="tabpanel"
+        aria-labelledby="ctx-tab-docs"
+        class="swarm-tab-panel"
+      >
+        <MarkdownDocViewer />
+      </div>
     {:else if activeTab === 'swarm'}
       <div
         id="ctx-panel-swarm"
@@ -1243,6 +1373,11 @@
     border-radius: 999px;
     background: var(--accent-color);
     color: #fff;
+  }
+
+  .tab-badge.muted {
+    background: var(--bg-surface-active);
+    color: var(--text-secondary);
   }
 
   .tab-badge.live {
