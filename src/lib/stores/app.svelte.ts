@@ -463,6 +463,8 @@ class AppStore {
       })
   );
   private electronListenersBound = false;
+  /** Guards against a refreshPermissions() racing a ws-triggered auto-approval into a duplicate POST. */
+  private autoApprovingPermissionIds = new Set<string>();
 
   /** #14 */
   transcriptDetailMode = $state<TranscriptDetailMode>(loadTranscriptDetailMode());
@@ -4003,24 +4005,27 @@ class AppStore {
       }
       return;
     }
-    if (tier === 'session' || tier === 'always') {
-      this.recordApprovalRule(request, tier);
-    }
     const chosen = tier === 'once' && option ? option : pickRuleApprovalOption(request.options);
     if (!chosen) {
       this.showErrorToast('This request has no allow option');
       return;
+    }
+    if (tier === 'session' || tier === 'always') {
+      this.recordApprovalRule(request, tier);
     }
     await this.respondPermission(request.id, 'selected', chosen.option_id);
   }
 
   /** Returns true when a session/always rule answered the request, so it never reaches the UI. */
   private autoApproveFromRule(request: PermissionRequestEvent): boolean {
+    if (this.autoApprovingPermissionIds.has(request.id)) return true;
     if (!this.findApprovalRuleFor(request)) return false;
     const option = pickRuleApprovalOption(request.options);
     if (!option) return false;
+    this.autoApprovingPermissionIds.add(request.id);
     void api
       .respondPermission(request.id, { outcome: 'selected', option_id: option.option_id })
+      .finally(() => this.autoApprovingPermissionIds.delete(request.id))
       .catch(() => {
         // Surface the request for a manual answer rather than leaving the agent hanging.
         if (!this.pendingPermissions.some((p) => p.id === request.id)) {
