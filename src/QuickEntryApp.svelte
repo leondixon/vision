@@ -1,14 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-
-  type QuickEntryTarget = 'current' | 'new';
-
-  type QuickEntryBridge = {
-    submitQuickEntry: (payload: { text: string; target: QuickEntryTarget }) => Promise<boolean>;
-    closeQuickEntry: () => Promise<boolean>;
-    onQuickEntryShown?: (callback: () => void) => () => void;
-    platform: string;
-  };
+  import type { QuickEntryTarget } from './lib/types';
 
   const TARGET_STORAGE_KEY = 'roger.quickEntry.target';
   const TARGETS: { value: QuickEntryTarget; label: string }[] = [
@@ -16,14 +8,14 @@
     { value: 'new', label: 'New chat' }
   ];
 
-  // window.clankers is typed for the main app in src/lib/types.ts; quick entry needs a different slice of the bridge.
-  const bridge = (window as unknown as { clankers?: Partial<QuickEntryBridge> }).clankers;
+  const bridge = window.clankers;
   const isMac = bridge?.platform === 'darwin';
 
   let text = $state('');
   let target = $state<QuickEntryTarget>(readStoredTarget());
   let sending = $state(false);
   let error = $state('');
+  let iconFailed = $state(false);
   let textarea: HTMLTextAreaElement | undefined = $state();
   const targetButtons: HTMLButtonElement[] = [];
 
@@ -146,6 +138,18 @@
     <p id="quick-entry-error" class="error" role="alert" aria-live="assertive">{error}</p>
 
     <div class="footer">
+      {#if !iconFailed}
+        <img
+          class="roger-icon"
+          src="./icon.png"
+          alt=""
+          aria-hidden="true"
+          width="18"
+          height="18"
+          draggable="false"
+          onerror={() => (iconFailed = true)}
+        />
+      {/if}
       <div class="targets" role="radiogroup" aria-label="Send to">
         {#each TARGETS as option, index (option.value)}
           <button
@@ -189,17 +193,19 @@
   }
 
   .shell {
-    --qe-surface: rgba(250, 250, 248, 0.97);
+    --qe-surface: #ffffff;
     --qe-hairline: rgba(20, 20, 24, 0.1);
     --qe-text: #17181c;
     --qe-muted: #5f636b;
     --qe-pill-bg: rgba(20, 20, 24, 0.05);
     --qe-pill-selected: #ffffff;
     --qe-pill-selected-border: rgba(20, 20, 24, 0.14);
-    --qe-accent: #5e6ad2;
-    --qe-accent-hover: #4f5bc4;
+    /* Roger's brass-amber, matching the Amber accent tokens in app.css (white on fill 5.1:1) */
+    --qe-accent: #9c6118;
+    --qe-accent-hover: #84510f;
     --qe-on-accent: #ffffff;
-    --qe-focus: #5e6ad2;
+    --qe-focus: #9c6118;
+    --qe-rim: #d99b52;
     --qe-error: #b42318;
     --qe-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 4px 14px rgba(0, 0, 0, 0.12);
 
@@ -213,14 +219,18 @@
 
   @media (prefers-color-scheme: dark) {
     .shell {
-      --qe-surface: rgba(24, 25, 30, 0.97);
+      --qe-surface: #1c1d22;
       --qe-hairline: rgba(255, 255, 255, 0.1);
       --qe-text: #eef0f2;
       --qe-muted: #9aa0a9;
       --qe-pill-bg: rgba(255, 255, 255, 0.05);
       --qe-pill-selected: rgba(255, 255, 255, 0.1);
       --qe-pill-selected-border: rgba(255, 255, 255, 0.14);
-      --qe-focus: #7b84e8;
+      /* Dark ink on the bright visor amber: 7.8:1 */
+      --qe-accent: #d99b52;
+      --qe-accent-hover: #c98a42;
+      --qe-on-accent: #141210;
+      --qe-focus: #d99b52;
       --qe-error: #ff8a80;
       --qe-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 4px 14px rgba(0, 0, 0, 0.45);
     }
@@ -267,6 +277,17 @@
     display: flex;
     align-items: center;
     gap: 10px;
+  }
+
+  .roger-icon {
+    flex-shrink: 0;
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    object-fit: cover;
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--qe-rim) 35%, transparent);
+    user-select: none;
+    -webkit-user-drag: none;
   }
 
   .targets {
