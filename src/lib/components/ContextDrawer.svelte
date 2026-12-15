@@ -771,7 +771,7 @@
               class="launcher-item"
               onclick={() => selectTab('sidechat')}
             >
-              <span class="launcher-icon tone-blue" aria-hidden="true">
+              <span class="launcher-icon" aria-hidden="true">
                 <MessagesSquare size={16} />
               </span>
               <span class="launcher-label">
@@ -784,7 +784,7 @@
               class="launcher-item"
               onclick={() => selectTab('docs')}
             >
-              <span class="launcher-icon tone-green" aria-hidden="true">
+              <span class="launcher-icon" aria-hidden="true">
                 <FileText size={16} />
               </span>
               <span class="launcher-label">
@@ -800,7 +800,7 @@
               class="launcher-item"
               onclick={() => selectTab('linear')}
             >
-              <span class="launcher-icon tone-blue" aria-hidden="true">
+              <span class="launcher-icon" aria-hidden="true">
                 <Ticket size={16} />
               </span>
               <span class="launcher-label">Linear</span>
@@ -811,7 +811,7 @@
               class="launcher-item"
               onclick={() => selectTab('slack')}
             >
-              <span class="launcher-icon tone-purple" aria-hidden="true">
+              <span class="launcher-icon" aria-hidden="true">
                 <Hash size={16} />
               </span>
               <span class="launcher-label">Slack</span>
@@ -826,7 +826,7 @@
                 ? 'Hand off current thread to another agent'
                 : 'Open a chat to hand off'}
             >
-              <span class="launcher-icon tone-orange" aria-hidden="true">
+              <span class="launcher-icon" aria-hidden="true">
                 <ArrowRightLeft size={16} />
               </span>
               <span class="launcher-label">Hand off</span>
@@ -837,7 +837,7 @@
               class="launcher-item"
               onclick={() => selectTab('diff')}
             >
-              <span class="launcher-icon tone-green" aria-hidden="true">
+              <span class="launcher-icon" aria-hidden="true">
                 <GitBranch size={16} />
               </span>
               <span class="launcher-label">
@@ -857,7 +857,7 @@
               ? `Open Team workspace (${teamStore.pendingCount} pending ${teamStore.pendingCount === 1 ? 'suggestion' : 'suggestions'})`
               : 'Open Team workspace'}
           >
-            <span class="launcher-icon tone-blue" aria-hidden="true">
+            <span class="launcher-icon" aria-hidden="true">
               <Users size={16} />
             </span>
             <span class="swarm-card-text">
@@ -886,7 +886,7 @@
               ? `Open Clank: ${homeSwarm.title || homeSwarm.id}, ${formatSwarmStatusLabel(String(homeSwarm.status))}, ${homeSwarm.active_members} active`
               : 'Open Clank. Launch a multi-agent clank with /clank'}
           >
-            <span class="launcher-icon tone-pink" aria-hidden="true">
+            <span class="launcher-icon" aria-hidden="true">
               <Network size={16} />
             </span>
             <span class="swarm-card-text">
@@ -1551,15 +1551,7 @@
     color: var(--accent-text);
   }
 
-  .launcher-icon.tone-pink {
-    background: rgba(236, 72, 153, 0.16);
-    color: #f472b6;
-  }
 
-  :global(:root[data-theme='light']) .launcher-icon.tone-pink {
-    background: rgba(219, 39, 119, 0.12);
-    color: #db2777;
-  }
 
   .drawer-back,
   .drawer-close,
@@ -1651,6 +1643,7 @@
     cursor: not-allowed;
   }
 
+  /* One neutral tile for every launcher entry; colour is reserved for real status (counts, live, errors). */
   .launcher-icon {
     width: 34px;
     height: 34px;
@@ -1659,47 +1652,27 @@
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
   }
 
-  .launcher-icon.tone-blue {
-    background: rgba(59, 130, 246, 0.16);
-    color: #60a5fa;
+  .launcher-item:hover:not(:disabled) .launcher-icon,
+  .launcher-item:focus-visible .launcher-icon,
+  .launcher-swarm:hover .launcher-icon,
+  .launcher-swarm:focus-visible .launcher-icon {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
   }
 
-  .launcher-icon.tone-purple {
-    background: rgba(168, 85, 247, 0.16);
-    color: #c084fc;
-  }
 
-  .launcher-icon.tone-orange {
-    background: rgba(249, 115, 22, 0.16);
-    color: #fb923c;
-  }
 
-  .launcher-icon.tone-green {
-    background: rgba(34, 197, 94, 0.16);
-    color: var(--success);
-  }
 
-  :global(:root[data-theme='light']) .launcher-icon.tone-blue {
-    background: rgba(37, 99, 235, 0.12);
-    color: #2563eb;
-  }
 
-  :global(:root[data-theme='light']) .launcher-icon.tone-purple {
-    background: rgba(147, 51, 234, 0.12);
-    color: #9333ea;
-  }
 
-  :global(:root[data-theme='light']) .launcher-icon.tone-orange {
-    background: rgba(234, 88, 12, 0.12);
-    color: #ea580c;
-  }
 
-  :global(:root[data-theme='light']) .launcher-icon.tone-green {
-    background: rgba(22, 163, 74, 0.12);
-    color: #16a34a;
-  }
+
 
   .launcher-label {
     display: inline-flex;
