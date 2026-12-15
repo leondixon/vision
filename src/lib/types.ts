@@ -63,6 +63,8 @@ export interface Chat {
   pinned: boolean;
   archived?: boolean;
   context_usage?: ContextWindowUsage | null;
+  /** Session chat_id of the agent/persona that created this chat (e.g. "team:pm"); null for the user. */
+  created_by?: string | null;
   last_message_preview: string;
   last_message_at: string;
   created_at: string;

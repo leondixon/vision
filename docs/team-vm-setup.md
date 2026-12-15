@@ -113,3 +113,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now clankers-team
 sudo journalctl -u clankers-team -f
 ```
+
+---
+
+## 6. Known Limitations
+
+- **Loopback agent URLs with `CLANKERS_BIND=<tailscale-ip>`:** When `CLANKERS_BIND` is set to a single non-loopback IP (such as your Tailscale IPv4 address), `clankers-backend` does not bind `127.0.0.1`. Local agent runtimes (`acp` and `cursor` personas) and workspace automation scripts (`bin/trigger` / `.clankers/env`) default to `CLANKERS_API_URL=http://127.0.0.1:<port>`, so local CLI callbacks from those agents/pollers will fail to connect on a Tailscale-only bind (this matches existing ACP chat behavior). If you run `acp`/`cursor` personas or local pollers on the VM itself, bind to `0.0.0.0` (with a firewall restricting port `47821` to the `tailscale0` interface) or run lightweight `llm` personas on the Cloud Brain VM and agentic personas locally.

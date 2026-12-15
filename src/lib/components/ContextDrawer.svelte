@@ -42,13 +42,10 @@
   import ChangesPanel from './ChangesPanel.svelte';
   import SideChatPanel from './SideChatPanel.svelte';
   import SwarmPanel from './swarm/SwarmPanel.svelte';
-  import TeamPanel from './TeamPanel.svelte';
-  import type { TeamActionCard } from '../teamTypes';
   import type { SlackChannel } from '../types';
 
-  type PanelTab = 'team' | 'sidechat' | 'linear' | 'slack' | 'diff' | 'swarm';
+  type PanelTab = 'sidechat' | 'linear' | 'slack' | 'diff' | 'swarm';
   const TABS: { id: PanelTab; label: string }[] = [
-    { id: 'team', label: 'Team' },
     { id: 'sidechat', label: 'Side Chat' },
     { id: 'linear', label: 'Linear' },
     { id: 'slack', label: 'Slack' },
@@ -90,30 +87,6 @@
   let savingSlackToken = $state(false);
 
   const activeTab = $derived(store.contextDrawerTab);
-
-  function openTeamBrainSettings() {
-    store.settingsTab = 'brain';
-    store.settingsOpen = true;
-  }
-
-  async function handleStartTeamChat(card: TeamActionCard) {
-    store.newChat();
-    const contextItems = card.contextItem ? [card.contextItem] : [];
-    const started = await store.sendMessage(card.suggestedPrompt, [], contextItems);
-    const chatId = store.activeChatId;
-    if (!started || !chatId) {
-      throw new Error(`Could not start a chat for ${card.refCode}`);
-    }
-    await teamStore.markCardStarted(
-      card.id,
-      chatId,
-      store.activeChat?.title && store.activeChat.title !== 'New Chat'
-        ? store.activeChat.title
-        : card.title,
-      store.activeProject?.name ?? null
-    );
-    store.showToast(`Started chat for ${card.refCode}`);
-  }
 
   function updateTabsOverflow() {
     const el = tablistEl;
@@ -585,9 +558,7 @@
             onclick={() => selectTab(tab.id)}
             onkeydown={(e) => handleTabKeydown(e, idx)}
           >
-            {#if tab.id === 'team'}
-              <Users size={12} />
-            {:else if tab.id === 'linear'}
+            {#if tab.id === 'linear'}
               <Ticket size={12} />
             {:else if tab.id === 'slack'}
               <Hash size={12} />
@@ -599,9 +570,7 @@
               <GitBranch size={12} />
             {/if}
             <span class:sr-only={compactTabs}>{tab.label}</span>
-            {#if tab.id === 'team' && teamStore.pendingCount > 0}
-              <span class="tab-badge">{teamStore.pendingCount}</span>
-            {:else if tab.id === 'diff' && diffFileCount > 0}
+            {#if tab.id === 'diff' && diffFileCount > 0}
               <span class="tab-badge">{diffFileCount}</span>
             {:else if tab.id === 'sidechat' && sideChatCount > 0}
               <span class="tab-badge">{sideChatCount}</span>
@@ -633,7 +602,7 @@
   <div
     class="drawer-body"
     class:home-body={activeTab === 'home'}
-    class:swarm-body={activeTab === 'swarm' || activeTab === 'sidechat' || activeTab === 'team'}
+    class:swarm-body={activeTab === 'swarm' || activeTab === 'sidechat'}
   >
     {#if activeTab === 'home'}
       <div class="launcher-shell">
@@ -711,10 +680,10 @@
           <button
             type="button"
             class="launcher-swarm"
-            onclick={() => selectTab('team')}
+            onclick={() => store.openTeam('all')}
             aria-label={teamStore.pendingCount > 0
-              ? `Open Team chat (${teamStore.pendingCount} pending ${teamStore.pendingCount === 1 ? 'suggestion' : 'suggestions'})`
-              : 'Open Team chat'}
+              ? `Open Team workspace (${teamStore.pendingCount} pending ${teamStore.pendingCount === 1 ? 'suggestion' : 'suggestions'})`
+              : 'Open Team workspace'}
           >
             <span class="launcher-icon tone-blue" aria-hidden="true">
               <Users size={16} />
@@ -775,15 +744,6 @@
             Open a Linear issue, Slack thread, git diff, or clank to see it here.
           </p>
         </div>
-      </div>
-    {:else if activeTab === 'team'}
-      <div
-        id="ctx-panel-team"
-        role="tabpanel"
-        aria-labelledby="ctx-tab-team"
-        class="swarm-tab-panel"
-      >
-        <TeamPanel onOpenBrainSettings={openTeamBrainSettings} onStartChat={handleStartTeamChat} />
       </div>
     {:else if activeTab === 'linear'}
       <div

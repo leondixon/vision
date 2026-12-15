@@ -11,6 +11,7 @@
   } from 'lucide-svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
   import ChatView from './lib/components/ChatView.svelte';
+  import TeamPanel from './lib/components/TeamPanel.svelte';
   import ResizeHandle from './lib/components/ResizeHandle.svelte';
   import {
     DRAWER_MIN_WIDTH,
@@ -45,7 +46,11 @@
     }
   }
 
-  const breadcrumbChat = $derived(store.activeChat);
+  const teamView = $derived(store.workspaceView === 'team');
+  const breadcrumbChat = $derived(teamView ? null : store.activeChat);
+  const teamCrumbPersona = $derived(
+    teamStore.selectedPersona === 'all' ? undefined : teamStore.getPersona(teamStore.selectedPersona)
+  );
   const breadcrumbProject = $derived(
     breadcrumbChat?.project_id
       ? (store.projects.find((p) => p.id === breadcrumbChat.project_id) ?? null)
@@ -81,12 +86,18 @@
   const pillSwarmLive = $derived(pillSwarm?.status === 'live');
   const pillSwarmActive = $derived(pillSwarm?.active_members ?? 0);
 
+  /** Drawer controls belong to the chat workspace; using them from Team switches back first. */
+  function openDrawerTab(tab: 'sidechat' | 'diff' | 'swarm') {
+    store.showChatWorkspace();
+    store.contextDrawerTab = tab;
+    store.contextDrawerOpen = true;
+  }
+
   function openSwarmPanel() {
     if (pillSwarm && pillSwarm.id !== swarmStore.selectedSwarmId) {
       void swarmStore.selectSwarm(pillSwarm.id);
     }
-    store.contextDrawerTab = 'swarm';
-    store.contextDrawerOpen = true;
+    openDrawerTab('swarm');
   }
 
   onMount(() => {
@@ -99,8 +110,25 @@
     void store.contextDrawerTab;
     void store.settingsOpen;
     void store.settingsTab;
+    void store.workspaceView;
+    void store.sidebarTab;
     store.persistUiState();
   });
+
+  // While the Team feed is on screen every persona message counts as seen.
+  $effect(() => {
+    if (store.workspaceView !== 'team') return;
+    void teamStore.messages;
+    teamStore.markSeen();
+  });
+
+  function openTeamWorkspace() {
+    if (teamView && teamStore.selectedPersona === 'all') {
+      store.showChatWorkspace();
+      return;
+    }
+    store.openTeam('all');
+  }
 
   $effect(() => {
     const themeSetting = store.settings.theme;
@@ -156,7 +184,7 @@
         store.editingProject = null;
       } else if (store.searchOpen) store.searchOpen = false;
       else if (store.settingsOpen) store.settingsOpen = false;
-      else if (store.contextDrawerOpen) store.contextDrawerOpen = false;
+      else if (store.contextDrawerOpen && !teamView) store.contextDrawerOpen = false;
     }
   }
 </script>
@@ -171,7 +199,21 @@
   >
     <span class="app-titlebar-brand">Clankers</span>
 
-    {#if breadcrumbChat}
+    {#if teamView}
+      <nav class="titlebar-breadcrumb" aria-label="Current view">
+        {#if teamCrumbPersona}
+          <span class="crumb-project">
+            <span class="crumb-project-dot" style:background={teamCrumbPersona.accent} aria-hidden="true"
+            ></span>
+            Team
+          </span>
+          <span class="crumb-sep" aria-hidden="true">›</span>
+          <span class="crumb-chat" aria-current="page">{teamCrumbPersona.name}</span>
+        {:else}
+          <span class="crumb-chat" aria-current="page">Team</span>
+        {/if}
+      </nav>
+    {:else if breadcrumbChat}
       <nav class="titlebar-breadcrumb" aria-label="Current chat">
         {#if breadcrumbProject}
           <span class="crumb-project" title={breadcrumbProject.path}>
@@ -195,13 +237,10 @@
         <button
           type="button"
           class="titlebar-diff-pill"
-          class:active={store.contextDrawerOpen && store.contextDrawerTab === 'sidechat'}
+          class:active={!teamView && store.contextDrawerOpen && store.contextDrawerTab === 'sidechat'}
           aria-label={`Open Side Chats (${sideChatCount})`}
           title={`View ${sideChatCount} side ${sideChatCount === 1 ? 'chat' : 'chats'}`}
-          onclick={() => {
-            store.contextDrawerTab = 'sidechat';
-            store.contextDrawerOpen = true;
-          }}
+          onclick={() => openDrawerTab('sidechat')}
         >
           <MessagesSquare size={13} aria-hidden="true" />
           <span>{sideChatCount} side {sideChatCount === 1 ? 'chat' : 'chats'}</span>
@@ -211,19 +250,13 @@
       <button
         type="button"
         class="titlebar-team-pill"
-        class:active={store.contextDrawerOpen && store.contextDrawerTab === 'team'}
+        class:active={teamView}
+        aria-pressed={teamView}
         aria-label={teamStore.pendingCount > 0
-          ? `Open Team chat (${teamStore.pendingCount} pending ${teamStore.pendingCount === 1 ? 'suggestion' : 'suggestions'})`
-          : 'Open Team chat'}
-        title="Open Team chat"
-        onclick={() => {
-          if (store.contextDrawerOpen && store.contextDrawerTab === 'team') {
-            store.contextDrawerOpen = false;
-          } else {
-            store.contextDrawerTab = 'team';
-            store.contextDrawerOpen = true;
-          }
-        }}
+          ? `Team workspace (${teamStore.pendingCount} pending ${teamStore.pendingCount === 1 ? 'suggestion' : 'suggestions'})`
+          : 'Team workspace'}
+        title={teamView && teamStore.selectedPersona === 'all' ? 'Back to chat' : 'Open Team'}
+        onclick={openTeamWorkspace}
       >
         {#if teamStore.pendingCount > 0}
           <span class="team-pill-dot" aria-hidden="true"></span>
@@ -235,13 +268,10 @@
         <button
           type="button"
           class="titlebar-diff-pill"
-          class:active={store.contextDrawerOpen && store.contextDrawerTab === 'diff'}
+          class:active={!teamView && store.contextDrawerOpen && store.contextDrawerTab === 'diff'}
           aria-label={`Open Git Diff (${diffFileCount} changed ${diffFileCount === 1 ? 'file' : 'files'})`}
           title={`View ${diffFileCount} changed ${diffFileCount === 1 ? 'file' : 'files'}`}
-          onclick={() => {
-            store.contextDrawerTab = 'diff';
-            store.contextDrawerOpen = true;
-          }}
+          onclick={() => openDrawerTab('diff')}
         >
           <GitBranch size={13} aria-hidden="true" />
           <span>{diffFileCount} {diffFileCount === 1 ? 'file' : 'files'}</span>
@@ -253,7 +283,7 @@
           type="button"
           class="titlebar-swarm-pill"
           class:live={pillSwarmLive}
-          class:active={store.contextDrawerOpen && store.contextDrawerTab === 'swarm'}
+          class:active={!teamView && store.contextDrawerOpen && store.contextDrawerTab === 'swarm'}
           aria-label={`Open Clank: ${pillSwarm.title || pillSwarm.id} (${pillSwarmLive ? 'live' : String(pillSwarm.status)}${pillSwarmActive > 0 ? `, ${pillSwarmActive} active` : ''})`}
           title={pillSwarm.title || 'Clank'}
           onclick={openSwarmPanel}
@@ -269,8 +299,8 @@
       <button
         type="button"
         class="titlebar-panel-toggle"
-        class:active={store.contextDrawerOpen}
-        aria-pressed={store.contextDrawerOpen}
+        class:active={!teamView && store.contextDrawerOpen}
+        aria-pressed={!teamView && store.contextDrawerOpen}
         aria-label={diffFileCount > 0
           ? `Toggle right panel (${diffFileCount} changed files)`
           : 'Toggle right panel'}
@@ -348,7 +378,11 @@
     {/if}
 
     <div class="workspace-main">
-      <ChatView />
+      {#if teamView}
+        <TeamPanel variant="full" />
+      {:else}
+        <ChatView />
+      {/if}
 
       <div class="toast-stack">
         <div class="toast-region" role="status" aria-live="polite" aria-label="Notifications">

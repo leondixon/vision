@@ -12,8 +12,10 @@ export const NEW_CHAT_DRAFT_KEY = '__new__';
 const MAX_STORED_DRAFTS = 50;
 const MAX_STORED_DRAWER_STATES = 100;
 
-export type ContextDrawerTab = 'home' | 'team' | 'linear' | 'slack' | 'diff' | 'swarm' | 'sidechat';
+export type ContextDrawerTab = 'home' | 'linear' | 'slack' | 'diff' | 'swarm' | 'sidechat';
 export type SettingsTab = 'general' | 'agents' | 'providers' | 'integrations' | 'brain';
+export type WorkspaceView = 'chat' | 'team';
+export type SidebarTab = 'chats' | 'team';
 
 export interface ChatDrawerState {
   open: boolean;
@@ -31,6 +33,8 @@ export interface PersistedUiState {
   contextDrawerTab: ContextDrawerTab;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
+  workspaceView: WorkspaceView;
+  sidebarTab: SidebarTab;
 }
 
 export const DEFAULT_UI_STATE: PersistedUiState = {
@@ -38,13 +42,15 @@ export const DEFAULT_UI_STATE: PersistedUiState = {
   contextDrawerOpen: false,
   contextDrawerTab: 'home',
   settingsOpen: false,
-  settingsTab: 'general'
+  settingsTab: 'general',
+  workspaceView: 'chat',
+  sidebarTab: 'chats'
 };
 
+// A persisted 'team' drawer tab predates Team moving to the main workspace; it falls back to 'home'.
 function isContextDrawerTab(value: unknown): value is ContextDrawerTab {
   return (
     value === 'home' ||
-    value === 'team' ||
     value === 'linear' ||
     value === 'slack' ||
     value === 'diff' ||
@@ -61,6 +67,14 @@ function isSettingsTab(value: unknown): value is SettingsTab {
     value === 'integrations' ||
     value === 'brain'
   );
+}
+
+function isWorkspaceView(value: unknown): value is WorkspaceView {
+  return value === 'chat' || value === 'team';
+}
+
+function isSidebarTab(value: unknown): value is SidebarTab {
+  return value === 'chats' || value === 'team';
 }
 
 function normalizeChatId(value: unknown): string | null {
@@ -111,7 +125,13 @@ export function loadUiState(
       settingsOpen: Boolean((parsed as Record<string, unknown>).settingsOpen),
       settingsTab: isSettingsTab((parsed as Record<string, unknown>).settingsTab)
         ? ((parsed as Record<string, unknown>).settingsTab as SettingsTab)
-        : DEFAULT_UI_STATE.settingsTab
+        : DEFAULT_UI_STATE.settingsTab,
+      workspaceView: isWorkspaceView((parsed as Record<string, unknown>).workspaceView)
+        ? ((parsed as Record<string, unknown>).workspaceView as WorkspaceView)
+        : DEFAULT_UI_STATE.workspaceView,
+      sidebarTab: isSidebarTab((parsed as Record<string, unknown>).sidebarTab)
+        ? ((parsed as Record<string, unknown>).sidebarTab as SidebarTab)
+        : DEFAULT_UI_STATE.sidebarTab
     };
   } catch {
     return { ...DEFAULT_UI_STATE, activeChatId: legacyActiveChatId };
@@ -132,7 +152,11 @@ export function saveUiState(
     settingsOpen: Boolean(state.settingsOpen),
     settingsTab: isSettingsTab(state.settingsTab)
       ? state.settingsTab
-      : DEFAULT_UI_STATE.settingsTab
+      : DEFAULT_UI_STATE.settingsTab,
+    workspaceView: isWorkspaceView(state.workspaceView)
+      ? state.workspaceView
+      : DEFAULT_UI_STATE.workspaceView,
+    sidebarTab: isSidebarTab(state.sidebarTab) ? state.sidebarTab : DEFAULT_UI_STATE.sidebarTab
   };
   saveActiveChatId(normalized.activeChatId, legacyActiveChatKey);
   try {

@@ -56,7 +56,9 @@ describe('uiState persistence helpers', () => {
       contextDrawerOpen: true,
       contextDrawerTab: 'diff',
       settingsOpen: true,
-      settingsTab: 'providers'
+      settingsTab: 'providers',
+      workspaceView: 'team',
+      sidebarTab: 'team'
     });
 
     expect(loadUiState()).toEqual({
@@ -64,7 +66,9 @@ describe('uiState persistence helpers', () => {
       contextDrawerOpen: true,
       contextDrawerTab: 'diff',
       settingsOpen: true,
-      settingsTab: 'providers'
+      settingsTab: 'providers',
+      workspaceView: 'team',
+      sidebarTab: 'team'
     });
     expect(localStorage.getItem(ACTIVE_CHAT_STORAGE_KEY)).toBe('chat-42');
 
@@ -74,7 +78,9 @@ describe('uiState persistence helpers', () => {
       contextDrawerOpen: false,
       contextDrawerTab: 'slack',
       settingsOpen: false,
-      settingsTab: 'agents'
+      settingsTab: 'agents',
+      workspaceView: 'chat',
+      sidebarTab: 'chats'
     });
 
     expect(loadUiState()).toEqual({
@@ -82,7 +88,9 @@ describe('uiState persistence helpers', () => {
       contextDrawerOpen: false,
       contextDrawerTab: 'slack',
       settingsOpen: false,
-      settingsTab: 'agents'
+      settingsTab: 'agents',
+      workspaceView: 'chat',
+      sidebarTab: 'chats'
     });
     expect(localStorage.getItem(ACTIVE_CHAT_STORAGE_KEY)).toBeNull();
   });
@@ -106,7 +114,9 @@ describe('uiState persistence helpers', () => {
         contextDrawerOpen: 1,
         contextDrawerTab: 'invalid-tab',
         settingsOpen: false,
-        settingsTab: 'unknown'
+        settingsTab: 'unknown',
+        workspaceView: 'board',
+        sidebarTab: 42
       })
     );
     expect(loadUiState()).toEqual({
@@ -114,8 +124,38 @@ describe('uiState persistence helpers', () => {
       contextDrawerOpen: true,
       contextDrawerTab: 'home',
       settingsOpen: false,
-      settingsTab: 'general'
+      settingsTab: 'general',
+      workspaceView: 'chat',
+      sidebarTab: 'chats'
     });
+  });
+
+  test('migrates the retired team drawer tab to home and defaults the new view fields', () => {
+    localStorage.setItem(
+      UI_STATE_STORAGE_KEY,
+      JSON.stringify({
+        activeChatId: 'chat-1',
+        contextDrawerOpen: true,
+        contextDrawerTab: 'team',
+        settingsOpen: false,
+        settingsTab: 'general'
+      })
+    );
+    expect(loadUiState()).toEqual({
+      activeChatId: 'chat-1',
+      contextDrawerOpen: true,
+      contextDrawerTab: 'home',
+      settingsOpen: false,
+      settingsTab: 'general',
+      workspaceView: 'chat',
+      sidebarTab: 'chats'
+    });
+
+    localStorage.setItem(
+      CHAT_DRAWER_STATES_STORAGE_KEY,
+      JSON.stringify({ 'chat-1': { open: true, tab: 'team' } })
+    );
+    expect(loadChatDrawerState('chat-1')).toEqual({ open: true, tab: 'home' });
   });
 
   test('persists, isolates, and clears composer drafts per chat and for new chat', () => {

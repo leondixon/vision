@@ -12,15 +12,22 @@ import {
   apiUpdatePersona,
   fetchTeamState,
   getTeamWsUrl,
+  listTriggers,
   mapCard,
   mapMessage,
   mapPersona,
+  mapTrigger,
   normalizeRemoteUrl,
-  resolveTeamTarget
+  postAsPersona,
+  resolveTeamTarget,
+  stopPersona,
+  triggerPersona
 } from '../teamApi';
 import type {
+  PostAsPersonaInput,
   TeamActionCard,
   TeamBrainConfig,
+  TeamCardStatus,
   TeamChatOutcome,
   TeamChatOutcomeInput,
   TeamConnectionStatus,
@@ -28,6 +35,9 @@ import type {
   TeamMessage,
   TeamPersona,
   TeamState,
+  TeamTrigger,
+  TriggerPersonaInput,
+  TriggerPersonaResult,
   UpsertPersonaInput
 } from '../teamTypes';
 
@@ -37,7 +47,11 @@ export type * from '../teamTypes';
 export type PersonaId = string;
 
 const BRAIN_CONFIG_KEY = 'clankers.teamBrainConfig.v1';
+const LAST_SEEN_KEY = 'clankers.teamLastSeenAt.v1';
 const REPLY_PENDING_TIMEOUT_MS = 90_000;
+const MAX_RECENT_TRIGGERS = 50;
+/** How long a finished trigger keeps the "activity" indicator lit. */
+const TRIGGER_ACTIVITY_MS = 6_000;
 
 // Legacy static roster kept only until the Team panel renders store.personas.
 export const TEAM_PERSONAS: Record<string, TeamPersona> = {
@@ -67,8 +81,31 @@ function legacyPersona(
     scheduleMinutes: 0,
     sources: [],
     lastRunAt: null,
-    isBuiltin: true
+    isBuiltin: true,
+    runtime: 'llm',
+    agentId: null,
+    model: null,
+    workspaceDir: '',
+    lastError: null
   };
+}
+
+function loadLastSeenAt(): string {
+  try {
+    if (typeof localStorage === 'undefined') return '';
+    return localStorage.getItem(LAST_SEEN_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function saveLastSeenAt(iso: string) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(LAST_SEEN_KEY, iso);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function loadBrainConfig(): TeamBrainConfig {
@@ -113,6 +150,13 @@ class TeamStore {
   replyPendingPersonaId = $state<string | null>(null);
   /** Card currently launching a chat (UI double-click guard). */
   startingCardId = $state<string | null>(null);
+  /** ISO timestamp of the newest persona message the user has seen in the Team view. */
+  lastSeenAt = $state<string>(loadLastSeenAt());
+  /** Newest-first trigger records seen over WS or fetched per persona. */
+  recentTriggers = $state<TeamTrigger[]>([]);
+  /** Last trigger update, surfaced as a subtle activity line until it fades. */
+  latestTriggerActivity = $state<TeamTrigger | null>(null);
+  private triggerActivityTimer: ReturnType<typeof setTimeout> | null = null;
 
   private generation = 0;
   private initPromise: Promise<void> | null = null;
@@ -162,6 +206,53 @@ class TeamStore {
     return (
       this.messages.some((m) => m.authorKind === 'user') ||
       this.messages.some((m) => m.actionCard && m.actionCard.status !== 'pending')
+    );
+  }
+
+  /** Persona messages newer than the last time the Team view was open. */
+  get unreadCount(): number {
+    const seen = this.lastSeenAt;
+    let count = 0;
+    for (const msg of this.messages) {
+      if (msg.authorKind === 'persona' && msg.createdAt > seen) count += 1;
+    }
+    return count;
+  }
+
+  get hasUnread(): boolean {
+    return this.unreadCount > 0;
+  }
+
+  unreadCountByPersona(personaId: string): number {
+    const seen = this.lastSeenAt;
+    let count = 0;
+    for (const msg of this.messages) {
+      if (msg.authorKind === 'persona' && msg.personaId === personaId && msg.createdAt > seen) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /** Called while the Team workspace is visible so new messages don't count as unread. */
+  markSeen(): void {
+    let newest = this.lastSeenAt;
+    for (const msg of this.messages) {
+      if (msg.authorKind === 'persona' && msg.createdAt > newest) newest = msg.createdAt;
+    }
+    if (newest === this.lastSeenAt) return;
+    this.lastSeenAt = newest;
+    saveLastSeenAt(newest);
+  }
+
+  triggersForPersona(personaId: string | 'all'): TeamTrigger[] {
+    if (personaId === 'all') return this.recentTriggers;
+    return this.recentTriggers.filter((t) => t.personaId === personaId);
+  }
+
+  activeTriggerFor(personaId: string): TeamTrigger | undefined {
+    return this.recentTriggers.find(
+      (t) => t.personaId === personaId && (t.status === 'running' || t.status === 'queued')
     );
   }
 
@@ -250,6 +341,8 @@ class TeamStore {
       runner: { runningPersonaIds: [], lastTickAt: null }
     });
     this.selectedPersona = 'all';
+    this.recentTriggers = [];
+    this.latestTriggerActivity = null;
     this.clearReplyPending();
     await this.refresh();
     if (next.mode === 'remote') this.connectRemoteSocket();
@@ -322,6 +415,50 @@ class TeamStore {
 
   restoreCard(cardId: string): Promise<void> {
     return this.setCardStatus(cardId, 'pending');
+  }
+
+  approveCard(cardId: string): Promise<void> {
+    return this.setCardStatus(cardId, 'approved');
+  }
+
+  async triggerPersona(personaId: string, input: TriggerPersonaInput): Promise<TriggerPersonaResult> {
+    const res = await triggerPersona(this.target(), personaId, input);
+    // team_trigger_updated can arrive before the POST resolves; never overwrite the real record.
+    const alreadyKnown = this.recentTriggers.some((t) => t.id === res.triggerId);
+    if (res.status !== 'deduped' && res.triggerId && !alreadyKnown) {
+      const now = new Date().toISOString();
+      this.upsertTrigger({
+        id: res.triggerId,
+        personaId: res.personaId,
+        source: input.source ?? 'manual',
+        event: input.event,
+        payload: input.payload ?? null,
+        dedupeKey: input.dedupeKey ?? null,
+        status: res.status === 'started' ? 'running' : 'queued',
+        error: null,
+        messageId: null,
+        createdAt: now,
+        startedAt: res.status === 'started' ? now : null,
+        finishedAt: null
+      });
+    }
+    return res;
+  }
+
+  async loadTriggers(personaId: string, limit = 20): Promise<void> {
+    const triggers = await listTriggers(this.target(), personaId, limit);
+    for (const t of [...triggers].reverse()) this.upsertTrigger(t, false);
+  }
+
+  async stopPersona(personaId: string): Promise<boolean> {
+    const res = await stopPersona(this.target(), personaId);
+    return res.stopped;
+  }
+
+  async postAsPersona(personaId: string, input: PostAsPersonaInput): Promise<TeamMessage> {
+    const msg = await postAsPersona(this.target(), personaId, input);
+    this.upsertMessage(msg);
+    return msg;
   }
 
   async runPersona(personaId: string): Promise<void> {
@@ -439,6 +576,10 @@ class TeamStore {
         this.setRunning(ev.persona_id, Boolean(ev.running));
         return;
       }
+      case 'team_trigger_updated': {
+        if (ev.trigger) this.upsertTrigger(mapTrigger(ev.trigger));
+        return;
+      }
       case 'team_reset': {
         void this.refresh();
         return;
@@ -479,7 +620,27 @@ class TeamStore {
     });
   }
 
-  private async setCardStatus(cardId: string, status: 'pending' | 'dismissed'): Promise<void> {
+  private upsertTrigger(trigger: TeamTrigger, announce = true) {
+    const rest = this.recentTriggers.filter((t) => t.id !== trigger.id);
+    this.recentTriggers = [trigger, ...rest]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, MAX_RECENT_TRIGGERS);
+    if (!announce) return;
+    this.latestTriggerActivity = trigger;
+    if (this.triggerActivityTimer) clearTimeout(this.triggerActivityTimer);
+    this.triggerActivityTimer = null;
+    if (trigger.status === 'done' || trigger.status === 'failed') {
+      this.triggerActivityTimer = setTimeout(() => {
+        if (this.latestTriggerActivity?.id === trigger.id) this.latestTriggerActivity = null;
+        this.triggerActivityTimer = null;
+      }, TRIGGER_ACTIVITY_MS);
+    }
+  }
+
+  private async setCardStatus(
+    cardId: string,
+    status: Exclude<TeamCardStatus, 'started'>
+  ): Promise<void> {
     const before = this.findCard(cardId);
     if (!before) return;
     this.patchCard(cardId, { status });

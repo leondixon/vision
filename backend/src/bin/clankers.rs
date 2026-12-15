@@ -1,20 +1,29 @@
 use serde_json::{json, Map, Value};
 use std::env;
 use std::io::Read;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_API_URL: &str = "http://127.0.0.1:47821";
 const READ_TIMEOUT_SECS: u64 = 30;
 const MUTATION_TIMEOUT_SECS: u64 = 330;
 
 const TOP_HELP: &str = "\
-clankers — Local CLI bridge for Clankers integrations
+clankers — CLI bridge for Clankers agents, team personas, chats, and integrations
 
 USAGE:
   clankers <domain> <subcommand> [options]
 
 DOMAINS:
+  trigger   Trigger a team persona turn (alias for `team trigger`)
+  team      Inspect and drive team personas, messages, cards, and triggers
+  chats     List, inspect, create, send messages to, and stop Clankers chats
+  projects  List configured projects and git branches
+  agents    List configured ACP / CLI agents and availability
+  models    List available provider models
+  skills    List available slash skills for a workspace or chat
   linear    List, inspect, comment on, and update Linear issues
   slack     List Slack channels, read history, and post messages
   browser   Capture browser page screenshots into Clankers
@@ -25,14 +34,129 @@ OPTIONS:
   -V, --version   Show version
 
 ENVIRONMENT:
-  CLANKERS_API_URL        Loopback backend URL (default: http://127.0.0.1:47821)
-  CLANKERS_SESSION_TOKEN  Scoped session token (fallback: CLANKERS_AUTH_TOKEN)
-  CLANKERS_CHAT_ID        Default chat ID for `browser capture` / `clank init`
-  CLANKERS_CLANK_ID       Default clank ID for `clankers clank` commands
+  CLANKERS_API_URL           Backend URL (default: http://127.0.0.1:47821)
+  CLANKERS_ALLOW_REMOTE_API  Set to 1 to allow https:// or Tailscale http://100.64.0.0/10 URLs
+  CLANKERS_SESSION_TOKEN     Scoped session token (fallback: CLANKERS_AUTH_TOKEN)
+  CLANKERS_PERSONA_ID        Default persona ID for `trigger` / `team` commands
+  CLANKERS_CHAT_ID           Default chat ID (`team:<pid>` also resolves persona ID)
+  CLANKERS_CLANK_ID          Default clank ID for `clankers clank` commands
 
 NOTE:
-  Mutating commands (`linear comment`, `linear update`, `slack post`) may pause
+  Mutating integration commands (`linear comment`, `linear update`, `slack post`) may pause
   until the user approves or rejects the action in the Clankers UI.
+";
+
+const TRIGGER_HELP: &str = "\
+clankers trigger — Trigger a team persona turn
+
+USAGE:
+  clankers trigger [<persona>|self] --event <text> [options]
+
+OPTIONS:
+  --persona <id>           Target persona ID (default: positional, $CLANKERS_PERSONA_ID, $CLANKERS_CHAT_ID, or .clankers/persona.json)
+  --event <text>           Event description (required)
+  --source <src>           Trigger source slug (default: manual)
+  --payload-json <json>    Optional JSON payload
+  --payload-file <path|->  Read JSON payload from file or stdin (-)
+  --dedupe-key <key>       Optional deduplication key
+  --json                   Output raw JSON
+  -h, --help               Show this help
+";
+
+const TEAM_HELP: &str = "\
+clankers team — Team personas, feed, cards, and triggers
+
+USAGE:
+  clankers team <subcommand> [options]
+
+SUBCOMMANDS:
+  status       Show team personas status, pending cards, and last tick [--json]
+  personas     List team personas [--json]
+  messages     List team feed messages [--persona <id>] [--limit 20] [--json]
+  triggers     List triggers for a persona [<persona>] [--limit 20] [--json]
+  post         Post a persona message and/or action card [--persona <id>] [--text <t> | --text-file <p|->] ...
+  card-status  Update a card's status <card-id> <pending|started|dismissed|approved> [--chat <id>] [--json]
+  run          Run a persona or all personas [<persona> | --all] [--json]
+  stop         Stop a running persona turn <persona> [--json]
+
+Run `clankers team <subcommand> --help` for details.
+";
+
+const TEAM_POST_HELP: &str = "\
+USAGE:
+  clankers team post [--persona <id>] [--text <t> | --text-file <p|->] [card options] [--reply-to <trg>] [--json]
+
+CARD OPTIONS (choose raw JSON or shorthand via --ref):
+  --card-json <json>        Raw NewActionCardReq JSON object
+  --card-file <path|->      Read NewActionCardReq JSON from file or stdin (-)
+  --ref <code>              Action card ref_code (enables card shorthand)
+  --title <t>               Action card title (required with --ref)
+  --summary <s>             Action card summary
+  --prompt <p>              Action card suggested_prompt
+  --prompt-file <path|->    Read suggested_prompt from file or stdin (-)
+  --kind <k>                chat|linear|pr|qa (default: chat)
+  --tag <t>                 Add tag (repeatable)
+  --action <a>              start_chat|open_chat|open_url|confirm (default: start_chat)
+  --label <l>               Custom primary action button label
+  --project <id>            Target project ID
+  --branch <b>              Target git branch
+  --worktree                Enable worktree for start_chat
+  --no-worktree             Disable worktree for start_chat
+  --agent <id>              Target agent ID
+  --model <m>               Target model ID
+  --url <u>                 Target URL (open_url)
+  --chat <id>               Target chat ID (open_chat)
+  --reply-to <trg>          Trigger ID this post replies to
+  --json                    Output raw JSON
+  -h, --help                Show this help
+";
+
+const CHATS_HELP: &str = "\
+clankers chats — Manage and drive Clankers chats
+
+USAGE:
+  clankers chats <subcommand> [options]
+
+SUBCOMMANDS:
+  list      List chats [--project <id>] [--archived] [--limit 30] [--json]
+  get       Get chat details <chat-id> [--json]
+  create    Create a chat [--title t] [--project <id>] [--branch b] [--worktree] [--agent <id>] [--model m] [--prompt <t>|--prompt-file <p|->] [--context-json <json>] [--wait [--timeout 600]] [--json]
+  send      Send a message to a chat <chat-id> (--text <t>|--file <p|->) [--model m] [--agent id] [--context-json <json>] [--wait [--timeout 600]] [--json]
+  messages  List messages in a chat <chat-id> [--limit 20] [--json]
+  diff      Show git diff for a chat workspace <chat-id> [--json]
+  stop      Stop an active chat stream <chat-id> [--json]
+";
+
+const PROJECTS_HELP: &str = "\
+clankers projects — List projects and git branches
+
+USAGE:
+  clankers projects <subcommand> [options]
+
+SUBCOMMANDS:
+  list                  List configured projects [--json]
+  branches <project-id> List git branches for a project [--json]
+";
+
+const AGENTS_HELP: &str = "\
+clankers agents — Inspect configured agents
+
+USAGE:
+  clankers agents list [--json]
+";
+
+const MODELS_HELP: &str = "\
+clankers models — Inspect available provider models
+
+USAGE:
+  clankers models list [--refresh] [--json]
+";
+
+const SKILLS_HELP: &str = "\
+clankers skills — Inspect available slash skills
+
+USAGE:
+  clankers skills list [--chat <id>] [--json]
 ";
 
 const LINEAR_HELP: &str = "\
@@ -370,6 +494,137 @@ enum Command {
         swarm: Option<String>,
         json: bool,
     },
+    Trigger {
+        persona: Option<String>,
+        event: String,
+        source: Option<String>,
+        payload_json: Option<String>,
+        payload_file: Option<String>,
+        dedupe_key: Option<String>,
+        json: bool,
+    },
+    TeamStatus {
+        json: bool,
+    },
+    TeamPersonas {
+        json: bool,
+    },
+    TeamMessages {
+        persona: Option<String>,
+        limit: usize,
+        json: bool,
+    },
+    TeamTriggers {
+        persona: Option<String>,
+        limit: usize,
+        json: bool,
+    },
+    TeamPost {
+        persona: Option<String>,
+        text: Option<String>,
+        text_file: Option<String>,
+        card_json: Option<String>,
+        card_file: Option<String>,
+        card_ref: Option<String>,
+        card_title: Option<String>,
+        card_summary: Option<String>,
+        card_prompt: Option<String>,
+        card_prompt_file: Option<String>,
+        card_kind: Option<String>,
+        card_tags: Vec<String>,
+        card_action: Option<String>,
+        card_label: Option<String>,
+        card_project: Option<String>,
+        card_branch: Option<String>,
+        card_use_worktree: Option<bool>,
+        card_agent: Option<String>,
+        card_model: Option<String>,
+        card_url: Option<String>,
+        card_chat: Option<String>,
+        reply_to: Option<String>,
+        json: bool,
+    },
+    TeamCardStatus {
+        card_id: String,
+        status: String,
+        chat_id: Option<String>,
+        json: bool,
+    },
+    TeamRun {
+        persona: Option<String>,
+        all: bool,
+        json: bool,
+    },
+    TeamStop {
+        persona: String,
+        json: bool,
+    },
+    ChatsList {
+        project: Option<String>,
+        archived: bool,
+        limit: usize,
+        json: bool,
+    },
+    ChatsGet {
+        chat_id: String,
+        json: bool,
+    },
+    ChatsCreate {
+        title: Option<String>,
+        project: Option<String>,
+        branch: Option<String>,
+        worktree: bool,
+        agent: Option<String>,
+        model: Option<String>,
+        prompt: Option<String>,
+        prompt_file: Option<String>,
+        context_json: Option<String>,
+        wait: bool,
+        timeout: u64,
+        json: bool,
+    },
+    ChatsSend {
+        chat_id: String,
+        text: Option<String>,
+        file: Option<String>,
+        model: Option<String>,
+        agent: Option<String>,
+        context_json: Option<String>,
+        wait: bool,
+        timeout: u64,
+        json: bool,
+    },
+    ChatsMessages {
+        chat_id: String,
+        limit: usize,
+        json: bool,
+    },
+    ChatsDiff {
+        chat_id: String,
+        json: bool,
+    },
+    ChatsStop {
+        chat_id: String,
+        json: bool,
+    },
+    ProjectsList {
+        json: bool,
+    },
+    ProjectsBranches {
+        project_id: String,
+        json: bool,
+    },
+    AgentsList {
+        json: bool,
+    },
+    ModelsList {
+        refresh: bool,
+        json: bool,
+    },
+    SkillsList {
+        chat: Option<String>,
+        json: bool,
+    },
 }
 
 fn is_help_flag(arg: &str) -> bool {
@@ -425,6 +680,13 @@ fn parse_args(raw_args: &[String], default_chat_id: Option<String>) -> Result<Ac
         "slack" => parse_slack(&raw_args[1..]),
         "browser" => parse_browser(&raw_args[1..], default_chat_id),
         "clank" | "swarm" => parse_swarm(&raw_args[1..], default_chat_id),
+        "trigger" => parse_trigger(&raw_args[1..]),
+        "team" => parse_team(&raw_args[1..]),
+        "chats" => parse_chats(&raw_args[1..]),
+        "projects" => parse_projects(&raw_args[1..]),
+        "agents" => parse_agents(&raw_args[1..]),
+        "models" => parse_models(&raw_args[1..]),
+        "skills" => parse_skills(&raw_args[1..]),
         other => Err(format!(
             "Unknown command `{other}`. Run `clankers --help` for available commands."
         )),
@@ -1309,6 +1571,1061 @@ fn parse_swarm(args: &[String], default_chat_id: Option<String>) -> Result<Actio
     }
 }
 
+fn parse_positive_usize(raw: &str, flag: &str) -> Result<usize, String> {
+    let parsed = raw
+        .parse::<usize>()
+        .map_err(|_| format!("Invalid {flag} `{raw}`: expected positive integer"))?;
+    if parsed == 0 {
+        return Err(format!("Invalid {flag} `0`: expected positive integer"));
+    }
+    Ok(parsed)
+}
+
+fn parse_positive_u64(raw: &str, flag: &str) -> Result<u64, String> {
+    let parsed = raw
+        .parse::<u64>()
+        .map_err(|_| format!("Invalid {flag} `{raw}`: expected positive integer"))?;
+    if parsed == 0 {
+        return Err(format!("Invalid {flag} `0`: expected positive integer"));
+    }
+    Ok(parsed)
+}
+
+fn parse_trigger(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || has_help_flag(args) || args[0] == "help" {
+        return Ok(Action::Help(TRIGGER_HELP));
+    }
+    let mut persona: Option<String> = None;
+    let mut event: Option<String> = None;
+    let mut source: Option<String> = None;
+    let mut payload_json: Option<String> = None;
+    let mut payload_file: Option<String> = None;
+    let mut dedupe_key: Option<String> = None;
+    let mut json = false;
+    let mut after_dd = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            let (flag, inline) = split_flag(arg);
+            match flag {
+                "--persona" => {
+                    persona = Some(next_flag_value(args, &mut i, "--persona", inline)?);
+                }
+                "--event" | "-e" => {
+                    event = Some(next_flag_value(args, &mut i, "--event", inline)?);
+                }
+                "--source" => {
+                    source = Some(next_flag_value(args, &mut i, "--source", inline)?);
+                }
+                "--payload-json" => {
+                    payload_json = Some(next_flag_value(args, &mut i, "--payload-json", inline)?);
+                }
+                "--payload-file" => {
+                    payload_file = Some(next_flag_value(args, &mut i, "--payload-file", inline)?);
+                }
+                "--dedupe-key" => {
+                    dedupe_key = Some(next_flag_value(args, &mut i, "--dedupe-key", inline)?);
+                }
+                "--json" if inline.is_none() => json = true,
+                other => {
+                    return Err(format!(
+                        "Unknown option `{other}` for `clankers trigger`. Run `clankers trigger --help`."
+                    ));
+                }
+            }
+        } else if persona.is_none() {
+            persona = Some(arg.clone());
+        } else {
+            return Err(format!(
+                "Unexpected positional argument `{arg}` for `clankers trigger`."
+            ));
+        }
+        i += 1;
+    }
+
+    if payload_json.is_some() && payload_file.is_some() {
+        return Err("Cannot specify both --payload-json and --payload-file.".to_string());
+    }
+    let event = event
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            "Missing required --event <text>. Usage: clankers trigger [<persona>|self] --event <text>"
+                .to_string()
+        })?;
+
+    Ok(Action::Run(Command::Trigger {
+        persona,
+        event,
+        source,
+        payload_json,
+        payload_file,
+        dedupe_key,
+        json,
+    }))
+}
+
+fn parse_team(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(TEAM_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "trigger" => parse_trigger(rest),
+        "status" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TEAM_HELP));
+            }
+            let mut json = false;
+            for arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    return Err(format!("Unexpected argument `{arg}` for `clankers team status`."));
+                }
+            }
+            Ok(Action::Run(Command::TeamStatus { json }))
+        }
+        "personas" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TEAM_HELP));
+            }
+            let mut json = false;
+            for arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    return Err(format!("Unexpected argument `{arg}` for `clankers team personas`."));
+                }
+            }
+            Ok(Action::Run(Command::TeamPersonas { json }))
+        }
+        "messages" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TEAM_HELP));
+            }
+            let mut persona: Option<String> = None;
+            let mut limit: usize = 20;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--persona" => {
+                        persona = Some(next_flag_value(rest, &mut i, "--persona", inline)?);
+                    }
+                    "--limit" | "-n" => {
+                        let v = next_flag_value(rest, &mut i, "--limit", inline)?;
+                        limit = parse_positive_usize(&v, "--limit")?;
+                    }
+                    "--json" if inline.is_none() => json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown option `{other}` for `clankers team messages`."
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::TeamMessages {
+                persona,
+                limit,
+                json,
+            }))
+        }
+        "triggers" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TEAM_HELP));
+            }
+            let mut persona: Option<String> = None;
+            let mut limit: usize = 20;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--persona" => {
+                            persona = Some(next_flag_value(rest, &mut i, "--persona", inline)?);
+                        }
+                        "--limit" | "-n" => {
+                            let v = next_flag_value(rest, &mut i, "--limit", inline)?;
+                            limit = parse_positive_usize(&v, "--limit")?;
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers team triggers`."
+                            ));
+                        }
+                    }
+                } else if persona.is_none() {
+                    persona = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers team triggers`."
+                    ));
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::TeamTriggers {
+                persona,
+                limit,
+                json,
+            }))
+        }
+        "post" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TEAM_POST_HELP));
+            }
+            let mut persona: Option<String> = None;
+            let mut text: Option<String> = None;
+            let mut text_file: Option<String> = None;
+            let mut card_json: Option<String> = None;
+            let mut card_file: Option<String> = None;
+            let mut card_ref: Option<String> = None;
+            let mut card_title: Option<String> = None;
+            let mut card_summary: Option<String> = None;
+            let mut card_prompt: Option<String> = None;
+            let mut card_prompt_file: Option<String> = None;
+            let mut card_kind: Option<String> = None;
+            let mut card_tags: Vec<String> = Vec::new();
+            let mut card_action: Option<String> = None;
+            let mut card_label: Option<String> = None;
+            let mut card_project: Option<String> = None;
+            let mut card_branch: Option<String> = None;
+            let mut card_use_worktree: Option<bool> = None;
+            let mut card_agent: Option<String> = None;
+            let mut card_model: Option<String> = None;
+            let mut card_url: Option<String> = None;
+            let mut card_chat: Option<String> = None;
+            let mut reply_to: Option<String> = None;
+            let mut json = false;
+            let mut i = 0;
+
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--persona" => {
+                        persona = Some(next_flag_value(rest, &mut i, "--persona", inline)?);
+                    }
+                    "--text" => {
+                        text = Some(next_flag_value(rest, &mut i, "--text", inline)?);
+                    }
+                    "--text-file" => {
+                        text_file = Some(next_flag_value(rest, &mut i, "--text-file", inline)?);
+                    }
+                    "--card-json" => {
+                        card_json = Some(next_flag_value(rest, &mut i, "--card-json", inline)?);
+                    }
+                    "--card-file" => {
+                        card_file = Some(next_flag_value(rest, &mut i, "--card-file", inline)?);
+                    }
+                    "--ref" => {
+                        card_ref = Some(next_flag_value(rest, &mut i, "--ref", inline)?);
+                    }
+                    "--title" => {
+                        card_title = Some(next_flag_value(rest, &mut i, "--title", inline)?);
+                    }
+                    "--summary" => {
+                        card_summary = Some(next_flag_value(rest, &mut i, "--summary", inline)?);
+                    }
+                    "--prompt" => {
+                        card_prompt = Some(next_flag_value(rest, &mut i, "--prompt", inline)?);
+                    }
+                    "--prompt-file" => {
+                        card_prompt_file =
+                            Some(next_flag_value(rest, &mut i, "--prompt-file", inline)?);
+                    }
+                    "--kind" => {
+                        let k = next_flag_value(rest, &mut i, "--kind", inline)?;
+                        if !matches!(k.as_str(), "chat" | "linear" | "pr" | "qa") {
+                            return Err(format!(
+                                "Invalid --kind `{k}` (expected chat|linear|pr|qa)."
+                            ));
+                        }
+                        card_kind = Some(k);
+                    }
+                    "--tag" => {
+                        card_tags.push(next_flag_value(rest, &mut i, "--tag", inline)?);
+                    }
+                    "--action" => {
+                        let a = next_flag_value(rest, &mut i, "--action", inline)?;
+                        if !matches!(
+                            a.as_str(),
+                            "start_chat" | "open_chat" | "open_url" | "confirm"
+                        ) {
+                            return Err(format!(
+                                "Invalid --action `{a}` (expected start_chat|open_chat|open_url|confirm)."
+                            ));
+                        }
+                        card_action = Some(a);
+                    }
+                    "--label" => {
+                        card_label = Some(next_flag_value(rest, &mut i, "--label", inline)?);
+                    }
+                    "--project" => {
+                        card_project = Some(next_flag_value(rest, &mut i, "--project", inline)?);
+                    }
+                    "--branch" => {
+                        card_branch = Some(next_flag_value(rest, &mut i, "--branch", inline)?);
+                    }
+                    "--worktree" if inline.is_none() => {
+                        if card_use_worktree == Some(false) {
+                            return Err("Cannot specify both --worktree and --no-worktree.".into());
+                        }
+                        card_use_worktree = Some(true);
+                    }
+                    "--no-worktree" if inline.is_none() => {
+                        if card_use_worktree == Some(true) {
+                            return Err("Cannot specify both --worktree and --no-worktree.".into());
+                        }
+                        card_use_worktree = Some(false);
+                    }
+                    "--agent" => {
+                        card_agent = Some(next_flag_value(rest, &mut i, "--agent", inline)?);
+                    }
+                    "--model" => {
+                        card_model = Some(next_flag_value(rest, &mut i, "--model", inline)?);
+                    }
+                    "--url" => {
+                        card_url = Some(next_flag_value(rest, &mut i, "--url", inline)?);
+                    }
+                    "--chat" => {
+                        card_chat = Some(next_flag_value(rest, &mut i, "--chat", inline)?);
+                    }
+                    "--reply-to" => {
+                        reply_to = Some(next_flag_value(rest, &mut i, "--reply-to", inline)?);
+                    }
+                    "--json" if inline.is_none() => json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown option `{other}` for `clankers team post`. Run `clankers team post --help`."
+                        ));
+                    }
+                }
+                i += 1;
+            }
+
+            if text.is_some() && text_file.is_some() {
+                return Err("Cannot specify both --text and --text-file.".into());
+            }
+            if card_json.is_some() && card_file.is_some() {
+                return Err("Cannot specify both --card-json and --card-file.".into());
+            }
+            if card_prompt.is_some() && card_prompt_file.is_some() {
+                return Err("Cannot specify both --prompt and --prompt-file.".into());
+            }
+
+            let has_shorthand = card_ref.is_some()
+                || card_title.is_some()
+                || card_summary.is_some()
+                || card_prompt.is_some()
+                || card_prompt_file.is_some()
+                || card_kind.is_some()
+                || !card_tags.is_empty()
+                || card_action.is_some()
+                || card_label.is_some()
+                || card_project.is_some()
+                || card_branch.is_some()
+                || card_use_worktree.is_some()
+                || card_agent.is_some()
+                || card_model.is_some()
+                || card_url.is_some()
+                || card_chat.is_some();
+
+            if (card_json.is_some() || card_file.is_some()) && has_shorthand {
+                return Err(
+                    "Cannot combine --card-json/--card-file with card shorthand flags (--ref, --title, etc.)."
+                        .into(),
+                );
+            }
+            if has_shorthand && card_ref.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                return Err("Card shorthand flags require --ref <code>.".into());
+            }
+            if card_ref.is_some()
+                && card_title.as_deref().map(str::trim).unwrap_or("").is_empty()
+            {
+                return Err("Card shorthand (--ref) requires --title <t>.".into());
+            }
+            let has_card = card_json.is_some() || card_file.is_some() || card_ref.is_some();
+            if text.is_none() && text_file.is_none() && !has_card {
+                return Err(
+                    "Either --text/--text-file or an action card (--ref/--card-json/--card-file) is required."
+                        .into(),
+                );
+            }
+
+            Ok(Action::Run(Command::TeamPost {
+                persona,
+                text,
+                text_file,
+                card_json,
+                card_file,
+                card_ref,
+                card_title,
+                card_summary,
+                card_prompt,
+                card_prompt_file,
+                card_kind,
+                card_tags,
+                card_action,
+                card_label,
+                card_project,
+                card_branch,
+                card_use_worktree,
+                card_agent,
+                card_model,
+                card_url,
+                card_chat,
+                reply_to,
+                json,
+            }))
+        }
+        "card-status" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TEAM_HELP));
+            }
+            let mut card_id: Option<String> = None;
+            let mut status: Option<String> = None;
+            let mut chat_id: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--chat" => {
+                            chat_id = Some(next_flag_value(rest, &mut i, "--chat", inline)?);
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers team card-status`."
+                            ));
+                        }
+                    }
+                } else if card_id.is_none() {
+                    card_id = Some(arg.clone());
+                } else if status.is_none() {
+                    status = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers team card-status`."
+                    ));
+                }
+                i += 1;
+            }
+            let card_id = card_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <card-id>. Usage: clankers team card-status <card-id> <pending|started|dismissed|approved> [--chat <id>]"
+                        .to_string()
+                })?;
+            let status = status
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <status> (pending|started|dismissed|approved).".to_string()
+                })?;
+            if !matches!(
+                status.as_str(),
+                "pending" | "started" | "dismissed" | "approved"
+            ) {
+                return Err(format!(
+                    "Invalid card status `{status}` (expected pending|started|dismissed|approved)."
+                ));
+            }
+            Ok(Action::Run(Command::TeamCardStatus {
+                card_id,
+                status,
+                chat_id,
+                json,
+            }))
+        }
+        "run" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TEAM_HELP));
+            }
+            let mut persona: Option<String> = None;
+            let mut all = false;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--all" if inline.is_none() => all = true,
+                        "--persona" => {
+                            persona = Some(next_flag_value(rest, &mut i, "--persona", inline)?);
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers team run`."
+                            ));
+                        }
+                    }
+                } else if persona.is_none() {
+                    persona = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers team run`."
+                    ));
+                }
+                i += 1;
+            }
+            if all && persona.is_some() {
+                return Err("Cannot specify both --all and a persona ID.".into());
+            }
+            Ok(Action::Run(Command::TeamRun { persona, all, json }))
+        }
+        "stop" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(TEAM_HELP));
+            }
+            let mut persona: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--persona" => {
+                            persona = Some(next_flag_value(rest, &mut i, "--persona", inline)?);
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers team stop`."
+                            ));
+                        }
+                    }
+                } else if persona.is_none() {
+                    persona = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers team stop`."
+                    ));
+                }
+                i += 1;
+            }
+            let persona = persona
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <persona>. Usage: clankers team stop <persona> [--json]"
+                        .to_string()
+                })?;
+            Ok(Action::Run(Command::TeamStop { persona, json }))
+        }
+        other => Err(format!(
+            "Unknown team subcommand `{other}`. Run `clankers team --help`."
+        )),
+    }
+}
+
+fn parse_chats(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(CHATS_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "list" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(CHATS_HELP));
+            }
+            let mut project: Option<String> = None;
+            let mut archived = false;
+            let mut limit: usize = 30;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--project" => {
+                        project = Some(next_flag_value(rest, &mut i, "--project", inline)?);
+                    }
+                    "--archived" if inline.is_none() => archived = true,
+                    "--limit" | "-n" => {
+                        let v = next_flag_value(rest, &mut i, "--limit", inline)?;
+                        limit = parse_positive_usize(&v, "--limit")?;
+                    }
+                    "--json" if inline.is_none() => json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown option `{other}` for `clankers chats list`."
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::ChatsList {
+                project,
+                archived,
+                limit,
+                json,
+            }))
+        }
+        "get" | "diff" | "stop" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(CHATS_HELP));
+            }
+            let mut chat_id: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            for arg in rest {
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && arg == "--json" {
+                    json = true;
+                } else if !after_dd && arg.starts_with('-') {
+                    return Err(format!(
+                        "Unknown option `{arg}` for `clankers chats {sub}`."
+                    ));
+                } else if chat_id.is_none() {
+                    chat_id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers chats {sub}`."
+                    ));
+                }
+            }
+            let chat_id = chat_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    format!("Missing required <chat-id>. Usage: clankers chats {sub} <chat-id> [--json]")
+                })?;
+            Ok(Action::Run(match sub {
+                "get" => Command::ChatsGet { chat_id, json },
+                "diff" => Command::ChatsDiff { chat_id, json },
+                "stop" => Command::ChatsStop { chat_id, json },
+                _ => unreachable!(),
+            }))
+        }
+        "messages" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(CHATS_HELP));
+            }
+            let mut chat_id: Option<String> = None;
+            let mut limit: usize = 20;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--limit" | "-n" => {
+                            let v = next_flag_value(rest, &mut i, "--limit", inline)?;
+                            limit = parse_positive_usize(&v, "--limit")?;
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers chats messages`."
+                            ));
+                        }
+                    }
+                } else if chat_id.is_none() {
+                    chat_id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers chats messages`."
+                    ));
+                }
+                i += 1;
+            }
+            let chat_id = chat_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <chat-id>. Usage: clankers chats messages <chat-id> [--limit 20] [--json]"
+                        .to_string()
+                })?;
+            Ok(Action::Run(Command::ChatsMessages {
+                chat_id,
+                limit,
+                json,
+            }))
+        }
+        "create" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(CHATS_HELP));
+            }
+            let mut title: Option<String> = None;
+            let mut project: Option<String> = None;
+            let mut branch: Option<String> = None;
+            let mut worktree = false;
+            let mut agent: Option<String> = None;
+            let mut model: Option<String> = None;
+            let mut prompt: Option<String> = None;
+            let mut prompt_file: Option<String> = None;
+            let mut context_json: Option<String> = None;
+            let mut wait = false;
+            let mut timeout: u64 = 600;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--title" => title = Some(next_flag_value(rest, &mut i, "--title", inline)?),
+                    "--project" => {
+                        project = Some(next_flag_value(rest, &mut i, "--project", inline)?);
+                    }
+                    "--branch" => branch = Some(next_flag_value(rest, &mut i, "--branch", inline)?),
+                    "--worktree" if inline.is_none() => worktree = true,
+                    "--agent" => agent = Some(next_flag_value(rest, &mut i, "--agent", inline)?),
+                    "--model" => model = Some(next_flag_value(rest, &mut i, "--model", inline)?),
+                    "--prompt" => prompt = Some(next_flag_value(rest, &mut i, "--prompt", inline)?),
+                    "--prompt-file" => {
+                        prompt_file = Some(next_flag_value(rest, &mut i, "--prompt-file", inline)?);
+                    }
+                    "--context-json" => {
+                        context_json =
+                            Some(next_flag_value(rest, &mut i, "--context-json", inline)?);
+                    }
+                    "--wait" if inline.is_none() => wait = true,
+                    "--timeout" => {
+                        let v = next_flag_value(rest, &mut i, "--timeout", inline)?;
+                        timeout = parse_positive_u64(&v, "--timeout")?;
+                    }
+                    "--json" if inline.is_none() => json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown option `{other}` for `clankers chats create`."
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            if prompt.is_some() && prompt_file.is_some() {
+                return Err("Cannot specify both --prompt and --prompt-file.".into());
+            }
+            if wait && prompt.is_none() && prompt_file.is_none() {
+                return Err("--wait requires --prompt or --prompt-file.".into());
+            }
+            Ok(Action::Run(Command::ChatsCreate {
+                title,
+                project,
+                branch,
+                worktree,
+                agent,
+                model,
+                prompt,
+                prompt_file,
+                context_json,
+                wait,
+                timeout,
+                json,
+            }))
+        }
+        "send" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(CHATS_HELP));
+            }
+            let mut chat_id: Option<String> = None;
+            let mut text: Option<String> = None;
+            let mut file: Option<String> = None;
+            let mut model: Option<String> = None;
+            let mut agent: Option<String> = None;
+            let mut context_json: Option<String> = None;
+            let mut wait = false;
+            let mut timeout: u64 = 600;
+            let mut json = false;
+            let mut after_dd = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = &rest[i];
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    let (flag, inline) = split_flag(arg);
+                    match flag {
+                        "--text" => text = Some(next_flag_value(rest, &mut i, "--text", inline)?),
+                        "--file" => file = Some(next_flag_value(rest, &mut i, "--file", inline)?),
+                        "--model" => {
+                            model = Some(next_flag_value(rest, &mut i, "--model", inline)?);
+                        }
+                        "--agent" => {
+                            agent = Some(next_flag_value(rest, &mut i, "--agent", inline)?);
+                        }
+                        "--context-json" => {
+                            context_json =
+                                Some(next_flag_value(rest, &mut i, "--context-json", inline)?);
+                        }
+                        "--wait" if inline.is_none() => wait = true,
+                        "--timeout" => {
+                            let v = next_flag_value(rest, &mut i, "--timeout", inline)?;
+                            timeout = parse_positive_u64(&v, "--timeout")?;
+                        }
+                        "--json" if inline.is_none() => json = true,
+                        other => {
+                            return Err(format!(
+                                "Unknown option `{other}` for `clankers chats send`."
+                            ));
+                        }
+                    }
+                } else if chat_id.is_none() {
+                    chat_id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers chats send`."
+                    ));
+                }
+                i += 1;
+            }
+            let chat_id = chat_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <chat-id>. Usage: clankers chats send <chat-id> (--text <t> | --file <p|->)"
+                        .to_string()
+                })?;
+            if text.is_some() && file.is_some() {
+                return Err("Cannot specify both --text and --file.".into());
+            }
+            if text.is_none() && file.is_none() {
+                return Err("Missing required --text <t> or --file <path|->.".into());
+            }
+            Ok(Action::Run(Command::ChatsSend {
+                chat_id,
+                text,
+                file,
+                model,
+                agent,
+                context_json,
+                wait,
+                timeout,
+                json,
+            }))
+        }
+        other => Err(format!(
+            "Unknown chats subcommand `{other}`. Run `clankers chats --help`."
+        )),
+    }
+}
+
+fn parse_projects(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(PROJECTS_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "list" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(PROJECTS_HELP));
+            }
+            let mut json = false;
+            for arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    return Err(format!(
+                        "Unexpected argument `{arg}` for `clankers projects list`."
+                    ));
+                }
+            }
+            Ok(Action::Run(Command::ProjectsList { json }))
+        }
+        "branches" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(PROJECTS_HELP));
+            }
+            let mut project_id: Option<String> = None;
+            let mut json = false;
+            let mut after_dd = false;
+            for arg in rest {
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && arg == "--json" {
+                    json = true;
+                } else if !after_dd && arg.starts_with('-') {
+                    return Err(format!(
+                        "Unknown option `{arg}` for `clankers projects branches`."
+                    ));
+                } else if project_id.is_none() {
+                    project_id = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "Unexpected positional argument `{arg}` for `clankers projects branches`."
+                    ));
+                }
+            }
+            let project_id = project_id
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Missing required <project-id>. Usage: clankers projects branches <project-id> [--json]"
+                        .to_string()
+                })?;
+            Ok(Action::Run(Command::ProjectsBranches { project_id, json }))
+        }
+        other => Err(format!(
+            "Unknown projects subcommand `{other}`. Run `clankers projects --help`."
+        )),
+    }
+}
+
+fn parse_agents(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(AGENTS_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "list" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(AGENTS_HELP));
+            }
+            let mut json = false;
+            for arg in rest {
+                if arg == "--json" {
+                    json = true;
+                } else {
+                    return Err(format!(
+                        "Unexpected argument `{arg}` for `clankers agents list`."
+                    ));
+                }
+            }
+            Ok(Action::Run(Command::AgentsList { json }))
+        }
+        other => Err(format!(
+            "Unknown agents subcommand `{other}`. Run `clankers agents --help`."
+        )),
+    }
+}
+
+fn parse_models(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(MODELS_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "list" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(MODELS_HELP));
+            }
+            let mut refresh = false;
+            let mut json = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "--refresh" => refresh = true,
+                    "--json" => json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown option `{other}` for `clankers models list`."
+                        ));
+                    }
+                }
+            }
+            Ok(Action::Run(Command::ModelsList { refresh, json }))
+        }
+        other => Err(format!(
+            "Unknown models subcommand `{other}`. Run `clankers models --help`."
+        )),
+    }
+}
+
+fn parse_skills(args: &[String]) -> Result<Action, String> {
+    if args.is_empty() || is_help_flag(&args[0]) || args[0] == "help" {
+        return Ok(Action::Help(SKILLS_HELP));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "list" => {
+            if has_help_flag(rest) {
+                return Ok(Action::Help(SKILLS_HELP));
+            }
+            let mut chat: Option<String> = None;
+            let mut json = false;
+            let mut i = 0;
+            while i < rest.len() {
+                let (flag, inline) = split_flag(&rest[i]);
+                match flag {
+                    "--chat" => chat = Some(next_flag_value(rest, &mut i, "--chat", inline)?),
+                    "--json" if inline.is_none() => json = true,
+                    other => {
+                        return Err(format!(
+                            "Unknown option `{other}` for `clankers skills list`."
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            Ok(Action::Run(Command::SkillsList { chat, json }))
+        }
+        other => Err(format!(
+            "Unknown skills subcommand `{other}`. Run `clankers skills --help`."
+        )),
+    }
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn allow_remote_api_enabled() -> bool {
+    non_empty_env("CLANKERS_ALLOW_REMOTE_API")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn is_tailscale_cgnat(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
 fn validate_loopback_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let lower = trimmed.to_ascii_lowercase();
@@ -1332,6 +2649,155 @@ fn validate_loopback_url(raw: &str) -> Result<String, String> {
     Err(format!(
         "Refusing non-loopback CLANKERS_API_URL `{trimmed}`. Only http://127.0.0.1, http://localhost, or http://[::1] is allowed."
     ))
+}
+
+fn validate_api_url(raw: &str, allow_remote: bool) -> Result<String, String> {
+    if !allow_remote {
+        return validate_loopback_url(raw);
+    }
+    if let Ok(loopback) = validate_loopback_url(raw) {
+        return Ok(loopback);
+    }
+
+    let trimmed = raw.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    let (is_https, after_scheme) = if let Some(rest) = lower.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = lower.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err(format!(
+            "Refusing CLANKERS_API_URL `{trimmed}`: scheme must be http:// or https://."
+        ));
+    };
+
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() {
+        return Err(format!(
+            "Refusing CLANKERS_API_URL `{trimmed}`: missing host."
+        ));
+    }
+    if authority.contains('@') {
+        return Err(format!(
+            "Refusing unsafe CLANKERS_API_URL `{trimmed}`: userinfo in URL is not allowed."
+        ));
+    }
+
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6_str, tail)) = rest.split_once(']') else {
+            return Err(format!(
+                "Refusing CLANKERS_API_URL `{trimmed}`: malformed IPv6 host."
+            ));
+        };
+        if ipv6_str.parse::<Ipv6Addr>().is_err() {
+            return Err(format!(
+                "Refusing CLANKERS_API_URL `{trimmed}`: invalid IPv6 host."
+            ));
+        }
+        if !tail.is_empty() {
+            let Some(port_str) = tail.strip_prefix(':') else {
+                return Err(format!(
+                    "Refusing CLANKERS_API_URL `{trimmed}`: invalid authority."
+                ));
+            };
+            if port_str.parse::<u16>().is_err() {
+                return Err(format!(
+                    "Refusing CLANKERS_API_URL `{trimmed}`: invalid port."
+                ));
+            }
+        }
+        ipv6_str
+    } else if let Some((h, port_str)) = authority.split_once(':') {
+        if port_str.parse::<u16>().is_err() {
+            return Err(format!(
+                "Refusing CLANKERS_API_URL `{trimmed}`: invalid port."
+            ));
+        }
+        h
+    } else {
+        authority
+    };
+
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "Refusing CLANKERS_API_URL `{trimmed}`: invalid host."
+        ));
+    }
+
+    if is_https {
+        return Ok(trimmed.to_string());
+    }
+
+    if let Ok(ipv4) = host.parse::<Ipv4Addr>() {
+        if is_tailscale_cgnat(ipv4) {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    Err(format!(
+        "Refusing CLANKERS_API_URL `{trimmed}`. With CLANKERS_ALLOW_REMOTE_API=1, only loopback, https://, or Tailscale http://100.64.0.0/10 URLs are allowed."
+    ))
+}
+
+fn resolve_persona_id_from(
+    explicit: Option<&str>,
+    env_persona_id: Option<&str>,
+    env_chat_id: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<String, String> {
+    if let Some(p) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        if p != "self" {
+            return Ok(p.to_string());
+        }
+    }
+    if let Some(p) = env_persona_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(p.to_string());
+    }
+    if let Some(cid) = env_chat_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pid) = cid.strip_prefix("team:").map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(pid.to_string());
+        }
+    }
+    if let Some(start_dir) = cwd {
+        let mut dir = Some(start_dir);
+        while let Some(cur) = dir {
+            let candidate = cur.join(".clankers").join("persona.json");
+            if candidate.is_file() {
+                if let Ok(raw) = std::fs::read_to_string(&candidate) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(id) = val
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Ok(id.to_string());
+                        }
+                    }
+                }
+            }
+            dir = cur.parent();
+        }
+    }
+    Err(
+        "Could not resolve persona ID. Pass --persona <id>, set CLANKERS_PERSONA_ID, run from a team:<pid> session, or run inside a persona workspace (.clankers/persona.json)."
+            .to_string(),
+    )
+}
+
+fn resolve_persona_id(explicit: Option<&str>) -> Result<String, String> {
+    let env_pid = non_empty_env("CLANKERS_PERSONA_ID");
+    let env_cid = non_empty_env("CLANKERS_CHAT_ID");
+    let cwd = env::current_dir().ok();
+    resolve_persona_id_from(
+        explicit,
+        env_pid.as_deref(),
+        env_cid.as_deref(),
+        cwd.as_deref(),
+    )
 }
 
 fn encode_path_segment(segment: &str) -> String {
@@ -1800,6 +3266,470 @@ fn format_human_output(cmd: &Command, val: &Value) -> String {
         | Command::SwarmSnapshot { .. } => {
             serde_json::to_string_pretty(val).unwrap_or_default()
         }
+        Command::Trigger { .. } => format!(
+            "Triggered {}: {} (status={}, runtime={})",
+            val_str(val, &["persona_id"]),
+            val_str(val, &["trigger_id"]),
+            val_str(val, &["status"]),
+            val_str(val, &["runtime"]),
+        ),
+        Command::TeamStatus { .. } => {
+            let personas = val
+                .get("personas")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let messages = val
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let runner = val.get("runner");
+            let running_ids: Vec<&str> = runner
+                .and_then(|r| r.get("running_persona_ids"))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let last_tick = runner
+                .and_then(|r| r.get("last_tick_at"))
+                .and_then(Value::as_str)
+                .unwrap_or("never");
+            let mut out = vec![format!(
+                "Team status (last_tick_at: {last_tick}, running: {})",
+                if running_ids.is_empty() {
+                    "none".to_string()
+                } else {
+                    running_ids.join(", ")
+                }
+            )];
+            for p in &personas {
+                let pid = val_str(p, &["id"]);
+                let name = val_str(p, &["name"]);
+                let runtime = {
+                    let rt = val_str(p, &["runtime"]);
+                    if rt.is_empty() { "llm" } else { rt }
+                };
+                let status = val_str(p, &["status"]);
+                let is_running = running_ids.contains(&pid);
+                let pending_cards = messages
+                    .iter()
+                    .filter(|m| {
+                        m.get("persona_id").and_then(Value::as_str) == Some(pid)
+                            && m.get("action_card")
+                                .and_then(|c| c.get("status"))
+                                .and_then(Value::as_str)
+                                == Some("pending")
+                    })
+                    .count();
+                let last_err = val_str(p, &["last_error"]);
+                let err_suffix = if last_err.is_empty() {
+                    String::new()
+                } else {
+                    format!("  err={last_err}")
+                };
+                out.push(format!(
+                    "  {:<16} {:<16} runtime={:<7} status={:<8} running={:<5} pending_cards={}{err_suffix}",
+                    pid, name, runtime, status, is_running, pending_cards
+                ));
+            }
+            out.join("\n")
+        }
+        Command::TeamPersonas { .. } => {
+            let Some(arr) = val.as_array() else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if arr.is_empty() {
+                return "No team personas configured.".to_string();
+            }
+            arr.iter()
+                .map(|p| {
+                    let rt = {
+                        let r = val_str(p, &["runtime"]);
+                        if r.is_empty() { "llm" } else { r }
+                    };
+                    let agent = val_str(p, &["agent_id"]);
+                    let model = val_str(p, &["model"]);
+                    let detail = match (agent.is_empty(), model.is_empty()) {
+                        (false, false) => format!("{rt}/{agent}:{model}"),
+                        (false, true) => format!("{rt}/{agent}"),
+                        (true, false) => format!("{rt}:{model}"),
+                        (true, true) => rt.to_string(),
+                    };
+                    format!(
+                        "{:<16} {:<18} [{:<8}] enabled={:<5} ({}) — {}",
+                        val_str(p, &["id"]),
+                        val_str(p, &["name"]),
+                        val_str(p, &["status"]),
+                        val_display(p, "enabled"),
+                        detail,
+                        val_str(p, &["role"]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::TeamMessages { .. } => {
+            let Some(arr) = val.as_array() else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if arr.is_empty() {
+                return "No team messages found.".to_string();
+            }
+            arr.iter()
+                .map(|m| {
+                    let who = if val_str(m, &["author_kind"]) == "user" {
+                        "user"
+                    } else {
+                        let pid = val_str(m, &["persona_id"]);
+                        if pid.is_empty() { "persona" } else { pid }
+                    };
+                    let ts = val_str(m, &["created_at"]);
+                    let text = val_str(m, &["text"]);
+                    let card_line = m.get("action_card").and_then(|c| {
+                        if c.is_null() {
+                            return None;
+                        }
+                        Some(format!(
+                            "\n  [card {} · {} · {}] {}",
+                            val_str(c, &["id"]),
+                            val_str(c, &["ref_code"]),
+                            val_str(c, &["status"]),
+                            val_str(c, &["title"]),
+                        ))
+                    }).unwrap_or_default();
+                    format!("[{ts}] {who}: {text}{card_line}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::TeamTriggers { .. } => {
+            let Some(arr) = val.as_array() else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if arr.is_empty() {
+                return "No triggers found.".to_string();
+            }
+            arr.iter()
+                .map(|t| {
+                    let err = val_str(t, &["error"]);
+                    let err_part = if err.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (error: {err})")
+                    };
+                    format!(
+                        "{} [{}] src={} at={} — {}{err_part}",
+                        val_str(t, &["id"]),
+                        val_str(t, &["status"]),
+                        val_str(t, &["source"]),
+                        val_str(t, &["created_at"]),
+                        val_str(t, &["event"]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::TeamPost { .. } => {
+            let id = val_str(val, &["id"]);
+            let pid = val_str(val, &["persona_id"]);
+            let card_part = val
+                .get("action_card")
+                .filter(|c| !c.is_null())
+                .map(|c| format!(" with card {} ({})", val_str(c, &["ref_code"]), val_str(c, &["id"])))
+                .unwrap_or_default();
+            format!("Posted team message {id} as {pid}{card_part}.")
+        }
+        Command::TeamCardStatus { .. } => {
+            let card = val.get("card").unwrap_or(val);
+            format!(
+                "Card {} ({}) status={}",
+                val_str(card, &["id"]),
+                val_str(card, &["ref_code"]),
+                val_str(card, &["status"]),
+            )
+        }
+        Command::TeamRun { .. } => {
+            if let Some(id) = val.get("trigger_id").and_then(Value::as_str) {
+                format!(
+                    "Triggered run for {}: {id} (status={})",
+                    val_str(val, &["persona_id"]),
+                    val_str(val, &["status"]),
+                )
+            } else {
+                serde_json::to_string_pretty(val).unwrap_or_default()
+            }
+        }
+        Command::TeamStop { persona, .. } => format!(
+            "Stop persona {persona}: stopped={}",
+            val_display(val, "stopped")
+        ),
+        Command::ChatsList { .. } => {
+            let Some(arr) = val.as_array() else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if arr.is_empty() {
+                return "No chats found.".to_string();
+            }
+            arr.iter()
+                .map(|c| {
+                    let archived_tag = if c.get("archived").and_then(Value::as_bool).unwrap_or(false) {
+                        " [archived]"
+                    } else {
+                        ""
+                    };
+                    let proj = val_str(c, &["project_id"]);
+                    let proj_tag = if proj.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" proj={proj}")
+                    };
+                    format!(
+                        "{}  [{}/{}]{proj_tag}{archived_tag}  {}",
+                        val_str(c, &["id"]),
+                        val_str(c, &["agent_id"]),
+                        val_str(c, &["model"]),
+                        val_str(c, &["title"]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::ChatsGet { .. } => {
+            let mut lines = vec![format!(
+                "{} — {}",
+                val_str(val, &["id"]),
+                val_str(val, &["title"])
+            )];
+            lines.push(format!(
+                "Agent:    {} ({})",
+                val_str(val, &["agent_id"]),
+                val_str(val, &["model"])
+            ));
+            let proj = val_str(val, &["project_id"]);
+            if !proj.is_empty() {
+                lines.push(format!("Project:  {proj}"));
+            }
+            let branch = val_str(val, &["branch"]);
+            if !branch.is_empty() {
+                lines.push(format!("Branch:   {branch}"));
+            }
+            let wt = val_str(val, &["worktree_path"]);
+            if !wt.is_empty() {
+                lines.push(format!("Worktree: {wt}"));
+            }
+            let created_by = val_str(val, &["created_by"]);
+            if !created_by.is_empty() {
+                lines.push(format!("Owner:    {created_by}"));
+            }
+            lines.join("\n")
+        }
+        Command::ChatsCreate { wait, .. } => {
+            if *wait {
+                let cid = val_str(val, &["chat_id"]);
+                let content = val_str(val, &["content"]);
+                if cid.is_empty() {
+                    content.to_string()
+                } else {
+                    format!("Chat: {cid}\n\n{content}")
+                }
+            } else if let Some(chat) = val.get("chat") {
+                format!(
+                    "Created chat {} and started stream (user_message={}).",
+                    val_str(chat, &["id"]),
+                    val.get("user_message")
+                        .map(|m| val_str(m, &["id"]))
+                        .unwrap_or(""),
+                )
+            } else {
+                format!(
+                    "Created chat {}: {} ({}/{})",
+                    val_str(val, &["id"]),
+                    val_str(val, &["title"]),
+                    val_str(val, &["agent_id"]),
+                    val_str(val, &["model"]),
+                )
+            }
+        }
+        Command::ChatsSend { wait, .. } => {
+            if *wait {
+                val_str(val, &["content"]).to_string()
+            } else {
+                let cid = val
+                    .get("chat")
+                    .map(|c| val_str(c, &["id"]))
+                    .unwrap_or("");
+                let mid = val
+                    .get("user_message")
+                    .map(|m| val_str(m, &["id"]))
+                    .unwrap_or("");
+                format!("Sent message {mid} to chat {cid} (stream_started=true).")
+            }
+        }
+        Command::ChatsMessages { .. } => {
+            let Some(arr) = val.as_array() else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if arr.is_empty() {
+                return "No messages in chat.".to_string();
+            }
+            arr.iter()
+                .map(|m| {
+                    format!(
+                        "[{}] {} ({}):\n{}",
+                        val_str(m, &["created_at"]),
+                        val_str(m, &["role"]),
+                        val_str(m, &["id"]),
+                        val_str(m, &["content"]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        }
+        Command::ChatsDiff { .. } => {
+            let avail = val.get("available").and_then(Value::as_bool).unwrap_or(false);
+            if !avail {
+                let err = val_str(val, &["error"]);
+                return if err.is_empty() {
+                    "Git diff unavailable.".to_string()
+                } else {
+                    format!("Git diff unavailable: {err}")
+                };
+            }
+            let branch = val_str(val, &["branch"]);
+            let summary = val_str(val, &["summary"]);
+            let raw = val_str(val, &["raw_diff"]);
+            let mut out = vec![format!("Branch: {branch} — {summary}")];
+            if !raw.is_empty() {
+                out.push(String::new());
+                out.push(raw.to_string());
+            }
+            out.join("\n")
+        }
+        Command::ChatsStop { chat_id, .. } => format!(
+            "Stop chat {chat_id}: stopped={}",
+            val_display(val, "stopped")
+        ),
+        Command::ProjectsList { .. } => {
+            let Some(arr) = val.as_array() else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if arr.is_empty() {
+                return "No projects configured.".to_string();
+            }
+            arr.iter()
+                .map(|p| {
+                    format!(
+                        "{}  {:<24} {}",
+                        val_str(p, &["id"]),
+                        val_str(p, &["name"]),
+                        val_str(p, &["path"]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::ProjectsBranches { .. } => {
+            let cur = val_str(val, &["current_branch"]);
+            let branches = val
+                .get("branches")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if branches.is_empty() {
+                let err = val_str(val, &["error"]);
+                return if err.is_empty() {
+                    "No git branches found.".to_string()
+                } else {
+                    format!("Branches unavailable: {err}")
+                };
+            }
+            branches
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|b| {
+                    if b == cur {
+                        format!("* {b}")
+                    } else {
+                        format!("  {b}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::AgentsList { .. } => {
+            let Some(arr) = val.as_array() else {
+                return serde_json::to_string_pretty(val).unwrap_or_default();
+            };
+            if arr.is_empty() {
+                return "No agents configured.".to_string();
+            }
+            arr.iter()
+                .map(|a| {
+                    format!(
+                        "{:<14} {:<22} transport={:<10} enabled={:<5} available={:<5} model={}",
+                        val_str(a, &["id"]),
+                        val_str(a, &["name"]),
+                        val_str(a, &["transport"]),
+                        val_display(a, "enabled"),
+                        val_display(a, "available"),
+                        val_str(a, &["default_model"]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        Command::ModelsList { .. } => {
+            let mut out = Vec::new();
+            for key in ["antigravity", "claude_code"] {
+                if let Some(group) = val.get(key) {
+                    let prov = val_str(group, &["provider"]);
+                    let avail = val_display(group, "available");
+                    out.push(format!("{prov} (available={avail}):"));
+                    if let Some(models) = group.get("models").and_then(Value::as_array) {
+                        for m in models {
+                            let def = if m.get("is_default").and_then(Value::as_bool).unwrap_or(false)
+                            {
+                                " [default]"
+                            } else {
+                                ""
+                            };
+                            out.push(format!(
+                                "  {:<32} {}{def}",
+                                val_str(m, &["id"]),
+                                val_str(m, &["name"])
+                            ));
+                        }
+                    }
+                }
+            }
+            if out.is_empty() {
+                serde_json::to_string_pretty(val).unwrap_or_default()
+            } else {
+                out.join("\n")
+            }
+        }
+        Command::SkillsList { .. } => {
+            let skills = val
+                .get("skills")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if skills.is_empty() {
+                return "No skills found.".to_string();
+            }
+            skills
+                .iter()
+                .map(|sk| {
+                    format!(
+                        "/{:<22} [{}] {}",
+                        val_str(sk, &["name"]),
+                        val_str(sk, &["source"]),
+                        val_str(sk, &["description"]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
     }
 }
 
@@ -1809,6 +3739,161 @@ fn read_all_stdin() -> Result<String, String> {
         .read_to_string(&mut s)
         .map_err(|e| format!("Failed to read stdin: {e}"))?;
     Ok(s)
+}
+
+fn read_text_source(path_or_dash: &str, label: &str) -> Result<String, String> {
+    if path_or_dash == "-" {
+        read_all_stdin()
+    } else {
+        std::fs::read_to_string(path_or_dash)
+            .map_err(|e| format!("Failed to read {label} `{path_or_dash}`: {e}"))
+    }
+}
+
+fn parse_context_items_json(raw: &str) -> Result<Vec<Value>, String> {
+    let val: Value = serde_json::from_str(raw)
+        .map_err(|e| format!("Invalid --context-json: {e}"))?;
+    match val {
+        Value::Array(arr) => {
+            if arr.iter().any(|v| !v.is_object()) {
+                return Err("Invalid --context-json: array elements must be JSON objects.".into());
+            }
+            Ok(arr)
+        }
+        Value::Object(_) => Ok(vec![val]),
+        _ => Err("Invalid --context-json: expected a JSON object or array of objects.".into()),
+    }
+}
+
+#[derive(Debug)]
+struct CliError {
+    message: String,
+    exit_code: u8,
+}
+
+impl CliError {
+    fn general(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            exit_code: 1,
+        }
+    }
+
+    fn timeout(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            exit_code: 2,
+        }
+    }
+}
+
+impl From<String> for CliError {
+    fn from(message: String) -> Self {
+        Self::general(message)
+    }
+}
+
+async fn send_json_request(
+    mut req_builder: reqwest::RequestBuilder,
+    token: Option<&str>,
+    base_url: &str,
+) -> Result<Value, CliError> {
+    if let Some(tok) = token {
+        req_builder = req_builder.bearer_auth(tok);
+    }
+    let response = req_builder
+        .send()
+        .await
+        .map_err(|e| CliError::general(format!("Failed to reach Clankers backend at {base_url}: {e}")))?;
+
+    let status = response.status();
+    let body_text = response
+        .text()
+        .await
+        .map_err(|e| CliError::general(format!("Failed to read response body: {e}")))?;
+
+    if !status.is_success() {
+        return Err(CliError::general(format_error_response(status, &body_text)));
+    }
+
+    if body_text.trim().is_empty() {
+        Ok(json!({}))
+    } else {
+        Ok(serde_json::from_str(&body_text).unwrap_or_else(|_| Value::String(body_text)))
+    }
+}
+
+fn find_reply_after_user_message(messages: &[Value], user_msg_id: Option<&str>) -> Option<Value> {
+    let slice = if let Some(uid) = user_msg_id.filter(|s| !s.is_empty()) {
+        let pos = messages
+            .iter()
+            .rposition(|m| m.get("id").and_then(Value::as_str) == Some(uid))?;
+        &messages[pos + 1..]
+    } else {
+        messages
+    };
+    slice
+        .iter()
+        .rev()
+        .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        .cloned()
+}
+
+async fn wait_for_chat_stream(
+    client: &reqwest::Client,
+    base_url: &str,
+    token: Option<&str>,
+    chat_id: &str,
+    after_user_msg_id: Option<&str>,
+    timeout_secs: u64,
+) -> Result<Value, CliError> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        let streams = send_json_request(
+            client.get(format!("{base_url}/api/streams")),
+            token,
+            base_url,
+        )
+        .await?;
+        let still_streaming = streams
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .any(|s| s.get("chat_id").and_then(Value::as_str) == Some(chat_id))
+            })
+            .unwrap_or(false);
+        if !still_streaming {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(CliError::timeout(format!(
+                "Timed out waiting for chat `{chat_id}` after {timeout_secs}s"
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(Duration::from_millis(500).min(remaining)).await;
+    }
+
+    let enc = encode_path_segment(chat_id);
+    let messages = send_json_request(
+        client.get(format!("{base_url}/api/chats/{enc}/messages")),
+        token,
+        base_url,
+    )
+    .await?;
+    let arr = messages.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    find_reply_after_user_message(arr, after_user_msg_id)
+        .ok_or_else(|| CliError::general("turn produced no reply (see chat for error)"))
+}
+
+fn format_output(cmd: &Command, val: &Value, json_output: bool) -> Result<String, CliError> {
+    if json_output {
+        serde_json::to_string_pretty(val)
+            .map_err(|e| CliError::general(format!("Failed to format JSON output: {e}")))
+    } else {
+        Ok(format_human_output(cmd, val))
+    }
 }
 
 async fn resolve_swarm_id(
@@ -1885,12 +3970,10 @@ async fn resolve_swarm_id(
     Err("No active clank found for this directory; create one with `clankers clank init` or pass `--clank <id>`.".to_string())
 }
 
-async fn execute(cmd: Command) -> Result<String, String> {
-    let raw_api_url = env::var("CLANKERS_API_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+async fn execute(cmd: Command) -> Result<String, CliError> {
+    let raw_api_url = non_empty_env("CLANKERS_API_URL")
         .unwrap_or_else(|| DEFAULT_API_URL.to_string());
-    let base_url = validate_loopback_url(&raw_api_url)?;
+    let base_url = validate_api_url(&raw_api_url, allow_remote_api_enabled())?;
     let token = resolve_token();
 
     let is_mutating = matches!(
@@ -1914,7 +3997,258 @@ async fn execute(cmd: Command) -> Result<String, String> {
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
 
-    let (json_output, mut req_builder) = match &cmd {
+    // Multi-step and client-filtered commands
+    match &cmd {
+        Command::TeamPersonas { json } => {
+            let state_val = send_json_request(
+                client.get(format!("{base_url}/api/team/state")),
+                token.as_deref(),
+                &base_url,
+            )
+            .await?;
+            let personas = state_val
+                .get("personas")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(vec![]));
+            return format_output(&cmd, &personas, *json);
+        }
+        Command::TeamMessages {
+            persona,
+            limit,
+            json,
+        } => {
+            let state_val = send_json_request(
+                client.get(format!("{base_url}/api/team/state")),
+                token.as_deref(),
+                &base_url,
+            )
+            .await?;
+            let mut msgs: Vec<Value> = state_val
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(pid) = persona.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                msgs.retain(|m| m.get("persona_id").and_then(Value::as_str) == Some(pid));
+            }
+            if msgs.len() > *limit {
+                msgs = msgs.split_off(msgs.len() - *limit);
+            }
+            return format_output(&cmd, &Value::Array(msgs), *json);
+        }
+        Command::ChatsList {
+            project,
+            archived,
+            limit,
+            json,
+        } => {
+            let val = send_json_request(
+                client.get(format!("{base_url}/api/chats")),
+                token.as_deref(),
+                &base_url,
+            )
+            .await?;
+            let mut chats = val.as_array().cloned().unwrap_or_default();
+            if let Some(pid) = project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                chats.retain(|c| c.get("project_id").and_then(Value::as_str) == Some(pid));
+            }
+            if !*archived {
+                chats.retain(|c| !c.get("archived").and_then(Value::as_bool).unwrap_or(false));
+            }
+            chats.truncate(*limit);
+            return format_output(&cmd, &Value::Array(chats), *json);
+        }
+        Command::ChatsMessages {
+            chat_id,
+            limit,
+            json,
+        } => {
+            let enc = encode_path_segment(chat_id);
+            let val = send_json_request(
+                client.get(format!("{base_url}/api/chats/{enc}/messages")),
+                token.as_deref(),
+                &base_url,
+            )
+            .await?;
+            let mut msgs = val.as_array().cloned().unwrap_or_default();
+            if msgs.len() > *limit {
+                msgs = msgs.split_off(msgs.len() - *limit);
+            }
+            return format_output(&cmd, &Value::Array(msgs), *json);
+        }
+        Command::ChatsCreate {
+            title,
+            project,
+            branch,
+            worktree,
+            agent,
+            model,
+            prompt,
+            prompt_file,
+            context_json,
+            wait,
+            timeout: wait_timeout,
+            json,
+        } => {
+            let prompt_text = if let Some(p) = prompt {
+                Some(p.clone())
+            } else if let Some(pf) = prompt_file {
+                Some(read_text_source(pf, "prompt file")?)
+            } else {
+                None
+            };
+            let ctx_items = if let Some(cj) = context_json {
+                Some(parse_context_items_json(cj)?)
+            } else {
+                None
+            };
+
+            let mut create_body = Map::new();
+            if let Some(t) = title {
+                create_body.insert("title".into(), Value::String(t.clone()));
+            }
+            if let Some(p) = project {
+                create_body.insert("project_id".into(), Value::String(p.clone()));
+            }
+            if let Some(b) = branch {
+                create_body.insert("branch".into(), Value::String(b.clone()));
+            }
+            if *worktree {
+                create_body.insert("use_worktree".into(), Value::Bool(true));
+            }
+            if let Some(a) = agent {
+                create_body.insert("agent_id".into(), Value::String(a.clone()));
+            }
+            if let Some(m) = model {
+                create_body.insert("model".into(), Value::String(m.clone()));
+            }
+
+            let created = send_json_request(
+                client
+                    .post(format!("{base_url}/api/chats"))
+                    .json(&Value::Object(create_body)),
+                token.as_deref(),
+                &base_url,
+            )
+            .await?;
+
+            let Some(prompt_content) = prompt_text else {
+                return format_output(&cmd, &created, *json);
+            };
+
+            let chat_id = created
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Backend returned chat without id".to_string())?
+                .to_string();
+            let enc = encode_path_segment(&chat_id);
+            let mut send_body = Map::new();
+            send_body.insert("content".into(), Value::String(prompt_content));
+            if let Some(m) = model {
+                send_body.insert("model".into(), Value::String(m.clone()));
+            }
+            if let Some(a) = agent {
+                send_body.insert("agent_id".into(), Value::String(a.clone()));
+            }
+            if let Some(items) = ctx_items {
+                send_body.insert("context_items".into(), Value::Array(items));
+            }
+
+            let send_resp = send_json_request(
+                client
+                    .post(format!("{base_url}/api/chats/{enc}/messages"))
+                    .json(&Value::Object(send_body)),
+                token.as_deref(),
+                &base_url,
+            )
+            .await?;
+
+            if *wait {
+                let user_msg_id = send_resp
+                    .get("user_message")
+                    .and_then(|m| m.get("id"))
+                    .and_then(Value::as_str);
+                let last_msg = wait_for_chat_stream(
+                    &client,
+                    &base_url,
+                    token.as_deref(),
+                    &chat_id,
+                    user_msg_id,
+                    *wait_timeout,
+                )
+                .await?;
+                return format_output(&cmd, &last_msg, *json);
+            }
+            return format_output(&cmd, &send_resp, *json);
+        }
+        Command::ChatsSend {
+            chat_id,
+            text,
+            file,
+            model,
+            agent,
+            context_json,
+            wait,
+            timeout: wait_timeout,
+            json,
+        } => {
+            let content = if let Some(t) = text {
+                t.clone()
+            } else if let Some(f) = file {
+                read_text_source(f, "message file")?
+            } else {
+                return Err(CliError::general("Missing --text or --file."));
+            };
+            let ctx_items = if let Some(cj) = context_json {
+                Some(parse_context_items_json(cj)?)
+            } else {
+                None
+            };
+
+            let enc = encode_path_segment(chat_id);
+            let mut send_body = Map::new();
+            send_body.insert("content".into(), Value::String(content));
+            if let Some(m) = model {
+                send_body.insert("model".into(), Value::String(m.clone()));
+            }
+            if let Some(a) = agent {
+                send_body.insert("agent_id".into(), Value::String(a.clone()));
+            }
+            if let Some(items) = ctx_items {
+                send_body.insert("context_items".into(), Value::Array(items));
+            }
+
+            let send_resp = send_json_request(
+                client
+                    .post(format!("{base_url}/api/chats/{enc}/messages"))
+                    .json(&Value::Object(send_body)),
+                token.as_deref(),
+                &base_url,
+            )
+            .await?;
+
+            if *wait {
+                let user_msg_id = send_resp
+                    .get("user_message")
+                    .and_then(|m| m.get("id"))
+                    .and_then(Value::as_str);
+                let last_msg = wait_for_chat_stream(
+                    &client,
+                    &base_url,
+                    token.as_deref(),
+                    chat_id,
+                    user_msg_id,
+                    *wait_timeout,
+                )
+                .await?;
+                return format_output(&cmd, &last_msg, *json);
+            }
+            return format_output(&cmd, &send_resp, *json);
+        }
+        _ => {}
+    }
+
+    let (json_output, req_builder) = match &cmd {
         Command::LinearList {
             query,
             status,
@@ -2355,9 +4689,9 @@ async fn execute(cmd: Command) -> Result<String, String> {
                     client.post(format!("{base_url}/api/swarms/{sid}/channels/{ch_enc}/archive"))
                 }
                 other => {
-                    return Err(format!(
+                    return Err(CliError::general(format!(
                         "Unknown channel op `{other}` (expected create|list|subscribe|unsubscribe|archive)"
-                    ));
+                    )));
                 }
             };
             (*json, req)
@@ -2382,45 +4716,267 @@ async fn execute(cmd: Command) -> Result<String, String> {
             let sid = encode_path_segment(&sid);
             (*json, client.post(format!("{base_url}/api/swarms/{sid}/stop")))
         }
+        Command::Trigger {
+            persona,
+            event,
+            source,
+            payload_json,
+            payload_file,
+            dedupe_key,
+            json,
+        } => {
+            let pid = resolve_persona_id(persona.as_deref())?;
+            let pid_enc = encode_path_segment(&pid);
+            let mut body = Map::new();
+            body.insert("event".into(), Value::String(event.clone()));
+            if let Some(src) = source {
+                body.insert("source".into(), Value::String(src.clone()));
+            }
+            if let Some(raw_json) = payload_json {
+                let v: Value = serde_json::from_str(raw_json)
+                    .map_err(|e| format!("Invalid --payload-json: {e}"))?;
+                body.insert("payload".into(), v);
+            } else if let Some(path) = payload_file {
+                let raw = read_text_source(path, "payload file")?;
+                let v: Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("Invalid JSON in payload file `{path}`: {e}"))?;
+                body.insert("payload".into(), v);
+            }
+            if let Some(dk) = dedupe_key {
+                body.insert("dedupe_key".into(), Value::String(dk.clone()));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/team/personas/{pid_enc}/trigger"))
+                    .json(&Value::Object(body)),
+            )
+        }
+        Command::TeamStatus { json } => (*json, client.get(format!("{base_url}/api/team/state"))),
+        Command::TeamTriggers {
+            persona,
+            limit,
+            json,
+        } => {
+            let pid = resolve_persona_id(persona.as_deref())?;
+            let pid_enc = encode_path_segment(&pid);
+            (
+                *json,
+                client
+                    .get(format!("{base_url}/api/team/personas/{pid_enc}/triggers"))
+                    .query(&[("limit", limit.to_string())]),
+            )
+        }
+        Command::TeamPost {
+            persona,
+            text,
+            text_file,
+            card_json,
+            card_file,
+            card_ref,
+            card_title,
+            card_summary,
+            card_prompt,
+            card_prompt_file,
+            card_kind,
+            card_tags,
+            card_action,
+            card_label,
+            card_project,
+            card_branch,
+            card_use_worktree,
+            card_agent,
+            card_model,
+            card_url,
+            card_chat,
+            reply_to,
+            json,
+        } => {
+            let pid = resolve_persona_id(persona.as_deref())?;
+            let pid_enc = encode_path_segment(&pid);
+            let final_text = if let Some(t) = text {
+                t.clone()
+            } else if let Some(tf) = text_file {
+                read_text_source(tf, "text file")?
+            } else {
+                String::new()
+            };
+
+            let action_card: Option<Value> = if let Some(raw) = card_json {
+                let v: Value = serde_json::from_str(raw)
+                    .map_err(|e| format!("Invalid --card-json: {e}"))?;
+                Some(v)
+            } else if let Some(path) = card_file {
+                let raw = read_text_source(path, "card file")?;
+                let v: Value = serde_json::from_str(&raw)
+                    .map_err(|e| format!("Invalid JSON in card file `{path}`: {e}"))?;
+                Some(v)
+            } else if let Some(ref_code) = card_ref {
+                let mut card = Map::new();
+                card.insert("ref_code".into(), Value::String(ref_code.clone()));
+                card.insert(
+                    "title".into(),
+                    Value::String(card_title.clone().unwrap_or_default()),
+                );
+                card.insert(
+                    "kind".into(),
+                    Value::String(card_kind.clone().unwrap_or_else(|| "chat".to_string())),
+                );
+                card.insert(
+                    "summary".into(),
+                    Value::String(card_summary.clone().unwrap_or_default()),
+                );
+                card.insert("tags".into(), json!(card_tags));
+                let prompt_val = if let Some(p) = card_prompt {
+                    p.clone()
+                } else if let Some(pf) = card_prompt_file {
+                    read_text_source(pf, "prompt file")?
+                } else {
+                    String::new()
+                };
+                card.insert("suggested_prompt".into(), Value::String(prompt_val));
+                card.insert(
+                    "action_type".into(),
+                    Value::String(
+                        card_action
+                            .clone()
+                            .unwrap_or_else(|| "start_chat".to_string()),
+                    ),
+                );
+                if let Some(l) = card_label {
+                    card.insert("action_label".into(), Value::String(l.clone()));
+                }
+                if let Some(p) = card_project {
+                    card.insert("project_id".into(), Value::String(p.clone()));
+                }
+                if let Some(b) = card_branch {
+                    card.insert("branch".into(), Value::String(b.clone()));
+                }
+                if let Some(wt) = card_use_worktree {
+                    card.insert("use_worktree".into(), Value::Bool(*wt));
+                }
+                if let Some(a) = card_agent {
+                    card.insert("agent_id".into(), Value::String(a.clone()));
+                }
+                if let Some(m) = card_model {
+                    card.insert("model".into(), Value::String(m.clone()));
+                }
+                if let Some(u) = card_url {
+                    card.insert("url".into(), Value::String(u.clone()));
+                }
+                if let Some(c) = card_chat {
+                    card.insert("chat_id".into(), Value::String(c.clone()));
+                }
+                Some(Value::Object(card))
+            } else {
+                None
+            };
+
+            let mut body = Map::new();
+            body.insert("text".into(), Value::String(final_text));
+            if let Some(card) = action_card {
+                body.insert("action_card".into(), card);
+            }
+            if let Some(rt) = reply_to {
+                body.insert("reply_to_trigger_id".into(), Value::String(rt.clone()));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/team/personas/{pid_enc}/post"))
+                    .json(&Value::Object(body)),
+            )
+        }
+        Command::TeamCardStatus {
+            card_id,
+            status,
+            chat_id,
+            json,
+        } => {
+            let enc = encode_path_segment(card_id);
+            let mut body = Map::new();
+            body.insert("status".into(), Value::String(status.clone()));
+            if let Some(cid) = chat_id {
+                body.insert("started_chat_id".into(), Value::String(cid.clone()));
+            }
+            (
+                *json,
+                client
+                    .post(format!("{base_url}/api/team/cards/{enc}/status"))
+                    .json(&Value::Object(body)),
+            )
+        }
+        Command::TeamRun { persona, all, json } => {
+            if *all {
+                (*json, client.post(format!("{base_url}/api/team/run")))
+            } else {
+                let pid = resolve_persona_id(persona.as_deref())?;
+                let pid_enc = encode_path_segment(&pid);
+                (
+                    *json,
+                    client.post(format!("{base_url}/api/team/personas/{pid_enc}/run")),
+                )
+            }
+        }
+        Command::TeamStop { persona, json } => {
+            let pid = resolve_persona_id(Some(persona.as_str()))?;
+            let pid_enc = encode_path_segment(&pid);
+            (
+                *json,
+                client.post(format!("{base_url}/api/team/personas/{pid_enc}/stop")),
+            )
+        }
+        Command::ChatsGet { chat_id, json } => {
+            let enc = encode_path_segment(chat_id);
+            (*json, client.get(format!("{base_url}/api/chats/{enc}")))
+        }
+        Command::ChatsDiff { chat_id, json } => {
+            let enc = encode_path_segment(chat_id);
+            (*json, client.get(format!("{base_url}/api/chats/{enc}/diff")))
+        }
+        Command::ChatsStop { chat_id, json } => {
+            let enc = encode_path_segment(chat_id);
+            (*json, client.post(format!("{base_url}/api/chats/{enc}/stop")))
+        }
+        Command::ProjectsList { json } => (*json, client.get(format!("{base_url}/api/projects"))),
+        Command::ProjectsBranches { project_id, json } => {
+            let enc = encode_path_segment(project_id);
+            (
+                *json,
+                client.get(format!("{base_url}/api/projects/{enc}/git/branches")),
+            )
+        }
+        Command::AgentsList { json } => (*json, client.get(format!("{base_url}/api/agents"))),
+        Command::ModelsList { refresh, json } => {
+            let mut req = client.get(format!("{base_url}/api/integrations/models"));
+            if *refresh {
+                req = req.query(&[("refresh", "true")]);
+            }
+            (*json, req)
+        }
+        Command::SkillsList { chat, json } => {
+            let mut req = client.get(format!("{base_url}/api/skills"));
+            if let Some(cid) = chat {
+                req = req.query(&[("chat_id", cid.as_str())]);
+            }
+            (*json, req)
+        }
+        Command::TeamPersonas { .. }
+        | Command::TeamMessages { .. }
+        | Command::ChatsList { .. }
+        | Command::ChatsMessages { .. }
+        | Command::ChatsCreate { .. }
+        | Command::ChatsSend { .. } => unreachable!("handled above"),
     };
 
-    if let Some(tok) = token {
-        req_builder = req_builder.bearer_auth(tok);
-    }
-
-    let response = req_builder
-        .send()
-        .await
-        .map_err(|e| format!("Failed to reach Clankers backend at {base_url}: {e}"))?;
-
-    let status = response.status();
-    let body_text = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read response body: {e}"))?;
-
-    if !status.is_success() {
-        return Err(format_error_response(status, &body_text));
-    }
-
-    let parsed: Value = if body_text.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(&body_text).unwrap_or_else(|_| Value::String(body_text.clone()))
-    };
-
-    if json_output {
-        serde_json::to_string_pretty(&parsed)
-            .map_err(|e| format!("Failed to format JSON output: {e}"))
-    } else {
-        Ok(format_human_output(&cmd, &parsed))
-    }
+    let parsed = send_json_request(req_builder, token.as_deref(), &base_url).await?;
+    format_output(&cmd, &parsed, json_output)
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let default_chat = env::var("CLANKERS_CHAT_ID").ok();
+    let default_chat = non_empty_env("CLANKERS_CHAT_ID");
 
     match parse_args(&args, default_chat) {
         Ok(Action::Help(text)) => {
@@ -2439,8 +4995,8 @@ async fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                eprintln!("{err}");
-                ExitCode::from(1)
+                eprintln!("{}", err.message);
+                ExitCode::from(err.exit_code)
             }
         },
         Err(err) => {
@@ -2573,49 +5129,477 @@ mod tests {
     #[test]
     fn parses_clank_and_swarm_commands() {
         for (cmd, flag) in [("clank", "--clank"), ("swarm", "--swarm")] {
-            assert_eq!(
-                parse_args(
-                    &s(&[
-                        cmd,
-                        "add",
-                        "ui-card",
-                        flag,
-                        "sw-1",
-                        "--backend",
-                        "claude",
-                        "--model",
-                        "claude-opus-5-5",
-                        "--effort",
-                        "high",
-                        "--workspace",
-                        "share",
-                        "--channel",
-                        "ui",
-                        "--brief",
-                        "Build card",
-                        "--json"
-                    ]),
-                    None
-                )
-                .unwrap(),
-                Action::Run(Command::SwarmAdd {
-                    swarm: Some("sw-1".to_string()),
-                    name: "ui-card".to_string(),
-                    brief: Some("Build card".to_string()),
-                    stdin: false,
-                    backend: Some("claude".to_string()),
-                    model: Some("claude-opus-5-5".to_string()),
-                    effort: Some("high".to_string()),
-                    workspace: "share".to_string(),
-                    channels: vec!["ui".to_string()],
-                    n: None,
-                    tasks: vec![],
-                    fork: None,
-                    role: None,
-                    as_member: default_swarm_member(),
-                    json: true,
-                })
-            );
+                assert_eq!(
+                    parse_args(
+                        &s(&[
+                            cmd,
+                            "add",
+                            "ui-card",
+                            flag,
+                            "sw-1",
+                            "--backend",
+                            "claude",
+                            "--model",
+                            "claude-opus-5-5",
+                            "--effort",
+                            "high",
+                            "--workspace",
+                            "share",
+                            "--channel",
+                            "ui",
+                            "--brief",
+                            "Build card",
+                            "--json"
+                        ]),
+                        None
+                    )
+                    .unwrap(),
+                    Action::Run(Command::SwarmAdd {
+                        swarm: Some("sw-1".to_string()),
+                        name: "ui-card".to_string(),
+                        brief: Some("Build card".to_string()),
+                        stdin: false,
+                        backend: Some("claude".to_string()),
+                        model: Some("claude-opus-5-5".to_string()),
+                        effort: Some("high".to_string()),
+                        workspace: "share".to_string(),
+                        channels: vec!["ui".to_string()],
+                        n: None,
+                        tasks: vec![],
+                        fork: None,
+                        role: None,
+                        as_member: default_swarm_member(),
+                        json: true,
+                    })
+                );
+            }
         }
+
+    #[test]
+    fn validates_remote_api_urls_when_opted_in() {
+        // Default (allow_remote=false) stays strictly loopback-only
+        assert!(validate_api_url("http://127.0.0.1:47821", false).is_ok());
+        assert!(validate_api_url("https://brain.tailnet.ts.net", false).is_err());
+        assert!(validate_api_url("http://100.64.0.10:47821", false).is_err());
+
+        // Opt-in (allow_remote=true): loopback, https://<any>, or http://100.64.0.0/10
+        assert_eq!(
+            validate_api_url("http://127.0.0.1:47821/", true).unwrap(),
+            "http://127.0.0.1:47821"
+        );
+        assert_eq!(
+            validate_api_url("https://brain.tailnet.ts.net/", true).unwrap(),
+            "https://brain.tailnet.ts.net"
+        );
+        assert_eq!(
+            validate_api_url("https://api.example.com:8443", true).unwrap(),
+            "https://api.example.com:8443"
+        );
+        assert_eq!(
+            validate_api_url("http://100.64.0.1:47821", true).unwrap(),
+            "http://100.64.0.1:47821"
+        );
+        assert_eq!(
+            validate_api_url("http://100.127.255.254:47821", true).unwrap(),
+            "http://100.127.255.254:47821"
+        );
+
+        // Outside Tailscale 100.64.0.0/10 over plain HTTP is rejected
+        assert!(validate_api_url("http://100.63.255.255:47821", true).is_err());
+        assert!(validate_api_url("http://100.128.0.1:47821", true).is_err());
+        assert!(validate_api_url("http://192.168.1.5:47821", true).is_err());
+        assert!(validate_api_url("http://example.com:47821", true).is_err());
+
+        // Userinfo is always rejected even with allow_remote=true
+        let https_userinfo = format!("https://user:pass{}brain.tailnet.ts.net", '@');
+        assert!(validate_api_url(&https_userinfo, true).is_err());
+        let ts_userinfo = format!("http://user{}100.64.0.10:47821", '@');
+        assert!(validate_api_url(&ts_userinfo, true).is_err());
+        assert!(validate_api_url("https://", true).is_err());
+        assert!(validate_api_url("ftp://brain.tailnet.ts.net", true).is_err());
+    }
+
+    #[test]
+    fn resolves_persona_id_in_strict_precedence_order() {
+        let root = std::env::temp_dir().join(format!("clankers-cli-persona-{}", std::process::id()));
+        let nested = root.join("automations").join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(root.join(".clankers")).unwrap();
+        std::fs::write(
+            root.join(".clankers").join("persona.json"),
+            r#"{"id":"from-file","name":"Bot"}"#,
+        )
+        .unwrap();
+
+        // 1. Explicit wins over everything
+        assert_eq!(
+            resolve_persona_id_from(
+                Some("explicit"),
+                Some("env-pid"),
+                Some("team:chat-pid"),
+                Some(&nested),
+            )
+            .unwrap(),
+            "explicit"
+        );
+
+        // "self" falls through to env/file resolution
+        assert_eq!(
+            resolve_persona_id_from(
+                Some("self"),
+                Some("env-pid"),
+                Some("team:chat-pid"),
+                Some(&nested),
+            )
+            .unwrap(),
+            "env-pid"
+        );
+
+        // 2. Empty env persona treated as unset -> falls through to team: chat_id
+        assert_eq!(
+            resolve_persona_id_from(None, Some("   "), Some("team:chat-pid"), Some(&nested))
+                .unwrap(),
+            "chat-pid"
+        );
+
+        // 3. Non-team chat_id ignored -> walks up cwd to .clankers/persona.json
+        assert_eq!(
+            resolve_persona_id_from(None, Some(""), Some("chat-regular"), Some(&nested)).unwrap(),
+            "from-file"
+        );
+
+        // 4. Nothing available -> Err
+        assert!(resolve_persona_id_from(None, None, Some(""), None).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_trigger_and_team_commands() {
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "trigger",
+                    "pm",
+                    "--event",
+                    "New PR opened",
+                    "--source",
+                    "github",
+                    "--payload-json",
+                    "{\"pr\":42}",
+                    "--dedupe-key",
+                    "pr-42",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::Trigger {
+                persona: Some("pm".into()),
+                event: "New PR opened".into(),
+                source: Some("github".into()),
+                payload_json: Some("{\"pr\":42}".into()),
+                payload_file: None,
+                dedupe_key: Some("pr-42".into()),
+                json: true,
+            })
+        );
+        assert!(parse_args(&s(&["trigger", "self", "--event", "Ping"]), None).is_ok());
+        assert!(parse_args(&s(&["trigger", "pm"]), None).is_err());
+
+        assert_eq!(
+            parse_args(&s(&["team", "status", "--json"]), None).unwrap(),
+            Action::Run(Command::TeamStatus { json: true })
+        );
+        assert_eq!(
+            parse_args(&s(&["team", "personas"]), None).unwrap(),
+            Action::Run(Command::TeamPersonas { json: false })
+        );
+        assert_eq!(
+            parse_args(&s(&["team", "messages", "--persona", "pm", "--limit", "5"]), None).unwrap(),
+            Action::Run(Command::TeamMessages {
+                persona: Some("pm".into()),
+                limit: 5,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["team", "triggers", "eng", "--limit", "10", "--json"]), None).unwrap(),
+            Action::Run(Command::TeamTriggers {
+                persona: Some("eng".into()),
+                limit: 10,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "team",
+                    "post",
+                    "--persona",
+                    "pm",
+                    "--text",
+                    "Ready for review",
+                    "--ref",
+                    "PR-99",
+                    "--title",
+                    "Fix login",
+                    "--summary",
+                    "Small fix",
+                    "--prompt",
+                    "Review PR-99",
+                    "--kind",
+                    "pr",
+                    "--tag",
+                    "urgent",
+                    "--tag",
+                    "auth",
+                    "--action",
+                    "start_chat",
+                    "--label",
+                    "Review Now",
+                    "--project",
+                    "proj-1",
+                    "--branch",
+                    "main",
+                    "--worktree",
+                    "--agent",
+                    "claude",
+                    "--model",
+                    "opus",
+                    "--reply-to",
+                    "trg_1",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::TeamPost {
+                persona: Some("pm".into()),
+                text: Some("Ready for review".into()),
+                text_file: None,
+                card_json: None,
+                card_file: None,
+                card_ref: Some("PR-99".into()),
+                card_title: Some("Fix login".into()),
+                card_summary: Some("Small fix".into()),
+                card_prompt: Some("Review PR-99".into()),
+                card_prompt_file: None,
+                card_kind: Some("pr".into()),
+                card_tags: vec!["urgent".into(), "auth".into()],
+                card_action: Some("start_chat".into()),
+                card_label: Some("Review Now".into()),
+                card_project: Some("proj-1".into()),
+                card_branch: Some("main".into()),
+                card_use_worktree: Some(true),
+                card_agent: Some("claude".into()),
+                card_model: Some("opus".into()),
+                card_url: None,
+                card_chat: None,
+                reply_to: Some("trg_1".into()),
+                json: true,
+            })
+        );
+        // Validation: --ref without --title, or shorthand without --ref, or both --worktree and --no-worktree
+        assert!(parse_args(&s(&["team", "post", "--ref", "X"]), None).is_err());
+        assert!(parse_args(&s(&["team", "post", "--title", "X"]), None).is_err());
+        assert!(parse_args(
+            &s(&["team", "post", "--ref", "X", "--title", "T", "--worktree", "--no-worktree"]),
+            None
+        )
+        .is_err());
+
+        assert_eq!(
+            parse_args(
+                &s(&["team", "card-status", "card-1", "approved", "--chat", "c1", "--json"]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::TeamCardStatus {
+                card_id: "card-1".into(),
+                status: "approved".into(),
+                chat_id: Some("c1".into()),
+                json: true,
+            })
+        );
+        assert!(parse_args(&s(&["team", "card-status", "card-1", "bogus"]), None).is_err());
+
+        assert_eq!(
+            parse_args(&s(&["team", "run", "--all"]), None).unwrap(),
+            Action::Run(Command::TeamRun {
+                persona: None,
+                all: true,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["team", "stop", "pm", "--json"]), None).unwrap(),
+            Action::Run(Command::TeamStop {
+                persona: "pm".into(),
+                json: true,
+            })
+        );
+    }
+
+    #[test]
+    fn parses_chats_projects_agents_models_skills_commands() {
+        assert_eq!(
+            parse_args(
+                &s(&["chats", "list", "--project", "p1", "--archived", "--limit", "10", "--json"]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::ChatsList {
+                project: Some("p1".into()),
+                archived: true,
+                limit: 10,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["chats", "get", "chat-1", "--json"]), None).unwrap(),
+            Action::Run(Command::ChatsGet {
+                chat_id: "chat-1".into(),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(
+                &s(&[
+                    "chats",
+                    "create",
+                    "--title",
+                    "Bot Run",
+                    "--project",
+                    "p1",
+                    "--branch",
+                    "main",
+                    "--worktree",
+                    "--agent",
+                    "mock",
+                    "--model",
+                    "mock-default",
+                    "--prompt",
+                    "Do work",
+                    "--wait",
+                    "--timeout",
+                    "45",
+                    "--json"
+                ]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::ChatsCreate {
+                title: Some("Bot Run".into()),
+                project: Some("p1".into()),
+                branch: Some("main".into()),
+                worktree: true,
+                agent: Some("mock".into()),
+                model: Some("mock-default".into()),
+                prompt: Some("Do work".into()),
+                prompt_file: None,
+                context_json: None,
+                wait: true,
+                timeout: 45,
+                json: true,
+            })
+        );
+        assert!(parse_args(&s(&["chats", "create", "--wait"]), None).is_err());
+
+        assert_eq!(
+            parse_args(
+                &s(&["chats", "send", "chat-1", "--text", "Hello", "--wait", "--timeout", "30"]),
+                None
+            )
+            .unwrap(),
+            Action::Run(Command::ChatsSend {
+                chat_id: "chat-1".into(),
+                text: Some("Hello".into()),
+                file: None,
+                model: None,
+                agent: None,
+                context_json: None,
+                wait: true,
+                timeout: 30,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["chats", "messages", "chat-1", "--limit", "5"]), None).unwrap(),
+            Action::Run(Command::ChatsMessages {
+                chat_id: "chat-1".into(),
+                limit: 5,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["chats", "diff", "chat-1"]), None).unwrap(),
+            Action::Run(Command::ChatsDiff {
+                chat_id: "chat-1".into(),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["chats", "stop", "chat-1", "--json"]), None).unwrap(),
+            Action::Run(Command::ChatsStop {
+                chat_id: "chat-1".into(),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["projects", "list", "--json"]), None).unwrap(),
+            Action::Run(Command::ProjectsList { json: true })
+        );
+        assert_eq!(
+            parse_args(&s(&["projects", "branches", "p1", "--json"]), None).unwrap(),
+            Action::Run(Command::ProjectsBranches {
+                project_id: "p1".into(),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["agents", "list", "--json"]), None).unwrap(),
+            Action::Run(Command::AgentsList { json: true })
+        );
+        assert_eq!(
+            parse_args(&s(&["models", "list", "--refresh", "--json"]), None).unwrap(),
+            Action::Run(Command::ModelsList {
+                refresh: true,
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&["skills", "list", "--chat", "c1", "--json"]), None).unwrap(),
+            Action::Run(Command::SkillsList {
+                chat: Some("c1".into()),
+                json: true,
+            })
+        );
+    }
+
+    #[test]
+    fn finds_only_assistant_reply_after_target_user_message() {
+        let msgs = vec![
+            json!({"id": "u1", "role": "user", "content": "first"}),
+            json!({"id": "a1", "role": "assistant", "content": "old reply"}),
+            json!({"id": "u2", "role": "user", "content": "second (errored)"}),
+        ];
+
+        // No assistant message after u2 -> must NOT return stale a1
+        assert!(find_reply_after_user_message(&msgs, Some("u2")).is_none());
+        // Unknown user message id -> None
+        assert!(find_reply_after_user_message(&msgs, Some("u-missing")).is_none());
+        // Assistant message exists after u1 -> returns a1
+        assert_eq!(
+            find_reply_after_user_message(&msgs, Some("u1")).unwrap()["id"],
+            "a1"
+        );
+
+        let mut msgs_with_reply = msgs;
+        msgs_with_reply.push(json!({"id": "a2", "role": "assistant", "content": "new reply"}));
+        assert_eq!(
+            find_reply_after_user_message(&msgs_with_reply, Some("u2")).unwrap()["id"],
+            "a2"
+        );
     }
 }

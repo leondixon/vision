@@ -1,17 +1,26 @@
 <script lang="ts">
-  import { X, Plus, Play, Trash2, Clock } from 'lucide-svelte';
+  import { X, Plus, Play, Trash2, Clock, AlertTriangle, FolderOpen } from 'lucide-svelte';
   import { untrack } from 'svelte';
   import { focusTrap } from '../focusTrap';
   import { store } from '../stores/app.svelte';
   import { teamStore } from '../stores/team.svelte';
-  import type { TeamPersona, UpsertPersonaInput } from '../teamTypes';
+  import type { PersonaRuntime, TeamPersona, UpsertPersonaInput } from '../teamTypes';
+  import { personaRuntimeLabel } from '../teamDisplay';
 
   interface Props {
     initialPersonaId?: string | null;
+    /** Open straight into the "new persona" form. */
+    startNew?: boolean;
     onClose: () => void;
   }
 
-  let { initialPersonaId = null, onClose }: Props = $props();
+  let { initialPersonaId = null, startNew: openAsNew = false, onClose }: Props = $props();
+
+  const RUNTIMES: { id: PersonaRuntime; label: string; hint: string }[] = [
+    { id: 'llm', label: 'LLM / Cloud Brain', hint: 'Lightweight reasoning loop, no tools' },
+    { id: 'acp', label: 'ACP Agent', hint: 'A coding agent with tools, in its own workspace' },
+    { id: 'cursor', label: 'Grok (Cursor CLI)', hint: 'Grok via the Cursor agent CLI' }
+  ];
 
   const ACCENTS = [
     { id: 'Indigo', hex: '#5e6ad2' },
@@ -41,7 +50,7 @@
   let swatchesEl = $state<HTMLDivElement | null>(null);
 
   let editingId = $state<string | null>(
-    untrack(() => initialPersonaId) ?? teamStore.personas[0]?.id ?? null
+    untrack(() => (openAsNew ? null : (initialPersonaId ?? teamStore.personas[0]?.id ?? null)))
   );
   const editingPersona = $derived(editingId ? teamStore.getPersona(editingId) : undefined);
   const isNew = $derived(editingId === null);
@@ -54,6 +63,25 @@
   let sources = $state<string[]>(['linear']);
   let enabled = $state(true);
   let systemPrompt = $state('');
+  let runtime = $state<PersonaRuntime>('llm');
+  let agentId = $state('');
+  let model = $state('');
+  let runtimesEl = $state<HTMLDivElement | null>(null);
+
+  const enabledAgents = $derived(store.agents.filter((a) => a.enabled));
+  /** Keep a persona's current agent selectable even if it was disabled since. */
+  const agentOptions = $derived(
+    agentId && !enabledAgents.some((a) => a.id === agentId)
+      ? [
+          ...enabledAgents,
+          {
+            id: agentId,
+            name: `${store.agents.find((a) => a.id === agentId)?.name ?? agentId} (disabled)`
+          }
+        ]
+      : enabledAgents
+  );
+  const modelPlaceholder = $derived(runtime === 'cursor' ? 'grok' : 'Agent default');
 
   let saving = $state(false);
   let deleting = $state(false);
@@ -79,6 +107,9 @@
     sources = persona ? [...persona.sources] : ['linear'];
     enabled = persona?.enabled ?? true;
     systemPrompt = persona?.systemPrompt ?? '';
+    runtime = persona?.runtime ?? 'llm';
+    agentId = persona?.agentId ?? '';
+    model = persona?.model ?? '';
     formError = null;
     confirmingDelete = false;
   }
@@ -173,6 +204,10 @@
       formError = 'Name, role, and system prompt are required.';
       return;
     }
+    if (runtime === 'acp' && !agentId) {
+      formError = 'Choose which agent this persona runs on.';
+      return;
+    }
 
     const input: UpsertPersonaInput = {
       name: trimmedName,
@@ -182,7 +217,10 @@
       systemPrompt: trimmedPrompt,
       enabled,
       scheduleMinutes,
-      sources: [...sources]
+      sources: [...sources],
+      runtime,
+      agentId: runtime === 'acp' ? agentId : null,
+      model: runtime === 'llm' ? null : model.trim() || null
     };
 
     const wasNew = isNew;
@@ -251,6 +289,24 @@
     buttons[nextIdx]?.focus();
   }
 
+  function selectRuntime(id: PersonaRuntime) {
+    runtime = id;
+    if (id === 'acp' && !agentId) agentId = enabledAgents[0]?.id ?? '';
+  }
+
+  function handleRuntimeKeydown(e: KeyboardEvent, idx: number) {
+    let nextIdx = idx;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') nextIdx = (idx + 1) % RUNTIMES.length;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp')
+      nextIdx = (idx - 1 + RUNTIMES.length) % RUNTIMES.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = RUNTIMES.length - 1;
+    else return;
+    e.preventDefault();
+    selectRuntime(RUNTIMES[nextIdx].id);
+    runtimesEl?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIdx]?.focus();
+  }
+
   function handleSwatchKeydown(e: KeyboardEvent, idx: number) {
     let nextIdx = idx;
     if (e.key === 'ArrowRight' || e.key === 'ArrowDown') nextIdx = (idx + 1) % ACCENTS.length;
@@ -264,7 +320,7 @@
     swatchesEl?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[nextIdx]?.focus();
   }
 
-  // The Team rail lives inside the drawer; render at <body> so `position: fixed` is never
+  // Rendered at <body> so `position: fixed` is never
   // clipped by an ancestor that establishes a containing block (backdrop-filter, transforms).
   function portal(node: HTMLElement) {
     document.body.appendChild(node);
@@ -332,7 +388,9 @@
                     <span class="sched-badge">{scheduleBadge(persona.scheduleMinutes)}</span>
                   </span>
                   <span class="persona-meta">
-                    {persona.role} · {running ? 'Running…' : formatLastRun(persona.lastRunAt)}
+                    {persona.role} · {personaRuntimeLabel(persona, store.agents)} · {running
+                      ? 'Running…'
+                      : formatLastRun(persona.lastRunAt)}
                   </span>
                 </span>
               </button>
@@ -415,6 +473,96 @@
             </select>
           </div>
         </div>
+
+        <div class="field">
+          <span id="persona-runtime-label">Runtime</span>
+          <div
+            bind:this={runtimesEl}
+            class="runtime-options"
+            role="radiogroup"
+            aria-labelledby="persona-runtime-label"
+          >
+            {#each RUNTIMES as opt, idx (opt.id)}
+              {@const checked = runtime === opt.id}
+              <button
+                type="button"
+                class="runtime-option"
+                class:selected={checked}
+                role="radio"
+                aria-checked={checked}
+                aria-describedby={`persona-runtime-hint-${opt.id}`}
+                tabindex={checked ? 0 : -1}
+                onclick={() => selectRuntime(opt.id)}
+                onkeydown={(e) => handleRuntimeKeydown(e, idx)}
+              >
+                <span class="runtime-radio" aria-hidden="true"></span>
+                <span class="runtime-text">
+                  <span class="runtime-label">{opt.label}</span>
+                  <span id={`persona-runtime-hint-${opt.id}`} class="field-hint">{opt.hint}</span>
+                </span>
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        {#if runtime !== 'llm'}
+          <div class="field-pair">
+            {#if runtime === 'acp'}
+              <div class="field">
+                <label for="persona-agent">Agent</label>
+                <select id="persona-agent" bind:value={agentId} required>
+                  {#if agentOptions.length === 0}
+                    <option value="" disabled>No enabled agents — add one in Settings</option>
+                  {/if}
+                  {#each agentOptions as agent (agent.id)}
+                    <option value={agent.id}>{agent.name}</option>
+                  {/each}
+                </select>
+              </div>
+            {/if}
+            <div class="field">
+              <label for="persona-model">Model <span class="optional">optional</span></label>
+              <input
+                id="persona-model"
+                type="text"
+                bind:value={model}
+                placeholder={modelPlaceholder}
+                spellcheck="false"
+                autocomplete="off"
+              />
+            </div>
+          </div>
+        {/if}
+
+        {#if runtime === 'cursor'}
+          <div class="runtime-warning" role="note">
+            <AlertTriangle size={13} aria-hidden="true" />
+            <span>
+              Runs with <code>--yolo --trust</code> inside the persona's workspace without interactive
+              permission prompts.
+            </span>
+          </div>
+        {/if}
+
+        {#if !isNew && editingPersona?.workspaceDir}
+          <div class="field">
+            <label for="persona-workspace">Workspace</label>
+            <div class="readonly-path">
+              <FolderOpen size={12} aria-hidden="true" />
+              <input
+                id="persona-workspace"
+                type="text"
+                readonly
+                value={editingPersona.workspaceDir}
+                aria-describedby="persona-workspace-hint"
+                onfocus={(e) => e.currentTarget.select()}
+              />
+            </div>
+            <span id="persona-workspace-hint" class="field-hint">
+              INSTRUCTIONS.md, MEMORY.md and automations live here. Managed by Clankers.
+            </span>
+          </div>
+        {/if}
 
         <div class="field">
           <span id="persona-accent-label">Accent color</span>
@@ -953,6 +1101,119 @@
 
   .check-label {
     font-weight: 500;
+  }
+
+  .optional {
+    font-weight: 400;
+    color: var(--text-muted);
+  }
+
+  .runtime-options {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+
+  .runtime-option {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 120ms ease, background-color 120ms ease;
+  }
+
+  .runtime-option:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .runtime-option.selected {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .runtime-option:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .runtime-radio {
+    flex-shrink: 0;
+    width: 12px;
+    height: 12px;
+    margin-top: 2px;
+    border-radius: 50%;
+    border: 1.5px solid var(--border-medium);
+    box-sizing: border-box;
+  }
+
+  .runtime-option.selected .runtime-radio {
+    border: 4px solid var(--accent-color);
+  }
+
+  .runtime-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .runtime-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .runtime-warning {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--warning-border);
+    background: var(--warning-soft);
+    color: var(--warning);
+    font-size: 12px;
+    line-height: 1.4;
+  }
+
+  .runtime-warning span {
+    color: var(--text-primary);
+  }
+
+  .runtime-warning code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 0 3px;
+    border-radius: 3px;
+    background: var(--bg-surface);
+  }
+
+  .readonly-path {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 9px;
+    border-radius: 7px;
+    border: 1px dashed var(--border-medium);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+  }
+
+  .field .readonly-path input[type='text'] {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    padding: 6px 0;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
   }
 
   .form-footer {

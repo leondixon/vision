@@ -1,7 +1,11 @@
 import { getApiBase, getAuthToken } from './api';
 import type {
+  NewActionCardInput,
+  PersonaRuntime,
+  PostAsPersonaInput,
   TeamActionCard,
   TeamBrainConfig,
+  TeamCardActionType,
   TeamCardKind,
   TeamCardStatus,
   TeamChatOutcome,
@@ -10,6 +14,10 @@ import type {
   TeamMessage,
   TeamPersona,
   TeamState,
+  TeamTrigger,
+  TeamTriggerStatus,
+  TriggerPersonaInput,
+  TriggerPersonaResult,
   UpsertPersonaInput
 } from './teamTypes';
 
@@ -96,6 +104,18 @@ function strArray(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
 }
 
+function optStr(v: unknown): string | null {
+  return typeof v === 'string' && v.length > 0 ? v : null;
+}
+
+function mapRuntime(v: unknown): PersonaRuntime {
+  return v === 'acp' || v === 'cursor' ? v : 'llm';
+}
+
+function mapActionType(v: unknown): TeamCardActionType {
+  return v === 'open_chat' || v === 'open_url' || v === 'confirm' ? v : 'start_chat';
+}
+
 export function mapPersona(raw: any): TeamPersona {
   return {
     id: String(raw.id),
@@ -109,7 +129,12 @@ export function mapPersona(raw: any): TeamPersona {
     scheduleMinutes: Number(raw.schedule_minutes ?? 0),
     sources: strArray(raw.sources),
     lastRunAt: raw.last_run_at ?? null,
-    isBuiltin: Boolean(raw.is_builtin)
+    isBuiltin: Boolean(raw.is_builtin),
+    runtime: mapRuntime(raw.runtime),
+    agentId: optStr(raw.agent_id),
+    model: optStr(raw.model),
+    workspaceDir: typeof raw.workspace_dir === 'string' ? raw.workspace_dir : '',
+    lastError: optStr(raw.last_error)
   };
 }
 
@@ -117,7 +142,9 @@ export function mapCard(raw: any): TeamActionCard {
   const kind: TeamCardKind =
     raw.kind === 'pr' || raw.kind === 'qa' || raw.kind === 'chat' ? raw.kind : 'linear';
   const status: TeamCardStatus =
-    raw.status === 'started' || raw.status === 'dismissed' ? raw.status : 'pending';
+    raw.status === 'started' || raw.status === 'dismissed' || raw.status === 'approved'
+      ? raw.status
+      : 'pending';
   return {
     id: String(raw.id),
     messageId: raw.message_id ?? '',
@@ -130,8 +157,38 @@ export function mapCard(raw: any): TeamActionCard {
     contextItem: raw.context_item ?? null,
     status,
     startedChatId: raw.started_chat_id ?? null,
+    actionType: mapActionType(raw.action_type),
+    actionLabel: optStr(raw.action_label),
+    projectId: optStr(raw.project_id),
+    branch: optStr(raw.branch),
+    useWorktree: typeof raw.use_worktree === 'boolean' ? raw.use_worktree : null,
+    agentId: optStr(raw.agent_id),
+    model: optStr(raw.model),
+    url: optStr(raw.url),
+    chatId: optStr(raw.chat_id),
     createdAt: raw.created_at ?? '',
     updatedAt: raw.updated_at ?? raw.created_at ?? ''
+  };
+}
+
+function mapTriggerStatus(v: unknown): TeamTriggerStatus {
+  return v === 'running' || v === 'done' || v === 'failed' ? v : 'queued';
+}
+
+export function mapTrigger(raw: any): TeamTrigger {
+  return {
+    id: String(raw.id),
+    personaId: String(raw.persona_id ?? ''),
+    source: raw.source ?? 'manual',
+    event: raw.event ?? '',
+    payload: raw.payload ?? null,
+    dedupeKey: optStr(raw.dedupe_key),
+    status: mapTriggerStatus(raw.status),
+    error: optStr(raw.error),
+    messageId: optStr(raw.message_id),
+    createdAt: raw.created_at ?? '',
+    startedAt: raw.started_at ?? null,
+    finishedAt: raw.finished_at ?? null
   };
 }
 
@@ -184,6 +241,28 @@ function personaBody(input: Partial<UpsertPersonaInput>): Record<string, unknown
   if (input.enabled !== undefined) body.enabled = input.enabled;
   if (input.scheduleMinutes !== undefined) body.schedule_minutes = input.scheduleMinutes;
   if (input.sources !== undefined) body.sources = input.sources;
+  if (input.runtime !== undefined) body.runtime = input.runtime;
+  if (input.agentId !== undefined) body.agent_id = input.agentId;
+  if (input.model !== undefined) body.model = input.model;
+  return body;
+}
+
+function actionCardBody(card: NewActionCardInput): Record<string, unknown> {
+  const body: Record<string, unknown> = { ref_code: card.refCode, title: card.title };
+  if (card.kind !== undefined) body.kind = card.kind;
+  if (card.summary !== undefined) body.summary = card.summary;
+  if (card.tags !== undefined) body.tags = card.tags;
+  if (card.suggestedPrompt !== undefined) body.suggested_prompt = card.suggestedPrompt;
+  if (card.contextItem) body.context_item = card.contextItem;
+  if (card.actionType !== undefined) body.action_type = card.actionType;
+  if (card.actionLabel !== undefined) body.action_label = card.actionLabel;
+  if (card.projectId !== undefined) body.project_id = card.projectId;
+  if (card.branch !== undefined) body.branch = card.branch;
+  if (card.useWorktree !== undefined) body.use_worktree = card.useWorktree;
+  if (card.agentId !== undefined) body.agent_id = card.agentId;
+  if (card.model !== undefined) body.model = card.model;
+  if (card.url !== undefined) body.url = card.url;
+  if (card.chatId !== undefined) body.chat_id = card.chatId;
   return body;
 }
 
@@ -261,6 +340,60 @@ export async function apiRunAll(
 ): Promise<{ started: boolean; personaIds: string[] }> {
   const res = await teamReq<any>(target, '/api/team/run', { method: 'POST' });
   return { started: Boolean(res?.started), personaIds: strArray(res?.persona_ids) };
+}
+
+export async function triggerPersona(
+  target: TeamApiTarget,
+  personaId: string,
+  input: TriggerPersonaInput
+): Promise<TriggerPersonaResult> {
+  const body: Record<string, unknown> = { event: input.event };
+  if (input.source !== undefined) body.source = input.source;
+  if (input.payload !== undefined) body.payload = input.payload;
+  if (input.dedupeKey !== undefined) body.dedupe_key = input.dedupeKey;
+  const res = await teamReq<any>(target, `/api/team/personas/${enc(personaId)}/trigger`, json(body));
+  const status = res?.status;
+  return {
+    triggerId: String(res?.trigger_id ?? ''),
+    personaId: String(res?.persona_id ?? personaId),
+    status: status === 'queued' || status === 'deduped' ? status : 'started',
+    runtime: mapRuntime(res?.runtime)
+  };
+}
+
+export async function listTriggers(
+  target: TeamApiTarget,
+  personaId: string,
+  limit = 20
+): Promise<TeamTrigger[]> {
+  const res = await teamReq<any>(
+    target,
+    `/api/team/personas/${enc(personaId)}/triggers?limit=${limit}`
+  );
+  return Array.isArray(res) ? res.map(mapTrigger) : [];
+}
+
+export async function stopPersona(
+  target: TeamApiTarget,
+  personaId: string
+): Promise<{ stopped: boolean }> {
+  const res = await teamReq<any>(target, `/api/team/personas/${enc(personaId)}/stop`, {
+    method: 'POST'
+  });
+  return { stopped: Boolean(res?.stopped) };
+}
+
+export async function postAsPersona(
+  target: TeamApiTarget,
+  personaId: string,
+  input: PostAsPersonaInput
+): Promise<TeamMessage> {
+  const body: Record<string, unknown> = { text: input.text };
+  if (input.actionCard) body.action_card = actionCardBody(input.actionCard);
+  if (input.replyToTriggerId) body.reply_to_trigger_id = input.replyToTriggerId;
+  return mapMessage(
+    await teamReq<any>(target, `/api/team/personas/${enc(personaId)}/post`, json(body))
+  );
 }
 
 export async function apiPostChatOutcome(

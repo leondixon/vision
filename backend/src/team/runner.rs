@@ -2,40 +2,64 @@ use crate::db::Database;
 use crate::external_integrations::{ExternalIntegrations, LinearIssue};
 use crate::models::{AttachedContextItem, Chat};
 use crate::routes::AppState;
+use crate::swarm::backends::RunningProcesses;
 use crate::team::db as team_db;
 use crate::team::models::{
     NewActionCard, TeamChatOutcomeRecord, TeamMessageRecord, TeamPersonaRecord, TeamRunnerInfo,
-    TeamWsEvent,
+    TeamTriggerRecord, TeamWsEvent, TriggerPersonaResponse,
 };
+use crate::team::{runtime, workspace};
 use crate::ws::ServerEvent;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::Deserialize;
-use serde_json::json;
-use std::collections::HashSet;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
-use tokio::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
+
+pub const MAX_QUEUED_TRIGGERS: usize = 10;
+pub const MAX_TRIGGERS_PER_MINUTE: usize = 30;
+
+#[derive(Default)]
+struct PersonaTurnSlot {
+    running: bool,
+    queue: VecDeque<TeamTriggerRecord>,
+    cancel_tx: Option<oneshot::Sender<()>>,
+}
 
 #[derive(Clone)]
 pub struct TeamRunner {
-    running_personas: Arc<StdMutex<HashSet<String>>>,
+    workspace_root: PathBuf,
+    turn_slots: Arc<StdMutex<HashMap<String, PersonaTurnSlot>>>,
     last_tick_at: Arc<Mutex<Option<String>>>,
     http: reqwest::Client,
     allow_external_llm: bool,
+    automation_tokens: Arc<StdMutex<HashMap<String, String>>>,
+    turn_posted: Arc<StdMutex<HashMap<String, Option<String>>>>,
+    trigger_rate_limits: Arc<StdMutex<HashMap<String, VecDeque<Instant>>>>,
+    cursor_procs: RunningProcesses,
 }
 
-/// Panic-safe RAII guard that always removes `persona_id` from `running_personas` on drop.
-struct RunningPersonaGuard {
-    running_personas: Arc<StdMutex<HashSet<String>>>,
+/// Panic-safe RAII guard that always releases the persona's running slot on drop.
+struct TurnSlotGuard {
+    turn_slots: Arc<StdMutex<HashMap<String, PersonaTurnSlot>>>,
     persona_id: String,
+    active: bool,
 }
 
-impl Drop for RunningPersonaGuard {
+impl Drop for TurnSlotGuard {
     fn drop(&mut self) {
-        if let Ok(mut set) = self.running_personas.lock() {
-            set.remove(&self.persona_id);
+        if self.active {
+            if let Ok(mut map) = self.turn_slots.lock() {
+                if let Some(slot) = map.get_mut(&self.persona_id) {
+                    slot.running = false;
+                    slot.cancel_tx = None;
+                }
+            }
         }
     }
 }
@@ -88,7 +112,28 @@ impl Default for TeamRunner {
 }
 
 impl TeamRunner {
+    /// Creates a `TeamRunner` backed by an isolated temporary workspace root.
+    /// Kept for backward compatibility with existing tests and standalone builds.
     pub fn new() -> Self {
+        let tmp_root = env::temp_dir()
+            .join(format!("clankers-team-{}", Uuid::new_v4()))
+            .join("workspaces");
+        Self::from_workspace_root(tmp_root)
+    }
+
+    /// Creates a `TeamRunner` whose persona workspaces live under `<data_dir>/team/workspaces`.
+    pub fn with_data_dir(data_dir: &Path) -> Self {
+        let abs_data = if data_dir.is_absolute() {
+            data_dir.to_path_buf()
+        } else {
+            env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(data_dir)
+        };
+        Self::from_workspace_root(abs_data.join("team").join("workspaces"))
+    }
+
+    fn from_workspace_root(workspace_root: PathBuf) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(14))
             .build()
@@ -98,18 +143,355 @@ impl TeamRunner {
             .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
         Self {
-            running_personas: Arc::new(StdMutex::new(HashSet::new())),
+            workspace_root,
+            turn_slots: Arc::new(StdMutex::new(HashMap::new())),
             last_tick_at: Arc::new(Mutex::new(None)),
             http,
             allow_external_llm: !cfg!(test) && !disabled_env,
+            automation_tokens: Arc::new(StdMutex::new(HashMap::new())),
+            turn_posted: Arc::new(StdMutex::new(HashMap::new())),
+            trigger_rate_limits: Arc::new(StdMutex::new(HashMap::new())),
+            cursor_procs: RunningProcesses::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    pub fn workspace_dir_for(&self, persona_id: &str) -> Result<PathBuf, String> {
+        workspace::persona_workspace_dir(&self.workspace_root, persona_id)
+    }
+
+    pub fn workspace_dir_string(&self, persona_id: &str) -> String {
+        self.workspace_dir_for(persona_id)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn hydrate_persona(&self, mut persona: TeamPersonaRecord) -> TeamPersonaRecord {
+        persona.workspace_dir = self.workspace_dir_string(&persona.id);
+        persona
+    }
+
+    pub fn hydrate_personas(&self, personas: Vec<TeamPersonaRecord>) -> Vec<TeamPersonaRecord> {
+        personas
+            .into_iter()
+            .map(|p| self.hydrate_persona(p))
+            .collect()
+    }
+
+    pub fn cursor_procs(&self) -> RunningProcesses {
+        self.cursor_procs.clone()
+    }
+
+    /// Returns the existing in-process automation token for `persona_id`, or mints one if missing.
+    pub fn ensure_automation_token(
+        &self,
+        state: &AppState,
+        persona_id: &str,
+        ws_dir: &Path,
+    ) -> String {
+        let mut cache = self.automation_tokens.lock().unwrap();
+        if let Some(existing) = cache.get(persona_id) {
+            if state.session_tokens.lookup(existing).is_some() {
+                return existing.clone();
+            }
+        }
+        let chat_id = format!("team-automation:{persona_id}");
+        let info = state
+            .session_tokens
+            .mint(&chat_id, "team-automation", &ws_dir.to_string_lossy());
+        cache.insert(persona_id.to_string(), info.token.clone());
+        info.token
+    }
+
+    /// Ensures the persona's automation token is minted and its workspace files are synced.
+    pub fn sync_persona_workspace(
+        &self,
+        state: &AppState,
+        persona: &TeamPersonaRecord,
+    ) -> Result<PathBuf, String> {
+        let ws_dir = self.workspace_dir_for(&persona.id)?;
+        let token = self.ensure_automation_token(state, &persona.id, &ws_dir);
+        let port = if state.port == 0 { 47821 } else { state.port };
+        let api_url = format!("http://127.0.0.1:{port}");
+        workspace::sync_persona_workspace(&self.workspace_root, persona, &api_url, &token)
+    }
+
+    /// Synchronously mints automation tokens and syncs workspaces for all personas in DB.
+    pub fn sync_all_workspaces(&self, state: &AppState) {
+        if let Ok(personas) = team_db::list_personas(&state.db) {
+            for persona in &personas {
+                if let Err(e) = self.sync_persona_workspace(state, persona) {
+                    eprintln!(
+                        "Warning: failed to sync workspace for persona '{}': {e}",
+                        persona.id
+                    );
+                }
+            }
+        }
+    }
+
+    /// Stops any active turn, revokes tokens, evicts ACP sessions, and moves workspace to `.trash`.
+    pub async fn cleanup_deleted_persona(&self, state: &AppState, persona_id: &str) {
+        let _ = self.stop_persona(persona_id);
+        if let Ok(mut map) = self.turn_slots.lock() {
+            map.remove(persona_id);
+        }
+        if let Ok(mut cache) = self.automation_tokens.lock() {
+            cache.remove(persona_id);
+        }
+        if let Ok(mut posted) = self.turn_posted.lock() {
+            posted.remove(persona_id);
+        }
+        state
+            .session_tokens
+            .revoke_for_chat(&format!("team:{persona_id}"));
+        state
+            .session_tokens
+            .revoke_for_chat(&format!("team-automation:{persona_id}"));
+        state
+            .acp_manager
+            .evict_chat_sessions(&format!("team:{persona_id}"))
+            .await;
+        if let Err(e) = workspace::archive_persona_workspace(&self.workspace_root, persona_id) {
+            eprintln!(
+                "Warning: failed to archive workspace for deleted persona '{persona_id}': {e}"
+            );
+        }
+    }
+
+    pub fn clear_turn_posted(&self, persona_id: &str) {
+        if let Ok(mut map) = self.turn_posted.lock() {
+            map.remove(persona_id);
+        }
+    }
+
+    pub fn mark_turn_posted(&self, persona_id: &str, message_id: &str) {
+        if let Ok(mut map) = self.turn_posted.lock() {
+            map.insert(persona_id.to_string(), Some(message_id.to_string()));
+        }
+    }
+
+    pub fn take_turn_posted(&self, persona_id: &str) -> Option<Option<String>> {
+        self.turn_posted
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(persona_id))
+    }
+
+    /// Sliding 60-second window rate limiter: max 30 triggers/minute per persona.
+    pub fn check_and_record_trigger_rate(&self, persona_id: &str) -> bool {
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let mut map = self.trigger_rate_limits.lock().unwrap();
+        let bucket = map.entry(persona_id.to_string()).or_default();
+        while let Some(&front) = bucket.front() {
+            if now.duration_since(front) >= window {
+                bucket.pop_front();
+            } else {
+                break;
+            }
+        }
+        if bucket.len() >= MAX_TRIGGERS_PER_MINUTE {
+            return false;
+        }
+        bucket.push_back(now);
+        true
+    }
+
+    pub fn stop_persona(&self, persona_id: &str) -> bool {
+        let cancel_tx = {
+            let mut map = self.turn_slots.lock().unwrap();
+            if let Some(slot) = map.get_mut(persona_id) {
+                if slot.running {
+                    slot.cancel_tx.take()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let stopped = if let Some(tx) = cancel_tx {
+            let _ = tx.send(());
+            true
+        } else {
+            false
+        };
+        self.cursor_procs
+            .kill_member(&format!("persona-{persona_id}"));
+        stopped
+    }
+
+    /// Enqueues a trigger for `persona`, handling dedupe, DB persistence, WS broadcast,
+    /// single-turn-per-persona execution, and in-memory queueing (max 10, coalesced).
+    pub fn enqueue_trigger(
+        &self,
+        state: AppState,
+        persona: TeamPersonaRecord,
+        event: String,
+        source: String,
+        payload: Option<Value>,
+        dedupe_key: Option<String>,
+    ) -> Result<TriggerPersonaResponse, String> {
+        let norm_dedupe = dedupe_key
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let trigger = TeamTriggerRecord {
+            id: format!("trg_{}", Uuid::new_v4()),
+            persona_id: persona.id.clone(),
+            source,
+            event,
+            payload,
+            dedupe_key: norm_dedupe,
+            status: "queued".to_string(),
+            error: None,
+            message_id: None,
+            created_at: Utc::now().to_rfc3339(),
+            started_at: None,
+            finished_at: None,
+        };
+
+        if let Some(existing) = team_db::insert_trigger_if_not_deduped(&state.db, &trigger)? {
+            return Ok(TriggerPersonaResponse {
+                trigger_id: existing.id,
+                persona_id: persona.id,
+                status: "deduped".to_string(),
+                runtime: persona.runtime,
+            });
+        }
+        state
+            .events
+            .publish(ServerEvent::Team(TeamWsEvent::TriggerUpdated {
+                trigger: trigger.clone(),
+            }));
+
+        let (start_now, dropped_trigger) = {
+            let mut map = self.turn_slots.lock().unwrap();
+            let slot = map.entry(persona.id.clone()).or_default();
+            if !slot.running {
+                slot.running = true;
+                let (stop_tx, stop_rx) = oneshot::channel::<()>();
+                slot.cancel_tx = Some(stop_tx);
+                (Some(stop_rx), None)
+            } else {
+                let dropped = if slot.queue.len() >= MAX_QUEUED_TRIGGERS {
+                    slot.queue.pop_front()
+                } else {
+                    None
+                };
+                slot.queue.push_back(trigger.clone());
+                (None, dropped)
+            }
+        };
+
+        if let Some(dropped) = dropped_trigger {
+            let now = Utc::now().to_rfc3339();
+            if let Ok(Some(rec)) = team_db::update_trigger_status(
+                &state.db,
+                &dropped.id,
+                "failed",
+                None,
+                Some(&now),
+                Some("Dropped due to trigger queue overflow (max 10)"),
+                None,
+            ) {
+                state
+                    .events
+                    .publish(ServerEvent::Team(TeamWsEvent::TriggerUpdated { trigger: rec }));
+            }
+        }
+
+        let trigger_id = trigger.id.clone();
+        let status = if let Some(stop_rx) = start_now {
+            self.spawn_turn_worker(state, persona.id.clone(), vec![trigger], stop_rx);
+            "started"
+        } else {
+            "queued"
+        };
+
+        Ok(TriggerPersonaResponse {
+            trigger_id,
+            persona_id: persona.id,
+            status: status.to_string(),
+            runtime: persona.runtime,
+        })
+    }
+
+    fn spawn_turn_worker(
+        &self,
+        state: AppState,
+        persona_id: String,
+        initial_batch: Vec<TeamTriggerRecord>,
+        initial_stop_rx: oneshot::Receiver<()>,
+    ) {
+        let runner = self.clone();
+        tokio::spawn(async move {
+            let mut guard = TurnSlotGuard {
+                turn_slots: runner.turn_slots.clone(),
+                persona_id: persona_id.clone(),
+                active: true,
+            };
+
+            let mut batch = initial_batch;
+            let mut stop_rx = initial_stop_rx;
+
+            loop {
+                runtime::execute_trigger_batch(
+                    state.clone(),
+                    runner.clone(),
+                    persona_id.clone(),
+                    batch,
+                    stop_rx,
+                )
+                .await;
+
+                // Drain any triggers queued while the turn was running and coalesce them.
+                let next = {
+                    let mut map = runner.turn_slots.lock().unwrap();
+                    if let Some(slot) = map.get_mut(&persona_id) {
+                        if !slot.queue.is_empty() {
+                            let drained: Vec<TeamTriggerRecord> = slot.queue.drain(..).collect();
+                            let (next_tx, next_rx) = oneshot::channel::<()>();
+                            slot.cancel_tx = Some(next_tx);
+                            Some((drained, next_rx))
+                        } else {
+                            slot.running = false;
+                            slot.cancel_tx = None;
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                match next {
+                    Some((next_batch, next_rx)) => {
+                        batch = next_batch;
+                        stop_rx = next_rx;
+                    }
+                    None => {
+                        guard.active = false;
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     pub async fn runner_info(&self) -> TeamRunnerInfo {
         let mut running_persona_ids: Vec<String> = self
-            .running_personas
+            .turn_slots
             .lock()
-            .map(|set| set.iter().cloned().collect())
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(pid, slot)| slot.running.then(|| pid.clone()))
+                    .collect()
+            })
             .unwrap_or_default();
         running_persona_ids.sort();
         let last_tick_at = self.last_tick_at.lock().await.clone();
@@ -124,22 +506,51 @@ impl TeamRunner {
         *guard = Some(Utc::now().to_rfc3339());
     }
 
-    fn try_acquire(&self, persona_id: &str) -> Option<RunningPersonaGuard> {
-        let mut set = self.running_personas.lock().ok()?;
-        if set.insert(persona_id.to_string()) {
-            Some(RunningPersonaGuard {
-                running_personas: self.running_personas.clone(),
+    fn try_acquire(&self, persona_id: &str) -> Option<TurnSlotGuard> {
+        let mut map = self.turn_slots.lock().ok()?;
+        let slot = map.entry(persona_id.to_string()).or_default();
+        if !slot.running {
+            slot.running = true;
+            Some(TurnSlotGuard {
+                turn_slots: self.turn_slots.clone(),
                 persona_id: persona_id.to_string(),
+                active: true,
             })
         } else {
             None
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_hold_running_slot(&self, persona_id: &str) -> Option<oneshot::Receiver<()>> {
+        let mut map = self.turn_slots.lock().ok()?;
+        let slot = map.entry(persona_id.to_string()).or_default();
+        if !slot.running {
+            slot.running = true;
+            let (tx, rx) = oneshot::channel();
+            slot.cancel_tx = Some(tx);
+            Some(rx)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_release_running_slot(&self, persona_id: &str) -> Vec<TeamTriggerRecord> {
+        let mut map = self.turn_slots.lock().unwrap();
+        if let Some(slot) = map.get_mut(persona_id) {
+            slot.running = false;
+            slot.cancel_tx = None;
+            slot.queue.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn is_persona_running(&self, persona_id: &str) -> bool {
-        self.running_personas
+        self.turn_slots
             .lock()
-            .map(|set| set.contains(persona_id))
+            .map(|map| map.get(persona_id).map(|s| s.running).unwrap_or(false))
             .unwrap_or(false)
     }
 
@@ -183,17 +594,26 @@ impl TeamRunner {
         }
 
         // Builtin keyword routing
-        if contains_any_word(&lower, &["devon", "tech", "pr", "ws", "websocket", "arch", "backend"]) {
+        if contains_any_word(
+            &lower,
+            &["devon", "tech", "pr", "ws", "websocket", "arch", "backend"],
+        ) {
             if let Some(p) = personas.iter().find(|p| p.id == "eng") {
                 return Some(p.clone());
             }
         }
-        if contains_any_word(&lower, &["sora", "qa", "test", "tests", "a11y", "accessibility", "bug"]) {
+        if contains_any_word(
+            &lower,
+            &["sora", "qa", "test", "tests", "a11y", "accessibility", "bug"],
+        ) {
             if let Some(p) = personas.iter().find(|p| p.id == "qa") {
                 return Some(p.clone());
             }
         }
-        if contains_any_word(&lower, &["maya", "pm", "linear", "roadmap", "triage", "priority"]) {
+        if contains_any_word(
+            &lower,
+            &["maya", "pm", "linear", "roadmap", "triage", "priority"],
+        ) {
             if let Some(p) = personas.iter().find(|p| p.id == "pm") {
                 return Some(p.clone());
             }
@@ -312,8 +732,8 @@ impl TeamRunner {
     }
 
     /// Triggers an immediate background proactive check for a single persona.
-    /// `is_manual` controls whether cardless "all caught up" check-in messages are posted.
-    /// Returns `Ok(true)` if started, `Ok(false)` if already running, or `Err` if persona not found.
+    /// For `acp` and `cursor` personas, routes through the unified trigger/turn engine.
+    /// For `llm` personas, executes the proactive check directly.
     pub async fn trigger_persona_check(
         &self,
         state: AppState,
@@ -323,6 +743,16 @@ impl TeamRunner {
         let Some(persona) = team_db::get_persona(&state.db, &persona_id)? else {
             return Err(format!("Persona '{persona_id}' not found"));
         };
+
+        if persona.runtime != "llm" {
+            let (source, event) = if is_manual {
+                ("manual".to_string(), "Manual check-in".to_string())
+            } else {
+                ("schedule".to_string(), "Scheduled check-in".to_string())
+            };
+            let resp = self.enqueue_trigger(state, persona, event, source, None, None)?;
+            return Ok(resp.status == "started");
+        }
 
         let Some(guard) = self.try_acquire(&persona_id) else {
             return Ok(false);
@@ -367,7 +797,7 @@ impl TeamRunner {
             state
                 .events
                 .publish(ServerEvent::Team(TeamWsEvent::PersonaUpdated {
-                    persona: updated,
+                    persona: self.hydrate_persona(updated),
                 }));
         }
         state
@@ -381,13 +811,13 @@ impl TeamRunner {
         let ctx = self.gather_context(&state, &persona).await;
         let output = self.synthesize(&persona, &ctx, None).await;
 
-        if !output.text.trim().is_empty() {
+        if !output.text.trim().is_empty() && output.text.trim() != "NO_REPLY" {
             // Double-check deduplication right before insert against latest DB state
             let latest_refs =
                 team_db::list_existing_card_ref_codes(&state.db).unwrap_or_default();
-            let card = output.action_card.filter(|c| {
-                !latest_refs.contains(&c.ref_code.trim().to_uppercase())
-            });
+            let card = output
+                .action_card
+                .filter(|c| !latest_refs.contains(&c.ref_code.trim().to_uppercase()));
             // On scheduled background ticks, avoid spamming cardless "all caught up" notes
             if is_manual || card.is_some() {
                 if let Ok(msg) = team_db::create_message(
@@ -413,7 +843,7 @@ impl TeamRunner {
             state
                 .events
                 .publish(ServerEvent::Team(TeamWsEvent::PersonaUpdated {
-                    persona: updated,
+                    persona: self.hydrate_persona(updated),
                 }));
         }
         state
@@ -431,6 +861,18 @@ impl TeamRunner {
         persona: TeamPersonaRecord,
         user_text: String,
     ) {
+        if persona.runtime != "llm" {
+            let _ = self.enqueue_trigger(
+                state,
+                persona,
+                user_text,
+                "user".to_string(),
+                None,
+                None,
+            );
+            return;
+        }
+
         let runner = self.clone();
         tokio::spawn(async move {
             let persona_id = persona.id.clone();
@@ -447,22 +889,24 @@ impl TeamRunner {
 
             let latest_refs =
                 team_db::list_existing_card_ref_codes(&state.db).unwrap_or_default();
-            let card = output.action_card.filter(|c| {
-                !latest_refs.contains(&c.ref_code.trim().to_uppercase())
-            });
+            let card = output
+                .action_card
+                .filter(|c| !latest_refs.contains(&c.ref_code.trim().to_uppercase()));
 
-            if let Ok(reply_msg) = team_db::create_message(
-                &state.db,
-                "persona",
-                Some(&persona_id),
-                output.text.trim(),
-                card,
-            ) {
-                state
-                    .events
-                    .publish(ServerEvent::Team(TeamWsEvent::MessageCreated {
-                        message: reply_msg,
-                    }));
+            if !output.text.trim().is_empty() && output.text.trim() != "NO_REPLY" {
+                if let Ok(reply_msg) = team_db::create_message(
+                    &state.db,
+                    "persona",
+                    Some(&persona_id),
+                    output.text.trim(),
+                    card,
+                ) {
+                    state
+                        .events
+                        .publish(ServerEvent::Team(TeamWsEvent::MessageCreated {
+                            message: reply_msg,
+                        }));
+                }
             }
 
             // Avoid clearing the UI's running indicator if a proactive check is still active
@@ -598,6 +1042,16 @@ pub fn is_persona_due(persona: &TeamPersonaRecord, now: DateTime<Utc>) -> bool {
 }
 
 pub fn spawn_scheduler(state: AppState) -> tokio::task::JoinHandle<()> {
+    // Reconcile any triggers/personas left in queued/running state by a prior backend process
+    // BEFORE syncing workspaces or accepting new triggers so dedupe keys are never wedged.
+    if let Err(e) = team_db::reconcile_stale_state_on_boot(&state.db) {
+        eprintln!("Warning: failed to reconcile stale team state on boot: {e}");
+    }
+
+    // Synchronously mint automation tokens and sync all persona workspaces at boot
+    // BEFORE the ticker starts or requests arrive.
+    state.team.sync_all_workspaces(&state);
+
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         // Consume the immediate first tick so startup does not stampede checks at t=0.
@@ -681,7 +1135,10 @@ fn build_llm_prompt(
                 )
             })
             .collect();
-        sections.push(format!("Open Linear issues (not yet suggested):\n{}", issues_text.join("\n")));
+        sections.push(format!(
+            "Open Linear issues (not yet suggested):\n{}",
+            issues_text.join("\n")
+        ));
     }
 
     if !ctx.recent_outcomes.is_empty() {
@@ -700,7 +1157,10 @@ fn build_llm_prompt(
                 )
             })
             .collect();
-        sections.push(format!("Recent Clankers chat outcomes:\n{}", outcomes_text.join("\n")));
+        sections.push(format!(
+            "Recent Clankers chat outcomes:\n{}",
+            outcomes_text.join("\n")
+        ));
     }
 
     if !ctx.recent_chats.is_empty() {
@@ -728,7 +1188,10 @@ fn build_llm_prompt(
                 )
             })
             .collect();
-        sections.push(format!("Recent team feed messages:\n{}", msgs_text.join("\n")));
+        sections.push(format!(
+            "Recent team feed messages:\n{}",
+            msgs_text.join("\n")
+        ));
     }
 
     if let Some(user_msg) = user_prompt {
@@ -752,7 +1215,11 @@ fn strip_code_fences(raw: &str) -> &str {
             .split_once('\n')
             .map(|(_, body)| body)
             .unwrap_or(rest);
-        after_lang.trim().strip_suffix("```").unwrap_or(after_lang).trim()
+        after_lang
+            .trim()
+            .strip_suffix("```")
+            .unwrap_or(after_lang)
+            .trim()
     } else {
         trimmed
     }
@@ -781,9 +1248,7 @@ fn parse_llm_output(
 
     let action_card = parsed.action_card.and_then(|c| {
         let ref_code = c.ref_code.trim().to_string();
-        if ref_code.is_empty()
-            || ctx.existing_ref_codes.contains(&ref_code.to_uppercase())
-        {
+        if ref_code.is_empty() || ctx.existing_ref_codes.contains(&ref_code.to_uppercase()) {
             return None;
         }
         let kind = match c.kind.trim().to_lowercase().as_str() {
@@ -809,7 +1274,12 @@ fn parse_llm_output(
             });
 
         let suggested_prompt = if c.suggested_prompt.trim().is_empty() {
-            format!("Let's work on {}: {} — {}", ref_code, c.title.trim(), c.summary.trim())
+            format!(
+                "Let's work on {}: {} — {}",
+                ref_code,
+                c.title.trim(),
+                c.summary.trim()
+            )
         } else {
             c.suggested_prompt.trim().to_string()
         };
@@ -821,13 +1291,8 @@ fn parse_llm_output(
             ref_id: ref_code.clone(),
             title: format!("{} {}", ref_code, c.title.trim()),
             subtitle: format!("Suggested by {} ({})", persona.name, persona.role),
-            url,
-            snippet: format!(
-                "{}: {}\n{}",
-                ref_code,
-                c.title.trim(),
-                c.summary.trim()
-            ),
+            url: url.clone(),
+            snippet: format!("{}: {}\n{}", ref_code, c.title.trim(), c.summary.trim()),
             metadata: None,
         };
 
@@ -840,6 +1305,8 @@ fn parse_llm_output(
             tags: c.tags,
             suggested_prompt,
             context_item: Some(context_item),
+            url,
+            ..Default::default()
         })
     });
 
@@ -895,7 +1362,11 @@ fn pick_best_linear_issue<'a>(
 
         match archetype {
             "qa" => {
-                if hay.contains("bug") || hay.contains("qa") || hay.contains("test") || hay.contains("a11y") {
+                if hay.contains("bug")
+                    || hay.contains("qa")
+                    || hay.contains("test")
+                    || hay.contains("a11y")
+                {
                     score += 35;
                 }
             }
@@ -911,7 +1382,11 @@ fn pick_best_linear_issue<'a>(
                 }
             }
             "pm" => {
-                if hay.contains("todo") || hay.contains("unblock") || hay.contains("ux") || hay.contains("feature") {
+                if hay.contains("todo")
+                    || hay.contains("unblock")
+                    || hay.contains("ux")
+                    || hay.contains("feature")
+                {
                     score += 30;
                 }
             }
@@ -937,11 +1412,26 @@ fn card_from_linear_issue(persona: &TeamPersonaRecord, issue: &LinearIssue) -> N
     let summary = if issue.description.trim().is_empty() {
         format!(
             "Status: {} · Priority: {}. Ready to pick up in a focused coding chat.",
-            if issue.status.is_empty() { "Open" } else { &issue.status },
-            if issue.priority.is_empty() { "Normal" } else { &issue.priority }
+            if issue.status.is_empty() {
+                "Open"
+            } else {
+                &issue.status
+            },
+            if issue.priority.is_empty() {
+                "Normal"
+            } else {
+                &issue.priority
+            }
         )
     } else {
-        truncate_chars(&issue.description.split_whitespace().collect::<Vec<_>>().join(" "), 160)
+        truncate_chars(
+            &issue
+                .description
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            160,
+        )
     };
 
     let suggested_prompt = format!(
@@ -961,7 +1451,7 @@ fn card_from_linear_issue(persona: &TeamPersonaRecord, issue: &LinearIssue) -> N
         ref_id: issue.identifier.clone(),
         title: format!("{} {}", issue.identifier, issue.title),
         subtitle: format!("Suggested by {} ({})", persona.name, persona.role),
-        url,
+        url: url.clone(),
         snippet: format!(
             "{}: {}\nStatus: {} | Priority: {}\n{}",
             issue.identifier, issue.title, issue.status, issue.priority, summary
@@ -978,6 +1468,8 @@ fn card_from_linear_issue(persona: &TeamPersonaRecord, issue: &LinearIssue) -> N
         tags,
         suggested_prompt,
         context_item: Some(context_item),
+        url,
+        ..Default::default()
     }
 }
 
@@ -1037,9 +1529,24 @@ pub fn synthesize_deterministic(
         let asks_for_work = contains_any_word(
             &lower,
             &[
-                "next", "suggest", "triage", "linear", "issue", "issues", "backlog", "card",
-                "check", "review", "audit", "test", "fix", "investigate", "build", "work",
-                "priority", "bug",
+                "next",
+                "suggest",
+                "triage",
+                "linear",
+                "issue",
+                "issues",
+                "backlog",
+                "card",
+                "check",
+                "review",
+                "audit",
+                "test",
+                "fix",
+                "investigate",
+                "build",
+                "work",
+                "priority",
+                "bug",
             ],
         );
 
@@ -1072,7 +1579,13 @@ pub fn synthesize_deterministic(
         let outcome_note = ctx
             .recent_outcomes
             .first()
-            .map(|o| format!(" (keeping recent chat “{}” [{}] in mind)", truncate_chars(&o.title, 40), o.status))
+            .map(|o| {
+                format!(
+                    " (keeping recent chat “{}” [{}] in mind)",
+                    truncate_chars(&o.title, 40),
+                    o.status
+                )
+            })
             .unwrap_or_default();
 
         if asks_for_work {
@@ -1082,9 +1595,17 @@ pub fn synthesize_deterministic(
                 "pm" => ("chat", "PLAN", "Scoped"),
                 _ => ("chat", "TASK", persona.role.as_str()),
             };
-            let mut ref_code = format!("{}-{}", prefix, &Uuid::new_v4().to_string()[..4].to_uppercase());
+            let mut ref_code = format!(
+                "{}-{}",
+                prefix,
+                &Uuid::new_v4().to_string()[..4].to_uppercase()
+            );
             while ctx.existing_ref_codes.contains(&ref_code) {
-                ref_code = format!("{}-{}", prefix, &Uuid::new_v4().to_string()[..4].to_uppercase());
+                ref_code = format!(
+                    "{}-{}",
+                    prefix,
+                    &Uuid::new_v4().to_string()[..4].to_uppercase()
+                );
             }
             let title = truncate_chars(user_text, 68);
             let summary = format!(
@@ -1113,6 +1634,7 @@ pub fn synthesize_deterministic(
                     snippet: format!("{ref_code}: {user_text}"),
                     metadata: None,
                 }),
+                ..Default::default()
             };
             let text = match archetype {
                 "qa" => format!(
@@ -1248,6 +1770,7 @@ pub fn synthesize_deterministic(
                     snippet: format!("{ref_code}: {summary}"),
                     metadata: None,
                 }),
+                ..Default::default()
             };
             return PersonaOutput {
                 text: format!(
@@ -1280,7 +1803,10 @@ pub fn synthesize_deterministic(
             let summary = if chat.last_message_preview.trim().is_empty() {
                 "Revisit this active local thread to wrap up loose ends or add tests.".to_string()
             } else {
-                format!("Latest activity: {}", truncate_chars(&chat.last_message_preview, 120))
+                format!(
+                    "Latest activity: {}",
+                    truncate_chars(&chat.last_message_preview, 120)
+                )
             };
             let card = NewActionCard {
                 id: None,
@@ -1303,6 +1829,7 @@ pub fn synthesize_deterministic(
                     snippet: format!("{ref_code}: {summary}"),
                     metadata: None,
                 }),
+                ..Default::default()
             };
             return PersonaOutput {
                 text: format!(
@@ -1401,6 +1928,7 @@ pub fn synthesize_deterministic(
                     snippet: format!("{ref_code}: {summary}"),
                     metadata: None,
                 }),
+                ..Default::default()
             };
             return PersonaOutput {
                 text: format!(
@@ -1428,13 +1956,11 @@ mod tests {
     use super::*;
     use crate::agent_registry::AgentRegistry;
 
-    #[test]
-    fn test_is_persona_due_scheduling() {
-        let now = Utc::now();
-        let mut p = TeamPersonaRecord {
-            id: "pm".into(),
-            name: "Maya".into(),
-            role: "PM".into(),
+    fn sample_persona_record(id: &str, name: &str, role: &str) -> TeamPersonaRecord {
+        TeamPersonaRecord {
+            id: id.into(),
+            name: name.into(),
+            role: role.into(),
             initials: "MY".into(),
             accent: "#5e6ad2".into(),
             status: "online".into(),
@@ -1444,7 +1970,18 @@ mod tests {
             sources: vec!["linear".into()],
             last_run_at: None,
             is_builtin: true,
-        };
+            runtime: "llm".into(),
+            agent_id: None,
+            model: None,
+            workspace_dir: String::new(),
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn test_is_persona_due_scheduling() {
+        let now = Utc::now();
+        let mut p = sample_persona_record("pm", "Maya", "PM");
         assert!(is_persona_due(&p, now));
 
         p.last_run_at = Some((now - ChronoDuration::minutes(10)).to_rfc3339());
@@ -1467,19 +2004,31 @@ mod tests {
         let runner = TeamRunner::new();
 
         assert_eq!(
-            runner.resolve_reply_persona(&db, Some("qa"), "hello").unwrap().id,
+            runner
+                .resolve_reply_persona(&db, Some("qa"), "hello")
+                .unwrap()
+                .id,
             "qa"
         );
         assert_eq!(
-            runner.resolve_reply_persona(&db, None, "@eng check ws").unwrap().id,
+            runner
+                .resolve_reply_persona(&db, None, "@eng check ws")
+                .unwrap()
+                .id,
             "eng"
         );
         assert_eq!(
-            runner.resolve_reply_persona(&db, None, "Hey Sora can you test this?").unwrap().id,
+            runner
+                .resolve_reply_persona(&db, None, "Hey Sora can you test this?")
+                .unwrap()
+                .id,
             "qa"
         );
         assert_eq!(
-            runner.resolve_reply_persona(&db, None, "general status update").unwrap().id,
+            runner
+                .resolve_reply_persona(&db, None, "general status update")
+                .unwrap()
+                .id,
             "pm"
         );
     }
@@ -1518,9 +2067,10 @@ mod tests {
                 );
             }
         }
-        // Stub provides at least one real Linear issue (e.g. ENG-101 / ENG-102)
         assert!(
-            seen_refs.iter().any(|r| r.starts_with("ENG-") && r != "ENG-142" && r != "ENG-156"),
+            seen_refs
+                .iter()
+                .any(|r| r.starts_with("ENG-") && r != "ENG-142" && r != "ENG-156"),
             "expected proactive check to pull a live Linear issue from stub; got {:?}",
             seen_refs
         );
@@ -1568,14 +2118,12 @@ mod tests {
         let agents = AgentRegistry::open_in_temp().unwrap();
         let state = AppState::new(db, agents, 0);
 
-        // Persona with only `linear` source must NOT gather local chats or outcomes
         let mut linear_only = team_db::get_persona(&state.db, "pm").unwrap().unwrap();
         linear_only.sources = vec!["linear".to_string()];
         let ctx = state.team.gather_context(&state, &linear_only).await;
         assert!(ctx.recent_chats.is_empty());
         assert!(ctx.recent_outcomes.is_empty());
 
-        // Persona with `chats` source DOES gather them
         linear_only.sources = vec!["chats".to_string()];
         let ctx2 = state.team.gather_context(&state, &linear_only).await;
         assert_eq!(ctx2.recent_chats.len(), 1);
@@ -1584,20 +2132,7 @@ mod tests {
 
     #[test]
     fn test_parse_llm_output_sanitizes_non_http_urls() {
-        let p = TeamPersonaRecord {
-            id: "pm".into(),
-            name: "Maya".into(),
-            role: "PM".into(),
-            initials: "MY".into(),
-            accent: "#5e6ad2".into(),
-            status: "online".into(),
-            system_prompt: String::new(),
-            enabled: true,
-            schedule_minutes: 30,
-            sources: vec!["linear".into()],
-            last_run_at: None,
-            is_builtin: true,
-        };
+        let p = sample_persona_record("pm", "Maya", "PM");
         let ctx = RunnerContext {
             recent_outcomes: vec![],
             recent_chats: vec![],
@@ -1605,24 +2140,230 @@ mod tests {
             existing_ref_codes: HashSet::new(),
             open_linear_issues: vec![],
         };
-        let raw_bad = r#"{"text":"Check this","action_card":{"kind":"linear","ref_code":"SEC-1","title":"XSS","summary":"test","tags":[],"suggested_prompt":"fix","url":"javascript:alert(1)"}}"#;
-        let out_bad = parse_llm_output(raw_bad, &p, &ctx).unwrap();
-        assert_eq!(
-            out_bad.action_card.unwrap().context_item.unwrap().url,
-            None
-        );
+        let raw = r#"{"text":"Check this","action_card":{"kind":"linear","ref_code":"SEC-1","title":"XSS check","summary":"Ensure URL sanitized","tags":["Sec"],"suggested_prompt":"Fix","url":"javascript:alert(1)"}}"#;
+        let out = parse_llm_output(raw, &p, &ctx).unwrap();
+        let card = out.action_card.unwrap();
+        assert_eq!(card.context_item.unwrap().url, None);
 
-        let raw_good = r#"{"text":"Check this","action_card":{"kind":"linear","ref_code":"SEC-2","title":"Valid","summary":"test","tags":[],"suggested_prompt":"fix","url":"https://linear.app/team/issue/SEC-2"}}"#;
-        let out_good = parse_llm_output(raw_good, &p, &ctx).unwrap();
+        let raw_ok = r#"{"text":"Check this","action_card":{"kind":"linear","ref_code":"SEC-2","title":"Valid URL","summary":"OK","tags":[],"suggested_prompt":"Fix","url":"https://linear.app/team/issue/SEC-2"}}"#;
+        let out_ok = parse_llm_output(raw_ok, &p, &ctx).unwrap();
         assert_eq!(
-            out_good
-                .action_card
-                .unwrap()
-                .context_item
-                .unwrap()
-                .url
-                .as_deref(),
+            out_ok.action_card.unwrap().context_item.unwrap().url.as_deref(),
             Some("https://linear.app/team/issue/SEC-2")
         );
+    }
+
+    #[tokio::test]
+    async fn test_with_data_dir_and_spawn_scheduler_syncs_workspaces() {
+        let tmp_data = env::temp_dir().join(format!("clankers-team-data-{}", Uuid::new_v4()));
+        let db = Database::open_in_memory().unwrap();
+        let agents = AgentRegistry::open_in_temp().unwrap();
+        let mut state = AppState::new(db, agents, 47821);
+        state.team = TeamRunner::with_data_dir(&tmp_data);
+
+        let handle = spawn_scheduler(state.clone());
+
+        // Immediately after spawn_scheduler returns, workspaces & automation tokens exist
+        let pm_ws = tmp_data.join("team/workspaces/pm");
+        assert!(pm_ws.join("INSTRUCTIONS.md").is_file());
+        assert!(pm_ws.join("CLAUDE.md").is_file());
+        assert!(pm_ws.join("AGENTS.md").is_file());
+        assert!(pm_ws.join("MEMORY.md").is_file());
+        assert!(pm_ws.join("automations/README.md").is_file());
+        assert!(pm_ws.join(".clankers/env").is_file());
+        assert!(pm_ws.join(".clankers/persona.json").is_file());
+        assert!(pm_ws.join("bin/trigger").is_file());
+
+        // Automation token in .clankers/env is registered in SessionTokenStore and reused on resync
+        let env_before = std::fs::read_to_string(pm_ws.join(".clankers/env")).unwrap();
+        let tok_line = env_before
+            .lines()
+            .find(|l| l.starts_with("CLANKERS_SESSION_TOKEN="))
+            .unwrap();
+        let tok = tok_line
+            .trim_start_matches("CLANKERS_SESSION_TOKEN=")
+            .trim_matches('\'');
+        let info = state.session_tokens.lookup(tok).expect("automation token must be live");
+        assert_eq!(info.chat_id, "team-automation:pm");
+        assert_eq!(info.agent_id, "team-automation");
+
+        // Re-syncing does not double-mint a different token
+        state.team.sync_all_workspaces(&state);
+        let env_after = std::fs::read_to_string(pm_ws.join(".clankers/env")).unwrap();
+        assert_eq!(env_before, env_after);
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_data);
+    }
+
+    #[tokio::test]
+    async fn test_trigger_queue_cap_coalescing_dedupe_and_stop() {
+        let db = Database::open_in_memory().unwrap();
+        let agents = AgentRegistry::open_in_temp().unwrap();
+        let state = AppState::new(db, agents, 47821);
+        let pm = team_db::get_persona(&state.db, "pm").unwrap().unwrap();
+
+        // Hold PM's running slot to deterministically test queueing, dedupe, and max-10 cap
+        let mut stop_rx = state
+            .team
+            .test_hold_running_slot("pm")
+            .expect("should acquire slot");
+
+        let r1 = state
+            .team
+            .enqueue_trigger(
+                state.clone(),
+                pm.clone(),
+                "Alert 1".into(),
+                "webhook".into(),
+                None,
+                Some("dk-1".into()),
+            )
+            .unwrap();
+        assert_eq!(r1.status, "queued");
+
+        // Same dedupe_key while queued returns deduped with same trigger_id
+        let r1_dup = state
+            .team
+            .enqueue_trigger(
+                state.clone(),
+                pm.clone(),
+                "Alert 1 again".into(),
+                "webhook".into(),
+                None,
+                Some("dk-1".into()),
+            )
+            .unwrap();
+        assert_eq!(r1_dup.status, "deduped");
+        assert_eq!(r1_dup.trigger_id, r1.trigger_id);
+
+        // Enqueue 11 more distinct triggers -> total 12 enqueued while running -> queue stays capped at 10
+        for i in 2..=12 {
+            let r = state
+                .team
+                .enqueue_trigger(
+                    state.clone(),
+                    pm.clone(),
+                    format!("Alert {i}"),
+                    "webhook".into(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(r.status, "queued");
+        }
+
+        // Stop fires the cancel handle
+        assert!(state.team.stop_persona("pm"));
+        assert!(stop_rx.try_recv().is_ok());
+
+        // Release slot and verify queued triggers were capped at 10 (Alerts 3..=12)
+        let drained = state.team.test_release_running_slot("pm");
+        assert_eq!(drained.len(), 10);
+        assert_eq!(drained[0].event, "Alert 3");
+        assert_eq!(drained[9].event, "Alert 12");
+    }
+
+    #[tokio::test]
+    async fn test_turn_posted_suppresses_final_reply() {
+        let db = Database::open_in_memory().unwrap();
+        let agents = AgentRegistry::open_in_temp().unwrap();
+        let state = AppState::new(db, agents, 47821);
+        let pm = team_db::get_persona(&state.db, "pm").unwrap().unwrap();
+
+        let count_before = team_db::list_messages(&state.db).unwrap().len();
+        // Simulate persona posting via /post during a turn
+        state.team.clear_turn_posted(&pm.id);
+        let manual_msg =
+            team_db::create_message(&state.db, "persona", Some(&pm.id), "Posted via API", None)
+                .unwrap();
+        state.team.mark_turn_posted(&pm.id, &manual_msg.id);
+
+        let posted = state.team.take_turn_posted(&pm.id);
+        assert_eq!(posted, Some(Some(manual_msg.id.clone())));
+        assert!(runtime::should_suppress_final_reply(
+            "Final assistant text",
+            posted.is_some()
+        ));
+        // Only the manual message was created
+        assert_eq!(team_db::list_messages(&state.db).unwrap().len(), count_before + 1);
+    }
+
+    #[tokio::test]
+    async fn test_boot_reconciliation_unblocks_dedupe_keys_and_resets_running_personas() {
+        let tmp_data = env::temp_dir().join(format!("clankers-boot-rec-{}", Uuid::new_v4()));
+        let db = Database::open_in_memory().unwrap();
+        let agents = AgentRegistry::open_in_temp().unwrap();
+        let mut state = AppState::new(db, agents, 47821);
+        state.team = TeamRunner::with_data_dir(&tmp_data);
+
+        // Simulate a previous backend crash: pm left "running" and two triggers left queued/running with dedupe keys
+        team_db::update_persona_run_state(&state.db, "pm", "running", None).unwrap();
+        let stale_q = TeamTriggerRecord {
+            id: "trg_stale_q".into(),
+            persona_id: "pm".into(),
+            source: "poller".into(),
+            event: "Old queued event".into(),
+            payload: None,
+            dedupe_key: Some("poller-item-99".into()),
+            status: "queued".into(),
+            error: None,
+            message_id: None,
+            created_at: Utc::now().to_rfc3339(),
+            started_at: None,
+            finished_at: None,
+        };
+        let stale_r = TeamTriggerRecord {
+            id: "trg_stale_r".into(),
+            persona_id: "pm".into(),
+            source: "poller".into(),
+            event: "Old running event".into(),
+            payload: None,
+            dedupe_key: Some("poller-item-100".into()),
+            status: "running".into(),
+            error: None,
+            message_id: None,
+            created_at: Utc::now().to_rfc3339(),
+            started_at: Some(Utc::now().to_rfc3339()),
+            finished_at: None,
+        };
+        assert!(team_db::insert_trigger_if_not_deduped(&state.db, &stale_q)
+            .unwrap()
+            .is_none());
+        assert!(team_db::insert_trigger_if_not_deduped(&state.db, &stale_r)
+            .unwrap()
+            .is_none());
+
+        // Boot reconciliation via spawn_scheduler
+        let handle = spawn_scheduler(state.clone());
+
+        let pm = team_db::get_persona(&state.db, "pm").unwrap().unwrap();
+        assert_eq!(pm.status, "online");
+
+        let triggers = team_db::list_triggers(&state.db, "pm", 10).unwrap();
+        assert_eq!(triggers.len(), 2);
+        for t in &triggers {
+            assert_eq!(t.status, "failed");
+            assert_eq!(t.error.as_deref(), Some("Interrupted by backend restart"));
+            assert!(t.finished_at.is_some());
+        }
+
+        // Same dedupe_key now succeeds and starts instead of returning "deduped"
+        let fresh = state
+            .team
+            .enqueue_trigger(
+                state.clone(),
+                pm,
+                "Retried after restart".into(),
+                "poller".into(),
+                None,
+                Some("poller-item-99".into()),
+            )
+            .unwrap();
+        assert_eq!(fresh.status, "started");
+        assert_ne!(fresh.trigger_id, "trg_stale_q");
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_data);
     }
 }

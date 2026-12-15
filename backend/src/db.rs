@@ -165,6 +165,7 @@ impl Database {
                 pinned INTEGER NOT NULL DEFAULT 0,
                 archived INTEGER NOT NULL DEFAULT 0,
                 context_usage_json TEXT,
+                created_by TEXT,
                 last_message_preview TEXT NOT NULL DEFAULT '',
                 last_message_at TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
@@ -263,6 +264,7 @@ impl Database {
         Self::ensure_column(&conn, "chats", "quoted_text", "TEXT")?;
         Self::ensure_column(&conn, "chats", "archived", "INTEGER NOT NULL DEFAULT 0")?;
         Self::ensure_column(&conn, "chats", "context_usage_json", "TEXT")?;
+        Self::ensure_column(&conn, "chats", "created_by", "TEXT")?;
         Self::ensure_column(
             &conn,
             "chat_messages",
@@ -331,7 +333,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, last_message_preview, last_message_at, created_at, updated_at
+                "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, last_message_preview, last_message_at, created_at, updated_at
                  FROM chats
                  ORDER BY pinned DESC, COALESCE(NULLIF(last_message_at, ''), updated_at) DESC",
             )
@@ -356,10 +358,11 @@ impl Database {
                     pinned: r.get::<_, i64>(10)? != 0,
                     archived: r.get::<_, i64>(11).unwrap_or(0) != 0,
                     context_usage,
-                    last_message_preview: r.get(13)?,
-                    last_message_at: r.get(14)?,
-                    created_at: r.get(15)?,
-                    updated_at: r.get(16)?,
+                    created_by: r.get(13)?,
+                    last_message_preview: r.get(14)?,
+                    last_message_at: r.get(15)?,
+                    created_at: r.get(16)?,
+                    updated_at: r.get(17)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -373,7 +376,7 @@ impl Database {
     pub fn get_chat(&self, id: &str) -> Result<Option<Chat>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.query_row(
-            "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, last_message_preview, last_message_at, created_at, updated_at
+            "SELECT id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, context_usage_json, created_by, last_message_preview, last_message_at, created_at, updated_at
              FROM chats WHERE id = ?1",
             params![id],
             |r| {
@@ -395,10 +398,11 @@ impl Database {
                     pinned: r.get::<_, i64>(10)? != 0,
                     archived: r.get::<_, i64>(11).unwrap_or(0) != 0,
                     context_usage,
-                    last_message_preview: r.get(13)?,
-                    last_message_at: r.get(14)?,
-                    created_at: r.get(15)?,
-                    updated_at: r.get(16)?,
+                    created_by: r.get(13)?,
+                    last_message_preview: r.get(14)?,
+                    last_message_at: r.get(15)?,
+                    created_at: r.get(16)?,
+                    updated_at: r.get(17)?,
                 })
             },
         )
@@ -466,12 +470,18 @@ impl Database {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let created_by = req
+            .created_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO chats (id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, pinned, archived, last_message_preview, last_message_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, '', '', ?11, ?11)",
-            params![id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, now],
+            "INSERT INTO chats (id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, created_by, pinned, archived, last_message_preview, last_message_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, '', '', ?12, ?12)",
+            params![id, title, model, agent_id, project_id, branch, worktree_path, handoff_from_chat_id, parent_chat_id, quoted_text, created_by, now],
         )
         .map_err(|e| e.to_string())?;
 
@@ -489,6 +499,7 @@ impl Database {
             pinned: false,
             archived: false,
             context_usage: None,
+            created_by,
             last_message_preview: String::new(),
             last_message_at: String::new(),
             created_at: now.clone(),
@@ -1656,5 +1667,39 @@ mod tests {
             listed_side.quoted_text.as_deref(),
             Some("validate this on a single personal VM in days.")
         );
+    }
+
+    #[test]
+    fn test_chat_created_by_persists_and_survives_update() {
+        let db = Database::open_in_memory().unwrap();
+        let chat = db
+            .create_chat(CreateChatReq {
+                title: Some("Bot Owned Chat".into()),
+                created_by: Some("team:pm".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(chat.created_by.as_deref(), Some("team:pm"));
+
+        let reloaded = db.get_chat(&chat.id).unwrap().unwrap();
+        assert_eq!(reloaded.created_by.as_deref(), Some("team:pm"));
+
+        let listed = db.list_chats().unwrap();
+        assert_eq!(
+            listed.iter().find(|c| c.id == chat.id).unwrap().created_by.as_deref(),
+            Some("team:pm")
+        );
+
+        let updated = db
+            .update_chat(
+                &chat.id,
+                UpdateChatReq {
+                    title: Some("Renamed Bot Chat".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.created_by.as_deref(), Some("team:pm"));
     }
 }

@@ -1,5 +1,25 @@
 use crate::models::AttachedContextItem;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+pub fn default_persona_runtime() -> String {
+    "llm".to_string()
+}
+
+pub fn default_card_kind() -> String {
+    "chat".to_string()
+}
+
+pub fn default_card_action_type() -> String {
+    "start_chat".to_string()
+}
+
+fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TeamPersonaRecord {
@@ -15,6 +35,16 @@ pub struct TeamPersonaRecord {
     pub sources: Vec<String>,
     pub last_run_at: Option<String>,
     pub is_builtin: bool,
+    #[serde(default = "default_persona_runtime")]
+    pub runtime: String, // "llm" | "acp" | "cursor"
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub workspace_dir: String, // derived, absolute; NOT stored in DB
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,8 +58,26 @@ pub struct TeamActionCardRecord {
     pub tags: Vec<String>,
     pub suggested_prompt: String,
     pub context_item: Option<AttachedContextItem>,
-    pub status: String, // "pending" | "started" | "dismissed"
+    pub status: String, // "pending" | "started" | "dismissed" | "approved"
     pub started_chat_id: Option<String>,
+    #[serde(default = "default_card_action_type")]
+    pub action_type: String, // "start_chat" | "open_chat" | "open_url" | "confirm"
+    #[serde(default)]
+    pub action_label: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub use_worktree: Option<bool>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default, rename = "chat_id")]
+    pub target_chat_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -55,6 +103,22 @@ pub struct TeamChatOutcomeRecord {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TeamTriggerRecord {
+    pub id: String, // "trg_<uuid>"
+    pub persona_id: String,
+    pub source: String,
+    pub event: String,
+    pub payload: Option<Value>,
+    pub dedupe_key: Option<String>,
+    pub status: String, // "queued" | "running" | "done" | "failed"
+    pub error: Option<String>,
+    pub message_id: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct TeamRunnerInfo {
     pub running_persona_ids: Vec<String>,
@@ -69,7 +133,7 @@ pub struct TeamStateResponse {
     pub runner: TeamRunnerInfo,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct CreatePersonaReq {
     pub name: String,
     pub role: String,
@@ -80,6 +144,12 @@ pub struct CreatePersonaReq {
     pub enabled: Option<bool>,
     pub schedule_minutes: Option<i64>,
     pub sources: Option<Vec<String>>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -93,6 +163,11 @@ pub struct UpdatePersonaReq {
     pub schedule_minutes: Option<i64>,
     pub sources: Option<Vec<String>>,
     pub status: Option<String>,
+    pub runtime: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub agent_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub model: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -123,6 +198,69 @@ pub struct UpsertChatOutcomeReq {
     pub card_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct TriggerPersonaReq {
+    pub event: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub payload: Option<Value>,
+    #[serde(default)]
+    pub dedupe_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriggerPersonaResponse {
+    pub trigger_id: String,
+    pub persona_id: String,
+    pub status: String, // "started" | "queued" | "deduped"
+    pub runtime: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct NewActionCardReq {
+    #[serde(default = "default_card_kind")]
+    pub kind: String, // "linear" | "pr" | "qa" | "chat"
+    pub ref_code: String,
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub suggested_prompt: String,
+    #[serde(default)]
+    pub context_item: Option<AttachedContextItem>,
+    #[serde(default = "default_card_action_type")]
+    pub action_type: String, // "start_chat" | "open_chat" | "open_url" | "confirm"
+    #[serde(default)]
+    pub action_label: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub use_worktree: Option<bool>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default, rename = "chat_id")]
+    pub target_chat_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PersonaPostReq {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub action_card: Option<NewActionCardReq>,
+    #[serde(default)]
+    pub reply_to_trigger_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewActionCard {
     pub id: Option<String>,
@@ -133,6 +271,39 @@ pub struct NewActionCard {
     pub tags: Vec<String>,
     pub suggested_prompt: String,
     pub context_item: Option<AttachedContextItem>,
+    pub action_type: String,
+    pub action_label: Option<String>,
+    pub project_id: Option<String>,
+    pub branch: Option<String>,
+    pub use_worktree: Option<bool>,
+    pub agent_id: Option<String>,
+    pub model: Option<String>,
+    pub url: Option<String>,
+    pub target_chat_id: Option<String>,
+}
+
+impl Default for NewActionCard {
+    fn default() -> Self {
+        Self {
+            id: None,
+            kind: default_card_kind(),
+            ref_code: String::new(),
+            title: String::new(),
+            summary: String::new(),
+            tags: Vec::new(),
+            suggested_prompt: String::new(),
+            context_item: None,
+            action_type: default_card_action_type(),
+            action_label: None,
+            project_id: None,
+            branch: None,
+            use_worktree: None,
+            agent_id: None,
+            model: None,
+            url: None,
+            target_chat_id: None,
+        }
+    }
 }
 
 /// Flat top-level JSON WebSocket events broadcast over `/api/ws`.
@@ -153,8 +324,23 @@ pub enum TeamWsEvent {
         running: bool,
         detail: Option<String>,
     },
+    #[serde(rename = "team_trigger_updated")]
+    TriggerUpdated { trigger: TeamTriggerRecord },
     #[serde(rename = "team_reset")]
     Reset,
+}
+
+/// Persona IDs must match `^[a-z0-9_-]{1,64}$`.
+pub fn is_valid_persona_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+pub fn is_valid_persona_runtime(s: &str) -> bool {
+    matches!(s, "llm" | "acp" | "cursor")
 }
 
 pub fn is_valid_persona_status(s: &str) -> bool {
@@ -162,7 +348,22 @@ pub fn is_valid_persona_status(s: &str) -> bool {
 }
 
 pub fn is_valid_card_status(s: &str) -> bool {
-    matches!(s, "pending" | "started" | "dismissed")
+    matches!(s, "pending" | "started" | "dismissed" | "approved")
+}
+
+pub fn is_valid_card_kind(s: &str) -> bool {
+    matches!(s, "linear" | "pr" | "qa" | "chat")
+}
+
+pub fn is_valid_card_action_type(s: &str) -> bool {
+    matches!(s, "start_chat" | "open_chat" | "open_url" | "confirm")
+}
+
+pub fn is_valid_trigger_source(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 pub fn is_valid_outcome_status(s: &str) -> bool {

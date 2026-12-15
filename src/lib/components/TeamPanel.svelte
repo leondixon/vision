@@ -14,20 +14,42 @@
     RefreshCw,
     AlertTriangle,
     Cloud,
-    Laptop
+    Laptop,
+    Square,
+    Pencil,
+    Zap,
+    FolderOpen,
+    GitBranch,
+    GitFork,
+    Bot,
+    Cpu,
+    Folder,
+    ExternalLink,
+    Check,
+    Copy
   } from 'lucide-svelte';
   import { tick } from 'svelte';
   import { store } from '../stores/app.svelte';
   import { teamStore } from '../stores/team.svelte';
-  import type { TeamActionCard, TeamPersona } from '../teamTypes';
+  import {
+    PERSONA_HEALTH_LABELS,
+    cardActionLabel,
+    personaHealth,
+    personaRuntimeDescription,
+    personaRuntimeLabel,
+    shortenHomePath,
+    urlHost
+  } from '../teamDisplay';
+  import type { TeamActionCard, TeamTrigger } from '../teamTypes';
+  import PermissionCard from './PermissionCard.svelte';
   import TeamPersonaModal from './TeamPersonaModal.svelte';
 
   interface Props {
-    onOpenBrainSettings: () => void;
-    onStartChat: (card: TeamActionCard) => Promise<void>;
+    /** `full` is the centered main-workspace layout; `compact` fits narrow panels. */
+    variant?: 'full' | 'compact';
   }
 
-  let { onOpenBrainSettings, onStartChat }: Props = $props();
+  let { variant = 'full' }: Props = $props();
 
   const KIND_LABELS: Record<TeamActionCard['kind'], string> = {
     linear: 'Linear',
@@ -36,20 +58,38 @@
     chat: 'Chat'
   };
 
+  const TRIGGER_STATUS_LABELS: Record<TeamTrigger['status'], string> = {
+    queued: 'queued',
+    running: 'running',
+    done: 'done',
+    failed: 'failed'
+  };
+
   let draft = $state('');
   let sending = $state(false);
-  let startingCardId = $state<string | null>(null);
-  let personaModalOpen = $state(false);
-  let feedEl = $state<HTMLDivElement | null>(null);
-  let filterListEl = $state<HTMLDivElement | null>(null);
+  let personaModal = $state<{ personaId: string | null; startNew: boolean } | null>(null);
+  let scrollEl = $state<HTMLDivElement | null>(null);
 
-  const filterOptions = $derived<{ id: string; label: string; persona: TeamPersona | null }[]>([
-    { id: 'all', label: 'All', persona: null },
-    ...teamStore.personas.map((p) => ({ id: p.id, label: p.name, persona: p }))
-  ]);
+  let triggerOpen = $state(false);
+  let triggerEvent = $state('');
+  let triggerSource = $state('manual');
+  let triggerPayload = $state('');
+  let triggerError = $state<string | null>(null);
+  let triggering = $state(false);
+  let stopping = $state(false);
+  let pathCopied = $state(false);
 
   const selectedPersona = $derived(
     teamStore.selectedPersona === 'all' ? undefined : teamStore.getPersona(teamStore.selectedPersona)
+  );
+  const selectedRunning = $derived(
+    selectedPersona ? teamStore.isPersonaRunning(selectedPersona.id) : false
+  );
+  const selectedHealth = $derived(
+    selectedPersona ? personaHealth(selectedPersona, selectedRunning) : null
+  );
+  const selectedAgentName = $derived(
+    selectedPersona ? personaRuntimeLabel(selectedPersona, store.agents) : ''
   );
 
   const isRemote = $derived(teamStore.brainConfig.mode === 'remote');
@@ -60,7 +100,7 @@
     if (status === 'error') return 'bad';
     return isRemote ? 'bad' : 'ok';
   });
-  const connectionLabel = $derived(isRemote ? 'Cloud VM' : 'Local');
+  const connectionLabel = $derived(isRemote ? 'Cloud Brain' : 'Local');
   const connectionStatusText = $derived(
     {
       connected: 'connected',
@@ -74,13 +114,35 @@
   const replyPersona = $derived(teamStore.getPersona(teamStore.replyPendingPersonaId));
   const activityText = $derived.by(() => {
     if (replyPersona) return `${replyPersona.name} is typing…`;
-    if (runningPersonas.length === 1) return `${runningPersonas[0].name} is running a check…`;
-    if (runningPersonas.length > 1) return `${runningPersonas.length} teammates are running checks…`;
-    if (teamStore.isAnyRunning) return 'Team is running checks…';
+    if (selectedPersona) {
+      return selectedRunning ? `${selectedPersona.name} is working…` : '';
+    }
+    if (runningPersonas.length === 1) return `${runningPersonas[0].name} is working…`;
+    if (runningPersonas.length > 1) return `${runningPersonas.length} teammates are working…`;
     if (teamStore.replyPendingPersonaId) return 'Team is typing…';
     return '';
   });
-  const activityPersona = $derived(replyPersona ?? runningPersonas[0]);
+  const activityPersona = $derived(replyPersona ?? selectedPersona ?? runningPersonas[0]);
+
+  const triggerActivity = $derived.by(() => {
+    const t = teamStore.latestTriggerActivity;
+    if (!t) return null;
+    if (selectedPersona && t.personaId !== selectedPersona.id) return null;
+    return t;
+  });
+  const triggerActivityPersona = $derived(teamStore.getPersona(triggerActivity?.personaId));
+
+  const teamPermissions = $derived(
+    store.pendingPermissions.filter((p) =>
+      selectedPersona
+        ? p.chat_id === `team:${selectedPersona.id}`
+        : p.chat_id.startsWith('team:')
+    )
+  );
+
+  const pendingTotal = $derived(
+    selectedPersona ? teamStore.pendingCountByPersona(selectedPersona.id) : teamStore.pendingCount
+  );
 
   const runCheckLabel = $derived(
     selectedPersona ? `Run check for ${selectedPersona.name}` : 'Run check for all enabled personas'
@@ -92,40 +154,41 @@
 
   $effect(() => {
     void teamStore.filteredMessages.length;
-    void activityText;
+    void teamPermissions.length;
     void scrollToBottom();
+  });
+
+  // Keyed on the id: the persona object is rebuilt whenever its running state changes.
+  const selectedPersonaId = $derived(selectedPersona?.id ?? null);
+
+  // Switching persona closes the trigger form and loads that persona's trigger history.
+  $effect(() => {
+    const id = selectedPersonaId;
+    triggerOpen = false;
+    triggerError = null;
+    pathCopied = false;
+    if (!id) return;
+    void teamStore.loadTriggers(id, 10).catch(() => {});
   });
 
   async function scrollToBottom() {
     await tick();
-    if (feedEl) feedEl.scrollTop = feedEl.scrollHeight;
-  }
-
-  function selectFilter(id: string) {
-    teamStore.setFilter(id);
-  }
-
-  function handleFilterKeydown(e: KeyboardEvent, idx: number) {
-    const count = filterOptions.length;
-    let nextIdx = idx;
-    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % count;
-    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + count) % count;
-    else if (e.key === 'Home') nextIdx = 0;
-    else if (e.key === 'End') nextIdx = count - 1;
-    else return;
-
-    e.preventDefault();
-    selectFilter(filterOptions[nextIdx].id);
-    const tabs = filterListEl?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-    tabs?.[nextIdx]?.focus();
+    if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
   }
 
   function reportError(err: unknown, fallback: string) {
-    store.showToast(err instanceof Error && err.message ? err.message : fallback, 4000);
+    store.showToast(err instanceof Error && err.message ? err.message : fallback, {
+      variant: 'error'
+    });
+  }
+
+  function openBrainSettings() {
+    store.settingsTab = 'brain';
+    store.settingsOpen = true;
   }
 
   async function handleRunCheck() {
-    if (teamStore.isAnyRunning) return;
+    if (selectedPersona ? selectedRunning : teamStore.isAnyRunning) return;
     try {
       if (selectedPersona) await teamStore.runPersona(selectedPersona.id);
       else await teamStore.runAllPersonas();
@@ -134,29 +197,99 @@
     }
   }
 
-  async function handleRetry() {
+  async function handleStop() {
+    const persona = selectedPersona;
+    if (!persona || stopping) return;
+    stopping = true;
     try {
-      await teamStore.refresh();
+      const stopped = await teamStore.stopPersona(persona.id);
+      store.showToast(stopped ? `Stopped ${persona.name}` : `${persona.name} was not running`);
     } catch (err) {
-      reportError(err, 'Still unable to reach the team brain');
-    }
-  }
-
-  async function handleStartChat(card: TeamActionCard) {
-    if (startingCardId) return;
-    startingCardId = card.id;
-    try {
-      await onStartChat(card);
-    } catch (err) {
-      reportError(err, `Failed to start chat for ${card.refCode}`);
+      reportError(err, `Failed to stop ${persona.name}`);
     } finally {
-      startingCardId = null;
+      stopping = false;
     }
   }
 
-  function handleOpenStartedChat(card: TeamActionCard) {
-    if (!card.startedChatId) return;
-    void store.selectChat(card.startedChatId);
+  async function handleRetry() {
+    await teamStore.refresh();
+  }
+
+  async function copyWorkspacePath(path: string) {
+    try {
+      if (window.clankers?.copyText) await window.clankers.copyText(path);
+      else await navigator.clipboard.writeText(path);
+      pathCopied = true;
+      store.showToast('Workspace path copied', { variant: 'success' });
+      setTimeout(() => (pathCopied = false), 1600);
+    } catch (err) {
+      reportError(err, 'Could not copy the workspace path');
+    }
+  }
+
+  function toggleTrigger() {
+    triggerOpen = !triggerOpen;
+    triggerError = null;
+    if (triggerOpen) {
+      requestAnimationFrame(() => document.getElementById('team-trigger-event')?.focus());
+    }
+  }
+
+  function closeTrigger() {
+    triggerOpen = false;
+    triggerError = null;
+    requestAnimationFrame(() => document.getElementById('team-trigger-toggle')?.focus());
+  }
+
+  async function fireTrigger(e: SubmitEvent) {
+    e.preventDefault();
+    const persona = selectedPersona;
+    if (!persona || triggering) return;
+    const event = triggerEvent.trim();
+    if (!event) {
+      triggerError = 'Describe the event to send.';
+      return;
+    }
+    let payload: unknown = undefined;
+    if (triggerPayload.trim()) {
+      try {
+        payload = JSON.parse(triggerPayload);
+      } catch {
+        triggerError = 'Payload must be valid JSON.';
+        return;
+      }
+    }
+    triggerError = null;
+    triggering = true;
+    try {
+      const res = await teamStore.triggerPersona(persona.id, {
+        event,
+        source: triggerSource.trim() || 'manual',
+        payload
+      });
+      const verb = { started: 'started', queued: 'queued', deduped: 'already queued' }[res.status];
+      store.showToast(`Trigger ${verb} for ${persona.name}`, { variant: 'success' });
+      triggerEvent = '';
+      triggerPayload = '';
+      closeTrigger();
+    } catch (err) {
+      triggerError = err instanceof Error && err.message ? err.message : 'Trigger failed';
+    } finally {
+      triggering = false;
+    }
+  }
+
+  // Busy state lives in the store: a card action unmounts this panel when it switches to chat.
+  async function runCardAction(card: TeamActionCard, mode: 'send' | 'edit' = 'send') {
+    if (teamStore.startingCardId) return;
+    teamStore.startingCardId = card.id;
+    try {
+      await store.startChatFromCard(card, mode);
+    } catch (err) {
+      reportError(err, `Failed to run ${card.refCode}`);
+    } finally {
+      teamStore.startingCardId = null;
+    }
   }
 
   async function handleDismiss(card: TeamActionCard) {
@@ -173,6 +306,15 @@
     } catch (err) {
       reportError(err, `Failed to restore ${card.refCode}`);
     }
+  }
+
+  function openStartedChat(card: TeamActionCard) {
+    const chatId = card.startedChatId ?? card.chatId;
+    if (!chatId || !store.chats.some((c) => c.id === chatId)) {
+      store.showToast(`The chat for ${card.refCode} isn't on this machine`, { variant: 'error' });
+      return;
+    }
+    void store.selectChat(chatId);
   }
 
   async function handleResetDemo() {
@@ -204,344 +346,659 @@
       void handleSend();
     }
   }
+
+  function projectLabel(card: TeamActionCard): { name: string; known: boolean } | null {
+    if (!card.projectId) return null;
+    const project = store.projects.find((p) => p.id === card.projectId);
+    return project ? { name: project.name, known: true } : { name: card.projectId, known: false };
+  }
+
+  function agentLabel(card: TeamActionCard): string | null {
+    if (!card.agentId) return null;
+    return store.agents.find((a) => a.id === card.agentId)?.name ?? card.agentId;
+  }
+
+  function hasMeta(card: TeamActionCard): boolean {
+    return Boolean(
+      card.projectId || card.branch || card.useWorktree || card.agentId || card.model || card.url
+    );
+  }
+
+  function triggerSummary(t: TeamTrigger): string {
+    const event = t.event.length > 90 ? `${t.event.slice(0, 89)}…` : t.event;
+    return `${t.source} · ${event}`;
+  }
 </script>
 
-<div class="team-panel">
-  <div class="team-toolbar">
-    <button
-      type="button"
-      class="conn-pill"
-      data-tone={connectionTone}
-      onclick={onOpenBrainSettings}
-      aria-label={`Team brain: ${connectionLabel}, ${connectionStatusText}. Open Cloud Brain settings`}
-      title={isRemote && teamStore.brainConfig.remoteUrl
-        ? `${teamStore.brainConfig.remoteUrl} · ${connectionStatusText}`
-        : `Personas run on this Mac · ${connectionStatusText}`}
-    >
-      <span class="conn-dot" class:pulse={teamStore.connectionStatus === 'connecting'} aria-hidden="true"
-      ></span>
-      {#if isRemote}
-        <Cloud size={12} aria-hidden="true" />
-      {:else}
-        <Laptop size={12} aria-hidden="true" />
-      {/if}
-      <span>{connectionLabel}</span>
-    </button>
-
-    <div class="toolbar-actions">
-      <button
-        type="button"
-        class="tool-btn run-btn"
-        onclick={() => void handleRunCheck()}
-        disabled={teamStore.isAnyRunning || teamStore.personas.length === 0}
-        aria-busy={teamStore.isAnyRunning}
-        aria-label={teamStore.isAnyRunning ? 'Checking…' : runCheckLabel}
-        title={runCheckLabel}
-      >
-        {#if teamStore.isAnyRunning}
-          <span class="spinner" aria-hidden="true"></span>
-          <span>Checking…</span>
-        {:else}
-          <Play size={11} aria-hidden="true" />
-          <span>Run Check</span>
-        {/if}
-      </button>
-
-      <button
-        type="button"
-        class="tool-btn icon-only"
-        onclick={() => (personaModalOpen = true)}
-        aria-haspopup="dialog"
-        aria-label="Manage team personas"
-        title="Manage personas"
-      >
-        <SlidersHorizontal size={13} aria-hidden="true" />
-      </button>
-
-      <button
-        type="button"
-        class="tool-btn icon-only"
-        onclick={() => void handleResetDemo()}
-        aria-label="Reset team feed"
-        title="Reset team feed"
-      >
-        <RotateCcw size={12} aria-hidden="true" />
-      </button>
-    </div>
-  </div>
-
-  {#if teamStore.connectionStatus === 'error'}
-    <div class="conn-banner" role="alert">
-      <AlertTriangle size={14} aria-hidden="true" />
-      <div class="conn-banner-text">
-        <strong>{isRemote ? 'Cloud VM unreachable' : 'Team brain offline'}</strong>
-        <span>{teamStore.connectionError || 'The team backend did not respond.'}</span>
-      </div>
-      <button
-        type="button"
-        class="banner-btn"
-        onclick={() => void handleRetry()}
-        disabled={teamStore.isLoading}
-        aria-busy={teamStore.isLoading}
-      >
-        <RefreshCw size={11} aria-hidden="true" class={teamStore.isLoading ? 'spin' : ''} />
-        <span>{teamStore.isLoading ? 'Retrying…' : 'Retry'}</span>
-      </button>
-    </div>
-  {/if}
-
-  <div
-    bind:this={filterListEl}
-    class="persona-filters"
-    role="tablist"
-    aria-label="Filter team feed by persona"
-  >
-    {#each filterOptions as opt, idx (opt.id)}
-      {@const selected = teamStore.selectedPersona === opt.id}
-      {@const pending = opt.persona ? teamStore.pendingCountByPersona(opt.persona.id) : teamStore.pendingCount}
-      {@const running = opt.persona ? teamStore.isPersonaRunning(opt.persona.id) : false}
-      <button
-        type="button"
-        role="tab"
-        aria-selected={selected}
-        aria-label={`${opt.label}${opt.persona ? `, ${opt.persona.role}` : ''}${running ? ', running a check' : ''}${pending > 0 ? `, ${pending} pending` : ''}`}
-        tabindex={selected ? 0 : -1}
-        class="persona-pill"
-        class:active={selected}
-        class:disabled-persona={opt.persona && !opt.persona.enabled}
-        onclick={() => selectFilter(opt.id)}
-        onkeydown={(e) => handleFilterKeydown(e, idx)}
-      >
-        {#if opt.persona}
-          <span
-            class="pill-dot"
-            class:idle={opt.persona.status === 'idle' || !opt.persona.enabled}
-            class:running
-            style:--dot-color={opt.persona.accent}
-            aria-hidden="true"
-          ></span>
-        {/if}
-        <span>{opt.label}</span>
-        {#if pending > 0}
-          <span class="pill-count" aria-hidden="true">{pending}</span>
-        {/if}
-      </button>
-    {/each}
-  </div>
-
-  <div
-    bind:this={feedEl}
-    class="team-feed"
-    role="log"
-    aria-label="Team chat messages"
-    aria-busy={teamStore.isLoading}
-  >
-    {#if teamStore.isLoading && teamStore.filteredMessages.length === 0}
-      <div class="feed-empty" aria-hidden="true">
-        <div class="skeleton-row"><span class="sk-avatar"></span><span class="sk-lines"></span></div>
-        <div class="skeleton-row"><span class="sk-avatar"></span><span class="sk-lines"></span></div>
-      </div>
-    {:else if teamStore.filteredMessages.length === 0}
-      <div class="feed-empty">
-        <p class="empty-title">
-          {selectedPersona ? `No messages from ${selectedPersona.name} yet` : 'Your team is quiet'}
-        </p>
-        <p class="empty-hint">Run a check to have your personas scan Linear and recent chats.</p>
-      </div>
-    {/if}
-
-    {#each teamStore.filteredMessages as msg (msg.id)}
-      {#if msg.authorKind === 'user'}
-        <div class="feed-row user-row">
-          <div class="user-bubble">
-            <div class="msg-meta user-meta">
-              <span class="msg-author">You</span>
-              <span class="msg-time">{msg.timestamp}</span>
-            </div>
-            <p class="msg-text">{msg.text}</p>
-          </div>
-        </div>
-      {:else}
-        {@const persona = teamStore.getPersona(msg.personaId)}
-        {@const authorName = persona?.name ?? 'Team'}
-        <article
-          class="feed-row persona-row"
-          aria-label={`Message from ${authorName}${persona ? `, ${persona.role}` : ''}`}
-        >
-          <div class="avatar-wrap" aria-hidden="true">
-            <span class="avatar" style:background={persona?.accent ?? 'var(--bg-surface-active)'}>
-              {persona?.initials ?? '··'}
+<div class="team-panel" class:full={variant === 'full'}>
+  <div class="team-scroll" bind:this={scrollEl}>
+    <div class="team-column">
+      {#if selectedPersona && selectedHealth}
+        {@const persona = selectedPersona}
+        <header class="persona-header" aria-labelledby="team-persona-heading">
+          <div class="ph-main">
+            <span class="ph-avatar" style:background={persona.accent} aria-hidden="true">
+              {persona.initials}
+              <span class="ph-status" data-health={selectedHealth}></span>
             </span>
-            {#if persona}
-              <span
-                class="status-dot"
-                class:idle={persona.status === 'idle'}
-                class:running={teamStore.isPersonaRunning(persona.id)}
-              ></span>
-            {/if}
-          </div>
-
-          <div class="msg-body">
-            <div class="msg-meta">
-              <span class="msg-author">{authorName}</span>
-              {#if persona}
+            <div class="ph-text">
+              <div class="ph-title-row">
+                <h1 id="team-persona-heading" class="ph-name">{persona.name}</h1>
                 <span class="role-badge">{persona.role}</span>
-              {/if}
-              <span class="msg-time">{msg.timestamp}</span>
-            </div>
-
-            <p class="msg-text">{msg.text}</p>
-
-            {#if msg.actionCard}
-              {@const card = msg.actionCard}
-              {#if card.status === 'dismissed'}
-                <div class="action-card dismissed" role="group" aria-label={`Dismissed suggestion ${card.refCode}`}>
-                  <span class="dismissed-label">
-                    <span class="card-ref muted">{card.refCode}</span>
-                    <span>Dismissed</span>
+                <span class="ph-health" data-health={selectedHealth}>
+                  {PERSONA_HEALTH_LABELS[selectedHealth]}
+                </span>
+              </div>
+              <div class="ph-chips">
+                <span
+                  class="meta-chip runtime"
+                  data-runtime={persona.runtime}
+                  title={personaRuntimeDescription(persona, store.agents)}
+                >
+                  {#if persona.runtime === 'llm'}
+                    <Cloud size={11} aria-hidden="true" />
+                  {:else}
+                    <Bot size={11} aria-hidden="true" />
+                  {/if}
+                  <span class="sr-only">Runtime:</span>
+                  {selectedAgentName}
+                </span>
+                {#if persona.model}
+                  <span class="meta-chip" title="Model">
+                    <Cpu size={11} aria-hidden="true" />
+                    <span class="sr-only">Model:</span>
+                    {persona.model}
                   </span>
+                {/if}
+                {#if persona.workspaceDir}
                   <button
                     type="button"
-                    class="undo-btn"
-                    onclick={() => void handleRestore(card)}
-                    aria-label={`Undo dismiss for ${card.refCode}`}
+                    class="meta-chip path-chip"
+                    onclick={() => void copyWorkspacePath(persona.workspaceDir)}
+                    title={`${persona.workspaceDir} — click to copy`}
+                    aria-label={`Copy workspace path ${persona.workspaceDir}`}
                   >
-                    Undo
-                  </button>
-                </div>
-              {:else}
-                <div
-                  class="action-card"
-                  class:started={card.status === 'started'}
-                  role="group"
-                  aria-label={`${KIND_LABELS[card.kind]} suggestion ${card.refCode}: ${card.title}`}
-                >
-                  <div class="card-top">
-                    <span class="kind-badge" data-kind={card.kind}>
-                      {#if card.kind === 'qa'}
-                        <ShieldCheck size={10} aria-hidden="true" />
-                      {:else if card.kind === 'pr'}
-                        <GitPullRequest size={10} aria-hidden="true" />
-                      {:else if card.kind === 'chat'}
-                        <MessageSquare size={10} aria-hidden="true" />
-                      {:else}
-                        <Ticket size={10} aria-hidden="true" />
-                      {/if}
-                      <span>{KIND_LABELS[card.kind]}</span>
-                    </span>
-                    <span class="card-ref">{card.refCode}</span>
-                  </div>
-
-                  <div class="card-title">{card.title}</div>
-                  {#if card.summary}
-                    <p class="card-summary">{card.summary}</p>
-                  {/if}
-
-                  {#if card.tags.length > 0}
-                    <ul class="card-tags" aria-label="Tags">
-                      {#each card.tags as tag, i (`${tag}-${i}`)}
-                        <li class="card-tag">{tag}</li>
-                      {/each}
-                    </ul>
-                  {/if}
-
-                  <div class="card-actions">
-                    {#if card.status === 'started'}
-                      <span class="started-pill">
-                        <CheckCircle2 size={12} aria-hidden="true" />
-                        <span>Chat started</span>
-                      </span>
-                      {#if card.startedChatId}
-                        <button
-                          type="button"
-                          class="card-btn secondary"
-                          onclick={() => handleOpenStartedChat(card)}
-                          aria-label={`Open chat for ${card.refCode}`}
-                        >
-                          <span>Open Chat</span>
-                          <ArrowUpRight size={12} aria-hidden="true" />
-                        </button>
-                      {/if}
+                    <FolderOpen size={11} aria-hidden="true" />
+                    <span class="path-text">{shortenHomePath(persona.workspaceDir)}</span>
+                    {#if pathCopied}
+                      <Check size={11} aria-hidden="true" />
                     {:else}
-                      <button
-                        type="button"
-                        class="card-btn primary"
-                        disabled={startingCardId !== null}
-                        aria-busy={startingCardId === card.id}
-                        onclick={() => void handleStartChat(card)}
-                        aria-label={`Start chat for ${card.refCode}: ${card.title}`}
-                      >
-                        <Play size={11} aria-hidden="true" />
-                        <span>{startingCardId === card.id ? 'Starting…' : 'Start Chat'}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        class="card-btn ghost"
-                        disabled={startingCardId === card.id}
-                        onclick={() => void handleDismiss(card)}
-                        aria-label={`Dismiss ${card.refCode}`}
-                      >
-                        <X size={12} aria-hidden="true" />
-                        <span>Dismiss</span>
-                      </button>
+                      <Copy size={11} aria-hidden="true" class="path-copy-icon" />
                     {/if}
-                  </div>
-                </div>
-              {/if}
-            {/if}
+                  </button>
+                {/if}
+              </div>
+            </div>
           </div>
-        </article>
+
+          <div class="ph-actions">
+            <button
+              type="button"
+              id="team-trigger-toggle"
+              class="tool-btn"
+              aria-expanded={triggerOpen}
+              aria-controls="team-trigger-form"
+              disabled={!persona.enabled}
+              title={persona.enabled ? `Send a test event to ${persona.name}` : `${persona.name} is disabled`}
+              onclick={toggleTrigger}
+            >
+              <Zap size={12} aria-hidden="true" />
+              <span>Trigger</span>
+            </button>
+            {#if selectedRunning}
+              <button
+                type="button"
+                class="tool-btn danger"
+                onclick={() => void handleStop()}
+                disabled={stopping}
+                aria-busy={stopping}
+                aria-label={`Stop ${persona.name}'s current turn`}
+              >
+                <Square size={10} aria-hidden="true" />
+                <span>{stopping ? 'Stopping…' : 'Stop'}</span>
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="tool-btn run-btn"
+                onclick={() => void handleRunCheck()}
+                disabled={!persona.enabled}
+                aria-label={runCheckLabel}
+                title={runCheckLabel}
+              >
+                <Play size={11} aria-hidden="true" />
+                <span>Run</span>
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="tool-btn"
+              aria-haspopup="dialog"
+              onclick={() => (personaModal = { personaId: persona.id, startNew: false })}
+              aria-label={`Edit ${persona.name}`}
+            >
+              <Pencil size={12} aria-hidden="true" />
+              <span>Edit</span>
+            </button>
+          </div>
+        </header>
+
+        {#if triggerOpen}
+          <!-- Escape is delegated from the form's own controls. -->
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+          <form
+            id="team-trigger-form"
+            class="trigger-form"
+            aria-label={`Trigger ${persona.name}`}
+            onsubmit={(e) => void fireTrigger(e)}
+            onkeydown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                closeTrigger();
+              }
+            }}
+          >
+            {#if triggerError}
+              <p class="form-err" role="alert">{triggerError}</p>
+            {/if}
+            <div class="trigger-field">
+              <label for="team-trigger-event">Event</label>
+              <textarea
+                id="team-trigger-event"
+                rows="2"
+                bind:value={triggerEvent}
+                placeholder="e.g. New PR #42 opened by Sam: “Fix flaky login test”"
+                maxlength="4000"
+              ></textarea>
+            </div>
+            <div class="trigger-row">
+              <div class="trigger-field narrow">
+                <label for="team-trigger-source">Source</label>
+                <input id="team-trigger-source" type="text" bind:value={triggerSource} maxlength="64" />
+              </div>
+              <div class="trigger-field">
+                <label for="team-trigger-payload">Payload <span class="optional">JSON, optional</span></label>
+                <input
+                  id="team-trigger-payload"
+                  type="text"
+                  bind:value={triggerPayload}
+                  placeholder={'{"pr": 42}'}
+                  spellcheck="false"
+                />
+              </div>
+            </div>
+            <div class="trigger-actions">
+              <button type="button" class="card-btn ghost" onclick={closeTrigger}>Cancel</button>
+              <button
+                type="submit"
+                class="card-btn primary"
+                disabled={triggering || !triggerEvent.trim()}
+                aria-busy={triggering}
+              >
+                <Zap size={11} aria-hidden="true" />
+                <span>{triggering ? 'Sending…' : 'Fire trigger'}</span>
+              </button>
+            </div>
+          </form>
+        {/if}
+
+        {#if persona.lastError}
+          <div class="error-banner" role="alert">
+            <AlertTriangle size={14} aria-hidden="true" />
+            <div class="banner-text">
+              <strong>Last run failed</strong>
+              <span>{persona.lastError}</span>
+            </div>
+          </div>
+        {/if}
+      {:else}
+        <header class="persona-header" aria-labelledby="team-all-heading">
+          <div class="ph-main">
+            <span class="ph-avatar team-avatar" aria-hidden="true">
+              <MessageSquare size={16} />
+            </span>
+            <div class="ph-text">
+              <div class="ph-title-row">
+                <h1 id="team-all-heading" class="ph-name">All Team</h1>
+              </div>
+              <p class="ph-sub">
+                {teamStore.personas.length}
+                {teamStore.personas.length === 1 ? 'persona' : 'personas'}
+                {#if pendingTotal > 0}· {pendingTotal} pending{/if}
+              </p>
+            </div>
+          </div>
+          <div class="ph-actions">
+            <button
+              type="button"
+              class="conn-pill"
+              data-tone={connectionTone}
+              onclick={openBrainSettings}
+              aria-label={`Team brain: ${connectionLabel}, ${connectionStatusText}. Open Cloud Brain settings`}
+              title={isRemote && teamStore.brainConfig.remoteUrl
+                ? `${teamStore.brainConfig.remoteUrl} · ${connectionStatusText}`
+                : `Personas run on this Mac · ${connectionStatusText}`}
+            >
+              <span class="conn-dot" class:pulse={teamStore.connectionStatus === 'connecting'} aria-hidden="true"
+              ></span>
+              {#if isRemote}
+                <Cloud size={12} aria-hidden="true" />
+              {:else}
+                <Laptop size={12} aria-hidden="true" />
+              {/if}
+              <span>{connectionLabel}</span>
+            </button>
+            <button
+              type="button"
+              class="tool-btn run-btn"
+              onclick={() => void handleRunCheck()}
+              disabled={teamStore.isAnyRunning || teamStore.personas.length === 0}
+              aria-busy={teamStore.isAnyRunning}
+              aria-label={teamStore.isAnyRunning ? 'Checking…' : runCheckLabel}
+              title={runCheckLabel}
+            >
+              {#if teamStore.isAnyRunning}
+                <span class="spinner" aria-hidden="true"></span>
+                <span>Checking…</span>
+              {:else}
+                <Play size={11} aria-hidden="true" />
+                <span>Run Check</span>
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="tool-btn icon-only"
+              onclick={() => (personaModal = { personaId: null, startNew: false })}
+              aria-haspopup="dialog"
+              aria-label="Manage team personas"
+              title="Manage personas"
+            >
+              <SlidersHorizontal size={13} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              class="tool-btn icon-only"
+              onclick={() => void handleResetDemo()}
+              aria-label="Reset team feed"
+              title="Reset team feed"
+            >
+              <RotateCcw size={12} aria-hidden="true" />
+            </button>
+          </div>
+        </header>
       {/if}
-    {/each}
+
+      {#if teamStore.connectionStatus === 'error'}
+        <div class="error-banner" role="alert">
+          <AlertTriangle size={14} aria-hidden="true" />
+          <div class="banner-text">
+            <strong>{isRemote ? 'Cloud Brain unreachable' : 'Team brain offline'}</strong>
+            <span>{teamStore.connectionError || 'The team backend did not respond.'}</span>
+          </div>
+          <button
+            type="button"
+            class="banner-btn"
+            onclick={() => void handleRetry()}
+            disabled={teamStore.isLoading}
+            aria-busy={teamStore.isLoading}
+          >
+            <RefreshCw size={11} aria-hidden="true" class={teamStore.isLoading ? 'spin' : ''} />
+            <span>{teamStore.isLoading ? 'Retrying…' : 'Retry'}</span>
+          </button>
+        </div>
+      {/if}
+
+      <div
+        class="team-feed"
+        role="log"
+        aria-label={selectedPersona ? `Messages from ${selectedPersona.name}` : 'Team messages'}
+        aria-busy={teamStore.isLoading}
+      >
+        {#if teamStore.isLoading && teamStore.filteredMessages.length === 0}
+          <div class="feed-empty" aria-hidden="true">
+            <div class="skeleton-row"><span class="sk-avatar"></span><span class="sk-lines"></span></div>
+            <div class="skeleton-row"><span class="sk-avatar"></span><span class="sk-lines"></span></div>
+          </div>
+        {:else if teamStore.filteredMessages.length === 0}
+          <div class="feed-empty">
+            <p class="empty-title">
+              {selectedPersona ? `No messages from ${selectedPersona.name} yet` : 'Your team is quiet'}
+            </p>
+            <p class="empty-hint">
+              {selectedPersona && selectedPersona.runtime !== 'llm'
+                ? 'Fire a trigger or run a check to wake this persona up.'
+                : 'Run a check to have your personas scan Linear and recent chats.'}
+            </p>
+          </div>
+        {/if}
+
+        {#each teamStore.filteredMessages as msg (msg.id)}
+          {#if msg.authorKind === 'user'}
+            <div class="feed-row user-row">
+              <div class="user-bubble">
+                <div class="msg-meta user-meta">
+                  <span class="msg-author">You</span>
+                  <span class="msg-time">{msg.timestamp}</span>
+                </div>
+                <p class="msg-text">{msg.text}</p>
+              </div>
+            </div>
+          {:else}
+            {@const persona = teamStore.getPersona(msg.personaId)}
+            {@const authorName = persona?.name ?? 'Team'}
+            <article
+              class="feed-row persona-row"
+              aria-label={`Message from ${authorName}${persona ? `, ${persona.role}` : ''}`}
+            >
+              <div class="avatar-wrap" aria-hidden="true">
+                <span class="avatar" style:background={persona?.accent ?? 'var(--bg-surface-active)'}>
+                  {persona?.initials ?? '··'}
+                </span>
+                {#if persona}
+                  <span
+                    class="status-dot"
+                    data-health={personaHealth(persona, teamStore.isPersonaRunning(persona.id))}
+                  ></span>
+                {/if}
+              </div>
+
+              <div class="msg-body">
+                <div class="msg-meta">
+                  {#if persona && !selectedPersona}
+                    <button
+                      type="button"
+                      class="msg-author author-link"
+                      onclick={() => store.openTeam(persona.id)}
+                      aria-label={`Show only ${persona.name}'s messages`}
+                    >
+                      {authorName}
+                    </button>
+                  {:else}
+                    <span class="msg-author">{authorName}</span>
+                  {/if}
+                  {#if persona}
+                    <span class="role-badge">{persona.role}</span>
+                  {/if}
+                  <span class="msg-time">{msg.timestamp}</span>
+                </div>
+
+                {#if msg.text}
+                  <p class="msg-text">{msg.text}</p>
+                {/if}
+
+                {#if msg.actionCard}
+                  {@render actionCard(msg.actionCard)}
+                {/if}
+              </div>
+            </article>
+          {/if}
+        {/each}
+
+        {#if teamPermissions.length > 0}
+          <section class="perm-section" aria-label="Team approvals waiting for you">
+            <h2 class="perm-heading">
+              <ShieldCheck size={12} aria-hidden="true" />
+              Waiting for your approval
+            </h2>
+            {#each teamPermissions as permission (permission.id)}
+              {@const owner = teamStore.getPersona(permission.chat_id.slice('team:'.length))}
+              {#if owner && !selectedPersona}
+                <p class="perm-owner">{owner.name} is asking:</p>
+              {/if}
+              <PermissionCard {permission} />
+            {/each}
+          </section>
+        {/if}
+      </div>
+    </div>
   </div>
 
-  <div class="activity-row" class:active={Boolean(activityText)} aria-live="polite" role="status">
-    {#if activityText}
-      <span class="activity-avatar" style:background={activityPersona?.accent ?? 'var(--accent-color)'} aria-hidden="true">
-        {activityPersona?.initials ?? '··'}
-      </span>
-      <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-      <span class="activity-text">{activityText}</span>
-    {/if}
-  </div>
+  <div class="team-bottom">
+    <div class="team-column">
+      <div class="activity-row" class:active={Boolean(activityText || triggerActivity)} aria-live="polite" role="status">
+        {#if activityText}
+          <span class="activity-avatar" style:background={activityPersona?.accent ?? 'var(--accent-color)'} aria-hidden="true">
+            {activityPersona?.initials ?? '··'}
+          </span>
+          <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+          <span class="activity-text">{activityText}</span>
+        {:else if triggerActivity}
+          <span class="trigger-activity" data-status={triggerActivity.status}>
+            <Zap size={11} aria-hidden="true" />
+            <span>
+              {#if triggerActivityPersona && !selectedPersona}{triggerActivityPersona.name} · {/if}{triggerSummary(triggerActivity)}
+            </span>
+            <span class="trigger-status">{TRIGGER_STATUS_LABELS[triggerActivity.status]}</span>
+          </span>
+        {/if}
+      </div>
 
-  <form
-    class="team-composer"
-    onsubmit={(e) => {
-      e.preventDefault();
-      void handleSend();
-    }}
-  >
-    <label for="team-composer-input" class="sr-only">
-      {selectedPersona ? `Message ${selectedPersona.name}` : 'Message your AI team'}
-    </label>
-    <textarea
-      id="team-composer-input"
-      rows="1"
-      placeholder={composerPlaceholder}
-      aria-describedby="team-composer-hint"
-      bind:value={draft}
-      onkeydown={handleComposerKeydown}
-    ></textarea>
-    <span id="team-composer-hint" class="sr-only">Press Enter to send, Shift+Enter for a new line.</span>
-    <button
-      type="submit"
-      class="send-btn"
-      disabled={draft.trim().length === 0 || sending}
-      aria-busy={sending}
-      aria-label={selectedPersona ? `Send message to ${selectedPersona.name}` : 'Send message to team'}
-      title="Send (Enter)"
-    >
-      <Send size={13} aria-hidden="true" />
-    </button>
-  </form>
+      <form
+        class="team-composer"
+        onsubmit={(e) => {
+          e.preventDefault();
+          void handleSend();
+        }}
+      >
+        <label for="team-composer-input" class="sr-only">
+          {selectedPersona ? `Message ${selectedPersona.name}` : 'Message your AI team'}
+        </label>
+        <textarea
+          id="team-composer-input"
+          rows="1"
+          placeholder={composerPlaceholder}
+          aria-describedby="team-composer-hint"
+          bind:value={draft}
+          onkeydown={handleComposerKeydown}
+        ></textarea>
+        <span id="team-composer-hint" class="sr-only">Press Enter to send, Shift+Enter for a new line.</span>
+        <button
+          type="submit"
+          class="send-btn"
+          disabled={draft.trim().length === 0 || sending}
+          aria-busy={sending}
+          aria-label={selectedPersona ? `Send message to ${selectedPersona.name}` : 'Send message to team'}
+          title="Send (Enter)"
+        >
+          <Send size={13} aria-hidden="true" />
+        </button>
+      </form>
+    </div>
+  </div>
 </div>
 
-{#if personaModalOpen}
+{#snippet actionCard(card: TeamActionCard)}
+  {@const project = projectLabel(card)}
+  {@const agent = agentLabel(card)}
+  {@const host = card.actionType === 'open_url' ? urlHost(card.url) : null}
+  {@const busy = teamStore.startingCardId === card.id}
+  {#if card.status === 'dismissed'}
+    <div class="action-card dismissed" role="group" aria-label={`Dismissed suggestion ${card.refCode}`}>
+      <span class="dismissed-label">
+        <span class="card-ref muted">{card.refCode}</span>
+        <span class="dismissed-title">{card.title}</span>
+        <span>· Dismissed</span>
+      </span>
+      <button
+        type="button"
+        class="undo-btn"
+        onclick={() => void handleRestore(card)}
+        aria-label={`Undo dismiss for ${card.refCode}`}
+      >
+        Undo
+      </button>
+    </div>
+  {:else}
+    <div
+      class="action-card"
+      class:started={card.status === 'started'}
+      class:approved={card.status === 'approved'}
+      role="group"
+      aria-label={`${KIND_LABELS[card.kind]} suggestion ${card.refCode}: ${card.title}`}
+    >
+      <div class="card-top">
+        <span class="kind-badge" data-kind={card.kind}>
+          {#if card.kind === 'qa'}
+            <ShieldCheck size={10} aria-hidden="true" />
+          {:else if card.kind === 'pr'}
+            <GitPullRequest size={10} aria-hidden="true" />
+          {:else if card.kind === 'chat'}
+            <MessageSquare size={10} aria-hidden="true" />
+          {:else}
+            <Ticket size={10} aria-hidden="true" />
+          {/if}
+          <span>{KIND_LABELS[card.kind]}</span>
+        </span>
+        <span class="card-ref">{card.refCode}</span>
+      </div>
+
+      <div class="card-title">{card.title}</div>
+      {#if card.summary}
+        <p class="card-summary">{card.summary}</p>
+      {/if}
+
+      {#if card.tags.length > 0}
+        <ul class="card-tags" aria-label="Tags">
+          {#each card.tags as tag, i (`${tag}-${i}`)}
+            <li class="card-tag">{tag}</li>
+          {/each}
+        </ul>
+      {/if}
+
+      {#if hasMeta(card)}
+        <ul class="card-meta" aria-label="Chat setup">
+          {#if project}
+            <li
+              class="meta-chip"
+              class:unknown={!project.known}
+              title={project.known ? 'Repo' : 'This repo is not on this machine; your default will be used'}
+            >
+              <Folder size={11} aria-hidden="true" />
+              <span class="sr-only">Repo:</span>
+              {project.name}
+            </li>
+          {/if}
+          {#if card.branch}
+            <li class="meta-chip mono" title="Branch">
+              <GitBranch size={11} aria-hidden="true" />
+              <span class="sr-only">Branch:</span>
+              {card.branch}
+            </li>
+          {/if}
+          {#if card.useWorktree}
+            <li class="meta-chip" title="Runs in a new git worktree">
+              <GitFork size={11} aria-hidden="true" />
+              Worktree
+            </li>
+          {/if}
+          {#if agent}
+            <li class="meta-chip" title="Agent">
+              <Bot size={11} aria-hidden="true" />
+              <span class="sr-only">Agent:</span>
+              {agent}
+            </li>
+          {/if}
+          {#if card.model}
+            <li class="meta-chip mono" title="Model">
+              <Cpu size={11} aria-hidden="true" />
+              <span class="sr-only">Model:</span>
+              {card.model}
+            </li>
+          {/if}
+          {#if host}
+            <li class="meta-chip" title={card.url ?? ''}>
+              <ExternalLink size={11} aria-hidden="true" />
+              {host}
+            </li>
+          {/if}
+        </ul>
+      {/if}
+
+      {#if card.actionType === 'start_chat' && card.status === 'pending' && card.suggestedPrompt.trim()}
+        <details class="card-prompt">
+          <summary>Prompt</summary>
+          <p>{card.suggestedPrompt}</p>
+        </details>
+      {/if}
+
+      <div class="card-actions">
+        {#if card.status === 'approved'}
+          <span class="started-pill">
+            <CheckCircle2 size={12} aria-hidden="true" />
+            <span>Approved</span>
+          </span>
+        {:else if card.status === 'started'}
+          <span class="started-pill">
+            <CheckCircle2 size={12} aria-hidden="true" />
+            <span>{card.actionType === 'open_url' ? 'Opened' : 'Chat started'}</span>
+          </span>
+          {#if card.startedChatId ?? card.chatId}
+            <button
+              type="button"
+              class="card-btn secondary"
+              onclick={() => openStartedChat(card)}
+              aria-label={`Open chat for ${card.refCode}`}
+            >
+              <span>Open Chat</span>
+              <ArrowUpRight size={12} aria-hidden="true" />
+            </button>
+          {/if}
+        {:else}
+          <button
+            type="button"
+            class="card-btn primary"
+            disabled={teamStore.startingCardId !== null}
+            aria-busy={busy}
+            onclick={() => void runCardAction(card, 'send')}
+            aria-label={`${cardActionLabel(card)}: ${card.refCode} ${card.title}`}
+          >
+            {#if card.actionType === 'open_url'}
+              <ExternalLink size={11} aria-hidden="true" />
+            {:else if card.actionType === 'confirm'}
+              <Check size={12} aria-hidden="true" />
+            {:else if card.actionType === 'open_chat'}
+              <ArrowUpRight size={12} aria-hidden="true" />
+            {:else}
+              <Play size={11} aria-hidden="true" />
+            {/if}
+            <span>{busy ? 'Working…' : cardActionLabel(card)}</span>
+          </button>
+
+          {#if card.actionType === 'start_chat'}
+            <button
+              type="button"
+              class="card-btn secondary"
+              disabled={teamStore.startingCardId !== null}
+              onclick={() => void runCardAction(card, 'edit')}
+              aria-label={`Edit prompt before starting ${card.refCode}`}
+            >
+              <Pencil size={11} aria-hidden="true" />
+              <span>Edit prompt</span>
+            </button>
+          {/if}
+
+          <button
+            type="button"
+            class="card-btn ghost"
+            disabled={busy}
+            onclick={() => void handleDismiss(card)}
+            aria-label={`Dismiss ${card.refCode}`}
+          >
+            <X size={12} aria-hidden="true" />
+            <span>Dismiss</span>
+          </button>
+        {/if}
+      </div>
+    </div>
+  {/if}
+{/snippet}
+
+{#if personaModal}
   <TeamPersonaModal
-    initialPersonaId={selectedPersona?.id ?? null}
-    onClose={() => (personaModalOpen = false)}
+    initialPersonaId={personaModal.personaId ?? selectedPersona?.id ?? null}
+    startNew={personaModal.startNew}
+    onClose={() => (personaModal = null)}
   />
 {/if}
 
@@ -551,15 +1008,577 @@
     flex-direction: column;
     height: 100%;
     min-height: 0;
+    min-width: 0;
+    flex: 1;
+    background: var(--bg-chat);
   }
 
-  .team-toolbar {
+  .team-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .team-column {
+    width: 100%;
+    margin: 0 auto;
+    padding: 0 12px;
+    box-sizing: border-box;
+  }
+
+  .team-panel.full .team-column {
+    max-width: 820px;
+    padding: 0 28px;
+  }
+
+  .team-scroll .team-column {
+    padding-top: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .team-panel.full .team-scroll .team-column {
+    padding-top: 28px;
+  }
+
+  /* --- Persona header ------------------------------------------------------ */
+
+  .persona-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+  }
+
+  .ph-main {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 8px 10px 6px;
+    gap: 12px;
+    min-width: 0;
+    flex: 1 1 320px;
+  }
+
+  .ph-avatar {
+    position: relative;
+    width: 40px;
+    height: 40px;
+    border-radius: 11px;
     flex-shrink: 0;
+    color: #ffffff;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  }
+
+  .ph-avatar.team-avatar {
+    background: var(--accent-soft);
+    color: var(--accent-color);
+    border: 1px solid var(--accent-border);
+    box-shadow: none;
+  }
+
+  .ph-status,
+  .status-dot {
+    --health: var(--success);
+    position: absolute;
+    right: -2px;
+    bottom: -2px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--health);
+    border: 2px solid var(--bg-chat);
+  }
+
+  .status-dot {
+    width: 8px;
+    height: 8px;
+  }
+
+  [data-health='idle'] {
+    --health: var(--warning);
+  }
+
+  [data-health='off'] {
+    --health: var(--text-muted);
+  }
+
+  [data-health='error'] {
+    --health: var(--danger);
+  }
+
+  [data-health='running'] {
+    --health: var(--accent-color);
+  }
+
+  .ph-status[data-health='running'],
+  .status-dot[data-health='running'] {
+    animation: dot-pulse 1.2s ease-in-out infinite;
+  }
+
+  .ph-text {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .ph-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .ph-name {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    color: var(--text-strong);
+  }
+
+  .ph-sub {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .ph-health {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .ph-health::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--health);
+  }
+
+  .ph-health[data-health='error'] {
+    color: var(--danger);
+  }
+
+  .ph-chips {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .ph-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .meta-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    height: 21px;
+    padding: 0 7px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-sizing: border-box;
+  }
+
+  .meta-chip.mono {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+
+  .meta-chip.runtime[data-runtime='acp'] {
+    color: var(--accent-color);
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .meta-chip.runtime[data-runtime='cursor'] {
+    color: var(--warning);
+    border-color: var(--warning-border);
+    background: var(--warning-soft);
+  }
+
+  .meta-chip.unknown {
+    border-style: dashed;
+    color: var(--text-muted);
+  }
+
+  .path-chip {
+    cursor: pointer;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    max-width: 340px;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .path-chip:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .path-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .path-chip :global(.path-copy-icon) {
+    flex-shrink: 0;
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+
+  .path-chip:hover :global(.path-copy-icon),
+  .path-chip:focus-visible :global(.path-copy-icon) {
+    opacity: 1;
+  }
+
+  /* --- Trigger form -------------------------------------------------------- */
+
+  .trigger-form {
+    padding: 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-surface);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.12);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .trigger-row {
+    display: grid;
+    grid-template-columns: 140px 1fr;
+    gap: 10px;
+  }
+
+  .trigger-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .trigger-field label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .optional {
+    font-weight: 400;
+    color: var(--text-muted);
+  }
+
+  .trigger-field input,
+  .trigger-field textarea {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 6px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-chat);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    line-height: 1.4;
+    resize: vertical;
+  }
+
+  .trigger-field input#team-trigger-payload {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+  }
+
+  .trigger-field input:focus,
+  .trigger-field textarea:focus {
+    outline: none;
+    border-color: var(--accent-border);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+
+  .trigger-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .form-err {
+    margin: 0;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--danger-soft);
+    color: var(--danger);
+    font-size: 12px;
+  }
+
+  /* --- Banners ------------------------------------------------------------- */
+
+  .error-banner {
+    padding: 9px 11px;
+    border-radius: 9px;
+    border: 1px solid var(--danger-border);
+    background: var(--danger-soft);
+    color: var(--danger);
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
+  .banner-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+
+  .banner-text strong {
+    font-weight: 600;
+  }
+
+  .banner-text span {
+    color: var(--text-secondary);
+    word-break: break-word;
+    white-space: pre-wrap;
+  }
+
+  /* --- Feed ---------------------------------------------------------------- */
+
+  .team-feed {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    padding: 4px 0 16px;
+  }
+
+  .team-panel.full .team-feed {
+    gap: 20px;
+  }
+
+  .team-panel.full .avatar {
+    width: 30px;
+    height: 30px;
+    font-size: 11.5px;
+  }
+
+  .team-panel.full .msg-text {
+    font-size: 13.5px;
+    line-height: 1.55;
+  }
+
+  .team-panel.full .msg-author {
+    font-size: 13px;
+  }
+
+  .author-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    cursor: pointer;
+    border-radius: 3px;
+  }
+
+  .author-link:hover {
+    text-decoration: underline;
+  }
+
+  .card-meta {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .card-prompt {
+    border-radius: 7px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .card-prompt summary {
+    padding: 4px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    cursor: pointer;
+    border-radius: 7px;
+  }
+
+  .card-prompt p {
+    margin: 0;
+    padding: 2px 9px 8px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+
+  .action-card.approved {
+    border-color: var(--success-border);
+  }
+
+  .dismissed-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 360px;
+  }
+
+  .perm-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 4px;
+  }
+
+  .perm-heading {
+    margin: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--warning);
+  }
+
+  .perm-owner {
+    margin: 0 0 -4px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  /* --- Bottom: activity + composer ---------------------------------------- */
+
+  .team-bottom {
+    flex-shrink: 0;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-chat);
+    padding-bottom: 12px;
+  }
+
+  .activity-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 0;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .activity-row.active {
+    padding: 8px 0 0;
+  }
+
+  .trigger-activity {
+    --tone: var(--accent-color);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--text-secondary);
+  }
+
+  .trigger-activity :global(svg) {
+    color: var(--tone);
+    flex-shrink: 0;
+  }
+
+  .trigger-activity > span:first-of-type {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .trigger-activity[data-status='done'] {
+    --tone: var(--success);
+  }
+
+  .trigger-activity[data-status='failed'] {
+    --tone: var(--danger);
+  }
+
+  .trigger-status {
+    flex-shrink: 0;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 0 6px;
+    border-radius: 999px;
+    color: var(--tone);
+    background: color-mix(in srgb, var(--tone) 14%, transparent);
+  }
+
+  .team-composer {
+    display: flex;
+    align-items: flex-end;
+    gap: 6px;
+    padding-top: 10px;
+  }
+
+  .team-panel.full .tool-btn {
+    height: 28px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+
+  .team-panel.full .tool-btn.icon-only {
+    width: 28px;
+    padding: 0;
+  }
+
+  .team-panel.full .conn-pill {
+    height: 28px;
+  }
+
+  .tool-btn.danger {
+    color: var(--danger);
+    border-color: var(--danger-border);
+  }
+
+  .tool-btn.danger:hover:not(:disabled) {
+    background: var(--danger-soft);
+    color: var(--danger);
+  }
+
+  .tool-btn:disabled {
+    opacity: 0.55;
   }
 
   .conn-pill {
@@ -603,12 +1622,6 @@
 
   .conn-dot.pulse {
     animation: dot-pulse 1.2s ease-in-out infinite;
-  }
-
-  .toolbar-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
   }
 
   .tool-btn {
@@ -672,38 +1685,6 @@
     animation: spin 0.8s linear infinite;
   }
 
-  .conn-banner {
-    margin: 0 10px 6px;
-    padding: 8px 10px;
-    border-radius: 8px;
-    border: 1px solid rgba(229, 72, 77, 0.3);
-    background: rgba(229, 72, 77, 0.1);
-    color: var(--danger);
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-
-  .conn-banner-text {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    font-size: 11.5px;
-    line-height: 1.35;
-  }
-
-  .conn-banner-text strong {
-    font-weight: 600;
-  }
-
-  .conn-banner-text span {
-    color: var(--text-secondary);
-    word-break: break-word;
-  }
-
   .banner-btn {
     height: 24px;
     padding: 0 8px;
@@ -724,104 +1705,17 @@
     background: rgba(229, 72, 77, 0.15);
   }
 
-  .persona-filters {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 10px 8px;
-    border-bottom: 1px solid var(--border-subtle);
-    overflow-x: auto;
-    scrollbar-width: none;
-    flex-shrink: 0;
-  }
-
-  .persona-filters::-webkit-scrollbar {
-    display: none;
-  }
-
-  .persona-pill {
-    height: 24px;
-    padding: 0 8px;
-    border-radius: 999px;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
-  }
-
-  .persona-pill:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
-  }
-
-  .persona-pill.active {
-    background: var(--bg-selected);
-    border-color: var(--border-subtle);
-    color: var(--text-strong);
-  }
-
-  .persona-pill.disabled-persona:not(.active) {
-    color: var(--text-muted);
-  }
-
   .conn-pill:focus-visible,
   .tool-btn:focus-visible,
   .banner-btn:focus-visible,
-  .persona-pill:focus-visible,
   .card-btn:focus-visible,
   .undo-btn:focus-visible,
-  .send-btn:focus-visible {
-    outline: 2px solid var(--accent-color);
+  .send-btn:focus-visible,
+  .path-chip:focus-visible,
+  .author-link:focus-visible,
+  .card-prompt summary:focus-visible {
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
-  }
-
-  .pill-dot {
-    position: relative;
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    background: var(--dot-color);
-  }
-
-  .pill-dot.idle {
-    opacity: 0.5;
-  }
-
-  .pill-dot.running::after {
-    content: '';
-    position: absolute;
-    inset: -3px;
-    border-radius: 50%;
-    border: 1.5px solid var(--dot-color);
-    animation: ring-pulse 1.4s ease-out infinite;
-  }
-
-  .pill-count {
-    font-size: 10.5px;
-    font-weight: 600;
-    padding: 0 5px;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    color: var(--accent-color);
-    line-height: 15px;
-  }
-
-  .team-feed {
-    flex: 1;
-    min-height: 0;
-    overflow-y: auto;
-    padding: 12px 12px 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
   }
 
   .feed-empty {
@@ -913,26 +1807,6 @@
     width: 26px;
     height: 26px;
     font-size: 10.5px;
-  }
-
-  .status-dot {
-    position: absolute;
-    right: -2px;
-    bottom: -2px;
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: #3fb950;
-    border: 2px solid var(--bg-surface);
-  }
-
-  .status-dot.idle {
-    background: #f59e0b;
-  }
-
-  .status-dot.running {
-    background: var(--accent-color);
-    animation: dot-pulse 1.2s ease-in-out infinite;
   }
 
   .msg-body {
@@ -1171,21 +2045,6 @@
     color: #3fb950;
   }
 
-  .activity-row {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    padding: 0 12px;
-    min-height: 0;
-    flex-shrink: 0;
-    font-size: 11.5px;
-    color: var(--text-secondary);
-  }
-
-  .activity-row.active {
-    padding: 4px 12px 8px;
-  }
-
   .activity-avatar {
     width: 18px;
     height: 18px;
@@ -1217,16 +2076,6 @@
 
   .activity-text {
     font-style: italic;
-  }
-
-  .team-composer {
-    display: flex;
-    align-items: flex-end;
-    gap: 6px;
-    padding: 9px 10px;
-    border-top: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    flex-shrink: 0;
   }
 
   .team-composer textarea {
@@ -1344,8 +2193,8 @@
   @media (prefers-reduced-motion: reduce) {
     .spinner,
     .conn-dot.pulse,
-    .pill-dot.running::after,
-    .status-dot.running,
+    .status-dot[data-health='running'],
+    .ph-status[data-health='running'],
     .typing-dots span,
     .sk-avatar,
     .sk-lines,

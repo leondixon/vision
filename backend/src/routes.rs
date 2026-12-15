@@ -89,8 +89,13 @@ impl AppState {
         );
         let external = ExternalIntegrations::new();
         let approval_gate = ApprovalGate::new();
-        let swarms = SwarmManager::new(data_dir, port, events.clone(), session_tokens.clone());
-        let team = crate::team::runner::TeamRunner::new();
+        let swarms = SwarmManager::new(
+            data_dir.clone(),
+            port,
+            events.clone(),
+            session_tokens.clone(),
+        );
+        let team = crate::team::runner::TeamRunner::with_data_dir(&data_dir);
         Self {
             db,
             active_streams: Arc::new(Mutex::new(HashMap::new())),
@@ -137,7 +142,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/chats/{id}/handoff", post(execute_handoff))
         .route(
             "/api/chats/{id}/messages",
-            get(list_messages).delete(clear_chat_messages),
+            get(list_messages)
+                .post(send_chat_message)
+                .delete(clear_chat_messages),
         )
         .route("/api/chats/{id}/messages/stream", post(stream_chat_message))
         .route(
@@ -275,9 +282,19 @@ async fn health() -> impl IntoResponse {
 // Agents Registry
 // ============================================================================
 
-async fn list_agents(State(state): State<AppState>) -> Response {
+async fn list_agents(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+) -> Response {
     let settings = state.db.get_settings().unwrap_or_default();
-    let list = state.agents.list_with_status(&settings);
+    let mut list = state.agents.list_with_status(&settings);
+    if matches!(auth_ext, Some(Extension(AuthContext::AgentSession(_)))) {
+        for view in &mut list {
+            for val in view.config.env.values_mut() {
+                val.clear();
+            }
+        }
+    }
     Json(list).into_response()
 }
 
@@ -423,8 +440,34 @@ async fn list_chats(State(state): State<AppState>) -> Response {
 
 async fn create_chat(
     State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
     Json(mut req): Json<CreateChatReq>,
 ) -> Response {
+    let is_agent = matches!(auth_ext, Some(Extension(AuthContext::AgentSession(_))));
+    req.created_by = match auth_ext {
+        Some(Extension(AuthContext::AgentSession(info))) => Some(info.chat_id),
+        _ => None,
+    };
+    if is_agent {
+        // Prevent agent sessions from pointing chats at arbitrary directories or
+        // forging parent/handoff metadata, and never allow switching a repo's
+        // primary checkout branch in-place without an isolated worktree.
+        req.worktree_path = None;
+        req.parent_chat_id = None;
+        req.handoff_from_chat_id = None;
+        req.quoted_text = None;
+        let has_branch = req
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if has_branch && !req.use_worktree {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "agents must use --worktree to target a branch".into(),
+            );
+        }
+    }
     let pid = req
         .project_id
         .as_deref()
@@ -510,7 +553,10 @@ async fn create_chat(
     }
 
     match state.db.create_chat(req) {
-        Ok(chat) => (StatusCode::CREATED, Json(chat)).into_response(),
+        Ok(chat) => {
+            state.events.publish(ServerEvent::ChatUpdated(chat.clone()));
+            (StatusCode::CREATED, Json(chat)).into_response()
+        }
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
@@ -936,6 +982,7 @@ async fn execute_handoff(
         handoff_from_chat_id: Some(source_chat.id.clone()),
         parent_chat_id: None,
         quoted_text: None,
+        created_by: None,
     }) {
         Ok(c) => c,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1055,7 +1102,36 @@ async fn list_active_streams(State(state): State<AppState>) -> Response {
     Json(snapshots).into_response()
 }
 
-async fn stop_chat_stream(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+fn enforce_agent_chat_ownership(
+    auth_ext: Option<&Extension<AuthContext>>,
+    chat: &Chat,
+) -> Result<(), Response> {
+    if let Some(Extension(AuthContext::AgentSession(info))) = auth_ext {
+        if chat.created_by.as_deref() != Some(info.chat_id.as_str()) {
+            return Err(err_resp(
+                StatusCode::FORBIDDEN,
+                "Agent sessions may only drive chats they created".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn stop_chat_stream(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+) -> Response {
+    if matches!(auth_ext, Some(Extension(AuthContext::AgentSession(_)))) {
+        let chat = match state.db.get_chat(&id) {
+            Ok(Some(c)) => c,
+            Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        if let Err(resp) = enforce_agent_chat_ownership(auth_ext.as_ref(), &chat) {
+            return resp;
+        }
+    }
     let stopped = if let Some(entry) = state.active_streams.lock().await.remove(&id) {
         if let Some(cancel) = entry.cancel_tx {
             let _ = cancel.send(());
@@ -1108,7 +1184,172 @@ fn upsert_tool_call(list: &mut Vec<ToolCallRecord>, incoming: ToolCallRecord) {
     }
 }
 
-fn spawn_sse_chat_stream(
+async fn emit_sse(
+    sse_tx: &Option<mpsc::Sender<Result<Event, Infallible>>>,
+    event_name: &str,
+    data: String,
+) {
+    if let Some(tx) = sse_tx {
+        let _ = tx
+            .send(Ok(Event::default().event(event_name).data(data)))
+            .await;
+    }
+}
+
+struct PreparedChatSend {
+    chat: Chat,
+    user_message: ChatMessage,
+    updated_chat: Option<Chat>,
+    effective_model: String,
+    effective_agent_id: String,
+    context_items: Vec<AttachedContextItem>,
+}
+
+fn prepare_chat_send(
+    state: &AppState,
+    mut chat: Chat,
+    req: SendChatMessageReq,
+) -> Result<PreparedChatSend, Response> {
+    let requested_model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let effective_model = requested_model
+        .clone()
+        .unwrap_or_else(|| chat.model.clone());
+
+    let requested_agent = req
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let effective_agent_id = requested_agent
+        .clone()
+        .unwrap_or_else(|| chat.agent_id.clone());
+
+    let needs_title = chat.title.trim().is_empty() || chat.title == "New Chat";
+    let needs_model_update = requested_model.as_deref().is_some_and(|m| m != chat.model);
+    let needs_agent_update = requested_agent
+        .as_deref()
+        .is_some_and(|a| a != chat.agent_id);
+    let mut updated_chat: Option<Chat> = None;
+
+    if needs_title || needs_model_update || needs_agent_update {
+        let new_title = if needs_title {
+            Some(derive_chat_title(&req.content, &req.attachments))
+        } else {
+            None
+        };
+        if let Ok(Some(c)) = state.db.update_chat(
+            &chat.id,
+            UpdateChatReq {
+                title: new_title,
+                model: if needs_model_update {
+                    Some(effective_model.clone())
+                } else {
+                    None
+                },
+                agent_id: if needs_agent_update {
+                    Some(effective_agent_id.clone())
+                } else {
+                    None
+                },
+                project_id: None,
+                pinned: None,
+                ..Default::default()
+            },
+        ) {
+            chat = c.clone();
+            updated_chat = Some(c);
+        }
+    }
+
+    let context_items = req.context_items.clone();
+    let user_message = state
+        .db
+        .create_message_full(
+            &chat.id,
+            "user",
+            &req.content,
+            None,
+            req.attachments,
+            vec![],
+            vec![],
+            vec![],
+            context_items.clone(),
+        )
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(PreparedChatSend {
+        chat,
+        user_message,
+        updated_chat,
+        effective_model,
+        effective_agent_id,
+        context_items,
+    })
+}
+
+fn build_active_stream_entry(
+    chat: &Chat,
+) -> (String, oneshot::Receiver<()>, ActiveStreamEntry) {
+    let stream_id = Uuid::new_v4().to_string();
+    let started_at_ms = Utc::now().timestamp_millis();
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    let snapshot = ActiveStreamSnapshot {
+        chat_id: chat.id.clone(),
+        content: String::new(),
+        thoughts: Vec::new(),
+        tool_calls: Vec::new(),
+        plan: Vec::new(),
+        context_usage: chat.context_usage.clone(),
+        started_at_ms,
+    };
+    let entry = ActiveStreamEntry {
+        stream_id: stream_id.clone(),
+        cancel_tx: Some(cancel_tx),
+        snapshot,
+    };
+    (stream_id, cancel_rx, entry)
+}
+
+async fn insert_active_stream(
+    state: &AppState,
+    chat: &Chat,
+) -> (String, oneshot::Receiver<()>, ActiveStreamSnapshot) {
+    let (stream_id, cancel_rx, entry) = build_active_stream_entry(chat);
+    let snapshot = entry.snapshot.clone();
+    let mut map = state.active_streams.lock().await;
+    if let Some(prev) = map.insert(chat.id.clone(), entry) {
+        if let Some(prev_cancel) = prev.cancel_tx {
+            let _ = prev_cancel.send(());
+        }
+    }
+    (stream_id, cancel_rx, snapshot)
+}
+
+async fn try_register_active_stream(
+    state: &AppState,
+    chat: &Chat,
+) -> Result<(String, oneshot::Receiver<()>, ActiveStreamSnapshot), Response> {
+    let (stream_id, cancel_rx, entry) = build_active_stream_entry(chat);
+    let snapshot = entry.snapshot.clone();
+    let mut map = state.active_streams.lock().await;
+    if map.contains_key(&chat.id) {
+        return Err(err_resp(
+            StatusCode::CONFLICT,
+            "Chat is already streaming".into(),
+        ));
+    }
+    map.insert(chat.id.clone(), entry);
+    Ok((stream_id, cancel_rx, snapshot))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_chat_stream_task(
     state: AppState,
     chat: Chat,
     initial_user_msg: Option<ChatMessage>,
@@ -1116,58 +1357,34 @@ fn spawn_sse_chat_stream(
     effective_model: String,
     effective_agent_id: String,
     attached_context_items: Vec<AttachedContextItem>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(128);
-
+    stream_id: String,
+    cancel_rx: oneshot::Receiver<()>,
+    initial_snapshot: ActiveStreamSnapshot,
+    sse_tx: Option<mpsc::Sender<Result<Event, Infallible>>>,
+) {
     tokio::spawn(async move {
         if let Some(ref umsg) = initial_user_msg {
             state
                 .events
                 .publish(ServerEvent::ChatUserMessage(umsg.clone()));
             if let Ok(data) = serde_json::to_string(umsg) {
-                let _ = sse_tx
-                    .send(Ok(Event::default().event("user_message").data(data)))
-                    .await;
+                emit_sse(&sse_tx, "user_message", data).await;
             }
         }
         if let Some(ref c) = updated_chat {
             state.events.publish(ServerEvent::ChatUpdated(c.clone()));
             if let Ok(data) = serde_json::to_string(c) {
-                let _ = sse_tx
-                    .send(Ok(Event::default().event("chat_updated").data(data)))
-                    .await;
+                emit_sse(&sse_tx, "chat_updated", data).await;
             }
         }
 
-        let stream_id = Uuid::new_v4().to_string();
-        let started_at_ms = Utc::now().timestamp_millis();
-        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         {
-            let initial_snapshot = ActiveStreamSnapshot {
-                chat_id: chat.id.clone(),
-                content: String::new(),
-                thoughts: Vec::new(),
-                tool_calls: Vec::new(),
-                plan: Vec::new(),
-                context_usage: chat.context_usage.clone(),
-                started_at_ms,
-            };
-            let mut map = state.active_streams.lock().await;
-            if let Some(prev) = map.insert(
-                chat.id.clone(),
-                ActiveStreamEntry {
-                    stream_id: stream_id.clone(),
-                    cancel_tx: Some(cancel_tx),
-                    snapshot: initial_snapshot.clone(),
-                },
-            ) {
-                if let Some(prev_cancel) = prev.cancel_tx {
-                    let _ = prev_cancel.send(());
-                }
+            let map = state.active_streams.lock().await;
+            if map.get(&chat.id).is_some_and(|e| e.stream_id == stream_id) {
+                state
+                    .events
+                    .publish(ServerEvent::ChatStreamSnapshot(initial_snapshot));
             }
-            state
-                .events
-                .publish(ServerEvent::ChatStreamSnapshot(initial_snapshot));
         }
 
         let history = match state.db.list_messages(&chat.id) {
@@ -1190,11 +1407,7 @@ fn spawn_sse_chat_stream(
                         });
                     }
                 }
-                let _ = sse_tx
-                    .send(Ok(Event::default()
-                        .event("error")
-                        .data(json!({ "error": e }).to_string())))
-                    .await;
+                emit_sse(&sse_tx, "error", json!({ "error": e }).to_string()).await;
                 return;
             }
         };
@@ -1276,9 +1489,7 @@ fn spawn_sse_chat_stream(
                         }
                     }
                     let payload = json!({ "text": text }).to_string();
-                    let _ = sse_tx
-                        .send(Ok(Event::default().event("delta").data(payload)))
-                        .await;
+                    emit_sse(&sse_tx, "delta", payload).await;
                 }
                 AcpStreamEvent::Thought(text) => {
                     thoughts.push(text.clone());
@@ -1295,9 +1506,7 @@ fn spawn_sse_chat_stream(
                         }
                     }
                     let payload = json!({ "text": text }).to_string();
-                    let _ = sse_tx
-                        .send(Ok(Event::default().event("thought").data(payload)))
-                        .await;
+                    emit_sse(&sse_tx, "thought", payload).await;
                 }
                 AcpStreamEvent::ToolCall(tc) => {
                     upsert_tool_call(&mut tool_calls, tc.clone());
@@ -1314,9 +1523,7 @@ fn spawn_sse_chat_stream(
                         }
                     }
                     if let Ok(payload) = serde_json::to_string(&tc) {
-                        let _ = sse_tx
-                            .send(Ok(Event::default().event("tool_call").data(payload)))
-                            .await;
+                        emit_sse(&sse_tx, "tool_call", payload).await;
                     }
                 }
                 AcpStreamEvent::Plan(entries) => {
@@ -1334,9 +1541,7 @@ fn spawn_sse_chat_stream(
                         }
                     }
                     let payload = json!({ "entries": entries }).to_string();
-                    let _ = sse_tx
-                        .send(Ok(Event::default().event("plan").data(payload)))
-                        .await;
+                    emit_sse(&sse_tx, "plan", payload).await;
                 }
                 AcpStreamEvent::Usage(usage) => {
                     let _ = state.db.set_chat_context_usage(&chat.id, Some(&usage));
@@ -1353,9 +1558,7 @@ fn spawn_sse_chat_stream(
                         }
                     }
                     if let Ok(payload) = serde_json::to_string(&usage) {
-                        let _ = sse_tx
-                            .send(Ok(Event::default().event("usage").data(payload)))
-                            .await;
+                        emit_sse(&sse_tx, "usage", payload).await;
                     }
                 }
                 AcpStreamEvent::Error(err) => {
@@ -1405,11 +1608,7 @@ fn spawn_sse_chat_stream(
                     });
                 }
             }
-            let _ = sse_tx
-                .send(Ok(Event::default()
-                    .event("error")
-                    .data(json!({ "error": err }).to_string())))
-                .await;
+            emit_sse(&sse_tx, "error", json!({ "error": err }).to_string()).await;
             return;
         }
 
@@ -1449,9 +1648,7 @@ fn spawn_sse_chat_stream(
                         }
                     }
                     if let Ok(data) = serde_json::to_string(&saved) {
-                        let _ = sse_tx
-                            .send(Ok(Event::default().event("done").data(data)))
-                            .await;
+                        emit_sse(&sse_tx, "done", data).await;
                     }
                 }
                 Err(e) => {
@@ -1472,11 +1669,7 @@ fn spawn_sse_chat_stream(
                             });
                         }
                     }
-                    let _ = sse_tx
-                        .send(Ok(Event::default()
-                            .event("error")
-                            .data(json!({ "error": e }).to_string())))
-                        .await;
+                    emit_sse(&sse_tx, "error", json!({ "error": e }).to_string()).await;
                 }
             }
         } else {
@@ -1497,14 +1690,110 @@ fn spawn_sse_chat_stream(
                     });
                 }
             }
-            let _ = sse_tx
-                .send(Ok(Event::default().event("done").data("null")))
-                .await;
+            emit_sse(&sse_tx, "done", "null".to_string()).await;
         }
     });
+}
+
+async fn spawn_sse_chat_stream(
+    state: AppState,
+    chat: Chat,
+    initial_user_msg: Option<ChatMessage>,
+    updated_chat: Option<Chat>,
+    effective_model: String,
+    effective_agent_id: String,
+    attached_context_items: Vec<AttachedContextItem>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+    let (stream_id, cancel_rx, initial_snapshot) = insert_active_stream(&state, &chat).await;
+
+    spawn_chat_stream_task(
+        state,
+        chat,
+        initial_user_msg,
+        updated_chat,
+        effective_model,
+        effective_agent_id,
+        attached_context_items,
+        stream_id,
+        cancel_rx,
+        initial_snapshot,
+        Some(sse_tx),
+    );
 
     Sse::new(ReceiverStream::new(sse_rx))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+async fn send_chat_message(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Path(id): Path<String>,
+    Json(req): Json<SendChatMessageReq>,
+) -> Response {
+    let chat = match state.db.get_chat(&id) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    if let Err(resp) = enforce_agent_chat_ownership(auth_ext.as_ref(), &chat) {
+        return resp;
+    }
+
+    if req.content.trim().is_empty()
+        && req.attachments.is_empty()
+        && req.context_items.is_empty()
+    {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Message content or attachment is required".into(),
+        );
+    }
+
+    let (stream_id, cancel_rx, initial_snapshot) =
+        match try_register_active_stream(&state, &chat).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+    let prepared = match prepare_chat_send(&state, chat, req) {
+        Ok(p) => p,
+        Err(resp) => {
+            let mut map = state.active_streams.lock().await;
+            if map.get(&id).is_some_and(|e| e.stream_id == stream_id) {
+                map.remove(&id);
+            }
+            return resp;
+        }
+    };
+
+    let resp_chat = prepared.chat.clone();
+    let resp_user_message = prepared.user_message.clone();
+
+    spawn_chat_stream_task(
+        state,
+        prepared.chat,
+        Some(prepared.user_message),
+        prepared.updated_chat,
+        prepared.effective_model,
+        prepared.effective_agent_id,
+        prepared.context_items,
+        stream_id,
+        cancel_rx,
+        initial_snapshot,
+        None,
+    );
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "chat": resp_chat,
+            "user_message": resp_user_message,
+            "stream_started": true
+        })),
+    )
+        .into_response()
 }
 
 async fn stream_chat_message(
@@ -1522,94 +1811,27 @@ async fn stream_chat_message(
         );
     }
 
-    let mut chat = match state.db.get_chat(&id) {
+    let chat = match state.db.get_chat(&id) {
         Ok(Some(c)) => c,
         Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Chat not found".into()),
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
-    let requested_model = req
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let effective_model = requested_model
-        .clone()
-        .unwrap_or_else(|| chat.model.clone());
-
-    let requested_agent = req
-        .agent_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let effective_agent_id = requested_agent
-        .clone()
-        .unwrap_or_else(|| chat.agent_id.clone());
-
-    let needs_title = chat.title.trim().is_empty() || chat.title == "New Chat";
-    let needs_model_update = requested_model.as_deref().is_some_and(|m| m != chat.model);
-    let needs_agent_update = requested_agent
-        .as_deref()
-        .is_some_and(|a| a != chat.agent_id);
-    let mut updated_chat: Option<Chat> = None;
-
-    if needs_title || needs_model_update || needs_agent_update {
-        let new_title = if needs_title {
-            Some(derive_chat_title(&req.content, &req.attachments))
-        } else {
-            None
-        };
-        if let Ok(Some(c)) = state.db.update_chat(
-            &chat.id,
-            UpdateChatReq {
-                title: new_title,
-                model: if needs_model_update {
-                    Some(effective_model.clone())
-                } else {
-                    None
-                },
-                agent_id: if needs_agent_update {
-                    Some(effective_agent_id.clone())
-                } else {
-                    None
-                },
-                project_id: None,
-                pinned: None,
-                ..Default::default()
-            },
-        ) {
-            chat = c.clone();
-            updated_chat = Some(c);
-        }
-    }
-
-    let context_items = req.context_items.clone();
-    let user_msg = match state.db.create_message_full(
-        &chat.id,
-        "user",
-        &req.content,
-        None,
-        req.attachments,
-        vec![],
-        vec![],
-        vec![],
-        context_items.clone(),
-    ) {
-        Ok(m) => m,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let prepared = match prepare_chat_send(&state, chat, req) {
+        Ok(p) => p,
+        Err(resp) => return resp,
     };
 
     spawn_sse_chat_stream(
         state,
-        chat,
-        Some(user_msg),
-        updated_chat,
-        effective_model,
-        effective_agent_id,
-        context_items,
+        prepared.chat,
+        Some(prepared.user_message),
+        prepared.updated_chat,
+        prepared.effective_model,
+        prepared.effective_agent_id,
+        prepared.context_items,
     )
+    .await
     .into_response()
 }
 
@@ -1664,6 +1886,7 @@ async fn regenerate_chat_message(
         effective_agent_id,
         vec![],
     )
+    .await
     .into_response()
 }
 

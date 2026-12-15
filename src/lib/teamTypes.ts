@@ -2,7 +2,10 @@ import type { AttachedContextItem } from './types';
 
 export type TeamBrainMode = 'local' | 'remote';
 export type TeamConnectionStatus = 'connected' | 'connecting' | 'disconnected' | 'error';
-export type TeamCardStatus = 'pending' | 'started' | 'dismissed';
+export type TeamCardStatus = 'pending' | 'started' | 'dismissed' | 'approved';
+export type TeamCardActionType = 'start_chat' | 'open_chat' | 'open_url' | 'confirm';
+export type PersonaRuntime = 'llm' | 'acp' | 'cursor';
+export type TeamTriggerStatus = 'queued' | 'running' | 'done' | 'failed';
 export type TeamCardKind = 'linear' | 'pr' | 'qa' | 'chat';
 export type PersonaStatus = 'online' | 'idle' | 'running';
 export type TeamChatOutcomeStatus = 'started' | 'active' | 'completed' | 'blocked';
@@ -26,6 +29,12 @@ export interface TeamPersona {
   sources: string[];
   lastRunAt: string | null;
   isBuiltin: boolean;
+  runtime: PersonaRuntime;
+  /** AgentRegistry id; only meaningful when runtime is 'acp'. */
+  agentId: string | null;
+  model: string | null;
+  workspaceDir: string;
+  lastError: string | null;
 }
 
 export interface TeamActionCard {
@@ -40,8 +49,73 @@ export interface TeamActionCard {
   contextItem?: AttachedContextItem | null;
   status: TeamCardStatus;
   startedChatId?: string | null;
+  actionType: TeamCardActionType;
+  actionLabel: string | null;
+  projectId: string | null;
+  branch: string | null;
+  /** null means "use the project default". */
+  useWorktree: boolean | null;
+  agentId: string | null;
+  model: string | null;
+  url: string | null;
+  /** Target chat for open_chat cards. */
+  chatId: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface TeamTrigger {
+  id: string;
+  personaId: string;
+  source: string;
+  event: string;
+  payload: unknown;
+  dedupeKey: string | null;
+  status: TeamTriggerStatus;
+  error: string | null;
+  messageId: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface TriggerPersonaInput {
+  event: string;
+  source?: string;
+  payload?: unknown;
+  dedupeKey?: string;
+}
+
+export interface TriggerPersonaResult {
+  triggerId: string;
+  personaId: string;
+  status: 'started' | 'queued' | 'deduped';
+  runtime: PersonaRuntime;
+}
+
+export interface NewActionCardInput {
+  refCode: string;
+  title: string;
+  kind?: TeamCardKind;
+  summary?: string;
+  tags?: string[];
+  suggestedPrompt?: string;
+  contextItem?: AttachedContextItem | null;
+  actionType?: TeamCardActionType;
+  actionLabel?: string;
+  projectId?: string;
+  branch?: string;
+  useWorktree?: boolean | null;
+  agentId?: string;
+  model?: string;
+  url?: string;
+  chatId?: string;
+}
+
+export interface PostAsPersonaInput {
+  text: string;
+  actionCard?: NewActionCardInput;
+  replyToTriggerId?: string;
 }
 
 export interface TeamMessage {
@@ -73,6 +147,9 @@ export interface UpsertPersonaInput {
   enabled?: boolean;
   scheduleMinutes?: number;
   sources?: string[];
+  runtime?: PersonaRuntime;
+  agentId?: string | null;
+  model?: string | null;
 }
 
 export interface TeamConnectionTestResult {

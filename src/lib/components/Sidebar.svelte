@@ -10,9 +10,23 @@
     Trash2,
     Pencil,
     PanelLeftClose,
-    PanelLeftOpen
+    PanelLeftOpen,
+    Users,
+    Play,
+    Cloud,
+    Laptop,
+    UserPlus
   } from 'lucide-svelte';
   import ChatStatusIcon from './ChatStatusIcon.svelte';
+  import TeamPersonaModal from './TeamPersonaModal.svelte';
+  import { teamStore } from '../stores/team.svelte';
+  import {
+    PERSONA_HEALTH_LABELS,
+    personaHealth,
+    personaRuntimeDescription,
+    personaRuntimeLabel
+  } from '../teamDisplay';
+  import type { SidebarTab } from '../uiState';
   import {
     collectChatIdsNeedingInput,
     deriveChatSessionStatus,
@@ -43,6 +57,82 @@
   let focusedChatId = $state<string | null>(null);
   let scrollEl = $state<HTMLElement | null>(null);
   let now = $state(Date.now());
+  let tablistEl = $state<HTMLDivElement | null>(null);
+  let teamListEl = $state<HTMLUListElement | null>(null);
+  let newBotOpen = $state(false);
+
+  const SIDEBAR_TABS: { id: SidebarTab; label: string }[] = [
+    { id: 'chats', label: 'Chats' },
+    { id: 'team', label: 'Team' }
+  ];
+
+  const teamView = $derived(store.workspaceView === 'team');
+  const teamUnread = $derived(!teamView && teamStore.hasUnread);
+  const teamTabLabel = $derived.by(() => {
+    const parts = ['Team'];
+    if (teamStore.pendingCount > 0) parts.push(`${teamStore.pendingCount} pending`);
+    if (teamUnread) parts.push('new messages');
+    return parts.join(', ');
+  });
+  const isRemoteBrain = $derived(teamStore.brainConfig.mode === 'remote');
+  const brainTone = $derived.by((): 'ok' | 'warn' | 'bad' => {
+    const status = teamStore.connectionStatus;
+    if (status === 'connected') return 'ok';
+    if (status === 'connecting') return 'warn';
+    if (status === 'error') return 'bad';
+    return isRemoteBrain ? 'bad' : 'ok';
+  });
+
+  function selectSidebarTab(tab: SidebarTab) {
+    if (tab === 'team') {
+      store.openTeam(teamStore.selectedPersona);
+      return;
+    }
+    store.sidebarTab = 'chats';
+    store.showChatWorkspace();
+  }
+
+  function handleSidebarTabKeydown(e: KeyboardEvent, idx: number) {
+    let nextIdx = idx;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % SIDEBAR_TABS.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + SIDEBAR_TABS.length) % SIDEBAR_TABS.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = SIDEBAR_TABS.length - 1;
+    else return;
+    e.preventDefault();
+    selectSidebarTab(SIDEBAR_TABS[nextIdx].id);
+    tablistEl?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIdx]?.focus();
+  }
+
+  function handleTeamListKeydown(e: KeyboardEvent) {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const buttons = Array.from(teamListEl?.querySelectorAll<HTMLButtonElement>('.sb-team-btn') ?? []);
+    const idx = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (idx === -1) return;
+    e.preventDefault();
+    let nextIdx = idx;
+    if (e.key === 'ArrowDown') nextIdx = Math.min(idx + 1, buttons.length - 1);
+    else if (e.key === 'ArrowUp') nextIdx = Math.max(idx - 1, 0);
+    else if (e.key === 'Home') nextIdx = 0;
+    else nextIdx = buttons.length - 1;
+    buttons[nextIdx]?.focus();
+  }
+
+  function openBrainSettings() {
+    store.settingsTab = 'brain';
+    store.settingsOpen = true;
+  }
+
+  async function runTeamCheck() {
+    if (teamStore.isAnyRunning) return;
+    try {
+      await teamStore.runAllPersonas();
+    } catch (err) {
+      store.showToast(err instanceof Error && err.message ? err.message : 'Team check failed', {
+        variant: 'error'
+      });
+    }
+  }
 
   $effect(() => {
     const handle = setInterval(() => (now = Date.now()), 60_000);
@@ -405,6 +495,22 @@
       >
         <Search size={15} aria-hidden="true" />
       </button>
+      <button
+        type="button"
+        class="sb-icon-btn rail-team"
+        class:active={teamView}
+        aria-current={teamView ? 'page' : undefined}
+        onclick={() => (teamView ? store.showChatWorkspace() : store.openTeam('all'))}
+        title={teamView ? 'Back to chat' : 'Team'}
+        aria-label={teamTabLabel}
+      >
+        <Users size={16} aria-hidden="true" />
+        {#if teamStore.pendingCount > 0}
+          <span class="rail-badge" aria-hidden="true">{teamStore.pendingCount}</span>
+        {:else if teamUnread}
+          <span class="rail-unread" aria-hidden="true"></span>
+        {/if}
+      </button>
     </div>
 
     {#if pinnedChats.length > 0}
@@ -414,8 +520,8 @@
             <button
               type="button"
               class="sb-icon-btn rail-chat"
-              class:active={store.activeChatId === chat.id}
-              aria-current={store.activeChatId === chat.id ? 'page' : undefined}
+              class:active={!teamView && store.activeChatId === chat.id}
+              aria-current={!teamView && store.activeChatId === chat.id ? 'page' : undefined}
               aria-label={chat.title}
               title={chat.title}
               onclick={() => void store.selectChat(chat.id)}
@@ -444,24 +550,39 @@
 {:else}
   <aside class="sidebar" style:width={`${store.sidebarWidth}px`} aria-label="Sidebar">
     <div class="sb-top">
-      <button
-        type="button"
-        class="sb-new-btn"
-        onclick={() => store.newChat()}
-        title="New Chat (Cmd+N)"
+      <div
+        bind:this={tablistEl}
+        class="sb-tabs"
+        role="tablist"
+        aria-label="Sidebar sections"
       >
-        <Plus size={14} aria-hidden="true" />
-        <span>New Chat</span>
-      </button>
-      <button
-        type="button"
-        class="sb-icon-btn"
-        onclick={() => (store.searchOpen = true)}
-        title="Search chats (Cmd+K)"
-        aria-label="Search chats"
-      >
-        <Search size={15} aria-hidden="true" />
-      </button>
+        {#each SIDEBAR_TABS as tab, idx (tab.id)}
+          {@const selected = store.sidebarTab === tab.id}
+          <button
+            type="button"
+            role="tab"
+            id={`sidebar-tab-${tab.id}`}
+            class="sb-tab"
+            class:active={selected}
+            aria-selected={selected}
+            aria-controls={`sidebar-panel-${tab.id}`}
+            aria-label={tab.id === 'team' ? teamTabLabel : undefined}
+            tabindex={selected ? 0 : -1}
+            onclick={() => selectSidebarTab(tab.id)}
+            onkeydown={(e) => handleSidebarTabKeydown(e, idx)}
+          >
+            <span>{tab.label}</span>
+            {#if tab.id === 'team'}
+              {#if teamStore.pendingCount > 0}
+                <span class="sb-tab-badge" aria-hidden="true">{teamStore.pendingCount}</span>
+              {/if}
+              {#if teamUnread}
+                <span class="sb-tab-unread" aria-hidden="true"></span>
+              {/if}
+            {/if}
+          </button>
+        {/each}
+      </div>
       <button
         type="button"
         class="sb-icon-btn"
@@ -474,52 +595,214 @@
       </button>
     </div>
 
-    <nav class="sb-scroll" aria-label="Chats" bind:this={scrollEl}>
-      {#if !showArchived && archivedChats.length > 0}
-        <div class="sb-archived-link">
-          <button
-            type="button"
-            class="sb-filter-btn"
-            onclick={() => (showArchived = true)}
-            title="View archived chats"
-          >
-            Archived ({archivedChats.length})
-          </button>
-        </div>
-      {/if}
+    {#if store.sidebarTab === 'chats'}
+    <div
+      id="sidebar-panel-chats"
+      class="sb-panel"
+      role="tabpanel"
+      aria-labelledby="sidebar-tab-chats"
+    >
+      <div class="sb-actions">
+        <button
+          type="button"
+          class="sb-new-btn"
+          onclick={() => store.newChat()}
+          title="New Chat (Cmd+N)"
+        >
+          <Plus size={14} aria-hidden="true" />
+          <span>New Chat</span>
+        </button>
+        <button
+          type="button"
+          class="sb-icon-btn"
+          onclick={() => (store.searchOpen = true)}
+          title="Search chats (Cmd+K)"
+          aria-label="Search chats"
+        >
+          <Search size={15} aria-hidden="true" />
+        </button>
+      </div>
 
-      {#if groups.length === 0}
-        <div class="sb-empty">{showArchived ? 'No archived chats' : 'No chats yet'}</div>
-      {/if}
+      <nav class="sb-scroll" aria-label="Chats" bind:this={scrollEl}>
+        {#if !showArchived && archivedChats.length > 0}
+          <div class="sb-archived-link">
+            <button
+              type="button"
+              class="sb-filter-btn"
+              onclick={() => (showArchived = true)}
+              title="View archived chats"
+            >
+              Archived ({archivedChats.length})
+            </button>
+          </div>
+        {/if}
 
-      {#each groups as group (group.key)}
-        <section class="sb-section" aria-labelledby={`sb-group-${group.key}`}>
-          <div class="sb-section-hdr">
-            <h2 class="sb-section-label" id={`sb-group-${group.key}`}>{group.label}</h2>
-            {#if group.key === 'archived'}
+        {#if groups.length === 0}
+          <div class="sb-empty">{showArchived ? 'No archived chats' : 'No chats yet'}</div>
+        {/if}
+
+        {#each groups as group (group.key)}
+          <section class="sb-section" aria-labelledby={`sb-group-${group.key}`}>
+            <div class="sb-section-hdr">
+              <h2 class="sb-section-label" id={`sb-group-${group.key}`}>{group.label}</h2>
+              {#if group.key === 'archived'}
+                <button
+                  type="button"
+                  class="sb-filter-btn active"
+                  onclick={() => (showArchived = false)}
+                >
+                  Back
+                </button>
+              {/if}
+            </div>
+            <ul class="sb-list" role="list">
+              {#each group.chats as chat (chat.id)}
+                {@render chatRow(chat, group.key === 'archived')}
+              {/each}
+            </ul>
+          </section>
+        {/each}
+      </nav>
+
+      <div class="sr-only" aria-live="polite">
+        {confirmingChat
+          ? `Press delete again to permanently delete ${confirmingChat.title}. Press Escape to cancel.`
+          : ''}
+      </div>
+    </div>
+    {:else}
+    <div
+      id="sidebar-panel-team"
+      class="sb-panel"
+      role="tabpanel"
+      aria-labelledby="sidebar-tab-team"
+    >
+      <nav class="sb-scroll" aria-label="Team personas">
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <ul class="sb-list" bind:this={teamListEl} onkeydown={handleTeamListKeydown}>
+          <li class="sb-item" class:active={teamView && teamStore.selectedPersona === 'all'}>
+            <button
+              type="button"
+              class="sb-team-btn"
+              aria-current={teamView && teamStore.selectedPersona === 'all' ? 'page' : undefined}
+              aria-label={`All Team, ${teamStore.personas.length} personas${teamStore.pendingCount > 0 ? `, ${teamStore.pendingCount} pending` : ''}`}
+              onclick={() => store.openTeam('all')}
+            >
+              <span class="sb-team-avatar all" aria-hidden="true">
+                <Users size={13} />
+              </span>
+              <span class="sb-team-text">
+                <span class="sb-team-name">All Team</span>
+                <span class="sb-team-role">
+                  {teamStore.personas.length}
+                  {teamStore.personas.length === 1 ? 'persona' : 'personas'}
+                </span>
+              </span>
+              {#if teamStore.pendingCount > 0}
+                <span class="sb-count" aria-hidden="true">{teamStore.pendingCount}</span>
+              {/if}
+            </button>
+          </li>
+
+          {#each teamStore.personas as persona (persona.id)}
+            {@const running = teamStore.isPersonaRunning(persona.id)}
+            {@const health = personaHealth(persona, running)}
+            {@const pending = teamStore.pendingCountByPersona(persona.id)}
+            {@const selected = teamView && teamStore.selectedPersona === persona.id}
+            {@const runtimeLabel = personaRuntimeLabel(persona, store.agents)}
+            <li class="sb-item" class:active={selected} class:off={!persona.enabled}>
               <button
                 type="button"
-                class="sb-filter-btn active"
-                onclick={() => (showArchived = false)}
+                class="sb-team-btn"
+                aria-current={selected ? 'page' : undefined}
+                aria-label={`${persona.name}, ${persona.role}, ${personaRuntimeDescription(persona, store.agents)}, ${PERSONA_HEALTH_LABELS[health]}${pending > 0 ? `, ${pending} pending` : ''}`}
+                title={persona.lastError ? `Last run failed: ${persona.lastError}` : undefined}
+                onclick={() => store.openTeam(persona.id)}
               >
-                Back
+                <span class="sb-team-avatar" style:background={persona.accent} aria-hidden="true">
+                  {persona.initials}
+                  <span class="sb-team-dot" data-health={health}></span>
+                </span>
+                <span class="sb-team-text">
+                  <span class="sb-team-name-row">
+                    <span class="sb-team-name">{persona.name}</span>
+                    <span class="sb-runtime" data-runtime={persona.runtime} aria-hidden="true">
+                      {runtimeLabel}
+                    </span>
+                  </span>
+                  <span class="sb-team-role">{persona.role}</span>
+                </span>
+                {#if pending > 0}
+                  <span class="sb-count" aria-hidden="true">{pending}</span>
+                {/if}
               </button>
+            </li>
+          {/each}
+        </ul>
+
+        {#if teamStore.personas.length === 0}
+          <div class="sb-empty">
+            {#if teamStore.isLoading}
+              Loading team…
+            {:else if teamStore.connectionStatus === 'error'}
+              Team brain unreachable
+            {:else}
+              No personas yet
             {/if}
           </div>
-          <ul class="sb-list" role="list">
-            {#each group.chats as chat (chat.id)}
-              {@render chatRow(chat, group.key === 'archived')}
-            {/each}
-          </ul>
-        </section>
-      {/each}
-    </nav>
+        {/if}
+      </nav>
 
-    <div class="sr-only" aria-live="polite">
-      {confirmingChat
-        ? `Press delete again to permanently delete ${confirmingChat.title}. Press Escape to cancel.`
-        : ''}
+      <div class="sb-team-actions">
+        <div class="sb-team-action-row">
+          <button
+            type="button"
+            class="sb-new-btn"
+            aria-haspopup="dialog"
+            onclick={() => (newBotOpen = true)}
+          >
+            <UserPlus size={14} aria-hidden="true" />
+            <span>New Bot</span>
+          </button>
+          <button
+            type="button"
+            class="sb-new-btn"
+            onclick={() => void runTeamCheck()}
+            disabled={teamStore.isAnyRunning || teamStore.personas.length === 0}
+            aria-busy={teamStore.isAnyRunning}
+            title="Run a check for all enabled personas"
+          >
+            {#if teamStore.isAnyRunning}
+              <span class="sb-spinner" aria-hidden="true"></span>
+              <span>Checking…</span>
+            {:else}
+              <Play size={12} aria-hidden="true" />
+              <span>Run Check</span>
+            {/if}
+          </button>
+        </div>
+        <button
+          type="button"
+          class="sb-brain-pill"
+          data-tone={brainTone}
+          onclick={openBrainSettings}
+          aria-label={`Team brain: ${isRemoteBrain ? 'Cloud Brain' : 'Local'}, ${teamStore.connectionStatus}. Open brain settings`}
+          title={isRemoteBrain && teamStore.brainConfig.remoteUrl
+            ? teamStore.brainConfig.remoteUrl
+            : 'Personas run on this Mac'}
+        >
+          <span class="sb-brain-dot" aria-hidden="true"></span>
+          {#if isRemoteBrain}
+            <Cloud size={12} aria-hidden="true" />
+          {:else}
+            <Laptop size={12} aria-hidden="true" />
+          {/if}
+          <span>{isRemoteBrain ? 'Cloud Brain' : 'Local'}</span>
+          <span class="sb-brain-status">{teamStore.connectionStatus}</span>
+        </button>
+      </div>
     </div>
+    {/if}
 
     <div class="sb-footer">
       <button
@@ -537,6 +820,10 @@
       </button>
     </div>
   </aside>
+{/if}
+
+{#if newBotOpen}
+  <TeamPersonaModal startNew onClose={() => (newBotOpen = false)} />
 {/if}
 
 <style>
@@ -609,6 +896,361 @@
     gap: 6px;
     padding: 0 2px;
     -webkit-app-region: no-drag;
+  }
+
+  .sb-tabs {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 8px;
+    background: var(--sidebar-row-hover);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .sb-tab {
+    position: relative;
+    height: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+  }
+
+  .sb-tab:hover {
+    color: var(--text-primary);
+  }
+
+  .sb-tab.active {
+    background: var(--bg-surface);
+    color: var(--text-strong);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+  }
+
+  .sb-tab:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .sb-tab-badge,
+  .sb-count {
+    min-width: 16px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent-color);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 16px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    box-sizing: border-box;
+  }
+
+  .sb-tab-unread {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent-color);
+  }
+
+  .sb-panel {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .sb-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 2px;
+  }
+
+  .sb-team-btn {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 6px 8px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .sb-team-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+  }
+
+  .sb-team-avatar {
+    position: relative;
+    width: 26px;
+    height: 26px;
+    flex-shrink: 0;
+    border-radius: 7px;
+    color: #ffffff;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .sb-team-avatar.all {
+    background: var(--accent-soft);
+    color: var(--accent-color);
+    border: 1px solid var(--accent-border);
+    box-sizing: border-box;
+  }
+
+  .sb-item.off .sb-team-avatar {
+    opacity: 0.5;
+  }
+
+  .sb-team-dot {
+    --health: var(--success);
+    position: absolute;
+    right: -2px;
+    bottom: -2px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--health);
+    border: 2px solid var(--bg-sidebar);
+  }
+
+  .sb-item.active .sb-team-dot {
+    border-color: var(--bg-selected);
+  }
+
+  .sb-team-dot[data-health='idle'] {
+    --health: var(--warning);
+  }
+
+  .sb-team-dot[data-health='off'] {
+    --health: var(--text-muted);
+  }
+
+  .sb-team-dot[data-health='error'] {
+    --health: var(--danger);
+  }
+
+  .sb-team-dot[data-health='running'] {
+    --health: var(--accent-color);
+    animation: sb-pulse 1.2s ease-in-out infinite;
+  }
+
+  .sb-team-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .sb-team-name-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .sb-team-name {
+    min-width: 0;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sb-team-role {
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sb-runtime {
+    flex-shrink: 0;
+    max-width: 80px;
+    padding: 0 5px;
+    border-radius: 4px;
+    font-size: 9.5px;
+    font-weight: 600;
+    line-height: 15px;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sb-runtime[data-runtime='acp'] {
+    color: var(--accent-color);
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .sb-runtime[data-runtime='cursor'] {
+    color: var(--warning);
+    border-color: var(--warning-border);
+    background: var(--warning-soft);
+  }
+
+  .sb-team-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 0 2px;
+  }
+
+  .sb-team-action-row {
+    display: flex;
+    gap: 6px;
+  }
+
+  .sb-new-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  .sb-spinner {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+    border-right-color: transparent;
+    animation: sb-spin 0.8s linear infinite;
+  }
+
+  .sb-brain-pill {
+    --tone: var(--success);
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 9px 0 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .sb-brain-pill[data-tone='warn'] {
+    --tone: var(--warning);
+  }
+
+  .sb-brain-pill[data-tone='bad'] {
+    --tone: var(--danger);
+  }
+
+  .sb-brain-pill:hover {
+    background: var(--sidebar-row-hover);
+    color: var(--text-primary);
+  }
+
+  .sb-brain-pill:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .sb-brain-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--tone);
+  }
+
+  .sb-brain-status {
+    color: var(--text-muted);
+  }
+
+  .rail-team {
+    position: relative;
+  }
+
+  .rail-team.active {
+    background: var(--bg-selected);
+    color: var(--text-strong);
+  }
+
+  .rail-badge {
+    position: absolute;
+    top: 2px;
+    right: 1px;
+    min-width: 15px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--accent-color);
+    color: #ffffff;
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 15px;
+    text-align: center;
+    box-shadow: 0 0 0 2px var(--bg-sidebar);
+    box-sizing: border-box;
+  }
+
+  .rail-unread {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent-color);
+    box-shadow: 0 0 0 2px var(--bg-sidebar);
+  }
+
+  @keyframes sb-pulse {
+    0%,
+    100% {
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.35;
+    }
+  }
+
+  @keyframes sb-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sb-team-dot[data-health='running'],
+    .sb-spinner {
+      animation: none;
+    }
   }
 
   .sb-icon-btn {

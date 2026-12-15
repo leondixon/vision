@@ -17,7 +17,8 @@
     Quote,
     MessagesSquare,
     RotateCcw,
-    AlertCircle
+    AlertCircle,
+    Users
   } from 'lucide-svelte';
   import BranchPickerMenu from './BranchPickerMenu.svelte';
   import ContextWindowPopover from './ContextWindowPopover.svelte';
@@ -200,6 +201,23 @@
     if (autofocus && textareaEl) {
       requestAnimationFrame(() => textareaEl?.focus());
     }
+  });
+
+  // Team card "Edit prompt" hands the composer a one-shot draft; consume it so remounts keep user edits.
+  $effect(() => {
+    const prefill = store.composerPrefill;
+    if (!prefill) return;
+    const text = store.consumeComposerPrefill(prefill.version);
+    if (text === null) return;
+    draftChatId = store.activeChatId;
+    draft = text;
+    slashDismissedKey = null;
+    requestAnimationFrame(() => {
+      autoResize();
+      if (!textareaEl) return;
+      textareaEl.focus();
+      textareaEl.setSelectionRange(text.length, text.length);
+    });
   });
 
   $effect(() => {
@@ -690,6 +708,26 @@
           </div>
         {/each}
       </div>
+    </div>
+  {/if}
+
+  {#if store.pendingTeamCardLink && !store.activeChatId}
+    {@const link = store.pendingTeamCardLink}
+    <div class="team-draft-banner" role="status">
+      <Users size={12} aria-hidden="true" />
+      <span class="team-draft-text">
+        Drafting from Team card: <strong>{link.title}</strong>
+      </span>
+      <span class="team-draft-hint">Sending marks the card started</span>
+      <button
+        type="button"
+        class="team-draft-dismiss"
+        onclick={() => store.dismissTeamCardLink()}
+        aria-label={`Unlink draft from Team card ${link.title}`}
+        title="Unlink from card (keeps your draft)"
+      >
+        <X size={12} aria-hidden="true" />
+      </button>
     </div>
   {/if}
 
@@ -1231,6 +1269,72 @@
   .queue-action-btn:hover {
     background: var(--bg-surface-hover);
     color: var(--text-primary);
+  }
+
+  .team-draft-banner {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin: 0 10px;
+    padding: 5px 6px 5px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.3;
+  }
+
+  .team-draft-banner :global(svg) {
+    flex-shrink: 0;
+    color: var(--accent-color);
+  }
+
+  .team-draft-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .team-draft-text strong {
+    color: var(--text-strong);
+    font-weight: 600;
+  }
+
+  .team-draft-hint {
+    margin-left: auto;
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .team-draft-dismiss {
+    flex-shrink: 0;
+    width: 22px;
+    height: 22px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .team-draft-dismiss:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .team-draft-dismiss:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
 
   .composer-shell {

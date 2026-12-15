@@ -480,18 +480,44 @@ async fn test_external_integrations_and_session_token_least_privilege() {
         .unwrap();
     assert_eq!(att_get.status(), 200);
 
+    // Allowed (200) for AgentSession under the expanded agent API allowlist:
+    for path in ["/api/chats", "/api/agents", "/api/projects", "/api/team/state"] {
+        let resp = client
+            .get(format!("{base}{path}"))
+            .bearer_auth(&session_tok.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "AgentSession must be allowed on GET {path}"
+        );
+    }
+
     // Forbidden (403) for AgentSession:
     for (method, path) in [
-        ("GET", "/api/chats"),
         ("GET", "/api/settings"),
-        ("GET", "/api/agents"),
+        ("PATCH", "/api/settings"),
         ("GET", "/api/approvals"),
         ("POST", "/api/approvals/appr-1/respond"),
+        ("GET", "/api/permissions"),
+        ("POST", "/api/permissions/perm-1/respond"),
+        ("POST", "/api/agents"),
+        ("POST", "/api/projects"),
+        ("DELETE", "/api/chats/some-chat"),
+        ("PATCH", "/api/chats/some-chat"),
+        ("POST", "/api/chats/some-chat/messages/stream"),
+        ("POST", "/api/team/personas"),
+        ("POST", "/api/team/messages"),
+        ("POST", "/api/team/reset"),
+        ("POST", "/api/attachments"),
         ("DELETE", &format!("/api/attachments/{shot_filename}")),
     ] {
         let req = match method {
             "GET" => client.get(format!("{base}{path}")),
             "POST" => client.post(format!("{base}{path}")).json(&json!({})),
+            "PATCH" => client.patch(format!("{base}{path}")).json(&json!({})),
             "DELETE" => client.delete(format!("{base}{path}")),
             _ => unreachable!(),
         };
@@ -500,6 +526,11 @@ async fn test_external_integrations_and_session_token_least_privilege() {
             resp.status(),
             403,
             "AgentSession must get 403 on {method} {path}"
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["error"],
+            format!("Forbidden: agent session tokens cannot access {method} {path}")
         );
     }
 
@@ -2402,6 +2433,7 @@ async fn test_acp_keeps_session_on_noop_patch_branch_switch_and_transient_error(
             handoff_from_chat_id: None,
             parent_chat_id: None,
             quoted_text: None,
+            created_by: None,
         })
         .unwrap();
 
@@ -2566,5 +2598,562 @@ async fn test_acp_keeps_session_on_noop_patch_branch_switch_and_transient_error(
 
     let _ = state.acp_manager.evict_chat_sessions(&chat.id).await;
     let _ = std::fs::remove_dir_all(&repo_dir);
+    server_handle.abort();
+}
+
+// ============================================================================
+// 13. Automation Scope Isolation, Chat Ownership, and Non-SSE Chat Send
+// ============================================================================
+
+#[tokio::test]
+async fn test_automation_scope_strict_pid_isolation_and_chat_ownership() {
+    let (addr, state, server_handle) = spawn_test_server("ui-secret").await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // 1. Automation scope token for persona `pm`
+    let auto_tok = state
+        .session_tokens
+        .mint("team-automation:pm", "team-automation", "/tmp/ws/pm");
+
+    // Allowed: GET /api/health and GET /api/team/state
+    assert_eq!(
+        client
+            .get(format!("{base}/api/health"))
+            .bearer_auth(&auto_tok.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/api/team/state"))
+            .bearer_auth(&auto_tok.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Own pid trigger/post must pass auth middleware (not 403; route itself may be 404 until team lane lands)
+    for own_path in [
+        "/api/team/personas/pm/trigger",
+        "/api/team/personas/pm/post",
+    ] {
+        let resp = client
+            .post(format!("{base}{own_path}"))
+            .bearer_auth(&auto_tok.token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(
+            resp.status(),
+            403,
+            "Automation token must pass auth for own persona path {own_path}"
+        );
+    }
+
+    // Cross-persona and all other routes MUST be 403
+    for (method, path) in [
+        ("POST", "/api/team/personas/eng/trigger"),
+        ("POST", "/api/team/personas/eng/post"),
+        ("POST", "/api/team/personas/pm/run"),
+        ("POST", "/api/team/personas/pm/stop"),
+        ("GET", "/api/team/personas/pm/triggers"),
+        ("GET", "/api/chats"),
+        ("POST", "/api/chats"),
+        ("GET", "/api/agents"),
+        ("GET", "/api/settings"),
+        ("GET", "/api/integrations/linear/issues"),
+    ] {
+        let req = match method {
+            "GET" => client.get(format!("{base}{path}")),
+            "POST" => client.post(format!("{base}{path}")).json(&json!({})),
+            _ => unreachable!(),
+        };
+        let resp = req.bearer_auth(&auto_tok.token).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            403,
+            "Automation token must get 403 on {method} {path}"
+        );
+    }
+
+    // 2. Chat ownership enforcement + ChatUpdated broadcast on POST /api/chats
+    let mut events_rx = state.events.subscribe();
+
+    // UI creates a chat (created_by = None)
+    let ui_chat_resp = client
+        .post(format!("{base}/api/chats"))
+        .bearer_auth("ui-secret")
+        .json(&json!({
+            "title": "Human Chat",
+            "agent_id": "mock",
+            "model": "mock-default",
+            "created_by": "spoofed-by-ui"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ui_chat_resp.status(), 201);
+    let ui_chat: Value = ui_chat_resp.json().await.unwrap();
+    let ui_chat_id = ui_chat["id"].as_str().unwrap().to_string();
+    assert!(
+        ui_chat["created_by"].is_null(),
+        "UI-created chat must ignore spoofed created_by"
+    );
+
+    // Agent A creates a chat (attempting to spoof created_by in JSON)
+    let agent_a = state.session_tokens.mint("team:pm", "claude", "/tmp");
+    let agent_b = state.session_tokens.mint("team:eng", "claude", "/tmp");
+
+    let agent_chat_resp = client
+        .post(format!("{base}/api/chats"))
+        .bearer_auth(&agent_a.token)
+        .json(&json!({
+            "title": "PM Bot Chat",
+            "agent_id": "mock",
+            "model": "mock-default",
+            "created_by": "team:eng"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(agent_chat_resp.status(), 201);
+    let agent_chat: Value = agent_chat_resp.json().await.unwrap();
+    let agent_chat_id = agent_chat["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        agent_chat["created_by"], "team:pm",
+        "created_by must come from session token, never JSON body"
+    );
+
+    // Verify ServerEvent::ChatUpdated was published for the bot-created chat
+    let mut saw_bot_chat_updated = false;
+    while let Ok(ev) = events_rx.try_recv() {
+        if let ServerEvent::ChatUpdated(c) = ev {
+            if c.id == agent_chat_id && c.created_by.as_deref() == Some("team:pm") {
+                saw_bot_chat_updated = true;
+            }
+        }
+    }
+    assert!(
+        saw_bot_chat_updated,
+        "POST /api/chats must broadcast ServerEvent::ChatUpdated"
+    );
+
+    // Agent B can READ both UI's chat and Agent A's chat
+    for cid in [&ui_chat_id, &agent_chat_id] {
+        assert_eq!(
+            client
+                .get(format!("{base}/api/chats/{cid}"))
+                .bearer_auth(&agent_b.token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/chats/{cid}/messages"))
+                .bearer_auth(&agent_b.token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+
+    // Agent B CANNOT send messages to or stop UI's chat or Agent A's chat
+    for cid in [&ui_chat_id, &agent_chat_id] {
+        let send_resp = client
+            .post(format!("{base}/api/chats/{cid}/messages"))
+            .bearer_auth(&agent_b.token)
+            .json(&json!({ "content": "hijack attempt" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(send_resp.status(), 403);
+        let send_body: Value = send_resp.json().await.unwrap();
+        assert_eq!(
+            send_body["error"],
+            "Agent sessions may only drive chats they created"
+        );
+
+        let stop_resp = client
+            .post(format!("{base}/api/chats/{cid}/stop"))
+            .bearer_auth(&agent_b.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stop_resp.status(), 403);
+        let stop_body: Value = stop_resp.json().await.unwrap();
+        assert_eq!(
+            stop_body["error"],
+            "Agent sessions may only drive chats they created"
+        );
+    }
+
+    // Agent A CAN stop its own chat
+    let own_stop = client
+        .post(format!("{base}/api/chats/{agent_chat_id}/stop"))
+        .bearer_auth(&agent_a.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(own_stop.status(), 200);
+
+    // 3. GET /api/agents must redact env values for AgentSession callers (not for UiClient)
+    let mut custom_env = std::collections::HashMap::new();
+    custom_env.insert("CUSTOM_API_KEY".to_string(), "sk-super-secret-value".to_string());
+    state
+        .agents
+        .upsert(crate::models::UpsertAgentReq {
+            id: "secret-agent".into(),
+            name: "Secret Agent".into(),
+            description: "Custom agent with secret env".into(),
+            transport: "acp".into(),
+            command: "echo".into(),
+            args: vec![],
+            env: custom_env,
+            default_model: "test".into(),
+            enabled: true,
+        })
+        .unwrap();
+
+    let ui_agents: Vec<Value> = client
+        .get(format!("{base}/api/agents"))
+        .bearer_auth("ui-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ui_secret_agent = ui_agents
+        .iter()
+        .find(|a| a["id"] == "secret-agent")
+        .expect("secret-agent should appear for UI");
+    assert_eq!(
+        ui_secret_agent["env"]["CUSTOM_API_KEY"],
+        "sk-super-secret-value"
+    );
+
+    let agent_agents: Vec<Value> = client
+        .get(format!("{base}/api/agents"))
+        .bearer_auth(&agent_a.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let redacted_agent = agent_agents
+        .iter()
+        .find(|a| a["id"] == "secret-agent")
+        .expect("secret-agent should appear for AgentSession");
+    assert_eq!(
+        redacted_agent["env"]["CUSTOM_API_KEY"], "",
+        "AgentSession must never see secret env values in GET /api/agents"
+    );
+
+    // 4. POST /api/chats for AgentSession:
+    //    - rejects targeting a branch without use_worktree (never switches primary repo)
+    //    - strips worktree_path, parent_chat_id, handoff_from_chat_id, quoted_text
+    let branch_no_wt_resp = client
+        .post(format!("{base}/api/chats"))
+        .bearer_auth(&agent_a.token)
+        .json(&json!({
+            "title": "Unsafe Branch Switch",
+            "branch": "other-branch",
+            "use_worktree": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(branch_no_wt_resp.status(), 400);
+    let branch_err: Value = branch_no_wt_resp.json().await.unwrap();
+    assert_eq!(
+        branch_err["error"],
+        "agents must use --worktree to target a branch"
+    );
+
+    let stripped_resp = client
+        .post(format!("{base}/api/chats"))
+        .bearer_auth(&agent_a.token)
+        .json(&json!({
+            "title": "Sanitized Agent Chat",
+            "worktree_path": "/tmp",
+            "parent_chat_id": ui_chat_id,
+            "handoff_from_chat_id": ui_chat_id,
+            "quoted_text": "forged quote"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stripped_resp.status(), 201);
+    let stripped_chat: Value = stripped_resp.json().await.unwrap();
+    assert!(stripped_chat["worktree_path"].is_null());
+    assert!(stripped_chat["parent_chat_id"].is_null());
+    assert!(stripped_chat["handoff_from_chat_id"].is_null());
+    assert!(stripped_chat["quoted_text"].is_null());
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_non_sse_chat_send_202_409_ws_broadcast_and_cli_roundtrip() {
+    std::env::set_var("MOCK_ACP_FAST", "1");
+    let cli = clankers_cli_bin();
+    let (addr, state, server_handle) = spawn_test_server("ui-secret").await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let mut settings = state.db.get_settings().unwrap();
+    settings.execution_mode = "Off".into();
+    state.db.save_settings(&settings).unwrap();
+
+    let agent_tok = state.session_tokens.mint("team:pm", "mock", "/tmp");
+
+    // Create a chat owned by the agent token
+    let created: Value = client
+        .post(format!("{base}/api/chats"))
+        .bearer_auth(&agent_tok.token)
+        .json(&json!({
+            "title": "Non-SSE Turn",
+            "agent_id": "mock",
+            "model": "mock-default"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let chat_id = created["id"].as_str().unwrap().to_string();
+
+    // Verify 409 Conflict when chat is already in active_streams
+    {
+        let (tx, _rx) = oneshot::channel::<()>();
+        state.active_streams.lock().await.insert(
+            chat_id.clone(),
+            crate::routes::ActiveStreamEntry {
+                stream_id: "synthetic-stream".into(),
+                cancel_tx: Some(tx),
+                snapshot: ActiveStreamSnapshot {
+                    chat_id: chat_id.clone(),
+                    content: String::new(),
+                    thoughts: vec![],
+                    tool_calls: vec![],
+                    plan: vec![],
+                    context_usage: None,
+                    started_at_ms: 0,
+                },
+            },
+        );
+    }
+    let conflict_resp = client
+        .post(format!("{base}/api/chats/{chat_id}/messages"))
+        .bearer_auth(&agent_tok.token)
+        .json(&json!({ "content": "should conflict" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), 409);
+    let conflict_body: Value = conflict_resp.json().await.unwrap();
+    assert_eq!(conflict_body["error"], "Chat is already streaming");
+
+    // Clear synthetic stream and test real 202 + WS broadcast
+    state.active_streams.lock().await.remove(&chat_id);
+    let mut events_rx = state.events.subscribe();
+
+    let send_resp = client
+        .post(format!("{base}/api/chats/{chat_id}/messages"))
+        .bearer_auth(&agent_tok.token)
+        .json(&json!({ "content": "Hello via non-SSE endpoint" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_resp.status(), 202);
+    let send_body: Value = send_resp.json().await.unwrap();
+    assert_eq!(send_body["stream_started"], true);
+    assert_eq!(send_body["chat"]["id"], chat_id);
+    assert_eq!(send_body["user_message"]["content"], "Hello via non-SSE endpoint");
+
+    // Collect WS events until ChatDone arrives
+    let mut saw_user_msg = false;
+    let mut saw_snapshot = false;
+    let mut saw_delta = false;
+    let mut saw_done = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline && !saw_done {
+        match tokio::time::timeout(Duration::from_millis(500), events_rx.recv()).await {
+            Ok(Ok(ServerEvent::ChatUserMessage(m))) if m.chat_id == chat_id => {
+                saw_user_msg = true;
+            }
+            Ok(Ok(ServerEvent::ChatStreamSnapshot(s))) if s.chat_id == chat_id => {
+                saw_snapshot = true;
+            }
+            Ok(Ok(ServerEvent::ChatDelta { chat_id: cid, .. })) if cid == chat_id => {
+                saw_delta = true;
+            }
+            Ok(Ok(ServerEvent::ChatDone {
+                chat_id: cid,
+                message,
+            })) if cid == chat_id => {
+                assert!(message.is_some(), "expected saved assistant message on ChatDone");
+                saw_done = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_user_msg, "expected ChatUserMessage WS event");
+    assert!(saw_snapshot, "expected ChatStreamSnapshot WS event");
+    assert!(saw_delta, "expected ChatDelta WS event");
+    assert!(saw_done, "expected ChatDone WS event");
+
+    let msgs = state.db.list_messages(&chat_id).unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].role, "user");
+    assert_eq!(msgs[1].role, "assistant");
+    assert!(!msgs[1].content.trim().is_empty());
+
+    // CLI roundtrip: `clankers chats create --prompt ... --wait --json`
+    let cli_create_out = Command::new(&cli)
+        .args([
+            "chats",
+            "create",
+            "--title",
+            "CLI Wait Chat",
+            "--agent",
+            "mock",
+            "--model",
+            "mock-default",
+            "--prompt",
+            "Reply to CLI wait test",
+            "--wait",
+            "--timeout",
+            "30",
+            "--json",
+        ])
+        .env("CLANKERS_API_URL", &base)
+        .env("CLANKERS_SESSION_TOKEN", &agent_tok.token)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        cli_create_out.status.success(),
+        "clankers chats create --wait failed: stderr={}",
+        String::from_utf8_lossy(&cli_create_out.stderr)
+    );
+    let assistant_msg: Value = serde_json::from_slice(&cli_create_out.stdout).unwrap();
+    assert_eq!(assistant_msg["role"], "assistant");
+    let cli_chat_id = assistant_msg["chat_id"].as_str().unwrap().to_string();
+    assert!(!assistant_msg["content"].as_str().unwrap().trim().is_empty());
+
+    // CLI read commands with agent session token
+    for args in [
+        vec!["chats", "list", "--json"],
+        vec!["chats", "get", &cli_chat_id, "--json"],
+        vec!["chats", "messages", &cli_chat_id, "--limit", "5", "--json"],
+        vec!["agents", "list", "--json"],
+        vec!["projects", "list", "--json"],
+        vec!["skills", "list", "--json"],
+        vec!["team", "status", "--json"],
+        vec!["team", "personas", "--json"],
+    ] {
+        let out = Command::new(&cli)
+            .args(&args)
+            .env("CLANKERS_API_URL", &base)
+            .env("CLANKERS_SESSION_TOKEN", &agent_tok.token)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "clankers {:?} failed: stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: Result<Value, _> = serde_json::from_slice(&out.stdout);
+        assert!(parsed.is_ok(), "clankers {:?} should return valid JSON", args);
+    }
+
+    // CLI `--wait` on an errored turn (on `chat_id`, which already has a prior assistant reply)
+    // must NOT return the previous turn's stale reply; it must exit 1 with a no-reply error.
+    let errored_turn_out = Command::new(&cli)
+        .args([
+            "chats",
+            "send",
+            &chat_id,
+            "--text",
+            "trigger_transient_error",
+            "--wait",
+            "--timeout",
+            "15",
+            "--json",
+        ])
+        .env("CLANKERS_API_URL", &base)
+        .env("CLANKERS_SESSION_TOKEN", &agent_tok.token)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        errored_turn_out.status.code(),
+        Some(1),
+        "expected exit code 1 when turn produces no reply, got {:?}, stdout={}, stderr={}",
+        errored_turn_out.status.code(),
+        String::from_utf8_lossy(&errored_turn_out.stdout),
+        String::from_utf8_lossy(&errored_turn_out.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&errored_turn_out.stderr)
+            .contains("turn produced no reply (see chat for error)"),
+        "expected no-reply error message, got: {}",
+        String::from_utf8_lossy(&errored_turn_out.stderr)
+    );
+
+    // CLI `--wait --timeout 1` exits with code 2 when stream does not finish in time
+    let mut ask_settings = state.db.get_settings().unwrap();
+    ask_settings.execution_mode = "Ask every time".into();
+    state.db.save_settings(&ask_settings).unwrap();
+
+    let timeout_out = Command::new(&cli)
+        .args([
+            "chats",
+            "send",
+            &cli_chat_id,
+            "--text",
+            "Please run envcheck with permission",
+            "--wait",
+            "--timeout",
+            "1",
+        ])
+        .env("CLANKERS_API_URL", &base)
+        .env("CLANKERS_SESSION_TOKEN", &agent_tok.token)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        timeout_out.status.code(),
+        Some(2),
+        "expected exit code 2 on --wait timeout, got {:?}, stderr={}",
+        timeout_out.status.code(),
+        String::from_utf8_lossy(&timeout_out.stderr)
+    );
+
+    // Clean up active stream and sessions
+    let _ = client
+        .post(format!("{base}/api/chats/{cli_chat_id}/stop"))
+        .bearer_auth(&agent_tok.token)
+        .send()
+        .await;
+    let _ = state.acp_manager.evict_chat_sessions(&chat_id).await;
+    let _ = state.acp_manager.evict_chat_sessions(&cli_chat_id).await;
     server_handle.abort();
 }

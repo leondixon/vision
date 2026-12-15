@@ -68,10 +68,13 @@ import {
   loadUiState,
   moveChatDrawerState,
   saveChatDrawerState,
+  saveComposerDraft,
   saveUiState,
   type ChatDrawerState,
   type ContextDrawerTab,
-  type SettingsTab
+  type SettingsTab,
+  type SidebarTab,
+  type WorkspaceView
 } from '../uiState';
 import {
   buildQuestionSideChatQuote,
@@ -92,6 +95,7 @@ import {
 } from '../changeGuide';
 import { swarmStore } from './swarm.svelte';
 import { teamStore } from './team.svelte';
+import type { TeamActionCard } from '../teamTypes';
 import type {
   AgentStatusView,
   AntigravityUsageResponse,
@@ -123,6 +127,24 @@ import type {
 } from '../types';
 
 export type ToastVariant = 'info' | 'success' | 'error';
+
+export interface ChatPreset {
+  projectId?: string | null;
+  branch?: string | null;
+  useWorktree?: boolean | null;
+  agentId?: string | null;
+  model?: string | null;
+}
+
+export interface TeamCardLink {
+  cardId: string;
+  title: string;
+}
+
+export interface ComposerPrefill {
+  text: string;
+  version: number;
+}
 
 export interface Toast {
   id: string;
@@ -288,6 +310,14 @@ class AppStore {
   editingProject = $state<Project | null>(null);
   lightboxAttachment = $state<Attachment | null>(null);
   toasts = $state<Toast[]>([]);
+  /** Center workspace: the chat transcript or the full-width Team feed. */
+  workspaceView = $state<WorkspaceView>(AppStore.initialUiState.workspaceView);
+  sidebarTab = $state<SidebarTab>(AppStore.initialUiState.sidebarTab);
+  /** Draft chat opened via a Team card's "Edit prompt"; the first send marks the card started. */
+  pendingTeamCardLink = $state<TeamCardLink | null>(null);
+  /** One-shot text for ChatComposer to load (consumed by the composer). */
+  composerPrefill = $state<ComposerPrefill | null>(null);
+  private composerPrefillSeq = 0;
   private static initialActiveChatId =
     getInitialThreadIdFromLocation() ?? AppStore.initialUiState.activeChatId;
   private static initialDrawerState = loadChatDrawerState(
@@ -362,7 +392,9 @@ class AppStore {
       contextDrawerOpen: this.contextDrawerOpen,
       contextDrawerTab: this.contextDrawerTab,
       settingsOpen: this.settingsOpen,
-      settingsTab: this.settingsTab
+      settingsTab: this.settingsTab,
+      workspaceView: this.workspaceView,
+      sidebarTab: this.sidebarTab
     });
     saveChatDrawerState(this.activeChatId, {
       open: this.contextDrawerOpen,
@@ -949,6 +981,10 @@ class AppStore {
   }
 
   newChat(presetProjectId?: string | null) {
+    this.workspaceView = 'chat';
+    this.sidebarTab = 'chats';
+    this.pendingTeamCardLink = null;
+    this.composerPrefill = null;
     const next = resolveNewChatDefaults({
       presetProjectId,
       activeChat: this.activeChat,
@@ -1125,6 +1161,10 @@ class AppStore {
   }
 
   async selectChat(chatId: string) {
+    this.workspaceView = 'chat';
+    this.sidebarTab = 'chats';
+    this.pendingTeamCardLink = null;
+    this.composerPrefill = null;
     if (this.activeChatId === chatId && this.messages.length > 0) return;
     const switchingChat = this.activeChatId !== chatId;
     if (switchingChat) {
@@ -1856,6 +1896,171 @@ class AppStore {
     void this.runMessageStream(chatId, payload, abort);
   }
 
+  // --- Team workspace ---------------------------------------------------------
+
+  openTeam(personaId: string | 'all') {
+    teamStore.setFilter(personaId);
+    this.workspaceView = 'team';
+    this.sidebarTab = 'team';
+    this.persistUiState();
+  }
+
+  showChatWorkspace() {
+    this.workspaceView = 'chat';
+    this.sidebarTab = 'chats';
+    this.persistUiState();
+  }
+
+  /**
+   * Applies a Team card's chat setup to the pending new chat. Cards may come from a remote
+   * brain whose project/agent ids don't exist here; those fall back to the current defaults.
+   */
+  applyChatPreset(preset: ChatPreset) {
+    if (this.activeChatId) return;
+    const warnings: string[] = [];
+
+    let gitTargetKnown = Boolean(this.pendingProjectId);
+    if (preset.projectId) {
+      const project = this.projects.find((p) => p.id === preset.projectId);
+      if (project) {
+        this.pendingProjectId = project.id;
+        this.syncPendingGitStateForProject(project.id);
+      } else {
+        gitTargetKnown = false;
+        warnings.push(`repo "${preset.projectId}"`);
+      }
+    }
+    // A branch named for an unknown remote repo is meaningless against the local default repo.
+    if (gitTargetKnown) {
+      if (preset.branch) this.pendingBranch = preset.branch;
+      if (typeof preset.useWorktree === 'boolean') this.pendingUseWorktree = preset.useWorktree;
+    }
+
+    if (preset.agentId) {
+      const agent = this.agents.find((a) => a.id === preset.agentId && a.enabled);
+      if (agent) {
+        this.pendingAgentId = agent.id;
+        this.pendingModel = preset.model || agent.default_model || this.pendingModel;
+      } else {
+        warnings.push(`agent "${preset.agentId}"`);
+      }
+    } else if (preset.model) {
+      this.pendingModel = preset.model;
+    }
+
+    const parsedEffort = parseModelEffort(this.pendingModel).effort;
+    if (parsedEffort) this.setEffort(parsedEffort);
+
+    if (warnings.length > 0) {
+      this.showToast(`Unknown ${warnings.join(' and ')} on this machine — using your defaults`, {
+        variant: 'info',
+        durationMs: 6000
+      });
+    }
+    void this.refreshSkills();
+  }
+
+  /** Opens http(s) URLs externally; anything else is refused. */
+  openExternalUrl(raw: string): boolean {
+    let url: URL;
+    try {
+      url = new URL(raw.trim());
+    } catch {
+      this.showToast(`Invalid link: ${raw}`, { variant: 'error' });
+      return false;
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      this.showToast('Only http:// and https:// links can be opened', { variant: 'error' });
+      return false;
+    }
+    if (window.clankers?.openExternal) {
+      void window.clankers.openExternal(url.href);
+    } else {
+      window.open(url.href, '_blank', 'noopener,noreferrer');
+    }
+    return true;
+  }
+
+  /** Runs a Team card's primary action. `mode: 'edit'` drafts a start_chat card without sending. */
+  async startChatFromCard(card: TeamActionCard, mode: 'send' | 'edit' = 'send'): Promise<boolean> {
+    switch (card.actionType) {
+      case 'open_chat': {
+        const chatId = card.chatId ?? card.startedChatId;
+        const chat = chatId ? this.chats.find((c) => c.id === chatId) : undefined;
+        if (!chatId || !chat) {
+          this.showToast(`The chat for ${card.refCode} isn't on this machine`, { variant: 'error' });
+          return false;
+        }
+        await this.selectChat(chatId);
+        if (card.status === 'pending') {
+          const projectName = this.projects.find((p) => p.id === chat.project_id)?.name ?? null;
+          await teamStore.markCardStarted(card.id, chatId, chat.title, projectName);
+        }
+        return true;
+      }
+      case 'open_url': {
+        if (!card.url) {
+          this.showToast(`${card.refCode} has no link to open`, { variant: 'error' });
+          return false;
+        }
+        if (!this.openExternalUrl(card.url)) return false;
+        // Acting on a link card resolves it so it stops counting as pending.
+        if (card.status === 'pending') await teamStore.markCardStarted(card.id, null);
+        return true;
+      }
+      case 'confirm': {
+        await teamStore.approveCard(card.id);
+        return true;
+      }
+      case 'start_chat':
+        return mode === 'edit' ? this.draftChatFromCard(card) : this.sendChatFromCard(card);
+    }
+  }
+
+  private async sendChatFromCard(card: TeamActionCard): Promise<boolean> {
+    const contextItems = card.contextItem ? [card.contextItem] : [];
+    if (!card.suggestedPrompt.trim() && contextItems.length === 0) {
+      return this.draftChatFromCard(card);
+    }
+    this.newChat();
+    this.applyChatPreset(card);
+    const started = await this.sendMessage(card.suggestedPrompt, [], contextItems);
+    const chatId = this.activeChatId;
+    if (!started || !chatId) {
+      throw new Error(`Could not start a chat for ${card.refCode}`);
+    }
+    const chat = this.activeChat;
+    await teamStore.markCardStarted(
+      card.id,
+      chatId,
+      chat?.title && chat.title !== 'New Chat' ? chat.title : card.title,
+      this.activeProject?.name ?? null
+    );
+    this.showToast(`Started chat for ${card.refCode}`, { variant: 'success' });
+    return true;
+  }
+
+  private draftChatFromCard(card: TeamActionCard): boolean {
+    this.newChat();
+    this.applyChatPreset(card);
+    this.pendingContextItems = card.contextItem ? [card.contextItem] : [];
+    saveComposerDraft(null, card.suggestedPrompt);
+    this.composerPrefill = { text: card.suggestedPrompt, version: ++this.composerPrefillSeq };
+    this.pendingTeamCardLink = { cardId: card.id, title: card.title };
+    return true;
+  }
+
+  dismissTeamCardLink() {
+    this.pendingTeamCardLink = null;
+  }
+
+  consumeComposerPrefill(version: number): string | null {
+    const prefill = this.composerPrefill;
+    if (!prefill || prefill.version !== version) return null;
+    this.composerPrefill = null;
+    return prefill.text;
+  }
+
   async sendMessage(
     content: string,
     attachments: Attachment[] = [],
@@ -1923,6 +2128,13 @@ class AppStore {
           this.messages = [];
         }
         chatId = created.id;
+        const link = this.pendingTeamCardLink;
+        if (link) {
+          this.pendingTeamCardLink = null;
+          const projectName =
+            this.projects.find((p) => p.id === created.project_id)?.name ?? null;
+          void teamStore.markCardStarted(link.cardId, created.id, link.title, projectName);
+        }
       } catch (e: any) {
         this.showToast(e?.message || 'Failed to create chat', 5000);
         return false;
@@ -2473,6 +2685,15 @@ class AppStore {
   }
 
   toggleContextDrawer(tab?: ContextDrawerTab) {
+    // The drawer only renders inside the chat workspace, so from Team it always opens.
+    if (this.workspaceView === 'team') {
+      this.showChatWorkspace();
+      this.contextDrawerOpen = true;
+      if (tab) this.contextDrawerTab = tab;
+      this.persistUiState();
+      if (this.contextDrawerTab === 'diff') void this.refreshActiveDiff();
+      return;
+    }
     if (tab && this.contextDrawerOpen && this.contextDrawerTab !== tab) {
       this.contextDrawerTab = tab;
       this.persistUiState();

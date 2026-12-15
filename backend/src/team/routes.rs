@@ -1,18 +1,31 @@
-use crate::routes::AppState;
+use crate::routes::{AppState, AuthContext};
+use crate::team::auth::{self as team_auth, TeamPrincipal};
 use crate::team::db::{self as team_db, DeletePersonaError};
 use crate::team::models::{
-    CreatePersonaReq, CreateTeamMessageReq, CreateTeamMessageResponse, TeamStateResponse,
-    TeamWsEvent, UpdateCardStatusReq, UpdatePersonaReq, UpsertChatOutcomeReq,
+    is_valid_card_action_type, is_valid_card_kind, is_valid_persona_runtime,
+    is_valid_trigger_source, CreatePersonaReq, CreateTeamMessageReq, CreateTeamMessageResponse,
+    NewActionCard, PersonaPostReq, TeamStateResponse, TeamWsEvent, TriggerPersonaReq,
+    UpdateCardStatusReq, UpdatePersonaReq, UpsertChatOutcomeReq,
 };
 use crate::ws::ServerEvent;
 use axum::{
-    extract::{Path, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, patch, post},
     Json, Router,
 };
+use serde::Deserialize;
 use serde_json::json;
+
+const MAX_TRIGGER_EVENT_CHARS: usize = 4000;
+const MAX_TRIGGER_PAYLOAD_BYTES: usize = 32 * 1024; // 32 KiB
+const MAX_POST_TEXT_CHARS: usize = 8000;
+
+#[derive(Debug, Deserialize)]
+struct ListTriggersQuery {
+    limit: Option<usize>,
+}
 
 pub fn team_router() -> Router<AppState> {
     Router::new()
@@ -23,6 +36,10 @@ pub fn team_router() -> Router<AppState> {
             patch(update_persona).delete(delete_persona),
         )
         .route("/api/team/personas/{id}/run", post(run_persona))
+        .route("/api/team/personas/{id}/trigger", post(trigger_persona))
+        .route("/api/team/personas/{id}/triggers", get(list_persona_triggers))
+        .route("/api/team/personas/{id}/post", post(post_as_persona))
+        .route("/api/team/personas/{id}/stop", post(stop_persona))
         .route("/api/team/run", post(run_all_personas))
         .route("/api/team/messages", post(create_team_message))
         .route("/api/team/cards/{id}/status", post(update_card_status))
@@ -34,8 +51,27 @@ fn err_resp(status: StatusCode, msg: String) -> Response {
     (status, Json(json!({ "error": msg }))).into_response()
 }
 
+fn validate_acp_agent(state: &AppState, runtime: &str, agent_id: Option<&str>) -> Result<(), String> {
+    if runtime != "acp" {
+        return Ok(());
+    }
+    let aid = agent_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "agent_id is required when runtime is 'acp'".to_string())?;
+    let Some(agent) = state.agents.get(aid) else {
+        return Err(format!("Unknown agent_id '{aid}'"));
+    };
+    if !agent.enabled {
+        return Err(format!("Agent '{aid}' is disabled"));
+    }
+    Ok(())
+}
+
 async fn load_state_response(state: &AppState) -> Result<TeamStateResponse, String> {
-    let personas = team_db::list_personas(&state.db)?;
+    let personas = state
+        .team
+        .hydrate_personas(team_db::list_personas(&state.db)?);
     let messages = team_db::list_messages(&state.db)?;
     let chat_outcomes = team_db::list_chat_outcomes(&state.db)?;
     let runner = state.team.runner_info().await;
@@ -58,8 +94,32 @@ async fn create_persona(
     State(state): State<AppState>,
     Json(req): Json<CreatePersonaReq>,
 ) -> Response {
+    let runtime = req
+        .runtime
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "llm".to_string());
+    if !is_valid_persona_runtime(&runtime) {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid persona runtime '{runtime}': expected 'llm', 'acp', or 'cursor'"),
+        );
+    }
+    if let Err(e) = validate_acp_agent(&state, &runtime, req.agent_id.as_deref()) {
+        return err_resp(StatusCode::BAD_REQUEST, e);
+    }
+
     match team_db::create_persona(&state.db, req) {
         Ok(persona) => {
+            if let Err(e) = state.team.sync_persona_workspace(&state, &persona) {
+                eprintln!(
+                    "Warning: failed to sync workspace for new persona '{}': {e}",
+                    persona.id
+                );
+            }
+            let persona = state.team.hydrate_persona(persona);
             state
                 .events
                 .publish(ServerEvent::Team(TeamWsEvent::PersonaUpdated {
@@ -76,8 +136,56 @@ async fn update_persona(
     Path(id): Path<String>,
     Json(req): Json<UpdatePersonaReq>,
 ) -> Response {
+    let existing = match team_db::get_persona(&state.db, &id) {
+        Ok(Some(p)) => p,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, format!("Persona '{id}' not found")),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let next_runtime = match req.runtime.as_deref().map(str::trim) {
+        Some(r) => {
+            let norm = r.to_ascii_lowercase();
+            if !is_valid_persona_runtime(&norm) {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid persona runtime '{norm}': expected 'llm', 'acp', or 'cursor'"),
+                );
+            }
+            norm
+        }
+        None => existing.runtime.clone(),
+    };
+
+    let next_agent_id: Option<String> = match &req.agent_id {
+        Some(opt) => opt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        None => existing.agent_id.clone(),
+    };
+
+    if let Err(e) = validate_acp_agent(&state, &next_runtime, next_agent_id.as_deref()) {
+        return err_resp(StatusCode::BAD_REQUEST, e);
+    }
+
+    let runtime_changed = existing.runtime != next_runtime;
+
     match team_db::update_persona(&state.db, &id, req) {
         Ok(Some(persona)) => {
+            if runtime_changed {
+                state
+                    .acp_manager
+                    .evict_chat_sessions(&format!("team:{id}"))
+                    .await;
+            }
+            if let Err(e) = state.team.sync_persona_workspace(&state, &persona) {
+                eprintln!(
+                    "Warning: failed to sync workspace for updated persona '{}': {e}",
+                    persona.id
+                );
+            }
+            let persona = state.team.hydrate_persona(persona);
             state
                 .events
                 .publish(ServerEvent::Team(TeamWsEvent::PersonaUpdated {
@@ -93,6 +201,7 @@ async fn update_persona(
 async fn delete_persona(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match team_db::delete_persona(&state.db, &id) {
         Ok(()) => {
+            state.team.cleanup_deleted_persona(&state, &id).await;
             state
                 .events
                 .publish(ServerEvent::Team(TeamWsEvent::PersonaDeleted {
@@ -109,6 +218,321 @@ async fn delete_persona(State(state): State<AppState>, Path(id): Path<String>) -
         ),
         Err(DeletePersonaError::Db(e)) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
+}
+
+async fn trigger_persona(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(req): Json<TriggerPersonaReq>,
+) -> Response {
+    let caller = team_auth::principal(auth_ext);
+    if !caller.can_trigger(&id) {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            format!("Automation token cannot trigger persona '{id}'"),
+        );
+    }
+    if caller.is_self_trigger(&id) {
+        return err_resp(
+            StatusCode::CONFLICT,
+            format!("Persona '{id}' cannot trigger itself"),
+        );
+    }
+
+    let event = req.event.trim().to_string();
+    if event.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Trigger event is required".to_string());
+    }
+    if event.chars().count() > MAX_TRIGGER_EVENT_CHARS {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("Trigger event exceeds {MAX_TRIGGER_EVENT_CHARS} characters"),
+        );
+    }
+
+    let source = req
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "manual".to_string());
+    if !is_valid_trigger_source(&source) {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("Invalid trigger source '{source}': must match ^[a-z0-9_-]{{1,64}}$"),
+        );
+    }
+
+    if let Some(ref payload) = req.payload {
+        match serde_json::to_vec(payload) {
+            Ok(bytes) if bytes.len() > MAX_TRIGGER_PAYLOAD_BYTES => {
+                return err_resp(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "Trigger payload exceeds {} bytes (got {} bytes)",
+                        MAX_TRIGGER_PAYLOAD_BYTES,
+                        bytes.len()
+                    ),
+                );
+            }
+            Err(e) => {
+                return err_resp(StatusCode::BAD_REQUEST, format!("Invalid payload JSON: {e}"));
+            }
+            _ => {}
+        }
+    }
+
+    let persona = match team_db::get_persona(&state.db, &id) {
+        Ok(Some(p)) => p,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, format!("Persona '{id}' not found")),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    if !persona.enabled {
+        return err_resp(
+            StatusCode::CONFLICT,
+            format!("Persona '{id}' is disabled"),
+        );
+    }
+
+    if !state.team.check_and_record_trigger_rate(&id) {
+        return err_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Rate limit exceeded for persona '{id}' (max 30 triggers/minute)"),
+        );
+    }
+
+    match state.team.enqueue_trigger(
+        state.clone(),
+        persona,
+        event,
+        source,
+        req.payload,
+        req.dedupe_key,
+    ) {
+        Ok(resp) => (StatusCode::ACCEPTED, Json(resp)).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn list_persona_triggers(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ListTriggersQuery>,
+) -> Response {
+    match team_db::get_persona(&state.db, &id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, format!("Persona '{id}' not found")),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    let limit = query.limit.unwrap_or(20).clamp(1, 200);
+    match team_db::list_triggers(&state.db, &id, limit) {
+        Ok(triggers) => Json(triggers).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn post_as_persona(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(req): Json<PersonaPostReq>,
+) -> Response {
+    let caller = team_auth::principal(auth_ext);
+    if !caller.can_post_as(&id) {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            format!("Caller is not allowed to post as persona '{id}'"),
+        );
+    }
+
+    match team_db::get_persona(&state.db, &id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, format!("Persona '{id}' not found")),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+
+    let text = req.text.trim();
+    if text.chars().count() > MAX_POST_TEXT_CHARS {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("Post text exceeds {MAX_POST_TEXT_CHARS} characters"),
+        );
+    }
+    if text.is_empty() && req.action_card.is_none() {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Post text is required when action_card is not provided".to_string(),
+        );
+    }
+
+    let new_card = if let Some(card_req) = req.action_card {
+        let ref_code = card_req.ref_code.trim().to_uppercase();
+        if ref_code.is_empty() {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "action_card.ref_code is required".to_string(),
+            );
+        }
+        let title = card_req.title.trim().to_string();
+        if title.is_empty() {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "action_card.title is required".to_string(),
+            );
+        }
+        let kind = card_req.kind.trim().to_ascii_lowercase();
+        if !is_valid_card_kind(&kind) {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid action_card.kind '{kind}': expected linear, pr, qa, or chat"),
+            );
+        }
+        let action_type = card_req.action_type.trim().to_ascii_lowercase();
+        if !is_valid_card_action_type(&action_type) {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Invalid action_card.action_type '{action_type}': expected start_chat, open_chat, open_url, or confirm"
+                ),
+            );
+        }
+
+        let project_id = card_req
+            .project_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref pid) = project_id {
+            match state.db.get_project(pid) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return err_resp(
+                        StatusCode::BAD_REQUEST,
+                        format!("Unknown project_id '{pid}'"),
+                    );
+                }
+                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+            }
+        }
+
+        let agent_id = card_req
+            .agent_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref aid) = agent_id {
+            if state.agents.get(aid).is_none() {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    format!("Unknown agent_id '{aid}'"),
+                );
+            }
+        }
+
+        let url = card_req
+            .url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(ref u) = url {
+            if !(u.starts_with("http://") || u.starts_with("https://")) {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "action_card.url must start with http:// or https://".to_string(),
+                );
+            }
+        }
+
+        match team_db::find_card_id_by_ref_code(&state.db, &ref_code) {
+            Ok(Some(existing_card_id)) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": format!("Action card with ref_code '{ref_code}' already exists"),
+                        "card_id": existing_card_id
+                    })),
+                )
+                    .into_response();
+            }
+            Ok(None) => {}
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        }
+
+        Some(NewActionCard {
+            id: None,
+            kind,
+            ref_code,
+            title,
+            summary: card_req.summary.trim().to_string(),
+            tags: card_req
+                .tags
+                .into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect(),
+            suggested_prompt: card_req.suggested_prompt.trim().to_string(),
+            context_item: card_req.context_item,
+            action_type,
+            action_label: card_req
+                .action_label
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            project_id,
+            branch: card_req
+                .branch
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            use_worktree: card_req.use_worktree,
+            agent_id,
+            model: card_req
+                .model
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            url,
+            target_chat_id: card_req
+                .target_chat_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        })
+    } else {
+        None
+    };
+
+    let msg = match team_db::create_message(&state.db, "persona", Some(&id), text, new_card) {
+        Ok(m) => m,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    if caller.is_same_persona(&id) {
+        state.team.mark_turn_posted(&id, &msg.id);
+    }
+
+    if let Some(trg_id) = req
+        .reply_to_trigger_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = team_db::set_trigger_message_id(&state.db, trg_id, &id, &msg.id);
+    }
+
+    state
+        .events
+        .publish(ServerEvent::Team(TeamWsEvent::MessageCreated {
+            message: msg.clone(),
+        }));
+
+    (StatusCode::CREATED, Json(msg)).into_response()
+}
+
+async fn stop_persona(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match team_db::get_persona(&state.db, &id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, format!("Persona '{id}' not found")),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    let stopped = state.team.stop_persona(&id);
+    Json(json!({ "stopped": stopped })).into_response()
 }
 
 async fn create_team_message(
@@ -154,15 +578,69 @@ async fn create_team_message(
 async fn update_card_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    auth_ext: Option<Extension<AuthContext>>,
     Json(req): Json<UpdateCardStatusReq>,
 ) -> Response {
-    match team_db::update_card_status(&state.db, &id, &req.status, req.started_chat_id) {
-        Ok(Some(card)) => {
+    let caller = team_auth::principal(auth_ext);
+    let next_status = req.status.trim();
+
+    if caller != TeamPrincipal::Ui {
+        if next_status == "approved" {
+            return err_resp(
+                StatusCode::FORBIDDEN,
+                "Only UI clients may approve action cards".to_string(),
+            );
+        }
+        if next_status == "dismissed" {
+            match team_db::get_card(&state.db, &id) {
+                Ok(Some(existing)) if existing.action_type == "confirm" => {
+                    return err_resp(
+                        StatusCode::FORBIDDEN,
+                        "Only UI clients may dismiss confirm action cards".to_string(),
+                    );
+                }
+                Ok(None) => {
+                    return err_resp(StatusCode::NOT_FOUND, format!("Action card '{id}' not found"));
+                }
+                Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+                _ => {}
+            }
+        }
+    }
+
+    match team_db::update_card_status_returning_prev(&state.db, &id, next_status, req.started_chat_id)
+    {
+        Ok(Some((card, prev_status))) => {
             state
                 .events
                 .publish(ServerEvent::Team(TeamWsEvent::CardUpdated {
                     card: card.clone(),
                 }));
+
+            // Confirm-card transition triggers the owning persona (atomic prev_status check).
+            if card.action_type == "confirm"
+                && matches!(card.status.as_str(), "approved" | "dismissed")
+                && prev_status != card.status
+            {
+                if let Ok(Some(owner_pid)) = team_db::get_card_owner_persona_id(&state.db, &card.id)
+                {
+                    if let Ok(Some(persona)) = team_db::get_persona(&state.db, &owner_pid) {
+                        if persona.enabled {
+                            let event = format!("Card {} {} by user", card.ref_code, card.status);
+                            let payload = Some(json!({ "card": &card }));
+                            let _ = state.team.enqueue_trigger(
+                                state.clone(),
+                                persona,
+                                event,
+                                "card".to_string(),
+                                payload,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+
             Json(card).into_response()
         }
         Ok(None) => err_resp(StatusCode::NOT_FOUND, format!("Action card '{id}' not found")),
@@ -170,7 +648,41 @@ async fn update_card_status(
     }
 }
 
-async fn run_persona(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn run_persona(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    auth_ext: Option<Extension<AuthContext>>,
+) -> Response {
+    let caller = team_auth::principal(auth_ext);
+    if !caller.can_trigger(&id) {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            format!("Automation token cannot run persona '{id}'"),
+        );
+    }
+    if caller.is_self_trigger(&id) {
+        return err_resp(
+            StatusCode::CONFLICT,
+            format!("Persona '{id}' cannot trigger itself"),
+        );
+    }
+    if caller != TeamPrincipal::Ui {
+        let persona = match team_db::get_persona(&state.db, &id) {
+            Ok(Some(p)) => p,
+            Ok(None) => return err_resp(StatusCode::NOT_FOUND, format!("Persona '{id}' not found")),
+            Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        if !persona.enabled {
+            return err_resp(StatusCode::CONFLICT, format!("Persona '{id}' is disabled"));
+        }
+        if !state.team.check_and_record_trigger_rate(&id) {
+            return err_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("Rate limit exceeded for persona '{id}' (max 30 triggers/minute)"),
+            );
+        }
+    }
+
     match state
         .team
         .trigger_persona_check(state.clone(), id.clone(), true)
@@ -182,7 +694,11 @@ async fn run_persona(State(state): State<AppState>, Path(id): Path<String>) -> R
     }
 }
 
-async fn run_all_personas(State(state): State<AppState>) -> Response {
+async fn run_all_personas(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+) -> Response {
+    let caller = team_auth::principal(auth_ext);
     let personas = match team_db::list_personas(&state.db) {
         Ok(p) => p,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -190,6 +706,12 @@ async fn run_all_personas(State(state): State<AppState>) -> Response {
 
     let mut started_ids = Vec::new();
     for p in personas.into_iter().filter(|p| p.enabled) {
+        if !caller.can_trigger(&p.id) || caller.is_self_trigger(&p.id) {
+            continue;
+        }
+        if caller != TeamPrincipal::Ui && !state.team.check_and_record_trigger_rate(&p.id) {
+            continue;
+        }
         if let Ok(true) = state
             .team
             .trigger_persona_check(state.clone(), p.id.clone(), true)
@@ -233,10 +755,14 @@ async fn reset_team(State(state): State<AppState>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp_manager::SessionTokenInfo;
     use crate::agent_registry::AgentRegistry;
     use crate::build_app;
     use crate::db::Database;
+    use crate::models::CreateProjectReq;
+    use axum::middleware;
     use serde_json::Value;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::net::TcpListener;
@@ -254,6 +780,29 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (addr, state, handle)
+    }
+
+    async fn spawn_team_router_with_auth(
+        state: AppState,
+        injected_ctx: AuthContext,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = team_router()
+            .with_state(state)
+            .layer(middleware::from_fn(
+                move |mut req: axum::extract::Request, next: middleware::Next| {
+                    let ctx = injected_ctx.clone();
+                    async move {
+                        req.extensions_mut().insert(ctx);
+                        next.run(req).await
+                    }
+                },
+            ));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, handle)
     }
 
     #[tokio::test]
@@ -284,8 +833,12 @@ mod tests {
         assert_eq!(state_res["personas"].as_array().unwrap().len(), 3);
         assert_eq!(state_res["messages"].as_array().unwrap().len(), 3);
         assert!(state_res["runner"]["running_persona_ids"].is_array());
+        // Derived workspace_dir is populated and absolute
+        let pm_ws = state_res["personas"][0]["workspace_dir"].as_str().unwrap();
+        assert!(PathBuf::from(pm_ws).is_absolute());
+        assert!(pm_ws.ends_with("/pm"));
 
-        // 2. POST /api/team/personas -> 201
+        // 2. POST /api/team/personas -> 201 (and workspace created!)
         let create_resp = client
             .post(format!("{base}/api/team/personas"))
             .bearer_auth("team-secret")
@@ -304,6 +857,11 @@ mod tests {
         let custom_id = created["id"].as_str().unwrap().to_string();
         assert_eq!(created["initials"], "RC");
         assert_eq!(created["is_builtin"], false);
+        assert_eq!(created["runtime"], "llm");
+        let custom_ws = PathBuf::from(created["workspace_dir"].as_str().unwrap());
+        assert!(custom_ws.join("INSTRUCTIONS.md").is_file());
+        assert!(custom_ws.join(".clankers/env").is_file());
+        assert!(custom_ws.join("bin/trigger").is_file());
 
         // 3. PATCH /api/team/personas/{id}
         let patched: Value = client
@@ -319,7 +877,7 @@ mod tests {
         assert_eq!(patched["role"], "Release Eng");
         assert_eq!(patched["enabled"], false);
 
-        // 4. DELETE builtin -> 400; DELETE custom -> 200
+        // 4. DELETE builtin -> 400; DELETE custom -> 200 (moves workspace to .trash)
         let del_builtin = client
             .delete(format!("{base}/api/team/personas/pm"))
             .bearer_auth("team-secret")
@@ -338,6 +896,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_custom["deleted"], true);
+        assert!(!custom_ws.exists());
+        assert!(state.team.workspace_root().join(".trash").is_dir());
 
         // 5. POST /api/team/messages -> user_message + reply_pending + async persona reply
         let msg_res: Value = client
@@ -407,7 +967,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(outcome_res["chat_id"], "local-chat-99");
-        let card_156 = team_db::get_card(&state.db, "card-eng-156").unwrap().unwrap();
+        let card_156 = team_db::get_card(&state.db, "card-eng-156")
+            .unwrap()
+            .unwrap();
         assert_eq!(card_156.status, "started");
         assert_eq!(card_156.started_chat_id.as_deref(), Some("local-chat-99"));
 
@@ -479,6 +1041,712 @@ mod tests {
                 saw_types
             );
         }
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_persona_runtime_validation_trigger_limits_and_ws_events() {
+        let (addr, state, handle) = spawn_team_server("secret").await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+        let mut rx = state.events.subscribe();
+
+        // ACP runtime without agent_id -> 400
+        let bad_acp = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("secret")
+            .json(&json!({
+                "name": "Bad ACP",
+                "role": "Bot",
+                "runtime": "acp"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_acp.status(), StatusCode::BAD_REQUEST);
+
+        // ACP runtime with unknown agent_id -> 400
+        let bad_agent = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("secret")
+            .json(&json!({
+                "name": "Bad ACP 2",
+                "role": "Bot",
+                "runtime": "acp",
+                "agent_id": "nonexistent-agent"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_agent.status(), StatusCode::BAD_REQUEST);
+
+        // ACP runtime with enabled agent ("mock") -> 201
+        let good_acp = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("secret")
+            .json(&json!({
+                "name": "Mock Bot",
+                "role": "Bot",
+                "runtime": "acp",
+                "agent_id": "mock",
+                "model": "mock-default"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(good_acp.status(), StatusCode::CREATED);
+        let acp_val: Value = good_acp.json().await.unwrap();
+        let bot_id = acp_val["id"].as_str().unwrap().to_string();
+        assert_eq!(acp_val["runtime"], "acp");
+        assert_eq!(acp_val["agent_id"], "mock");
+
+        // Trigger validation: empty event -> 400
+        let empty_ev = client
+            .post(format!("{base}/api/team/personas/pm/trigger"))
+            .bearer_auth("secret")
+            .json(&json!({ "event": "   " }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty_ev.status(), StatusCode::BAD_REQUEST);
+
+        // Trigger payload > 32 KiB -> 413
+        let big_payload = "a".repeat(33 * 1024);
+        let too_big = client
+            .post(format!("{base}/api/team/personas/pm/trigger"))
+            .bearer_auth("secret")
+            .json(&json!({ "event": "big", "payload": { "data": big_payload } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Unknown persona -> 404
+        let not_found = client
+            .post(format!("{base}/api/team/personas/does-not-exist/trigger"))
+            .bearer_auth("secret")
+            .json(&json!({ "event": "ping" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+        // Disabled persona -> 409
+        let _ = client
+            .patch(format!("{base}/api/team/personas/{bot_id}"))
+            .bearer_auth("secret")
+            .json(&json!({ "enabled": false }))
+            .send()
+            .await
+            .unwrap();
+        let disabled_trig = client
+            .post(format!("{base}/api/team/personas/{bot_id}/trigger"))
+            .bearer_auth("secret")
+            .json(&json!({ "event": "wake up" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disabled_trig.status(), StatusCode::CONFLICT);
+
+        // Valid trigger on pm -> 202 + team_trigger_updated WS event + GET /triggers
+        let trig_resp = client
+            .post(format!("{base}/api/team/personas/pm/trigger"))
+            .bearer_auth("secret")
+            .json(&json!({
+                "event": "Check linear backlog",
+                "source": "github_webhook",
+                "payload": { "repo": "clankers" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(trig_resp.status(), StatusCode::ACCEPTED);
+        let trig_val: Value = trig_resp.json().await.unwrap();
+        assert_eq!(trig_val["persona_id"], "pm");
+        assert!(trig_val["trigger_id"].as_str().unwrap().starts_with("trg_"));
+        assert_eq!(trig_val["runtime"], "llm");
+
+        // Poll briefly for LLM trigger turn to finish
+        let mut list_res = Value::Null;
+        for _ in 0..80 {
+            let res: Value = client
+                .get(format!("{base}/api/team/personas/pm/triggers?limit=5"))
+                .bearer_auth("secret")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if res
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|t| t["status"].as_str())
+                == Some("done")
+            {
+                list_res = res;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(list_res.as_array().unwrap().len(), 1);
+        assert_eq!(list_res[0]["source"], "github_webhook");
+        assert_eq!(list_res[0]["status"], "done");
+
+        // Rate limit: 30 triggers/minute on qa -> 31st returns 429
+        let _hold = state.team.test_hold_running_slot("qa");
+        for i in 0..30 {
+            let r = client
+                .post(format!("{base}/api/team/personas/qa/trigger"))
+                .bearer_auth("secret")
+                .json(&json!({ "event": format!("burst {i}") }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::ACCEPTED, "expected 202 on call {i}");
+        }
+        let r31 = client
+            .post(format!("{base}/api/team/personas/qa/trigger"))
+            .bearer_auth("secret")
+            .json(&json!({ "event": "burst 31" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r31.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // POST /api/team/personas/qa/stop returns stopped: true while running
+        let stop_res: Value = client
+            .post(format!("{base}/api/team/personas/qa/stop"))
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stop_res["stopped"], true);
+        let _ = state.team.test_release_running_slot("qa");
+
+        // Verify flat team_trigger_updated WS event was emitted
+        let mut saw_trigger_ws = false;
+        while let Ok(ev) = rx.try_recv() {
+            let raw = ev.to_ws_json().unwrap();
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            if v["type"] == "team_trigger_updated" {
+                assert!(v.get("payload").is_none());
+                assert!(v["trigger"]["id"].as_str().unwrap().starts_with("trg_"));
+                saw_trigger_ws = true;
+            }
+        }
+        assert!(saw_trigger_ws, "expected team_trigger_updated WS event");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_persona_post_validation_duplicate_ref_and_confirm_card_trigger() {
+        let (addr, state, handle) = spawn_team_server("secret").await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Create a real project so project_id validation can pass for valid id and fail for unknown id
+        let proj = state
+            .db
+            .create_project(CreateProjectReq {
+                name: "Clankers".into(),
+                description: String::new(),
+                path: Some("/tmp".into()),
+                color: "#1884fc".into(),
+            })
+            .unwrap();
+
+        // Empty text without card -> 400
+        let bad_empty = client
+            .post(format!("{base}/api/team/personas/pm/post"))
+            .bearer_auth("secret")
+            .json(&json!({ "text": "   " }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_empty.status(), StatusCode::BAD_REQUEST);
+
+        // Unknown project_id -> 400
+        let bad_proj = client
+            .post(format!("{base}/api/team/personas/pm/post"))
+            .bearer_auth("secret")
+            .json(&json!({
+                "text": "Card with unknown project",
+                "action_card": {
+                    "ref_code": "BAD-PROJ-1",
+                    "title": "Bad project",
+                    "project_id": "no-such-project"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_proj.status(), StatusCode::BAD_REQUEST);
+
+        // Unknown agent_id -> 400
+        let bad_agent = client
+            .post(format!("{base}/api/team/personas/pm/post"))
+            .bearer_auth("secret")
+            .json(&json!({
+                "text": "Card with unknown agent",
+                "action_card": {
+                    "ref_code": "BAD-AGENT-1",
+                    "title": "Bad agent",
+                    "agent_id": "no-such-agent"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_agent.status(), StatusCode::BAD_REQUEST);
+
+        // Valid confirm card post -> 201 (even with empty text because action_card is present!)
+        let post_resp = client
+            .post(format!("{base}/api/team/personas/pm/post"))
+            .bearer_auth("secret")
+            .json(&json!({
+                "text": "",
+                "action_card": {
+                    "kind": "pr",
+                    "ref_code": "conf-101",
+                    "title": "Approve migration",
+                    "summary": "Ready to run schema migration",
+                    "action_type": "confirm",
+                    "action_label": "Approve Migration",
+                    "project_id": proj.id,
+                    "branch": "main",
+                    "use_worktree": true,
+                    "agent_id": "mock",
+                    "model": "mock-default",
+                    "chat_id": "existing-chat-1"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::CREATED);
+        let msg: Value = post_resp.json().await.unwrap();
+        assert_eq!(msg["author_kind"], "persona");
+        assert_eq!(msg["persona_id"], "pm");
+        let card = &msg["action_card"];
+        let card_id = card["id"].as_str().unwrap().to_string();
+        assert_eq!(card["ref_code"], "CONF-101"); // uppercased
+        assert_eq!(card["action_type"], "confirm");
+        assert_eq!(card["action_label"], "Approve Migration");
+        assert_eq!(card["chat_id"], "existing-chat-1");
+
+        // Duplicate ref_code -> 409 with card_id
+        let dup_resp = client
+            .post(format!("{base}/api/team/personas/eng/post"))
+            .bearer_auth("secret")
+            .json(&json!({
+                "text": "Duplicate",
+                "action_card": {
+                    "ref_code": "CONF-101",
+                    "title": "Duplicate card"
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), StatusCode::CONFLICT);
+        let dup_val: Value = dup_resp.json().await.unwrap();
+        assert_eq!(dup_val["card_id"], card_id);
+
+        // Approve the confirm card -> updates status AND enqueues a `source: "card"` trigger to `pm`
+        let approve_resp = client
+            .post(format!("{base}/api/team/cards/{card_id}/status"))
+            .bearer_auth("secret")
+            .json(&json!({ "status": "approved" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(approve_resp.status(), StatusCode::OK);
+        let approved_card: Value = approve_resp.json().await.unwrap();
+        assert_eq!(approved_card["status"], "approved");
+
+        let mut triggers = Vec::new();
+        for _ in 0..40 {
+            triggers = team_db::list_triggers(&state.db, "pm", 10).unwrap();
+            if !triggers.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(triggers.len(), 1);
+        assert_eq!(triggers[0].source, "card");
+        assert_eq!(triggers[0].event, "Card CONF-101 approved by user");
+        assert_eq!(
+            triggers[0].payload.as_ref().unwrap()["card"]["id"],
+            card_id
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_principal_ownership_self_trigger_and_turn_posted() {
+        let db = Database::open_in_memory().unwrap();
+        let agents = AgentRegistry::open_in_temp().unwrap();
+        let state = AppState::new(db, agents, 47821);
+        let client = reqwest::Client::new();
+
+        // 1. Persona("pm") caller
+        let persona_ctx = AuthContext::AgentSession(SessionTokenInfo {
+            token: "clks_pm".into(),
+            chat_id: "team:pm".into(),
+            agent_id: "claude".into(),
+            workspace_dir: "/tmp".into(),
+            created_at: "2026-12-15T00:00:00Z".into(),
+        });
+        let (addr_p, h_p) = spawn_team_router_with_auth(state.clone(), persona_ctx).await;
+        let base_p = format!("http://{addr_p}");
+
+        // Self-trigger -> 409
+        let self_trig = client
+            .post(format!("{base_p}/api/team/personas/pm/trigger"))
+            .json(&json!({ "event": "loop myself" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(self_trig.status(), StatusCode::CONFLICT);
+
+        // Triggering another persona -> 202
+        let other_trig = client
+            .post(format!("{base_p}/api/team/personas/eng/trigger"))
+            .json(&json!({ "event": "please review" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other_trig.status(), StatusCode::ACCEPTED);
+
+        // Posting as another persona -> 403
+        let post_other = client
+            .post(format!("{base_p}/api/team/personas/eng/post"))
+            .json(&json!({ "text": "spoofed" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_other.status(), StatusCode::FORBIDDEN);
+
+        // Posting as self -> 201 and sets turn_posted for pm
+        state.team.clear_turn_posted("pm");
+        let post_self = client
+            .post(format!("{base_p}/api/team/personas/pm/post"))
+            .json(&json!({ "text": "PM self update" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_self.status(), StatusCode::CREATED);
+        let posted_msg: Value = post_self.json().await.unwrap();
+        assert_eq!(
+            state.team.take_turn_posted("pm"),
+            Some(Some(posted_msg["id"].as_str().unwrap().to_string()))
+        );
+        h_p.abort();
+
+        // 2. Automation("pm") caller
+        let auto_ctx = AuthContext::AgentSession(SessionTokenInfo {
+            token: "clks_auto_pm".into(),
+            chat_id: "team-automation:pm".into(),
+            agent_id: "team-automation".into(),
+            workspace_dir: "/tmp".into(),
+            created_at: "2026-12-15T00:00:00Z".into(),
+        });
+        let (addr_a, h_a) = spawn_team_router_with_auth(state.clone(), auto_ctx).await;
+        let base_a = format!("http://{addr_a}");
+
+        // Automation triggering its own persona IS allowed -> 202
+        let auto_self_trig = client
+            .post(format!("{base_a}/api/team/personas/pm/trigger"))
+            .json(&json!({ "event": "poller found alert", "source": "cron" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auto_self_trig.status(), StatusCode::ACCEPTED);
+
+        // Automation triggering another persona -> 403
+        let auto_other_trig = client
+            .post(format!("{base_a}/api/team/personas/eng/trigger"))
+            .json(&json!({ "event": "nope" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auto_other_trig.status(), StatusCode::FORBIDDEN);
+
+        // Automation posting as its own persona -> 201 (and does NOT set turn_posted)
+        state.team.clear_turn_posted("pm");
+        let auto_post_self = client
+            .post(format!("{base_a}/api/team/personas/pm/post"))
+            .json(&json!({ "text": "automation notice" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auto_post_self.status(), StatusCode::CREATED);
+        assert_eq!(state.team.take_turn_posted("pm"), None);
+
+        // Automation posting as another persona -> 403
+        let auto_post_other = client
+            .post(format!("{base_a}/api/team/personas/eng/post"))
+            .json(&json!({ "text": "spoofed" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auto_post_other.status(), StatusCode::FORBIDDEN);
+
+        h_a.abort();
+    }
+
+    #[tokio::test]
+    async fn test_run_self_loop_rate_limit_and_confirm_card_agent_guard() {
+        let db = Database::open_in_memory().unwrap();
+        let agents = AgentRegistry::open_in_temp().unwrap();
+        let state = AppState::new(db, agents, 47821);
+        let client = reqwest::Client::new();
+
+        // Create a confirm card owned by pm
+        let confirm_msg = team_db::create_message(
+            &state.db,
+            "persona",
+            Some("pm"),
+            "Approve deploy?",
+            Some(NewActionCard {
+                kind: "pr".into(),
+                ref_code: "GUARD-1".into(),
+                title: "Confirm deploy".into(),
+                action_type: "confirm".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let confirm_card_id = confirm_msg.action_card.unwrap().id;
+
+        // 1. Persona("pm") caller cannot self-loop via /run or /api/team/run and cannot approve/dismiss confirm cards
+        let persona_ctx = AuthContext::AgentSession(SessionTokenInfo {
+            token: "clks_pm".into(),
+            chat_id: "team:pm".into(),
+            agent_id: "claude".into(),
+            workspace_dir: "/tmp".into(),
+            created_at: "2026-12-15T00:00:00Z".into(),
+        });
+        let (addr_p, h_p) = spawn_team_router_with_auth(state.clone(), persona_ctx).await;
+        let base_p = format!("http://{addr_p}");
+
+        // Self /run -> 409
+        let self_run = client
+            .post(format!("{base_p}/api/team/personas/pm/run"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(self_run.status(), StatusCode::CONFLICT);
+
+        // /api/team/run skips self ("pm")
+        let run_all: Value = client
+            .post(format!("{base_p}/api/team/run"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ids: Vec<&str> = run_all["persona_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!ids.contains(&"pm"), "run_all must skip calling persona");
+
+        // Persona trying to approve its confirm card -> 403
+        let approve_attempt = client
+            .post(format!("{base_p}/api/team/cards/{confirm_card_id}/status"))
+            .json(&json!({ "status": "approved" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(approve_attempt.status(), StatusCode::FORBIDDEN);
+
+        // Persona trying to dismiss its confirm card -> 403
+        let dismiss_confirm = client
+            .post(format!("{base_p}/api/team/cards/{confirm_card_id}/status"))
+            .json(&json!({ "status": "dismissed" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dismiss_confirm.status(), StatusCode::FORBIDDEN);
+        h_p.abort();
+
+        // 2. Regular Agent caller: cannot approve/dismiss confirm cards, CAN mark start_chat started, and is rate-limited on /run
+        let agent_ctx = AuthContext::AgentSession(SessionTokenInfo {
+            token: "clks_agent".into(),
+            chat_id: "chat-abc".into(),
+            agent_id: "agy".into(),
+            workspace_dir: "/tmp".into(),
+            created_at: "2026-12-15T00:00:00Z".into(),
+        });
+        let (addr_ag, h_ag) = spawn_team_router_with_auth(state.clone(), agent_ctx).await;
+        let base_ag = format!("http://{addr_ag}");
+
+        let agent_approve = client
+            .post(format!("{base_ag}/api/team/cards/{confirm_card_id}/status"))
+            .json(&json!({ "status": "approved" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(agent_approve.status(), StatusCode::FORBIDDEN);
+
+        let agent_dismiss_confirm = client
+            .post(format!("{base_ag}/api/team/cards/{confirm_card_id}/status"))
+            .json(&json!({ "status": "dismissed" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(agent_dismiss_confirm.status(), StatusCode::FORBIDDEN);
+
+        // Agent marking a normal start_chat card "started" is still allowed
+        let agent_start = client
+            .post(format!("{base_ag}/api/team/cards/card-eng-142/status"))
+            .json(&json!({ "status": "started", "started_chat_id": "chat-abc" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(agent_start.status(), StatusCode::OK);
+
+        // Agent flooding /run on pm hits 429 after 30 calls
+        let _hold = state.team.test_hold_running_slot("pm");
+        for i in 0..30 {
+            let r = client
+                .post(format!("{base_ag}/api/team/personas/pm/run"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "expected 200 on call {i}");
+        }
+        let r31 = client
+            .post(format!("{base_ag}/api/team/personas/pm/run"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r31.status(), StatusCode::TOO_MANY_REQUESTS);
+        let _ = state.team.test_release_running_slot("pm");
+
+        h_ag.abort();
+    }
+
+    #[tokio::test]
+    async fn test_acp_persona_turn_error_stop_and_runtime_change_eviction() {
+        // Requires compiled `clankers-mock-acp` binary (built by `cargo build --bins`).
+        if crate::agent_registry::resolve_mock_acp_binary().is_none() {
+            return;
+        }
+
+        let (addr, state, handle) = spawn_team_server("secret").await;
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // Create an ACP persona backed by `mock`
+        let created: Value = client
+            .post(format!("{base}/api/team/personas"))
+            .bearer_auth("secret")
+            .json(&json!({
+                "name": "ACP Tester",
+                "role": "Ops",
+                "runtime": "acp",
+                "agent_id": "mock",
+                "model": "mock-default"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let pid = created["id"].as_str().unwrap().to_string();
+
+        // 1. Trigger a normal ACP turn -> completes, posts reply, creates live ACP session
+        let t1 = client
+            .post(format!("{base}/api/team/personas/{pid}/trigger"))
+            .bearer_auth("secret")
+            .json(&json!({ "event": "Say hello from ACP", "source": "manual" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(t1.status(), StatusCode::ACCEPTED);
+
+        let mut done_t1 = false;
+        for _ in 0..80 {
+            let trgs = team_db::list_triggers(&state.db, &pid, 5).unwrap();
+            if trgs.first().map(|t| t.status.as_str()) == Some("done") {
+                assert!(trgs[0].message_id.is_some());
+                done_t1 = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(done_t1, "expected ACP turn to complete with status=done");
+        let p_after_t1 = team_db::get_persona(&state.db, &pid).unwrap().unwrap();
+        assert_eq!(p_after_t1.last_error, None);
+
+        // Verify live ACP session exists for chat_id = "team:<pid>"
+        let ws_dir = state.team.workspace_dir_string(&pid);
+        assert!(
+            state
+                .acp_manager
+                .get_live_session_id(&format!("team:{pid}"), "mock", &ws_dir)
+                .await
+                .is_some(),
+            "expected live ACP session for team:{pid}"
+        );
+
+        // 2. Trigger an ACP error turn -> sets last_error and marks trigger failed
+        let t2 = client
+            .post(format!("{base}/api/team/personas/{pid}/trigger"))
+            .bearer_auth("secret")
+            .json(&json!({ "event": "trigger_transient_error", "source": "manual" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(t2.status(), StatusCode::ACCEPTED);
+
+        let mut failed_t2 = false;
+        for _ in 0..80 {
+            let trgs = team_db::list_triggers(&state.db, &pid, 5).unwrap();
+            if trgs.first().map(|t| t.status.as_str()) == Some("failed") {
+                assert!(trgs[0].error.is_some());
+                failed_t2 = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(failed_t2, "expected ACP error turn to fail");
+        let p_after_err = team_db::get_persona(&state.db, &pid).unwrap().unwrap();
+        assert!(p_after_err.last_error.is_some());
+
+        // 3. Switch runtime from acp -> llm evicts live ACP sessions
+        let patched: Value = client
+            .patch(format!("{base}/api/team/personas/{pid}"))
+            .bearer_auth("secret")
+            .json(&json!({ "runtime": "llm" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patched["runtime"], "llm");
+        assert!(
+            state
+                .acp_manager
+                .get_live_session_id(&format!("team:{pid}"), "mock", &ws_dir)
+                .await
+                .is_none(),
+            "expected ACP session to be evicted when runtime changes"
+        );
 
         handle.abort();
     }

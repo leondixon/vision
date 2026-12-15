@@ -1,20 +1,54 @@
 use crate::db::Database;
 use crate::models::AttachedContextItem;
 use crate::team::models::{
-    derive_initials, is_valid_card_status, is_valid_outcome_status, is_valid_persona_status,
-    CreatePersonaReq, NewActionCard, TeamActionCardRecord, TeamChatOutcomeRecord,
-    TeamMessageRecord, TeamPersonaRecord, UpdatePersonaReq, UpsertChatOutcomeReq,
+    default_card_action_type, derive_initials, is_valid_card_action_type, is_valid_card_status,
+    is_valid_outcome_status, is_valid_persona_id, is_valid_persona_runtime,
+    is_valid_persona_status, CreatePersonaReq, NewActionCard, TeamActionCardRecord,
+    TeamChatOutcomeRecord, TeamMessageRecord, TeamPersonaRecord, TeamTriggerRecord,
+    UpdatePersonaReq, UpsertChatOutcomeReq,
 };
 use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
 use std::collections::HashSet;
 use uuid::Uuid;
+
+const MAX_TEAM_MESSAGES: i64 = 200;
+const MAX_TRIGGERS_PER_PERSONA: i64 = 200;
+
+const PERSONA_SELECT_COLS: &str = "id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, runtime, agent_id, model, last_error";
+const CARD_SELECT_COLS: &str = "id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at, action_type, action_label, project_id, branch, use_worktree, agent_id, model, url, target_chat_id";
+const TRIGGER_SELECT_COLS: &str = "id, persona_id, source, event, payload_json, dedupe_key, status, error, message_id, created_at, started_at, finished_at";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeletePersonaError {
     NotFound,
     IsBuiltin,
     Db(String),
+}
+
+fn ensure_team_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("pragma table_info({table}): {e}"))?;
+    let existing: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    if !existing.iter().any(|c| c == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )
+        .map_err(|e| format!("alter table {table} add {column}: {e}"))?;
+    }
+    Ok(())
 }
 
 pub fn init_team_tables(conn: &Connection) -> Result<(), String> {
@@ -72,13 +106,55 @@ pub fn init_team_tables(conn: &Connection) -> Result<(), String> {
             updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS team_triggers (
+            id TEXT PRIMARY KEY,
+            persona_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            event TEXT NOT NULL,
+            payload_json TEXT,
+            dedupe_key TEXT,
+            status TEXT NOT NULL DEFAULT 'queued',
+            error TEXT,
+            message_id TEXT,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT
+        );
+
         CREATE INDEX IF NOT EXISTS idx_team_messages_created
             ON team_messages(created_at);
         CREATE INDEX IF NOT EXISTS idx_team_cards_ref_code
             ON team_action_cards(ref_code);
+        CREATE INDEX IF NOT EXISTS idx_team_triggers_persona_created
+            ON team_triggers(persona_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_team_triggers_dedupe
+            ON team_triggers(persona_id, dedupe_key, status);
         ",
     )
     .map_err(|e| format!("init team tables: {e}"))?;
+
+    // Persona runtime & error migrations
+    ensure_team_column(conn, "team_personas", "runtime", "TEXT NOT NULL DEFAULT 'llm'")?;
+    ensure_team_column(conn, "team_personas", "agent_id", "TEXT")?;
+    ensure_team_column(conn, "team_personas", "model", "TEXT")?;
+    ensure_team_column(conn, "team_personas", "cursor_session_id", "TEXT")?;
+    ensure_team_column(conn, "team_personas", "last_error", "TEXT")?;
+
+    // Rich action card migrations
+    ensure_team_column(
+        conn,
+        "team_action_cards",
+        "action_type",
+        "TEXT NOT NULL DEFAULT 'start_chat'",
+    )?;
+    ensure_team_column(conn, "team_action_cards", "action_label", "TEXT")?;
+    ensure_team_column(conn, "team_action_cards", "project_id", "TEXT")?;
+    ensure_team_column(conn, "team_action_cards", "branch", "TEXT")?;
+    ensure_team_column(conn, "team_action_cards", "use_worktree", "INTEGER")?;
+    ensure_team_column(conn, "team_action_cards", "agent_id", "TEXT")?;
+    ensure_team_column(conn, "team_action_cards", "model", "TEXT")?;
+    ensure_team_column(conn, "team_action_cards", "url", "TEXT")?;
+    ensure_team_column(conn, "team_action_cards", "target_chat_id", "TEXT")?;
 
     seed_builtin_personas(conn)?;
 
@@ -156,8 +232,8 @@ fn seed_builtin_personas(conn: &Connection) -> Result<(), String> {
     {
         conn.execute(
             "INSERT OR IGNORE INTO team_personas
-             (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, ?13)",
+             (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at, runtime)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?13, ?13, 'llm')",
             params![
                 id,
                 name,
@@ -286,8 +362,8 @@ pub fn seed_starter_messages(conn: &Connection) -> Result<(), String> {
 
         conn.execute(
             "INSERT OR REPLACE INTO team_action_cards
-             (id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10, ?10)",
+             (id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at, action_type)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10, ?10, 'start_chat')",
             params![
                 item.card_id,
                 item.msg_id,
@@ -310,6 +386,10 @@ pub fn seed_starter_messages(conn: &Connection) -> Result<(), String> {
 fn row_to_persona(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPersonaRecord> {
     let sources_json: String = r.get(9)?;
     let sources: Vec<String> = serde_json::from_str(&sources_json).unwrap_or_default();
+    let runtime: String = r
+        .get::<_, Option<String>>(12)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "llm".to_string());
     Ok(TeamPersonaRecord {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -323,6 +403,11 @@ fn row_to_persona(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPersonaRecord> 
         sources,
         last_run_at: r.get(10)?,
         is_builtin: r.get::<_, i64>(11)? != 0,
+        runtime,
+        agent_id: r.get(13)?,
+        model: r.get(14)?,
+        workspace_dir: String::new(),
+        last_error: r.get(15)?,
     })
 }
 
@@ -333,6 +418,11 @@ fn row_to_card(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamActionCardRecord> 
     let context_item: Option<AttachedContextItem> = ctx_json
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok());
+    let action_type = r
+        .get::<_, Option<String>>(13)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_card_action_type);
+    let use_worktree: Option<bool> = r.get::<_, Option<i64>>(17)?.map(|v| v != 0);
     Ok(TeamActionCardRecord {
         id: r.get(0)?,
         message_id: r.get(1)?,
@@ -347,17 +437,47 @@ fn row_to_card(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamActionCardRecord> 
         started_chat_id: r.get(10)?,
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
+        action_type,
+        action_label: r.get(14)?,
+        project_id: r.get(15)?,
+        branch: r.get(16)?,
+        use_worktree,
+        agent_id: r.get(18)?,
+        model: r.get(19)?,
+        url: r.get(20)?,
+        target_chat_id: r.get(21)?,
+    })
+}
+
+fn row_to_trigger(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTriggerRecord> {
+    let payload_json: Option<String> = r.get(4)?;
+    let payload: Option<Value> = payload_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    Ok(TeamTriggerRecord {
+        id: r.get(0)?,
+        persona_id: r.get(1)?,
+        source: r.get(2)?,
+        event: r.get(3)?,
+        payload,
+        dedupe_key: r.get(5)?,
+        status: r.get(6)?,
+        error: r.get(7)?,
+        message_id: r.get(8)?,
+        created_at: r.get(9)?,
+        started_at: r.get(10)?,
+        finished_at: r.get(11)?,
     })
 }
 
 pub fn list_personas(db: &Database) -> Result<Vec<TeamPersonaRecord>, String> {
     db.with_conn(|conn| {
         let mut stmt = conn
-            .prepare(
-                "SELECT id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin
+            .prepare(&format!(
+                "SELECT {PERSONA_SELECT_COLS}
                  FROM team_personas
-                 ORDER BY sort_order ASC, created_at ASC",
-            )
+                 ORDER BY sort_order ASC, created_at ASC"
+            ))
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], row_to_persona)
@@ -367,8 +487,6 @@ pub fn list_personas(db: &Database) -> Result<Vec<TeamPersonaRecord>, String> {
         Ok(rows)
     })
 }
-
-const MAX_TEAM_MESSAGES: i64 = 200;
 
 pub fn normalize_and_validate_sources(raw: Vec<String>) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -389,10 +507,13 @@ pub fn normalize_and_validate_sources(raw: Vec<String>) -> Result<Vec<String>, S
     Ok(out)
 }
 
+fn clean_opt_str(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 fn get_persona_on_conn(conn: &Connection, id: &str) -> Result<Option<TeamPersonaRecord>, String> {
     conn.query_row(
-        "SELECT id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin
-         FROM team_personas WHERE id = ?1",
+        &format!("SELECT {PERSONA_SELECT_COLS} FROM team_personas WHERE id = ?1"),
         params![id],
         row_to_persona,
     )
@@ -413,6 +534,26 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
     if role.is_empty() {
         return Err("Persona role is required".to_string());
     }
+
+    let runtime = req
+        .runtime
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "llm".to_string());
+    if !is_valid_persona_runtime(&runtime) {
+        return Err(format!(
+            "Invalid persona runtime '{runtime}': expected 'llm', 'acp', or 'cursor'"
+        ));
+    }
+
+    let agent_id = if runtime == "acp" {
+        clean_opt_str(req.agent_id)
+    } else {
+        None
+    };
+    let model = clean_opt_str(req.model);
 
     let initials = req
         .initials
@@ -448,9 +589,15 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
     .to_string();
 
     let slug: String = name
-        .to_lowercase()
+        .to_ascii_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect::<String>()
         .trim_matches('-')
         .chars()
@@ -462,15 +609,19 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
     } else {
         format!("{slug}-{short_id}")
     };
+    if !is_valid_persona_id(&id) {
+        return Err(format!("Generated invalid persona id '{id}'"));
+    }
 
     let now = Utc::now().to_rfc3339();
     let sources_json = serde_json::to_string(&sources).unwrap_or_else(|_| "[]".to_string());
+    let system_prompt = req.system_prompt.trim().to_string();
 
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO team_personas
-             (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, 100, ?11, ?11)",
+             (id, name, role, initials, accent, status, system_prompt, enabled, schedule_minutes, sources_json, last_run_at, is_builtin, sort_order, created_at, updated_at, runtime, agent_id, model, cursor_session_id, last_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, 100, ?11, ?11, ?12, ?13, ?14, NULL, NULL)",
             params![
                 id,
                 name,
@@ -478,11 +629,14 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
                 initials,
                 accent,
                 status,
-                req.system_prompt.trim(),
+                system_prompt,
                 if enabled { 1i64 } else { 0i64 },
                 schedule_minutes,
                 sources_json,
                 now,
+                runtime,
+                agent_id,
+                model,
             ],
         )
         .map_err(|e| format!("insert team persona: {e}"))?;
@@ -496,12 +650,17 @@ pub fn create_persona(db: &Database, req: CreatePersonaReq) -> Result<TeamPerson
         initials,
         accent,
         status,
-        system_prompt: req.system_prompt.trim().to_string(),
+        system_prompt,
         enabled,
         schedule_minutes,
         sources,
         last_run_at: None,
         is_builtin: false,
+        runtime,
+        agent_id,
+        model,
+        workspace_dir: String::new(),
+        last_error: None,
     })
 }
 
@@ -510,7 +669,6 @@ pub fn update_persona(
     id: &str,
     req: UpdatePersonaReq,
 ) -> Result<Option<TeamPersonaRecord>, String> {
-    // Pre-validate fields outside the DB lock
     if let Some(ref name) = req.name {
         if name.trim().is_empty() {
             return Err("Persona name cannot be empty".to_string());
@@ -537,6 +695,18 @@ pub fn update_persona(
         }
         None => None,
     };
+    let explicit_runtime = match req.runtime {
+        Some(r) => {
+            let norm = r.trim().to_ascii_lowercase();
+            if !is_valid_persona_runtime(&norm) {
+                return Err(format!(
+                    "Invalid persona runtime '{norm}': expected 'llm', 'acp', or 'cursor'"
+                ));
+            }
+            Some(norm)
+        }
+        None => None,
+    };
 
     let now = Utc::now().to_rfc3339();
 
@@ -544,6 +714,8 @@ pub fn update_persona(
         let Some(mut cur) = get_persona_on_conn(conn, id)? else {
             return Ok(None);
         };
+
+        let prev_runtime = cur.runtime.clone();
 
         if let Some(name) = req.name {
             cur.name = name.trim().to_string();
@@ -574,6 +746,20 @@ pub fn update_persona(
         if let Some(sources) = validated_sources {
             cur.sources = sources;
         }
+        if let Some(runtime) = explicit_runtime {
+            cur.runtime = runtime;
+        }
+        if let Some(agent_opt) = req.agent_id {
+            cur.agent_id = clean_opt_str(agent_opt);
+        }
+        if cur.runtime != "acp" {
+            cur.agent_id = None;
+        }
+        if let Some(model_opt) = req.model {
+            cur.model = clean_opt_str(model_opt);
+        }
+
+        let runtime_changed = prev_runtime != cur.runtime;
 
         // Only mutate `status` when explicitly requested or when `enabled` changes
         // (and never overwrite an active "running" status on an unrelated PATCH).
@@ -600,7 +786,10 @@ pub fn update_persona(
             conn.execute(
                 "UPDATE team_personas
                  SET name = ?2, role = ?3, initials = ?4, accent = ?5, status = ?6,
-                     system_prompt = ?7, enabled = ?8, schedule_minutes = ?9, sources_json = ?10, updated_at = ?11
+                     system_prompt = ?7, enabled = ?8, schedule_minutes = ?9, sources_json = ?10,
+                     runtime = ?11, agent_id = ?12, model = ?13,
+                     cursor_session_id = CASE WHEN ?14 = 1 THEN NULL ELSE cursor_session_id END,
+                     updated_at = ?15
                  WHERE id = ?1",
                 params![
                     cur.id,
@@ -613,6 +802,10 @@ pub fn update_persona(
                     if cur.enabled { 1i64 } else { 0i64 },
                     cur.schedule_minutes,
                     sources_json,
+                    cur.runtime,
+                    cur.agent_id,
+                    cur.model,
+                    if runtime_changed { 1i64 } else { 0i64 },
                     now,
                 ],
             )
@@ -621,7 +814,10 @@ pub fn update_persona(
             conn.execute(
                 "UPDATE team_personas
                  SET name = ?2, role = ?3, initials = ?4, accent = ?5,
-                     system_prompt = ?6, enabled = ?7, schedule_minutes = ?8, sources_json = ?9, updated_at = ?10
+                     system_prompt = ?6, enabled = ?7, schedule_minutes = ?8, sources_json = ?9,
+                     runtime = ?10, agent_id = ?11, model = ?12,
+                     cursor_session_id = CASE WHEN ?13 = 1 THEN NULL ELSE cursor_session_id END,
+                     updated_at = ?14
                  WHERE id = ?1",
                 params![
                     cur.id,
@@ -633,6 +829,10 @@ pub fn update_persona(
                     if cur.enabled { 1i64 } else { 0i64 },
                     cur.schedule_minutes,
                     sources_json,
+                    cur.runtime,
+                    cur.agent_id,
+                    cur.model,
+                    if runtime_changed { 1i64 } else { 0i64 },
                     now,
                 ],
             )
@@ -640,6 +840,35 @@ pub fn update_persona(
         }
 
         get_persona_on_conn(conn, id)
+    })
+}
+
+pub fn get_cursor_session_id(db: &Database, id: &str) -> Result<Option<String>, String> {
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT cursor_session_id FROM team_personas WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|opt| opt.flatten())
+        .map_err(|e| e.to_string())
+    })
+}
+
+pub fn set_cursor_session_id(
+    db: &Database,
+    id: &str,
+    session_id: Option<&str>,
+) -> Result<(), String> {
+    let now = Utc::now().to_rfc3339();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE team_personas SET cursor_session_id = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, session_id, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     })
 }
 
@@ -672,11 +901,13 @@ pub fn update_persona_run_state(
 }
 
 /// Atomically computes the post-run persona status from the current DB row
-/// (respecting any mid-run enable/disable or schedule updates) and records `last_run_at`.
-pub fn finish_persona_run_state(
+/// (respecting any mid-run enable/disable or schedule updates) and records `last_run_at`
+/// and `last_error` (`None` clears any prior error).
+pub fn finish_persona_run_state_with_error(
     db: &Database,
     id: &str,
     finished_at: &str,
+    last_error: Option<&str>,
 ) -> Result<Option<TeamPersonaRecord>, String> {
     let now = Utc::now().to_rfc3339();
     db.with_conn(|conn| {
@@ -689,12 +920,20 @@ pub fn finish_persona_run_state(
             "idle"
         };
         conn.execute(
-            "UPDATE team_personas SET status = ?2, last_run_at = ?3, updated_at = ?4 WHERE id = ?1",
-            params![id, next_status, finished_at, now],
+            "UPDATE team_personas SET status = ?2, last_run_at = ?3, last_error = ?4, updated_at = ?5 WHERE id = ?1",
+            params![id, next_status, finished_at, last_error, now],
         )
         .map_err(|e| e.to_string())?;
         get_persona_on_conn(conn, id)
     })
+}
+
+pub fn finish_persona_run_state(
+    db: &Database,
+    id: &str,
+    finished_at: &str,
+) -> Result<Option<TeamPersonaRecord>, String> {
+    finish_persona_run_state_with_error(db, id, finished_at, None)
 }
 
 pub fn delete_persona(db: &Database, id: &str) -> Result<(), DeletePersonaError> {
@@ -706,6 +945,8 @@ pub fn delete_persona(db: &Database, id: &str) -> Result<(), DeletePersonaError>
         return Err(DeletePersonaError::IsBuiltin);
     }
     db.with_conn(|conn| {
+        conn.execute("DELETE FROM team_triggers WHERE persona_id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM team_personas WHERE id = ?1", params![id])
             .map_err(|e| e.to_string())?;
         Ok(())
@@ -738,13 +979,13 @@ pub fn list_messages(db: &Database) -> Result<Vec<TeamMessageRecord>, String> {
             .map_err(|e| e.to_string())?;
 
         let mut card_stmt = conn
-            .prepare(
-                "SELECT id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at
+            .prepare(&format!(
+                "SELECT {CARD_SELECT_COLS}
                  FROM team_action_cards
                  WHERE message_id IN (
                      SELECT id FROM team_messages ORDER BY created_at DESC, rowid DESC LIMIT ?1
-                 )",
-            )
+                 )"
+            ))
             .map_err(|e| e.to_string())?;
 
         let mut cards_by_msg = std::collections::HashMap::new();
@@ -800,10 +1041,17 @@ pub fn create_message(
                 .context_item
                 .as_ref()
                 .and_then(|ci| serde_json::to_string(ci).ok());
+            let action_type = if is_valid_card_action_type(&c.action_type) {
+                c.action_type
+            } else {
+                default_card_action_type()
+            };
+            let use_worktree_int = c.use_worktree.map(|b| if b { 1i64 } else { 0i64 });
+
             conn.execute(
                 "INSERT INTO team_action_cards
-                 (id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10, ?10)",
+                 (id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at, action_type, action_label, project_id, branch, use_worktree, agent_id, model, url, target_chat_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, ?10, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     card_id,
                     msg_id,
@@ -815,6 +1063,15 @@ pub fn create_message(
                     c.suggested_prompt,
                     ctx_json,
                     now,
+                    action_type,
+                    c.action_label,
+                    c.project_id,
+                    c.branch,
+                    use_worktree_int,
+                    c.agent_id,
+                    c.model,
+                    c.url,
+                    c.target_chat_id,
                 ],
             )
             .map_err(|e| format!("insert team action card: {e}"))?;
@@ -831,6 +1088,15 @@ pub fn create_message(
                 context_item: c.context_item,
                 status: "pending".to_string(),
                 started_chat_id: None,
+                action_type,
+                action_label: c.action_label,
+                project_id: c.project_id,
+                branch: c.branch,
+                use_worktree: c.use_worktree,
+                agent_id: c.agent_id,
+                model: c.model,
+                url: c.url,
+                target_chat_id: c.target_chat_id,
                 created_at: now.clone(),
                 updated_at: now.clone(),
             })
@@ -852,13 +1118,98 @@ pub fn create_message(
 pub fn get_card(db: &Database, card_id: &str) -> Result<Option<TeamActionCardRecord>, String> {
     db.with_conn(|conn| {
         conn.query_row(
-            "SELECT id, message_id, kind, ref_code, title, summary, tags_json, suggested_prompt, context_item_json, status, started_chat_id, created_at, updated_at
-             FROM team_action_cards WHERE id = ?1",
+            &format!("SELECT {CARD_SELECT_COLS} FROM team_action_cards WHERE id = ?1"),
             params![card_id],
             row_to_card,
         )
         .optional()
         .map_err(|e| e.to_string())
+    })
+}
+
+pub fn find_card_id_by_ref_code(db: &Database, ref_code: &str) -> Result<Option<String>, String> {
+    let norm = ref_code.trim().to_uppercase();
+    if norm.is_empty() {
+        return Ok(None);
+    }
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT id FROM team_action_cards WHERE UPPER(TRIM(ref_code)) = ?1 LIMIT 1",
+            params![norm],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    })
+}
+
+pub fn get_card_owner_persona_id(db: &Database, card_id: &str) -> Result<Option<String>, String> {
+    db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT m.persona_id
+             FROM team_action_cards c
+             JOIN team_messages m ON m.id = c.message_id
+             WHERE c.id = ?1",
+            params![card_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|opt| opt.flatten())
+        .map_err(|e| e.to_string())
+    })
+}
+
+pub fn update_card_status_returning_prev(
+    db: &Database,
+    card_id: &str,
+    status: &str,
+    started_chat_id: Option<String>,
+) -> Result<Option<(TeamActionCardRecord, String)>, String> {
+    let status = status.trim();
+    if !is_valid_card_status(status) {
+        return Err(format!(
+            "Invalid card status '{status}': expected pending, started, dismissed, or approved"
+        ));
+    }
+    let now = Utc::now().to_rfc3339();
+    db.with_conn(|conn| {
+        let Some(existing) = conn
+            .query_row(
+                &format!("SELECT {CARD_SELECT_COLS} FROM team_action_cards WHERE id = ?1"),
+                params![card_id],
+                row_to_card,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+
+        let prev_status = existing.status.clone();
+        let next_started_chat_id = match status {
+            "started" => started_chat_id.or(existing.started_chat_id),
+            "pending" => started_chat_id,
+            _ => existing.started_chat_id,
+        };
+
+        conn.execute(
+            "UPDATE team_action_cards
+             SET status = ?2, started_chat_id = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![card_id, status, next_started_chat_id, now],
+        )
+        .map_err(|e| format!("update team card status: {e}"))?;
+
+        let updated = conn
+            .query_row(
+                &format!("SELECT {CARD_SELECT_COLS} FROM team_action_cards WHERE id = ?1"),
+                params![card_id],
+                row_to_card,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        Ok(updated.map(|c| (c, prev_status)))
     })
 }
 
@@ -868,32 +1219,8 @@ pub fn update_card_status(
     status: &str,
     started_chat_id: Option<String>,
 ) -> Result<Option<TeamActionCardRecord>, String> {
-    let status = status.trim();
-    if !is_valid_card_status(status) {
-        return Err(format!(
-            "Invalid card status '{status}': expected pending, started, or dismissed"
-        ));
-    }
-    let Some(existing) = get_card(db, card_id)? else {
-        return Ok(None);
-    };
-    let next_started_chat_id = match status {
-        "started" => started_chat_id.or(existing.started_chat_id),
-        "pending" => started_chat_id,
-        _ => existing.started_chat_id,
-    };
-    let now = Utc::now().to_rfc3339();
-    db.with_conn(|conn| {
-        conn.execute(
-            "UPDATE team_action_cards
-             SET status = ?2, started_chat_id = ?3, updated_at = ?4
-             WHERE id = ?1",
-            params![card_id, status, next_started_chat_id, now],
-        )
-        .map_err(|e| format!("update team card status: {e}"))?;
-        Ok(())
-    })?;
-    get_card(db, card_id)
+    Ok(update_card_status_returning_prev(db, card_id, status, started_chat_id)?
+        .map(|(card, _)| card))
 }
 
 pub fn list_existing_card_ref_codes(db: &Database) -> Result<HashSet<String>, String> {
@@ -976,7 +1303,6 @@ pub fn upsert_chat_outcome(
     let now = Utc::now().to_rfc3339();
 
     db.with_conn(|conn| {
-        // Preserve existing card_id or project_name if omitted on a subsequent update (e.g. completed)
         let existing: Option<(Option<String>, Option<String>)> = conn
             .query_row(
                 "SELECT project_name, card_id FROM team_chat_outcomes WHERE chat_id = ?1",
@@ -986,8 +1312,12 @@ pub fn upsert_chat_outcome(
             .optional()
             .map_err(|e| e.to_string())?;
 
-        let effective_project = project_name.clone().or_else(|| existing.as_ref().and_then(|e| e.0.clone()));
-        let effective_card = card_id.clone().or_else(|| existing.as_ref().and_then(|e| e.1.clone()));
+        let effective_project = project_name
+            .clone()
+            .or_else(|| existing.as_ref().and_then(|e| e.0.clone()));
+        let effective_card = card_id
+            .clone()
+            .or_else(|| existing.as_ref().and_then(|e| e.1.clone()));
 
         conn.execute(
             "INSERT INTO team_chat_outcomes (chat_id, title, project_name, status, summary, card_id, updated_at)
@@ -1057,6 +1387,194 @@ pub fn reset_messages_and_seed(db: &Database) -> Result<(), String> {
     })
 }
 
+// ============================================================================
+// Team Triggers & Boot Reconciliation
+// ============================================================================
+
+/// Reconciles in-flight trigger rows and running persona statuses left behind by a previous
+/// backend process. Must be called synchronously at boot before accepting triggers so
+/// stale `queued`/`running` rows never permanently block `dedupe_key`s.
+pub fn reconcile_stale_state_on_boot(db: &Database) -> Result<(usize, usize), String> {
+    let now = Utc::now().to_rfc3339();
+    db.with_conn(|conn| {
+        let failed_triggers = conn
+            .execute(
+                "UPDATE team_triggers
+                 SET status = 'failed',
+                     error = 'Interrupted by backend restart',
+                     finished_at = COALESCE(finished_at, ?1)
+                 WHERE status IN ('queued', 'running')",
+                params![now],
+            )
+            .map_err(|e| format!("reconcile stale team triggers: {e}"))?;
+
+        let reset_personas = conn
+            .execute(
+                "UPDATE team_personas
+                 SET status = CASE WHEN enabled != 0 AND schedule_minutes > 0 THEN 'online' ELSE 'idle' END,
+                     updated_at = ?1
+                 WHERE status = 'running'",
+                params![now],
+            )
+            .map_err(|e| format!("reconcile stale running personas: {e}"))?;
+
+        Ok((failed_triggers, reset_personas))
+    })
+}
+
+/// Atomically checks for an active (`queued` or `running`) trigger with the same `dedupe_key`
+/// and inserts `trigger` (plus retains newest 200 per persona) if none exists.
+/// Returns `Ok(Some(existing))` if deduped, or `Ok(None)` if `trigger` was inserted.
+pub fn insert_trigger_if_not_deduped(
+    db: &Database,
+    trigger: &TeamTriggerRecord,
+) -> Result<Option<TeamTriggerRecord>, String> {
+    let payload_json = trigger
+        .payload
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok());
+
+    db.with_conn(|conn| {
+        if let Some(ref key) = trigger.dedupe_key {
+            let existing = conn
+                .query_row(
+                    &format!(
+                        "SELECT {TRIGGER_SELECT_COLS}
+                         FROM team_triggers
+                         WHERE persona_id = ?1 AND dedupe_key = ?2 AND status IN ('queued', 'running')
+                         ORDER BY created_at DESC, rowid DESC
+                         LIMIT 1"
+                    ),
+                    params![trigger.persona_id, key],
+                    row_to_trigger,
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(dup) = existing {
+                return Ok(Some(dup));
+            }
+        }
+
+        conn.execute(
+            "INSERT INTO team_triggers
+             (id, persona_id, source, event, payload_json, dedupe_key, status, error, message_id, created_at, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                trigger.id,
+                trigger.persona_id,
+                trigger.source,
+                trigger.event,
+                payload_json,
+                trigger.dedupe_key,
+                trigger.status,
+                trigger.error,
+                trigger.message_id,
+                trigger.created_at,
+                trigger.started_at,
+                trigger.finished_at,
+            ],
+        )
+        .map_err(|e| format!("insert team trigger: {e}"))?;
+
+        // Retain only the newest 200 triggers per persona.
+        conn.execute(
+            "DELETE FROM team_triggers
+             WHERE persona_id = ?1
+               AND id NOT IN (
+                   SELECT id FROM team_triggers
+                   WHERE persona_id = ?1
+                   ORDER BY created_at DESC, rowid DESC
+                   LIMIT ?2
+               )",
+            params![trigger.persona_id, MAX_TRIGGERS_PER_PERSONA],
+        )
+        .map_err(|e| format!("prune team triggers: {e}"))?;
+
+        Ok(None)
+    })
+}
+
+#[cfg(test)]
+pub fn insert_trigger(db: &Database, trigger: &TeamTriggerRecord) -> Result<(), String> {
+    let mut t = trigger.clone();
+    t.dedupe_key = None;
+    let _ = insert_trigger_if_not_deduped(db, &t)?;
+    Ok(())
+}
+
+pub fn update_trigger_status(
+    db: &Database,
+    trigger_id: &str,
+    status: &str,
+    started_at: Option<&str>,
+    finished_at: Option<&str>,
+    error: Option<&str>,
+    message_id: Option<&str>,
+) -> Result<Option<TeamTriggerRecord>, String> {
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE team_triggers
+             SET status = ?2,
+                 started_at = COALESCE(?3, started_at),
+                 finished_at = COALESCE(?4, finished_at),
+                 error = ?5,
+                 message_id = COALESCE(?6, message_id)
+             WHERE id = ?1",
+            params![trigger_id, status, started_at, finished_at, error, message_id],
+        )
+        .map_err(|e| format!("update team trigger: {e}"))?;
+
+        conn.query_row(
+            &format!("SELECT {TRIGGER_SELECT_COLS} FROM team_triggers WHERE id = ?1"),
+            params![trigger_id],
+            row_to_trigger,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    })
+}
+
+pub fn set_trigger_message_id(
+    db: &Database,
+    trigger_id: &str,
+    persona_id: &str,
+    message_id: &str,
+) -> Result<(), String> {
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE team_triggers SET message_id = ?3 WHERE id = ?1 AND persona_id = ?2",
+            params![trigger_id, persona_id, message_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+}
+
+pub fn list_triggers(
+    db: &Database,
+    persona_id: &str,
+    limit: usize,
+) -> Result<Vec<TeamTriggerRecord>, String> {
+    let clamped = (limit as i64).clamp(1, MAX_TRIGGERS_PER_PERSONA);
+    db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {TRIGGER_SELECT_COLS}
+                 FROM team_triggers
+                 WHERE persona_id = ?1
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?2"
+            ))
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![persona_id, clamped], row_to_trigger)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1070,10 +1588,14 @@ mod tests {
         assert_eq!(personas[1].id, "eng");
         assert_eq!(personas[2].id, "qa");
         assert!(personas.iter().all(|p| p.is_builtin));
+        assert!(personas.iter().all(|p| p.runtime == "llm"));
 
         let messages = list_messages(&db).unwrap();
         assert_eq!(messages.len(), 3);
         assert!(messages.iter().all(|m| m.action_card.is_some()));
+        assert!(messages
+            .iter()
+            .all(|m| m.action_card.as_ref().unwrap().action_type == "start_chat"));
 
         // Re-running init_team_tables must not duplicate starter messages
         db.with_conn(|c| init_team_tables(c)).unwrap();
@@ -1081,7 +1603,10 @@ mod tests {
 
         // Builtin persona cannot be deleted
         assert_eq!(delete_persona(&db, "pm"), Err(DeletePersonaError::IsBuiltin));
-        assert_eq!(delete_persona(&db, "nope"), Err(DeletePersonaError::NotFound));
+        assert_eq!(
+            delete_persona(&db, "nope"),
+            Err(DeletePersonaError::NotFound)
+        );
 
         // Create, update, delete custom persona
         let created = create_persona(
@@ -1095,12 +1620,24 @@ mod tests {
                 enabled: Some(true),
                 schedule_minutes: Some(45),
                 sources: Some(vec!["chats".into()]),
+                runtime: Some("cursor".into()),
+                agent_id: None,
+                model: Some("grok".into()),
             },
         )
         .unwrap();
         assert_eq!(created.initials, "AM");
         assert!(!created.is_builtin);
         assert_eq!(created.schedule_minutes, 45);
+        assert_eq!(created.runtime, "cursor");
+        assert_eq!(created.model.as_deref(), Some("grok"));
+
+        // Persist cursor_session_id, then change runtime -> clears cursor_session_id
+        set_cursor_session_id(&db, &created.id, Some("cur-sess-1")).unwrap();
+        assert_eq!(
+            get_cursor_session_id(&db, &created.id).unwrap().as_deref(),
+            Some("cur-sess-1")
+        );
 
         let updated = update_persona(
             &db,
@@ -1108,6 +1645,7 @@ mod tests {
             UpdatePersonaReq {
                 role: Some("SecOps".into()),
                 enabled: Some(false),
+                runtime: Some("llm".into()),
                 ..Default::default()
             },
         )
@@ -1116,6 +1654,8 @@ mod tests {
         assert_eq!(updated.role, "SecOps");
         assert!(!updated.enabled);
         assert_eq!(updated.status, "idle");
+        assert_eq!(updated.runtime, "llm");
+        assert_eq!(get_cursor_session_id(&db, &created.id).unwrap(), None);
 
         delete_persona(&db, &created.id).unwrap();
         assert!(get_persona(&db, &created.id).unwrap().is_none());
@@ -1194,6 +1734,7 @@ mod tests {
                 enabled: None,
                 schedule_minutes: None,
                 sources: Some(vec!["linear".into(), "slack_unknown".into()]),
+                ..Default::default()
             },
         )
         .is_err());
@@ -1223,7 +1764,6 @@ mod tests {
         .unwrap();
         assert_eq!(mid_patch.name, "Maya Updated");
         assert!(!mid_patch.enabled);
-        // Status remains "running" until the active run completes
         assert_eq!(mid_patch.status, "running");
 
         // When the run completes, finish_persona_run_state derives "idle" from the current DB row
@@ -1235,5 +1775,91 @@ mod tests {
             finished.last_run_at.as_deref(),
             Some("2026-12-14T22:00:00Z")
         );
+    }
+
+    #[test]
+    fn test_rich_action_card_persistence_and_trigger_retention() {
+        let db = Database::open_in_memory().unwrap();
+        let msg = create_message(
+            &db,
+            "persona",
+            Some("pm"),
+            "Please approve deploy",
+            Some(NewActionCard {
+                kind: "pr".into(),
+                ref_code: "DEPLOY-42".into(),
+                title: "Approve production deploy".into(),
+                summary: "All tests green".into(),
+                tags: vec!["deploy".into()],
+                suggested_prompt: "Deploy v1.2".into(),
+                action_type: "confirm".into(),
+                action_label: Some("Approve Deploy".into()),
+                project_id: Some("proj-1".into()),
+                branch: Some("main".into()),
+                use_worktree: Some(true),
+                agent_id: Some("claude".into()),
+                model: Some("sonnet".into()),
+                url: Some("https://example.com/pr/42".into()),
+                target_chat_id: Some("chat-target-9".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+
+        let card = msg.action_card.unwrap();
+        assert_eq!(card.action_type, "confirm");
+        assert_eq!(card.action_label.as_deref(), Some("Approve Deploy"));
+        assert_eq!(card.project_id.as_deref(), Some("proj-1"));
+        assert_eq!(card.branch.as_deref(), Some("main"));
+        assert_eq!(card.use_worktree, Some(true));
+        assert_eq!(card.agent_id.as_deref(), Some("claude"));
+        assert_eq!(card.model.as_deref(), Some("sonnet"));
+        assert_eq!(card.url.as_deref(), Some("https://example.com/pr/42"));
+        assert_eq!(card.target_chat_id.as_deref(), Some("chat-target-9"));
+
+        // Serializes target_chat_id as "chat_id"
+        let json = serde_json::to_value(&card).unwrap();
+        assert_eq!(json["chat_id"], "chat-target-9");
+        assert!(json.get("target_chat_id").is_none());
+
+        // Case-insensitive ref_code lookup and owner persona lookup
+        assert_eq!(
+            find_card_id_by_ref_code(&db, "deploy-42").unwrap().as_deref(),
+            Some(card.id.as_str())
+        );
+        assert_eq!(
+            get_card_owner_persona_id(&db, &card.id).unwrap().as_deref(),
+            Some("pm")
+        );
+
+        // Approve card status
+        let approved = update_card_status(&db, &card.id, "approved", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(approved.status, "approved");
+
+        // Insert 205 triggers for pm -> only 200 kept
+        let base_time = Utc::now() - Duration::seconds(500);
+        for i in 0..205 {
+            let trig = TeamTriggerRecord {
+                id: format!("trg_{i:04}"),
+                persona_id: "pm".into(),
+                source: "webhook".into(),
+                event: format!("event {i}"),
+                payload: Some(serde_json::json!({ "idx": i })),
+                dedupe_key: Some(format!("dk-{i}")),
+                status: "done".into(),
+                error: None,
+                message_id: None,
+                created_at: (base_time + Duration::seconds(i)).to_rfc3339(),
+                started_at: None,
+                finished_at: None,
+            };
+            insert_trigger(&db, &trig).unwrap();
+        }
+        let listed = list_triggers(&db, "pm", 250).unwrap();
+        assert_eq!(listed.len(), 200);
+        assert_eq!(listed[0].id, "trg_0204");
+        assert_eq!(listed[199].id, "trg_0005");
     }
 }

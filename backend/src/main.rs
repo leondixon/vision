@@ -16,7 +16,7 @@ mod swarm;
 mod team;
 mod ws;
 
-use crate::acp_manager::SessionTokenStore;
+use crate::acp_manager::{SessionTokenInfo, SessionTokenStore};
 use crate::agent_registry::AgentRegistry;
 use crate::db::Database;
 use crate::routes::{build_router, AppState, AuthContext};
@@ -79,21 +79,124 @@ pub(crate) fn check_auth_token(
     false
 }
 
-fn is_agent_session_allowed_route(method: &Method, path: &str) -> bool {
-    if path == "/api/health" {
+fn is_single_path_segment(s: &str) -> bool {
+    !s.is_empty() && !s.contains('/')
+}
+
+fn is_agent_session_allowed_route(info: &SessionTokenInfo, method: &Method, path: &str) -> bool {
+    // Automation scope: strictly limited to health, team state, and triggering/posting for own pid.
+    if info.agent_id == "team-automation" {
+        let Some(pid) = info
+            .chat_id
+            .strip_prefix("team-automation:")
+            .filter(|s| is_single_path_segment(s))
+        else {
+            return false;
+        };
+        if *method == Method::GET && (path == "/api/health" || path == "/api/team/state") {
+            return true;
+        }
+        if *method == Method::POST {
+            if let Some(rest) = path.strip_prefix("/api/team/personas/") {
+                if let Some(path_pid) = rest
+                    .strip_suffix("/trigger")
+                    .or_else(|| rest.strip_suffix("/post"))
+                {
+                    return path_pid == pid;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Agent scope (coding chats, swarm workers, persona turns).
+    if *method == Method::GET && path == "/api/health" {
         return true;
     }
-    if path.starts_with("/api/integrations/linear")
-        || path.starts_with("/api/integrations/slack")
-        || path.starts_with("/api/integrations/browser")
+    if path == "/api/integrations/linear"
+        || path.starts_with("/api/integrations/linear/")
+        || path == "/api/integrations/slack"
+        || path.starts_with("/api/integrations/slack/")
+        || path == "/api/integrations/browser"
+        || path.starts_with("/api/integrations/browser/")
         || path == "/api/swarms"
         || path.starts_with("/api/swarms/")
     {
         return true;
     }
-    if *method == Method::GET && path.starts_with("/api/attachments/") {
-        return true;
+    if *method == Method::GET {
+        if path.starts_with("/api/attachments/") {
+            return true;
+        }
+        if matches!(
+            path,
+            "/api/agents"
+                | "/api/integrations/models"
+                | "/api/skills"
+                | "/api/projects"
+                | "/api/chats"
+                | "/api/streams"
+                | "/api/search"
+                | "/api/team/state"
+        ) {
+            return true;
+        }
+        if let Some(rest) = path.strip_prefix("/api/projects/") {
+            if is_single_path_segment(rest) {
+                return true;
+            }
+            if let Some(id) = rest.strip_suffix("/git/branches") {
+                return is_single_path_segment(id);
+            }
+        }
+        if let Some(rest) = path.strip_prefix("/api/chats/") {
+            if is_single_path_segment(rest) {
+                return true;
+            }
+            if let Some(id) = rest
+                .strip_suffix("/messages")
+                .or_else(|| rest.strip_suffix("/diff"))
+            {
+                return is_single_path_segment(id);
+            }
+        }
+        if let Some(rest) = path.strip_prefix("/api/team/personas/") {
+            if let Some(id) = rest.strip_suffix("/triggers") {
+                return is_single_path_segment(id);
+            }
+        }
+        return false;
     }
+
+    if *method == Method::POST {
+        if path == "/api/chats" || path == "/api/team/run" {
+            return true;
+        }
+        if let Some(rest) = path.strip_prefix("/api/chats/") {
+            if let Some(id) = rest
+                .strip_suffix("/messages")
+                .or_else(|| rest.strip_suffix("/stop"))
+            {
+                return is_single_path_segment(id);
+            }
+        }
+        if let Some(rest) = path.strip_prefix("/api/team/personas/") {
+            if let Some(id) = rest
+                .strip_suffix("/trigger")
+                .or_else(|| rest.strip_suffix("/post"))
+                .or_else(|| rest.strip_suffix("/run"))
+                .or_else(|| rest.strip_suffix("/stop"))
+            {
+                return is_single_path_segment(id);
+            }
+        }
+        if let Some(rest) = path.strip_prefix("/api/team/cards/") {
+            if let Some(id) = rest.strip_suffix("/status") {
+                return is_single_path_segment(id);
+            }
+        }
+    }
+
     false
 }
 
@@ -125,14 +228,14 @@ async fn auth_middleware(
     // so CLI invocations from ACP agents are strictly identified as AgentSession and least-privileged.
     if let Some(bearer) = extract_bearer(auth_header.as_deref()) {
         if let Some(info) = auth_state.session_tokens.lookup(bearer) {
-            if !path.starts_with("/api/") || is_agent_session_allowed_route(&method, &path) {
+            if !path.starts_with("/api/") || is_agent_session_allowed_route(&info, &method, &path) {
                 req.extensions_mut().insert(AuthContext::AgentSession(info));
                 return next.run(req).await;
             }
             return (
                 StatusCode::FORBIDDEN,
                 Json(json!({
-                    "error": "Forbidden: agent session tokens may only access integration endpoints"
+                    "error": format!("Forbidden: agent session tokens cannot access {method} {path}")
                 })),
             )
                 .into_response();
@@ -360,34 +463,172 @@ mod auth_tests {
         assert!(!check_auth_token("secret123", None, Some("token=wrong")));
     }
 
+    fn sample_token(chat_id: &str, agent_id: &str) -> SessionTokenInfo {
+        SessionTokenInfo {
+            token: "clks_test".into(),
+            chat_id: chat_id.into(),
+            agent_id: agent_id.into(),
+            workspace_dir: "/tmp".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
     #[test]
     fn test_agent_session_allowed_routes() {
-        assert!(is_agent_session_allowed_route(&Method::GET, "/api/health"));
+        let agent = sample_token("chat-123", "claude");
+
+        // Allowed agent-scope GET routes
+        for path in [
+            "/api/health",
+            "/api/integrations/linear/issues",
+            "/api/integrations/models",
+            "/api/attachments/shot-1.png",
+            "/api/agents",
+            "/api/skills",
+            "/api/projects",
+            "/api/projects/proj-1",
+            "/api/projects/proj-1/git/branches",
+            "/api/chats",
+            "/api/chats/c1",
+            "/api/chats/c1/messages",
+            "/api/chats/c1/diff",
+            "/api/streams",
+            "/api/search",
+            "/api/team/state",
+            "/api/team/personas/pm/triggers",
+            "/api/swarms",
+            "/api/swarms/sw-1/board",
+        ] {
+            assert!(
+                is_agent_session_allowed_route(&agent, &Method::GET, path),
+                "expected agent GET {path} allowed"
+            );
+        }
+
+        // Allowed agent-scope POST routes
+        for path in [
+            "/api/integrations/slack/messages",
+            "/api/integrations/browser/capture",
+            "/api/chats",
+            "/api/chats/c1/messages",
+            "/api/chats/c1/stop",
+            "/api/team/personas/pm/trigger",
+            "/api/team/personas/pm/post",
+            "/api/team/personas/pm/run",
+            "/api/team/personas/pm/stop",
+            "/api/team/run",
+            "/api/team/cards/card-1/status",
+            "/api/swarms/sw-1/board",
+        ] {
+            assert!(
+                is_agent_session_allowed_route(&agent, &Method::POST, path),
+                "expected agent POST {path} allowed"
+            );
+        }
+
+        // Denied agent-scope routes
+        for (method, path) in [
+            (Method::GET, "/api/settings"),
+            (Method::PATCH, "/api/settings"),
+            (Method::GET, "/api/ws"),
+            (Method::GET, "/api/permissions"),
+            (Method::POST, "/api/permissions/p1/respond"),
+            (Method::GET, "/api/approvals"),
+            (Method::POST, "/api/approvals/123/respond"),
+            (Method::POST, "/api/agents"),
+            (Method::PATCH, "/api/agents/agy"),
+            (Method::DELETE, "/api/agents/agy"),
+            (Method::POST, "/api/projects"),
+            (Method::PATCH, "/api/projects/p1"),
+            (Method::DELETE, "/api/projects/p1"),
+            (Method::PATCH, "/api/chats/c1"),
+            (Method::DELETE, "/api/chats/c1"),
+            (Method::DELETE, "/api/chats/c1/messages"),
+            (Method::POST, "/api/chats/c1/messages/stream"),
+            (Method::POST, "/api/chats/c1/messages/regenerate/stream"),
+            (Method::POST, "/api/chats/c1/handoff"),
+            (Method::POST, "/api/chats/c1/handoff/preview"),
+            (Method::GET, "/api/chats/c1/guide"),
+            (Method::POST, "/api/chats/c1/guide/generate"),
+            (Method::PUT, "/api/chats/c1/guide/reviewed"),
+            (Method::POST, "/api/chats/c1/context/reset"),
+            (Method::PATCH, "/api/messages/m1"),
+            (Method::DELETE, "/api/messages/m1"),
+            (Method::POST, "/api/team/personas"),
+            (Method::PATCH, "/api/team/personas/pm"),
+            (Method::DELETE, "/api/team/personas/pm"),
+            (Method::POST, "/api/team/messages"),
+            (Method::POST, "/api/team/chat-outcomes"),
+            (Method::POST, "/api/team/reset"),
+            (Method::POST, "/api/attachments"),
+            (Method::POST, "/api/attachments/raw"),
+            (Method::DELETE, "/api/attachments/shot-1.png"),
+        ] {
+            assert!(
+                !is_agent_session_allowed_route(&agent, &method, path),
+                "expected agent {method} {path} DENIED"
+            );
+        }
+    }
+
+    #[test]
+    fn test_automation_session_strict_pid_scope() {
+        let auto = sample_token("team-automation:pm", "team-automation");
+
         assert!(is_agent_session_allowed_route(
+            &auto,
             &Method::GET,
-            "/api/integrations/linear/issues"
+            "/api/health"
         ));
         assert!(is_agent_session_allowed_route(
-            &Method::POST,
-            "/api/integrations/slack/messages"
-        ));
-        assert!(is_agent_session_allowed_route(
-            &Method::POST,
-            "/api/integrations/browser/capture"
-        ));
-        assert!(is_agent_session_allowed_route(
+            &auto,
             &Method::GET,
-            "/api/attachments/shot-1.png"
+            "/api/team/state"
         ));
-        assert!(!is_agent_session_allowed_route(
-            &Method::DELETE,
-            "/api/attachments/shot-1.png"
-        ));
-        assert!(!is_agent_session_allowed_route(&Method::GET, "/api/chats"));
-        assert!(!is_agent_session_allowed_route(&Method::GET, "/api/settings"));
-        assert!(!is_agent_session_allowed_route(
+        assert!(is_agent_session_allowed_route(
+            &auto,
             &Method::POST,
-            "/api/approvals/123/respond"
+            "/api/team/personas/pm/trigger"
+        ));
+        assert!(is_agent_session_allowed_route(
+            &auto,
+            &Method::POST,
+            "/api/team/personas/pm/post"
+        ));
+
+        // Cross-persona and all other routes MUST be denied
+        for (method, path) in [
+            (Method::POST, "/api/team/personas/eng/trigger"),
+            (Method::POST, "/api/team/personas/eng/post"),
+            (Method::POST, "/api/team/personas/pm/run"),
+            (Method::POST, "/api/team/personas/pm/stop"),
+            (Method::GET, "/api/team/personas/pm/triggers"),
+            (Method::POST, "/api/team/run"),
+            (Method::GET, "/api/chats"),
+            (Method::POST, "/api/chats"),
+            (Method::GET, "/api/integrations/linear/issues"),
+            (Method::POST, "/api/integrations/slack/messages"),
+            (Method::GET, "/api/swarms"),
+            (Method::GET, "/api/settings"),
+        ] {
+            assert!(
+                !is_agent_session_allowed_route(&auto, &method, path),
+                "expected automation {method} {path} DENIED"
+            );
+        }
+
+        // Malformed automation chat_id denies everything
+        let bad_auto = sample_token("team-automation:", "team-automation");
+        assert!(!is_agent_session_allowed_route(
+            &bad_auto,
+            &Method::GET,
+            "/api/health"
+        ));
+        let bad_auto2 = sample_token("team:pm", "team-automation");
+        assert!(!is_agent_session_allowed_route(
+            &bad_auto2,
+            &Method::GET,
+            "/api/team/state"
         ));
     }
 

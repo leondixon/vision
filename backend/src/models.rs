@@ -214,6 +214,8 @@ pub struct Chat {
     pub archived: bool,
     #[serde(default)]
     pub context_usage: Option<ContextWindowUsage>,
+    #[serde(default)]
+    pub created_by: Option<String>,
     pub last_message_preview: String,
     pub last_message_at: String,
     pub created_at: String,
@@ -234,6 +236,8 @@ pub struct CreateChatReq {
     pub handoff_from_chat_id: Option<String>,
     pub parent_chat_id: Option<String>,
     pub quoted_text: Option<String>,
+    #[serde(skip_deserializing)]
+    pub created_by: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
