@@ -2,7 +2,7 @@
   "name": "clankers",
   "version": "1.0.0",
   "type": "module",
-  "description": "Grok Bot desktop clone built with Electron, Svelte 5, and Rust",
+  "description": "Roger desktop AI assistant built with Electron, Svelte 5, and Rust",
   "main": "electron/main.cjs",
   "scripts": {
     "dev:vite": "vite --port 4000",
@@ -17,7 +17,7 @@
   },
   "build": {
     "appId": "com.clankers.desktop",
-    "productName": "Clankers",
+    "productName": "Roger",
     "directories": {
       "output": "release"
     },
@@ -37,6 +37,7 @@
       }
     ],
     "mac": {
+      "icon": "build/icon.icns",
       "category": "public.app-category.productivity",
       "target": [
         {
@@ -50,12 +51,12 @@
       ],
       "identity": null,
       "extendInfo": {
-        "NSAppleEventsUsageDescription": "Clankers uses Apple Events to automate macOS apps and workflows you authorize.",
-        "NSContactsUsageDescription": "Clankers accesses your Contacts when you ask an assistant to look up contact information.",
-        "NSCalendarsUsageDescription": "Clankers accesses your Calendars to view and schedule events at your request.",
-        "NSRemindersUsageDescription": "Clankers accesses your Reminders to read and create tasks at your request.",
-        "NSMicrophoneUsageDescription": "Clankers uses your microphone for voice input and conversations.",
-        "NSLocationUsageDescription": "Clankers uses your location when you ask for location-aware assistance."
+        "NSAppleEventsUsageDescription": "Roger uses Apple Events to automate macOS apps and workflows you authorize.",
+        "NSContactsUsageDescription": "Roger accesses your Contacts when you ask an assistant to look up contact information.",
+        "NSCalendarsUsageDescription": "Roger accesses your Calendars to view and schedule events at your request.",
+        "NSRemindersUsageDescription": "Roger accesses your Reminders to read and create tasks at your request.",
+        "NSMicrophoneUsageDescription": "Roger uses your microphone for voice input and conversations.",
+        "NSLocationUsageDescription": "Roger uses your location when you ask for location-aware assistance."
       }
     }
   },

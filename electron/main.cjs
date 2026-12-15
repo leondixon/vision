@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Notification, Menu, screen } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Notification, Menu, screen, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -6,7 +6,7 @@ const http = require('http');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
-const APP_NAME = 'Clankers';
+const APP_NAME = 'Roger';
 const BACKEND_PORT = Number(process.env.CLANKERS_PORT || 47821);
 const BACKEND_URL = `http://127.0.0.1:${BACKEND_PORT}`;
 const IS_DEV = process.env.CLANKERS_DEV === '1';
@@ -16,6 +16,16 @@ const MAX_PICK_FILE_BYTES = 25 * 1024 * 1024; // 25MB
 const MAX_BACKEND_RESTARTS = 3;
 
 app.setName(APP_NAME);
+// Preserve existing Clankers userData directory (settings.json, window-state.json, localStorage)
+app.setPath('userData', path.join(app.getPath('appData'), 'Clankers'));
+
+let cachedAppIcon;
+function getAppIcon() {
+  if (cachedAppIcon !== undefined) return cachedAppIcon;
+  const icon = nativeImage.createFromPath(path.join(__dirname, 'icon.png'));
+  cachedAppIcon = icon && !icon.isEmpty() ? icon : null;
+  return cachedAppIcon;
+}
 
 // Respect hardware_acceleration setting before app.whenReady()
 function shouldDisableHardwareAcceleration() {
@@ -331,6 +341,8 @@ function createWindow(target = null) {
   const saved = loadWindowState();
   const offset = existingCount > 0 ? Math.min(existingCount * 24, 120) : 0;
 
+  const appIcon = getAppIcon();
+
   const win = new BrowserWindow({
     width: saved.width,
     height: saved.height,
@@ -339,6 +351,7 @@ function createWindow(target = null) {
     minWidth: 780,
     minHeight: 540,
     title: APP_NAME,
+    ...(appIcon ? { icon: appIcon } : {}),
     backgroundColor: '#0e0e0e',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     trafficLightPosition: process.platform === 'darwin' ? { x: 16, y: 16 } : undefined,
@@ -695,14 +708,20 @@ if (gotSingleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
+    if (process.platform === 'darwin' && app.dock) {
+      const appIcon = getAppIcon();
+      if (appIcon) {
+        app.dock.setIcon(appIcon);
+      }
+    }
     buildApplicationMenu();
     try {
       await ensureBackend();
       createWindow();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      console.error('Failed to start Clankers:', err);
-      dialog.showErrorBox('Clankers Startup Error', `Failed to start the Clankers backend:\n\n${message}`);
+      console.error('Failed to start Roger:', err);
+      dialog.showErrorBox('Roger Startup Error', `Failed to start the Roger backend:\n\n${message}`);
       app.quit();
     }
 
