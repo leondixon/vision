@@ -34,9 +34,12 @@
   import {
     collectChatIdsNeedingInput,
     deriveChatSessionStatus,
+    deriveChatStatusBucket,
     groupChatsByStatus,
-    type ChatSessionStatus
+    type ChatSessionStatus,
+    type ChatStatusBucket
   } from '../chatStatus';
+  import { ms } from '../motion';
   import { store } from '../stores/app.svelte';
   import { swarmStore } from '../stores/swarm.svelte';
   import { registerEscapeLayer } from '../escapeStack';
@@ -121,6 +124,8 @@
   }
 
   function setGroupBy(mode: SidebarGroupBy) {
+    cancelStatusFlipAnims();
+    movingChatId = null;
     groupBy = mode;
     writeStorage(GROUP_BY_KEY, mode);
   }
@@ -269,9 +274,114 @@
       ?.focus();
   }
 
+  const STATUS_MOVE_DURATION_MS = 280;
+  const STATUS_MOVE_EASING = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
+  let activeStatusFlipAnims: Animation[] = [];
+  let movingChatId = $state<string | null>(null);
+  let statusFlipSeq = 0;
+
+  function getChatStatusBucket(chat: Chat): ChatStatusBucket {
+    return deriveChatStatusBucket({
+      status: getChatStatus(chat.id),
+      isUnread: store.activeChatId !== chat.id && store.isChatUnread(chat.id)
+    });
+  }
+
+  function cancelStatusFlipAnims() {
+    for (const anim of activeStatusFlipAnims) anim.cancel();
+    activeStatusFlipAnims = [];
+  }
+
+  async function withStatusMoveAnimation(chat: Chat, action: () => void | Promise<unknown>) {
+    const duration = ms(STATUS_MOVE_DURATION_MS);
+    const shouldTrack =
+      groupBy === 'status' && !showArchived && !collapsed && Boolean(scrollEl) && duration > 0;
+
+    if (!shouldTrack) {
+      await action();
+      return;
+    }
+
+    const container = scrollEl!;
+    const prevBucket = getChatStatusBucket(chat);
+    const beforeItems = new Map<string, number>();
+    for (const el of container.querySelectorAll<HTMLElement>('.sb-item[data-chat-id]')) {
+      const id = el.dataset.chatId;
+      if (id) beforeItems.set(id, el.getBoundingClientRect().top);
+    }
+    const beforeHeaders = new Map<string, number>();
+    for (const el of container.querySelectorAll<HTMLElement>('.sb-section[data-group-key]')) {
+      const key = el.dataset.groupKey;
+      const hdr = el.querySelector<HTMLElement>('.sb-section-hdr');
+      if (key && hdr) beforeHeaders.set(key, hdr.getBoundingClientRect().top);
+    }
+
+    const actionResult = action();
+    await tick();
+
+    const nextBucket = getChatStatusBucket(chat);
+    if (nextBucket !== prevBucket && container.isConnected) {
+      const seq = ++statusFlipSeq;
+      cancelStatusFlipAnims();
+      movingChatId = chat.id;
+
+      const anims: Animation[] = [];
+      const playFlip = (el: HTMLElement, dy: number) => {
+        if (Math.abs(dy) < 0.5 || typeof el.animate !== 'function') return;
+        anims.push(
+          el.animate(
+            [
+              { transform: `translate3d(0, ${dy}px, 0)` },
+              { transform: 'translate3d(0, 0, 0)' }
+            ],
+            { duration, easing: STATUS_MOVE_EASING }
+          )
+        );
+      };
+
+      for (const el of container.querySelectorAll<HTMLElement>('.sb-item[data-chat-id]')) {
+        const id = el.dataset.chatId;
+        const prevTop = id ? beforeItems.get(id) : undefined;
+        if (prevTop === undefined) continue;
+        playFlip(el, prevTop - el.getBoundingClientRect().top);
+      }
+
+      for (const el of container.querySelectorAll<HTMLElement>('.sb-section[data-group-key]')) {
+        const key = el.dataset.groupKey;
+        const hdr = el.querySelector<HTMLElement>('.sb-section-hdr');
+        if (!key || !hdr) continue;
+        const prevTop = beforeHeaders.get(key);
+        if (prevTop !== undefined) {
+          playFlip(hdr, prevTop - hdr.getBoundingClientRect().top);
+        } else if (typeof hdr.animate === 'function') {
+          anims.push(
+            hdr.animate([{ opacity: 0 }, { opacity: 1 }], {
+              duration: Math.round(duration * 0.7),
+              easing: STATUS_MOVE_EASING
+            })
+          );
+        }
+      }
+
+      activeStatusFlipAnims = anims;
+      if (anims.length > 0) {
+        void Promise.allSettled(anims.map((a) => a.finished)).then(() => {
+          if (statusFlipSeq === seq) {
+            activeStatusFlipAnims = [];
+            movingChatId = null;
+          }
+        });
+      } else {
+        movingChatId = null;
+      }
+    }
+
+    await actionResult;
+  }
+
   function toggleOpenBeside(chat: Chat) {
     if (store.splitChatId === chat.id) store.closeSplitView();
-    else void store.openChatBeside(chat.id);
+    else void withStatusMoveAnimation(chat, () => store.openChatBeside(chat.id));
   }
 
   const waitingChatIds = $derived(
@@ -624,6 +734,8 @@
     class="sb-item"
     class:active
     class:confirming
+    class:moving={movingChatId === chat.id}
+    data-chat-id={chat.id}
     onmouseleave={() => {
       if (confirming) confirmingDeleteId = null;
     }}
@@ -657,7 +769,7 @@
         aria-busy={status === 'running' ? 'true' : undefined}
         aria-describedby="sb-row-hint"
         onfocus={() => (focusedChatId = chat.id)}
-        onclick={() => void store.selectChat(chat.id)}
+        onclick={() => void withStatusMoveAnimation(chat, () => store.selectChat(chat.id))}
       >
         {#if !hideStatusIndicators && (status === 'running' || status === 'needs_input')}
           <ChatStatusIcon {status} seed={chat.id} size={15} class="sb-status-icon" />
@@ -1081,7 +1193,11 @@
       {/if}
 
       {#each groups as group (group.key)}
-        <section class="sb-section" aria-labelledby={`sb-group-${group.key}`}>
+        <section
+          class="sb-section"
+          data-group-key={group.key}
+          aria-labelledby={`sb-group-${group.key}`}
+        >
           <div class="sb-section-hdr">
             {#if group.key === 'pinned'}
               <h2 class="sb-section-label" id="sb-group-pinned">
@@ -2272,6 +2388,11 @@
   .sb-item.active {
     --sb-row-bg: var(--bg-selected);
     background: var(--bg-selected);
+  }
+
+  .sb-item.moving {
+    z-index: 3;
+    will-change: transform;
   }
 
   .sb-chat-btn {
