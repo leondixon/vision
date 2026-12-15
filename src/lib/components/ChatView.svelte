@@ -102,7 +102,6 @@
   /** Selection quoting and side chats act on the active chat's composer, so only its pane offers them. */
   const isPrimaryPane = $derived(Boolean(targetChatId) && targetChatId === store.activeChatId);
   const chat = $derived(store.getChat(targetChatId));
-  const activeProject = $derived(store.activeProject);
   const chatProject = $derived(
     chat?.project_id ? (store.projects.find((p) => p.id === chat.project_id) ?? null) : null
   );
@@ -861,12 +860,6 @@
             />
           {/if}
           <h1 class="empty-title">What would you like to work on?</h1>
-          {#if activeProject}
-            <div class="empty-repo-badge">
-              <Folder size={13} />
-              <span>{activeProject.name}</span>
-            </div>
-          {/if}
           {@render failureRow()}
           <ChatComposer bind:this={composerRef} placeholder="Ask anything…" autofocus />
         </div>
@@ -1458,19 +1451,6 @@
     font-weight: 600;
     color: var(--text-strong);
     letter-spacing: -0.02em;
-  }
-
-  .empty-repo-badge {
-    align-self: center;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 12px;
   }
 
   .messages-scroll {
