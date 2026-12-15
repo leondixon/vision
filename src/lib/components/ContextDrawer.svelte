@@ -58,6 +58,7 @@
   import { api } from '../api';
   import { formatSwarmStatusLabel } from '../clankCard';
   import { guideFiles } from '../changeGuide';
+  import ChatStatusIcon from './ChatStatusIcon.svelte';
   import { store } from '../stores/app.svelte';
   import { swarmStore } from '../stores/swarm.svelte';
   import { teamStore } from '../stores/team.svelte';
@@ -741,7 +742,7 @@
               <span class="tab-badge muted" aria-hidden="true">{docFileCount}</span>
               <span class="sr-only">({docFileCount} {docFileCount === 1 ? 'file' : 'files'})</span>
             {:else if tab.id === 'swarm' && swarmStore.hasLiveSwarm}
-              <span class="tab-live-dot" aria-hidden="true"></span>
+              <ChatStatusIcon status="running" size={11} seed={swarmStore.selectedSwarmId ?? 'swarm'} decorative />
               {#if swarmStore.liveSwarmCount > 1}
                 <span class="tab-badge live">{swarmStore.liveSwarmCount}</span>
               {/if}
@@ -946,7 +947,7 @@
                 Clank
                 {#if homeSwarm}
                   <span class="swarm-card-status" class:live={homeSwarmLive}>
-                    {#if homeSwarmLive}<span class="swarm-live-dot" aria-hidden="true"></span>{/if}
+                    {#if homeSwarmLive}<ChatStatusIcon status="running" size={10} seed={homeSwarm.id} decorative />{/if}
                     {formatSwarmStatusLabel(String(homeSwarm.status))}
                   </span>
                 {/if}

@@ -2,6 +2,7 @@
   import { onMount, tick, untrack } from 'svelte';
   import { ChevronRight, Copy, Check } from 'lucide-svelte';
   import { registerEscapeLayer } from '../../escapeStack';
+  import ChatStatusIcon from '../ChatStatusIcon.svelte';
   import RobotAvatar from '../RobotAvatar.svelte';
   import {
     swarmStore,
@@ -504,8 +505,12 @@
   }
 </script>
 
-{#snippet stateGlyph(v: SwarmVisualState | 'live')}
-  <span class="st-glyph st-{v}" aria-hidden="true">{v === 'live' ? SWARM_STATE_GLYPH.working : SWARM_STATE_GLYPH[v]}</span>
+{#snippet stateGlyph(v: SwarmVisualState | 'live', seed?: string, still = false)}
+  {#if v === 'working' || v === 'live'}
+    <ChatStatusIcon status="running" size={12} {seed} {still} decorative />
+  {:else}
+    <span class="st-glyph st-{v}" aria-hidden="true">{SWARM_STATE_GLYPH[v]}</span>
+  {/if}
 {/snippet}
 
 {#snippet inspectPath(name: string, path: string)}
@@ -587,7 +592,7 @@
           aria-pressed={stateFilter === f.id}
           onclick={() => setFilter(stateFilter === f.id && f.id !== 'all' ? 'all' : f.id)}
         >
-          {#if f.glyph}{@render stateGlyph(f.glyph)}{/if}
+          {#if f.glyph}{@render stateGlyph(f.glyph, `filter:${f.id}`, f.glyph === 'working' && counts.working === 0)}{/if}
           {f.label}
           <span class="filter-n">{filterCount(f.id)}</span>
         </button>
@@ -707,7 +712,7 @@
           onclick={() => toggleExpanded('coordinator')}
         >
           <ChevronRight class="chev" size={12} aria-hidden="true" />
-          {@render stateGlyph(coordState)}
+          {@render stateGlyph(coordState, 'coordinator')}
           <RobotAvatar
             avatar={coordAv.avatar}
             accent={coordAv.accent}
@@ -775,7 +780,7 @@
           onclick={() => toggleExpanded(m.name)}
         >
           <ChevronRight class="chev" size={12} aria-hidden="true" />
-          {@render stateGlyph(vs)}
+          {@render stateGlyph(vs, m.name)}
           <RobotAvatar
             avatar={av.avatar}
             accent={av.accent}
@@ -787,7 +792,7 @@
           />
           <span class="row-name">@{m.name}</span>
           <span class="row-model" title={`${FAMILY_LABEL[m.family]} · ${m.backend} · ${m.model}`}>{shortModel(m)}</span>
-          <span class="row-activity" class:attn={!!reason}>{oneLine(m, reason)}</span>
+          <span class="row-activity" class:attn={!!reason} class:live={vs === 'working' && !reason}>{oneLine(m, reason)}</span>
           <span class="row-ago">{ago || '—'}</span>
           <span class="sr-only">, {SWARM_STATE_LABEL[m.state]}{reason ? `, needs attention: ${reason}` : ''}</span>
         </button>
@@ -1520,9 +1525,44 @@
     color: var(--text-secondary);
   }
 
+  .row-activity.live {
+    color: var(--text-secondary);
+    background: linear-gradient(
+      90deg,
+      var(--text-secondary) 0%,
+      var(--text-secondary) 40%,
+      var(--text-primary) 50%,
+      var(--text-secondary) 60%,
+      var(--text-secondary) 100%
+    );
+    background-size: 250% 100%;
+    background-clip: text;
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: member-activity-shimmer var(--dur-shimmer, 2s) linear infinite;
+  }
+
+  @keyframes member-activity-shimmer {
+    from {
+      background-position: 100% 0;
+    }
+    to {
+      background-position: 0% 0;
+    }
+  }
+
   .row-activity.attn {
     color: var(--swarm-st-attention);
     font-weight: 600;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .row-activity.live {
+      animation: none;
+      background: none;
+      color: var(--text-primary);
+      -webkit-text-fill-color: currentColor;
+    }
   }
 
   .row-ago {
@@ -1641,11 +1681,6 @@
 
   .row-main .st-glyph {
     font-size: 11px;
-  }
-
-  .st-glyph.st-working,
-  .st-glyph.st-live {
-    color: var(--swarm-st-working);
   }
 
   .st-glyph.st-waiting {

@@ -4,6 +4,8 @@
   import { registerEscapeLayer } from '../../escapeStack';
   import { listenOutsideClick } from '../../outsideClick';
   import { avatarImageFilter, getRobotAvatar } from '../../robotAvatars';
+  import { getAnimationDelayOffset } from '../../chatStatus';
+  import ChatStatusIcon from '../ChatStatusIcon.svelte';
   import RobotAvatar from '../RobotAvatar.svelte';
   import {
     swarmStore,
@@ -23,6 +25,10 @@
   let { onSelectMember, onOpenBoardSeq }: Props = $props();
 
   const uid = $props.id();
+
+  // Same 8-tooth gear geometry as ChatStatusIcon so working graph nodes match the chat cog.
+  const GEAR_PATH =
+    'M6.72 2.65 L7.01 0.67 L8.99 0.67 L9.28 2.65 A5.5 5.5 0 0 1 10.87 3.31 L12.49 2.12 L13.88 3.51 L12.69 5.13 A5.5 5.5 0 0 1 13.35 6.72 L15.33 7.01 L15.33 8.99 L13.35 9.28 A5.5 5.5 0 0 1 12.69 10.87 L13.88 12.49 L12.49 13.88 L10.87 12.69 A5.5 5.5 0 0 1 9.28 13.35 L8.99 15.33 L7.01 15.33 L6.72 13.35 A5.5 5.5 0 0 1 5.13 12.69 L3.51 13.88 L2.12 12.49 L3.31 10.87 A5.5 5.5 0 0 1 2.65 9.28 L0.67 8.99 L0.67 7.01 L2.65 6.72 A5.5 5.5 0 0 1 3.31 5.13 L2.12 3.51 L3.51 2.12 L5.13 3.31 A5.5 5.5 0 0 1 6.72 2.65Z M10.1 8 A2.1 2.1 0 1 0 5.9 8 A2.1 2.1 0 1 0 10.1 8Z';
 
   // Layout constants (SVG user units).
   const NW = 140; // node width
@@ -598,8 +604,12 @@
   }
 </script>
 
-{#snippet glyph(v: SwarmVisualState)}
-  <span class="st-glyph st-{v}" aria-hidden="true">{SWARM_STATE_GLYPH[v]}</span>
+{#snippet glyph(v: SwarmVisualState, seed?: string)}
+  {#if v === 'working'}
+    <ChatStatusIcon status="running" size={12} {seed} decorative />
+  {:else}
+    <span class="st-glyph st-{v}" aria-hidden="true">{SWARM_STATE_GLYPH[v]}</span>
+  {/if}
 {/snippet}
 
 {#snippet inspector(n: SwarmGraphNode)}
@@ -614,7 +624,7 @@
     bind:clientHeight={inspectorH}
   >
     <header class="insp-head">
-      {@render glyph(vs)}
+      {@render glyph(vs, n.id)}
       <h4 id={`${uid}-insp-title`} title={n.label || n.id}>{n.label || n.id}</h4>
       <span class="state-pill st-{n.state}">{SWARM_STATE_LABEL[n.state]}</span>
       {#if reason}
@@ -1023,7 +1033,15 @@
                         stroke-width="1.25"
                       />
                     {/if}
-                    <text class="node-glyph st-{vs}" x="43" y="22" text-anchor="middle">{SWARM_STATE_GLYPH[vs]}</text>
+                    {#if vs === 'working'}
+                      <g class="node-cog-wrap" transform="translate(37.5 12.5) scale(0.6875)">
+                        <g class="node-cog" style:animation-delay={getAnimationDelayOffset(n.id)}>
+                          <path d={GEAR_PATH} fill="currentColor" fill-rule="evenodd" />
+                        </g>
+                      </g>
+                    {:else}
+                      <text class="node-glyph st-{vs}" x="43" y="22" text-anchor="middle">{SWARM_STATE_GLYPH[vs]}</text>
+                    {/if}
                     <text class="node-name" x="51" y="22">{trunc(n.label || n.id, Math.max(6, nameChars(n) - 3))}</text>
                     <text class="node-sub" x="40" y="40">{trunc(subtitle(n), 16)}</text>
                     {#if n.post_count > 0}
@@ -1095,7 +1113,7 @@
                 </th>
                 <td>{layout.parentOf.get(id) ? `@${layout.parentOf.get(id)}` : '—'}</td>
                 <td class="state-cell">
-                  {@render glyph(vs)}
+                  {@render glyph(vs, n.id)}
                   <span>{SWARM_STATE_LABEL[vs]}</span>
                 </td>
                 <td class="num">{n.post_count}</td>
@@ -1405,13 +1423,24 @@
     stroke-width: 2;
   }
 
+  .node-cog-wrap {
+    color: var(--swarm-st-working);
+  }
+
+  .node-cog {
+    transform-origin: 8px 8px;
+    animation: node-cog-spin 2.4s linear infinite;
+  }
+
+  @keyframes node-cog-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
   .node-glyph {
     font-size: 11px;
     fill: var(--swarm-st-stopped);
-  }
-
-  .node-glyph.st-working {
-    fill: var(--swarm-st-working);
   }
 
   .node-glyph.st-attention {
@@ -1817,10 +1846,6 @@
     color: var(--swarm-st-stopped);
   }
 
-  .st-glyph.st-working {
-    color: var(--swarm-st-working);
-  }
-
   .st-glyph.st-waiting {
     color: var(--swarm-st-waiting);
   }
@@ -1846,6 +1871,10 @@
     .node,
     .node-bg {
       transition: none;
+    }
+
+    .node-cog {
+      animation: none;
     }
   }
 </style>

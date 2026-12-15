@@ -2,7 +2,6 @@
   import {
     CircleCheck,
     Circle,
-    LoaderCircle,
     ChevronDown,
     Image as ImageIcon,
     Copy,
@@ -19,6 +18,7 @@
     SWARM_STATE_LABEL
   } from '../../stores/swarm.svelte';
   import { store } from '../../stores/app.svelte';
+  import ChatStatusIcon from '../ChatStatusIcon.svelte';
   import RobotAvatar from '../RobotAvatar.svelte';
   import type {
     SwarmMemberState,
@@ -204,7 +204,9 @@
                 onclick={() => toggleThread(thread.id, status)}
               >
                 <span class="thread-pill st-{status}">
-                  {#if status === 'in_progress'}<span class="pill-dot" aria-hidden="true"></span>{/if}
+                  {#if status === 'in_progress'}
+                    <ChatStatusIcon status="running" size={11} seed={thread.id} decorative />
+                  {/if}
                   {threadStatusLabel(status)}
                 </span>
                 <span class="thread-titles">
@@ -225,12 +227,12 @@
                     {@const st = taskState(task)}
                     {@const vs = visual(task.member, st)}
                     {@const av = swarmStore.memberAvatar(task.member)}
-                    <li class="task" class:done={task.done}>
+                    <li class="task" class:done={task.done} class:working={!task.done && st === 'working'}>
                       <span class="task-icon" aria-hidden="true">
                         {#if task.done}
                           <CircleCheck size={14} class="ic-done" />
                         {:else if st === 'working'}
-                          <LoaderCircle size={14} class="ic-working" />
+                          <span class="task-spinner"></span>
                         {:else}
                           <Circle size={14} class="ic-pending" />
                         {/if}
@@ -310,7 +312,13 @@
                     size={32}
                     rounded="rounded"
                   />
-                  <span class="st-badge st-{vs}">{SWARM_STATE_GLYPH[vs]}</span>
+                  <span class="st-badge st-{vs}">
+                    {#if vs === 'working'}
+                      <ChatStatusIcon status="running" size={10} seed={m.name} decorative />
+                    {:else}
+                      {SWARM_STATE_GLYPH[vs]}
+                    {/if}
+                  </span>
                 </span>
                 <span class="team-main">
                   <span class="team-line">
@@ -691,11 +699,8 @@
     color: var(--accent-text);
   }
 
-  .pill-dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: currentColor;
+  .thread-pill.st-in_progress :global(.chat-status-icon) {
+    --cs-running: currentColor;
   }
 
   .thread-titles {
@@ -763,8 +768,20 @@
     color: var(--swarm-st-working);
   }
 
-  .task-icon :global(.ic-working) {
-    color: var(--accent-text);
+  .task-spinner {
+    box-sizing: border-box;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    border: 1.5px solid var(--border-medium);
+    border-top-color: var(--spark, var(--accent-color));
+    animation: task-spin var(--dur-spin, 1s) linear infinite;
+  }
+
+  @keyframes task-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   .task-icon :global(.ic-pending) {
@@ -778,6 +795,11 @@
     line-height: 1.4;
     color: var(--text-primary);
     word-break: break-word;
+  }
+
+  .task.working .task-desc {
+    color: var(--text-strong);
+    font-weight: 600;
   }
 
   .task.done .task-desc {
@@ -850,8 +872,8 @@
     position: absolute;
     right: -3px;
     bottom: -3px;
-    width: 13px;
-    height: 13px;
+    width: 14px;
+    height: 14px;
     border-radius: 999px;
     display: inline-flex;
     align-items: center;
@@ -998,6 +1020,28 @@
 
   .team-activity.live {
     color: var(--text-secondary);
+    background: linear-gradient(
+      90deg,
+      var(--text-secondary) 0%,
+      var(--text-secondary) 40%,
+      var(--text-primary) 50%,
+      var(--text-secondary) 60%,
+      var(--text-secondary) 100%
+    );
+    background-size: 250% 100%;
+    background-clip: text;
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    animation: team-activity-shimmer var(--dur-shimmer, 2s) linear infinite;
+  }
+
+  @keyframes team-activity-shimmer {
+    from {
+      background-position: 100% 0;
+    }
+    to {
+      background-position: 0% 0;
+    }
   }
 
   .team-activity.warn {
@@ -1228,10 +1272,18 @@
   @media (prefers-reduced-motion: reduce) {
     .bar-fill,
     .bar-fill:not(.complete)::after,
+    .task-spinner,
     .shot-media img,
     .chev {
       animation: none;
       transition: none;
+    }
+
+    .team-activity.live {
+      animation: none;
+      background: none;
+      color: var(--text-primary);
+      -webkit-text-fill-color: currentColor;
     }
   }
 </style>

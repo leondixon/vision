@@ -19,6 +19,7 @@
   import { swarmStore, SWARM_STATE_GLYPH, type SwarmAlert } from '../../stores/swarm.svelte';
   import { formatSwarmStatusLabel } from '../../clankCard';
   import type { SwarmMeta, SwarmSubTab } from '../../swarmTypes';
+  import ChatStatusIcon from '../ChatStatusIcon.svelte';
   import SwarmOverviewTab from './SwarmOverviewTab.svelte';
   import SwarmBoardTab from './SwarmBoardTab.svelte';
   import SwarmMembersTab from './SwarmMembersTab.svelte';
@@ -459,7 +460,7 @@
         <div class="status-bar">
           <div class="status-row">
             <span bind:this={statusBadgeEl} class="status-badge st-{status || 'unknown'}" tabindex="-1">
-              {#if isLive}<span class="live-dot" aria-hidden="true"></span>{/if}
+              {#if isLive}<ChatStatusIcon status="running" size={11} seed={meta.id} decorative />{/if}
               <span class="sr-only">Clank status:</span>
               {formatSwarmStatusLabel(status)}
             </span>
@@ -481,7 +482,13 @@
                   aria-label={`${counts.working} working. Show working agents`}
                   title="Show working agents"
                 >
-                  <span class="st-glyph st-working" aria-hidden="true">{SWARM_STATE_GLYPH.working}</span>
+                  <ChatStatusIcon
+                    status="running"
+                    size={11}
+                    seed={`${meta.id}:working`}
+                    still={counts.working === 0}
+                    decorative
+                  />
                   {counts.working}
                 </button>
                 <button
@@ -922,24 +929,12 @@
     color: var(--swarm-st-stopped);
   }
 
-  .st-glyph.st-working {
-    color: var(--swarm-st-working);
-  }
-
   .st-glyph.st-waiting {
     color: var(--swarm-st-waiting);
   }
 
   .st-glyph.st-attention {
     color: var(--swarm-st-attention);
-  }
-
-  .live-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: currentColor;
-    animation: pulse-dot 1.6s ease-in-out infinite;
   }
 
   .progress-pill {
@@ -1352,7 +1347,6 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .live-dot,
     .mini-fill,
     .health-seg,
     .tab-fade,

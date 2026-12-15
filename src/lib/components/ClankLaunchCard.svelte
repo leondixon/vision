@@ -3,6 +3,7 @@
   import { summarizeClankCard } from '../clankCard';
   import { resolveSwarmMemberAvatar } from '../robotAvatars';
   import type { SwarmMeta, SwarmSnapshot } from '../swarmTypes';
+  import ChatStatusIcon from './ChatStatusIcon.svelte';
   import RobotAvatar from './RobotAvatar.svelte';
 
   interface Props {
@@ -61,7 +62,7 @@
       {/if}
       <span class="clank-status" class:live={isLive} class:done={isDone} class:stopped={isStopped}>
         {#if isLive}
-          <span class="clank-live-dot" aria-hidden="true"></span>
+          <ChatStatusIcon status="running" size={11} seed={swarm.id} decorative />
         {:else if isDone}
           <Check size={10} strokeWidth={2.5} aria-hidden="true" />
         {:else if isStopped}
@@ -209,32 +210,6 @@
     font-size: 11px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
-  }
-
-  .clank-live-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 999px;
-    background: var(--success);
-    animation: clank-dot-pulse 1.6s ease-in-out infinite;
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .clank-live-dot {
-      animation: none;
-    }
-  }
-
-  @keyframes clank-dot-pulse {
-    0%,
-    100% {
-      opacity: 1;
-      transform: scale(1);
-    }
-    50% {
-      opacity: 0.45;
-      transform: scale(0.85);
-    }
   }
 
   .clank-summary {

@@ -8,6 +8,7 @@
     SWARM_STATE_LABEL
   } from '../../stores/swarm.svelte';
   import { store } from '../../stores/app.svelte';
+  import ChatStatusIcon from '../ChatStatusIcon.svelte';
   import RobotAvatar from '../RobotAvatar.svelte';
   import { handleMarkdownClickEvent, renderMarkdown } from '../../markdown';
   import { scrollBehavior, stickToBottom, type StickToBottomController } from '../../stickToBottom';
@@ -1308,7 +1309,9 @@
               onmousedown={(e) => e.preventDefault()}
               onclick={() => applySuggestion(item)}
             >
-              {#if item.state}
+              {#if item.state === 'working'}
+                <ChatStatusIcon status="running" size={11} seed={item.label} decorative />
+              {:else if item.state}
                 <span class="st-glyph st-{item.state}" aria-hidden="true">{SWARM_STATE_GLYPH[item.state]}</span>
               {/if}
               <span class="ac-label">{item.label}</span>
@@ -2244,10 +2247,6 @@
     font-size: 9px;
     line-height: 1;
     color: var(--swarm-st-stopped);
-  }
-
-  .st-glyph.st-working {
-    color: var(--swarm-st-working);
   }
 
   .st-glyph.st-waiting {
