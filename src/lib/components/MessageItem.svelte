@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick, type Snippet } from 'svelte';
+  import { onDestroy, tick, untrack, type Snippet } from 'svelte';
   import {
     Copy,
     Check,
@@ -15,25 +15,29 @@
     Quote,
     MessagesSquare,
     ChevronRight,
-    Wrench,
-    MessageSquareText
+    MessageSquareText,
+    Ellipsis,
+    GitCompare
   } from 'lucide-svelte';
-  import GitDiffView from './GitDiffView.svelte';
+  import ToolStepList from './ToolStepList.svelte';
   import { resolveAttachmentUrl } from '../api';
   import { formatElapsedDuration } from '../chatStreams';
   import { extractMessageMarkdownPaths } from '../docComments';
-  import { isUnifiedDiff } from '../diff';
   import {
     formatClockTime,
     handleMarkdownClickEvent,
     renderMarkdown,
     splitStreamingMarkdownBlocks,
-    stripAcpActivityMarkers
+    stripAcpActivityMarkers,
+    stripMarkdownForPlainText
   } from '../markdown';
+  import { registerEscapeLayer } from '../escapeStack';
+  import { listenOutsideClick } from '../outsideClick';
+  import { extractEditedFiles, fileBasename, isFailedStatus, summarizeToolSteps } from '../toolSteps';
   import { parseFormattedQuestionAnswers } from '../questionOptions';
   import { tokenizeSlashSkills } from '../slashSkills';
   import { store } from '../stores/app.svelte';
-  import type { Attachment, ChatMarkdownFile, ChatMessage, ToolCallRecord } from '../types';
+  import type { Attachment, ChatMarkdownFile, ChatMessage } from '../types';
 
   interface Props {
     message: ChatMessage;
@@ -51,6 +55,10 @@
     streaming?: boolean;
     streamingFooter?: Snippet;
     hasPendingInput?: boolean;
+    /** Last row in the transcript: its hover actions stay visible. */
+    isLastMessage?: boolean;
+    /** Owning chat (split panes may render a chat that isn't active); defaults to `message.chat_id`. */
+    chatId?: string;
   }
 
   let {
@@ -62,17 +70,19 @@
     highlighted = false,
     streaming = false,
     streamingFooter,
-    hasPendingInput = false
+    hasPendingInput = false,
+    isLastMessage = false,
+    chatId
   }: Props = $props();
 
   const DELETE_UNDO_MS = 5000;
   const CODE_COLLAPSE_LINES = 24;
-  const EDIT_TOOL_KINDS = new Set(['edit', 'write', 'create', 'delete', 'move']);
-  const FAILED_STATUSES = new Set(['failed', 'error']);
+  const FILES_CARD_LIMIT = 6;
 
   const uid = Math.random().toString(36).slice(2, 9);
   const activityId = `msg-activity-${uid}`;
   const editHintId = `msg-edit-hint-${uid}`;
+  const moreMenuId = `msg-more-${uid}`;
 
   let rowEl = $state<HTMLElement | null>(null);
   let contentEl = $state<HTMLDivElement | null>(null);
@@ -80,12 +90,17 @@
   let editBtnEl = $state<HTMLButtonElement | null>(null);
   let regenBtnEl = $state<HTMLButtonElement | null>(null);
   let regenConfirmBtnEl = $state<HTMLButtonElement | null>(null);
+  let moreBtnEl = $state<HTMLButtonElement | null>(null);
+  let moreMenuEl = $state<HTMLDivElement | null>(null);
 
   let copied = $state(false);
   let editing = $state(false);
   let editDraft = $state('');
-  let activityOpen = $state(false);
-  let openToolIds = $state<Record<string, boolean>>({});
+  // null = follow the transcript detail mode; a click pins the reader's choice for this message.
+  let userActivityOpen = $state<boolean | null>(null);
+  let activityEverOpened = $state(false);
+  let moreOpen = $state(false);
+  let rawView = $state(false);
   let confirmingRegenerate = $state(false);
   let pendingDelete = $state(false);
   let deleteTimer: ReturnType<typeof setTimeout> | null = null;
@@ -107,7 +122,9 @@
           ? contentOverride
           : stripAcpActivityMarkers(message.content)
   );
-  const renderedHtml = $derived(isUser || streaming ? '' : renderMarkdown(displayContent));
+  const renderedHtml = $derived(
+    isUser || streaming ? '' : renderMarkdown(displayContent, { domainChips: true })
+  );
 
   // Streaming: finished top-level blocks keep their rendered HTML (and DOM) across tokens;
   // only the growing tail re-renders. renderMarkdown strips ACP markers itself, so feed raw text.
@@ -118,13 +135,13 @@
   const streamCompletedHtml = $derived.by(() => {
     const next = streamBlocks.completed.map((text, i) => {
       const prev = streamBlockCache[i];
-      return prev && prev.text === text ? prev : { text, html: renderMarkdown(text, { cache: false }) };
+      return prev && prev.text === text ? prev : { text, html: renderMarkdown(text, { cache: false, domainChips: true }) };
     });
     streamBlockCache = next;
     return next;
   });
   const streamTailHtml = $derived(
-    streaming && streamBlocks.tail ? renderMarkdown(streamBlocks.tail, { cache: false }) : ''
+    streaming && streamBlocks.tail ? renderMarkdown(streamBlocks.tail, { cache: false, domainChips: true }) : ''
   );
   const hasStreamText = $derived(
     streaming && (streamTailHtml.length > 0 || streamCompletedHtml.some((b) => b.html.length > 0))
@@ -150,11 +167,6 @@
     return null;
   }
 
-  function docBasename(path: string): string {
-    const segments = path.split(/[\\/]/).filter(Boolean);
-    return segments[segments.length - 1] || path;
-  }
-
   function sameDocPath(a: string, b: string): boolean {
     return a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
   }
@@ -173,7 +185,7 @@
       }
       chips.push({
         path,
-        name: docBasename(path),
+        name: fileBasename(path),
         openComments: file?.open_comment_count ?? 0,
         generated: file?.source === 'generated' || file?.source === 'modified'
       });
@@ -189,17 +201,23 @@
   const hasActivity = $derived(
     toolCalls.length > 0 || thoughts.length > 0 || planEntries.length > 0
   );
-  const failedCount = $derived(
-    toolCalls.filter((tc) => FAILED_STATUSES.has(tc.status?.toLowerCase() ?? '')).length
+  const detailMode = $derived(store.transcriptDetailMode);
+  // 'thinking' lifts thoughts out of the collapsed disclosure; tool detail stays tucked away.
+  const inlineThoughts = $derived(detailMode === 'thinking' && !streaming ? thoughts : []);
+  const panelThoughts = $derived(detailMode === 'thinking' ? [] : thoughts);
+  const hasDisclosure = $derived(
+    toolCalls.length > 0 || panelThoughts.length > 0 || planEntries.length > 0
   );
-  const filesEdited = $derived.by(() => {
-    const keys = new Set<string>();
-    for (const tc of toolCalls) {
-      if (!tc.diff && !EDIT_TOOL_KINDS.has(tc.kind?.toLowerCase() ?? '')) continue;
-      keys.add(toolFilePath(tc) ?? tc.id);
-    }
-    return keys.size;
+  const activityOpen = $derived(userActivityOpen ?? detailMode === 'verbose');
+  // A detail-mode change (Ctrl+O) wins over an earlier manual toggle.
+  $effect(() => {
+    void detailMode;
+    userActivityOpen = null;
   });
+  $effect(() => {
+    if (activityOpen) activityEverOpened = true;
+  });
+  const failedCount = $derived(toolCalls.filter((tc) => isFailedStatus(tc.status)).length);
   // The turn starts at the preceding user message; assistant created_at is when it was saved.
   const workedDuration = $derived.by(() => {
     if (!hasActivity || streaming || !turnStartedAt) return null;
@@ -210,18 +228,30 @@
   const activitySummary = $derived.by(() => {
     const lead = streaming ? 'Working' : workedDuration ? `Worked ${workedDuration}` : 'Worked';
     const parts: string[] = [lead];
-    if (toolCalls.length > 0) {
-      parts.push(`${toolCalls.length} ${toolCalls.length === 1 ? 'tool' : 'tools'}`);
-    }
-    if (filesEdited > 0) {
-      parts.push(`${filesEdited} ${filesEdited === 1 ? 'file' : 'files'} edited`);
-    }
-    if (toolCalls.length === 0 && thoughts.length > 0) parts.push('thoughts');
+    const steps = summarizeToolSteps(toolCalls);
+    if (steps) parts.push(steps);
+    if (toolCalls.length === 0 && panelThoughts.length > 0) parts.push('thoughts');
     if (planEntries.length > 0) {
       parts.push(`${planEntries.length}-step plan`);
     }
     return parts.join(' · ');
   });
+
+  const editedFiles = $derived(streaming || isUser ? [] : extractEditedFiles(toolCalls));
+  const filesChangedLabel = $derived(
+    `${editedFiles.length} ${editedFiles.length === 1 ? 'file' : 'files'} changed`
+  );
+  const editedTotals = $derived.by(() => {
+    let added: number | null = null;
+    let removed: number | null = null;
+    for (const f of editedFiles) {
+      if (f.added !== null) added = (added ?? 0) + f.added;
+      if (f.removed !== null) removed = (removed ?? 0) + f.removed;
+    }
+    return { added, removed };
+  });
+  const targetChatId = $derived(chatId ?? message.chat_id ?? store.activeChatId ?? '');
+  const isLastRow = $derived(isLastMessage || isLastAssistant);
 
   const metaTime = $derived(formatClockTime(message.created_at));
   const metaText = $derived([message.model, metaTime].filter(Boolean).join(' · '));
@@ -235,17 +265,6 @@
       hasActivity
   );
 
-  function toolFilePath(tc: ToolCallRecord): string | null {
-    const input = tc.input;
-    if (!input || typeof input !== 'object') return null;
-    const rec = input as Record<string, unknown>;
-    for (const key of ['file_path', 'path', 'filePath', 'abs_path', 'target_file']) {
-      const val = rec[key];
-      if (typeof val === 'string' && val.trim()) return val;
-    }
-    return null;
-  }
-
   function getSideChatId(metadata: unknown): string | null {
     if (!metadata || typeof metadata !== 'object') return null;
     const id = (metadata as Record<string, unknown>).side_chat_id;
@@ -258,19 +277,10 @@
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
-  function formatJson(val: unknown): string {
-    if (typeof val === 'string') return val;
-    try {
-      return JSON.stringify(val, null, 2);
-    } catch {
-      return String(val);
-    }
-  }
-
   function statusClass(status: string): string {
     const s = status.toLowerCase();
     if (s === 'completed' || s === 'done' || s === 'ok') return 'ok';
-    if (FAILED_STATUSES.has(s) || s === 'cancelled') return 'err';
+    if (isFailedStatus(s) || s === 'cancelled') return 'err';
     return 'pending';
   }
 
@@ -316,7 +326,7 @@
   async function closeEdit() {
     editing = false;
     await tick();
-    editBtnEl?.focus();
+    (editBtnEl ?? moreBtnEl)?.focus();
   }
 
   async function saveEdit() {
@@ -342,8 +352,80 @@
     confirmingRegenerate = false;
     // The row is replaced by the new answer, so park focus on the composer.
     window.dispatchEvent(new CustomEvent('clankers:focus-composer'));
-    void store.regenerateLastMessage();
+    void store.regenerateChat(targetChatId);
   }
+
+  function reviewTurn() {
+    void store.openDiffForTurn(
+      targetChatId,
+      message.id,
+      editedFiles.map((f) => f.path),
+      filesChangedLabel
+    );
+  }
+
+  function openSideChat() {
+    void store.startEmptySideChat(targetChatId || undefined);
+  }
+
+  function menuItems(): HTMLElement[] {
+    return Array.from(moreMenuEl?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []);
+  }
+
+  async function openMore(focusIndex: number) {
+    moreOpen = true;
+    await tick();
+    const items = menuItems();
+    items[(focusIndex + items.length) % items.length]?.focus();
+  }
+
+  function closeMore(restoreFocus: boolean) {
+    moreOpen = false;
+    if (restoreFocus) moreBtnEl?.focus();
+  }
+
+  function handleMoreButtonKeydown(e: KeyboardEvent) {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      void openMore(e.key === 'ArrowDown' ? 0 : -1);
+    }
+  }
+
+  function handleMenuKeydown(e: KeyboardEvent) {
+    const items = menuItems();
+    const idx = items.indexOf(document.activeElement as HTMLElement);
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      items[(idx + step + items.length) % items.length]?.focus();
+    } else if (e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      items[e.key === 'Home' ? 0 : items.length - 1]?.focus();
+    } else if (e.key === 'Tab') {
+      closeMore(false);
+    }
+  }
+
+  function runMenuAction(action: () => void | Promise<void>) {
+    closeMore(true);
+    void action();
+  }
+
+  async function copyPlainText() {
+    if (!(await writeClipboard(stripMarkdownForPlainText(displayContent)))) return;
+    store.showToast('Copied as plain text', { variant: 'success' });
+  }
+
+  $effect(() => {
+    if (!moreOpen) return;
+    return listenOutsideClick(() => [moreMenuEl, moreBtnEl], () => closeMore(false));
+  });
+
+  // Escape closes the menu wherever focus sits, instead of falling through to App's drawer handler.
+  $effect(() => {
+    if (!moreOpen) return;
+    return untrack(() => registerEscapeLayer(moreMenuId, () => closeMore(true)));
+  });
 
   function findFocusTargetAfterRemoval(): HTMLElement | null {
     if (!rowEl) return null;
@@ -398,7 +480,7 @@
     deleteToastId = null;
     pendingDelete = false;
     await tick();
-    rowEl?.querySelector<HTMLElement>('.act-btn.danger')?.focus();
+    rowEl?.querySelector<HTMLElement>('.act-btn.danger, .act-btn.more-btn')?.focus();
   }
 
   onDestroy(() => {
@@ -497,19 +579,6 @@
   }
 </script>
 
-{#snippet toolSummary(tc: ToolCallRecord)}
-  <Wrench size={11} aria-hidden="true" />
-  <span class="activity-tool-title">{tc.title || tc.id}</span>
-  {#if tc.kind}
-    <span class="activity-tool-kind">{tc.kind}</span>
-  {/if}
-  {#if tc.status}
-    <span class={`activity-tool-status ${statusClass(tc.status)}`}>
-      {tc.status}
-    </span>
-  {/if}
-{/snippet}
-
 {#if hasVisibleBody && !pendingDelete}
 <article
   bind:this={rowEl}
@@ -518,6 +587,8 @@
   class:streaming
   class:last-assistant={isLastAssistant}
   class:last-user={isLastUser}
+  class:last-row={isLastRow}
+  class:menu-open={moreOpen}
   class:highlighted
   data-message-id={streaming ? undefined : message.id}
   aria-label={streaming
@@ -542,7 +613,7 @@
             {/if}
           </span>
         </div>
-      {:else if hasActivity}
+      {:else if hasDisclosure}
         <div class="msg-activity">
           <button
             type="button"
@@ -550,7 +621,7 @@
             class:expanded={activityOpen}
             aria-expanded={activityOpen}
             aria-controls={activityId}
-            onclick={() => (activityOpen = !activityOpen)}
+            onclick={() => (userActivityOpen = !activityOpen)}
           >
             <ChevronRight size={12} class="activity-chevron" aria-hidden="true" />
             <span class="msg-activity-summary">{activitySummary}</span>
@@ -558,65 +629,47 @@
               <span class="msg-activity-failed">{failedCount} failed</span>
             {/if}
           </button>
-          {#if activityOpen}
-            <div id={activityId} class="msg-activity-panel" role="region" aria-label="Turn activity">
-              {#if planEntries.length > 0}
-                <ol class="activity-plan" aria-label="Plan">
-                  {#each planEntries as entry, i (i)}
-                    <li class={`activity-plan-item ${statusClass(entry.status)}`}>
-                      <span class="activity-plan-mark" aria-hidden="true">{planStatusSymbol(entry.status)}</span>
-                      <span>{entry.content}</span>
-                      <span class="sr-only">({entry.status.replace(/_/g, ' ')})</span>
-                    </li>
-                  {/each}
-                </ol>
-              {/if}
+          <!-- Mounted on first open, then kept so collapsing animates too. -->
+          <div class="disclosure" class:open={activityOpen}>
+            <div class="disclosure-inner" inert={!activityOpen}>
+              <div id={activityId} class="msg-activity-panel" role="region" aria-label="Turn activity">
+                <!-- Mount in the same commit as `.open` so the first expand animates from 0fr. -->
+                {#if activityOpen || activityEverOpened}
+                  {#if planEntries.length > 0}
+                    <ol class="activity-plan" aria-label="Plan">
+                      {#each planEntries as entry, i (i)}
+                        <li class={`activity-plan-item ${statusClass(entry.status)}`}>
+                          <span class="activity-plan-mark" aria-hidden="true">{planStatusSymbol(entry.status)}</span>
+                          <span>{entry.content}</span>
+                          <span class="sr-only">({entry.status.replace(/_/g, ' ')})</span>
+                        </li>
+                      {/each}
+                    </ol>
+                  {/if}
 
-              {#if toolCalls.length > 0}
-                <div class="activity-tools">
-                  {#each toolCalls as tc (tc.id)}
-                    {#if tc.input != null || tc.output != null || tc.diff}
-                      <details
-                        class="activity-tool"
-                        ontoggle={(e) => (openToolIds[tc.id] = e.currentTarget.open)}
-                      >
-                        <summary>{@render toolSummary(tc)}</summary>
-                        {#if openToolIds[tc.id]}
-                        <div class="activity-tool-body selectable">
-                          {#if tc.input != null}
-                            <pre>{formatJson(tc.input)}</pre>
-                          {/if}
-                          {#if tc.output != null}
-                            <pre>{formatJson(tc.output)}</pre>
-                          {/if}
-                          {#if tc.diff}
-                            {#if isUnifiedDiff(tc.diff)}
-                              <GitDiffView rawDiff={tc.diff} compact maxHeight="260px" />
-                            {:else}
-                              <pre>{tc.diff}</pre>
-                            {/if}
-                          {/if}
-                        </div>
-                        {/if}
-                      </details>
-                    {:else}
-                      <div class="activity-tool">
-                        <div class="activity-tool-summary">{@render toolSummary(tc)}</div>
-                      </div>
-                    {/if}
-                  {/each}
-                </div>
-              {/if}
+                  {#if toolCalls.length > 0}
+                    <ToolStepList {toolCalls} defaultOpen={detailMode === 'verbose'} />
+                  {/if}
 
-              {#if thoughts.length > 0}
-                <div class="activity-thoughts selectable">
-                  {#each thoughts as thought, i (i)}
-                    <p class="activity-thought">{thought}</p>
-                  {/each}
-                </div>
-              {/if}
+                  {#if panelThoughts.length > 0}
+                    <div class="activity-thoughts selectable">
+                      {#each panelThoughts as thought, i (i)}
+                        <p class="activity-thought">{thought}</p>
+                      {/each}
+                    </div>
+                  {/if}
+                {/if}
+              </div>
             </div>
-          {/if}
+          </div>
+        </div>
+      {/if}
+
+      {#if inlineThoughts.length > 0}
+        <div class="msg-thoughts selectable" role="note" aria-label="Agent thoughts">
+          {#each inlineThoughts as thought, i (i)}
+            <p>{thought}</p>
+          {/each}
         </div>
       {/if}
 
@@ -784,6 +837,8 @@
                   title={seg.skill.description || `Skill: /${seg.skill.name}`}
                 >{seg.text}</span>{:else}{seg.text}{/if}{/each}</div>
           {/if}
+        {:else if rawView}
+          <pre class="msg-raw selectable" aria-label="Raw Markdown">{displayContent}</pre>
         {:else}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -819,6 +874,43 @@
           {/each}
         </div>
       {/if}
+
+      {#if editedFiles.length > 0 && !editing}
+        <section class="turn-files" aria-label={filesChangedLabel}>
+          <div class="turn-files-head">
+            <GitCompare size={13} aria-hidden="true" />
+            <span class="turn-files-title">{filesChangedLabel}</span>
+            {#if editedTotals.added !== null || editedTotals.removed !== null}
+              <span class="turn-files-totals">
+                {#if editedTotals.added !== null}<span class="stat-add">+{editedTotals.added}</span>{/if}
+                {#if editedTotals.removed !== null}<span class="stat-del">−{editedTotals.removed}</span>{/if}
+              </span>
+            {/if}
+            <button
+              type="button"
+              class="turn-files-review"
+              aria-label={`Review ${filesChangedLabel} in this turn`}
+              onclick={reviewTurn}
+            >
+              Review
+            </button>
+          </div>
+          <ul class="turn-files-list">
+            {#each editedFiles.slice(0, FILES_CARD_LIMIT) as file (file.path)}
+              <li class="turn-file" title={file.path}>
+                <span class="turn-file-name">{fileBasename(file.path)}</span>
+                <span class="turn-file-stats">
+                  {#if file.added !== null}<span class="stat-add">+{file.added}</span>{/if}
+                  {#if file.removed !== null}<span class="stat-del">−{file.removed}</span>{/if}
+                </span>
+              </li>
+            {/each}
+            {#if editedFiles.length > FILES_CARD_LIMIT}
+              <li class="turn-file more">+{editedFiles.length - FILES_CARD_LIMIT} more</li>
+            {/if}
+          </ul>
+        </section>
+      {/if}
     </div>
 
     {#if streaming}
@@ -826,12 +918,7 @@
         {@render streamingFooter?.()}
       </div>
     {:else if !editing}
-      <div class="msg-footer">
-        {#if !isUser && metaText}
-          <span class="msg-meta" title={new Date(message.created_at).toLocaleString()}>
-            {metaText}
-          </span>
-        {/if}
+      <div class="msg-footer" class:quiet={!isUser}>
         {#if confirmingRegenerate}
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <div
@@ -890,31 +977,108 @@
               >
                 <Pencil size={13} aria-hidden="true" />
               </button>
-            {/if}
-
-            {#if !isUser && isLastAssistant && !store.isActiveChatStreaming}
               <button
-                bind:this={regenBtnEl}
+                type="button"
+                class="act-btn danger"
+                onclick={() => void requestDelete()}
+                title="Delete (undo for 5s)"
+                aria-label="Delete message"
+              >
+                <Trash2 size={13} aria-hidden="true" />
+              </button>
+            {:else}
+              {#if isLastAssistant && !store.isChatStreaming(targetChatId)}
+                <button
+                  bind:this={regenBtnEl}
+                  type="button"
+                  class="act-btn"
+                  onclick={() => void askRegenerate()}
+                  title="Regenerate"
+                  aria-label="Regenerate response"
+                >
+                  <RefreshCw size={13} aria-hidden="true" />
+                </button>
+              {/if}
+
+              <button
                 type="button"
                 class="act-btn"
-                onclick={() => void askRegenerate()}
-                title="Regenerate"
-                aria-label="Regenerate response"
+                onclick={openSideChat}
+                title="Side chat"
+                aria-label="Open a side chat"
               >
-                <RefreshCw size={13} aria-hidden="true" />
+                <MessagesSquare size={13} aria-hidden="true" />
               </button>
-            {/if}
 
-            <button
-              type="button"
-              class="act-btn danger"
-              onclick={() => void requestDelete()}
-              title="Delete (undo for 5s)"
-              aria-label="Delete message"
-            >
-              <Trash2 size={13} aria-hidden="true" />
-            </button>
+              <div class="more-wrap">
+                <button
+                  bind:this={moreBtnEl}
+                  type="button"
+                  class="act-btn more-btn"
+                  aria-haspopup="menu"
+                  aria-expanded={moreOpen}
+                  aria-controls={moreOpen ? moreMenuId : undefined}
+                  title="More"
+                  aria-label="More message actions"
+                  onclick={() => (moreOpen ? closeMore(false) : void openMore(0))}
+                  onkeydown={handleMoreButtonKeydown}
+                >
+                  <Ellipsis size={13} aria-hidden="true" />
+                </button>
+                {#if moreOpen}
+                  <div
+                    bind:this={moreMenuEl}
+                    id={moreMenuId}
+                    class="more-menu"
+                    role="menu"
+                    tabindex="-1"
+                    aria-label="More message actions"
+                    onkeydown={handleMenuKeydown}
+                  >
+                    <button type="button" role="menuitem" tabindex="-1" class="more-item" onclick={() => runMenuAction(startEdit)}>
+                      <Pencil size={13} aria-hidden="true" />
+                      Edit
+                    </button>
+                    <button type="button" role="menuitem" tabindex="-1" class="more-item" onclick={() => runMenuAction(copyPlainText)}>
+                      <FileText size={13} aria-hidden="true" />
+                      Copy as plain text
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      tabindex="-1"
+                      class="more-item"
+                      onclick={() =>
+                        runMenuAction(() => {
+                          rawView = !rawView;
+                        })}
+                    >
+                      <Hash size={13} aria-hidden="true" />
+                      {rawView ? 'Show formatted' : 'Show raw Markdown'}
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      tabindex="-1"
+                      class="more-item danger"
+                      onclick={() => {
+                        moreOpen = false;
+                        void requestDelete();
+                      }}
+                    >
+                      <Trash2 size={13} aria-hidden="true" />
+                      Delete
+                    </button>
+                  </div>
+                {/if}
+              </div>
+            {/if}
           </div>
+        {/if}
+        {#if !isUser && metaText}
+          <span class="msg-meta" title={new Date(message.created_at).toLocaleString()}>
+            {metaText}
+          </span>
         {/if}
       </div>
     {/if}
@@ -1338,6 +1502,35 @@
     text-underline-offset: 2px;
   }
 
+  /* Source links read as quiet grey domain chips; the full URL lives in href/title. */
+  :global(.assistant-content) :global(a.md-domain-chip) {
+    display: inline-flex;
+    align-items: center;
+    max-width: 22ch;
+    padding: 0 6px;
+    margin: 0 1px;
+    border-radius: 999px;
+    background: var(--bg-surface-hover);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    line-height: 18px;
+    vertical-align: 1px;
+    text-decoration: none;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  :global(.assistant-content) :global(a.md-domain-chip:hover) {
+    color: var(--text-primary);
+    background: var(--border-subtle);
+  }
+
+  :global(.assistant-content) :global(a.md-domain-chip:focus-visible) {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
   :global(.assistant-content) :global(.md-diff-add) {
     color: var(--success);
   }
@@ -1420,7 +1613,8 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 6px;
+    /* No gap: the collapsed disclosure stays in flow, so spacing lives inside it. */
+    gap: 0;
     min-width: 0;
     max-width: 100%;
   }
@@ -1458,7 +1652,7 @@
 
   .msg-activity-trigger :global(.activity-chevron) {
     flex-shrink: 0;
-    transition: transform var(--motion-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+    transition: transform var(--dur-slow, 280ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .msg-activity-trigger.expanded :global(.activity-chevron) {
@@ -1483,11 +1677,73 @@
     line-height: 18px;
   }
 
-  .msg-activity-panel {
+  .disclosure {
     align-self: stretch;
+    display: grid;
+    grid-template-rows: 0fr;
+    min-width: 0;
+    transition: grid-template-rows var(--dur-slow, 280ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .disclosure.open {
+    grid-template-rows: 1fr;
+  }
+
+  .disclosure-inner {
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+    opacity: 0;
+    transition: opacity var(--dur-slow, 280ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .disclosure.open .disclosure-inner {
+    opacity: 1;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .disclosure,
+    .disclosure-inner,
+    .msg-activity-trigger :global(.activity-chevron) {
+      transition: none;
+    }
+  }
+
+  .msg-thoughts {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 2px 0 4px;
+    padding: 6px 0 6px 12px;
+    border-left: 2px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+
+  .msg-thoughts p {
+    margin: 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .msg-raw {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: var(--radius-md, 8px);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .msg-activity-panel {
     min-width: 0;
     max-width: 100%;
-    margin-left: 7px;
+    margin: 6px 0 0 7px;
     padding: 4px 0 4px 12px;
     border-left: 1.5px solid var(--border-subtle);
     display: flex;
@@ -1525,103 +1781,6 @@
     width: 12px;
     text-align: center;
     font-family: var(--font-mono);
-  }
-
-  .activity-tools {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .activity-tool {
-    min-width: 0;
-    max-width: 100%;
-    border: 1px solid var(--border-subtle);
-    border-radius: 8px;
-    background: var(--bg-surface);
-    padding: 6px 9px;
-    font-size: 12px;
-  }
-
-  .activity-tool summary,
-  .activity-tool-summary {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    color: var(--text-secondary);
-    font-weight: 500;
-    list-style: none;
-  }
-
-  .activity-tool summary::-webkit-details-marker {
-    display: none;
-  }
-
-  .activity-tool-title {
-    color: var(--text-primary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .activity-tool-kind,
-  .activity-tool-status {
-    font-family: var(--font-mono);
-    font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    flex-shrink: 0;
-  }
-
-  .activity-tool-kind {
-    background: var(--bg-surface-hover);
-    color: var(--text-secondary);
-  }
-
-  .activity-tool-status {
-    margin-left: auto;
-  }
-
-  .activity-tool-status.ok {
-    background: color-mix(in srgb, var(--success) 14%, transparent);
-    color: var(--success);
-  }
-
-  .activity-tool-status.err {
-    background: color-mix(in srgb, var(--danger) 14%, transparent);
-    color: var(--danger);
-  }
-
-  .activity-tool-status.pending {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-
-  .activity-tool-body {
-    margin-top: 6px;
-    padding-top: 6px;
-    border-top: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .activity-tool-body pre {
-    margin: 0;
-    padding: 7px 8px;
-    border-radius: 7px;
-    background: var(--bg-chat);
-    border: 1px solid var(--border-subtle);
-    font-family: var(--font-mono);
-    font-size: 11px;
-    max-width: 100%;
-    overflow-x: auto;
-    max-height: 180px;
   }
 
   .activity-thoughts {
@@ -1727,24 +1886,185 @@
     align-items: center;
     gap: 2px;
     opacity: 0;
-    transition: opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+    transition: opacity var(--dur-fast, 100ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
-  /* Latest rows keep actions faintly visible so Edit / Regenerate are discoverable. */
-  .msg-row.last-assistant .msg-actions,
+  /* Assistant replies: actions + timestamp form one quiet row that appears on hover. */
+  .msg-footer.quiet {
+    opacity: 0;
+    transition: opacity var(--dur-fast, 100ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .msg-footer.quiet .msg-actions {
+    opacity: 1;
+  }
+
   .msg-row.last-user .msg-actions {
     opacity: 0.6;
   }
 
   .msg-row:hover .msg-actions,
-  .msg-row:focus-within .msg-actions {
+  .msg-row:focus-within .msg-actions,
+  .msg-row:hover .msg-footer.quiet,
+  .msg-row:focus-within .msg-footer.quiet,
+  .msg-row.menu-open .msg-footer.quiet,
+  .msg-row.last-row .msg-footer.quiet,
+  :global(.msg-slot:last-child) > .msg-row .msg-footer.quiet {
     opacity: 1;
   }
 
   @media (hover: none) {
-    .msg-actions {
+    .msg-actions,
+    .msg-footer.quiet {
       opacity: 1;
     }
+  }
+
+  .more-wrap {
+    position: relative;
+    display: inline-flex;
+  }
+
+  .more-menu {
+    position: absolute;
+    bottom: calc(100% + 4px);
+    left: 0;
+    z-index: 20;
+    min-width: 180px;
+    padding: 4px;
+    border-radius: var(--radius-lg, 10px);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .more-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 28px;
+    padding: 4px 8px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 12.5px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .more-item :global(svg) {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .more-item:hover,
+  .more-item:focus-visible {
+    background: var(--bg-surface-hover);
+    outline: none;
+  }
+
+  .more-item.danger,
+  .more-item.danger :global(svg) {
+    color: var(--danger);
+  }
+
+  .turn-files {
+    margin-top: 6px;
+    max-width: 420px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg, 10px);
+    background: var(--bg-surface);
+    font-size: 12.5px;
+    overflow: hidden;
+  }
+
+  .turn-files-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 6px 6px 10px;
+    color: var(--text-secondary);
+  }
+
+  .turn-files-title {
+    color: var(--text-primary);
+    font-weight: 500;
+  }
+
+  .turn-files-totals,
+  .turn-file-stats {
+    display: inline-flex;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .stat-add {
+    color: var(--success);
+  }
+
+  .stat-del {
+    color: var(--danger);
+  }
+
+  .turn-files-review {
+    margin-left: auto;
+    min-height: 24px;
+    padding: 2px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .turn-files-review:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .turn-files-review:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .turn-files-list {
+    margin: 0;
+    padding: 2px 0 4px;
+    list-style: none;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .turn-file {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 10px;
+    min-width: 0;
+  }
+
+  .turn-file-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+  }
+
+  .turn-file.more {
+    color: var(--text-muted);
+    font-size: 11.5px;
   }
 
   .act-btn {

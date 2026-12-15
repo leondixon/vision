@@ -19,6 +19,8 @@ export interface RenderMarkdownOptions {
   imageBaseUrl?: string;
   contextRefs?: ContextRef[];
   matchedRefIndices?: Set<number>;
+  /** Render bare external URLs and citation-style source links as compact grey domain chips. */
+  domainChips?: boolean;
 }
 
 export interface MarkdownClickHandlers {
@@ -442,6 +444,32 @@ function sanitizeImageSrc(raw: string, imageBaseUrl?: string): string | null {
   return null;
 }
 
+// Set for the duration of one synchronous renderCore pass; avoids threading a flag through every block renderer.
+let renderDomainChips = false;
+
+function externalDomain(href: string): string | null {
+  try {
+    const url = new URL(href);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    return url.hostname.replace(/^www\./i, '') || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Labels that only point at a source (`[1]`, `[source]`, the URL or its domain) carry no prose of their own. */
+function isCitationLabel(label: string, href: string, domain: string): boolean {
+  const plain = unescapeBasicEntities(label).trim().replace(/^\[|\]$/g, '');
+  if (/^\^?\d{1,3}$/.test(plain)) return true;
+  if (/^(?:source|link|ref|citation)s?$/i.test(plain)) return true;
+  if (plain === href || plain.replace(/\/$/, '') === href.replace(/\/$/, '')) return true;
+  return plain.replace(/^www\./i, '').toLowerCase() === domain.toLowerCase();
+}
+
+function buildDomainChipHtml(href: string, domain: string): string {
+  return `<a href="${escapeAttr(href)}" target="_blank" rel="noopener noreferrer" data-md-link="true" class="md-domain-chip" title="${escapeAttr(href)}">${escapeHtml(domain)}</a>`;
+}
+
 function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: string[]): string {
   let out = text;
   const linkPlaceholders: string[] = [];
@@ -485,8 +513,11 @@ function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: strin
       }
       const idx = linkPlaceholders.length;
       const cleanHref = unescapeBasicEntities(href);
+      const chipDomain = renderDomainChips ? externalDomain(cleanHref) : null;
       linkPlaceholders.push(
-        `<a href="${escapeAttr(cleanHref)}" target="_blank" rel="noopener noreferrer" data-md-link="true">${label}</a>`
+        chipDomain && isCitationLabel(label, cleanHref, chipDomain)
+          ? buildDomainChipHtml(cleanHref, chipDomain)
+          : `<a href="${escapeAttr(cleanHref)}" target="_blank" rel="noopener noreferrer" data-md-link="true">${label}</a>`
       );
       return `@@MDLINK_${idx}@@`;
     }
@@ -510,8 +541,11 @@ function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: strin
     (_m, prefix: string, rawUrl: string) => {
       const idx = linkPlaceholders.length;
       const cleanHref = unescapeBasicEntities(rawUrl);
+      const chipDomain = renderDomainChips ? externalDomain(cleanHref) : null;
       linkPlaceholders.push(
-        `<a href="${escapeAttr(cleanHref)}" target="_blank" rel="noopener noreferrer" data-md-link="true">${rawUrl}</a>`
+        chipDomain
+          ? buildDomainChipHtml(cleanHref, chipDomain)
+          : `<a href="${escapeAttr(cleanHref)}" target="_blank" rel="noopener noreferrer" data-md-link="true">${rawUrl}</a>`
       );
       return `${prefix}@@MDLINK_${idx}@@`;
     }
@@ -1070,6 +1104,16 @@ async function runCopyWithFeedback(
 
 function renderCore(input: string, options?: RenderMarkdownOptions): string {
   if (!input) return '';
+  const prevDomainChips = renderDomainChips;
+  renderDomainChips = options?.domainChips === true;
+  try {
+    return renderCoreInner(input, options);
+  } finally {
+    renderDomainChips = prevDomainChips;
+  }
+}
+
+function renderCoreInner(input: string, options?: RenderMarkdownOptions): string {
 
   // Normalize CRLF -> LF
   let text = input.replace(/\r\n/g, '\n');
@@ -1577,15 +1621,17 @@ export function getMarkdownCacheSize(): number {
 
 export function renderMarkdown(
   input: string,
-  options?: { imageBaseUrl?: string; cache?: boolean }
+  options?: { imageBaseUrl?: string; cache?: boolean; domainChips?: boolean }
 ): string {
   if (!input) return '';
+  const coreOptions = { imageBaseUrl: options?.imageBaseUrl, domainChips: options?.domainChips };
   if (options?.cache === false) {
-    return renderCore(stripAcpActivityMarkers(input), { imageBaseUrl: options?.imageBaseUrl });
+    return renderCore(stripAcpActivityMarkers(input), coreOptions);
   }
   const base = options?.imageBaseUrl ?? '';
-  return cachedRender(`m\0${base}\0${input}`, () =>
-    renderCore(stripAcpActivityMarkers(input), { imageBaseUrl: options?.imageBaseUrl })
+  const prefix = options?.domainChips ? 'mc' : 'm';
+  return cachedRender(`${prefix}\0${base}\0${input}`, () =>
+    renderCore(stripAcpActivityMarkers(input), coreOptions)
   );
 }
 
