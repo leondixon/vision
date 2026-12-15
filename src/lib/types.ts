@@ -647,13 +647,14 @@ export interface SendFailure {
   id: string;
   /** Chat id, or the new-chat draft key when chat creation itself failed. */
   chatId: string;
-  /** Set when the user message was persisted; Retry then regenerates instead of resending. */
+  /** The persisted user message, when this client knows it. */
   messageId?: string;
   prompt: string;
   attachments?: Attachment[];
   contextItems?: AttachedContextItem[];
   model?: string;
   agentId?: string;
+  /** 'agent': the prompt was persisted, so Retry regenerates; 'send': Retry resends the prompt. */
   kind: 'send' | 'agent';
   reason: string;
   timestamp: string;

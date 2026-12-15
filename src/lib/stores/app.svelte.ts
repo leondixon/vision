@@ -624,6 +624,7 @@ class AppStore {
     const chat = this.chats.find((c) => c.id === chatId);
     if (chat?.parent_chat_id) return;
     if (this.activeChatId === chatId && this.workspaceView === 'chat') return;
+    if (this.splitChatId === chatId && this.workspaceView === 'chat') return;
     if (this.activeSideChatId === chatId) return;
     if (this.unreadChatIds.has(chatId)) return;
     const next = new Set(this.unreadChatIds);
@@ -1805,6 +1806,8 @@ class AppStore {
         this.activeChatId === chatId ? (this.activeGitDiff?.branch ?? null) : null;
       const updated = await api.updateChat(chatId, { archived: true });
       this.upsertChat(updated);
+      this.clearSendFailure(chatId);
+      if (this.splitChatId === chatId) this.closeSplitView();
       if (this.activeChatId === chatId) {
         this.selectChatSeq += 1;
         this.diffLoadSeq += 1;
@@ -3811,7 +3814,9 @@ class AppStore {
     }
     if (this.isChatStreaming(failure.chatId)) return null;
     this.clearSendFailure(failure.chatId);
-    if (failure.kind === 'agent' && failure.messageId) {
+    // Agent failures always have a persisted prompt server-side, even when this client never loaded it
+    // (background chat:error), so regenerate rather than resend.
+    if (failure.kind === 'agent') {
       return (await this.regenerateChat(failure.chatId)) ? failure.chatId : null;
     }
     return this.sendMessageToChat(
@@ -4120,7 +4125,7 @@ class AppStore {
     contextItems?: AttachedContextItem[]
   ): Promise<string | null> {
     if (chatId === this.activeChatId) {
-      return this.sendMessage(content, attachments, contextItems ?? []);
+      return this.sendMessage(content, attachments, contextItems);
     }
     if (!this.ready && this.initPromise) {
       await this.initPromise;
