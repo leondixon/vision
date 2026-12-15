@@ -316,13 +316,10 @@
         : store.pendingApprovals.filter((a) => a.status === 'pending')
   );
   const chatClanks = $derived(sortChatClanksForFeed(swarmStore.swarmsForChat(targetChatId)));
+  const clankTabOpen = $derived(store.contextDrawerOpen && store.contextDrawerTab === 'swarm');
 
   function isClankOpen(swarmId: string): boolean {
-    return (
-      store.contextDrawerOpen &&
-      store.contextDrawerTab === 'swarm' &&
-      swarmStore.selectedSwarmId === swarmId
-    );
+    return clankTabOpen && swarmStore.selectedSwarmId === swarmId;
   }
 
   // Finished clanks fold into an "N earlier clanks" row so they don't pile up above the live turn.
@@ -1042,7 +1039,7 @@
               </div>
             {/if}
 
-            {#if chatClanks.length > 0}
+            {#if chatClanks.length > 0 && !clankTabOpen}
               {@const earlierCount = clankGroups.earlier.length}
               <div class="inline-cards" role="region" aria-label="Clanks">
                 {#if earlierCount > 0}
