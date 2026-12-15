@@ -4,18 +4,26 @@
   interface Props {
     file: ParsedDiffFile;
     compact?: boolean;
+    /** Soft-wrap long lines; when false, long lines scroll horizontally instead of breaking mid-token. */
+    wrapLines?: boolean;
   }
 
-  let { file, compact = false }: Props = $props();
+  let { file, compact = false, wrapLines = false }: Props = $props();
 </script>
 
-<div class="gh-body" class:compact>
+<div class="gh-body" class:compact class:wrap={wrapLines}>
   {#if file.hunks.length === 0}
     <div class="gh-empty-notice">
       {file.notice || 'No text changes in this file.'}
     </div>
   {:else}
-    <div class="gh-table-scroll">
+    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+    <div
+      class="gh-table-scroll"
+      tabindex={wrapLines ? undefined : 0}
+      role={wrapLines ? undefined : 'group'}
+      aria-label={wrapLines ? undefined : `Diff for ${file.displayPath}, scrolls horizontally`}
+    >
       <table class="gh-diff-table" aria-label={`Changes in ${file.displayPath}`}>
         <colgroup>
           <col class="gh-col-ln" />
@@ -23,6 +31,14 @@
           <col class="gh-col-sign" />
           <col class="gh-col-code" />
         </colgroup>
+        <thead class="sr-only">
+          <tr>
+            <th scope="col">Old line</th>
+            <th scope="col">New line</th>
+            <th scope="col">Change</th>
+            <th scope="col">Code</th>
+          </tr>
+        </thead>
         <tbody>
           {#each file.hunks as hunk}
             <tr class="gh-row-hunk">
@@ -78,14 +94,63 @@
     font-style: italic;
   }
 
-  .gh-table-scroll {
+  .gh-body {
+    --tok-kw: #569cd6;
+    --tok-meta: #c586c0;
+    --tok-fn: #dcdcaa;
+    --tok-type: #4ec9b0;
+    --tok-str: #ce9178;
+    --tok-num: #b5cea8;
+    --tok-attr: #9cdcfe;
+    --tok-tag: #569cd6;
+    --tok-comment: #6a9955;
+    --tok-punct: #d4d8e0;
+  }
+
+  :global(:root[data-theme='light']) .gh-body {
+    --tok-kw: #cf222e;
+    --tok-meta: #8250df;
+    --tok-fn: #8250df;
+    --tok-type: #953800;
+    --tok-str: #0a3069;
+    --tok-num: #0550ae;
+    --tok-attr: #0550ae;
+    --tok-tag: #116329;
+    --tok-comment: #6e7781;
+    --tok-punct: #1f2328;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
     overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .gh-table-scroll {
+    overflow-x: auto;
+    overflow-y: hidden;
     background: var(--diff-bg);
   }
 
+  .gh-body.wrap .gh-table-scroll {
+    overflow: hidden;
+  }
+
+  .gh-table-scroll:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+  }
+
   .gh-diff-table {
-    width: 100%;
-    table-layout: fixed;
+    width: max-content;
+    min-width: 100%;
+    table-layout: auto;
     border-collapse: collapse;
     font-family: var(--font-mono);
     font-size: 11.5px;
@@ -140,10 +205,19 @@
   .gh-code {
     padding: 0 12px 0 4px;
     vertical-align: top;
+    white-space: pre;
+    color: var(--diff-code-color);
+  }
+
+  .gh-body.wrap .gh-diff-table {
+    width: 100%;
+    table-layout: fixed;
+  }
+
+  .gh-body.wrap .gh-code {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     word-break: break-word;
-    color: var(--diff-code-color);
   }
 
   .gh-code-inner {
@@ -229,42 +303,42 @@
     padding: 0;
   }
 
-  /* Syntax highlighting (Dark+ / GitHub Dark balanced palette) */
+  /* Syntax highlighting: app-level --diff-tok-* tokens win; local --tok-* carry per-theme defaults. */
   .gh-code :global(.hljs-keyword),
   .gh-code :global(.hljs-selector-tag),
   .gh-code :global(.hljs-literal),
   .gh-code :global(.hljs-section) {
-    color: #569cd6;
+    color: var(--diff-tok-kw, var(--tok-kw));
   }
 
   .gh-code :global(.hljs-doctag),
   .gh-code :global(.hljs-meta),
   .gh-code :global(.hljs-meta .hljs-keyword) {
-    color: #c586c0;
+    color: var(--diff-tok-meta, var(--tok-meta));
   }
 
   .gh-code :global(.hljs-title),
   .gh-code :global(.hljs-title.function_),
   .gh-code :global(.hljs-built_in) {
-    color: #dcdcaa;
+    color: var(--diff-tok-fn, var(--tok-fn));
   }
 
   .gh-code :global(.hljs-title.class_),
   .gh-code :global(.hljs-type),
   .gh-code :global(.hljs-class .hljs-title) {
-    color: #4ec9b0;
+    color: var(--diff-tok-type, var(--tok-type));
   }
 
   .gh-code :global(.hljs-string),
   .gh-code :global(.hljs-regexp),
   .gh-code :global(.hljs-addition) {
-    color: #ce9178;
+    color: var(--diff-tok-str, var(--tok-str));
   }
 
   .gh-code :global(.hljs-number),
   .gh-code :global(.hljs-symbol),
   .gh-code :global(.hljs-bullet) {
-    color: #b5cea8;
+    color: var(--diff-tok-num, var(--tok-num));
   }
 
   .gh-code :global(.hljs-attr),
@@ -272,62 +346,22 @@
   .gh-code :global(.hljs-variable),
   .gh-code :global(.hljs-property),
   .gh-code :global(.hljs-params) {
-    color: #9cdcfe;
+    color: var(--diff-tok-attr, var(--tok-attr));
   }
 
   .gh-code :global(.hljs-tag),
   .gh-code :global(.hljs-name) {
-    color: #569cd6;
+    color: var(--diff-tok-tag, var(--tok-tag));
   }
 
   .gh-code :global(.hljs-comment),
   .gh-code :global(.hljs-quote) {
-    color: #6a9955;
+    color: var(--diff-tok-comment, var(--tok-comment));
     font-style: italic;
   }
 
   .gh-code :global(.hljs-subst),
   .gh-code :global(.hljs-punctuation) {
-    color: #d4d8e0;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-keyword),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-selector-tag),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-literal) {
-    color: #cf222e;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-title),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-title.function_),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-built_in) {
-    color: #8250df;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-title.class_),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-type) {
-    color: #953800;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-string),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-regexp) {
-    color: #0a3069;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-number),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-attr),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-attribute),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-variable),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-property) {
-    color: #0550ae;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-comment),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-quote) {
-    color: #6e7781;
-  }
-
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-subst),
-  :global(:root[data-theme='light']) .gh-code :global(.hljs-punctuation) {
-    color: #1f2328;
+    color: var(--diff-tok-punct, var(--tok-punct));
   }
 </style>

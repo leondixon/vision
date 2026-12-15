@@ -12,10 +12,36 @@
     seed?: string;
     /** When true the icon is hidden from assistive tech (parent already conveys status). */
     decorative?: boolean;
+    /** Freeze running/needs-input motion when another busy indicator on the same surface is animating. */
+    still?: boolean;
     class?: string;
   }
 
-  let { status, size = 15, seed, decorative = false, class: className = '' }: Props = $props();
+  let {
+    status,
+    size = 15,
+    seed,
+    decorative = false,
+    still = false,
+    class: className = ''
+  }: Props = $props();
+
+  // "Ready" rests static (dozens of sidebar rows looping forever drains battery); glance once on arrival.
+  const GREET_MS = 2000;
+  let greeting = $state(false);
+  let prevStatus: ChatSessionStatus | null = null;
+  $effect(() => {
+    const next = status;
+    const changedToReady = prevStatus !== null && prevStatus !== next && next === 'ready';
+    prevStatus = next;
+    if (!changedToReady) return;
+    greeting = true;
+    const handle = setTimeout(() => (greeting = false), GREET_MS);
+    return () => {
+      clearTimeout(handle);
+      greeting = false;
+    };
+  });
 
   const uid = $props.id();
   const meta = $derived(getChatSessionStatusMeta(status));
@@ -33,6 +59,8 @@
 
 <span
   class="chat-status-icon {status} {className}"
+  class:still
+  class:greeting
   data-status={status}
   style:--cs-size={`${size}px`}
   style:--cs-delay={delay}
@@ -117,8 +145,8 @@
 
 <style>
   .chat-status-icon {
-    --cs-running: #22c55e;
-    --cs-needs-input: #f59e0b;
+    --cs-running: var(--success);
+    --cs-needs-input: var(--warning);
     --cs-spark: #fde68a;
     --cs-ready: var(--text-secondary);
     display: inline-flex;
@@ -129,13 +157,11 @@
     height: var(--cs-size);
     line-height: 0;
     color: var(--cs-ready);
-    transition: color 0.16s ease;
+    transition: color var(--motion-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   :global(:root[data-theme='light']) .chat-status-icon {
-    --cs-running: #16a34a;
-    --cs-needs-input: #d97706;
-    --cs-spark: #f59e0b;
+    --cs-spark: var(--warning);
   }
 
   .chat-status-icon svg {
@@ -254,70 +280,90 @@
     }
   }
 
-  /* ── Ready: mini robot that occasionally looks around ─────────── */
+  /* ── Ready: mini robot, static at rest; glances + blinks once on hover or arrival ── */
   .cs-head {
     fill: color-mix(in srgb, currentColor 16%, transparent);
-  }
-
-  .cs-eyes {
-    animation: cs-glance 9s ease-in-out infinite;
-    animation-delay: var(--cs-delay, 0s);
-  }
-
-  @keyframes cs-glance {
-    0%,
-    60%,
-    100% {
-      transform: translateX(0);
-    }
-    63%,
-    70% {
-      transform: translateX(-1.3px);
-    }
-    74%,
-    81% {
-      transform: translateX(1.3px);
-    }
-    85% {
-      transform: translateX(0);
-    }
   }
 
   .cs-eye {
     transform-box: fill-box;
     transform-origin: center;
-    animation: cs-blink 9s ease-in-out infinite;
-    animation-delay: var(--cs-delay, 0s);
+  }
+
+  .cs-antenna {
+    opacity: 0.75;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .chat-status-icon.ready:hover .cs-eyes,
+    :global(:hover) > .chat-status-icon.ready .cs-eyes,
+    .chat-status-icon.ready.greeting .cs-eyes {
+      animation: cs-glance 1.8s ease-in-out 1;
+    }
+
+    .chat-status-icon.ready:hover .cs-eye,
+    :global(:hover) > .chat-status-icon.ready .cs-eye,
+    .chat-status-icon.ready.greeting .cs-eye {
+      animation: cs-blink 1.8s ease-in-out 1;
+    }
+
+    .chat-status-icon.ready:hover .cs-antenna,
+    :global(:hover) > .chat-status-icon.ready .cs-antenna,
+    .chat-status-icon.ready.greeting .cs-antenna {
+      animation: cs-antenna 1.8s ease-in-out 1;
+    }
+  }
+
+  @keyframes cs-glance {
+    0%,
+    100% {
+      transform: translateX(0);
+    }
+    12%,
+    32% {
+      transform: translateX(-1.3px);
+    }
+    42%,
+    62% {
+      transform: translateX(1.3px);
+    }
+    74% {
+      transform: translateX(0);
+    }
   }
 
   @keyframes cs-blink {
     0%,
-    88%,
-    92%,
+    78%,
+    90%,
     100% {
       transform: scaleY(1);
     }
-    90% {
+    84% {
       transform: scaleY(0.12);
     }
   }
 
-  .cs-antenna {
-    animation: cs-antenna 9s ease-in-out infinite;
-    animation-delay: var(--cs-delay, 0s);
-  }
-
   @keyframes cs-antenna {
     0%,
-    58%,
-    88%,
     100% {
       opacity: 0.75;
     }
-    64%,
-    82% {
+    20%,
+    70% {
       opacity: 1;
     }
+  }
+
+  .chat-status-icon.still .cs-spin,
+  .chat-status-icon.still .cs-stutter,
+  .chat-status-icon.still .cs-chip {
+    animation: none;
+  }
+
+  .chat-status-icon.still .cs-spark {
+    animation: none;
+    opacity: 0;
   }
 
   @media (prefers-reduced-motion: reduce) {

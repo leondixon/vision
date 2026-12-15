@@ -28,9 +28,9 @@
   --border-medium: rgba(255, 255, 255, 0.12);
   --text-primary: #eef0f2;
   --text-strong: #f7f8f8;
-  --text-secondary: #8a8f98;
-  /* ≥ 4.5:1 on every dark surface up to --bg-surface-hover */
-  --text-muted: #82878f;
+  --text-secondary: #9aa0a9;
+  /* ≥ 4.5:1 on every dark surface up to --bg-surface-active */
+  --text-muted: #8b9099;
 
   /* Accent: Indigo (default) */
   --accent-color: #5e6ad2;
@@ -83,10 +83,29 @@
   --space-4: 16px;
   --space-5: 20px;
   --space-6: 24px;
+  --z-dropdown: 250;
   --z-popover: 300;
+  --z-overlay: 350;
   --z-modal: 400;
   --z-toast: 500;
   --z-banner: 600;
+
+  --shadow-pop: 0 10px 28px rgba(0, 0, 0, 0.38), 0 0 0 1px rgba(0, 0, 0, 0.12);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.4);
+  --shadow-toast: 0 12px 32px rgba(0, 0, 0, 0.35);
+
+  --motion-fast: 120ms;
+  --motion-base: 180ms;
+  --motion-slow: 240ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+
+  --text-2xs: 10px;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
 
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, sans-serif;
   --font-mono: "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
@@ -116,9 +135,9 @@
   --border-medium: rgba(0, 0, 0, 0.13);
   --text-primary: #17181c;
   --text-strong: #08090a;
-  --text-secondary: #5c6066;
-  /* ≥ 4.5:1 on every light surface up to --bg-surface-hover */
-  --text-muted: #686d76;
+  --text-secondary: #4f535a;
+  /* ≥ 4.5:1 on every light surface up to --bg-surface-active */
+  --text-muted: #5f646c;
 
   --accent-color: #5e6ad2;
   --accent-hover: #4e5bc4;
@@ -157,6 +176,10 @@
   --swarm-st-stopped: #5f6672;
   --swarm-st-killed: #a23b40;
   --swarm-st-attention: #c4262b;
+
+  --shadow-pop: 0 10px 28px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.06);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.18);
+  --shadow-toast: 0 12px 32px rgba(0, 0, 0, 0.14);
 }
 
 :root[data-accent="Blue"] {
@@ -274,22 +297,16 @@
   border-top-color: rgba(0, 0, 0, 0.12);
 }
 
-:root[data-theme="light"] .init-error-banner {
+:root[data-theme="light"] .init-error-strip {
   background: #fef2f2;
   border-color: rgba(229, 57, 69, 0.35);
   color: #991b1b;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14);
 }
 
 :root[data-theme="light"] .md-content strong {
   color: #09090b;
 }
 
-:root[data-theme="light"] .toast {
-  background: #18181b;
-  color: #ffffff;
-  border-color: rgba(0, 0, 0, 0.12);
-}
 
 * {
   box-sizing: border-box;
@@ -306,7 +323,7 @@ body,
   background: var(--bg-sidebar);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 13px;
+  font-size: var(--text-base);
   line-height: 1.45;
   letter-spacing: -0.011em;
   -webkit-font-smoothing: antialiased;
@@ -503,6 +520,8 @@ summary:focus-visible,
 }
 .md-content .code-block pre {
   margin: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
   border: none;
   border-radius: 0;
   background: transparent;
@@ -683,6 +702,13 @@ summary:focus-visible,
   border-color: rgba(246, 148, 18, 0.3);
 }
 
+/* #ffbd59 is 1.66:1 on white; --warning is 5.9:1 */
+:root[data-theme="light"] .md-content .mention-pill.mention-all {
+  background: var(--warning-soft);
+  color: var(--warning);
+  border-color: var(--warning-border);
+}
+
 /* Inline @context reference pills inside chat messages */
 .md-content .inline-ctx-ref {
   display: inline-flex;
@@ -706,7 +732,7 @@ summary:focus-visible,
 }
 
 .md-content .inline-ctx-ref:focus-visible {
-  outline: 2px solid rgba(94, 106, 210, 0.65);
+  outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
 
@@ -803,21 +829,6 @@ summary:focus-visible,
   50% { transform: scale(1.12); opacity: 1; }
 }
 
-@keyframes mascot-think {
-  0%, 100% { transform: translateY(0) rotate(-6deg) scale(1); }
-  50% { transform: translateY(-4px) rotate(4deg) scale(1.04); }
-}
-
-@keyframes mascot-idle {
-  0%, 100% { transform: rotate(-4deg) translateY(0); }
-  50% { transform: rotate(3deg) translateY(-2px); }
-}
-
-@keyframes fade-in {
-  from { opacity: 0; transform: scale(0.98); }
-  to { opacity: 1; transform: scale(1); }
-}
-
 :root.is-resizing-col,
 :root.is-resizing-col * {
   cursor: col-resize !important;
@@ -829,7 +840,7 @@ summary:focus-visible,
   --diff-bg: #141519;
   --diff-header-bg: #1a1c22;
   --diff-border: rgba(255, 255, 255, 0.09);
-  --diff-ln-color: #636b78;
+  --diff-ln-color: #828b99;
   --diff-ln-border: rgba(255, 255, 255, 0.05);
   --diff-code-color: #d4d8e0;
 
@@ -873,4 +884,61 @@ summary:focus-visible,
   --diff-hunk-bg: #ddf4ff;
   --diff-hunk-ln-bg: #b6e3ff;
   --diff-hunk-color: #0969da;
+}
+
+/*
+ * Light-theme syntax colours for diffs. DiffFileBody's scoped Dark+ palette (#569cd6, #c586c0,
+ * #dcdcaa, #9cdcfe…) only has partial light overrides, and several of those fall under 4.5:1 on
+ * white / add / del backgrounds. These GitHub-light values are ≥ 4.5:1 on --diff-bg, --diff-add-bg
+ * and --diff-del-bg.
+ */
+:root[data-theme="light"] .gh-code .hljs-keyword,
+:root[data-theme="light"] .gh-code .hljs-selector-tag,
+:root[data-theme="light"] .gh-code .hljs-literal,
+:root[data-theme="light"] .gh-code .hljs-section,
+:root[data-theme="light"] .gh-code .hljs-tag,
+:root[data-theme="light"] .gh-code .hljs-name {
+  color: #b31d28;
+}
+
+:root[data-theme="light"] .gh-code .hljs-doctag,
+:root[data-theme="light"] .gh-code .hljs-meta,
+:root[data-theme="light"] .gh-code .hljs-meta .hljs-keyword,
+:root[data-theme="light"] .gh-code .hljs-title,
+:root[data-theme="light"] .gh-code .hljs-title.function_,
+:root[data-theme="light"] .gh-code .hljs-built_in {
+  color: #6639ba;
+}
+
+:root[data-theme="light"] .gh-code .hljs-title.class_,
+:root[data-theme="light"] .gh-code .hljs-type,
+:root[data-theme="light"] .gh-code .hljs-class .hljs-title {
+  color: #953800;
+}
+
+:root[data-theme="light"] .gh-code .hljs-string,
+:root[data-theme="light"] .gh-code .hljs-regexp,
+:root[data-theme="light"] .gh-code .hljs-addition {
+  color: #0a3069;
+}
+
+:root[data-theme="light"] .gh-code .hljs-number,
+:root[data-theme="light"] .gh-code .hljs-symbol,
+:root[data-theme="light"] .gh-code .hljs-bullet,
+:root[data-theme="light"] .gh-code .hljs-attr,
+:root[data-theme="light"] .gh-code .hljs-attribute,
+:root[data-theme="light"] .gh-code .hljs-variable,
+:root[data-theme="light"] .gh-code .hljs-property,
+:root[data-theme="light"] .gh-code .hljs-params {
+  color: #0550ae;
+}
+
+:root[data-theme="light"] .gh-code .hljs-comment,
+:root[data-theme="light"] .gh-code .hljs-quote {
+  color: #57606a;
+}
+
+:root[data-theme="light"] .gh-code .hljs-subst,
+:root[data-theme="light"] .gh-code .hljs-punctuation {
+  color: #1f2328;
 }

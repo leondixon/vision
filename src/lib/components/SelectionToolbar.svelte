@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { Quote, MessagesSquare } from 'lucide-svelte';
+  import { registerEscapeLayer } from '../escapeStack';
   import { listenOutsideClick } from '../outsideClick';
 
   interface Props {
@@ -12,6 +14,12 @@
 
   let { top, left, onQuote, onSideChat, onDismiss }: Props = $props();
   let toolbarEl = $state<HTMLDivElement | null>(null);
+  const uid = $props.id();
+
+  // Topmost Escape layer while visible, so Esc clears the selection without also closing the drawer.
+  $effect(() =>
+    untrack(() => registerEscapeLayer(`selection-toolbar-${uid}`, () => onDismiss?.()))
+  );
 
   $effect(() => {
     if (!onDismiss) return;
@@ -51,12 +59,6 @@
   });
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      onDismiss?.();
-      return;
-    }
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') {
       const buttons = toolbarButtons();
       if (buttons.length === 0) return;
@@ -82,8 +84,7 @@
   tabindex="-1"
   aria-label="Selection actions (Alt+Down to focus)"
   aria-orientation="horizontal"
-  style:top={`${top}px`}
-  style:left={`${left}px`}
+  style:transform={`translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`}
   onmousedown={(e) => e.preventDefault()}
   onkeydown={handleKeydown}
 >
@@ -116,7 +117,10 @@
 <style>
   .selection-toolbar {
     position: absolute;
+    top: 0;
+    left: 0;
     z-index: 60;
+    will-change: transform;
     display: inline-flex;
     align-items: center;
     gap: 2px;
@@ -126,17 +130,20 @@
     border: 1px solid var(--border-medium);
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
     user-select: none;
-    animation: sel-pop-in 110ms ease-out;
+    animation: sel-pop-in var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
+  /* Individual translate/scale compose with the positioning transform instead of overriding it. */
   @keyframes sel-pop-in {
     from {
       opacity: 0;
-      transform: translateY(3px) scale(0.97);
+      translate: 0 3px;
+      scale: 0.97;
     }
     to {
       opacity: 1;
-      transform: translateY(0) scale(1);
+      translate: 0 0;
+      scale: 1;
     }
   }
 
@@ -167,7 +174,9 @@
     gap: 5px;
     cursor: pointer;
     white-space: nowrap;
-    transition: background-color 110ms ease, color 110ms ease;
+    transition:
+      background-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+      color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .sel-btn:hover {
@@ -177,11 +186,11 @@
 
   .sel-btn.accent:hover {
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .sel-btn:focus-visible {
-    outline: 2px solid var(--focus-ring, var(--accent-color));
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 </style>

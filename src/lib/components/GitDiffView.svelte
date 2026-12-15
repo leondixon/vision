@@ -1,15 +1,23 @@
+<script module lang="ts">
+  // Shared across instances so the choice follows the user between Changes, handoff and chat diffs.
+  let wrapLinesPref = $state(false);
+</script>
+
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
   import {
+    AlertTriangle,
     ChevronDown,
     ChevronRight,
     Copy,
     Check,
     FileCode2,
     ChevronsDownUp,
-    ChevronsUpDown
+    ChevronsUpDown,
+    WrapText
   } from 'lucide-svelte';
   import { computeDiffStatBlocks, parseUnifiedDiff, type ParsedDiffFile } from '../diff';
+  import { scrollBehavior } from '../stickToBottom';
   import {
     DIFF_TIER_FILTERS,
     filterParsedFilesByTier,
@@ -35,7 +43,14 @@
     /** Path to expand, scroll to and focus; the parent should clear it in `onFocusHandled`. */
     focusFilePath?: string | null;
     onFocusHandled?: () => void;
+    /** Backend cut the raw diff at its size limit; files past the cut render a notice. */
+    truncated?: boolean;
   }
+
+  // Mounting hundreds of highlighted tables at once stalls the drawer; past this many files,
+  // only the first few open by default and the rest wait for Expand / Expand all.
+  const LARGE_DIFF_FILE_COUNT = 15;
+  const LARGE_DIFF_EAGER_COUNT = 8;
 
   let {
     rawDiff,
@@ -47,10 +62,13 @@
     reviewedPaths,
     onToggleReviewed,
     focusFilePath = null,
-    onFocusHandled
+    onFocusHandled,
+    truncated = false
   }: Props = $props();
 
-  const parsedFiles = $derived(parseUnifiedDiff(rawDiff, files));
+  const parsedFiles = $derived(parseUnifiedDiff(rawDiff, files, { truncated }));
+  const isLargeDiff = $derived(parsedFiles.length > LARGE_DIFF_FILE_COUNT);
+  const fileOrder = $derived(new Map(parsedFiles.map((f, i) => [f.id, i])));
   const hasMeta = $derived(Boolean(fileMeta) && Object.keys(fileMeta ?? {}).length > 0);
   const showReviewToggle = $derived(reviewable || Boolean(onToggleReviewed));
 
@@ -61,9 +79,25 @@
   let reviewedKeys = $state<Record<string, boolean>>({});
   let copiedPath = $state<string | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let toolbarHeight = $state(0);
 
   const uid = $props.id();
   const jumpSelectId = `gh-jump-${uid}`;
+  const showToolbar = $derived(showReviewToggle || isLargeDiff);
+  const rootStyle = $derived(
+    [
+      maxHeight ? `max-height: ${maxHeight}; overflow-y: auto;` : '',
+      showToolbar ? `--gh-sticky-top: ${toolbarHeight}px;` : ''
+    ].join(' ') || undefined
+  );
+
+  onDestroy(() => {
+    if (copyTimer) clearTimeout(copyTimer);
+  });
+
+  function bodyId(file: ParsedDiffFile): string {
+    return `${uid}-${file.id}-body`;
+  }
 
   const reviewedCount = $derived(parsedFiles.filter((f) => isReviewed(f)).length);
   const allCollapsed = $derived(
@@ -83,10 +117,7 @@
   function focusFile(fileId: string) {
     const toggle = fileToggleEl(fileId);
     if (!toggle) return;
-    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    toggle
-      .closest('.gh-file-card')
-      ?.scrollIntoView({ block: 'start', behavior: reduceMotion ? 'auto' : 'smooth' });
+    toggle.closest('.gh-file-card')?.scrollIntoView({ block: 'start', behavior: scrollBehavior(true) });
     toggle.focus({ preventScroll: true });
   }
 
@@ -106,7 +137,7 @@
     const active = document.activeElement;
     if (!(active instanceof Element)) return -1;
     const id = active.closest<HTMLElement>('[data-diff-file-id]')?.dataset.diffFileId;
-    return id ? parsedFiles.findIndex((f) => f.id === id) : -1;
+    return id ? visibleFiles.findIndex((f) => f.id === id) : -1;
   }
 
   function isTypingTarget(target: EventTarget | null): boolean {
@@ -117,7 +148,7 @@
   }
 
   function handleRootKeydown(e: KeyboardEvent) {
-    if (!reviewable || parsedFiles.length === 0) return;
+    if (!reviewable || visibleFiles.length === 0) return;
     if (e.key !== 'j' && e.key !== 'k') return;
     if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.defaultPrevented) return;
     if (isTypingTarget(e.target)) return;
@@ -125,9 +156,9 @@
     const current = currentFileIndex();
     const next =
       e.key === 'j'
-        ? Math.min(parsedFiles.length - 1, current + 1)
+        ? Math.min(visibleFiles.length - 1, current + 1)
         : Math.max(0, current === -1 ? 0 : current - 1);
-    focusFile(parsedFiles[next].id);
+    focusFile(visibleFiles[next].id);
   }
 
   const reviewedSet = $derived(
@@ -168,9 +199,9 @@
 
   function defaultCollapsed(file: ParsedDiffFile): boolean {
     const meta = metaFor(file);
-    if (!meta) return false;
-    if (meta.tier === 'low_priority') return true;
-    return meta.tier === 'skim' && isReviewed(file);
+    if (meta?.tier === 'low_priority') return true;
+    if (meta?.tier === 'skim' && isReviewed(file)) return true;
+    return isLargeDiff && (fileOrder.get(file.id) ?? 0) >= LARGE_DIFF_EAGER_COUNT;
   }
 
   function isCollapsed(file: ParsedDiffFile): boolean {
@@ -194,16 +225,18 @@
     });
     void tick().then(() => {
       const card = rootEl?.querySelector<HTMLElement>(`[data-diff-file-id="${CSS.escape(target.id)}"]`);
-      card?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      card?.scrollIntoView({ block: 'start', behavior: scrollBehavior(true) });
       card?.querySelector<HTMLButtonElement>('.gh-file-toggle')?.focus({ preventScroll: true });
     });
   });
 
-  function splitDirAndName(path: string): { dir: string; name: string } {
+  function splitDirAndName(file: ParsedDiffFile): { dir: string; name: string } {
+    // Renames display as "old → new"; the header leads with the destination's name.
+    const path = file.isDeleted ? file.oldPath : file.newPath || file.displayPath;
     const idx = path.lastIndexOf('/');
     if (idx === -1) return { dir: '', name: path };
     return {
-      dir: path.slice(0, idx + 1),
+      dir: path.slice(0, idx),
       name: path.slice(idx + 1)
     };
   }
@@ -246,7 +279,7 @@
   bind:this={rootEl}
   class="gh-diff-root"
   class:compact
-  style={maxHeight ? `max-height: ${maxHeight}; overflow-y: auto;` : undefined}
+  style={rootStyle}
   onkeydown={handleRootKeydown}
 >
   {#if hasMeta}
@@ -274,8 +307,14 @@
     {/if}
   {/if}
 
-  {#if showReviewToggle && visibleFiles.length > 0}
-    <div class="gh-review-toolbar" role="toolbar" aria-label="Diff review">
+  {#if showToolbar && visibleFiles.length > 0}
+    <div
+      class="gh-review-toolbar"
+      role="group"
+      aria-label="Diff review"
+      bind:clientHeight={toolbarHeight}
+    >
+      {#if showReviewToggle}
       <div class="gh-review-progress">
         <span class="gh-review-count" aria-hidden="true">
           {reviewedCount} / {parsedFiles.length} reviewed
@@ -295,6 +334,14 @@
           ></span>
         </div>
       </div>
+      {/if}
+
+      {#if truncated}
+        <span class="gh-truncated-chip" role="status" title="The diff exceeded the 200 KB display limit">
+          <AlertTriangle size={11} aria-hidden="true" />
+          <span>Truncated at 200 KB</span>
+        </span>
+      {/if}
 
       <div class="gh-review-actions">
         <label for={jumpSelectId} class="sr-only">Jump to file</label>
@@ -317,6 +364,7 @@
           class="gh-tool-btn"
           onclick={() => setAllCollapsed(true)}
           disabled={allCollapsed}
+          aria-label="Collapse all files"
           title="Collapse all files"
         >
           <ChevronsDownUp size={12} aria-hidden="true" />
@@ -327,13 +375,27 @@
           class="gh-tool-btn"
           onclick={() => setAllCollapsed(false)}
           disabled={allExpanded}
+          aria-label="Expand all files"
           title="Expand all files"
         >
           <ChevronsUpDown size={12} aria-hidden="true" />
           <span>Expand all</span>
         </button>
+        <button
+          type="button"
+          class="gh-tool-btn"
+          aria-pressed={wrapLinesPref}
+          aria-label="Wrap lines"
+          onclick={() => (wrapLinesPref = !wrapLinesPref)}
+          title="Wrap long lines instead of scrolling horizontally"
+        >
+          <WrapText size={12} aria-hidden="true" />
+          <span>Wrap lines</span>
+        </button>
       </div>
-      <p class="sr-only">Press j or k to move to the next or previous file.</p>
+      {#if reviewable}
+        <p class="sr-only">Press j or k to move to the next or previous file.</p>
+      {/if}
     </div>
   {/if}
 
@@ -344,7 +406,7 @@
     {@const quiet = meta?.tier === 'low_priority'}
     {@const badge = statusBadge(file)}
     {@const blocks = computeDiffStatBlocks(file.additions, file.deletions)}
-    {@const parts = splitDirAndName(file.displayPath)}
+    {@const parts = splitDirAndName(file)}
     <section
       class="gh-file-card"
       class:reviewed
@@ -359,7 +421,7 @@
           type="button"
           class="gh-file-toggle"
           aria-expanded={!collapsed}
-          aria-controls={`${file.id}-body`}
+          aria-controls={bodyId(file)}
           aria-label={collapsed
             ? `Expand diff for ${file.displayPath}`
             : `Collapse diff for ${file.displayPath}`}
@@ -376,9 +438,8 @@
             <FileCode2 size={13} />
           </span>
           <span class="gh-file-path selectable" title={file.displayPath}>
-            {#if parts.dir}<span class="gh-file-dir">{parts.dir}</span>{/if}<span
-              class="gh-file-name">{parts.name}</span
-            >
+            <span class="gh-file-name">{parts.name}</span>
+            {#if parts.dir}<span class="gh-file-dir"><bdi dir="ltr">{parts.dir}</bdi></span>{/if}
           </span>
           {#if badge}
             <span class={`gh-status-pill ${badge.kind}`}>{badge.label}</span>
@@ -392,15 +453,13 @@
 
         <div class="gh-file-meta">
           {#if file.additions > 0 || file.deletions > 0}
-            <span
-              class="gh-diffstat"
-              aria-label={`${file.additions} additions, ${file.deletions} deletions`}
-            >
+            <span class="gh-diffstat">
+              <span class="sr-only">{file.additions} additions, {file.deletions} deletions</span>
               {#if file.additions > 0}
-                <span class="gh-stat-add">+{file.additions}</span>
+                <span class="gh-stat-add" aria-hidden="true">+{file.additions}</span>
               {/if}
               {#if file.deletions > 0}
-                <span class="gh-stat-del">−{file.deletions}</span>
+                <span class="gh-stat-del" aria-hidden="true">−{file.deletions}</span>
               {/if}
               <span class="gh-stat-blocks" aria-hidden="true">
                 {#each blocks as block}
@@ -423,7 +482,7 @@
                 onchange={() => toggleReviewed(file)}
                 aria-label={`Mark ${file.displayPath} as reviewed`}
               />
-              <span>Reviewed</span>
+              <span class="gh-reviewed-text">Reviewed</span>
             </label>
           {/if}
 
@@ -444,8 +503,14 @@
       </header>
 
       {#if !collapsed}
-        <div id={`${file.id}-body`} class="gh-file-body">
-          <DiffFileBody {file} {compact} />
+        <div id={bodyId(file)} class="gh-file-body">
+          <DiffFileBody {file} {compact} wrapLines={wrapLinesPref} />
+          {#if file.truncated && file.hunks.length > 0}
+            <p class="gh-file-truncated">
+              <AlertTriangle size={11} aria-hidden="true" />
+              Diff truncated at the 200 KB limit — later lines of this file are not shown.
+            </p>
+          {/if}
         </div>
       {/if}
     </section>
@@ -454,9 +519,54 @@
 
 <style>
   .gh-diff-root {
+    container-type: inline-size;
+    container-name: ghdiff;
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .gh-truncated-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--warning-border);
+    background: var(--warning-soft);
+    color: var(--warning);
+    font-size: 10.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .gh-file-truncated {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin: 0;
+    padding: 6px 12px;
+    border-top: 1px solid var(--warning-border);
+    background: var(--warning-soft);
+    color: var(--text-primary);
+    font-size: 11px;
+  }
+
+  .gh-file-truncated :global(svg) {
+    flex-shrink: 0;
+    color: var(--warning);
   }
 
   .gh-diff-root.compact {
@@ -499,7 +609,7 @@
   }
 
   .gh-filter-btn:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -653,14 +763,18 @@
 
   .gh-file-card {
     /* Clears the sticky review toolbar when jumping to a file. */
-    scroll-margin-top: 52px;
+    scroll-margin-top: calc(var(--gh-sticky-top, 0px) + 8px);
     border: 1px solid var(--diff-border);
     border-radius: 8px;
     background: var(--diff-bg);
-    overflow: hidden;
+    /* clip (not hidden) keeps rounded corners without becoming the sticky header's scroll container. */
+    overflow: clip;
   }
 
   .gh-file-header {
+    position: sticky;
+    top: var(--gh-sticky-top, 0px);
+    z-index: 1;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -675,12 +789,10 @@
     border-bottom-color: transparent;
   }
 
-  .gh-file-card.reviewed .gh-file-header {
-    opacity: 0.78;
-  }
-
-  .gh-file-card.reviewed .gh-file-header:hover {
-    opacity: 1;
+  /* Sticky headers must stay opaque, so reviewed files dim their filename rather than the header. */
+  .gh-file-card.reviewed .gh-file-name {
+    color: var(--text-secondary);
+    font-weight: 500;
   }
 
   .gh-file-toggle {
@@ -701,7 +813,7 @@
 
   .gh-file-toggle:focus-visible,
   .gh-copy-btn:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -714,22 +826,35 @@
   }
 
   .gh-file-path {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
     font-family: var(--font-mono);
     font-size: 11.5px;
     line-height: 1.3;
-    overflow: hidden;
-    text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
   }
 
-  .gh-file-dir {
-    color: var(--text-secondary);
-  }
-
+  /* Filename never truncates before the directory; the directory loses its leading segments first. */
   .gh-file-name {
+    flex-shrink: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     color: var(--text-strong);
     font-weight: 600;
+  }
+
+  .gh-file-dir {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    direction: rtl;
+    text-align: left;
+    font-size: 10.5px;
+    color: var(--text-secondary);
   }
 
   .gh-status-pill {
@@ -743,18 +868,18 @@
   }
 
   .gh-status-pill.add {
-    background: rgba(46, 160, 67, 0.18);
-    color: #56d364;
+    background: var(--success-soft);
+    color: var(--success);
   }
 
   .gh-status-pill.del {
-    background: rgba(248, 81, 73, 0.18);
-    color: #ff7b72;
+    background: var(--danger-soft);
+    color: var(--danger);
   }
 
   .gh-status-pill.ren {
-    background: rgba(56, 139, 253, 0.18);
-    color: #79c0ff;
+    background: var(--diff-hunk-bg);
+    color: var(--diff-hunk-color);
   }
 
   .gh-file-meta {
@@ -774,11 +899,11 @@
   }
 
   .gh-stat-add {
-    color: #3fb950;
+    color: var(--success);
   }
 
   .gh-stat-del {
-    color: #f85149;
+    color: var(--diff-del-sign);
   }
 
   .gh-stat-blocks {
@@ -795,11 +920,11 @@
   }
 
   .gh-stat-block.add {
-    background: #3fb950;
+    background: var(--success);
   }
 
   .gh-stat-block.del {
-    background: #f85149;
+    background: var(--diff-del-sign);
   }
 
   .gh-stat-block.neutral {
@@ -835,7 +960,7 @@
   }
 
   .gh-reviewed-toggle:has(:focus-visible) {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -863,41 +988,44 @@
     color: var(--text-primary);
   }
 
-  /* Light theme overrides */
-  :global(:root[data-theme='light']) .gh-stat-add {
-    color: #1a7f37;
-  }
-
-  :global(:root[data-theme='light']) .gh-stat-del {
-    color: #cf222e;
-  }
-
-  :global(:root[data-theme='light']) .gh-stat-block.add {
-    background: #1a7f37;
-  }
-
-  :global(:root[data-theme='light']) .gh-stat-block.del {
-    background: #cf222e;
-  }
-
   :global(:root[data-theme='light']) .gh-stat-block.neutral {
     background: rgba(0, 0, 0, 0.12);
   }
 
-  :global(:root[data-theme='light']) .gh-status-pill.add {
-    background: #dafbe1;
-    color: #116329;
+  .gh-tool-btn[aria-pressed='true'] {
+    background: var(--bg-surface-hover);
+    color: var(--text-strong);
+    box-shadow: 0 0 0 1px var(--border-medium) inset;
   }
 
-  :global(:root[data-theme='light']) .gh-status-pill.del {
-    background: #ffebe9;
-    color: #a40e26;
+  /* Narrow drawers: drop secondary chrome so the filename and diffstat keep their room. */
+  @container ghdiff (max-width: 420px) {
+    .gh-stat-blocks,
+    .gh-tier-hint,
+    .gh-file-icon {
+      display: none;
+    }
+
+    .gh-reviewed-text {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+    }
+
+    .gh-file-header {
+      gap: 4px;
+      padding: 4px 6px;
+    }
+
+    .gh-file-meta {
+      gap: 4px;
+    }
+
+    .gh-tool-btn span {
+      display: none;
+    }
   }
-
-  :global(:root[data-theme='light']) .gh-status-pill.ren {
-    background: #ddf4ff;
-    color: #0550ae;
-  }
-
-
 </style>

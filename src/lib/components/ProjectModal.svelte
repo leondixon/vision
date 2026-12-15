@@ -1,10 +1,12 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
+  import { registerEscapeLayer } from '../escapeStack';
   import { FolderOpen, Trash2 } from 'lucide-svelte';
   import { BOT_SWATCHES } from '../colors';
   import { store } from '../stores/app.svelte';
   import Modal from './Modal.svelte';
 
+  let modalRef = $state<ReturnType<typeof Modal> | null>(null);
   let swatchesEl = $state<HTMLDivElement | null>(null);
   let removeTriggerEl = $state<HTMLButtonElement | null>(null);
   let cancelRemoveEl = $state<HTMLButtonElement | null>(null);
@@ -96,13 +98,17 @@
     removeTriggerEl?.focus();
   }
 
-  function handleConfirmKeydown(e: KeyboardEvent) {
-    if (e.key !== 'Escape') return;
-    e.preventDefault();
-    e.stopPropagation();
-    if (deleting) return;
-    void cancelRemove();
-  }
+  // Sits above the Modal's own Escape layer so Escape backs out of the remove confirmation first.
+  $effect(() => {
+    if (!confirmingRemove) return;
+    return untrack(() =>
+      registerEscapeLayer('project-modal-remove-confirm', () => {
+        if (deleting) return false;
+        void cancelRemove();
+        return true;
+      })
+    );
+  });
 
   async function handleDelete() {
     if (!editing || saving || deleting) return;
@@ -138,6 +144,7 @@
 </script>
 
 <Modal
+  bind:this={modalRef}
   open={store.projectModalOpen}
   onClose={closeModal}
   title={editing ? 'Edit Repo Folder' : 'Add Repo Folder'}
@@ -208,13 +215,7 @@
 
   {#snippet footer()}
     {#if editing && confirmingRemove}
-      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-      <div
-        class="confirm-row"
-        role="group"
-        aria-labelledby="proj-remove-consequence"
-        onkeydown={handleConfirmKeydown}
-      >
+      <div class="confirm-row" role="group" aria-labelledby="proj-remove-consequence">
         <p id="proj-remove-consequence" class="confirm-text" role="alert">
           Removes “{editing.name}” from Roger. Files on disk are not touched.
         </p>
@@ -257,7 +258,7 @@
         {/if}
 
         <div class="footer-right">
-          <button type="button" class="btn btn-secondary" disabled={saving} onclick={closeModal}>
+          <button type="button" class="btn btn-secondary" disabled={saving} onclick={() => modalRef?.requestClose()}>
             Cancel
           </button>
           <button type="submit" form="project-form" class="btn btn-primary" disabled={!canSubmit}>

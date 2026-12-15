@@ -436,7 +436,7 @@
   }
 
   .appr-title-wrap :global(.appr-icon) {
-    color: var(--accent-color);
+    color: var(--accent-text);
     flex-shrink: 0;
   }
 
@@ -455,12 +455,12 @@
     padding: 1px 7px;
     border-radius: 999px;
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .appr-source.slack {
-    background: rgba(16, 185, 129, 0.14);
-    color: #10b981;
+    background: var(--success-soft);
+    color: var(--success);
   }
 
   .appr-action {
@@ -626,29 +626,40 @@
     padding-left: 12px;
   }
 
+  /* Ring pulse runs on a composited ::after (transform + opacity) instead of repainting box-shadow. */
   .pending-dot {
+    position: relative;
     width: 7px;
     height: 7px;
     border-radius: 50%;
     background: var(--warning);
     flex-shrink: 0;
-    animation: appr-pulse 1.6s ease-in-out infinite;
   }
 
-  @keyframes appr-pulse {
-    0%,
-    100% {
-      opacity: 1;
-      box-shadow: 0 0 0 0 var(--warning-border);
-    }
-    50% {
+  .pending-dot::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: var(--warning);
+    opacity: 0;
+    will-change: transform, opacity;
+    animation: appr-ring 1.6s var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)) infinite;
+  }
+
+  @keyframes appr-ring {
+    0% {
+      transform: scale(1);
       opacity: 0.55;
-      box-shadow: 0 0 0 4px transparent;
+    }
+    100% {
+      transform: scale(2.3);
+      opacity: 0;
     }
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .pending-dot {
+    .pending-dot::after {
       animation: none;
     }
   }

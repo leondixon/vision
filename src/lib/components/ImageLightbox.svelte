@@ -1,8 +1,20 @@
 <script lang="ts">
-  import { X, ZoomIn, ZoomOut, Download, ChevronLeft, ChevronRight, RotateCcw } from 'lucide-svelte';
+  import {
+    X,
+    ZoomIn,
+    ZoomOut,
+    Download,
+    ChevronLeft,
+    ChevronRight,
+    RotateCcw,
+    Copy,
+    Maximize,
+    Scan
+  } from 'lucide-svelte';
   import { untrack } from 'svelte';
   import { resolveAttachmentUrl } from '../api';
   import { focusTrap } from '../focusTrap';
+  import { registerEscapeLayer } from '../escapeStack';
   import { store } from '../stores/app.svelte';
   import type { Attachment, BrowserScreenshot } from '../types';
 
@@ -76,6 +88,24 @@
   const MIN_ZOOM = 0.5;
   const MAX_ZOOM = 3;
 
+  const isMac =
+    typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+  const modKey = isMac ? '⌘' : 'Ctrl+';
+  const canCopyImage = typeof window !== 'undefined' && Boolean(window.clankers?.copyImageFromUrl);
+  let saving = $state(false);
+  let copying = $state(false);
+
+  /** Zoom (relative to fit) that renders the image at 1:1 device-independent pixels. */
+  const actualZoom = $derived(fitScale > 0 ? 1 / fitScale : 1);
+  const maxZoom = $derived(Math.max(MAX_ZOOM, actualZoom));
+  const isActualSize = $derived(naturalWidth > 0 && Math.abs(zoom - actualZoom) < 0.005);
+  const actualPercent = $derived(Math.round(zoom * fitScale * 100));
+
+  $effect(() => {
+    if (!store.lightboxAttachment) return;
+    return untrack(() => registerEscapeLayer('image-lightbox', close));
+  });
+
   // Zoom is relative to the fit-to-stage size; the image is sized by layout (not transform)
   // so zooming past the stage grows the scroll area and every edge stays reachable.
   const displayWidth = $derived(naturalWidth > 0 ? Math.round(naturalWidth * fitScale * zoom) : 0);
@@ -100,7 +130,7 @@
   }
 
   function setZoom(next: number, anchor?: { clientX: number; clientY: number }) {
-    const clamped = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Math.round(next * 100) / 100));
+    const clamped = Math.min(maxZoom, Math.max(MIN_ZOOM, Math.round(next * 100) / 100));
     if (clamped === zoom) return;
     const el = stageEl;
     if (!el) {
@@ -168,6 +198,66 @@
     zoom = 1;
   }
 
+  function toggleActualSize() {
+    if (naturalWidth === 0) return;
+    if (isActualSize) resetZoom();
+    else setZoom(actualZoom);
+  }
+
+  async function downloadImage(att: Attachment) {
+    const url = resolveAttachmentUrl(att.url);
+    const api = window.clankers;
+    if (!api?.saveAttachment) {
+      // Browser dev: in-page download without target=_blank so the tokenised URL never opens a tab.
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = att.original_name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+    if (saving) return;
+    saving = true;
+    try {
+      const res = await api.saveAttachment({ url, filename: att.original_name });
+      if (res.saved && res.path) {
+        const path = res.path;
+        const showItem = api.showItemInFolder;
+        store.showToast(`Saved ${att.original_name}`, {
+          variant: 'success',
+          ...(showItem
+            ? {
+                actionLabel: api.platform === 'darwin' ? 'Show in Finder' : 'Show in folder',
+                onAction: () => void showItem(path)
+              }
+            : {})
+        });
+      } else if (res.error) {
+        store.showToast(`Couldn't save image: ${res.error}`, { variant: 'error' });
+      }
+    } catch (e: any) {
+      store.showToast(`Couldn't save image: ${e?.message || 'unknown error'}`, { variant: 'error' });
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function copyImage(att: Attachment) {
+    const copy = window.clankers?.copyImageFromUrl;
+    if (!copy || copying) return;
+    copying = true;
+    try {
+      const res = await copy(resolveAttachmentUrl(att.url));
+      if (res.copied) store.showToast('Image copied to clipboard', { variant: 'success' });
+      else store.showToast(`Couldn't copy image${res.error ? `: ${res.error}` : ''}`, { variant: 'error' });
+    } catch (e: any) {
+      store.showToast(`Couldn't copy image: ${e?.message || 'unknown error'}`, { variant: 'error' });
+    } finally {
+      copying = false;
+    }
+  }
+
   function goPrev() {
     if (!hasMultiple || currentIndex < 0) return;
     const prevIdx = (currentIndex - 1 + galleryImages.length) % galleryImages.length;
@@ -181,11 +271,17 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (!store.lightboxAttachment) return;
-    if (e.key === 'Escape') {
+    const att = store.lightboxAttachment;
+    if (!att) return;
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+      const selection = window.getSelection()?.toString() ?? '';
+      if (!canCopyImage || selection) return;
       e.preventDefault();
-      close();
-    } else if (e.key === 'ArrowLeft') {
+      void copyImage(att);
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'ArrowLeft') {
       e.preventDefault();
       goPrev();
     } else if (e.key === 'ArrowRight') {
@@ -200,6 +296,9 @@
     } else if (e.key === '0') {
       e.preventDefault();
       resetZoom();
+    } else if (e.key === '1') {
+      e.preventDefault();
+      toggleActualSize();
     }
   }
   let pointerDownInside = false;
@@ -233,7 +332,8 @@
     onpointerdown={handleBackdropPointerDown}
     onclick={handleBackdropClick}
   >
-    <div class="lb-toolbar" role="toolbar" aria-label="Image controls" tabindex="-1" onclick={(e) => e.stopPropagation()}>
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <div class="lb-toolbar" role="group" aria-label="Image controls" onclick={(e) => e.stopPropagation()}>
       <button
         type="button"
         class="lb-tool-btn"
@@ -245,13 +345,13 @@
         <ZoomOut size={16} />
       </button>
       <span class="lb-zoom-label" aria-live="polite" aria-atomic="true">
-        <span class="sr-only">Zoom </span>{Math.round(zoom * 100)}%
+        <span class="sr-only">Zoom </span>{naturalWidth > 0 ? actualPercent : Math.round(zoom * 100)}%
       </span>
       <button
         type="button"
         class="lb-tool-btn"
         onclick={zoomIn}
-        disabled={zoom >= MAX_ZOOM}
+        disabled={zoom >= maxZoom}
         title="Zoom in (+)"
         aria-label="Zoom in"
       >
@@ -268,18 +368,48 @@
           <RotateCcw size={15} />
         </button>
       {/if}
-      <div class="lb-divider"></div>
-      <a
+      <div class="lb-divider" aria-hidden="true"></div>
+      <button
+        type="button"
+        class="lb-tool-btn lb-size-btn"
+        onclick={() => (isActualSize ? resetZoom() : toggleActualSize())}
+        disabled={naturalWidth === 0}
+        aria-pressed={isActualSize}
+        title={isActualSize ? 'Fit to window (0)' : 'Actual size, 100% (1)'}
+        aria-label={isActualSize ? 'Fit to window' : 'Show actual size (100%)'}
+      >
+        {#if isActualSize}
+          <Maximize size={15} aria-hidden="true" />
+          <span>Fit</span>
+        {:else}
+          <Scan size={15} aria-hidden="true" />
+          <span>100%</span>
+        {/if}
+      </button>
+      <div class="lb-divider" aria-hidden="true"></div>
+      {#if canCopyImage}
+        <button
+          type="button"
+          class="lb-tool-btn"
+          onclick={() => void copyImage(att)}
+          disabled={copying}
+          title={`Copy image (${modKey}C)`}
+          aria-label="Copy image"
+          aria-keyshortcuts={isMac ? 'Meta+C' : 'Control+C'}
+        >
+          <Copy size={15} aria-hidden="true" />
+        </button>
+      {/if}
+      <button
+        type="button"
         class="lb-tool-btn"
-        href={resolveAttachmentUrl(att.url)}
-        download={att.original_name}
-        target="_blank"
-        rel="noopener noreferrer"
+        onclick={() => void downloadImage(att)}
+        disabled={saving}
         title="Download image"
         aria-label="Download image"
       >
-        <Download size={16} />
-      </a>
+        <Download size={16} aria-hidden="true" />
+      </button>
     </div>
 
     <button
@@ -366,7 +496,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 400;
+    z-index: var(--z-modal);
     -webkit-app-region: no-drag;
   }
 
@@ -382,7 +512,7 @@
     border-radius: 999px;
     background: rgba(30, 30, 34, 0.92);
     border: 1px solid rgba(255, 255, 255, 0.12);
-    z-index: 410;
+    z-index: calc(var(--z-modal) + 10);
     -webkit-app-region: no-drag;
   }
 
@@ -395,12 +525,34 @@
     align-items: center;
     justify-content: center;
     text-decoration: none;
-    transition: background 0.12s ease, color 0.12s ease;
+    transition: background var(--motion-fast) ease, color var(--motion-fast) ease;
   }
 
   .lb-tool-btn:hover:not(:disabled) {
     background: rgba(255, 255, 255, 0.12);
     color: #ffffff;
+  }
+
+  .lb-size-btn {
+    width: auto;
+    min-width: 30px;
+    padding: 0 9px;
+    gap: 5px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .lb-tool-btn[aria-pressed='true'] {
+    background: rgba(255, 255, 255, 0.14);
+  }
+
+  .lb-tool-btn:focus-visible,
+  .lb-close:focus-visible,
+  .lb-nav:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
   }
 
   .lb-tool-btn:disabled {
@@ -436,10 +588,10 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 410;
+    z-index: calc(var(--z-modal) + 10);
     cursor: pointer;
     -webkit-app-region: no-drag;
-    transition: background 0.12s ease;
+    transition: background var(--motion-fast) ease;
   }
 
   .lb-close:hover {
@@ -459,10 +611,10 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 410;
+    z-index: calc(var(--z-modal) + 10);
     cursor: pointer;
     -webkit-app-region: no-drag;
-    transition: background 0.12s ease;
+    transition: background var(--motion-fast) ease;
   }
 
   .lb-nav:hover {

@@ -1,24 +1,27 @@
 <script lang="ts">
   import { Network, ChevronRight, PanelRightClose, Check, Square } from 'lucide-svelte';
-  import { clankStatusLabel, clankSummaryLine } from '../clankCard';
+  import { summarizeClankCard } from '../clankCard';
   import type { SwarmMeta, SwarmSnapshot } from '../swarmTypes';
 
   interface Props {
     swarm: SwarmMeta;
     snapshot?: SwarmSnapshot | null;
     isOpen?: boolean;
+    /** Distinct stalled/quota alerts for this clank (`swarmStore.attentionCountForSwarm`). */
+    attentionCount?: number;
     onToggle: () => void;
   }
 
-  let { swarm, snapshot = null, isOpen = false, onToggle }: Props = $props();
+  let { swarm, snapshot = null, isOpen = false, attentionCount = 0, onToggle }: Props = $props();
 
   const status = $derived(String(swarm.status || ''));
   const isLive = $derived(status === 'live');
   const isDone = $derived(status === 'done');
   const isStopped = $derived(status === 'stopped');
   const title = $derived(swarm.title?.trim() || 'Clank');
-  const statusText = $derived(clankStatusLabel(status));
-  const summary = $derived(clankSummaryLine(swarm, snapshot));
+  const card = $derived(summarizeClankCard(swarm, snapshot, { attentionCount }));
+  const statusText = $derived(card.statusLabel);
+  const summary = $derived(card.summaryLine);
   const ariaLabel = $derived(
     `${isOpen ? 'Hide' : 'Open'} Clank UI: ${title} (${statusText}${summary ? `, ${summary}` : ''})`
   );
@@ -30,6 +33,7 @@
   class:live={isLive}
   class:done={isDone}
   class:open={isOpen}
+  class:attention={card.hasAttention}
   aria-expanded={isOpen}
   aria-label={ariaLabel}
   onclick={onToggle}
@@ -41,6 +45,9 @@
   <span class="clank-body">
     <span class="clank-title-row">
       <span class="clank-title">{title}</span>
+      {#if card.hasAttention}
+        <span class="clank-attention" aria-hidden="true">▲ {card.attentionCount}</span>
+      {/if}
       <span class="clank-status" class:live={isLive} class:done={isDone} class:stopped={isStopped}>
         {#if isLive}
           <span class="clank-live-dot" aria-hidden="true"></span>
@@ -68,6 +75,7 @@
 
 <style>
   .clank-launch-card {
+    --clank-ease: var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
     width: 100%;
     display: flex;
     align-items: center;
@@ -80,9 +88,9 @@
     text-align: left;
     cursor: pointer;
     transition:
-      background 0.14s ease,
-      border-color 0.14s ease,
-      box-shadow 0.14s ease;
+      background var(--motion-fast, 120ms) var(--clank-ease),
+      border-color var(--motion-fast, 120ms) var(--clank-ease),
+      box-shadow var(--motion-fast, 120ms) var(--clank-ease);
   }
 
   .clank-launch-card:hover {
@@ -91,16 +99,20 @@
   }
 
   .clank-launch-card:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
   }
 
   .clank-launch-card.live {
-    border-color: color-mix(in srgb, #22c55e 32%, var(--border-subtle));
+    border-color: color-mix(in srgb, var(--success) 32%, var(--border-subtle));
   }
 
   .clank-launch-card.live:hover {
-    border-color: color-mix(in srgb, #22c55e 52%, var(--border-subtle));
+    border-color: color-mix(in srgb, var(--success) 52%, var(--border-subtle));
+  }
+
+  .clank-launch-card.attention {
+    border-color: var(--warning-border);
   }
 
   .clank-launch-card.open {
@@ -121,8 +133,8 @@
   }
 
   .clank-launch-card.done .clank-icon {
-    background: color-mix(in srgb, #22c55e 14%, var(--bg-chat));
-    color: #22c55e;
+    background: color-mix(in srgb, var(--success) 14%, var(--bg-chat));
+    color: var(--success);
   }
 
   .clank-body {
@@ -164,21 +176,39 @@
   }
 
   .clank-status.live {
-    background: color-mix(in srgb, #22c55e 16%, transparent);
-    color: #22c55e;
+    background: var(--success-soft);
+    color: var(--success);
   }
 
   .clank-status.done {
-    background: color-mix(in srgb, #22c55e 12%, transparent);
-    color: #16a34a;
+    background: var(--success-soft);
+    color: var(--success);
+  }
+
+  .clank-attention {
+    flex-shrink: 0;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--warning-border);
+    background: var(--warning-soft);
+    color: var(--warning);
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
   }
 
   .clank-live-dot {
     width: 6px;
     height: 6px;
     border-radius: 999px;
-    background: #22c55e;
+    background: var(--success);
     animation: clank-dot-pulse 1.6s ease-in-out infinite;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .clank-live-dot {
+      animation: none;
+    }
   }
 
   @keyframes clank-dot-pulse {
@@ -214,8 +244,8 @@
     background: var(--bg-chat);
     border: 1px solid var(--border-subtle);
     transition:
-      background 0.14s ease,
-      border-color 0.14s ease;
+      background var(--motion-fast, 120ms) var(--clank-ease),
+      border-color var(--motion-fast, 120ms) var(--clank-ease);
   }
 
   .clank-launch-card:hover .clank-cta {
@@ -223,7 +253,7 @@
   }
 
   .clank-launch-card.open .clank-cta {
-    color: var(--accent-color);
+    color: var(--accent-text);
     border-color: color-mix(in srgb, var(--accent-color) 36%, var(--border-subtle));
     background: color-mix(in srgb, var(--accent-color) 10%, var(--bg-chat));
   }

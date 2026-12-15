@@ -1,8 +1,9 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { X } from 'lucide-svelte';
   import { focusTrap } from '../focusTrap';
+  import { registerEscapeLayer } from '../escapeStack';
 
   interface Props {
     open: boolean;
@@ -18,6 +19,8 @@
     /** Use when the consumer renders its own heading instead of `title`. */
     ariaLabelledBy?: string;
     ariaLabel?: string;
+    /** Anchor the card ~18% from the top (command/search palettes) so it doesn't jump as content changes. */
+    topAnchored?: boolean;
     children: Snippet;
     footer?: Snippet;
   }
@@ -32,6 +35,7 @@
     submitting = false,
     ariaLabelledBy,
     ariaLabel,
+    topAnchored = false,
     children,
     footer
   }: Props = $props();
@@ -57,32 +61,44 @@
     if (confirmingDiscard && (!open || !dirty || submitting)) void hideDiscardBar();
   });
 
-  // App.svelte closes modals on any Escape that reaches window un-prevented. When focus has left the
-  // card (e.g. it fell to <body>), intercept in the capture phase so dirty/submitting still apply.
+  // Escape goes through the shared LIFO stack so popovers opened inside the modal close first.
   $effect(() => {
     if (!open) return;
-    const onWindowKeydown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || !cardEl) return;
-      if (e.target instanceof Node && cardEl.contains(e.target)) return;
-      handleKeydown(e);
-    };
-    window.addEventListener('keydown', onWindowKeydown, true);
-    return () => window.removeEventListener('keydown', onWindowKeydown, true);
+    return untrack(() => registerEscapeLayer(`modal-${uid}`, handleEscape));
   });
 
-  async function requestClose() {
+  function handleEscape(): boolean {
+    if (submitting) return false;
+    if (confirmingDiscard) {
+      void hideDiscardBar();
+      return false;
+    }
+    if (dirty) {
+      void showDiscardBar();
+      return false;
+    }
+    onClose();
+    return true;
+  }
+
+  /** Close through the dirty/submitting guard; use from footer Cancel buttons via `bind:this`. */
+  export function requestClose(): void {
     if (submitting) return;
     if (dirty) {
-      if (!confirmingDiscard) {
-        const active = document.activeElement;
-        focusBeforeDiscard = active instanceof HTMLElement && cardEl?.contains(active) ? active : null;
-      }
-      confirmingDiscard = true;
-      await tick();
-      keepEditingBtn?.focus();
+      void showDiscardBar();
       return;
     }
     onClose();
+  }
+
+  async function showDiscardBar() {
+    if (!confirmingDiscard) {
+      const active = document.activeElement;
+      focusBeforeDiscard = active instanceof HTMLElement && cardEl?.contains(active) ? active : null;
+    }
+    confirmingDiscard = true;
+    await tick();
+    keepEditingBtn?.focus();
   }
 
   // The bar's buttons unmount with it, so put focus back inside the card or focusTrap loses it.
@@ -103,15 +119,6 @@
     onClose();
   }
 
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key !== 'Escape' || e.defaultPrevented) return;
-    // App.svelte's global Escape handler skips defaultPrevented events, so this stops it double-closing.
-    e.preventDefault();
-    e.stopPropagation();
-    if (confirmingDiscard) void hideDiscardBar();
-    else void requestClose();
-  }
-
   // A drag that starts inside the card and ends on the backdrop must not close the modal.
   function handleBackdropPointerDown(e: PointerEvent) {
     pointerDownOnBackdrop = e.button === 0 && e.target === e.currentTarget;
@@ -122,13 +129,14 @@
   function handleBackdropPointerUp(e: PointerEvent) {
     const shouldClose = pointerDownOnBackdrop && e.button === 0 && e.target === e.currentTarget;
     pointerDownOnBackdrop = false;
-    if (shouldClose) void requestClose();
+    if (shouldClose) requestClose();
   }
 </script>
 
 {#if open}
   <div
     class="modal-backdrop"
+    class:top-anchored={topAnchored}
     role="presentation"
     onpointerdown={handleBackdropPointerDown}
     onpointerup={handleBackdropPointerUp}
@@ -146,7 +154,6 @@
       bind:this={cardEl}
       style:max-width={maxWidth}
       use:focusTrap
-      onkeydown={handleKeydown}
     >
       <header class="modal-header">
         <div class="modal-titles">
@@ -162,7 +169,7 @@
           class="btn btn-ghost modal-close"
           aria-label="Close"
           disabled={submitting}
-          onclick={() => void requestClose()}
+          onclick={() => requestClose()}
         >
           <X size={16} aria-hidden="true" />
         </button>
@@ -208,7 +215,16 @@
     justify-content: center;
     padding: 24px;
     background: rgba(0, 0, 0, 0.5);
-    animation: modal-backdrop-in 100ms ease-out;
+    animation: modal-backdrop-in var(--motion-fast) var(--ease-out);
+  }
+
+  .modal-backdrop.top-anchored {
+    align-items: flex-start;
+    padding-top: 18vh;
+  }
+
+  .modal-backdrop.top-anchored .modal-card {
+    max-height: min(72vh, 100%);
   }
 
   .modal-card {
@@ -220,9 +236,9 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border-medium);
     border-radius: var(--radius-lg);
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.4);
+    box-shadow: var(--shadow-modal);
     color: var(--text-primary);
-    animation: modal-card-in 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: modal-card-in var(--motion-base) var(--ease-out);
   }
 
   .modal-card:focus {

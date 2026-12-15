@@ -4,14 +4,18 @@
     AlertTriangle,
     ArrowUpRight,
     Check,
+    Copy,
+    FolderOpen,
     ChevronDown,
     ChevronRight,
     CircleCheck,
     FileCode2,
     FileText,
-    FlaskConical
+    FlaskConical,
+    RefreshCw
   } from 'lucide-svelte';
   import { parseUnifiedDiff } from '../diff';
+  import { scrollBehavior } from '../stickToBottom';
   import {
     categoryLabel,
     computeReviewProgress,
@@ -45,9 +49,29 @@
     options: GuideDisplayOptions;
     onToggleReviewed: (path: string) => void;
     onOpenInDiff: (path: string) => void;
+    /** Set when a background refresh failed; the last good guide stays on screen, marked stale. */
+    refreshError?: string | null;
+    onRetry?: () => void;
+    /** Absolute repo root, used to reveal truncated files on disk. */
+    repoRoot?: string | null;
+    onCopyPath?: (path: string) => void;
   }
 
-  let { guide, reviewed, options, onToggleReviewed, onOpenInDiff }: Props = $props();
+  let {
+    guide,
+    reviewed,
+    options,
+    onToggleReviewed,
+    onOpenInDiff,
+    refreshError = null,
+    onRetry,
+    repoRoot = null,
+    onCopyPath
+  }: Props = $props();
+
+  const uid = $props.id();
+  const lowHeadingId = `${uid}-low-heading`;
+  const lowListId = `${uid}-low-list`;
 
   let rootEl = $state<HTMLDivElement | null>(null);
   let collapseOverrides = $state<Record<string, boolean>>({});
@@ -59,7 +83,14 @@
   let showRawLoc = $state(false);
 
   const parsedIndex = $derived(
-    indexParsedFilesByPath(parseUnifiedDiff(guide.raw_diff, guideFiles(guide)))
+    indexParsedFilesByPath(
+      parseUnifiedDiff(guide.raw_diff, guideFiles(guide), { truncated: guide.truncated })
+    )
+  );
+  // DOM ids derive from position, not path text, so odd characters in paths can't collide.
+  const fileDomIndex = $derived(new Map(guideFiles(guide).map((file, i) => [file.path, i])));
+  const canReveal = $derived(
+    Boolean(repoRoot) && typeof window !== 'undefined' && Boolean(window.clankers?.showItemInFolder)
   );
   const progress = $derived(computeReviewProgress(guide, reviewed));
   const chapterCount = $derived(guide.chapters.length);
@@ -80,14 +111,15 @@
     ...(lowOpen ? lowFiles.map((file) => file.path) : [])
   ]);
 
-  // A new diff fingerprint is a new review: drop per-file view state from the previous one.
+  // Live refreshes (~700ms after agent edits) replace the guide while the user reads it.
+  // Collapse/peek/narrative state is keyed by path or chapter id, so it carries over;
+  // only re-anchor the active chapter when the one being read no longer exists.
   $effect(() => {
-    void guide.diff_fingerprint;
+    const chapters = guide.chapters;
     untrack(() => {
-      collapseOverrides = {};
-      expandedNarratives = {};
-      lowPeek = {};
-      activeChapterId = guide.chapters[0]?.id ?? null;
+      if (!activeChapterId || !chapters.some((chapter) => chapter.id === activeChapterId)) {
+        activeChapterId = chapters[0]?.id ?? null;
+      }
     });
   });
 
@@ -146,8 +178,18 @@
     setCollapsed(file.path, next);
   }
 
-  function chapterDomId(chapter: ChangeGuideChapter): string {
-    return `cg-chapter-${chapter.id}`;
+  function chapterDomId(index: number): string {
+    return `${uid}-chapter-${index}`;
+  }
+
+  function fileDomId(path: string, kind: 'body' | 'peek'): string {
+    return `${uid}-${kind}-${fileDomIndex.get(path) ?? 'x'}`;
+  }
+
+  function revealFile(path: string) {
+    const root = repoRoot?.replace(/[\\/]+$/, '');
+    if (!root) return;
+    void window.clankers?.showItemInFolder?.(`${root}/${path}`);
   }
 
   function fileCardSelector(path: string): string {
@@ -167,15 +209,17 @@
     await tick();
     const card = rootEl?.querySelector<HTMLElement>(fileCardSelector(path));
     if (!card) return;
-    card.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    card.scrollIntoView({ block: 'nearest', behavior: scrollBehavior(true) });
     card.querySelector<HTMLElement>('[data-guide-focus]')?.focus({ preventScroll: true });
   }
 
   async function jumpToChapter(chapter: ChangeGuideChapter) {
     activeChapterId = chapter.id;
     await tick();
-    const el = rootEl?.querySelector<HTMLElement>(`#${chapterDomId(chapter)}`);
-    el?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    const el = rootEl?.querySelector<HTMLElement>(
+      `[data-chapter-id="${CSS.escape(chapter.id)}"]`
+    );
+    el?.scrollIntoView({ block: 'start', behavior: scrollBehavior(true) });
     el?.querySelector<HTMLElement>('h3')?.focus({ preventScroll: true });
   }
 
@@ -192,15 +236,16 @@
     const target = e.target instanceof HTMLElement ? e.target : null;
     if (target?.closest('textarea, [contenteditable="true"], input:not([type="checkbox"])')) return;
 
+    // Arrow keys stay native so the Guide scrolls; j/k are the file-to-file shortcuts.
     const current = focusedPath ? navPaths.indexOf(focusedPath) : -1;
-    if (e.key === 'j' || e.key === 'ArrowDown') {
+    if (e.key === 'j') {
       const next = stepIndex(current, 1, navPaths.length);
       if (next < 0) return;
       e.preventDefault();
       void focusFile(navPaths[next], false);
       return;
     }
-    if (e.key === 'k' || e.key === 'ArrowUp') {
+    if (e.key === 'k') {
       const next = stepIndex(current, -1, navPaths.length);
       if (next < 0) return;
       e.preventDefault();
@@ -212,11 +257,16 @@
       if (!file || file.tier === 'low_priority') return;
       e.preventDefault();
       const wasReviewed = isReviewed(file.path);
+      // Resolve the hand-off target before toggling: with "Hide reviewed" on, the toggle
+      // drops this file from navPaths and current + 1 would then skip a file.
+      let nextPath: string | null = null;
+      if (!wasReviewed && current >= 0) {
+        if (current < navPaths.length - 1) nextPath = navPaths[current + 1];
+        else if (options.hideReviewed && current > 0) nextPath = navPaths[current - 1];
+      }
       toggleReviewed(file);
       // Linear-style flow: marking reviewed hands focus to the next file.
-      if (!wasReviewed && current >= 0 && current < navPaths.length - 1) {
-        void focusFile(navPaths[current + 1], false);
-      }
+      if (nextPath) void focusFile(nextPath, false);
     }
   }
 
@@ -228,10 +278,44 @@
 </script>
 
 {#snippet delta(additions: number, deletions: number)}
-  <span class="cg-delta" aria-label={`${additions} additions, ${deletions} deletions`}>
-    <span class="cg-add">+{formatCount(additions)}</span>
-    <span class="cg-del">−{formatCount(deletions)}</span>
+  <span class="cg-delta">
+    <span class="cg-add" aria-hidden="true">+{formatCount(additions)}</span>
+    <span class="cg-del" aria-hidden="true">−{formatCount(deletions)}</span>
+    <span class="sr-only">{additions} additions, {deletions} deletions</span>
   </span>
+{/snippet}
+
+{#snippet truncatedNotice(path: string)}
+  <div class="cg-truncated" role="note">
+    <AlertTriangle size={13} aria-hidden="true" />
+    <span class="cg-truncated-text">
+      Diff truncated at the 200 KB display limit — open the file to see every change.
+    </span>
+    <span class="cg-truncated-actions">
+      {#if canReveal}
+        <button
+          type="button"
+          class="cg-text-btn"
+          onclick={() => revealFile(path)}
+          aria-label={`Show ${path} in folder`}
+        >
+          <FolderOpen size={12} aria-hidden="true" />
+          <span>Show in folder</span>
+        </button>
+      {/if}
+      {#if onCopyPath}
+        <button
+          type="button"
+          class="cg-text-btn"
+          onclick={() => onCopyPath(path)}
+          aria-label={`Copy path ${path}`}
+        >
+          <Copy size={12} aria-hidden="true" />
+          <span>Copy path</span>
+        </button>
+      {/if}
+    </span>
+  </div>
 {/snippet}
 
 {#snippet fileCard(file: ChangeGuideFile)}
@@ -239,7 +323,7 @@
   {@const done = isReviewed(file.path)}
   {@const parts = splitPath(file.path)}
   {@const parsed = parsedIndex.get(file.path)}
-  {@const bodyId = `cg-body-${file.path.replace(/[^a-zA-Z0-9_-]/g, '_')}`}
+  {@const bodyId = fileDomId(file.path, 'body')}
   {@const Icon = fileIcon(file)}
   <article
     class="cg-card"
@@ -297,14 +381,17 @@
     </div>
     {#if !collapsed}
       <div id={bodyId} class="cg-card-body">
-        {#if parsed}
+        {#if parsed?.truncated}
+          {#if parsed.hunks.length > 0}
+            <DiffFileBody file={parsed} compact />
+          {/if}
+          {@render truncatedNotice(file.path)}
+        {:else if parsed}
           <DiffFileBody file={parsed} compact />
+        {:else if guide.truncated}
+          {@render truncatedNotice(file.path)}
         {:else}
-          <p class="cg-card-notice">
-            {guide.truncated
-              ? 'Diff for this file was truncated. Open the Diff tab or your editor to inspect it.'
-              : 'No textual diff available for this file.'}
-          </p>
+          <p class="cg-card-notice">No textual diff available for this file.</p>
         {/if}
       </div>
     {/if}
@@ -316,8 +403,22 @@
   class="cg-root"
   role="region"
   aria-label="Change guide"
-  aria-keyshortcuts="j k ArrowDown ArrowUp v Enter"
+  aria-keyshortcuts="j k v Enter"
 >
+  {#if refreshError}
+    <div class="cg-stale" role="status" title={refreshError}>
+      <AlertTriangle size={12} aria-hidden="true" />
+      <span>Stale — couldn't refresh</span>
+      {#if onRetry}
+        <span class="cg-dot" aria-hidden="true">·</span>
+        <button type="button" class="cg-text-btn" onclick={onRetry}>
+          <RefreshCw size={11} aria-hidden="true" />
+          <span>Retry</span>
+        </button>
+      {/if}
+      <span class="sr-only">: {refreshError}</span>
+    </div>
+  {/if}
   <header class="cg-head">
     <h2 class="cg-title">{guide.title || 'Changes'}</h2>
     <div class="cg-meta">
@@ -433,7 +534,7 @@
           {@const accent =
             chapter.tier === 'must_review' || chapter.reversibility === 'one_way'}
           <li
-            id={chapterDomId(chapter)}
+            id={chapterDomId(i)}
             class="cg-chapter"
             class:quiet
             class:active={activeChapterId === chapter.id}
@@ -445,7 +546,7 @@
                 {formatChapterIndex(i + 1, chapterCount)}
                 {#if quiet}<span class="cg-index-tier">· {tierLabel(chapter.tier)}</span>{/if}
               </div>
-              <h3 class="cg-ch-title" id={`${chapterDomId(chapter)}-title`} tabindex="-1">
+              <h3 class="cg-ch-title" id={`${chapterDomId(i)}-title`} tabindex="-1">
                 {chapter.title}
               </h3>
               {#if isElevatedRisk(chapter.risk) || isNotableReversibility(chapter.reversibility)}
@@ -542,18 +643,18 @@
     </div>
 
     {#if lowFiles.length > 0}
-      <section class="cg-low" aria-labelledby="cg-low-heading">
+      <section class="cg-low" aria-labelledby={lowHeadingId}>
         <button
           type="button"
           class="cg-low-head"
           aria-expanded={lowOpen}
-          aria-controls="cg-low-list"
+          aria-controls={lowListId}
           onclick={() => (lowOpen = !lowOpen)}
         >
           <span class="cg-chevron" aria-hidden="true">
             {#if lowOpen}<ChevronDown size={13} />{:else}<ChevronRight size={13} />{/if}
           </span>
-          <span id="cg-low-heading" class="cg-low-title">Low Priority</span>
+          <span id={lowHeadingId} class="cg-low-title">Low Priority</span>
           <span class="cg-dot" aria-hidden="true">·</span>
           <span>{lowFiles.length} {lowFiles.length === 1 ? 'file' : 'files'}</span>
           <span class="cg-dot" aria-hidden="true">·</span>
@@ -564,7 +665,7 @@
           {/if}
         </button>
         {#if lowOpen}
-          <ul id="cg-low-list" class="cg-low-list">
+          <ul id={lowListId} class="cg-low-list">
             {#if guide.low_priority.summary}
               <li class="cg-low-summary">{guide.low_priority.summary}</li>
             {/if}
@@ -572,7 +673,7 @@
               {@const parts = splitPath(file.path)}
               {@const peek = Boolean(lowPeek[file.path])}
               {@const parsed = parsedIndex.get(file.path)}
-              {@const peekId = `cg-peek-${file.path.replace(/[^a-zA-Z0-9_-]/g, '_')}`}
+              {@const peekId = fileDomId(file.path, 'peek')}
               <li class="cg-low-row" class:open={peek} data-guide-path={file.path}>
                 <div class="cg-low-row-head">
                   <button
@@ -601,8 +702,15 @@
                 </div>
                 {#if peek}
                   <div id={peekId} class="cg-card-body cg-low-peek">
-                    {#if parsed}
+                    {#if parsed?.truncated}
+                      {#if parsed.hunks.length > 0}
+                        <DiffFileBody file={parsed} compact />
+                      {/if}
+                      {@render truncatedNotice(file.path)}
+                    {:else if parsed}
                       <DiffFileBody file={parsed} compact />
+                    {:else if guide.truncated}
+                      {@render truncatedNotice(file.path)}
                     {:else}
                       <p class="cg-card-notice">No textual diff available for this file.</p>
                     {/if}
@@ -697,7 +805,7 @@
   }
 
   .cg-pill.ai {
-    color: var(--accent-color);
+    color: var(--accent-text);
     border-color: var(--accent-border);
     background: var(--accent-soft);
   }
@@ -732,7 +840,7 @@
     font-family: var(--font-mono);
     font-size: 12px;
     color: var(--text-muted);
-    cursor: help;
+    cursor: pointer;
   }
 
   .cg-star:hover,
@@ -843,7 +951,6 @@
     padding: 18px 0;
     border-top: 1px solid var(--border-subtle);
     scroll-margin-top: 8px;
-    transition: opacity 140ms ease;
   }
 
   .cg-chapter:first-child {
@@ -851,14 +958,6 @@
     padding-top: 4px;
   }
 
-  .cg-chapter.quiet {
-    opacity: 0.78;
-  }
-
-  .cg-chapter.quiet:hover,
-  .cg-chapter.quiet:focus-within {
-    opacity: 1;
-  }
 
   .cg-narr {
     display: flex;
@@ -895,7 +994,7 @@
   }
 
   .cg-ch-title:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
     border-radius: 3px;
   }
@@ -1039,7 +1138,7 @@
   }
 
   .cg-pill-btn:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -1080,7 +1179,7 @@
   }
 
   .cg-pill-end :global(.cg-pill-check) {
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   /* Diff cards */
@@ -1108,8 +1207,19 @@
     opacity: 0.86;
   }
 
-  .cg-card.reviewed:not(:hover):not(:focus-within) {
-    opacity: 0.72;
+  /* Reviewed cards recede via surface/border, not opacity, so muted text keeps its contrast. */
+  .cg-card.reviewed {
+    border-color: var(--border-subtle);
+    background: var(--bg-surface);
+  }
+
+  .cg-card.reviewed .cg-card-head {
+    background: transparent;
+  }
+
+  .cg-card.reviewed:hover,
+  .cg-card.reviewed:focus-within {
+    border-color: var(--diff-border);
   }
 
   .cg-card-head {
@@ -1143,7 +1253,7 @@
   .cg-tick:focus-visible,
   .cg-star:focus-visible,
   .cg-more:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -1238,7 +1348,7 @@
   }
 
   .cg-reviewed:has(:focus-visible) {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -1287,13 +1397,6 @@
   .cg-low {
     border-top: 1px dashed var(--border-subtle);
     padding-top: 12px;
-    opacity: 0.68;
-    transition: opacity 140ms ease;
-  }
-
-  .cg-low:hover,
-  .cg-low:focus-within {
-    opacity: 1;
   }
 
   .cg-low-head {
@@ -1403,6 +1506,86 @@
     border: 1px solid var(--diff-border);
     border-radius: 6px;
     overflow: hidden;
+  }
+
+  /* Stale & truncation notices */
+  .cg-stale {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    align-self: flex-start;
+    max-width: 100%;
+    padding: 3px 8px;
+    border: 1px solid var(--cg-warn-border);
+    border-radius: 999px;
+    background: var(--cg-warn-soft);
+    font-size: 11px;
+    color: var(--text-primary);
+  }
+
+  .cg-stale :global(svg) {
+    flex-shrink: 0;
+    color: var(--cg-warn);
+  }
+
+  .cg-truncated {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    padding: 8px 12px;
+    border-top: 1px solid var(--cg-warn-border);
+    background: var(--cg-warn-soft);
+    font-size: 11.5px;
+    color: var(--text-primary);
+  }
+
+  .cg-truncated > :global(svg) {
+    flex-shrink: 0;
+    color: var(--cg-warn);
+  }
+
+  .cg-truncated-text {
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+
+  .cg-truncated-actions {
+    display: inline-flex;
+    gap: 4px;
+  }
+
+  .cg-text-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 6px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--accent-text);
+    white-space: nowrap;
+  }
+
+  .cg-text-btn:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .cg-text-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
   }
 
   /* Empty state */

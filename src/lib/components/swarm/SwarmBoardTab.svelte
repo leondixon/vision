@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from 'svelte';
+  import { CircleCheck, Gauge, Reply, TriangleAlert, X } from 'lucide-svelte';
   import {
     swarmStore,
     swarmShotSrc,
@@ -8,6 +9,7 @@
   } from '../../stores/swarm.svelte';
   import { store } from '../../stores/app.svelte';
   import { handleMarkdownClickEvent, renderMarkdown } from '../../markdown';
+  import { scrollBehavior, stickToBottom, type StickToBottomController } from '../../stickToBottom';
   import type {
     SwarmBoardMessage,
     SwarmChannel,
@@ -21,10 +23,48 @@
   let { onSelectMember }: Props = $props();
 
   const uid = $props.id();
-  /** The human posts (and is mentioned) as the coordinator. */
+  /**
+   * The UI posts (and is mentioned) as `coordinator` so the board protocol keeps working, but the
+   * clank's AI coordinator uses the same author name — UI-sent seqs are tracked locally to tell them apart.
+   */
   const ME = 'coordinator';
   const CLAMP_LINES = 8;
   const ANNOUNCE_MIN_GAP_MS = 5000;
+  /** Posts rendered at once; older ones load on demand so huge boards stay cheap to render. */
+  const WINDOW_SIZE = 200;
+  const HINT_SEEN_KEY = 'clankers.swarmBoard.hintSeen';
+  const UI_POSTS_KEY_PREFIX = 'clankers.swarmBoard.uiPosts.';
+  const MAX_UI_POSTS = 500;
+  const PENDING_SEND_TTL_MS = 120_000;
+  const PROTOCOL_TAG_RE = /\s*\[(done|stall|quota)\]/gi;
+
+  function readStorage(key: string): string | null {
+    try {
+      return typeof localStorage === 'undefined' ? null : localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  function writeStorage(key: string, value: string) {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(key, value);
+    } catch {
+      // Storage full / disabled: the flag just won't persist across reloads.
+    }
+  }
+
+  function loadUiSeqs(swarmId: string | null): number[] {
+    if (!swarmId) return [];
+    const raw = readStorage(`${UI_POSTS_KEY_PREFIX}${swarmId}`);
+    if (!raw) return [];
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((n): n is number => Number.isInteger(n)) : [];
+    } catch {
+      return [];
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // Markdown + token rendering
@@ -84,14 +124,36 @@
     return text.trim().split('\n').length;
   }
 
+  function isQuotaPost(m: SwarmBoardMessage): boolean {
+    return /\[quota\]/i.test(m.text);
+  }
+
+  /**
+   * Protocol tags render as header chips, so drop them from the body. Only the first line is
+   * touched (where the protocol puts them) and only when it has no inline code that could quote one.
+   */
+  function displayText(text: string): string {
+    const nl = text.indexOf('\n');
+    const first = nl === -1 ? text : text.slice(0, nl);
+    if (first.includes('`') || !/\[(done|stall|quota)\]/i.test(first)) return text;
+    const rest = nl === -1 ? '' : text.slice(nl);
+    return `${first.replace(PROTOCOL_TAG_RE, '').replace(/^\s+/, '')}${rest}`;
+  }
+
   // ---------------------------------------------------------------------------
   // Derived data
   // ---------------------------------------------------------------------------
 
   type PostFilter = 'all' | 'me' | 'done' | 'stalls';
 
-  let query = $state('');
-  let postFilter = $state<PostFilter>('all');
+  function isPostFilter(v: string): v is PostFilter {
+    return v === 'all' || v === 'me' || v === 'done' || v === 'stalls';
+  }
+
+  const initialView = swarmStore.getBoardViewState(swarmStore.selectedSwarmId);
+  let query = $state(initialView.searchQuery);
+  let postFilter = $state<PostFilter>(isPostFilter(initialView.postFilter) ? initialView.postFilter : 'all');
+  let authorFilter = $state<string | null>(initialView.authorFilter);
   let draft = $state('');
   let sending = $state(false);
   let flashSeq = $state<number | null>(null);
@@ -99,12 +161,42 @@
   let expanded = $state<Record<number, boolean>>({});
   let overflowing = $state<Record<number, boolean>>({});
   let failedShots = $state<Record<string, boolean>>({});
+  let visibleCount = $state(WINDOW_SIZE);
+  let hintSeen = $state(readStorage(HINT_SEEN_KEY) === '1');
+  let uiSeqs = $state<number[]>(loadUiSeqs(swarmStore.selectedSwarmId));
+  const uiSeqSet = $derived(new Set(uiSeqs));
 
   const snapshot = $derived(swarmStore.snapshot);
   const board = $derived(snapshot?.board ?? []);
   const members = $derived(snapshot?.members ?? []);
   const selectedChannel = $derived(swarmStore.selectedChannel);
-  const isStopped = $derived((snapshot?.meta.status ?? swarmStore.activeSwarmMeta?.status) === 'stopped');
+  const swarmStatus = $derived(String(snapshot?.meta.status ?? swarmStore.activeSwarmMeta?.status ?? ''));
+  const isFinished = $derived(swarmStatus === 'stopped' || swarmStatus === 'done');
+
+  // Filters live in the store per swarm so leaving the Board (or switching clanks) keeps them.
+  let viewSwarm: string | null = swarmStore.selectedSwarmId;
+  $effect(() => {
+    const id = swarmStore.selectedSwarmId;
+    untrack(() => {
+      if (id === viewSwarm) return;
+      viewSwarm = id;
+      const saved = swarmStore.getBoardViewState(id);
+      query = saved.searchQuery;
+      postFilter = isPostFilter(saved.postFilter) ? saved.postFilter : 'all';
+      authorFilter = saved.authorFilter;
+      uiSeqs = loadUiSeqs(id);
+      expanded = {};
+      overflowing = {};
+    });
+  });
+
+  $effect(() => {
+    const id = swarmStore.selectedSwarmId;
+    const patch = { searchQuery: query, postFilter, authorFilter };
+    untrack(() => {
+      if (id && id === viewSwarm) swarmStore.setBoardViewState(id, patch);
+    });
+  });
 
   const channels = $derived.by<SwarmChannel[]>(() => {
     const list = [...(snapshot?.channels ?? [])];
@@ -171,6 +263,7 @@
     if (postFilter === 'me') base = base.filter(mentionsMe);
     else if (postFilter === 'done') base = base.filter((m) => m.is_done);
     else if (postFilter === 'stalls') base = base.filter((m) => m.is_stall);
+    if (authorFilter) base = base.filter((m) => m.author === authorFilter);
     const q = query.trim().toLowerCase();
     if (!q) return base;
     const seqQuery = /^#?\d+$/.test(q) ? Number(q.replace('#', '')) : null;
@@ -186,9 +279,14 @@
     });
   });
 
+  const visible = $derived(filtered.length > visibleCount ? filtered.slice(-visibleCount) : filtered);
+  const hiddenEarlier = $derived(filtered.length - visible.length);
+
   const bodyHtml = $derived(
     new Map(
-      filtered.map((m) => [m.seq, linkTokens(renderMarkdown(m.text), knownNames, boardSeqs, channelNames)] as const)
+      visible.map(
+        (m) => [m.seq, linkTokens(renderMarkdown(displayText(m.text)), knownNames, boardSeqs, channelNames)] as const
+      )
     )
   );
 
@@ -231,36 +329,52 @@
   // ---------------------------------------------------------------------------
 
   let feedEl = $state<HTMLDivElement | null>(null);
+  let feedContentEl = $state<HTMLDivElement | null>(null);
   let textareaEl = $state<HTMLTextAreaElement | null>(null);
-  let nearBottom = $state(true);
+  let pinned = $state(true);
+  let showJumpPill = $state(false);
   let unseen = $state(0);
+  let feedController: StickToBottomController | null = null;
   let lastSeenSeq = 0;
   let lastViewKey = '';
+  let lastViewSwarm: string | null = null;
   let jumpInFlight = false;
   let flashTimer: ReturnType<typeof setTimeout> | null = null;
   let clockTimer: ReturnType<typeof setInterval> | null = null;
 
-  const NEAR_BOTTOM_PX = 80;
+  const feedKey = $derived(swarmStore.selectedSwarmId ? `swarm-board:${swarmStore.selectedSwarmId}` : null);
 
-  function prefersReducedMotion(): boolean {
-    return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  function onFeedReady(controller: StickToBottomController) {
+    feedController = controller;
+    const key = untrack(() => feedKey);
+    void tick().then(() => {
+      if (!swarmStore.boardFocus && !jumpInFlight) controller.restoreOrPin(key);
+    });
+  }
+
+  function onFeedState(state: { pinned: boolean; showJumpPill: boolean }) {
+    pinned = state.pinned;
+    showJumpPill = state.showJumpPill;
+    if (state.pinned) unseen = 0;
   }
 
   function onFeedScroll() {
-    if (!feedEl) return;
-    const dist = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight;
-    nearBottom = dist < NEAR_BOTTOM_PX;
-    if (nearBottom) unseen = 0;
+    const id = swarmStore.selectedSwarmId;
+    if (feedEl && id) swarmStore.setBoardViewState(id, { scrollTop: feedEl.scrollTop });
   }
 
   function scrollToBottom(smooth = false) {
-    if (!feedEl) return;
-    feedEl.scrollTo({
-      top: feedEl.scrollHeight,
-      behavior: smooth && !prefersReducedMotion() ? 'smooth' : 'auto'
-    });
     unseen = 0;
-    nearBottom = true;
+    feedController?.scrollToBottom({ smooth, forcePin: true });
+  }
+
+  async function loadEarlier() {
+    const el = feedEl;
+    const prevHeight = el?.scrollHeight ?? 0;
+    const prevTop = el?.scrollTop ?? 0;
+    visibleCount += WINDOW_SIZE;
+    await tick();
+    if (el) el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
   }
 
   // Consume cross-tab deep links (SWARM-01). Declared before the scroll effect so a pending
@@ -274,7 +388,8 @@
         void jumpToSeq(focus.seq);
       } else if (focus.author) {
         postFilter = 'all';
-        query = `@${focus.author}`;
+        query = '';
+        authorFilter = focus.author;
         swarmStore.setSelectedChannel('all');
       }
     });
@@ -284,26 +399,31 @@
   $effect(() => {
     const list = filtered;
     const newest = list.length ? list[list.length - 1].seq : 0;
-    const viewKey = `${swarmStore.selectedSwarmId}|${selectedChannel}|${query}|${postFilter}`;
+    const swarmId = swarmStore.selectedSwarmId;
+    const viewKey = `${swarmId}|${selectedChannel}|${query}|${postFilter}|${authorFilter ?? ''}`;
     untrack(() => {
+      const firstRun = lastViewKey === '';
       const viewChanged = viewKey !== lastViewKey;
+      const swarmChanged = swarmId !== lastViewSwarm;
       lastViewKey = viewKey;
+      lastViewSwarm = swarmId;
       if (viewChanged) {
         lastSeenSeq = newest;
         unseen = 0;
-        // A #seq jump positions the feed itself; don't yank it to the bottom.
-        if (!jumpInFlight && !swarmStore.boardFocus) void tick().then(() => scrollToBottom(false));
+        visibleCount = WINDOW_SIZE;
+        // Mount restores via onFeedReady; a #seq jump positions the feed itself.
+        if (firstRun || jumpInFlight || swarmStore.boardFocus) return;
+        void tick().then(() => {
+          if (swarmChanged) feedController?.restoreOrPin(feedKey);
+          else scrollToBottom(false);
+        });
         return;
       }
       if (newest > lastSeenSeq) {
         const added = list.filter((m) => m.seq > lastSeenSeq).length;
-        const firstLoad = lastSeenSeq === 0;
         lastSeenSeq = newest;
-        if (nearBottom || firstLoad) {
-          void tick().then(() => scrollToBottom(!firstLoad));
-        } else {
-          unseen += added;
-        }
+        if (feedController && !feedController.isPinned()) unseen += added;
+        else void tick().then(() => feedController?.notifyContentChanged());
       }
     });
   });
@@ -318,8 +438,12 @@
       if (!filtered.some((m) => m.seq === seq)) {
         query = '';
         postFilter = 'all';
+        authorFilter = null;
         swarmStore.setSelectedChannel('all');
       }
+      await tick();
+      const idx = filtered.findIndex((m) => m.seq === seq);
+      if (idx !== -1 && filtered.length - idx > visibleCount) visibleCount = filtered.length - idx + 20;
       await tick();
       await tick();
     } finally {
@@ -327,7 +451,8 @@
     }
     const el = document.getElementById(`swarm-msg-${seq}`);
     if (!el) return;
-    el.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
+    feedController?.unpin();
+    el.scrollIntoView({ behavior: scrollBehavior(true), block: 'center' });
     el.focus({ preventScroll: true });
     flashSeq = seq;
     if (flashTimer) clearTimeout(flashTimer);
@@ -339,6 +464,15 @@
 
   function selectMember(name: string) {
     onSelectMember?.(name);
+  }
+
+  function toggleAuthorFilter(name: string) {
+    authorFilter = authorFilter === name ? null : name;
+  }
+
+  /** `@coordinator` would mention the UI's own author name, so coordinator posts only get the #seq. */
+  function replyTo(msg: SwarmBoardMessage) {
+    void insertToken(msg.author === ME ? `#${msg.seq}` : `#${msg.seq} @${msg.author}`);
   }
 
   function selectChannel(name: string) {
@@ -393,18 +527,21 @@
     expanded = { ...expanded, [seq]: !(expanded[seq] ?? false) };
   }
 
-  /** Records whether a clamped body actually overflows, so short posts get no toggle. */
-  function measureClamp(node: HTMLElement, seq: number) {
-    const check = () => {
-      if (node.dataset.clamp !== '1') return;
-      const over = node.scrollHeight > node.clientHeight + 2;
-      if (over !== (overflowing[seq] ?? false)) overflowing = { ...overflowing, [seq]: over };
-    };
-    const ro = new ResizeObserver(check);
-    ro.observe(node);
+  /**
+   * Measures once per mount (no per-post ResizeObserver, which got expensive on long boards) whether
+   * a clamped body overflows, so short posts get no toggle. Long posts also count as overflowing so a
+   * later width change can't strand text behind the clamp.
+   */
+  function measureClamp(node: HTMLElement, msg: SwarmBoardMessage) {
+    const frame = requestAnimationFrame(() => {
+      if (node.dataset.clamp !== '1' || !node.isConnected) return;
+      const limit = msg.is_done ? 1 : CLAMP_LINES;
+      const over = node.scrollHeight > node.clientHeight + 2 || lineCount(msg.text) > limit;
+      if (over !== (overflowing[msg.seq] ?? false)) overflowing = { ...overflowing, [msg.seq]: over };
+    });
     return {
       destroy() {
-        ro.disconnect();
+        cancelAnimationFrame(frame);
       }
     };
   }
@@ -515,8 +652,6 @@
 
   /** Explicit channel picked in the composer; null follows the channel filter. */
   let composeChannel = $state<string | null>(null);
-  let mentionsExpanded = $state(false);
-  let mentionRowW = $state(0);
 
   $effect(() => {
     void selectedChannel;
@@ -524,13 +659,34 @@
   });
 
   const targetChannel = $derived(composeChannel ?? (selectedChannel === 'all' ? 'main' : selectedChannel));
-  const canSend = $derived(!isStopped && !sending && draft.trim().length > 0 && !!swarmStore.selectedSwarmId);
-  // Two wrapped rows of ~92px chips, minus one slot for the "+N" chip.
-  const mentionLimit = $derived(
-    mentionsExpanded ? Infinity : Math.max(3, Math.floor((mentionRowW || 280) / 92) * 2 - 1)
-  );
-  const shownMentions = $derived(activeMembers.slice(0, mentionLimit));
-  const hiddenMentions = $derived(Math.max(0, activeMembers.length - shownMentions.length));
+  const canSend = $derived(!isFinished && !sending && draft.trim().length > 0 && !!swarmStore.selectedSwarmId);
+
+  // --- UI-sent post tracking ---
+  // WS posts echo back without a request id, so the echoed coordinator post is matched by text.
+  let pendingSends: { swarmId: string; text: string; at: number }[] = [];
+
+  $effect(() => {
+    const id = swarmStore.selectedSwarmId;
+    const list = board;
+    untrack(() => {
+      if (!id || pendingSends.length === 0) return;
+      const nowMs = Date.now();
+      pendingSends = pendingSends.filter((p) => nowMs - p.at < PENDING_SEND_TTL_MS);
+      const matched: number[] = [];
+      for (let i = list.length - 1; i >= Math.max(0, list.length - 50) && pendingSends.length > 0; i--) {
+        const m = list[i];
+        if (m.author !== ME || uiSeqSet.has(m.seq)) continue;
+        const text = m.text.trim();
+        const idx = pendingSends.findIndex((p) => p.swarmId === id && p.text === text);
+        if (idx === -1) continue;
+        matched.push(m.seq);
+        pendingSends.splice(idx, 1);
+      }
+      if (matched.length === 0) return;
+      uiSeqs = [...uiSeqs, ...matched].slice(-MAX_UI_POSTS);
+      writeStorage(`${UI_POSTS_KEY_PREFIX}${id}`, JSON.stringify(uiSeqs));
+    });
+  });
 
   function autosize() {
     if (!textareaEl) return;
@@ -550,17 +706,26 @@
   }
 
   async function send() {
-    if (!canSend) return;
+    const swarmId = swarmStore.selectedSwarmId;
+    if (!canSend || !swarmId) return;
     const text = draft;
+    const pending = { swarmId, text: text.trim(), at: Date.now() };
+    pendingSends.push(pending);
     sending = true;
     try {
       const ok = await swarmStore.postMessage(text, targetChannel, ME);
       if (ok) {
         draft = '';
         closeAutocomplete();
+        if (!hintSeen) {
+          hintSeen = true;
+          writeStorage(HINT_SEEN_KEY, '1');
+        }
         await tick();
         autosize();
-        nearBottom = true;
+        scrollToBottom(true);
+      } else {
+        pendingSends = pendingSends.filter((p) => p !== pending);
       }
     } finally {
       sending = false;
@@ -735,39 +900,41 @@
 </script>
 
 <div class="board-tab">
-  <!-- Channel bar -->
-  <div class="channel-bar">
-    <div class="channel-pills" role="group" aria-label="Board channels">
-      <button
-        type="button"
-        class="chan-pill"
-        class:active={selectedChannel === 'all'}
-        aria-pressed={selectedChannel === 'all'}
-        onclick={() => selectChannel('all')}
-      >
-        All channels
-        <span class="chan-count" aria-hidden="true">{board.length}</span>
-      </button>
-      {#each channels as ch (ch.name)}
+  <!-- Channels + filters share one compact, horizontally scrollable row. -->
+  <div class="filter-bar">
+    <div class="filter-scroll">
+      <div class="pill-group" role="group" aria-label="Board channels">
         <button
           type="button"
           class="chan-pill"
-          class:active={selectedChannel === ch.name}
-          class:archived={ch.archived}
-          aria-pressed={selectedChannel === ch.name}
-          aria-label={`#${ch.name}${ch.archived ? ' (archived)' : ''}, ${channelCounts.get(ch.name) ?? 0} messages`}
-          title={ch.topic || (ch.archived ? 'Archived channel' : `#${ch.name}`)}
-          onclick={() => selectChannel(ch.name)}
+          class:active={selectedChannel === 'all'}
+          aria-pressed={selectedChannel === 'all'}
+          aria-label={`All channels, ${board.length} messages`}
+          onclick={() => selectChannel('all')}
         >
-          #{ch.name}
-          {#if (channelCounts.get(ch.name) ?? 0) > 0}
-            <span class="chan-count" aria-hidden="true">{channelCounts.get(ch.name)}</span>
-          {/if}
+          All
+          <span class="chan-count" aria-hidden="true">{board.length}</span>
         </button>
-      {/each}
-    </div>
-    <div class="filter-row">
-      <div class="filter-pills" role="group" aria-label="Show posts">
+        {#each channels as ch (ch.name)}
+          <button
+            type="button"
+            class="chan-pill"
+            class:active={selectedChannel === ch.name}
+            class:archived={ch.archived}
+            aria-pressed={selectedChannel === ch.name}
+            aria-label={`#${ch.name}${ch.archived ? ' (archived)' : ''}, ${channelCounts.get(ch.name) ?? 0} messages`}
+            title={ch.topic || (ch.archived ? 'Archived channel' : `#${ch.name}`)}
+            onclick={() => selectChannel(ch.name)}
+          >
+            #{ch.name}
+            {#if (channelCounts.get(ch.name) ?? 0) > 0}
+              <span class="chan-count" aria-hidden="true">{channelCounts.get(ch.name)}</span>
+            {/if}
+          </button>
+        {/each}
+      </div>
+      <span class="bar-divider" aria-hidden="true"></span>
+      <div class="pill-group" role="group" aria-label="Show posts">
         {#each FILTERS as f (f.id)}
           <button
             type="button"
@@ -784,24 +951,45 @@
           </button>
         {/each}
       </div>
-      <div class="search-wrap">
-        <svg class="search-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
-          <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
-        </svg>
-        <input
-          type="search"
-          class="search-input"
-          placeholder="Filter text, @author, #seq"
-          aria-label="Filter board messages"
-          bind:value={query}
-          onkeydown={(e) => {
-            if (e.key === 'Escape' && query) {
-              e.preventDefault();
-              query = '';
-            }
-          }}
-        />
-      </div>
+      {#if authorFilter}
+        <span class="author-filter">
+          <button
+            type="button"
+            class="author-filter-name"
+            title={`Show member @${authorFilter}`}
+            aria-label={`Filtering by @${authorFilter}. Show member`}
+            onclick={() => authorFilter && selectMember(authorFilter)}
+          >@{authorFilter}</button>
+          <button
+            type="button"
+            class="author-filter-clear"
+            aria-label={`Clear author filter @${authorFilter}`}
+            onclick={() => (authorFilter = null)}
+          >
+            <X size={11} aria-hidden="true" />
+          </button>
+        </span>
+      {/if}
+    </div>
+    <div class="search-wrap">
+      <svg class="search-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" />
+      </svg>
+      <input
+        type="search"
+        class="search-input"
+        placeholder="Search"
+        title="Filter by text, @author or #seq"
+        aria-label="Filter board messages by text, @author or #seq"
+        bind:value={query}
+        onkeydown={(e) => {
+          if (e.key === 'Escape' && query) {
+            e.preventDefault();
+            e.stopPropagation();
+            query = '';
+          }
+        }}
+      />
     </div>
   </div>
 
@@ -813,208 +1001,253 @@
     <div
       class="feed"
       bind:this={feedEl}
+      use:stickToBottom={{
+        contentEl: feedContentEl,
+        key: feedKey,
+        onStateChange: onFeedState,
+        onReady: onFeedReady
+      }}
       onscroll={onFeedScroll}
       role="log"
       aria-live="off"
       aria-label="Clank board messages"
       tabindex="0"
     >
-      {#if !snapshot}
-        <div class="empty-state">
-          <p class="empty-title">{swarmStore.loadingSnapshot ? 'Loading board…' : 'No clank selected'}</p>
-        </div>
-      {:else if filtered.length === 0}
-        <div class="empty-state">
-          {#if board.length === 0}
-            <p class="empty-title">The board is empty</p>
-            <p class="empty-sub">Posts from the coordinator and clankers will appear here live.</p>
-          {:else if query.trim()}
-            <p class="empty-title">No messages match “{query.trim()}”</p>
-            <button type="button" class="link-btn" onclick={() => (query = '')}>Clear filter</button>
-          {:else if postFilter !== 'all'}
-            <p class="empty-title">No {FILTERS.find((f) => f.id === postFilter)?.aria.toLowerCase()} here yet</p>
-            <button type="button" class="link-btn" onclick={() => (postFilter = 'all')}>Show all posts</button>
-          {:else}
-            <p class="empty-title">No messages in #{selectedChannel} yet</p>
-            <button type="button" class="link-btn" onclick={() => selectChannel('all')}>Show all channels</button>
+      <div class="feed-content" bind:this={feedContentEl}>
+        {#if !snapshot}
+          <div class="empty-state">
+            <p class="empty-title">{swarmStore.loadingSnapshot ? 'Loading board…' : 'No clank selected'}</p>
+          </div>
+        {:else if filtered.length === 0}
+          <div class="empty-state">
+            {#if board.length === 0}
+              <p class="empty-title">The board is empty</p>
+              <p class="empty-sub">Posts from the coordinator and clankers will appear here live.</p>
+            {:else if authorFilter}
+              <p class="empty-title">No matching posts from @{authorFilter}</p>
+              <button type="button" class="link-btn" onclick={() => (authorFilter = null)}>Clear author filter</button>
+            {:else if query.trim()}
+              <p class="empty-title">No messages match “{query.trim()}”</p>
+              <button type="button" class="link-btn" onclick={() => (query = '')}>Clear filter</button>
+            {:else if postFilter !== 'all'}
+              <p class="empty-title">No {FILTERS.find((f) => f.id === postFilter)?.aria.toLowerCase()} here yet</p>
+              <button type="button" class="link-btn" onclick={() => (postFilter = 'all')}>Show all posts</button>
+            {:else}
+              <p class="empty-title">No messages in #{selectedChannel} yet</p>
+              <button type="button" class="link-btn" onclick={() => selectChannel('all')}>Show all channels</button>
+            {/if}
+          </div>
+        {:else}
+          {#if hiddenEarlier > 0}
+            <button type="button" class="load-earlier" onclick={loadEarlier}>
+              Load earlier posts · {hiddenEarlier} more
+            </button>
           {/if}
-        </div>
-      {:else}
-        {#each filtered as msg (msg.seq)}
-          {@const open = isExpanded(msg)}
-          {@const collapsed = !open}
-          {@const lines = lineCount(msg.text)}
-          {@const canToggle = overflowing[msg.seq] ?? false}
-          {@const refs = (msg.seq_refs ?? []).filter((r) => r !== msg.seq && bySeq.has(r)).slice(0, 2)}
-          {@const replies = repliesTo.get(msg.seq) ?? []}
-          {#if firstUnreadSeq === msg.seq}
-            <div class="unread-divider" role="separator" aria-label={`${unreadCount} new since you left`}>
-              <span>New since you left · {unreadCount}</span>
-            </div>
-          {/if}
-          <article
-            id={`swarm-msg-${msg.seq}`}
-            class="msg"
-            class:flash={flashSeq === msg.seq}
-            class:is-done={msg.is_done}
-            class:is-stall={msg.is_stall}
-            class:from-coordinator={msg.author === 'coordinator'}
-            aria-label={`Message #${msg.seq} from @${msg.author}`}
-            tabindex="-1"
-          >
-            <header class="msg-hdr">
-              <button
-                type="button"
-                class="seq-badge"
-                title={`Reference #${msg.seq} in your message`}
-                aria-label={`Reference message #${msg.seq} in composer`}
-                onclick={() => insertToken(`#${msg.seq}`)}
-                disabled={isStopped}
-              >#{msg.seq}</button>
-              <button
-                type="button"
-                class="author-pill"
-                aria-label={`Show member @${msg.author}`}
-                onclick={() => selectMember(msg.author)}
-              >@{msg.author}</button>
-              {#if selectedChannel === 'all'}
-                <button
-                  type="button"
-                  class="chan-chip"
-                  aria-label={`Show channel #${msg.channel}`}
-                  onclick={() => selectChannel(msg.channel)}
-                >#{msg.channel}</button>
-              {/if}
-              {#if msg.is_done}
-                <span class="status-chip done">[done]</span>
-              {/if}
-              {#if msg.is_stall}
-                <span class="status-chip stall">[stall]</span>
-              {/if}
-              <time class="msg-time" datetime={msg.created_at} title={fullTime(msg.created_at)}>
-                {shortTime(msg.created_at, now)}
-              </time>
-            </header>
-
-            {#if refs.length > 0}
-              <div class="reply-strip">
-                {#each refs as r (r)}
-                  {@const target = bySeq.get(r)}
-                  {#if target}
-                    <button
-                      type="button"
-                      class="reply-ref"
-                      aria-label={`In reply to #${r} by @${target.author}: ${plainExcerpt(target.text)}. Jump to it`}
-                      onclick={() => jumpToSeq(r)}
-                    >
-                      <span aria-hidden="true">↳</span>
-                      <span class="mono">#{r}</span>
-                      <span class="reply-author">@{target.author}</span>
-                      <span class="reply-excerpt">“{plainExcerpt(target.text)}”</span>
-                    </button>
-                  {/if}
-                {/each}
+          {#each visible as msg (msg.seq)}
+            {@const open = isExpanded(msg)}
+            {@const collapsed = !open}
+            {@const lines = lineCount(msg.text)}
+            {@const canToggle = overflowing[msg.seq] ?? false}
+            {@const refs = (msg.seq_refs ?? []).filter((r) => r !== msg.seq && bySeq.has(r)).slice(0, 2)}
+            {@const replies = repliesTo.get(msg.seq) ?? []}
+            {@const fromCoordinator = msg.author === ME}
+            {@const fromUi = fromCoordinator && uiSeqSet.has(msg.seq)}
+            {@const quota = isQuotaPost(msg)}
+            {#if firstUnreadSeq === msg.seq}
+              <div class="unread-divider" role="separator" aria-label={`${unreadCount} new since you left`}>
+                <span aria-hidden="true">New since you left · {unreadCount}</span>
               </div>
             {/if}
-
-            <!-- Token buttons inside the rendered markdown are real <button>s; this only delegates their clicks. -->
-            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-            <div
-              id={`swarm-msg-body-${msg.seq}`}
-              class="msg-body md-content selectable"
-              class:clamped={collapsed && !msg.is_done}
-              class:first-line={collapsed && msg.is_done}
-              class:fade={collapsed && canToggle}
-              data-clamp={collapsed ? '1' : '0'}
-              style:--clamp-lines={CLAMP_LINES}
-              use:measureClamp={msg.seq}
-              onclick={onBodyClick}
+            <article
+              id={`swarm-msg-${msg.seq}`}
+              class="msg"
+              class:flash={flashSeq === msg.seq}
+              class:is-done={msg.is_done}
+              class:is-stall={msg.is_stall || quota}
+              class:from-coordinator={fromCoordinator && !fromUi}
+              class:from-ui={fromUi}
+              aria-label={`Message #${msg.seq} from ${fromUi ? 'you' : fromCoordinator ? 'the AI coordinator' : `@${msg.author}`}`}
+              tabindex="-1"
             >
-              {@html bodyHtml.get(msg.seq) ?? ''}
-            </div>
-
-            {#if canToggle || open}
-              <button
-                type="button"
-                class="more-btn"
-                aria-expanded={open}
-                aria-controls={`swarm-msg-body-${msg.seq}`}
-                onclick={() => toggleExpanded(msg.seq)}
-              >
-                {open ? 'Show less' : `Show more · ${lines} line${lines === 1 ? '' : 's'}`}
-              </button>
-            {/if}
-
-            {#if msg.screenshots?.length > 0}
-              <ul class="shots" aria-label="Screenshots">
-                {#each msg.screenshots as shot, si (si)}
-                  {@const key = shotKey(msg.seq, si)}
-                  {@const src = swarmShotSrc(shot.path)}
-                  {@const caption = shot.caption?.trim() || baseName(shot.path) || 'Screenshot'}
-                  <li class="shot-card">
+              <header class="msg-hdr">
+                <button
+                  type="button"
+                  class="seq-badge"
+                  title={`Reference #${msg.seq} in your message`}
+                  aria-label={`Reference message #${msg.seq} in composer`}
+                  onclick={() => insertToken(`#${msg.seq}`)}
+                  disabled={isFinished}
+                >#{msg.seq}</button>
+                <button
+                  type="button"
+                  class="author-pill"
+                  class:active={authorFilter === msg.author}
+                  aria-pressed={authorFilter === msg.author}
+                  title={authorFilter === msg.author ? 'Show all authors' : `Only show posts by @${msg.author}`}
+                  aria-label={authorFilter === msg.author
+                    ? `Clear author filter @${msg.author}`
+                    : `Filter posts by @${msg.author}`}
+                  onclick={() => toggleAuthorFilter(msg.author)}
+                >@{msg.author}</button>
+                {#if fromUi}
+                  <span class="who-badge ui">You (UI)</span>
+                {:else if fromCoordinator}
+                  <span class="who-badge ai">AI coordinator</span>
+                {/if}
+                {#if selectedChannel === 'all'}
+                  <button
+                    type="button"
+                    class="chan-chip"
+                    aria-label={`Show channel #${msg.channel}`}
+                    onclick={() => selectChannel(msg.channel)}
+                  >#{msg.channel}</button>
+                {/if}
+                {#if msg.is_done}
+                  <span class="status-chip done"><CircleCheck size={11} aria-hidden="true" />Done</span>
+                {/if}
+                {#if msg.is_stall}
+                  <span class="status-chip stall"><TriangleAlert size={11} aria-hidden="true" />Stall</span>
+                {/if}
+                {#if quota}
+                  <span class="status-chip stall"><Gauge size={11} aria-hidden="true" />Quota</span>
+                {/if}
+                <span class="hdr-end">
+                  {#if !isFinished}
                     <button
                       type="button"
-                      class="shot-thumb"
-                      aria-label={`Preview screenshot: ${caption}`}
-                      onclick={() => openLightbox(shot)}
+                      class="reply-btn"
+                      aria-label={`Reply to #${msg.seq} by @${msg.author}`}
+                      onclick={() => replyTo(msg)}
                     >
-                      {#if src && !failedShots[key]}
-                        <img
-                          {src}
-                          alt=""
-                          loading="lazy"
-                          onerror={() => (failedShots = { ...failedShots, [key]: true })}
-                        />
-                      {:else}
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="9" cy="10" r="2" /><path d="m21 16-5-5-9 9" />
-                        </svg>
-                      {/if}
+                      <Reply size={12} aria-hidden="true" />Reply
                     </button>
-                    <span class="shot-text">
-                      <span class="shot-caption">{caption}</span>
-                      <span class="shot-path selectable" title={shot.path}>{shot.path || 'Path unavailable'}</span>
-                    </span>
-                    {#if shot.path}
+                  {/if}
+                  <time class="msg-time" datetime={msg.created_at} title={fullTime(msg.created_at)}>
+                    {shortTime(msg.created_at, now)}
+                  </time>
+                </span>
+              </header>
+
+              {#if refs.length > 0}
+                <div class="reply-strip">
+                  {#each refs as r (r)}
+                    {@const target = bySeq.get(r)}
+                    {#if target}
                       <button
                         type="button"
-                        class="mini-btn"
-                        aria-label={`Copy screenshot path ${shot.path}`}
-                        onclick={() => copyText(shot.path, 'Screenshot path copied')}
-                      >Copy path</button>
+                        class="reply-ref"
+                        aria-label={`In reply to #${r} by @${target.author}: ${plainExcerpt(target.text)}. Jump to it`}
+                        onclick={() => jumpToSeq(r)}
+                      >
+                        <span aria-hidden="true">↳</span>
+                        <span class="mono">#{r}</span>
+                        <span class="reply-author">@{target.author}</span>
+                        <span class="reply-excerpt">“{plainExcerpt(target.text)}”</span>
+                      </button>
                     {/if}
-                  </li>
-                {/each}
-              </ul>
-            {/if}
+                  {/each}
+                </div>
+              {/if}
 
-            {#if replies.length > 0}
-              {@const latest = replies[replies.length - 1]}
-              <button
-                type="button"
-                class="replies-btn"
-                aria-label={`${replies.length} ${replies.length === 1 ? 'reply' : 'replies'}. Jump to latest, #${latest}`}
-                onclick={() => jumpToSeq(latest)}
+              <!-- Token buttons inside the rendered markdown are real <button>s; this only delegates their clicks. -->
+              <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+              <div
+                id={`swarm-msg-body-${msg.seq}`}
+                class="msg-body md-content selectable"
+                class:clamped={collapsed && !msg.is_done}
+                class:first-line={collapsed && msg.is_done}
+                class:fade={collapsed && canToggle}
+                data-clamp={collapsed ? '1' : '0'}
+                style:--clamp-lines={CLAMP_LINES}
+                use:measureClamp={msg}
+                onclick={onBodyClick}
               >
-                ↩ {replies.length} {replies.length === 1 ? 'reply' : 'replies'}
-              </button>
-            {/if}
-          </article>
-        {/each}
-      {/if}
+                {@html bodyHtml.get(msg.seq) ?? ''}
+              </div>
+
+              {#if canToggle || open}
+                <button
+                  type="button"
+                  class="more-btn"
+                  aria-expanded={open}
+                  aria-controls={`swarm-msg-body-${msg.seq}`}
+                  onclick={() => toggleExpanded(msg.seq)}
+                >
+                  {open ? 'Show less' : `Show more · ${lines} line${lines === 1 ? '' : 's'}`}
+                </button>
+              {/if}
+
+              {#if msg.screenshots?.length > 0}
+                <ul class="shots" role="list" aria-label="Screenshots">
+                  {#each msg.screenshots as shot, si (si)}
+                    {@const key = shotKey(msg.seq, si)}
+                    {@const src = swarmShotSrc(shot.path)}
+                    {@const caption = shot.caption?.trim() || baseName(shot.path) || 'Screenshot'}
+                    <li class="shot-card">
+                      <button
+                        type="button"
+                        class="shot-thumb"
+                        aria-label={`Preview screenshot: ${caption}`}
+                        onclick={() => openLightbox(shot)}
+                      >
+                        {#if src && !failedShots[key]}
+                          <img
+                            {src}
+                            alt=""
+                            loading="lazy"
+                            onerror={() => (failedShots = { ...failedShots, [key]: true })}
+                          />
+                        {:else}
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="9" cy="10" r="2" /><path d="m21 16-5-5-9 9" />
+                          </svg>
+                        {/if}
+                      </button>
+                      <span class="shot-text">
+                        <span class="shot-caption">{caption}</span>
+                        <span class="shot-path selectable" title={shot.path}>{shot.path || 'Path unavailable'}</span>
+                      </span>
+                      {#if shot.path}
+                        <button
+                          type="button"
+                          class="mini-btn"
+                          aria-label={`Copy screenshot path ${shot.path}`}
+                          onclick={() => copyText(shot.path, 'Screenshot path copied')}
+                        >Copy path</button>
+                      {/if}
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+
+              {#if replies.length > 0}
+                {@const latest = replies[replies.length - 1]}
+                <button
+                  type="button"
+                  class="replies-btn"
+                  aria-label={`${replies.length} ${replies.length === 1 ? 'reply' : 'replies'}. Jump to latest, #${latest}`}
+                  onclick={() => jumpToSeq(latest)}
+                >
+                  ↩ {replies.length} {replies.length === 1 ? 'reply' : 'replies'}
+                </button>
+              {/if}
+            </article>
+          {/each}
+        {/if}
+      </div>
     </div>
 
-    {#if unseen > 0 && !nearBottom}
+    {#if !pinned && (unseen > 0 || showJumpPill)}
       <button
         type="button"
         class="jump-latest"
-        aria-label={`Jump to latest messages, ${unseen} new`}
+        aria-label={unseen > 0 ? `Jump to latest messages, ${unseen} new` : 'Jump to latest messages'}
         onclick={() => scrollToBottom(true)}
       >
         <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 5v14M5 12l7 7 7-7" />
         </svg>
-        {unseen} new · Jump to latest
+        {unseen > 0 ? `${unseen} new · Jump to latest` : 'Jump to latest'}
       </button>
     {/if}
   </div>
@@ -1028,113 +1261,93 @@
       void send();
     }}
   >
-    {#if activeMembers.length > 0 && !isStopped}
-      <div class="mention-row" role="group" aria-label="Quick mentions" bind:clientWidth={mentionRowW}>
-        {#each shownMentions as m (m.name)}
-          {@const vs = swarmStore.visualState(m)}
-          <button
-            type="button"
-            class="mention-chip"
-            aria-label={`Mention @${m.name} (${SWARM_STATE_LABEL[vs].toLowerCase()})`}
-            onclick={() => insertToken(`@${m.name}`)}
-          >
-            <span class="st-glyph st-{vs}" aria-hidden="true">{SWARM_STATE_GLYPH[vs]}</span>@{m.name}
-          </button>
-        {/each}
-        {#if hiddenMentions > 0 || mentionsExpanded}
-          <button
-            type="button"
-            class="mention-chip more"
-            aria-expanded={mentionsExpanded}
-            aria-label={mentionsExpanded ? 'Show fewer members' : `Show ${hiddenMentions} more members`}
-            onclick={() => (mentionsExpanded = !mentionsExpanded)}
-          >
-            {mentionsExpanded ? 'Less' : `+${hiddenMentions}`}
-          </button>
-        {/if}
-      </div>
-    {/if}
-
-    {#if acOpen && acItems.length > 0}
-      <!-- Keyboard lives on the combobox textarea; options only need pointer handling. -->
-      <!-- svelte-ignore a11y_click_events_have_key_events -->
-      <ul class="ac-list" id={listboxId} role="listbox" aria-label="Suggestions">
-        {#each acItems as item, i (item.id)}
-          <li
-            id={`${listboxId}-${i}`}
-            role="option"
-            class="ac-item"
-            class:active={i === acIndex}
-            aria-selected={i === acIndex}
-            onmousedown={(e) => e.preventDefault()}
-            onclick={() => applySuggestion(item)}
-          >
-            {#if item.state}
-              <span class="st-glyph st-{item.state}" aria-hidden="true">{SWARM_STATE_GLYPH[item.state]}</span>
-            {/if}
-            <span class="ac-label">{item.label}</span>
-            <span class="ac-meta">{item.meta}</span>
-          </li>
-        {/each}
-      </ul>
-    {/if}
-
-    <div class="composer-box" class:disabled={isStopped}>
-      <span class="chan-target" title={`Posting to #${targetChannel}`}>
-        <span aria-hidden="true">→</span>
-        <label class="sr-only" for={`${uid}-chan`}>Post to channel</label>
-        <select
-          id={`${uid}-chan`}
-          class="chan-select"
-          value={targetChannel}
-          disabled={isStopped}
-          onchange={(e) => (composeChannel = (e.currentTarget as HTMLSelectElement).value)}
-        >
-          {#each writableChannels as c (c.name)}
-            <option value={c.name}>#{c.name}</option>
+    {#if isFinished}
+      <p class="finished-note" role="status">
+        <CircleCheck size={13} aria-hidden="true" />
+        <span><strong>Clank finished</strong> · posting is disabled{swarmStatus === 'stopped' ? ' (stopped)' : ''}.</span>
+      </p>
+    {:else}
+      {#if acOpen && acItems.length > 0}
+        <!-- Keyboard lives on the combobox textarea; options only need pointer handling. -->
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <ul class="ac-list" id={listboxId} role="listbox" aria-label="Suggestions">
+          {#each acItems as item, i (item.id)}
+            <li
+              id={`${listboxId}-${i}`}
+              role="option"
+              class="ac-item"
+              class:active={i === acIndex}
+              aria-selected={i === acIndex}
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => applySuggestion(item)}
+            >
+              {#if item.state}
+                <span class="st-glyph st-{item.state}" aria-hidden="true">{SWARM_STATE_GLYPH[item.state]}</span>
+              {/if}
+              <span class="ac-label">{item.label}</span>
+              <span class="ac-meta">{item.meta}</span>
+            </li>
           {/each}
-          {#if !writableChannels.some((c) => c.name === targetChannel)}
-            <option value={targetChannel}>#{targetChannel}</option>
+        </ul>
+      {/if}
+
+      <div class="composer-box">
+        <span class="chan-target" title={`Posting to #${targetChannel}`}>
+          <span aria-hidden="true">→</span>
+          <label class="sr-only" for={`${uid}-chan`}>Post to channel</label>
+          <select
+            id={`${uid}-chan`}
+            class="chan-select"
+            value={targetChannel}
+            onchange={(e) => (composeChannel = (e.currentTarget as HTMLSelectElement).value)}
+          >
+            {#each writableChannels as c (c.name)}
+              <option value={c.name}>#{c.name}</option>
+            {/each}
+            {#if !writableChannels.some((c) => c.name === targetChannel)}
+              <option value={targetChannel}>#{targetChannel}</option>
+            {/if}
+          </select>
+        </span>
+        <textarea
+          bind:this={textareaEl}
+          bind:value={draft}
+          class="composer-input"
+          rows="1"
+          role="combobox"
+          aria-label={`Post to #${targetChannel} as you (sent as @${ME})`}
+          aria-autocomplete="list"
+          aria-expanded={acOpen}
+          aria-controls={acOpen ? listboxId : undefined}
+          aria-activedescendant={acOpen && acItems.length > 0 ? `${listboxId}-${acIndex}` : undefined}
+          placeholder="Message the clank — type @ or # for suggestions"
+          oninput={() => {
+            autosize();
+            updateAutocomplete();
+          }}
+          onclick={updateAutocomplete}
+          onkeyup={(e) => {
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') updateAutocomplete();
+          }}
+          onblur={closeAutocomplete}
+          onkeydown={onComposerKeydown}
+        ></textarea>
+        <button type="submit" class="send-btn" aria-label="Send message" disabled={!canSend}>
+          {#if sending}
+            <span class="spinner" aria-hidden="true"></span>
+          {:else}
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 19V5M5 12l7-7 7 7" />
+            </svg>
           {/if}
-        </select>
-      </span>
-      <textarea
-        bind:this={textareaEl}
-        bind:value={draft}
-        class="composer-input"
-        rows="1"
-        role="combobox"
-        aria-label={`Post to #${targetChannel} as @${ME}`}
-        aria-autocomplete="list"
-        aria-expanded={acOpen}
-        aria-controls={acOpen ? listboxId : undefined}
-        aria-activedescendant={acOpen && acItems.length > 0 ? `${listboxId}-${acIndex}` : undefined}
-        placeholder={isStopped ? 'Clank is stopped' : `Message as @${ME} — type @ or # for suggestions`}
-        disabled={isStopped}
-        oninput={() => {
-          autosize();
-          updateAutocomplete();
-        }}
-        onclick={updateAutocomplete}
-        onkeyup={(e) => {
-          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End') updateAutocomplete();
-        }}
-        onblur={closeAutocomplete}
-        onkeydown={onComposerKeydown}
-      ></textarea>
-      <button type="submit" class="send-btn" aria-label="Send message" disabled={!canSend}>
-        {#if sending}
-          <span class="spinner" aria-hidden="true"></span>
-        {:else}
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 19V5M5 12l7-7 7 7" />
-          </svg>
-        {/if}
-      </button>
-    </div>
-    <p class="composer-hint" aria-hidden="true">
-      <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline · <kbd>@</kbd>/<kbd>#</kbd> autocomplete
-    </p>
+        </button>
+      </div>
+      {#if !hintSeen}
+        <p class="composer-hint" aria-hidden="true">
+          <kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline · <kbd>@</kbd>/<kbd>#</kbd> autocomplete
+        </p>
+      {/if}
+    {/if}
   </form>
 
   {#if lightbox}
@@ -1185,32 +1398,90 @@
     color: var(--text-primary);
   }
 
-  /* ---- Channel bar ---- */
-  .channel-bar {
+  /* ---- Filter bar (channels + post filters + search on one row) ---- */
+  .filter-bar {
     display: flex;
-    flex-direction: column;
-    gap: 7px;
-    padding: 10px 12px 8px;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
     border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+    min-width: 0;
+  }
+
+  .filter-scroll {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    /* Room for focus rings inside the scroll clip. */
+    padding: 2px;
+    margin: -2px;
+  }
+
+  .filter-scroll::-webkit-scrollbar {
+    display: none;
+  }
+
+  .pill-group {
+    display: flex;
+    gap: 3px;
     flex-shrink: 0;
   }
 
-  .channel-pills {
-    display: flex;
-    gap: 4px;
-    overflow-x: auto;
-    scrollbar-width: none;
+  .bar-divider {
+    width: 1px;
+    height: 16px;
+    margin: 0 3px;
+    flex-shrink: 0;
+    background: var(--border-subtle);
   }
 
-  .channel-pills::-webkit-scrollbar {
-    display: none;
+  .author-filter {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    height: 22px;
+    border-radius: 999px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .author-filter-name,
+  .author-filter-clear {
+    display: inline-flex;
+    align-items: center;
+    height: 100%;
+    border: none;
+    background: transparent;
+    color: var(--accent-text);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    border-radius: 999px;
+  }
+
+  .author-filter-name {
+    padding: 0 4px 0 8px;
+  }
+
+  .author-filter-clear {
+    padding: 0 6px 0 2px;
+  }
+
+  .author-filter-name:hover {
+    text-decoration: underline;
   }
 
   .chan-pill {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 4px 9px;
+    height: 22px;
+    padding: 0 8px;
     border-radius: 999px;
     border: 1px solid var(--border-subtle);
     background: transparent;
@@ -1256,25 +1527,12 @@
     color: var(--accent-text);
   }
 
-  .filter-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-
-  .filter-pills {
-    display: inline-flex;
-    gap: 3px;
-    flex-shrink: 0;
-  }
-
   .filter-pill {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 24px;
-    padding: 0 8px;
+    height: 22px;
+    padding: 0 7px;
     border-radius: 6px;
     border: 1px solid transparent;
     background: transparent;
@@ -1300,8 +1558,19 @@
     position: relative;
     display: flex;
     align-items: center;
-    flex: 1;
-    min-width: 140px;
+    flex: 0 1 120px;
+    min-width: 84px;
+    transition: flex-basis 150ms ease;
+  }
+
+  .search-wrap:focus-within {
+    flex-basis: 180px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .search-wrap {
+      transition: none;
+    }
   }
 
   .search-icon {
@@ -1313,8 +1582,8 @@
 
   .search-input {
     width: 100%;
-    height: 28px;
-    padding: 0 9px 0 27px;
+    height: 24px;
+    padding: 0 8px 0 25px;
     border-radius: 7px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-chat);
@@ -1328,9 +1597,9 @@
     color: var(--text-muted);
   }
 
-  .search-input:focus {
-    border-color: var(--accent-border);
-    box-shadow: 0 0 0 2px var(--accent-soft);
+  .search-input:focus-visible {
+    border-color: var(--focus-ring);
+    box-shadow: 0 0 0 1px var(--focus-ring);
   }
 
   /* ---- Feed ---- */
@@ -1346,11 +1615,34 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+    overflow-anchor: none;
     padding: 10px 12px 14px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
     outline: none;
+  }
+
+  .feed-content {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex: 1;
+  }
+
+  .load-earlier {
+    align-self: center;
+    padding: 4px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+
+  .load-earlier:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
   }
 
   .feed:focus-visible {
@@ -1416,6 +1708,32 @@
     background: color-mix(in srgb, var(--accent-soft) 45%, transparent);
   }
 
+  /* Human-sent posts: neutral surface + dashed edge so they never read as the AI coordinator. */
+  .msg.from-ui {
+    border-style: dashed;
+    border-color: var(--border-medium);
+    background: var(--bg-surface-active);
+  }
+
+  .who-badge {
+    padding: 0 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 16px;
+    white-space: nowrap;
+  }
+
+  .who-badge.ui {
+    background: var(--text-strong);
+    color: var(--bg-surface);
+  }
+
+  .who-badge.ai {
+    border: 1px solid var(--accent-border);
+    color: var(--accent-text);
+  }
+
   .msg.is-done {
     box-shadow: inset 2px 0 0 var(--success);
   }
@@ -1455,7 +1773,7 @@
     0%,
     35% {
       background: var(--accent-soft);
-      border-color: var(--accent-color);
+      border-color: var(--focus-ring);
       box-shadow: 0 0 0 2px var(--accent-border);
     }
     100% {
@@ -1466,7 +1784,7 @@
   @media (prefers-reduced-motion: reduce) {
     .msg.flash {
       animation: none;
-      border-color: var(--accent-color);
+      border-color: var(--focus-ring);
       background: var(--accent-soft);
     }
   }
@@ -1517,7 +1835,8 @@
     font-weight: 600;
   }
 
-  .author-pill:hover {
+  .author-pill:hover,
+  .author-pill.active {
     background: var(--bg-surface-hover);
     color: var(--accent-text);
   }
@@ -1535,11 +1854,13 @@
   }
 
   .status-chip {
-    padding: 0 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 0 6px 0 4px;
     border-radius: 999px;
     font-size: 10px;
     font-weight: 600;
-    font-family: var(--font-mono);
     line-height: 16px;
   }
 
@@ -1555,8 +1876,46 @@
     border: 1px solid var(--warning-border);
   }
 
-  .msg-time {
+  .hdr-end {
     margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .reply-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 18px;
+    padding: 0 6px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+
+  .msg:hover .reply-btn,
+  .msg:focus-within .reply-btn {
+    opacity: 1;
+  }
+
+  .reply-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-surface-hover);
+  }
+
+  @media (hover: none) {
+    .reply-btn {
+      opacity: 1;
+    }
+  }
+
+  .msg-time {
     font-size: 10.5px;
     color: var(--text-muted);
     white-space: nowrap;
@@ -1848,38 +2207,6 @@
     background: var(--bg-surface);
   }
 
-  .mention-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px;
-  }
-
-  .mention-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 2px 7px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 11px;
-    white-space: nowrap;
-    flex-shrink: 0;
-    cursor: pointer;
-  }
-
-  .mention-chip:hover {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent-text);
-  }
-
-  .mention-chip.more {
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
   /* Shape + shared token colour per state, so state never relies on colour alone. */
   .st-glyph {
     display: inline-block;
@@ -1893,7 +2220,6 @@
 
   .st-glyph.st-working {
     color: var(--swarm-st-working);
-    animation: st-pulse 1.6s ease-in-out infinite;
   }
 
   .st-glyph.st-waiting {
@@ -1906,18 +2232,6 @@
 
   .st-glyph.st-attention {
     color: var(--swarm-st-attention);
-  }
-
-  @keyframes st-pulse {
-    50% {
-      opacity: 0.4;
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .st-glyph.st-working {
-      animation: none;
-    }
   }
 
   .ac-list {
@@ -2057,12 +2371,26 @@
   }
 
   .composer-box:focus-within {
-    border-color: var(--accent-border);
-    box-shadow: 0 0 0 2px var(--accent-soft);
+    border-color: var(--focus-ring);
+    box-shadow: 0 0 0 1px var(--focus-ring);
   }
 
-  .composer-box.disabled {
-    opacity: 0.55;
+  .finished-note {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-active);
+    color: var(--text-secondary);
+    font-size: 12px;
+  }
+
+  .finished-note strong {
+    color: var(--text-strong);
+    font-weight: 600;
   }
 
   .composer-input {
@@ -2082,10 +2410,6 @@
 
   .composer-input::placeholder {
     color: var(--text-muted);
-  }
-
-  .composer-input:disabled {
-    cursor: not-allowed;
   }
 
   .send-btn {

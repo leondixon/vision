@@ -1,5 +1,8 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { RefreshCw } from 'lucide-svelte';
+  import { registerEscapeLayer } from '../escapeStack';
+  import { computeFloatingPosition } from '../floating';
   import { formatModelLabel, getModelBrand } from '../models';
   import { listenOutsideClick } from '../outsideClick';
   import { store } from '../stores/app.svelte';
@@ -36,13 +39,24 @@
     if (!triggerEl || typeof window === 'undefined') return;
     const rect = triggerEl.getBoundingClientRect();
     const vw = window.innerWidth;
-    const vh = window.innerHeight;
     const width = Math.min(POPOVER_WIDTH, Math.max(220, vw - EDGE_PAD * 2));
+    const naturalHeight = popoverEl?.scrollHeight ?? 240;
 
+    const pos = computeFloatingPosition(
+      rect,
+      { width, height: naturalHeight },
+      {
+        placement: placement === 'down' ? 'bottom' : 'top',
+        align: 'end',
+        offset: 8,
+        padding: EDGE_PAD
+      }
+    );
+
+    // Keep the popover inside the chat column so it never spills over the sidebar or drawer.
+    let left = pos.left;
     const container = triggerEl.closest('.chat-column, .workspace-main') as HTMLElement | null;
     const containerRect = container?.getBoundingClientRect();
-
-    let left = rect.right - width;
     if (containerRect && containerRect.width > 0) {
       if (containerRect.width >= width + EDGE_PAD * 2) {
         left = Math.max(
@@ -52,20 +66,18 @@
       } else {
         left = containerRect.left + (containerRect.width - width) / 2;
       }
+      left = Math.max(EDGE_PAD, Math.min(vw - width - EDGE_PAD, left));
     }
-    left = Math.max(EDGE_PAD, Math.min(vw - width - EDGE_PAD, left));
 
-    const parts = [`left: ${Math.round(left)}px`, `width: ${Math.round(width)}px`];
-    if (placement === 'down') {
-      const top = Math.round(rect.bottom + 8);
-      const maxHeight = Math.max(160, Math.floor(vh - top - EDGE_PAD));
-      parts.push(`top: ${top}px`, `max-height: ${maxHeight}px`);
-    } else {
-      const bottom = Math.round(vh - rect.top + 10);
-      const maxHeight = Math.max(160, Math.floor(rect.top - 10 - EDGE_PAD));
-      parts.push(`bottom: ${bottom}px`, `max-height: ${maxHeight}px`);
-    }
-    popoverStyle = parts.join('; ');
+    popoverStyle = [
+      `left: ${Math.round(left)}px`,
+      // Anchor upward popovers by `bottom` so content that grows while open expands away from the trigger.
+      pos.placement === 'top'
+        ? `bottom: ${Math.round(window.innerHeight - rect.top + 8)}px`
+        : `top: ${pos.top}px`,
+      `width: ${Math.round(width)}px`,
+      `max-height: ${Math.max(160, pos.maxHeight)}px`
+    ].join('; ');
   }
 
   const OUTER_R = 8;
@@ -128,7 +140,7 @@
       }
       return 'var(--brand-gemini)';
     }
-    if (pct >= 75) return '#f59e0b';
+    if (pct >= 75) return 'var(--warning)';
     if (variant === 'secondary') {
       return 'color-mix(in srgb, var(--accent-color) 70%, var(--text-strong))';
     }
@@ -170,6 +182,11 @@
 
   $effect(() => {
     if (!open) return;
+    return untrack(() => registerEscapeLayer('usage-popover', () => closePopover(true)));
+  });
+
+  $effect(() => {
+    if (!open) return;
     return listenOutsideClick(
       () => [popoverEl, triggerEl],
       () => closePopover(false)
@@ -196,14 +213,6 @@
       if (!open || !anchorEl) return;
       if (!anchorEl.contains(document.activeElement)) closePopover();
     });
-  }
-
-  function handlePopoverKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      closePopover(true);
-    }
   }
 
   $effect(() => {
@@ -235,6 +244,13 @@
     };
   });
 </script>
+
+{#snippet usageErrorRow(message: string)}
+  <div class="usage-error" role="alert">
+    <span class="usage-error-text">Couldn't refresh usage: {message}</span>
+    <button type="button" class="usage-retry-btn" onclick={refreshUsage}>Retry</button>
+  </div>
+{/snippet}
 
 <div class="usage-anchor" bind:this={anchorEl} onfocusout={handleAnchorFocusout}>
   <button
@@ -335,7 +351,7 @@
   </button>
 
   {#if open}
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
     <div
       bind:this={popoverEl}
       class="usage-popover"
@@ -344,7 +360,6 @@
       aria-label="Model usage breakdown"
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}
-      onkeydown={handlePopoverKeydown}
     >
       {#if resolved.supported && resolved.available && allGroups.length > 0}
         {#each allGroups as group, groupIdx (group.name)}
@@ -443,7 +458,9 @@
           </div>
         {/each}
 
-        {#if updatedLabel}
+        {#if store.usageError && !store.antigravityUsageLoading}
+          {@render usageErrorRow(store.usageError)}
+        {:else if updatedLabel}
           <div class="usage-footer">
             <span>{updatedLabel}</span>
           </div>
@@ -467,8 +484,8 @@
         <div class="usage-empty" aria-live="polite">
           {#if store.antigravityUsageLoading}
             <span>Loading usage data…</span>
-          {:else if resolved.error}
-            <span>{resolved.error}</span>
+          {:else if store.usageError || resolved.error}
+            {@render usageErrorRow(store.usageError || resolved.error || '')}
           {:else}
             <span>Usage data is currently unavailable.</span>
           {/if}
@@ -522,7 +539,7 @@
   }
 
   .usage-trigger:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -533,8 +550,8 @@
     border-radius: 12px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-medium);
-    box-shadow: 0 16px 38px rgba(0, 0, 0, 0.48);
-    z-index: 260;
+    box-shadow: var(--shadow-pop);
+    z-index: var(--z-popover);
     outline: none;
     overflow-y: auto;
     display: flex;
@@ -741,6 +758,42 @@
     font-size: 10.5px;
     color: var(--text-muted);
     line-height: 1.2;
+  }
+
+  .usage-error {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--danger-border);
+    background: var(--danger-soft);
+    font-size: 11.5px;
+    color: var(--text-primary);
+    line-height: 1.35;
+  }
+
+  .usage-error-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .usage-retry-btn {
+    flex: none;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-medium);
+    background: var(--bg-surface);
+    color: var(--accent-text);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .usage-retry-btn:hover {
+    background: var(--bg-surface-hover);
   }
 
   .usage-empty {

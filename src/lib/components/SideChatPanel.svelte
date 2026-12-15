@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { tick, untrack } from 'svelte';
+  import { fly } from 'svelte/transition';
   import {
     ArrowDown,
     ArrowUp,
@@ -17,17 +19,27 @@
     stripAcpActivityMarkers
   } from '../markdown';
   import { extractDefaultOutcome, formatQuotePreview } from '../sideChat';
+  import {
+    createStickToBottomController,
+    prefersReducedMotion,
+    type StickToBottomController,
+    type StickToBottomParams
+  } from '../stickToBottom';
   import { store } from '../stores/app.svelte';
   import type { Chat } from '../types';
 
   let draft = $state('');
   let inputEl = $state<HTMLTextAreaElement | null>(null);
   let messagesEl = $state<HTMLDivElement | null>(null);
+  let messagesInnerEl = $state<HTMLDivElement | null>(null);
+  let stick: StickToBottomController | null = null;
+  let showJumpPill = $state(false);
+  const reduceMotion = prefersReducedMotion();
+  const streamingHintId = `sc-streaming-hint-${Math.random().toString(36).slice(2, 9)}`;
   let outcomeEditorOpen = $state(false);
   let outcomeDraft = $state('');
   let outcomeEl = $state<HTMLTextAreaElement | null>(null);
   let sending = $state(false);
-  let isNearBottom = $state(true);
   let liveAnnouncement = $state('');
   let confirmDeleteId = $state<string | null>(null);
   let confirmDeleteTimer: ReturnType<typeof setTimeout> | null = null;
@@ -42,9 +54,8 @@
   const questionTarget = $derived(store.activeSideChatQuestionTarget);
   const stream = $derived(store.activeSideChatStream);
   const isStreaming = $derived(store.isActiveSideChatStreaming);
-  const streamHtml = $derived(
-    stream?.content ? renderMarkdown(stripAcpActivityMarkers(stream.content)) : ''
-  );
+  // Uncached: every token is a new string, and renderMarkdown already strips ACP markers.
+  const streamHtml = $derived(stream?.content ? renderMarkdown(stream.content, { cache: false }) : '');
   const defaultOutcome = $derived(extractDefaultOutcome(store.sideChatMessages));
   const canAddOutcome = $derived(
     isInConversation && (store.sideChatMessages.length > 0 || quotedText.length > 0)
@@ -61,22 +72,40 @@
     }
   });
 
-  // Reset outcome editor and scroll position when switching side chats
+  // Intent-aware follow: unpins on upward scroll/wheel/keys, re-pins within 8px of the bottom.
+  // `update()` replaces every param, so always pass the full set (including the state callback).
+  function stickParams(): StickToBottomParams {
+    return {
+      contentEl: messagesInnerEl,
+      onStateChange: (state) => {
+        showJumpPill = state.showJumpPill;
+      }
+    };
+  }
+
   $effect(() => {
-    void store.activeSideChatId;
-    outcomeEditorOpen = false;
-    isNearBottom = true;
+    const el = messagesEl;
+    if (!el) return;
+    const controller = untrack(() => createStickToBottomController(el, stickParams()));
+    stick = controller;
+    return () => {
+      controller.destroy();
+      if (stick === controller) stick = null;
+    };
   });
 
-  // Follow new content only while the reader is near the bottom, so earlier replies stay readable.
   $effect(() => {
-    void store.sideChatMessages.length;
-    void stream?.content;
-    if (messagesEl && isNearBottom) {
-      requestAnimationFrame(() => {
-        if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
-      });
-    }
+    void messagesInnerEl;
+    untrack(() => stick?.update(stickParams()));
+  });
+
+  // Reset outcome editor and pin to the latest reply when switching side chats
+  $effect(() => {
+    void store.activeSideChatId;
+    untrack(() => {
+      outcomeEditorOpen = false;
+      void tick().then(() => stick?.pin());
+    });
   });
 
   $effect(() => {
@@ -90,16 +119,8 @@
     if (confirmDeleteTimer) clearTimeout(confirmDeleteTimer);
   });
 
-  function handleMessagesScroll() {
-    if (!messagesEl) return;
-    const dist = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
-    isNearBottom = dist < 120;
-  }
-
   function scrollMessagesToBottom() {
-    if (!messagesEl) return;
-    messagesEl.scrollTo({ top: messagesEl.scrollHeight, behavior: 'smooth' });
-    isNearBottom = true;
+    stick?.scrollToBottom({ smooth: true });
   }
 
   function cancelDeleteConfirm() {
@@ -197,6 +218,8 @@
       if (ok) {
         draft = '';
         if (inputEl) inputEl.style.height = 'auto';
+        await tick();
+        stick?.pin();
       }
     } finally {
       sending = false;
@@ -295,9 +318,8 @@
     <div class="sc-list-shell">
       <div class="sc-list-hdr">
         <h2 class="sc-list-title" tabindex="-1" data-sc-focus-fallback>Side chats</h2>
-        <span class="sc-list-count" aria-label={`${sideChats.length} side chats`}>
-          {sideChats.length}
-        </span>
+        <span class="sc-list-count" aria-hidden="true">{sideChats.length}</span>
+        <span class="sr-only">{sideChats.length} side chats</span>
       </div>
 
       {#if sideChats.length === 0}
@@ -465,6 +487,7 @@
     {#if quotedText}
       <div
         class="sc-quote-card"
+        role="group"
         aria-label={questionTarget ? 'Refining option answer' : 'Highlighted passage'}
       >
         <div class="sc-quote-label">
@@ -476,7 +499,8 @@
     {/if}
 
     <div class="sc-messages-wrap">
-    <div class="sc-messages" bind:this={messagesEl} onscroll={handleMessagesScroll}>
+    <div class="sc-messages" bind:this={messagesEl}>
+      <div class="sc-messages-inner" bind:this={messagesInnerEl}>
       {#if store.sideChatLoading && store.sideChatMessages.length === 0}
         <div class="sc-loading" role="status">
           <Loader2 size={15} class="sc-spin" aria-hidden="true" />
@@ -553,10 +577,12 @@
           </article>
         {/if}
       {/if}
+      </div>
     </div>
-      {#if !isNearBottom}
+      {#if showJumpPill}
         <button
           type="button"
+          transition:fly={{ y: 6, duration: reduceMotion ? 0 : 140 }}
           class="sc-jump-btn"
           onclick={scrollMessagesToBottom}
           aria-label="Scroll to latest side chat message"
@@ -639,6 +665,7 @@
         rows={1}
         placeholder={questionTarget ? 'Discuss or refine this answer…' : 'Discuss this highlight…'}
         aria-label="Message in side chat"
+        aria-describedby={isStreaming ? streamingHintId : undefined}
         readonly={sending}
         aria-busy={sending ? 'true' : undefined}
         oninput={() => autoResize(inputEl, 140)}
@@ -667,6 +694,12 @@
         </button>
       {/if}
     </div>
+    {#if isStreaming}
+      <!-- Side chats have no queue: say why Enter won't send instead of silently ignoring it. -->
+      <p id={streamingHintId} class="sc-streaming-hint">
+        You can send once this reply finishes, or stop it.
+      </p>
+    {/if}
   {/if}
 </div>
 
@@ -822,14 +855,14 @@
     border-radius: 7px;
     border: 1px solid var(--accent-border);
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
     font-size: 11.5px;
     font-weight: 600;
     display: inline-flex;
     align-items: center;
     gap: 5px;
     cursor: pointer;
-    transition: filter 110ms ease;
+    transition: filter var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .sc-outcome-btn:hover:not(:disabled) {
@@ -879,7 +912,7 @@
     gap: 5px;
     font-size: 10.5px;
     font-weight: 600;
-    color: var(--accent-color);
+    color: var(--accent-text);
     text-transform: uppercase;
     letter-spacing: 0.04em;
     margin-bottom: 4px;
@@ -1011,7 +1044,20 @@
     padding: 12px;
     display: flex;
     flex-direction: column;
+  }
+
+  .sc-messages-inner {
+    flex: 1 0 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
     gap: 10px;
+  }
+
+  .sc-streaming-hint {
+    margin: -6px 14px 10px;
+    font-size: 11px;
+    color: var(--text-muted);
   }
 
   .sc-loading {
@@ -1080,13 +1126,13 @@
     align-items: center;
     gap: 4px;
     cursor: pointer;
-    transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+    transition: background-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .sc-use-outcome-btn:hover {
     background: var(--accent-soft);
     border-color: var(--accent-border);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .sc-use-outcome-btn.subtle {
@@ -1131,7 +1177,7 @@
     justify-content: space-between;
     font-size: 11.5px;
     font-weight: 600;
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .sc-outcome-textarea {
@@ -1250,7 +1296,7 @@
   .sc-btn-primary:focus-visible,
   .sc-btn-secondary:focus-visible,
   .sc-list-btn:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 </style>

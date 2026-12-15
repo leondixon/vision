@@ -1,13 +1,18 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import {
+    ArrowLeft,
     CircleAlert,
     CircleCheck,
     FileText,
     GitBranch,
     Info,
+    Maximize2,
     MessagesSquare,
+    Minimize2,
     Network,
+    RefreshCw,
+    WifiOff,
     X
   } from 'lucide-svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
@@ -15,6 +20,9 @@
   import TeamPanel from './lib/components/TeamPanel.svelte';
   import ResizeHandle from './lib/components/ResizeHandle.svelte';
   import RobotAvatar from './lib/components/RobotAvatar.svelte';
+  import SwarmPanel from './lib/components/swarm/SwarmPanel.svelte';
+  import { hasEscapeLayers } from './lib/escapeStack';
+  import type { MenuCommand } from './lib/types';
   import {
     DRAWER_MIN_WIDTH,
     MIN_MAIN_WIDTH,
@@ -23,13 +31,38 @@
     SIDEBAR_MIN_WIDTH
   } from './lib/panelResize';
   import { store, type Toast } from './lib/stores/app.svelte';
-  import { swarmStore } from './lib/stores/swarm.svelte';
+  import { swarmStore, type SwarmAlert } from './lib/stores/swarm.svelte';
   import { teamStore } from './lib/stores/team.svelte';
 
   const SIDEBAR_COLLAPSED_KEY = 'clankers.sidebarCollapsed';
+  /** Below this shell width the right drawer floats over the chat instead of squeezing it. */
+  const DRAWER_OVERLAY_BELOW = 1000;
+  /** Below this shell width the sidebar auto-collapses to its rail. */
+  const SIDEBAR_AUTO_COLLAPSE_BELOW = 860;
+  /** Grace period before showing the reconnect strip, so brief WS blips don't flash it. */
+  const WS_STRIP_DELAY_MS = 1500;
+
+  /** Menu commands plus extra palette-only commands dispatched as `clankers:command`. */
+  type ShellCommand = MenuCommand | 'toggle-theme' | 'view-team' | 'view-clanks';
+
+  const platform =
+    typeof window !== 'undefined'
+      ? (window.clankers?.platform ??
+        (/mac/i.test(navigator.platform) ? 'darwin' : 'other'))
+      : 'other';
+  const isMac = platform === 'darwin';
+  const isWin = platform === 'win32';
+  const isElectron = typeof window !== 'undefined' && Boolean(window.clankers?.isElectron);
+
+  function shortcut(key: string): string {
+    return isMac ? `⌘${key}` : `Ctrl+${key}`;
+  }
 
   let shellEl = $state<HTMLElement | null>(null);
   let sidebarCollapsed = $state(readSidebarCollapsed());
+  let sidebarAutoCollapsed = false;
+  let shellWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1280);
+  const drawerOverlay = $derived(shellWidth < DRAWER_OVERLAY_BELOW);
 
   function readSidebarCollapsed(): boolean {
     try {
@@ -40,6 +73,7 @@
   }
 
   function toggleSidebar() {
+    sidebarAutoCollapsed = false;
     sidebarCollapsed = !sidebarCollapsed;
     try {
       localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed ? '1' : '0');
@@ -49,7 +83,16 @@
   }
 
   const teamView = $derived(store.workspaceView === 'team');
-  const breadcrumbChat = $derived(teamView ? null : store.activeChat);
+
+  /** Clank expanded into the full workspace (chat workspace only; Team view wins). */
+  let clankWorkspaceId = $state<string | null>(null);
+  let clankAnchorChatId: string | null = null;
+  const clankView = $derived(clankWorkspaceId !== null && !teamView);
+  const clankWorkspaceMeta = $derived(
+    clankWorkspaceId ? (swarmStore.allSwarms.find((s) => s.id === clankWorkspaceId) ?? null) : null
+  );
+
+  const breadcrumbChat = $derived(teamView || clankView ? null : store.activeChat);
   let brandIconFailed = $state(false);
   const teamCrumbPersona = $derived(
     teamStore.selectedPersona === 'all' ? undefined : teamStore.getPersona(teamStore.selectedPersona)
@@ -79,19 +122,31 @@
     if (!hoveredToasts.has(id)) store.resumeToast(id);
   }
 
-  const isMacElectron =
-    typeof window !== 'undefined' &&
-    Boolean(window.clankers?.isElectron && window.clankers?.platform === 'darwin');
+  const isMacElectron = isElectron && isMac;
+  const isWinElectron = isElectron && isWin;
   const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
   const sideChatCount = $derived(store.activeChatSideChats.length);
   /** Swarm to surface in the titlebar: strictly the clank linked to the active chat. */
   const pillSwarm = $derived(swarmStore.linkedSwarmForChat(store.activeChatId));
   const pillSwarmLive = $derived(pillSwarm?.status === 'live');
-  const pillSwarmActive = $derived(pillSwarm?.active_members ?? 0);
+  /** Prefer live snapshot states so stopped/killed members don't inflate the active count. */
+  const pillSwarmActive = $derived.by(() => {
+    if (!pillSwarm) return 0;
+    const snap = swarmStore.snapshot;
+    if (snap && snap.meta.id === pillSwarm.id) {
+      return snap.members.filter(
+        (m) => m.name !== 'coordinator' && (m.state === 'working' || m.state === 'waiting')
+      ).length;
+    }
+    return pillSwarm.active_members;
+  });
+  const pillAttention = $derived(swarmStore.attentionCountForChat(store.activeChatId));
+  const otherClankAttention = $derived(Math.max(0, swarmStore.totalAttentionCount - pillAttention));
+  const drawerOpenInChat = $derived(!teamView && !clankView && store.contextDrawerOpen);
   const docFileCount = $derived(store.chatMarkdownFiles.length);
   const docOpenCommentCount = $derived(store.totalOpenDocCommentCount);
   const docsTabOpen = $derived(
-    !teamView && store.contextDrawerOpen && store.contextDrawerTab === 'docs'
+    !teamView && !clankView && store.contextDrawerOpen && store.contextDrawerTab === 'docs'
   );
   const showDocsPill = $derived(
     Boolean(store.activeChatId) && (docFileCount > 0 || docOpenCommentCount > 0 || docsTabOpen)
@@ -106,12 +161,14 @@
   });
 
   function openDocsPanel() {
+    clankWorkspaceId = null;
     store.showChatWorkspace();
     store.openContextDrawer('docs');
   }
 
-  /** Drawer controls belong to the chat workspace; using them from Team switches back first. */
+  /** Drawer controls belong to the chat workspace; using them from Team / Clank switches back first. */
   function openDrawerTab(tab: 'sidechat' | 'diff' | 'swarm') {
+    clankWorkspaceId = null;
     store.showChatWorkspace();
     store.contextDrawerTab = tab;
     store.contextDrawerOpen = true;
@@ -124,8 +181,149 @@
     openDrawerTab('swarm');
   }
 
+  async function openClankWorkspace(swarmId: string) {
+    if (store.workspaceView !== 'chat') store.showChatWorkspace();
+    clankAnchorChatId = store.activeChatId;
+    clankWorkspaceId = swarmId;
+    await swarmStore.selectAnySwarm(swarmId);
+  }
+
+  function closeClankWorkspace() {
+    clankWorkspaceId = null;
+  }
+
+  async function collapseClankToDrawer() {
+    const meta = clankWorkspaceMeta;
+    clankWorkspaceId = null;
+    if (meta?.chat_id && meta.chat_id !== store.activeChatId) {
+      await store.selectChat(meta.chat_id);
+      await swarmStore.selectSwarm(meta.id);
+    }
+    openDrawerTab('swarm');
+  }
+
+  /** Like Team view: from the expanded clank the drawer isn't visible, so this always opens it. */
+  function toggleRightPanel() {
+    if (clankView) {
+      clankWorkspaceId = null;
+      store.openContextDrawer();
+      return;
+    }
+    store.toggleContextDrawer();
+  }
+
+  function toggleClankExpanded() {
+    if (clankView) {
+      void collapseClankToDrawer();
+      return;
+    }
+    const id = swarmStore.selectedSwarmId ?? pillSwarm?.id;
+    if (id) void openClankWorkspace(id);
+  }
+
+  // Picking another chat (or leaving the chat workspace) exits the expanded clank.
+  $effect(() => {
+    const chatId = store.activeChatId;
+    const view = store.workspaceView;
+    untrack(() => {
+      if (clankWorkspaceId && (chatId !== clankAnchorChatId || view !== 'chat')) {
+        clankWorkspaceId = null;
+      }
+    });
+  });
+
+  async function viewSwarmAttention(swarmId: string) {
+    const meta = swarmStore.allSwarms.find((s) => s.id === swarmId);
+    if (meta?.chat_id && meta.chat_id === store.activeChatId && !clankView) {
+      await swarmStore.selectSwarm(swarmId);
+      openDrawerTab('swarm');
+    } else {
+      await openClankWorkspace(swarmId);
+    }
+    swarmStore.openMembers('attention');
+  }
+
+  function viewFirstAttention() {
+    const target = swarmStore.allSwarms.find((s) => swarmStore.attentionCountForSwarm(s.id) > 0);
+    if (target) void viewSwarmAttention(target.id);
+  }
+
+  function describeAlert(alert: SwarmAlert): string {
+    const meta = swarmStore.allSwarms.find((s) => s.id === alert.swarm_id);
+    const clank = meta?.title || 'Clank';
+    if (alert.kind === 'stall') return `${clank}: @${alert.target} stalled — ${alert.reason}`;
+    return `${clank}: @${alert.member} hit quota (${alert.pool})`;
+  }
+
   onMount(() => {
     void store.init();
+    const offAlert = swarmStore.onAlert((alert) => {
+      store.showToast(describeAlert(alert), {
+        variant: 'error',
+        actionLabel: 'View',
+        onAction: () => void viewSwarmAttention(alert.swarm_id)
+      });
+    });
+    const offMenu = window.clankers?.onMenuCommand?.((command) => runCommand(command, 'menu'));
+    const onShellCommand = (e: Event) => {
+      const command = (e as CustomEvent<{ command?: ShellCommand }>).detail?.command;
+      if (command) runCommand(command, 'palette');
+    };
+    window.addEventListener('clankers:command', onShellCommand);
+    return () => {
+      offAlert();
+      offMenu?.();
+      window.removeEventListener('clankers:command', onShellCommand);
+    };
+  });
+
+  // --- Narrow windows ---------------------------------------------------------
+
+  $effect(() => {
+    const el = shellEl;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width;
+      if (width) shellWidth = width;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
+  $effect(() => {
+    const narrow = shellWidth < SIDEBAR_AUTO_COLLAPSE_BELOW;
+    untrack(() => {
+      if (narrow && !sidebarCollapsed) {
+        sidebarCollapsed = true;
+        sidebarAutoCollapsed = true;
+      } else if (!narrow && sidebarAutoCollapsed) {
+        sidebarAutoCollapsed = false;
+        sidebarCollapsed = false;
+      }
+    });
+  });
+
+  // Re-clamp the in-memory sidebar width (not the persisted one) so chat keeps MIN_MAIN_WIDTH.
+  $effect(() => {
+    const width = shellWidth;
+    untrack(() => {
+      if (sidebarCollapsed) return;
+      const drawerReserve = store.contextDrawerOpen && !drawerOverlay ? DRAWER_MIN_WIDTH : 0;
+      const maxSidebar = Math.max(SIDEBAR_MIN_WIDTH, width - MIN_MAIN_WIDTH - drawerReserve);
+      if (store.sidebarWidth > maxSidebar) store.setSidebarWidth(maxSidebar, false);
+    });
+  });
+
+  // --- Backend connection strip -------------------------------------------------
+
+  let wsStripVisible = $state(false);
+  $effect(() => {
+    if (!store.ready || store.wsConnected || store.initError) {
+      wsStripVisible = false;
+      return;
+    }
+    const timer = setTimeout(() => (wsStripVisible = true), WS_STRIP_DELAY_MS);
+    return () => clearTimeout(timer);
   });
 
   $effect(() => {
@@ -146,12 +344,10 @@
     teamStore.markSeen();
   });
 
-  function openTeamWorkspace() {
-    if (teamView && teamStore.selectedPersona === 'all') {
-      store.showChatWorkspace();
-      return;
-    }
-    store.openTeam('all');
+  /** Same behaviour as the sidebar rail's Team toggle. */
+  function toggleTeamWorkspace() {
+    if (teamView) store.showChatWorkspace();
+    else store.openTeam('all');
   }
 
   $effect(() => {
@@ -179,36 +375,97 @@
     return () => mq.removeEventListener('change', onChange);
   });
 
-  function handleGlobalKeydown(e: KeyboardEvent) {
-    if (e.metaKey || e.ctrlKey) {
-      const k = e.key.toLowerCase();
-      if (k === 'b' && !e.shiftKey && !e.altKey) {
-        e.preventDefault();
-        toggleSidebar();
-      } else if (k === 'k') {
-        e.preventDefault();
-        store.searchOpen = !store.searchOpen;
-      } else if (k === 'n') {
-        e.preventDefault();
+  function anyModalOpen(): boolean {
+    return (
+      store.settingsOpen ||
+      store.searchOpen ||
+      store.projectModalOpen ||
+      store.handoffModalOpen ||
+      store.lightboxAttachment !== null ||
+      document.querySelector('[aria-modal="true"]') !== null
+    );
+  }
+
+  function toggleTheme() {
+    const current = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+    void store.patchSettings({ theme: current === 'light' ? 'Dark' : 'Light' });
+  }
+
+  function viewClanks() {
+    const target =
+      pillSwarm ??
+      swarmStore.allSwarms.find((s) => s.status === 'live') ??
+      swarmStore.allSwarms[0];
+    if (target) void openClankWorkspace(target.id);
+    else store.showToast('No clanks yet — launch one from a chat');
+  }
+
+  function runCommand(command: ShellCommand, source: 'menu' | 'keyboard' | 'palette') {
+    if (command === 'stop-generation') {
+      if (store.isActiveChatStreaming) void store.stopGeneration();
+      return;
+    }
+    // Search toggles itself closed; everything else waits until modals are dismissed so
+    // shortcuts never stack a second modal or act behind one. Palette commands close search first.
+    if (command === 'search') {
+      if (store.searchOpen) store.searchOpen = false;
+      else if (!anyModalOpen()) store.searchOpen = true;
+      return;
+    }
+    if (source !== 'palette' && anyModalOpen()) return;
+
+    switch (command) {
+      case 'new-chat':
+        clankWorkspaceId = null;
         store.newChat();
-      } else if (k === ',') {
-        e.preventDefault();
+        break;
+      case 'settings':
         // Open-only: closing goes through Modal so its unsaved-changes guard applies.
         store.settingsOpen = true;
-      } else if (e.key === '\\' || k === '.') {
-        e.preventDefault();
-        store.toggleContextDrawer();
-      }
-    } else if (e.key === 'Escape') {
-      if (e.defaultPrevented) return;
-      if (store.lightboxAttachment) store.lightboxAttachment = null;
-      else if (store.handoffModalOpen) store.handoffModalOpen = false;
-      else if (store.projectModalOpen) {
-        store.projectModalOpen = false;
-        store.editingProject = null;
-      } else if (store.searchOpen) store.searchOpen = false;
-      else if (store.settingsOpen) store.settingsOpen = false;
-      else if (store.contextDrawerOpen && !teamView) store.contextDrawerOpen = false;
+        break;
+      case 'toggle-sidebar':
+        toggleSidebar();
+        break;
+      case 'toggle-panel':
+        toggleRightPanel();
+        break;
+      case 'toggle-theme':
+        toggleTheme();
+        break;
+      case 'view-team':
+        clankWorkspaceId = null;
+        store.openTeam('all');
+        break;
+      case 'view-clanks':
+        viewClanks();
+        break;
+    }
+  }
+
+  const KEY_COMMANDS: Record<string, MenuCommand> = {
+    n: 'new-chat',
+    k: 'search',
+    b: 'toggle-sidebar',
+    ',': 'settings',
+    '\\': 'toggle-panel',
+    '.': 'stop-generation'
+  };
+
+  function handleGlobalKeydown(e: KeyboardEvent) {
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+      const command = KEY_COMMANDS[e.key.toLowerCase()];
+      if (!command) return;
+      // Electron's menu accelerators already deliver these via onMenuCommand.
+      if (isElectron) return;
+      e.preventDefault();
+      runCommand(command, 'keyboard');
+      return;
+    }
+    // Modals, popovers and the lightbox own Escape via escapeStack. The drawer stays on this
+    // bubble-phase listener on purpose: as a stack layer it would swallow Escape before the
+    // composer could use it (stop generation, close its menus).
+    if (e.key === 'Escape' && !e.defaultPrevented && !hasEscapeLayers()) {
+      if (store.contextDrawerOpen && !teamView && !clankView) store.contextDrawerOpen = false;
     }
   }
 </script>
@@ -219,6 +476,7 @@
   <header
     class="app-titlebar"
     class:mac-inset={isMacElectron}
+    class:is-win={isWinElectron}
     aria-label="Application title bar"
   >
     <span class="app-titlebar-brand-wrap">
@@ -237,7 +495,15 @@
       <span class="app-titlebar-brand">Roger</span>
     </span>
 
-    {#if teamView}
+    {#if clankView}
+      <nav class="titlebar-breadcrumb" aria-label="Current view">
+        <span class="crumb-project">Clank</span>
+        <span class="crumb-sep" aria-hidden="true">›</span>
+        <span class="crumb-chat" aria-current="page" title={clankWorkspaceMeta?.repo_root}>
+          {clankWorkspaceMeta?.title || 'Clank'}
+        </span>
+      </nav>
+    {:else if teamView}
       <nav class="titlebar-breadcrumb" aria-label="Current view">
         {#if teamCrumbPersona}
           <span class="crumb-project">Team</span>
@@ -279,7 +545,8 @@
         <button
           type="button"
           class="titlebar-diff-pill"
-          class:active={!teamView && store.contextDrawerOpen && store.contextDrawerTab === 'sidechat'}
+          class:active={drawerOpenInChat && store.contextDrawerTab === 'sidechat'}
+          aria-pressed={drawerOpenInChat && store.contextDrawerTab === 'sidechat'}
           aria-label={`Open Side Chats (${sideChatCount})`}
           title={`View ${sideChatCount} side ${sideChatCount === 1 ? 'chat' : 'chats'}`}
           onclick={() => openDrawerTab('sidechat')}
@@ -297,8 +564,8 @@
         aria-label={teamStore.pendingCount > 0
           ? `Team workspace (${teamStore.pendingCount} pending ${teamStore.pendingCount === 1 ? 'suggestion' : 'suggestions'})`
           : 'Team workspace'}
-        title={teamView && teamStore.selectedPersona === 'all' ? 'Back to chat' : 'Open Team'}
-        onclick={openTeamWorkspace}
+        title={teamView ? 'Back to chat' : 'Open Team'}
+        onclick={toggleTeamWorkspace}
       >
         {#if teamStore.pendingCount > 0}
           <span class="team-pill-dot" aria-hidden="true"></span>
@@ -327,7 +594,8 @@
         <button
           type="button"
           class="titlebar-diff-pill"
-          class:active={!teamView && store.contextDrawerOpen && store.contextDrawerTab === 'diff'}
+          class:active={drawerOpenInChat && store.contextDrawerTab === 'diff'}
+          aria-pressed={drawerOpenInChat && store.contextDrawerTab === 'diff'}
           aria-label={`Open Git Diff (${diffFileCount} changed ${diffFileCount === 1 ? 'file' : 'files'})`}
           title={`View ${diffFileCount} changed ${diffFileCount === 1 ? 'file' : 'files'}`}
           onclick={() => openDrawerTab('diff')}
@@ -338,33 +606,67 @@
       {/if}
 
       {#if pillSwarm}
+        <span class="titlebar-swarm-group">
+          <button
+            type="button"
+            class="titlebar-swarm-pill"
+            class:live={pillSwarmLive}
+            class:active={drawerOpenInChat && store.contextDrawerTab === 'swarm'}
+            aria-pressed={drawerOpenInChat && store.contextDrawerTab === 'swarm'}
+            aria-label={`Open Clank: ${pillSwarm.title || pillSwarm.id} (${pillSwarmLive ? 'live' : String(pillSwarm.status)}${pillSwarmActive > 0 ? `, ${pillSwarmActive} active` : ''}${pillAttention > 0 ? `, ${pillAttention} need attention` : ''})`}
+            title={pillSwarm.title || 'Clank'}
+            onclick={openSwarmPanel}
+          >
+            <Network size={13} aria-hidden="true" />
+            {#if pillSwarmLive}
+              <span class="swarm-pill-dot" aria-hidden="true"></span>
+            {/if}
+            <span>Clank{pillSwarmLive && pillSwarmActive > 0 ? ` · ${pillSwarmActive}` : ''}</span>
+            {#if pillAttention > 0}
+              <span class="attention-badge" aria-hidden="true">▲ {pillAttention}</span>
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="titlebar-swarm-expand"
+            class:active={clankView}
+            aria-pressed={clankView}
+            aria-label={clankView ? 'Collapse clank to drawer' : 'Expand clank to full workspace'}
+            title={clankView ? 'Collapse to drawer' : 'Expand clank'}
+            onclick={toggleClankExpanded}
+          >
+            {#if clankView}
+              <Minimize2 size={12} aria-hidden="true" />
+            {:else}
+              <Maximize2 size={12} aria-hidden="true" />
+            {/if}
+          </button>
+        </span>
+      {/if}
+
+      {#if otherClankAttention > 0}
         <button
           type="button"
-          class="titlebar-swarm-pill"
-          class:live={pillSwarmLive}
-          class:active={!teamView && store.contextDrawerOpen && store.contextDrawerTab === 'swarm'}
-          aria-label={`Open Clank: ${pillSwarm.title || pillSwarm.id} (${pillSwarmLive ? 'live' : String(pillSwarm.status)}${pillSwarmActive > 0 ? `, ${pillSwarmActive} active` : ''})`}
-          title={pillSwarm.title || 'Clank'}
-          onclick={openSwarmPanel}
+          class="titlebar-attention-pill"
+          aria-label={`${otherClankAttention} clank ${otherClankAttention === 1 ? 'member needs' : 'members need'} attention in other chats`}
+          title="Clank members need attention"
+          onclick={viewFirstAttention}
         >
-          <Network size={13} aria-hidden="true" />
-          {#if pillSwarmLive}
-            <span class="swarm-pill-dot" aria-hidden="true"></span>
-          {/if}
-          <span>Clank{pillSwarmLive && pillSwarmActive > 0 ? ` · ${pillSwarmActive}` : ''}</span>
+          <span aria-hidden="true">▲ {otherClankAttention}</span>
+          <span class="sr-only">View</span>
         </button>
       {/if}
 
       <button
         type="button"
         class="titlebar-panel-toggle"
-        class:active={!teamView && store.contextDrawerOpen}
-        aria-pressed={!teamView && store.contextDrawerOpen}
+        class:active={drawerOpenInChat}
+        aria-pressed={drawerOpenInChat}
         aria-label={diffFileCount > 0
           ? `Toggle right panel (${diffFileCount} changed files)`
           : 'Toggle right panel'}
-        title="Toggle right panel (Cmd+\)"
-        onclick={() => store.toggleContextDrawer()}
+        title={`Toggle right panel (${shortcut('\\')})`}
+        onclick={toggleRightPanel}
       >
         <svg
           width="18"
@@ -408,8 +710,28 @@
     </div>
   {/if}
 
-  <main class="shell" bind:this={shellEl}>
-    <Sidebar collapsed={sidebarCollapsed} onToggleCollapsed={toggleSidebar} />
+  {#if wsStripVisible}
+    <div class="ws-strip" role="status">
+      <WifiOff size={13} aria-hidden="true" />
+      <span class="ws-strip-text">Reconnecting to backend…</span>
+      <button
+        type="button"
+        class="btn btn-secondary ws-retry-btn"
+        onclick={() => store.reconnectWs()}
+      >
+        <RefreshCw size={12} aria-hidden="true" />
+        Retry
+      </button>
+    </div>
+  {/if}
+
+  <div class="shell" class:drawer-overlay={drawerOverlay} bind:this={shellEl}>
+    <Sidebar
+      collapsed={sidebarCollapsed}
+      onToggleCollapsed={toggleSidebar}
+      onOpenClank={(id) => void openClankWorkspace(id)}
+      activeClankId={clankView ? clankWorkspaceId : null}
+    />
 
     {#if !sidebarCollapsed}
     <ResizeHandle
@@ -436,9 +758,32 @@
     />
     {/if}
 
-    <div class="workspace-main">
+    <main class="workspace-main">
       {#if teamView}
         <TeamPanel variant="full" />
+      {:else if clankView}
+        <section class="clank-workspace" aria-label="Clank workspace">
+          <div class="clank-workspace-bar">
+            <button type="button" class="btn btn-ghost clank-bar-btn" onclick={closeClankWorkspace}>
+              <ArrowLeft size={14} aria-hidden="true" />
+              Back to chat
+            </button>
+            <span class="clank-workspace-title" title={clankWorkspaceMeta?.repo_root}>
+              {clankWorkspaceMeta?.title || 'Clank'}
+            </span>
+            <button
+              type="button"
+              class="btn btn-secondary clank-bar-btn"
+              onclick={() => void collapseClankToDrawer()}
+            >
+              <Minimize2 size={13} aria-hidden="true" />
+              Collapse to drawer
+            </button>
+          </div>
+          <div class="swarm-workspace-expanded">
+            <SwarmPanel />
+          </div>
+        </section>
       {:else}
         <ChatView />
       {/if}
@@ -455,8 +800,8 @@
           {/each}
         </div>
       </div>
-    </div>
-  </main>
+    </main>
+  </div>
 </div>
 
 {#if store.settingsOpen}
@@ -552,7 +897,13 @@
     padding-left: 88px;
   }
 
+  /* Keep .titlebar-actions clear of the Windows titleBarOverlay caption buttons. */
+  .app-titlebar.is-win {
+    padding-right: calc(100vw - env(titlebar-area-width, 100vw) + 12px);
+  }
+
   .app-titlebar-brand-wrap {
+    flex: none;
     display: inline-flex;
     align-items: center;
     gap: 7px;
@@ -574,18 +925,21 @@
   }
 
   .titlebar-breadcrumb {
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    transform: translate(-50%, -50%);
-    max-width: min(46%, 520px);
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0 16px;
     display: flex;
     align-items: center;
+    justify-content: center;
     gap: 6px;
-    min-width: 0;
     font-size: 12.5px;
     color: var(--text-secondary);
-    pointer-events: none;
+  }
+
+  /* no-drag so hovering a segment shows its title tooltip; the gaps still drag the window. */
+  .crumb-project,
+  .crumb-chat {
+    -webkit-app-region: no-drag;
   }
 
   .crumb-project {
@@ -617,7 +971,8 @@
   }
 
   .crumb-chat {
-    flex: 1 1 auto;
+    flex: 0 1 auto;
+    max-width: 520px;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -628,6 +983,8 @@
 
   .titlebar-actions {
     -webkit-app-region: no-drag;
+    flex: none;
+    margin-left: auto;
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -647,18 +1004,18 @@
     gap: 6px;
     cursor: pointer;
     font-variant-numeric: tabular-nums;
-    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, border-color var(--motion-fast) ease;
   }
 
   .titlebar-team-pill:hover,
   .titlebar-team-pill.active {
     background: var(--accent-soft);
     border-color: var(--accent-border);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .titlebar-team-pill:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -682,14 +1039,14 @@
     align-items: center;
     gap: 5px;
     cursor: pointer;
-    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, border-color var(--motion-fast) ease;
   }
 
   .titlebar-diff-pill:hover,
   .titlebar-diff-pill.active {
     background: var(--accent-soft);
     border-color: var(--accent-border);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .docs-pill-count {
@@ -720,7 +1077,7 @@
     gap: 6px;
     cursor: pointer;
     font-variant-numeric: tabular-nums;
-    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, border-color var(--motion-fast) ease;
   }
 
   .titlebar-swarm-pill.live {
@@ -732,13 +1089,66 @@
   .titlebar-swarm-pill.active {
     background: var(--accent-soft);
     border-color: var(--accent-border);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .titlebar-swarm-pill:focus-visible,
   .titlebar-diff-pill:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
+  }
+
+  .titlebar-swarm-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .titlebar-swarm-expand {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
+  }
+
+  .titlebar-swarm-expand:hover,
+  .titlebar-swarm-expand.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+
+  .attention-badge {
+    font-size: var(--text-2xs);
+    font-weight: 700;
+    color: var(--warning);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .titlebar-attention-pill {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid var(--warning-border);
+    background: var(--warning-soft);
+    color: var(--warning);
+    font-size: 11px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .titlebar-attention-pill:hover {
+    border-color: var(--warning);
   }
 
   .swarm-pill-dot {
@@ -778,7 +1188,7 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: background-color 120ms ease, color 120ms ease;
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
   }
 
   .titlebar-panel-toggle:hover {
@@ -792,7 +1202,7 @@
   }
 
   .titlebar-panel-toggle:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -816,6 +1226,93 @@
     background: var(--bg-chat);
     display: flex;
     overflow: hidden;
+  }
+
+  /* Narrow windows: the drawer floats over the chat instead of crushing it. */
+  .shell.drawer-overlay :global(.chat-workspace > .context-drawer) {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: var(--z-overlay);
+    max-width: calc(100% - 48px);
+    box-shadow: var(--shadow-pop);
+  }
+
+  .shell.drawer-overlay :global(.chat-workspace > .resize-handle) {
+    display: none;
+  }
+
+  .clank-workspace {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .clank-workspace-bar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 44px;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .clank-workspace-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .clank-bar-btn {
+    height: 28px;
+    padding: 0 10px;
+  }
+
+  .swarm-workspace-expanded {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .ws-strip {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 30px;
+    margin: 0 6px 6px;
+    padding: 3px 6px 3px 12px;
+    border-radius: var(--radius-md);
+    background: var(--warning-soft);
+    border: 1px solid var(--warning-border);
+    color: var(--text-primary);
+    font-size: var(--text-sm);
+  }
+
+  .ws-strip > :global(svg) {
+    flex: none;
+    color: var(--warning);
+  }
+
+  .ws-strip-text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .ws-retry-btn {
+    flex: none;
+    height: 22px;
+    padding: 0 8px;
+    font-size: var(--text-sm);
   }
 
   .init-error-strip {
@@ -889,8 +1386,8 @@
     color: var(--text-strong);
     font-size: 13px;
     font-weight: 500;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
-    animation: toast-in 140ms ease-out;
+    box-shadow: var(--shadow-toast);
+    animation: toast-in var(--motion-base) var(--ease-out);
   }
 
   .toast-info {

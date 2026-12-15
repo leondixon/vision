@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import {
     Plus,
     Search,
@@ -15,7 +15,10 @@
     Play,
     Cloud,
     Laptop,
-    UserPlus
+    UserPlus,
+    Network,
+    ChevronDown,
+    ChevronRight
   } from 'lucide-svelte';
   import ChatStatusIcon from './ChatStatusIcon.svelte';
   import RobotAvatar from './RobotAvatar.svelte';
@@ -34,14 +37,47 @@
     type ChatSessionStatus
   } from '../chatStatus';
   import { store } from '../stores/app.svelte';
+  import { swarmStore } from '../stores/swarm.svelte';
+  import { registerEscapeLayer } from '../escapeStack';
+  import { listenOutsideClick } from '../outsideClick';
+  import type { SwarmMeta } from '../swarmTypes';
   import type { Chat } from '../types';
 
   interface Props {
     collapsed?: boolean;
     onToggleCollapsed?: () => void;
+    /** Open a clank (swarm) in the expanded workspace. */
+    onOpenClank?: (swarmId: string) => void;
+    /** Swarm currently shown in the expanded clank workspace. */
+    activeClankId?: string | null;
   }
 
-  let { collapsed = false, onToggleCollapsed }: Props = $props();
+  let { collapsed = false, onToggleCollapsed, onOpenClank, activeClankId = null }: Props = $props();
+
+  const IS_MAC =
+    typeof window !== 'undefined' &&
+    /^(darwin|mac)/i.test(window.clankers?.platform ?? navigator.platform ?? '');
+  const MOD = IS_MAC ? '⌘' : 'Ctrl+';
+
+  const CLANKS_COLLAPSED_KEY = 'clankers.sidebarClanksCollapsed';
+  const GROUP_BY_KEY = 'clankers.sidebarGroupBy';
+  const CLANKS_PREVIEW_LIMIT = 6;
+
+  function readStorage(key: string): string | null {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  function writeStorage(key: string, value: string) {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // Storage can be unavailable (private mode); the toggle still works for this session.
+    }
+  }
 
   interface ChatGroup {
     key: string;
@@ -61,6 +97,69 @@
   let tablistEl = $state<HTMLDivElement | null>(null);
   let teamListEl = $state<HTMLUListElement | null>(null);
   let newBotOpen = $state(false);
+  let focusedTeamId = $state<string | null>(null);
+  let clanksCollapsed = $state(readStorage(CLANKS_COLLAPSED_KEY) === '1');
+  let showAllClanks = $state(false);
+  let groupBy = $state<'date' | 'repo'>(readStorage(GROUP_BY_KEY) === 'repo' ? 'repo' : 'date');
+
+  interface ChatContextMenu {
+    chatId: string;
+    x: number;
+    y: number;
+    confirmingDelete: boolean;
+    returnFocus: HTMLElement | null;
+  }
+  let ctxMenu = $state<ChatContextMenu | null>(null);
+  let ctxMenuEl = $state<HTMLDivElement | null>(null);
+
+  const sortedClanks = $derived.by<SwarmMeta[]>(() => {
+    const live = swarmStore.allSwarms.filter((s) => s.status === 'live');
+    const rest = swarmStore.allSwarms.filter((s) => s.status !== 'live');
+    return [...live, ...rest];
+  });
+  const visibleClanks = $derived(
+    showAllClanks ? sortedClanks : sortedClanks.slice(0, CLANKS_PREVIEW_LIMIT)
+  );
+  const clanksAttention = $derived(
+    sortedClanks.reduce((sum, s) => sum + swarmStore.attentionCountForSwarm(s.id), 0)
+  );
+
+  function toggleClanksCollapsed() {
+    clanksCollapsed = !clanksCollapsed;
+    writeStorage(CLANKS_COLLAPSED_KEY, clanksCollapsed ? '1' : '0');
+  }
+
+  function setGroupBy(mode: 'date' | 'repo') {
+    groupBy = mode;
+    writeStorage(GROUP_BY_KEY, mode);
+  }
+
+  function clankStatusLabel(swarm: SwarmMeta): string {
+    if (swarm.status === 'live') return 'Live';
+    if (swarm.status === 'done') return 'Done';
+    if (swarm.status === 'stopped') return 'Stopped';
+    return String(swarm.status);
+  }
+
+  function clankGlyph(swarm: SwarmMeta): string {
+    if (swarm.status === 'live') return '●';
+    if (swarm.status === 'done') return '✓';
+    return '■';
+  }
+
+  function openClank(swarm: SwarmMeta) {
+    if (onOpenClank) {
+      onOpenClank(swarm.id);
+      return;
+    }
+    // Fallback when no expanded workspace is wired: show it in the linked chat's drawer.
+    if (swarm.chat_id) {
+      void store.selectChat(swarm.chat_id).then(() => {
+        void swarmStore.selectSwarm(swarm.id);
+        store.openContextDrawer('swarm');
+      });
+    }
+  }
 
   const SIDEBAR_TABS: { id: SidebarTab; label: string }[] = [
     { id: 'chats', label: 'Chats' },
@@ -104,6 +203,15 @@
     selectSidebarTab(SIDEBAR_TABS[nextIdx].id);
     tablistEl?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIdx]?.focus();
   }
+
+  const teamIds = $derived(['all', ...teamStore.personas.map((p) => p.id)]);
+  /** The one Team row that is reachable with Tab (roving tabindex). */
+  const teamTabStopId = $derived.by(() => {
+    if (focusedTeamId && teamIds.includes(focusedTeamId)) return focusedTeamId;
+    const selected = teamView ? teamStore.selectedPersona : null;
+    if (selected && teamIds.includes(selected)) return selected;
+    return 'all';
+  });
 
   function handleTeamListKeydown(e: KeyboardEvent) {
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
@@ -149,10 +257,38 @@
   const pinnedChats = $derived(activeChats.filter((c) => c.pinned));
   const recentChats = $derived(activeChats.filter((c) => !c.pinned));
   const archivedChats = $derived(mainChats.filter((c) => Boolean(c.archived)));
+  const ctxChat = $derived(
+    ctxMenu ? (mainChats.find((c) => c.id === ctxMenu?.chatId) ?? null) : null
+  );
 
   const groups = $derived.by<ChatGroup[]>(() => {
     if (showArchived) {
       return [{ key: 'archived', label: `Archived (${archivedChats.length})`, chats: archivedChats }];
+    }
+    if (groupBy === 'repo') {
+      const byProject = new Map<string, Chat[]>();
+      for (const chat of recentChats) {
+        const key = chat.project_id ?? '';
+        const list = byProject.get(key);
+        if (list) list.push(chat);
+        else byProject.set(key, [chat]);
+      }
+      const repoGroups: ChatGroup[] = [...byProject.entries()]
+        .map(([projectId, chats]) => ({
+          key: `repo-${projectId || 'none'}`,
+          label: projectId
+            ? (store.projects.find((p) => p.id === projectId)?.name ?? 'Unknown project')
+            : 'No project',
+          chats: [...chats].sort((a, b) => chatTime(b) - chatTime(a))
+        }))
+        .sort((a, b) => {
+          if (a.key === 'repo-none') return 1;
+          if (b.key === 'repo-none') return -1;
+          return a.label.localeCompare(b.label);
+        });
+      return [{ key: 'pinned', label: 'Pinned', chats: pinnedChats }, ...repoGroups].filter(
+        (g) => g.chats.length > 0
+      );
     }
     const startOfToday = new Date(now);
     startOfToday.setHours(0, 0, 0, 0);
@@ -315,6 +451,16 @@
         items[Math.max(0, Math.min(items.length - 1, next))]?.focus();
         break;
       }
+      case 'ContextMenu':
+        e.preventDefault();
+        openContextMenuFromKeyboard(chat, target);
+        break;
+      case 'F10':
+        if (e.shiftKey) {
+          e.preventDefault();
+          openContextMenuFromKeyboard(chat, target);
+        }
+        break;
       case 'F2':
         if (!chat.archived) {
           e.preventDefault();
@@ -331,12 +477,100 @@
         break;
     }
   }
+
+  async function openContextMenu(chat: Chat, x: number, y: number, returnFocus: HTMLElement | null) {
+    confirmingDeleteId = null;
+    ctxMenu = { chatId: chat.id, x, y, confirmingDelete: false, returnFocus };
+    await tick();
+    if (!ctxMenuEl) return;
+    const rect = ctxMenuEl.getBoundingClientRect();
+    const pad = 8;
+    const left = Math.max(pad, Math.min(x, window.innerWidth - rect.width - pad));
+    const top = Math.max(pad, Math.min(y, window.innerHeight - rect.height - pad));
+    if (ctxMenu && (left !== x || top !== y)) ctxMenu = { ...ctxMenu, x: left, y: top };
+    ctxMenuEl.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
+  }
+
+  function openContextMenuFromKeyboard(chat: Chat, target: HTMLElement) {
+    const rect = target.getBoundingClientRect();
+    void openContextMenu(chat, rect.left + 24, rect.bottom, chatButton(chat.id));
+  }
+
+  function handleRowContextMenu(chat: Chat, e: MouseEvent) {
+    if (renamingChatId === chat.id) return;
+    e.preventDefault();
+    void openContextMenu(chat, e.clientX, e.clientY, chatButton(chat.id));
+  }
+
+  function closeContextMenu(restoreFocus = true) {
+    const focusTarget = ctxMenu?.returnFocus ?? null;
+    ctxMenu = null;
+    if (restoreFocus && focusTarget?.isConnected) focusTarget.focus();
+  }
+
+  $effect(() => {
+    if (!ctxMenu) return;
+    return untrack(() => {
+      const unregisterEscape = registerEscapeLayer('sidebar-chat-context-menu', () => {
+        closeContextMenu();
+      });
+      const unlistenOutside = listenOutsideClick(
+        () => [ctxMenuEl],
+        () => closeContextMenu(false)
+      );
+      return () => {
+        unregisterEscape();
+        unlistenOutside();
+      };
+    });
+  });
+
+  function handleContextMenuKeydown(e: KeyboardEvent) {
+    const items = [...(ctxMenuEl?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [])];
+    if (items.length === 0) return;
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+    let next = -1;
+    if (e.key === 'ArrowDown') next = (idx + 1) % items.length;
+    else if (e.key === 'ArrowUp') next = (idx - 1 + items.length) % items.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = items.length - 1;
+    else if (e.key === 'Tab') {
+      e.preventDefault();
+      closeContextMenu();
+      return;
+    } else return;
+    e.preventDefault();
+    items[next]?.focus();
+  }
+
+  async function runContextAction(action: 'pin' | 'rename' | 'archive' | 'restore' | 'delete') {
+    const chat = ctxChat;
+    if (!chat) return;
+    if (action === 'delete' && !ctxMenu?.confirmingDelete) {
+      ctxMenu = ctxMenu ? { ...ctxMenu, confirmingDelete: true } : null;
+      return;
+    }
+    closeContextMenu(action !== 'delete');
+    if (action === 'pin') await store.togglePinChat(chat.id);
+    else if (action === 'rename') startRename(chat);
+    else if (action === 'archive') await store.archiveChat(chat.id);
+    else if (action === 'restore') await store.unarchiveChat(chat.id);
+    else {
+      const idx = orderedChatIds.indexOf(chat.id);
+      const nextId = orderedChatIds[idx + 1] ?? orderedChatIds[idx - 1];
+      await store.deleteChat(chat.id);
+      await tick();
+      focusChat(nextId);
+    }
+  }
 </script>
 {#snippet chatRow(chat: Chat, archived: boolean)}
   {@const active = store.activeChatId === chat.id}
   {@const status = getChatStatus(chat.id)}
   {@const confirming = confirmingDeleteId === chat.id}
   {@const time = relativeTime(chat)}
+  {@const unread = !active && store.isChatUnread(chat.id)}
+  {@const attention = swarmStore.attentionCountForChat(chat.id)}
   <!-- Key/focus events are delegated from the row's buttons; the <li> itself is never focusable. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <li
@@ -348,6 +582,7 @@
     }}
     onfocusout={(e) => disarmDeleteOnFocusOut(chat.id, e)}
     onkeydown={(e) => handleRowKeydown(chat, e)}
+    oncontextmenu={(e) => handleRowContextMenu(chat, e)}
   >
     {#if renamingChatId === chat.id}
       <input
@@ -373,11 +608,22 @@
         tabindex={tabStopId === chat.id ? 0 : -1}
         aria-current={active ? 'page' : undefined}
         aria-busy={status === 'running' ? 'true' : undefined}
+        aria-describedby="sb-row-hint"
         onfocus={() => (focusedChatId = chat.id)}
         onclick={() => void store.selectChat(chat.id)}
       >
         <ChatStatusIcon {status} seed={chat.id} size={15} class="sb-status-icon" />
-        <span class="sb-chat-title">{chat.title}</span>
+        <span class="sb-chat-title" class:unread>{chat.title}</span>
+        {#if attention > 0}
+          <span class="sb-attention" title={`${attention} clank ${attention === 1 ? 'member needs' : 'members need'} attention`}>
+            <span aria-hidden="true">▲ {attention}</span>
+            <span class="sr-only">, {attention} clank {attention === 1 ? 'member needs' : 'members need'} attention</span>
+          </span>
+        {/if}
+        {#if unread}
+          <span class="sb-unread-dot" aria-hidden="true"></span>
+          <span class="sr-only">, unread</span>
+        {/if}
         {#if time}
           <time class="sb-chat-time" datetime={new Date(chatTime(chat)).toISOString()} title={time.full}>
             {time.short}
@@ -472,7 +718,7 @@
         type="button"
         class="sb-icon-btn"
         onclick={() => onToggleCollapsed?.()}
-        title="Expand sidebar (Cmd+B)"
+        title={`Expand sidebar (${MOD}B)`}
         aria-label="Expand sidebar"
         aria-expanded="false"
       >
@@ -482,8 +728,9 @@
         type="button"
         class="sb-icon-btn"
         onclick={() => store.newChat()}
-        title="New Chat (Cmd+N)"
-        aria-label="New Chat"
+        title={`New chat (${MOD}N)`}
+        aria-label="New chat"
+        aria-keyshortcuts={IS_MAC ? 'Meta+N' : 'Control+N'}
       >
         <Plus size={16} aria-hidden="true" />
       </button>
@@ -491,8 +738,9 @@
         type="button"
         class="sb-icon-btn"
         onclick={() => (store.searchOpen = true)}
-        title="Search chats (Cmd+K)"
+        title={`Search chats (${MOD}K)`}
         aria-label="Search chats"
+        aria-keyshortcuts={IS_MAC ? 'Meta+K' : 'Control+K'}
       >
         <Search size={15} aria-hidden="true" />
       </button>
@@ -515,19 +763,27 @@
     </div>
 
     {#if pinnedChats.length > 0}
-      <ul class="rail-group rail-pins" aria-label="Pinned chats">
+      <ul class="rail-group rail-pins" role="list" aria-label="Pinned chats">
         {#each pinnedChats as chat (chat.id)}
+          {@const railActive = !teamView && store.activeChatId === chat.id}
+          {@const railUnread = !railActive && store.isChatUnread(chat.id)}
+          {@const railAttention = swarmStore.attentionCountForChat(chat.id)}
           <li>
             <button
               type="button"
               class="sb-icon-btn rail-chat"
-              class:active={!teamView && store.activeChatId === chat.id}
-              aria-current={!teamView && store.activeChatId === chat.id ? 'page' : undefined}
-              aria-label={chat.title}
+              class:active={railActive}
+              aria-current={railActive ? 'page' : undefined}
+              aria-label={`${chat.title}${railUnread ? ', unread' : ''}${railAttention > 0 ? `, ${railAttention} clank members need attention` : ''}`}
               title={chat.title}
               onclick={() => void store.selectChat(chat.id)}
             >
               <ChatStatusIcon status={getChatStatus(chat.id)} seed={chat.id} size={16} />
+              {#if railAttention > 0}
+                <span class="rail-attention" aria-hidden="true">▲</span>
+              {:else if railUnread}
+                <span class="rail-unread" aria-hidden="true"></span>
+              {/if}
             </button>
           </li>
         {/each}
@@ -540,7 +796,8 @@
         class="sb-icon-btn rail-settings"
         onclick={() => (store.settingsOpen = true)}
         aria-label={`Settings, ${providerLabel.toLowerCase()}`}
-        title={`Settings · ${providerLabel}`}
+        aria-keyshortcuts={IS_MAC ? 'Meta+,' : 'Control+,'}
+        title={`Settings (${MOD},) · ${providerLabel}`}
       >
         <Settings size={16} aria-hidden="true" />
         <span class="status-dot rail-dot" class:online={store.anyProviderAvailable} aria-hidden="true"
@@ -588,7 +845,7 @@
         type="button"
         class="sb-icon-btn"
         onclick={() => onToggleCollapsed?.()}
-        title="Collapse sidebar (Cmd+B)"
+        title={`Collapse sidebar (${MOD}B)`}
         aria-label="Collapse sidebar"
         aria-expanded="true"
       >
@@ -608,33 +865,124 @@
           type="button"
           class="sb-new-btn"
           onclick={() => store.newChat()}
-          title="New Chat (Cmd+N)"
+          title={`New chat (${MOD}N)`}
+          aria-keyshortcuts={IS_MAC ? 'Meta+N' : 'Control+N'}
         >
           <Plus size={14} aria-hidden="true" />
-          <span>New Chat</span>
+          <span>New chat</span>
         </button>
         <button
           type="button"
           class="sb-icon-btn"
           onclick={() => (store.searchOpen = true)}
-          title="Search chats (Cmd+K)"
+          title={`Search chats (${MOD}K)`}
           aria-label="Search chats"
+          aria-keyshortcuts={IS_MAC ? 'Meta+K' : 'Control+K'}
         >
           <Search size={15} aria-hidden="true" />
         </button>
       </div>
 
       <nav class="sb-scroll" aria-label="Chats" bind:this={scrollEl}>
-        {#if !showArchived && archivedChats.length > 0}
-          <div class="sb-archived-link">
-            <button
-              type="button"
-              class="sb-filter-btn"
-              onclick={() => (showArchived = true)}
-              title="View archived chats"
-            >
-              Archived ({archivedChats.length})
-            </button>
+        {#if sortedClanks.length > 0 && !showArchived}
+          <section class="sb-section sb-clanks" aria-labelledby="sb-group-clanks">
+            <div class="sb-section-hdr">
+              <h2 class="sb-section-label" id="sb-group-clanks">
+                <button
+                  type="button"
+                  class="sb-section-toggle"
+                  aria-expanded={!clanksCollapsed}
+                  aria-controls="sb-clanks-list"
+                  onclick={toggleClanksCollapsed}
+                >
+                  {#if clanksCollapsed}
+                    <ChevronRight size={12} aria-hidden="true" />
+                  {:else}
+                    <ChevronDown size={12} aria-hidden="true" />
+                  {/if}
+                  <span>Clanks</span>
+                  {#if clanksAttention > 0}
+                    <span class="sb-attention" aria-hidden="true">▲ {clanksAttention}</span>
+                    <span class="sr-only">, {clanksAttention} need attention</span>
+                  {/if}
+                </button>
+              </h2>
+            </div>
+            {#if !clanksCollapsed}
+              <ul class="sb-list" id="sb-clanks-list" role="list">
+                {#each visibleClanks as swarm (swarm.id)}
+                  {@const clankActive = activeClankId === swarm.id}
+                  {@const clankAttention = swarmStore.attentionCountForSwarm(swarm.id)}
+                  <li class="sb-item" class:active={clankActive}>
+                    <button
+                      type="button"
+                      class="sb-chat-btn sb-clank-btn"
+                      aria-current={clankActive ? 'page' : undefined}
+                      aria-label={`${swarm.title || swarm.id}, ${clankStatusLabel(swarm)}${swarm.active_members > 0 && swarm.status === 'live' ? `, ${swarm.active_members} active` : ''}${clankAttention > 0 ? `, ${clankAttention} need attention` : ''}${swarm.chat_id ? '' : ', started from CLI'}`}
+                      title={swarm.repo_root || swarm.title}
+                      onclick={() => openClank(swarm)}
+                    >
+                      <span class="sb-clank-glyph" data-status={swarm.status} aria-hidden="true">
+                        {clankGlyph(swarm)}
+                      </span>
+                      <span class="sb-chat-title">{swarm.title || swarm.id}</span>
+                      {#if clankAttention > 0}
+                        <span class="sb-attention" aria-hidden="true">▲ {clankAttention}</span>
+                      {:else if swarm.status === 'live' && swarm.active_members > 0}
+                        <span class="sb-chat-time" aria-hidden="true">{swarm.active_members}</span>
+                      {/if}
+                      {#if !swarm.chat_id}
+                        <span class="sb-clank-cli" aria-hidden="true">CLI</span>
+                      {/if}
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+              {#if sortedClanks.length > CLANKS_PREVIEW_LIMIT}
+                <button
+                  type="button"
+                  class="sb-filter-btn sb-clanks-more"
+                  onclick={() => (showAllClanks = !showAllClanks)}
+                >
+                  {showAllClanks ? 'Show fewer' : `Show all (${sortedClanks.length})`}
+                </button>
+              {/if}
+            {/if}
+          </section>
+        {/if}
+
+        {#if !showArchived}
+          <div class="sb-list-tools">
+            <div class="sb-group-toggle" role="group" aria-label="Group chats by">
+              <button
+                type="button"
+                class="sb-filter-btn"
+                class:active={groupBy === 'date'}
+                aria-pressed={groupBy === 'date'}
+                onclick={() => setGroupBy('date')}
+              >
+                Date
+              </button>
+              <button
+                type="button"
+                class="sb-filter-btn"
+                class:active={groupBy === 'repo'}
+                aria-pressed={groupBy === 'repo'}
+                onclick={() => setGroupBy('repo')}
+              >
+                Repo
+              </button>
+            </div>
+            {#if archivedChats.length > 0}
+              <button
+                type="button"
+                class="sb-filter-btn"
+                onclick={() => (showArchived = true)}
+                title="View archived chats"
+              >
+                Archived ({archivedChats.length})
+              </button>
+            {/if}
           </div>
         {/if}
 
@@ -665,6 +1013,9 @@
         {/each}
       </nav>
 
+      <span id="sb-row-hint" class="sr-only">
+        Right Arrow for row actions, F2 to rename, Shift+F10 for more options.
+      </span>
       <div class="sr-only" aria-live="polite">
         {confirmingChat
           ? `Press delete again to permanently delete ${confirmingChat.title}. Press Escape to cancel.`
@@ -680,11 +1031,13 @@
     >
       <nav class="sb-scroll" aria-label="Team personas">
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <ul class="sb-list" bind:this={teamListEl} onkeydown={handleTeamListKeydown}>
+        <ul class="sb-list" role="list" bind:this={teamListEl} onkeydown={handleTeamListKeydown}>
           <li class="sb-item" class:active={teamView && teamStore.selectedPersona === 'all'}>
             <button
               type="button"
               class="sb-team-btn"
+              tabindex={teamTabStopId === 'all' ? 0 : -1}
+              onfocus={() => (focusedTeamId = 'all')}
               aria-current={teamView && teamStore.selectedPersona === 'all' ? 'page' : undefined}
               aria-label={`All Team, ${teamStore.personas.length} personas${teamStore.pendingCount > 0 ? `, ${teamStore.pendingCount} pending` : ''}`}
               onclick={() => store.openTeam('all')}
@@ -711,12 +1064,15 @@
             {@const pending = teamStore.pendingCountByPersona(persona.id)}
             {@const selected = teamView && teamStore.selectedPersona === persona.id}
             {@const runtimeLabel = personaRuntimeLabel(persona, store.agents)}
+            {@const unreadCount = teamView ? 0 : teamStore.unreadCountByPersona(persona.id)}
             <li class="sb-item" class:active={selected} class:off={!persona.enabled}>
               <button
                 type="button"
                 class="sb-team-btn"
+                tabindex={teamTabStopId === persona.id ? 0 : -1}
+                onfocus={() => (focusedTeamId = persona.id)}
                 aria-current={selected ? 'page' : undefined}
-                aria-label={`${persona.name}, ${persona.role}, ${personaRuntimeDescription(persona, store.agents)}, ${PERSONA_HEALTH_LABELS[health]}${pending > 0 ? `, ${pending} pending` : ''}`}
+                aria-label={`${persona.name}, ${persona.role}, ${personaRuntimeDescription(persona, store.agents)}, ${PERSONA_HEALTH_LABELS[health]}${pending > 0 ? `, ${pending} pending` : ''}${unreadCount > 0 ? `, ${unreadCount} unread` : ''}`}
                 title={persona.lastError ? `Last run failed: ${persona.lastError}` : undefined}
                 onclick={() => store.openTeam(persona.id)}
               >
@@ -741,6 +1097,9 @@
                   </span>
                   <span class="sb-team-role">{persona.role}</span>
                 </span>
+                {#if unreadCount > 0}
+                  <span class="sb-unread-count" aria-hidden="true" title={`${unreadCount} unread`}>{unreadCount}</span>
+                {/if}
                 {#if pending > 0}
                   <span class="sb-count" aria-hidden="true">{pending}</span>
                 {/if}
@@ -771,7 +1130,7 @@
             onclick={() => (newBotOpen = true)}
           >
             <UserPlus size={14} aria-hidden="true" />
-            <span>New Bot</span>
+            <span>New persona</span>
           </button>
           <button
             type="button"
@@ -798,7 +1157,7 @@
           aria-label={`Team brain: ${isRemoteBrain ? 'Cloud Brain' : 'Local'}, ${teamStore.connectionStatus}. Open brain settings`}
           title={isRemoteBrain && teamStore.brainConfig.remoteUrl
             ? teamStore.brainConfig.remoteUrl
-            : 'Personas run on this Mac'}
+            : 'Personas run locally'}
         >
           <span class="sb-brain-dot" aria-hidden="true"></span>
           {#if isRemoteBrain}
@@ -818,7 +1177,8 @@
         type="button"
         class="sb-settings-btn"
         onclick={() => (store.settingsOpen = true)}
-        title="Settings (Cmd+,)"
+        title={`Settings (${MOD},)`}
+        aria-keyshortcuts={IS_MAC ? 'Meta+,' : 'Control+,'}
       >
         <Settings size={15} aria-hidden="true" />
         <span>Settings</span>
@@ -829,6 +1189,51 @@
       </button>
     </div>
   </aside>
+{/if}
+
+{#if ctxMenu && ctxChat}
+  <div
+    bind:this={ctxMenuEl}
+    class="sb-ctx-menu"
+    role="menu"
+    tabindex="-1"
+    aria-label={`Actions for ${ctxChat.title}`}
+    style:left={`${ctxMenu.x}px`}
+    style:top={`${ctxMenu.y}px`}
+    onkeydown={handleContextMenuKeydown}
+  >
+    {#if ctxChat.archived}
+      <button type="button" role="menuitem" class="sb-ctx-item" onclick={() => void runContextAction('restore')}>
+        <ArchiveRestore size={13} aria-hidden="true" />
+        <span>Restore</span>
+      </button>
+    {:else}
+      <button type="button" role="menuitem" class="sb-ctx-item" onclick={() => void runContextAction('pin')}>
+        <Pin size={13} aria-hidden="true" />
+        <span>{ctxChat.pinned ? 'Unpin' : 'Pin'}</span>
+      </button>
+      <button type="button" role="menuitem" class="sb-ctx-item" onclick={() => void runContextAction('rename')}>
+        <Pencil size={13} aria-hidden="true" />
+        <span>Rename</span>
+        <kbd class="sb-ctx-kbd">F2</kbd>
+      </button>
+      <button type="button" role="menuitem" class="sb-ctx-item" onclick={() => void runContextAction('archive')}>
+        <Archive size={13} aria-hidden="true" />
+        <span>Archive</span>
+      </button>
+    {/if}
+    <div class="sb-ctx-sep" role="separator"></div>
+    <button
+      type="button"
+      role="menuitem"
+      class="sb-ctx-item danger"
+      class:confirming={ctxMenu.confirmingDelete}
+      onclick={() => void runContextAction('delete')}
+    >
+      <Trash2 size={13} aria-hidden="true" />
+      <span>{ctxMenu.confirmingDelete ? 'Click again to delete permanently' : 'Delete…'}</span>
+    </button>
+  </div>
 {/if}
 
 {#if newBotOpen}
@@ -957,7 +1362,7 @@
     padding: 0 5px;
     border-radius: 999px;
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
     font-size: 10.5px;
     font-weight: 600;
     line-height: 16px;
@@ -970,7 +1375,7 @@
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--accent-color);
+    background: var(--unread-dot);
   }
 
   .sb-panel {
@@ -1025,7 +1430,7 @@
 
   .sb-team-avatar.all {
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
     border: 1px solid var(--accent-border);
     box-sizing: border-box;
   }
@@ -1119,7 +1524,7 @@
   }
 
   .sb-runtime[data-runtime='acp'] {
-    color: var(--accent-color);
+    color: var(--accent-text);
     border-color: var(--accent-border);
     background: var(--accent-soft);
   }
@@ -1219,7 +1624,7 @@
     padding: 0 4px;
     border-radius: 999px;
     background: var(--accent-color);
-    color: #ffffff;
+    color: var(--text-on-accent);
     font-size: 9.5px;
     font-weight: 700;
     line-height: 15px;
@@ -1235,8 +1640,22 @@
     width: 7px;
     height: 7px;
     border-radius: 50%;
-    background: var(--accent-color);
+    background: var(--unread-dot);
     box-shadow: 0 0 0 2px var(--bg-sidebar);
+  }
+
+  .rail-chat {
+    position: relative;
+  }
+
+  .rail-attention {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    font-size: 9px;
+    line-height: 1;
+    color: var(--warning);
+    text-shadow: 0 0 2px var(--bg-sidebar);
   }
 
   @keyframes sb-pulse {
@@ -1341,10 +1760,181 @@
     padding: 4px 8px 2px;
   }
 
-  .sb-archived-link {
+  .sb-list-tools {
     display: flex;
-    justify-content: flex-end;
-    margin-bottom: -10px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 0 4px;
+    margin-bottom: -8px;
+  }
+
+  .sb-group-toggle {
+    display: inline-flex;
+    gap: 2px;
+  }
+
+  .sb-section-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin: 0 -4px;
+    padding: 1px 4px;
+    border-radius: 5px;
+    color: inherit;
+    font: inherit;
+    text-transform: inherit;
+    letter-spacing: inherit;
+  }
+
+  .sb-section-toggle:hover {
+    background: var(--sidebar-row-hover);
+    color: var(--text-secondary);
+  }
+
+  .sb-section-toggle:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .sb-clanks-more {
+    align-self: flex-start;
+    margin-left: 4px;
+  }
+
+  .sb-clank-glyph {
+    flex: none;
+    width: 15px;
+    text-align: center;
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .sb-clank-glyph[data-status='live'] {
+    color: var(--success);
+  }
+
+  .sb-clank-cli {
+    flex: none;
+    padding: 0 4px;
+    border-radius: 4px;
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    line-height: 14px;
+  }
+
+  .sb-attention {
+    flex: none;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--warning);
+    font-variant-numeric: tabular-nums;
+    text-transform: none;
+    letter-spacing: 0;
+  }
+
+  .sb-unread-dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--unread-dot);
+  }
+
+  .sb-chat-title.unread {
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .sb-unread-count {
+    flex: none;
+    min-width: 16px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--unread-dot);
+    color: var(--text-on-accent);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 16px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    box-sizing: border-box;
+  }
+
+  .sb-ctx-menu {
+    position: fixed;
+    z-index: var(--z-dropdown);
+    min-width: 180px;
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-medium);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-pop);
+    animation: sb-ctx-in var(--motion-fast) var(--ease-out);
+  }
+
+  .sb-ctx-menu:focus {
+    outline: none;
+  }
+
+  .sb-ctx-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    font-size: var(--text-sm);
+    text-align: left;
+  }
+
+  .sb-ctx-item:hover,
+  .sb-ctx-item:focus-visible {
+    background: var(--bg-surface-hover);
+    outline: none;
+  }
+
+  .sb-ctx-item:focus-visible {
+    box-shadow: inset 0 0 0 2px var(--focus-ring);
+  }
+
+  .sb-ctx-item.danger {
+    color: var(--danger);
+  }
+
+  .sb-ctx-item.danger.confirming {
+    background: var(--danger-fill);
+    color: var(--text-on-danger);
+  }
+
+  .sb-ctx-kbd {
+    margin-left: auto;
+    font-family: var(--font-sans);
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+  }
+
+  .sb-ctx-sep {
+    height: 1px;
+    margin: 3px 4px;
+    background: var(--border-subtle);
+  }
+
+  @keyframes sb-ctx-in {
+    from {
+      opacity: 0;
+      transform: scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
   }
 
   .sb-section-label {

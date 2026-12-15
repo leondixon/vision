@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { ChevronDown, Check, Shield, Zap } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
   import {
@@ -13,6 +14,8 @@
   } from '../models';
   import { getPermissionModesForAgent, resolveActivePermissionMode } from '../permissions';
   import { listenOutsideClick } from '../outsideClick';
+  import { registerEscapeLayer } from '../escapeStack';
+  import { computeFloatingPosition } from '../floating';
 
   interface Props {
     value?: string;
@@ -41,24 +44,24 @@
   const POPOVER_WIDTH = 296;
   const EDGE_PAD = 10;
 
+  const FALLBACK_HEIGHT = 420;
+
   function updatePopoverPosition() {
     if (!triggerEl || typeof window === 'undefined') return;
     const rect = triggerEl.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const width = Math.min(POPOVER_WIDTH, Math.max(220, vw - EDGE_PAD * 2));
-    const left = Math.max(EDGE_PAD, Math.min(vw - width - EDGE_PAD, rect.right - width));
-    const parts = [`left: ${Math.round(left)}px`, `width: ${Math.round(width)}px`];
-    if (placement === 'down') {
-      const top = Math.round(rect.bottom + 8);
-      const maxHeight = Math.max(180, Math.floor(vh - top - EDGE_PAD));
-      parts.push(`top: ${top}px`, `max-height: ${maxHeight}px`);
-    } else {
-      const bottom = Math.round(vh - rect.top + 10);
-      const maxHeight = Math.max(180, Math.floor(rect.top - 10 - EDGE_PAD));
-      parts.push(`bottom: ${bottom}px`, `max-height: ${maxHeight}px`);
-    }
-    popoverStyle = parts.join('; ');
+    const offset = placement === 'down' ? 8 : 10;
+    const pos = computeFloatingPosition(
+      rect,
+      { width, height: menuEl?.scrollHeight || FALLBACK_HEIGHT },
+      { placement: placement === 'down' ? 'bottom' : 'top', align: 'end', offset, padding: EDGE_PAD }
+    );
+    // Anchor by `bottom` when above the trigger so filtering doesn't detach the popover from it.
+    const vertical =
+      pos.placement === 'top' ? `bottom: ${Math.round(vh - rect.top + offset)}px` : `top: ${pos.top}px`;
+    popoverStyle = `left: ${pos.left}px; width: ${Math.round(width)}px; ${vertical}; max-height: ${Math.max(180, pos.maxHeight)}px`;
   }
 
   const instanceUid = Math.random().toString(36).slice(2, 8);
@@ -69,6 +72,9 @@
 
   const selectedModelId = $derived((value ?? store.activeModel ?? 'neon').trim() || 'neon');
   const activeAgentId = $derived(store.activeAgentId);
+  /** Only the active-chat picker is affected by a running response; `onChange` pickers edit defaults. */
+  const streamLocked = $derived(!onChange && store.isActiveChatStreaming);
+  const STREAMING_NOTICE = 'Wait for the response to finish before switching models';
 
   const permissionModes = $derived(
     getPermissionModesForAgent(activeAgentId, store.providerModels, store.agents)
@@ -127,6 +133,29 @@
     return `calc(14px + (100% - 32px) * ${ratio} + 12px)`;
   });
 
+  const famKey = (fam: ModelFamily) => `${fam.agentId ?? 'default'}:${fam.key}`;
+
+  function agentLabel(agentId: string | undefined): string {
+    if (!agentId) return 'Models';
+    return store.agents.find((a) => a.id === agentId)?.name || agentId;
+  }
+
+  /** Families arrive contiguous per agent, so grouping keeps the flat index used for keyboard nav. */
+  const familyGroups = $derived.by(() => {
+    const groups: { agentId: string | undefined; label: string; items: { fam: ModelFamily; idx: number }[] }[] = [];
+    filteredFamilies.forEach((fam, idx) => {
+      const last = groups[groups.length - 1];
+      if (last && last.agentId === fam.agentId) last.items.push({ fam, idx });
+      else groups.push({ agentId: fam.agentId, label: agentLabel(fam.agentId), items: [{ fam, idx }] });
+    });
+    return groups;
+  });
+  const showGroupHeaders = $derived(new Set(families.map((f) => f.agentId)).size > 1);
+
+  function switchesAgent(fam: ModelFamily): boolean {
+    return Boolean(!onChange && store.activeChat && fam.agentId && fam.agentId !== activeAgentId);
+  }
+
   $effect(() => {
     if (highlightedIndex >= filteredFamilies.length) {
       highlightedIndex = Math.max(0, filteredFamilies.length - 1);
@@ -152,6 +181,7 @@
   }
 
   function pickFamily(fam: ModelFamily) {
+    if (streamLocked) return;
     const alreadySelected = activeFamily?.key === fam.key && activeFamily?.agentId === fam.agentId;
     const desired = activeEffortVariant?.id ?? store.effort;
     const resolved = resolveModelForEffort(fam, desired);
@@ -166,23 +196,29 @@
   }
 
   function pickEffortVariant(variant: EffortVariant) {
+    if (streamLocked) return;
     store.setEffort(variant.id);
     if (variant.modelId !== selectedModelId) {
       selectModelId(variant.modelId, activeFamily?.agentId);
     }
   }
 
+  let effortStopEls = $state<HTMLButtonElement[]>([]);
+
+  // Roving radiogroup: arrows/Home/End select and move DOM focus to the newly checked radio.
   function handleEffortKeydown(e: KeyboardEvent) {
-    if (supportedEfforts.length < 2) return;
-    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      const nextIdx = Math.min(supportedEfforts.length - 1, activeEffortIndex + 1);
-      pickEffortVariant(supportedEfforts[nextIdx]);
-    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
-      e.preventDefault();
-      const prevIdx = Math.max(0, activeEffortIndex - 1);
-      pickEffortVariant(supportedEfforts[prevIdx]);
-    }
+    const n = supportedEfforts.length;
+    if (streamLocked || n < 2) return;
+    let nextIdx: number;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') nextIdx = Math.min(n - 1, activeEffortIndex + 1);
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') nextIdx = Math.max(0, activeEffortIndex - 1);
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = n - 1;
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+    pickEffortVariant(supportedEfforts[nextIdx]);
+    effortStopEls[nextIdx]?.focus();
   }
 
   function handlePermissionChange(e: Event) {
@@ -231,6 +267,16 @@
   });
 
   $effect(() => {
+    if (!open) return;
+    return untrack(() =>
+      registerEscapeLayer(`model-picker-${instanceUid}`, () => {
+        open = false;
+        requestAnimationFrame(() => triggerEl?.focus());
+      })
+    );
+  });
+
+  $effect(() => {
     const onClosePopovers = (e: Event) => {
       if ((e as CustomEvent).detail !== 'model-picker' && open) {
         open = false;
@@ -241,13 +287,6 @@
   });
 
   function handleMenuKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      open = false;
-      requestAnimationFrame(() => triggerEl?.focus());
-      return;
-    }
     if (document.activeElement?.id === permSelectId) {
       return;
     }
@@ -274,12 +313,7 @@
     } else if (e.key === 'Enter') {
       e.preventDefault();
       const fam = filteredFamilies[highlightedIndex];
-      if (fam) {
-        const desired = activeEffortVariant?.id ?? store.effort;
-        selectModelId(resolveModelForEffort(fam, desired), fam.agentId);
-        open = false;
-        search = '';
-      }
+      if (fam) pickFamily(fam);
     }
   }
 </script>
@@ -352,43 +386,70 @@
         />
       </div>
 
-      <div class="mpm-list" id={listboxId} role="listbox" aria-label="Models">
+      {#if streamLocked}
+        <p class="mpm-notice" role="note">{STREAMING_NOTICE}</p>
+      {/if}
+
+      <div
+        class="mpm-list"
+        id={listboxId}
+        role="listbox"
+        aria-label="Models"
+        aria-disabled={streamLocked || undefined}
+      >
         {#if filteredFamilies.length === 0}
           <div class="mpm-empty" role="presentation">No matching models</div>
         {:else}
-          {#each filteredFamilies as fam, idx (`${fam.agentId ?? 'default'}:${fam.key}`)}
-            {@const isSelected =
-              activeFamily?.key === fam.key && activeFamily?.agentId === fam.agentId}
-            {@const famBrand = getModelBrand(fam.label || fam.fallbackModelId)}
-            <!-- Options are not tab stops: focus stays in the combobox and aria-activedescendant
-                 points here, per the WAI-ARIA combobox pattern. -->
-            <!-- svelte-ignore a11y_click_events_have_key_events -->
+          {#each familyGroups as group (group.agentId ?? 'default')}
             <div
-              id={optionId(`${fam.agentId ?? 'default'}-${fam.key}`)}
-              class="mpm-item"
-              class:selected={isSelected}
-              class:highlighted={idx === highlightedIndex}
-              role="option"
-              aria-selected={isSelected}
-              tabindex="-1"
-              onmouseenter={() => (highlightedIndex = idx)}
-              onmousedown={(e) => e.preventDefault()}
-              onclick={() => pickFamily(fam)}
+              class="mpm-group"
+              role="group"
+              aria-label={showGroupHeaders ? group.label : undefined}
             >
-              <span class="mpm-item-left">
-                <span
-                  class="mpm-item-label"
-                  class:brand-gemini={famBrand === 'gemini'}
-                  class:brand-claude={famBrand === 'claude'}
-                  class:brand-grok={famBrand === 'grok'}
-                >{fam.label}</span>
-                {#if fam.isDefault}
-                  <span class="mpm-default-tag">Default</span>
-                {/if}
-              </span>
-              {#if isSelected}
-                <Check size={15} class="mpm-check" aria-hidden="true" />
+              {#if showGroupHeaders}
+                <div class="mpm-group-hdr" aria-hidden="true">{group.label}</div>
               {/if}
+              {#each group.items as { fam, idx } (famKey(fam))}
+                {@const isSelected =
+                  activeFamily?.key === fam.key && activeFamily?.agentId === fam.agentId}
+                {@const famBrand = getModelBrand(fam.label || fam.fallbackModelId)}
+                {@const crossAgent = switchesAgent(fam)}
+                <!-- Options are not tab stops: focus stays in the combobox and aria-activedescendant
+                     points here, per the WAI-ARIA combobox pattern. -->
+                <!-- svelte-ignore a11y_click_events_have_key_events -->
+                <div
+                  id={optionId(`${fam.agentId ?? 'default'}-${fam.key}`)}
+                  class="mpm-item"
+                  class:selected={isSelected}
+                  class:highlighted={idx === highlightedIndex}
+                  class:locked={streamLocked}
+                  role="option"
+                  aria-selected={isSelected}
+                  aria-disabled={streamLocked || undefined}
+                  tabindex="-1"
+                  title={streamLocked ? STREAMING_NOTICE : undefined}
+                  onmouseenter={() => (highlightedIndex = idx)}
+                  onmousedown={(e) => e.preventDefault()}
+                  onclick={() => pickFamily(fam)}
+                >
+                  <span class="mpm-item-left">
+                    <span
+                      class="mpm-item-label"
+                      class:brand-gemini={famBrand === 'gemini'}
+                      class:brand-claude={famBrand === 'claude'}
+                      class:brand-grok={famBrand === 'grok'}
+                    >{fam.label}</span>
+                    {#if fam.isDefault}
+                      <span class="mpm-default-tag">Default</span>
+                    {/if}
+                  </span>
+                  {#if isSelected}
+                    <Check size={15} class="mpm-check" aria-hidden="true" />
+                  {:else if crossAgent}
+                    <span class="mpm-switch-badge">Switches agent · new session</span>
+                  {/if}
+                </div>
+              {/each}
             </div>
           {/each}
         {/if}
@@ -412,12 +473,13 @@
             class="mpm-slider-track"
             role="radiogroup"
             aria-label={`Reasoning effort for ${activeFamilyLabel}`}
-            tabindex="0"
+            aria-disabled={streamLocked || undefined}
+            tabindex="-1"
             onkeydown={handleEffortKeydown}
           >
             <div class="mpm-slider-fill" style:width={sliderFillWidth}></div>
             <div class="mpm-slider-stops">
-              {#each supportedEfforts as opt (opt.id)}
+              {#each supportedEfforts as opt, idx (opt.id)}
                 {@const checked = opt.id === activeEffortVariant.id}
                 <button
                   type="button"
@@ -426,7 +488,10 @@
                   role="radio"
                   aria-checked={checked}
                   aria-label={`${opt.label} effort`}
-                  title={opt.label}
+                  tabindex={idx === activeEffortIndex ? 0 : -1}
+                  aria-disabled={streamLocked || undefined}
+                  title={streamLocked ? STREAMING_NOTICE : opt.label}
+                  bind:this={effortStopEls[idx]}
                   onclick={() => pickEffortVariant(opt)}
                 >
                   <span class="mpm-dot" class:active={checked}></span>
@@ -566,9 +631,9 @@
   }
 
   .mpm-perm-pill.bypass {
-    background: rgba(245, 158, 11, 0.06);
-    border-color: rgba(245, 158, 11, 0.16);
-    color: color-mix(in srgb, #f59e0b 42%, var(--text-secondary));
+    background: var(--warning-soft);
+    border-color: var(--warning-border);
+    color: var(--warning);
   }
 
   .mpm-trigger :global(.mpm-caret) {
@@ -583,8 +648,8 @@
     border-radius: 16px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-medium);
-    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
-    z-index: 260;
+    box-shadow: var(--shadow-pop);
+    z-index: var(--z-popover);
     outline: none;
     overflow-y: auto;
     display: flex;
@@ -606,6 +671,12 @@
     font-size: 14px;
     font-family: inherit;
     caret-color: var(--accent-color);
+    border-radius: 8px;
+  }
+
+  .mpm-search:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 0;
   }
 
   .mpm-search::placeholder {
@@ -735,8 +806,65 @@
     outline: none;
   }
 
-  .mpm-slider-track:focus-visible {
-    border-color: var(--accent-border);
+  /* Focus sits on the checked radio (roving tabindex); ring the whole track like a slider. */
+  .mpm-slider-track:has(.mpm-stop:focus-visible) {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .mpm-stop:focus-visible {
+    outline: none;
+  }
+
+  .mpm-slider-track[aria-disabled='true'] {
+    opacity: 0.55;
+  }
+
+  .mpm-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .mpm-group + .mpm-group {
+    margin-top: 4px;
+  }
+
+  .mpm-group-hdr {
+    padding: 6px 11px 2px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+
+  .mpm-switch-badge {
+    flex-shrink: 0;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    white-space: nowrap;
+    background: var(--warning-soft);
+    border: 1px solid var(--warning-border);
+    color: var(--warning);
+  }
+
+  .mpm-item.locked {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .mpm-notice {
+    margin: 0 4px 4px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--warning-soft);
+    border: 1px solid var(--warning-border);
+    color: var(--text-primary);
+    font-size: 12px;
+    line-height: 1.35;
   }
 
   .mpm-slider-fill {
@@ -811,7 +939,7 @@
   }
 
   .mpm-sub-label :global(.mpm-perm-ico.bypass) {
-    color: color-mix(in srgb, #f59e0b 45%, var(--text-secondary));
+    color: var(--warning);
   }
 
   .mpm-perm-desc {
@@ -864,14 +992,19 @@
   }
 
   .mpm-sub-select.bypass {
-    border-color: color-mix(in srgb, #f59e0b 18%, var(--border-subtle));
-    color: color-mix(in srgb, #f59e0b 38%, var(--text-primary));
+    border-color: var(--warning-border);
+    color: var(--warning);
   }
 
   .mpm-sub-select:hover,
   .mpm-sub-select:focus {
     background: var(--bg-surface-hover);
     border-color: var(--border-medium);
+  }
+
+  .mpm-sub-select:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
 
   .mpm-sub-select-wrap :global(.mpm-sub-caret) {

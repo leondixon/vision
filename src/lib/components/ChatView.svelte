@@ -1,3 +1,8 @@
+<script module lang="ts">
+  /** Latest message id seen per chat, so returning to an unchanged idle chat can restore its scroll. */
+  const lastSeenMessageIdByChat = new Map<string, string>();
+</script>
+
 <script lang="ts">
   import {
     Folder,
@@ -5,10 +10,12 @@
     Camera,
     ExternalLink,
     ArrowDown,
+    ChevronRight,
     Loader2,
     Sparkles
   } from 'lucide-svelte';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
+  import { fade, fly, slide } from 'svelte/transition';
   import ApprovalCard from './ApprovalCard.svelte';
   import ChatComposer from './ChatComposer.svelte';
   import ChatStatusIcon from './ChatStatusIcon.svelte';
@@ -22,11 +29,7 @@
   import StreamingStatusRow from './StreamingStatusRow.svelte';
   import TaskPlanCard from './TaskPlanCard.svelte';
   import { resolveAttachmentUrl } from '../api';
-  import {
-    handleMarkdownClickEvent,
-    renderMarkdown,
-    stripAcpActivityMarkers
-  } from '../markdown';
+  import { stripAcpActivityMarkers } from '../markdown';
   import {
     DRAWER_DEFAULT_WIDTH,
     DRAWER_MAX_WIDTH,
@@ -39,18 +42,34 @@
   import { deriveChatSessionStatus } from '../chatStatus';
   import { extractQuestionOptionsWithRemainder } from '../questionOptions';
   import { computeSelectionPopoverPosition } from '../sideChat';
-  import type { BrowserScreenshot } from '../types';
+  import {
+    createStickToBottomController,
+    getSavedScrollPosition,
+    prefersReducedMotion,
+    saveScrollPosition,
+    scrollBehavior,
+    type SavedScrollPosition,
+    type StickToBottomController,
+    type StickToBottomParams,
+    type StickToBottomState
+  } from '../stickToBottom';
+  import type { BrowserScreenshot, ChatMessage } from '../types';
 
   let workspaceEl = $state<HTMLElement | null>(null);
   let emblemFailed = $state(false);
   let chatColumnEl = $state<HTMLDivElement | null>(null);
   let scrollEl = $state<HTMLDivElement | null>(null);
   let messagesInnerEl = $state<HTMLDivElement | null>(null);
+  let composerDockEl = $state<HTMLDivElement | null>(null);
   let composerRef = $state<ReturnType<typeof ChatComposer> | undefined>();
   let dragOver = $state(false);
-  let isNearBottom = $state(true);
+  let stick: StickToBottomController | null = null;
+  let showJumpPill = $state(false);
   /** `store.messages.length` when the reader scrolled away from the bottom; drives the "↓ N new" pill. */
   let leftBottomAtCount = $state<number | null>(null);
+  let flashMessageId = $state<string | null>(null);
+  let completionAnnouncement = $state('');
+  let showEarlierClanks = $state(false);
   let dismissedOptionMsgIds = $state<Record<string, boolean>>({});
   let pendingAnnouncement = $state('');
   const announcedPendingIds = new Set<string>();
@@ -70,9 +89,25 @@
     store.activeChatPermissions.length > 0 || store.activeChatApprovals.length > 0
   );
   const sessionStatus = $derived(deriveChatSessionStatus({ isStreaming, hasPendingInput }));
-  const streamHtml = $derived(
-    store.streamingContent ? renderMarkdown(stripAcpActivityMarkers(store.streamingContent)) : ''
-  );
+
+  // Same shape as the persisted reply so MessageItem renders identical structure before and after chat:done.
+  const streamingShell = $derived.by((): ChatMessage | null => {
+    if (!isStreaming || !chat) return null;
+    return {
+      id: `streaming-${chat.id}`,
+      chat_id: chat.id,
+      role: 'assistant',
+      content: store.streamingContent,
+      model: null,
+      attachments: [],
+      thoughts: store.streamingThoughts,
+      tool_calls: store.streamingToolCalls,
+      plan: store.streamingPlan,
+      context_items: [],
+      created_at: ''
+    };
+  });
+
   const lastAssistantId = $derived.by(() => {
     for (let i = store.messages.length - 1; i >= 0; i--) {
       if (store.messages[i].role === 'assistant') return store.messages[i].id;
@@ -80,14 +115,26 @@
     return null;
   });
 
-  const activePlan = $derived.by(() => {
-    if (isStreaming) return store.streamingPlan;
-    const lastMsg = store.messages[store.messages.length - 1];
-    if (lastMsg && lastMsg.role === 'assistant' && lastMsg.plan && lastMsg.plan.length > 0) {
-      return lastMsg.plan;
+  const lastUserId = $derived.by(() => {
+    for (let i = store.messages.length - 1; i >= 0; i--) {
+      if (store.messages[i].role === 'user') return store.messages[i].id;
     }
-    return [];
+    return null;
   });
+
+  /** One pass: each assistant row's turn start (preceding user message), instead of a findIndex per row. */
+  const turnStartById = $derived.by(() => {
+    const map = new Map<string, string>();
+    let turnStart: string | null = null;
+    for (const m of store.messages) {
+      if (m.role === 'user') turnStart = m.created_at;
+      else if (turnStart) map.set(m.id, turnStart);
+    }
+    return map;
+  });
+
+  // After a turn ends its plan lives in the final message's activity panel; only show the live plan here.
+  const activePlan = $derived(isStreaming ? store.streamingPlan : []);
 
   const lastQuestionOptions = $derived.by(() => {
     if (isStreaming || hasPendingInput) return null;
@@ -133,6 +180,26 @@
   );
   const chatClanks = $derived(sortChatClanksForFeed(swarmStore.swarmsForChat(store.activeChatId)));
 
+  function isClankOpen(swarmId: string): boolean {
+    return (
+      store.contextDrawerOpen &&
+      store.contextDrawerTab === 'swarm' &&
+      swarmStore.selectedSwarmId === swarmId
+    );
+  }
+
+  // Finished clanks fold into an "N earlier clanks" row so they don't pile up above the live turn.
+  const clankGroups = $derived.by(() => {
+    const latestId = chatClanks.at(-1)?.id ?? null;
+    const visible = [];
+    const earlier = [];
+    for (const c of chatClanks) {
+      if (c.status === 'live' || c.id === latestId || isClankOpen(c.id)) visible.push(c);
+      else earlier.push(c);
+    }
+    return { visible, earlier };
+  });
+
   function toggleClankDrawer(swarmId: string) {
     const alreadyOpen =
       store.contextDrawerOpen &&
@@ -147,37 +214,208 @@
     store.contextDrawerOpen = true;
   }
 
+  const reduceMotion = prefersReducedMotion();
+  const motionMs = (ms: number) => (reduceMotion ? 0 : ms);
+
+  /** Chat id whose cards/rows may animate; set shortly after a switch so history never animates in. */
+  let introChatId: string | null = null;
+  let introTimer: ReturnType<typeof setTimeout> | null = null;
+  function canAnimateIn(chatId: string | null | undefined): boolean {
+    return !reduceMotion && Boolean(chatId) && chatId === introChatId && chatId === store.activeChatId;
+  }
+  function cardIn(chatId: string | null | undefined) {
+    return { y: 4, duration: canAnimateIn(chatId) ? 160 : 0 };
+  }
+  function cardOut(chatId: string | null | undefined) {
+    return { duration: !reduceMotion && chatId === store.activeChatId ? 110 : 0 };
+  }
+
+  // Only optimistic sends animate: history loads, confirmed swaps and the final reply never do.
+  function messageIn(msg: ChatMessage) {
+    return { y: 4, duration: msg.pending && canAnimateIn(msg.chat_id) ? 160 : 0 };
+  }
+
+  interface PendingRestore {
+    chatId: string | null;
+    saved: SavedScrollPosition | null;
+    lastSeenId: string | undefined;
+  }
+  let pendingRestore: PendingRestore | null = null;
+  let scrollChatId: string | null | undefined = undefined;
+
+  function handleStickState(state: StickToBottomState) {
+    showJumpPill = state.showJumpPill;
+    leftBottomAtCount = state.pinned ? null : (leftBottomAtCount ?? store.messages.length);
+  }
+
+  // `update()` replaces every param, so always pass the full set (including the state callback).
+  function stickParams(key: string | null | undefined): StickToBottomParams {
+    return {
+      contentEl: messagesInnerEl,
+      dockEl: composerDockEl,
+      key: key ?? null,
+      onStateChange: handleStickState
+    };
+  }
+
   $effect(() => {
-    // Auto-scroll when messages, streaming content, thoughts, tools, clanks, or cards grow
-    void store.messages.length;
-    void store.streamingContent;
-    void store.streamingPlan;
-    void activePlan.length;
-    void store.streamingStatusLabel;
-    void store.streamingToolCalls.length;
-    void store.activeChatPermissions.length;
-    void store.activeChatApprovals.length;
-    void chatClanks.length;
-    if (isNearBottom && scrollEl) {
-      requestAnimationFrame(() => {
-        if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
-      });
-    }
+    const el = scrollEl;
+    if (!el) return;
+    const controller = untrack(() => createStickToBottomController(el, stickParams(null)));
+    stick = controller;
+    return () => {
+      controller.destroy();
+      if (stick === controller) stick = null;
+    };
   });
 
-  // CHAT-05: each chat opens at its latest message; scroll state must not leak across chats.
   $effect(() => {
-    void store.activeChatId;
-    isNearBottom = true;
-    leftBottomAtCount = null;
-    void tick().then(() => {
-      if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+    void messagesInnerEl;
+    void composerDockEl;
+    untrack(() => stick?.update(stickParams(pendingRestore ? null : scrollChatId)));
+  });
+
+  // Before the DOM swaps chats: stop persisting under the old key and capture the new chat's saved state.
+  $effect.pre(() => {
+    const chatId = store.activeChatId;
+    untrack(() => {
+      if (chatId === scrollChatId) return;
+      scrollChatId = chatId;
+      pendingRestore = {
+        chatId,
+        saved: chatId ? getSavedScrollPosition(chatId) : null,
+        lastSeenId: chatId ? lastSeenMessageIdByChat.get(chatId) : undefined
+      };
+      stick?.update(stickParams(null));
+      leftBottomAtCount = null;
+      activeSelection = null;
+      showEarlierClanks = false;
+      introChatId = null;
+      if (introTimer) clearTimeout(introTimer);
+      introTimer = setTimeout(() => {
+        introChatId = chatId;
+        introTimer = null;
+      }, 400);
+    });
+  });
+
+  $effect(() => () => {
+    if (introTimer) clearTimeout(introTimer);
+  });
+
+  // Once the switched-to chat has rendered: pin if streaming or anything changed while away,
+  // otherwise restore where the reader left an idle chat.
+  $effect(() => {
+    const chatId = store.activeChatId;
+    const msgs = store.messages;
+    const last = msgs.at(-1);
+    const hasScroller = Boolean(scrollEl);
+    untrack(() => {
+      const restore = pendingRestore;
+      if (restore && restore.chatId === chatId && hasScroller && (msgs.length > 0 || !chatId)) {
+        const loaded = !last || last.chat_id === chatId;
+        if (loaded) {
+          pendingRestore = null;
+          const unchanged = Boolean(last) && restore.lastSeenId === last?.id;
+          const forcePin =
+            isStreaming || !unchanged || !restore.saved || restore.saved.pinned;
+          void tick().then(() => {
+            if (!stick || store.activeChatId !== chatId) return;
+            stick.update(stickParams(chatId));
+            if (store.highlightedMessageId) return;
+            if (!forcePin && chatId && restore.saved) {
+              saveScrollPosition(chatId, restore.saved);
+              stick.restoreOrPin(chatId);
+            } else {
+              stick.restoreOrPin(chatId, { forcePin: true });
+            }
+          });
+        }
+      }
+      if (chatId && last && last.chat_id === chatId) lastSeenMessageIdByChat.set(chatId, last.id);
     });
   });
 
   // Follow the user's own message even when they had scrolled up to read history.
   function followOwnSend() {
-    void tick().then(() => scrollToBottom(false));
+    void tick().then(() => stick?.scrollToBottom({ smooth: false }));
+  }
+
+  // Jump-to-message: scroll the target into view, flash it, then hand the highlight back to the store.
+  let flashTimer: ReturnType<typeof setTimeout> | null = null;
+  $effect(() => {
+    const targetId = store.highlightedMessageId;
+    const present = targetId ? store.messages.some((m) => m.id === targetId) : false;
+    if (!targetId || !present || !scrollEl) return;
+    untrack(() => {
+      void tick().then(() => {
+        const row = scrollEl?.querySelector<HTMLElement>(
+          `[data-message-id="${CSS.escape(targetId)}"]`
+        );
+        if (!row) return;
+        stick?.unpin();
+        row.scrollIntoView({ block: 'center', behavior: scrollBehavior(true) });
+        flashMessageId = targetId;
+        if (flashTimer) clearTimeout(flashTimer);
+        flashTimer = setTimeout(() => {
+          flashMessageId = null;
+          flashTimer = null;
+        }, 1600);
+        store.clearHighlightedMessage();
+      });
+    });
+  });
+
+  $effect(() => () => {
+    if (flashTimer) clearTimeout(flashTimer);
+  });
+
+  // Polite completion cue for the main chat; stops flagged by the composer/menu read as "stopped".
+  let streamWatch: { chatId: string | null; streaming: boolean } = { chatId: null, streaming: false };
+  let stopRequestedFor: string | null = null;
+  $effect(() => {
+    const chatId = store.activeChatId;
+    const streaming = isStreaming;
+    untrack(() => {
+      if (streamWatch.chatId === chatId && streamWatch.streaming && !streaming) {
+        completionAnnouncement = stopRequestedFor === chatId ? 'Response stopped' : 'Response complete';
+        stopRequestedFor = null;
+      } else if (streaming) {
+        completionAnnouncement = '';
+      }
+      streamWatch = { chatId, streaming };
+    });
+  });
+
+  $effect(() => {
+    const onStopRequested = (e: Event) => {
+      const detail = (e as CustomEvent<string | null>).detail;
+      stopRequestedFor = detail ?? store.activeChatId;
+    };
+    window.addEventListener('clankers:stop-requested', onStopRequested);
+    const offMenu = window.clankers?.onMenuCommand?.((command) => {
+      if (command === 'stop-generation') stopRequestedFor = store.activeChatId;
+    });
+    return () => {
+      window.removeEventListener('clankers:stop-requested', onStopRequested);
+      offMenu?.();
+    };
+  });
+
+  /** Keep upward wheel inside nested scrollers (tool output, status panel) from unpinning the transcript. */
+  function containNestedWheel(e: WheelEvent) {
+    if (e.deltaY >= 0 || !messagesInnerEl) return;
+    let el = e.target instanceof HTMLElement ? e.target : null;
+    while (el && el !== messagesInnerEl) {
+      if (el.scrollTop > 0 && el.scrollHeight > el.clientHeight + 1) {
+        const overflowY = getComputedStyle(el).overflowY;
+        if (overflowY === 'auto' || overflowY === 'scroll') {
+          e.stopPropagation();
+          return;
+        }
+      }
+      el = el.parentElement;
+    }
   }
 
   const unseenAssistantCount = $derived(
@@ -209,8 +447,7 @@
     await tick();
     const card = scrollEl?.querySelector<HTMLElement>('[data-pending-card]');
     if (!card) return;
-    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    card.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' });
+    card.scrollIntoView({ block: 'center', behavior: scrollBehavior(true) });
     const primary =
       card.querySelector<HTMLElement>('[data-pending-primary]:not(:disabled)') ??
       card.querySelector<HTMLElement>('button:not(:disabled)');
@@ -221,18 +458,11 @@
     if (hasPendingInput) {
       void jumpToPendingInput();
     } else {
-      scrollToBottom(true);
+      stick?.scrollToBottom({ smooth: true });
     }
   }
 
   function handleScroll() {
-    if (!scrollEl) return;
-    const dist = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
-    const near = dist < 120;
-    if (near !== isNearBottom) {
-      leftBottomAtCount = near ? null : store.messages.length;
-    }
-    isNearBottom = near;
     if (activeSelection) {
       updateSelectionToolbar();
     }
@@ -308,27 +538,41 @@
     };
   }
 
-  $effect(() => {
-    void store.activeChatId;
-    activeSelection = null;
-  });
-
+  // Show/reposition only once a selection gesture ends (mouseup/keyup), so the toolbar doesn't chase
+  // the cursor mid-drag; selectionchange only hides it when the selection collapses or leaves the transcript.
   $effect(() => {
     const onSelectionChange = () => {
+      if (!activeSelection) return;
+      const sel = window.getSelection();
+      const inside =
+        sel && !sel.isCollapsed && sel.rangeCount > 0 && messagesInnerEl?.contains(sel.getRangeAt(0).commonAncestorContainer);
+      if (!inside) activeSelection = null;
+    };
+    // Defer past the `click` that ends the drag, or the freshly mounted toolbar reads it as an outside click.
+    let mouseupTimer: ReturnType<typeof setTimeout> | null = null;
+    const onMouseUp = () => {
+      if (mouseupTimer) clearTimeout(mouseupTimer);
+      mouseupTimer = setTimeout(() => {
+        mouseupTimer = null;
+        updateSelectionToolbar();
+      }, 0);
+    };
+    const onKeyUp = () => {
       updateSelectionToolbar();
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && activeSelection) {
-        clearSelectionToolbar(true);
-      }
+    const onResize = () => {
+      if (activeSelection) updateSelectionToolbar();
     };
     document.addEventListener('selectionchange', onSelectionChange);
-    window.addEventListener('resize', onSelectionChange);
-    window.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mouseup', onMouseUp);
+    document.addEventListener('keyup', onKeyUp);
+    window.addEventListener('resize', onResize);
     return () => {
+      if (mouseupTimer) clearTimeout(mouseupTimer);
       document.removeEventListener('selectionchange', onSelectionChange);
-      window.removeEventListener('resize', onSelectionChange);
-      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mouseup', onMouseUp);
+      document.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('resize', onResize);
     };
   });
 
@@ -344,45 +588,6 @@
     const { text, sourceMessageId } = activeSelection;
     clearSelectionToolbar(true);
     store.startSideChat(text, sourceMessageId);
-  }
-
-  function scrollToBottom(smooth = true) {
-    if (!scrollEl) return;
-    scrollEl.scrollTo({
-      top: scrollEl.scrollHeight,
-      behavior: smooth ? 'smooth' : 'auto'
-    });
-    isNearBottom = true;
-    leftBottomAtCount = null;
-  }
-
-  function handleStreamingMarkdownClick(e: MouseEvent) {
-    handleMarkdownClickEvent(e, {
-      onOpenFile: (filePath, lineStart, lineEnd) =>
-        void store.openDocFile(filePath, lineStart, lineEnd),
-      onCopyCode: async (code) => {
-        try {
-          if (window.clankers?.copyText) {
-            await window.clankers.copyText(code);
-          } else {
-            await navigator.clipboard.writeText(code);
-          }
-          store.showToast('Code copied', { variant: 'success' });
-          return true;
-        } catch (err) {
-          const reason = err instanceof Error && err.message ? `: ${err.message}` : '';
-          store.showToast(`Couldn't copy code${reason}`, { variant: 'error' });
-          return false;
-        }
-      },
-      onOpenUrl: (url) => {
-        if (window.clankers?.openExternal) {
-          void window.clankers.openExternal(url);
-        } else {
-          window.open(url, '_blank', 'noopener,noreferrer');
-        }
-      }
-    });
   }
 
   function handleDrop(e: DragEvent) {
@@ -407,6 +612,17 @@
     };
   }
 </script>
+
+{#snippet liveStatus()}
+  <StreamingStatusRow
+    label={store.streamingStatusLabel}
+    startedAt={store.streamingStartedAt ?? Date.now()}
+    toolCalls={store.streamingToolCalls}
+    thoughts={store.streamingThoughts}
+    {hasPendingInput}
+    onJumpToPending={() => void jumpToPendingInput()}
+  />
+{/snippet}
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <section
@@ -433,6 +649,7 @@
       />
     {/if}
     <div class="sr-only" aria-live="assertive" aria-atomic="true">{pendingAnnouncement}</div>
+    <div class="sr-only" aria-live="polite" aria-atomic="true">{completionAnnouncement}</div>
     {#if dragOver}
       <div class="drop-overlay">
         <Upload size={26} />
@@ -487,54 +704,56 @@
         onscroll={handleScroll}
       >
         <header class="chat-header" aria-label="Active chat header">
-          <ChatStatusIcon status={sessionStatus} seed={chat.id} size={16} />
+          <!-- The live status row is this surface's single animated busy indicator while streaming. -->
+          <ChatStatusIcon status={sessionStatus} seed={chat.id} size={16} still={isStreaming} />
           <h1 class="chat-header-title" title={chat.title}>{chat.title}</h1>
         </header>
 
         <div class="messages-body">
-          <div
-            class="messages-inner"
-            bind:this={messagesInnerEl}
-            onmouseup={updateSelectionToolbar}
-            onkeyup={updateSelectionToolbar}
-          >
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="messages-inner" bind:this={messagesInnerEl} onwheel={containNestedWheel}>
             {#each store.messages as msg (msg.id)}
-              <MessageItem
-                message={msg}
-                isLastAssistant={msg.id === lastAssistantId}
-                contentOverride={activeQuestionOptions?.messageId === msg.id
-                  ? activeQuestionOptions.remainingMarkdown
-                  : null}
-              />
+              <div class="msg-slot" in:fly={messageIn(msg)}>
+                <MessageItem
+                  message={msg}
+                  isLastAssistant={msg.id === lastAssistantId}
+                  isLastUser={msg.id === lastUserId}
+                  turnStartedAt={turnStartById.get(msg.id) ?? null}
+                  highlighted={msg.id === flashMessageId}
+                  contentOverride={activeQuestionOptions?.messageId === msg.id
+                    ? activeQuestionOptions.remainingMarkdown
+                    : null}
+                />
+              </div>
             {/each}
 
-            {#if isStreaming && streamHtml}
-              <article
-                class="streaming-row"
-                aria-label={hasPendingInput ? 'Assistant waiting for your input' : 'Assistant responding'}
-                aria-busy={hasPendingInput ? undefined : 'true'}
-              >
-                <!-- svelte-ignore a11y_click_events_have_key_events -->
-                <!-- svelte-ignore a11y_no_static_element_interactions -->
-                <div
-                  class="md-content assistant-content streaming-content selectable"
-                  onclick={handleStreamingMarkdownClick}
-                >{@html streamHtml}</div>
-              </article>
+            {#if streamingShell}
+              <div class="msg-slot" in:fly|global={cardIn(streamingShell.chat_id)}>
+                <MessageItem
+                  message={streamingShell}
+                  streaming
+                  {hasPendingInput}
+                  streamingFooter={liveStatus}
+                />
+              </div>
             {/if}
 
             {#if store.activeChatPermissions.length > 0}
-              <div class="inline-cards" aria-label="Pending permission requests">
+              <div class="inline-cards" role="group" aria-label="Pending permission requests">
                 {#each store.activeChatPermissions as perm (perm.id)}
-                  <PermissionCard permission={perm} />
+                  <div in:fly|global={cardIn(perm.chat_id)} out:fade|global={cardOut(perm.chat_id)}>
+                    <PermissionCard permission={perm} />
+                  </div>
                 {/each}
               </div>
             {/if}
 
             {#if store.activeChatApprovals.length > 0}
-              <div class="inline-cards" aria-label="Pending approval requests">
+              <div class="inline-cards" role="group" aria-label="Pending approval requests">
                 {#each store.activeChatApprovals as appr (appr.id)}
-                  <ApprovalCard approval={appr} />
+                  <div in:fly|global={cardIn(appr.chat_id)} out:fade|global={cardOut(appr.chat_id)}>
+                    <ApprovalCard approval={appr} />
+                  </div>
                 {/each}
               </div>
             {/if}
@@ -584,43 +803,61 @@
             {/if}
 
             {#if activePlan.length > 0}
-              <TaskPlanCard entries={activePlan} live={isStreaming} />
-            {/if}
-
-            {#if chatClanks.length > 0}
-              <div class="inline-cards" role="region" aria-label="Active clanks">
-                {#each chatClanks as clank (clank.id)}
-                  <ClankLaunchCard
-                    swarm={clank}
-                    snapshot={swarmStore.snapshot?.meta.id === clank.id ? swarmStore.snapshot : null}
-                    isOpen={store.contextDrawerOpen &&
-                      store.contextDrawerTab === 'swarm' &&
-                      swarmStore.selectedSwarmId === clank.id}
-                    onToggle={() => toggleClankDrawer(clank.id)}
-                  />
-                {/each}
+              <!-- Collapses (rather than vanishing) at chat:done so a pinned transcript glides instead of jumping. -->
+              <div out:slide|global={{ duration: canAnimateIn(store.activeChatId) ? 180 : 0 }}>
+                <TaskPlanCard entries={activePlan} live={isStreaming} />
               </div>
             {/if}
 
-            {#if isStreaming}
-              <div class="streaming-status-row" aria-busy={hasPendingInput ? undefined : 'true'}>
-                <StreamingStatusRow
-                  label={store.streamingStatusLabel}
-                  startedAt={store.streamingStartedAt ?? Date.now()}
-                  toolCalls={store.streamingToolCalls}
-                  thoughts={store.streamingThoughts}
-                  {hasPendingInput}
-                  onJumpToPending={() => void jumpToPendingInput()}
-                />
+            {#if chatClanks.length > 0}
+              {@const earlierCount = clankGroups.earlier.length}
+              <div class="inline-cards" role="region" aria-label="Clanks">
+                {#if earlierCount > 0}
+                  <button
+                    type="button"
+                    class="earlier-clanks-toggle"
+                    class:expanded={showEarlierClanks}
+                    aria-expanded={showEarlierClanks}
+                    onclick={() => (showEarlierClanks = !showEarlierClanks)}
+                  >
+                    <ChevronRight size={12} class="earlier-chevron" aria-hidden="true" />
+                    <span>{earlierCount} earlier {earlierCount === 1 ? 'clank' : 'clanks'}</span>
+                  </button>
+                  {#if showEarlierClanks}
+                    {#each clankGroups.earlier as clank (clank.id)}
+                      <div in:fly|global={{ y: 4, duration: motionMs(160) }}>
+                        <ClankLaunchCard
+                          swarm={clank}
+                          snapshot={swarmStore.snapshot?.meta.id === clank.id ? swarmStore.snapshot : null}
+                          isOpen={isClankOpen(clank.id)}
+                          attentionCount={swarmStore.attentionCountForSwarm(clank.id)}
+                          onToggle={() => toggleClankDrawer(clank.id)}
+                        />
+                      </div>
+                    {/each}
+                  {/if}
+                {/if}
+                {#each clankGroups.visible as clank (clank.id)}
+                  <div in:fly|global={cardIn(clank.chat_id)}>
+                    <ClankLaunchCard
+                      swarm={clank}
+                      snapshot={swarmStore.snapshot?.meta.id === clank.id ? swarmStore.snapshot : null}
+                      isOpen={isClankOpen(clank.id)}
+                      attentionCount={swarmStore.attentionCountForSwarm(clank.id)}
+                      onToggle={() => toggleClankDrawer(clank.id)}
+                    />
+                  </div>
+                {/each}
               </div>
             {/if}
           </div>
         </div>
 
-        <div class="composer-dock">
-          {#if !isNearBottom}
+        <div class="composer-dock" bind:this={composerDockEl}>
+          {#if showJumpPill}
             <button
               type="button"
+              transition:fly={{ y: 6, duration: motionMs(140) }}
               class="scroll-to-bottom-btn"
               class:needs-input={hasPendingInput}
               onclick={handleScrollPillClick}
@@ -660,6 +897,7 @@
               </button>
             {/if}
             {#if activeQuestionOptions}
+              <div in:fly|global={cardIn(chat.id)}>
               <QuestionOptionsCard
                 messageId={activeQuestionOptions.messageId}
                 questions={activeQuestionOptions.questions}
@@ -679,6 +917,7 @@
                   })
                 }
               />
+              </div>
             {/if}
             <ChatComposer bind:this={composerRef} placeholder="Reply..." onSent={followOwnSend} />
           </div>
@@ -894,28 +1133,51 @@
     flex-direction: column;
   }
 
-  .streaming-row {
-    padding: 5px 0;
-    min-width: 0;
-    max-width: 100%;
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-
-  .streaming-status-row {
-    padding: 5px 0;
+  .msg-slot {
     min-width: 0;
     max-width: 100%;
   }
 
-  .streaming-content {
-    min-width: 0;
-    max-width: 100%;
-    overflow-wrap: anywhere;
-    font-size: 14px;
-    line-height: 1.62;
+  /* 20px between turns, ~8px between rows within a turn. */
+  .msg-slot:not(:first-child) :global(.msg-row.user) {
+    padding-top: 20px;
+  }
+
+  .earlier-clanks-toggle {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 26px;
+    padding: 2px 8px 2px 4px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    transition:
+      background-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+      color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .earlier-clanks-toggle:hover {
+    background: var(--bg-surface-hover);
     color: var(--text-primary);
+  }
+
+  .earlier-clanks-toggle:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  .earlier-clanks-toggle :global(.earlier-chevron) {
+    transition: transform var(--motion-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .earlier-clanks-toggle.expanded :global(.earlier-chevron) {
+    transform: rotate(90deg);
   }
 
   .inline-cards {
@@ -999,7 +1261,7 @@
     align-items: center;
     gap: 4px;
     font-size: 11px;
-    color: var(--accent-color);
+    color: var(--accent-text);
     text-decoration: none;
     overflow: hidden;
   }
@@ -1045,7 +1307,15 @@
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
     cursor: pointer;
     z-index: 30;
-    transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    transition:
+      background-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+      color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+      border-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .scroll-to-bottom-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
   }
 
   .scroll-to-bottom-btn:hover {

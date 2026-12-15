@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { Search, MessageSquare, MessageSquareText, RotateCw } from 'lucide-svelte';
+  import { Search, MessageSquare, MessageSquareText, RotateCw, Archive, Command } from 'lucide-svelte';
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
   import Modal from './Modal.svelte';
@@ -21,14 +21,37 @@
   let timer: ReturnType<typeof setTimeout> | null = null;
   let requestSeq = 0;
 
+  /** Handled by App.svelte's `clankers:command` listener so shell-owned state stays in one place. */
+  type PaletteCommand =
+    | 'new-chat'
+    | 'settings'
+    | 'toggle-sidebar'
+    | 'toggle-panel'
+    | 'toggle-theme'
+    | 'view-team'
+    | 'view-clanks';
+
   interface Hit {
     key: string;
     optionId: string;
     chatId: string;
     title: string;
     subtitle: string;
-    kind: 'chat' | 'message';
+    kind: 'chat' | 'message' | 'command';
+    messageId?: string;
+    command?: PaletteCommand;
+    archived?: boolean;
   }
+
+  const COMMANDS: { command: PaletteCommand; title: string; subtitle: string }[] = [
+    { command: 'new-chat', title: 'New chat', subtitle: 'Start a fresh conversation' },
+    { command: 'settings', title: 'Settings', subtitle: 'Open preferences' },
+    { command: 'toggle-theme', title: 'Toggle theme', subtitle: 'Switch between light and dark' },
+    { command: 'toggle-sidebar', title: 'Toggle sidebar', subtitle: 'Show or hide the chat list' },
+    { command: 'toggle-panel', title: 'Toggle right panel', subtitle: 'Show or hide the context drawer' },
+    { command: 'view-team', title: 'View Team', subtitle: 'Open the Team workspace' },
+    { command: 'view-clanks', title: 'View Clanks', subtitle: 'Open the Clank workspace' }
+  ];
 
   interface HitGroup {
     id: string;
@@ -51,23 +74,52 @@
 
   const trimmed = $derived(query.trim());
 
+  const commandHits = $derived.by((): Hit[] => {
+    const q = trimmed.toLowerCase();
+    return COMMANDS.filter((c) => !q || c.title.toLowerCase().includes(q)).map((c) => ({
+      ...makeHit(`cmd-${c.command}`, '', c.title, c.subtitle, 'command'),
+      command: c.command
+    }));
+  });
+
   const groups = $derived.by((): HitGroup[] => {
+    const out: HitGroup[] = [];
     if (!trimmed) {
       const recent = store.chats
-        .filter((c) => !c.archived)
+        .filter((c) => !c.archived && !c.parent_chat_id)
         .slice(0, RECENT_LIMIT)
         .map((c) => makeHit(`c-${c.id}`, c.id, c.title, c.last_message_preview || 'Open chat', 'chat'));
-      return recent.length ? [{ id: 'search-group-recent', label: 'Recent chats', hits: recent }] : [];
+      if (recent.length) out.push({ id: 'search-group-recent', label: 'Recent chats', hits: recent });
+      if (commandHits.length) out.push({ id: 'search-group-commands', label: 'Commands', hits: commandHits });
+      return out;
     }
-    const chats = results.chats.map((c) =>
-      makeHit(`c-${c.id}`, c.id, c.title, c.last_message_preview || 'Chat', 'chat')
-    );
-    const messages = results.messages.map((m) =>
-      makeHit(`m-${m.id}`, m.chat_id, m.chat_title, m.snippet, 'message')
-    );
-    const out: HitGroup[] = [];
+    const archivedIds = new Set(store.chats.filter((c) => c.archived).map((c) => c.id));
+    const chats: Hit[] = [];
+    const archived: Hit[] = [];
+    for (const c of results.chats) {
+      const hit = makeHit(`c-${c.id}`, c.id, c.title, c.last_message_preview || 'Chat', 'chat');
+      if (archivedIds.has(c.id)) archived.push({ ...hit, archived: true });
+      else chats.push(hit);
+    }
+    // The backend may skip archived chats, so also match them locally by title.
+    const q = trimmed.toLowerCase();
+    const seen = new Set(archived.map((h) => h.chatId));
+    for (const c of store.chats) {
+      if (!c.archived || seen.has(c.id) || !c.title.toLowerCase().includes(q)) continue;
+      archived.push({
+        ...makeHit(`c-${c.id}`, c.id, c.title, c.last_message_preview || 'Archived chat', 'chat'),
+        archived: true
+      });
+    }
+    const messages = results.messages.map((m) => ({
+      ...makeHit(`m-${m.id}`, m.chat_id, m.chat_title, m.snippet, 'message'),
+      messageId: m.id
+    }));
     if (chats.length) out.push({ id: 'search-group-chats', label: 'Chats', hits: chats });
     if (messages.length) out.push({ id: 'search-group-messages', label: 'Messages', hits: messages });
+    if (archived.length) out.push({ id: 'search-group-archived', label: 'Archived chats', hits: archived });
+    // After content hits so Enter on a typed chat title never fires a command by surprise.
+    if (commandHits.length) out.push({ id: 'search-group-commands', label: 'Commands', hits: commandHits });
     return out;
   });
 
@@ -81,7 +133,7 @@
     if (error) return `Search failed. ${error}`;
     if (loading) return 'Searching…';
     if (!trimmed) return '';
-    if (hits.length === 0) return 'No matching chats or messages';
+    if (hits.length === 0) return 'No matching chats, messages or commands';
     return `${hits.length} result${hits.length === 1 ? '' : 's'}`;
   });
 
@@ -163,6 +215,16 @@
 
   async function selectHit(hit: Hit) {
     close();
+    if (hit.kind === 'command' && hit.command) {
+      window.dispatchEvent(
+        new CustomEvent('clankers:command', { detail: { command: hit.command } })
+      );
+      return;
+    }
+    if (hit.kind === 'message' && hit.messageId) {
+      await store.jumpToMessage(hit.chatId, hit.messageId);
+      return;
+    }
     await store.selectChat(hit.chatId);
   }
 
@@ -193,15 +255,15 @@
   {/each}
 {/snippet}
 
-<Modal open={true} onClose={close} title="Search" maxWidth="560px">
+<Modal open={true} onClose={close} title="Search" maxWidth="560px" topAnchored={true}>
   <div class="search-input-row">
     <Search size={16} class="search-ico" aria-hidden="true" />
     <input
       bind:this={inputEl}
       type="text"
       bind:value={query}
-      placeholder="Search chats and messages…"
-      aria-label="Search chats and messages"
+      placeholder="Search chats, messages and commands…"
+      aria-label="Search chats, messages and commands"
       role="combobox"
       aria-autocomplete="list"
       aria-expanded={hits.length > 0}
@@ -256,7 +318,11 @@
               onmousedown={(e) => e.preventDefault()}
               onclick={() => void selectHit(hit)}
             >
-              {#if hit.kind === 'chat'}
+              {#if hit.kind === 'command'}
+                <Command size={14} class="hit-ico" aria-hidden="true" />
+              {:else if hit.archived}
+                <Archive size={14} class="hit-ico" aria-hidden="true" />
+              {:else if hit.kind === 'chat'}
                 <MessageSquare size={14} class="hit-ico" aria-hidden="true" />
               {:else}
                 <MessageSquareText size={14} class="hit-ico" aria-hidden="true" />
@@ -273,7 +339,7 @@
 
     {#if showEmpty}
       <div class="search-empty">
-        {trimmed ? 'No matching chats or messages' : 'No chats yet'}
+        {trimmed ? 'No matching chats, messages or commands' : 'No chats yet'}
       </div>
     {/if}
   </div>
@@ -360,7 +426,7 @@
   .search-listbox {
     max-height: 360px;
     overflow-y: auto;
-    transition: opacity 120ms ease;
+    transition: opacity var(--motion-fast) ease;
   }
 
   .search-listbox.stale {
@@ -373,7 +439,7 @@
 
   .hit-group-label {
     padding: 6px 10px 4px;
-    font-size: 11px;
+    font-size: var(--text-xs);
     font-weight: 600;
     letter-spacing: 0.04em;
     text-transform: uppercase;

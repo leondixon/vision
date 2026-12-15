@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { X, Plus, Play, Trash2, Clock, AlertTriangle, FolderOpen } from 'lucide-svelte';
-  import { untrack } from 'svelte';
-  import { focusTrap } from '../focusTrap';
+  import { Plus, Play, Trash2, AlertTriangle, FolderOpen } from 'lucide-svelte';
+  import { tick, untrack } from 'svelte';
+  import Modal from './Modal.svelte';
+  import { registerEscapeLayer } from '../escapeStack';
   import { store } from '../stores/app.svelte';
   import { teamStore } from '../stores/team.svelte';
   import type { PersonaRuntime, TeamPersona, UpsertPersonaInput } from '../teamTypes';
@@ -21,7 +22,7 @@
   const RUNTIMES: { id: PersonaRuntime; label: string; hint: string }[] = [
     { id: 'llm', label: 'LLM / Cloud Brain', hint: 'Lightweight reasoning loop, no tools' },
     { id: 'acp', label: 'ACP Agent', hint: 'A coding agent with tools, in its own workspace' },
-    { id: 'cursor', label: 'Grok (Cursor CLI)', hint: 'Grok via the Cursor agent CLI' }
+    { id: 'cursor', label: 'Cursor (Grok)', hint: 'Cursor CLI runtime running the Grok model' }
   ];
 
   const ACCENTS = [
@@ -66,7 +67,6 @@
   let avatar = $state<RobotAvatarId>(ROBOT_AVATARS[0].id);
   let scheduleMinutes = $state(0);
   let sources = $state<string[]>(['linear']);
-  let enabled = $state(true);
   let systemPrompt = $state('');
   let runtime = $state<PersonaRuntime>('llm');
   let agentId = $state('');
@@ -93,6 +93,22 @@
   let confirmingDelete = $state(false);
   let formError = $state<string | null>(null);
 
+  type FieldKey = 'name' | 'role' | 'prompt' | 'agent';
+  const FIELD_INPUT_IDS: Record<FieldKey, string> = {
+    name: 'persona-name',
+    role: 'persona-role',
+    prompt: 'persona-prompt',
+    agent: 'persona-agent'
+  };
+  let fieldErrors = $state<Partial<Record<FieldKey, string>>>({});
+
+  let baseline = $state('');
+  const dirty = $derived(serializeForm() !== baseline);
+
+  /** Deferred action (switch persona / new persona / cancel) awaiting "discard unsaved changes". */
+  let pendingDiscard = $state<(() => void) | null>(null);
+  let keepEditingBtn = $state<HTMLButtonElement | null>(null);
+
   const derivedInitials = $derived(deriveInitials(name));
   const scheduleOptions = $derived(
     SCHEDULES.some((s) => s.minutes === scheduleMinutes)
@@ -113,14 +129,69 @@
       : ROBOT_AVATARS[teamStore.personas.length % ROBOT_AVATARS.length].id;
     scheduleMinutes = persona?.scheduleMinutes ?? 0;
     sources = persona ? [...persona.sources] : ['linear'];
-    enabled = persona?.enabled ?? true;
     systemPrompt = persona?.systemPrompt ?? '';
     runtime = persona?.runtime ?? 'llm';
     agentId = persona?.agentId ?? '';
     model = persona?.model ?? '';
     formError = null;
+    fieldErrors = {};
     confirmingDelete = false;
+    pendingDiscard = null;
+    baseline = serializeForm();
   }
+
+  function serializeForm(): string {
+    return JSON.stringify([
+      name,
+      role,
+      initials,
+      accent,
+      avatar,
+      scheduleMinutes,
+      [...sources].sort(),
+      systemPrompt,
+      runtime,
+      runtime === 'acp' ? agentId : '',
+      runtime === 'llm' ? '' : model
+    ]);
+  }
+
+  function clearFieldError(key: FieldKey) {
+    if (!fieldErrors[key]) return;
+    fieldErrors = { ...fieldErrors, [key]: undefined };
+  }
+
+  async function guardDiscard(action: () => void) {
+    if (busy) return;
+    if (!dirty) {
+      action();
+      return;
+    }
+    pendingDiscard = action;
+    await tick();
+    keepEditingBtn?.focus();
+  }
+
+  function confirmDiscard() {
+    const action = pendingDiscard;
+    pendingDiscard = null;
+    action?.();
+  }
+
+  function keepEditing() {
+    pendingDiscard = null;
+    requestAnimationFrame(() => document.getElementById('persona-name')?.focus());
+  }
+
+  // Registered after Modal's own layer, so LIFO order makes Escape back out of this bar first.
+  $effect(() => {
+    if (!pendingDiscard) return;
+    return untrack(() =>
+      registerEscapeLayer('team-persona-pending-discard', () => {
+        keepEditing();
+      })
+    );
+  });
 
   function deriveInitials(value: string): string {
     const words = value.trim().split(/\s+/).filter(Boolean);
@@ -158,25 +229,24 @@
   }
 
   function editPersona(id: string) {
-    if (busy) return;
-    editingId = id;
-    loadForm(teamStore.getPersona(id));
+    if (busy || id === editingId) return;
+    void guardDiscard(() => {
+      editingId = id;
+      loadForm(teamStore.getPersona(id));
+    });
   }
 
   function startNew() {
-    if (busy) return;
-    editingId = null;
-    loadForm(undefined);
-    requestAnimationFrame(() => document.getElementById('persona-name')?.focus());
+    if (busy || isNew) return;
+    void guardDiscard(() => {
+      editingId = null;
+      loadForm(undefined);
+      requestAnimationFrame(() => document.getElementById('persona-name')?.focus());
+    });
   }
 
-  function cancelEdit() {
-    if (busy) return;
-    if (isNew && teamStore.personas.length > 0) {
-      editPersona(teamStore.personas[0].id);
-      return;
-    }
-    loadForm(editingPersona);
+  function cancel() {
+    void guardDiscard(close);
   }
 
   function toggleSource(id: string, checked: boolean) {
@@ -187,7 +257,6 @@
     const next = input.checked;
     try {
       await teamStore.updatePersona(persona.id, { enabled: next });
-      if (persona.id === editingId) enabled = next;
     } catch (err) {
       input.checked = persona.enabled;
       store.showToast(errorMessage(err, `Failed to update ${persona.name}`), 4000);
@@ -208,12 +277,21 @@
     const trimmedName = name.trim();
     const trimmedRole = role.trim();
     const trimmedPrompt = systemPrompt.trim();
-    if (!trimmedName || !trimmedRole || !trimmedPrompt) {
-      formError = 'Name, role, and system prompt are required.';
-      return;
-    }
+    const errors: Partial<Record<FieldKey, string>> = {};
+    if (!trimmedName) errors.name = 'Give this persona a name.';
+    if (!trimmedRole) errors.role = 'Describe the role, e.g. "PM" or "QA".';
     if (runtime === 'acp' && !agentId) {
-      formError = 'Choose which agent this persona runs on.';
+      errors.agent =
+        agentOptions.length === 0
+          ? 'No enabled agents. Add one in Settings first.'
+          : 'Choose which agent this persona runs on.';
+    }
+    if (!trimmedPrompt) errors.prompt = 'Write a system prompt so the persona knows what to do.';
+    fieldErrors = errors;
+    const firstInvalid = (Object.keys(FIELD_INPUT_IDS) as FieldKey[]).find((k) => errors[k]);
+    if (firstInvalid) {
+      formError = null;
+      document.getElementById(FIELD_INPUT_IDS[firstInvalid])?.focus();
       return;
     }
 
@@ -224,7 +302,7 @@
       accent,
       avatar,
       systemPrompt: trimmedPrompt,
-      enabled,
+      enabled: editingPersona?.enabled ?? true,
       scheduleMinutes,
       sources: [...sources],
       runtime,
@@ -271,16 +349,15 @@
     }
   }
 
-  function handleDialogKeydown(e: KeyboardEvent) {
-    if (e.key !== 'Escape') return;
-    e.preventDefault();
-    e.stopPropagation();
-    if (confirmingDelete) {
-      confirmingDelete = false;
-      return;
-    }
-    close();
-  }
+  $effect(() => {
+    if (!confirmingDelete) return;
+    return untrack(() =>
+      registerEscapeLayer('team-persona-confirm-delete', () => {
+        if (deleting || busy) return false;
+        confirmingDelete = false;
+      })
+    );
+  });
 
   function handleListKeydown(e: KeyboardEvent) {
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
@@ -357,32 +434,16 @@
   }
 </script>
 
-<!-- svelte-ignore a11y_click_events_have_key_events -->
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<div use:portal class="modal-backdrop" onclick={close}>
-  <div
-    use:focusTrap
-    class="modal-card"
-    role="dialog"
-    aria-modal="true"
-    aria-labelledby="persona-modal-title"
-    aria-describedby="persona-modal-desc"
-    tabindex="-1"
-    onclick={(e) => e.stopPropagation()}
-    onkeydown={handleDialogKeydown}
+<div use:portal class="persona-modal-portal">
+  <Modal
+    open={true}
+    onClose={close}
+    title="Team Personas"
+    subtitle="Scheduled personas that watch your sources and check in on a cadence."
+    maxWidth="760px"
+    {dirty}
+    submitting={busy}
   >
-    <header class="modal-header">
-      <div>
-        <h2 id="persona-modal-title">Team Personas</h2>
-        <p id="persona-modal-desc" class="modal-sub">
-          Configure who's on your AI team, what they watch, and how often they check in.
-        </p>
-      </div>
-      <button type="button" class="close-btn" onclick={close} aria-label="Close team personas">
-        <X size={16} aria-hidden="true" />
-      </button>
-    </header>
-
     <div class="modal-layout">
       <nav class="persona-nav" aria-label="Personas">
         <button type="button" class="new-btn" onclick={startNew} aria-pressed={isNew}>
@@ -391,7 +452,7 @@
         </button>
 
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-        <ul bind:this={listEl} class="persona-list" onkeydown={handleListKeydown}>
+        <ul bind:this={listEl} class="persona-list" role="list" onkeydown={handleListKeydown}>
           {#each teamStore.personas as persona (persona.id)}
             {@const active = persona.id === editingId}
             {@const running = teamStore.isPersonaRunning(persona.id)}
@@ -435,7 +496,8 @@
                   class="switch"
                   checked={persona.enabled}
                   aria-checked={persona.enabled}
-                  aria-label={`Enable ${persona.name}`}
+                  aria-label={`Enable ${persona.name} (included in scheduled and Run Check runs)`}
+                  title="Enabled personas are included in scheduled and Run Check runs"
                   onchange={(e) => void toggleEnabled(persona, e.currentTarget)}
                 />
                 <button
@@ -461,13 +523,41 @@
         </ul>
       </nav>
 
-      <form class="persona-form" aria-labelledby="persona-form-title" onsubmit={(e) => void save(e)}>
+      <form
+        id="persona-form"
+        class="persona-form"
+        aria-labelledby="persona-form-title"
+        novalidate
+        onsubmit={(e) => void save(e)}
+      >
         <h3 id="persona-form-title" class="form-title">
           {isNew ? 'New persona' : `Edit ${editingPersona?.name ?? 'persona'}`}
           {#if editingPersona?.isBuiltin}
             <span class="builtin-badge">Built-in</span>
           {/if}
+          {#if dirty}
+            <span class="unsaved-badge">Unsaved</span>
+          {/if}
         </h3>
+
+        {#if pendingDiscard}
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+          <div
+            class="discard-bar"
+            role="group"
+            aria-labelledby="persona-discard-text"
+          >
+            <p id="persona-discard-text" role="alert">
+              Discard unsaved changes to {isNew ? 'this new persona' : (editingPersona?.name ?? 'this persona')}?
+            </p>
+            <div class="discard-actions">
+              <button type="button" class="btn-secondary" bind:this={keepEditingBtn} onclick={keepEditing}>
+                Keep editing
+              </button>
+              <button type="button" class="btn-danger confirm" onclick={confirmDiscard}>Discard</button>
+            </div>
+          </div>
+        {/if}
 
         {#if formError}
           <p class="form-err" role="alert">{formError}</p>
@@ -476,11 +566,35 @@
         <div class="field-pair">
           <div class="field">
             <label for="persona-name">Name</label>
-            <input id="persona-name" type="text" bind:value={name} placeholder="Maya" required />
+            <input
+              id="persona-name"
+              type="text"
+              bind:value={name}
+              placeholder="Maya"
+              aria-required="true"
+              aria-invalid={fieldErrors.name ? 'true' : undefined}
+              aria-describedby={fieldErrors.name ? 'persona-name-error' : undefined}
+              oninput={() => clearFieldError('name')}
+            />
+            {#if fieldErrors.name}
+              <span id="persona-name-error" class="field-error">{fieldErrors.name}</span>
+            {/if}
           </div>
           <div class="field">
             <label for="persona-role">Role</label>
-            <input id="persona-role" type="text" bind:value={role} placeholder="PM" required />
+            <input
+              id="persona-role"
+              type="text"
+              bind:value={role}
+              placeholder="PM"
+              aria-required="true"
+              aria-invalid={fieldErrors.role ? 'true' : undefined}
+              aria-describedby={fieldErrors.role ? 'persona-role-error' : undefined}
+              oninput={() => clearFieldError('role')}
+            />
+            {#if fieldErrors.role}
+              <span id="persona-role-error" class="field-error">{fieldErrors.role}</span>
+            {/if}
           </div>
         </div>
 
@@ -543,7 +657,14 @@
             {#if runtime === 'acp'}
               <div class="field">
                 <label for="persona-agent">Agent</label>
-                <select id="persona-agent" bind:value={agentId} required>
+                <select
+                  id="persona-agent"
+                  bind:value={agentId}
+                  aria-required="true"
+                  aria-invalid={fieldErrors.agent ? 'true' : undefined}
+                  aria-describedby={fieldErrors.agent ? 'persona-agent-error' : undefined}
+                  onchange={() => clearFieldError('agent')}
+                >
                   {#if agentOptions.length === 0}
                     <option value="" disabled>No enabled agents — add one in Settings</option>
                   {/if}
@@ -551,6 +672,9 @@
                     <option value={agent.id}>{agent.name}</option>
                   {/each}
                 </select>
+                {#if fieldErrors.agent}
+                  <span id="persona-agent-error" class="field-error">{fieldErrors.agent}</span>
+                {/if}
               </div>
             {/if}
             <div class="field">
@@ -603,7 +727,7 @@
             bind:this={avatarsEl}
             class="avatar-options"
             role="radiogroup"
-            aria-label="Robot avatar"
+            aria-labelledby="persona-avatar-label"
           >
             {#each ROBOT_AVATARS as opt, idx (opt.id)}
               {@const checked = avatar === opt.id}
@@ -687,22 +811,6 @@
           {/each}
         </fieldset>
 
-        <label class="check-row switch-row" for="persona-enabled">
-          <input
-            id="persona-enabled"
-            type="checkbox"
-            role="switch"
-            class="switch"
-            aria-checked={enabled}
-            bind:checked={enabled}
-          />
-          <span class="check-label">Enabled</span>
-          <span class="field-hint">
-            <Clock size={11} aria-hidden="true" />
-            Included in scheduled and "Run Check" runs
-          </span>
-        </label>
-
         <div class="field">
           <label for="persona-prompt">System prompt</label>
           <textarea
@@ -710,11 +818,22 @@
             rows="6"
             bind:value={systemPrompt}
             placeholder="You are a pragmatic PM. Scan Linear for unblocked, small tickets and suggest one focused coding chat at a time…"
-            required
+            aria-required="true"
+            aria-invalid={fieldErrors.prompt ? 'true' : undefined}
+            aria-describedby={fieldErrors.prompt ? 'persona-prompt-error' : undefined}
+            oninput={() => clearFieldError('prompt')}
           ></textarea>
+          {#if fieldErrors.prompt}
+            <span id="persona-prompt-error" class="field-error">{fieldErrors.prompt}</span>
+          {/if}
         </div>
+      </form>
+    </div>
 
-        <footer class="form-footer">
+    {#snippet footer()}
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="form-footer">
+        <div class="footer-left">
           {#if !isNew}
             <button
               type="button"
@@ -725,99 +844,49 @@
               aria-label={editingPersona?.isBuiltin
                 ? 'Delete unavailable for built-in personas'
                 : confirmingDelete
-                  ? `Confirm delete ${editingPersona?.name ?? 'persona'}`
+                  ? `Confirm delete ${editingPersona?.name ?? 'persona'}, its workspace and MEMORY.md`
                   : `Delete ${editingPersona?.name ?? 'persona'}`}
+              aria-describedby={confirmingDelete ? 'persona-delete-warning' : undefined}
               onclick={() => void handleDelete()}
             >
               <Trash2 size={13} aria-hidden="true" />
               <span>{deleting ? 'Deleting…' : confirmingDelete ? 'Confirm delete' : 'Delete'}</span>
             </button>
-          {:else}
-            <span></span>
+            {#if confirmingDelete}
+              <p id="persona-delete-warning" class="delete-warning" role="alert">
+                Permanently deletes {editingPersona?.name ?? 'this persona'}, its workspace folder and
+                its MEMORY.md. This can't be undone.
+              </p>
+            {/if}
           {/if}
+        </div>
 
-          <div class="footer-right">
-            <button type="button" class="btn-secondary" disabled={busy} onclick={cancelEdit}>
-              Cancel
+        <div class="footer-right">
+          {#if confirmingDelete}
+            <button type="button" class="btn-secondary" disabled={busy} onclick={() => (confirmingDelete = false)}>
+              Keep persona
             </button>
-            <button type="submit" class="btn-primary" disabled={busy} aria-busy={saving}>
+          {:else}
+            <button type="button" class="btn-secondary" disabled={busy} onclick={cancel}>Cancel</button>
+            <button type="submit" form="persona-form" class="btn-primary" disabled={busy} aria-busy={saving}>
               {saving ? 'Saving…' : isNew ? 'Create Persona' : 'Save'}
             </button>
-          </div>
-        </footer>
-      </form>
-    </div>
-  </div>
+          {/if}
+        </div>
+      </div>
+    {/snippet}
+  </Modal>
 </div>
 
 <style>
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.55);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 400;
-    padding: 20px;
+  .persona-modal-portal {
+    display: contents;
   }
 
-  .modal-card {
-    width: 100%;
-    max-width: 760px;
-    max-height: 85vh;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
-    border-radius: 14px;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
-  }
-
-  .modal-header {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 14px 18px;
-    border-bottom: 1px solid var(--border-subtle);
-  }
-
-  .modal-header h2 {
-    margin: 0;
-    font-size: 15px;
-    font-weight: 600;
-    color: var(--text-strong);
-  }
-
-  .modal-sub {
-    margin: 3px 0 0;
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-
-  .close-btn {
-    width: 28px;
-    height: 28px;
-    border-radius: 7px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-
-  .close-btn:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
-  }
-
+  /* Bleeds over Modal's body padding and fixes its height so the persona list and form scroll independently. */
   .modal-layout {
-    flex: 1;
+    margin: -18px;
+    height: min(640px, calc(85vh - 150px));
     min-height: 0;
     display: grid;
     grid-template-columns: 260px 1fr;
@@ -851,7 +920,7 @@
   .new-btn:hover,
   .new-btn[aria-pressed='true'] {
     border-color: var(--accent-border);
-    color: var(--accent-color);
+    color: var(--accent-text);
     background: var(--accent-soft);
   }
 
@@ -989,7 +1058,7 @@
 
   .icon-btn:hover:not(:disabled) {
     background: var(--bg-surface-hover);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .icon-btn:disabled {
@@ -1067,6 +1136,41 @@
     color: var(--text-strong);
   }
 
+  .unsaved-badge {
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 0 5px;
+    line-height: 15px;
+    border-radius: 4px;
+    background: var(--warning-soft);
+    color: var(--warning);
+    flex-shrink: 0;
+  }
+
+  .discard-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--danger-border);
+    background: var(--danger-soft);
+  }
+
+  .discard-bar p {
+    margin: 0;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+
+  .discard-actions {
+    display: flex;
+    gap: 8px;
+  }
+
   .form-err {
     margin: 0;
     padding: 6px 8px;
@@ -1116,6 +1220,20 @@
     outline: none;
     border-color: var(--accent-border);
     box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+
+  .field [aria-invalid='true'] {
+    border-color: var(--danger);
+  }
+
+  .field [aria-invalid='true']:focus {
+    border-color: var(--danger);
+    box-shadow: 0 0 0 2px var(--danger-soft);
+  }
+
+  .field-error {
+    font-size: 11px;
+    color: var(--danger);
   }
 
   .field-hint {
@@ -1359,15 +1477,32 @@
   }
 
   .form-footer {
+    flex: 1;
+    min-width: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding-top: 4px;
+    gap: 12px;
+  }
+
+  .footer-left {
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .delete-warning {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.35;
+    color: var(--danger);
   }
 
   .footer-right {
     display: flex;
     gap: 8px;
+    flex-shrink: 0;
   }
 
   .btn-primary,
@@ -1420,7 +1555,6 @@
     cursor: not-allowed;
   }
 
-  .close-btn:focus-visible,
   .new-btn:focus-visible,
   .persona-select:focus-visible,
   .icon-btn:focus-visible,
@@ -1429,7 +1563,7 @@
   .btn-primary:focus-visible,
   .btn-secondary:focus-visible,
   .btn-danger:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -1459,6 +1593,10 @@
       border-right: none;
       border-bottom: 1px solid var(--border-subtle);
       max-height: 200px;
+    }
+
+    .modal-layout {
+      height: auto;
     }
   }
 

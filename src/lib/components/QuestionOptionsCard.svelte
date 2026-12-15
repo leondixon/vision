@@ -493,7 +493,9 @@
             class="option-num-btn"
             class:selected={isOtherSelected}
             onclick={selectOther}
-            aria-label="Select Other option"
+            role="radio"
+            aria-checked={isOtherSelected}
+            aria-label="Other"
             tabindex="-1"
           >
             {currentQuestion.options.length + 1}
@@ -512,52 +514,61 @@
             }}
             oninput={handleOtherInput}
           />
-
-          <div class="option-actions">
-            {#if onSideChat}
-              <button
-                type="button"
-                class="sidechat-action-btn"
-                disabled={disabled || submitting}
-                onclick={() => openOptionSideChat(currentAnswer?.text?.trim() || null)}
-                aria-label="Refine answer in side chat"
-                title="Open a side chat to refine this answer"
-              >
-                <MessagesSquare size={12} aria-hidden="true" />
-                <span>Side chat</span>
-              </button>
-            {/if}
-            <button
-              type="button"
-              class="skip-btn"
-              disabled={disabled || submitting}
-              onclick={() => void handleSkip()}
-            >
-              Skip
-            </button>
-            <button
-              type="button"
-              class="continue-btn"
-              disabled={!canContinue}
-              onclick={() => void handleContinue()}
-            >
-              <span>{isLastQuestion ? 'Send' : 'Continue'}</span>
-              <CornerDownLeft size={12} aria-hidden="true" />
-            </button>
-          </div>
         </div>
       </div>
-      <p class="options-legend">
-        <kbd>1</kbd>–<kbd>{shortcutMax}</kbd> pick · <kbd>↑</kbd><kbd>↓</kbd> move ·
-        <kbd>⏎</kbd> {isLastQuestion ? 'send' : 'continue'} · <kbd>Esc</kbd> collapse
-      </p>
+      <div class="options-footer">
+        <p class="options-legend">
+          <kbd>1</kbd>–<kbd>{shortcutMax}</kbd> pick · <kbd>↑</kbd><kbd>↓</kbd> move ·
+          <kbd>⏎</kbd> {isLastQuestion ? 'send' : 'continue'} · <kbd>Esc</kbd> collapse
+        </p>
+        <div class="option-actions">
+          {#if onSideChat}
+            <button
+              type="button"
+              class="sidechat-action-btn"
+              disabled={disabled || submitting}
+              onclick={() => openOptionSideChat(currentAnswer?.text?.trim() || null)}
+              aria-label="Refine answer in side chat"
+              title="Open a side chat to refine this answer"
+            >
+              <MessagesSquare size={12} aria-hidden="true" />
+              <span>Side chat</span>
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="skip-btn"
+            disabled={disabled || submitting}
+            onclick={() => void handleSkip()}
+          >
+            Skip
+          </button>
+          <button
+            type="button"
+            class="continue-btn"
+            disabled={!canContinue}
+            onclick={() => void handleContinue()}
+          >
+            <span>{isLastQuestion ? 'Send' : 'Continue'}</span>
+            <CornerDownLeft size={12} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
     {/if}
   </section>
 {/if}
 
 <style>
+  .options-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
   .options-legend {
-    margin: -2px 0 0;
+    margin: 0;
     font-size: 11px;
     color: var(--text-muted);
     display: flex;
@@ -662,7 +673,7 @@
     border-radius: 6px;
     color: var(--text-secondary);
     cursor: pointer;
-    transition: background 0.12s ease, color 0.12s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .hdr-icon-btn:hover:not(:disabled) {
@@ -687,7 +698,7 @@
     gap: 4px;
     border-radius: 9px;
     border: 1px solid transparent;
-    transition: background 0.12s ease, border-color 0.12s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .option-row-wrap:hover {
@@ -731,7 +742,7 @@
     opacity: 0;
     flex-shrink: 0;
     cursor: pointer;
-    transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+    transition: opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .option-row-wrap:hover .option-sidechat-btn,
@@ -743,7 +754,7 @@
   .option-sidechat-btn:hover:not(:disabled),
   .option-sidechat-btn:focus-visible {
     background: var(--bg-surface);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .option-sidechat-btn:disabled {
@@ -767,13 +778,13 @@
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
     margin-top: 1px;
-    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .option-num.selected,
   .option-num-btn.selected {
     background: var(--accent-color);
-    border-color: var(--accent-color);
+    border-color: var(--accent-text);
     color: #ffffff;
   }
 
@@ -796,7 +807,7 @@
     padding: 5px 8px;
     border-radius: 9px;
     border: 1px solid transparent;
-    transition: background 0.12s ease, border-color 0.12s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), border-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .option-other-row.selected {
@@ -837,12 +848,12 @@
     font-weight: 500;
     color: var(--text-secondary);
     cursor: pointer;
-    transition: background 0.12s ease, color 0.12s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .sidechat-action-btn:hover:not(:disabled) {
     background: var(--bg-surface-hover);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .sidechat-action-btn:disabled {
@@ -857,7 +868,7 @@
     font-weight: 500;
     color: var(--text-secondary);
     cursor: pointer;
-    transition: background 0.12s ease, color 0.12s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .skip-btn:hover:not(:disabled) {
@@ -881,7 +892,7 @@
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
-    transition: background 0.12s ease, opacity 0.12s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .continue-btn:hover:not(:disabled) {

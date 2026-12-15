@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, tick, type Snippet } from 'svelte';
   import {
     Copy,
     Check,
@@ -27,22 +27,46 @@
     formatClockTime,
     handleMarkdownClickEvent,
     renderMarkdown,
+    splitStreamingMarkdownBlocks,
     stripAcpActivityMarkers
   } from '../markdown';
   import { parseFormattedQuestionAnswers } from '../questionOptions';
   import { tokenizeSlashSkills } from '../slashSkills';
   import { store } from '../stores/app.svelte';
-  import type { ChatMarkdownFile, ChatMessage, ToolCallRecord } from '../types';
+  import type { Attachment, ChatMarkdownFile, ChatMessage, ToolCallRecord } from '../types';
 
   interface Props {
     message: ChatMessage;
     isLastAssistant?: boolean;
+    isLastUser?: boolean;
     contentOverride?: string | null;
+    /** `created_at` of the user message that opened this turn (avoids an O(n) lookup per row). */
+    turnStartedAt?: string | null;
+    /** Briefly flash the row after a jump-to-message. */
+    highlighted?: boolean;
+    /**
+     * Live shell for the in-flight reply: same row structure as the final message so the
+     * `chat:done` swap doesn't shift layout. The footer slot hosts the live status row.
+     */
+    streaming?: boolean;
+    streamingFooter?: Snippet;
+    hasPendingInput?: boolean;
   }
 
-  let { message, isLastAssistant = false, contentOverride = null }: Props = $props();
+  let {
+    message,
+    isLastAssistant = false,
+    isLastUser = false,
+    contentOverride = null,
+    turnStartedAt = null,
+    highlighted = false,
+    streaming = false,
+    streamingFooter,
+    hasPendingInput = false
+  }: Props = $props();
 
   const DELETE_UNDO_MS = 5000;
+  const CODE_COLLAPSE_LINES = 24;
   const EDIT_TOOL_KINDS = new Set(['edit', 'write', 'create', 'delete', 'move']);
   const FAILED_STATUSES = new Set(['failed', 'error']);
 
@@ -51,6 +75,7 @@
   const editHintId = `msg-edit-hint-${uid}`;
 
   let rowEl = $state<HTMLElement | null>(null);
+  let contentEl = $state<HTMLDivElement | null>(null);
   let editTextareaEl = $state<HTMLTextAreaElement | null>(null);
   let editBtnEl = $state<HTMLButtonElement | null>(null);
   let regenBtnEl = $state<HTMLButtonElement | null>(null);
@@ -60,20 +85,50 @@
   let editing = $state(false);
   let editDraft = $state('');
   let activityOpen = $state(false);
+  let openToolIds = $state<Record<string, boolean>>({});
   let confirmingRegenerate = $state(false);
   let pendingDelete = $state(false);
   let deleteTimer: ReturnType<typeof setTimeout> | null = null;
   let deleteToastId: string | null = null;
 
+  const canSaveNatively = typeof window !== 'undefined' && Boolean(window.clankers?.saveAttachment);
+  const revealLabel =
+    typeof window !== 'undefined' && window.clankers?.platform === 'darwin'
+      ? 'Show in Finder'
+      : 'Show in folder';
+
   const isUser = $derived(message.role === 'user');
   const displayContent = $derived(
     isUser
       ? message.content
-      : contentOverride !== null
-        ? contentOverride
-        : stripAcpActivityMarkers(message.content)
+      : streaming
+        ? message.content
+        : contentOverride !== null
+          ? contentOverride
+          : stripAcpActivityMarkers(message.content)
   );
-  const renderedHtml = $derived(isUser ? '' : renderMarkdown(displayContent));
+  const renderedHtml = $derived(isUser || streaming ? '' : renderMarkdown(displayContent));
+
+  // Streaming: finished top-level blocks keep their rendered HTML (and DOM) across tokens;
+  // only the growing tail re-renders. renderMarkdown strips ACP markers itself, so feed raw text.
+  let streamBlockCache: { text: string; html: string }[] = [];
+  const streamBlocks = $derived(
+    streaming ? splitStreamingMarkdownBlocks(message.content) : { completed: [], tail: '' }
+  );
+  const streamCompletedHtml = $derived.by(() => {
+    const next = streamBlocks.completed.map((text, i) => {
+      const prev = streamBlockCache[i];
+      return prev && prev.text === text ? prev : { text, html: renderMarkdown(text, { cache: false }) };
+    });
+    streamBlockCache = next;
+    return next;
+  });
+  const streamTailHtml = $derived(
+    streaming && streamBlocks.tail ? renderMarkdown(streamBlocks.tail, { cache: false }) : ''
+  );
+  const hasStreamText = $derived(
+    streaming && (streamTailHtml.length > 0 || streamCompletedHtml.some((b) => b.html.length > 0))
+  );
   const parsedQaAnswers = $derived(isUser ? parseFormattedQuestionAnswers(displayContent) : null);
   const userSegments = $derived(
     isUser && !parsedQaAnswers ? tokenizeSlashSkills(displayContent, store.skills) : []
@@ -147,19 +202,14 @@
   });
   // The turn starts at the preceding user message; assistant created_at is when it was saved.
   const workedDuration = $derived.by(() => {
-    if (!hasActivity) return null;
-    const idx = store.messages.findIndex((m) => m.id === message.id);
-    for (let i = idx - 1; i >= 0; i--) {
-      const prev = store.messages[i];
-      if (prev.role !== 'user') continue;
-      const ms = Date.parse(message.created_at) - Date.parse(prev.created_at);
-      if (!Number.isFinite(ms) || ms <= 0 || ms > 24 * 60 * 60 * 1000) return null;
-      return formatElapsedDuration(ms);
-    }
-    return null;
+    if (!hasActivity || streaming || !turnStartedAt) return null;
+    const ms = Date.parse(message.created_at) - Date.parse(turnStartedAt);
+    if (!Number.isFinite(ms) || ms <= 0 || ms > 24 * 60 * 60 * 1000) return null;
+    return formatElapsedDuration(ms);
   });
   const activitySummary = $derived.by(() => {
-    const parts: string[] = [workedDuration ? `Worked ${workedDuration}` : 'Worked'];
+    const lead = streaming ? 'Working' : workedDuration ? `Worked ${workedDuration}` : 'Worked';
+    const parts: string[] = [lead];
     if (toolCalls.length > 0) {
       parts.push(`${toolCalls.length} ${toolCalls.length === 1 ? 'tool' : 'tools'}`);
     }
@@ -177,7 +227,8 @@
   const metaText = $derived([message.model, metaTime].filter(Boolean).join(' · '));
 
   const hasVisibleBody = $derived(
-    editing ||
+    streaming ||
+      editing ||
       displayContent.trim().length > 0 ||
       message.attachments.length > 0 ||
       contextItems.length > 0 ||
@@ -296,12 +347,12 @@
 
   function findFocusTargetAfterRemoval(): HTMLElement | null {
     if (!rowEl) return null;
-    const isRow = (el: Element | null): el is HTMLElement =>
-      el instanceof HTMLElement && el.classList.contains('msg-row');
-    let next = rowEl.nextElementSibling;
-    while (next && !isRow(next)) next = next.nextElementSibling;
-    let prev = rowEl.previousElementSibling;
-    while (prev && !isRow(prev)) prev = prev.previousElementSibling;
+    // Rows sit inside per-message transition wrappers, so walk the transcript rather than siblings.
+    const scope = rowEl.closest('.messages-inner') ?? rowEl.parentElement;
+    const rows = Array.from(scope?.querySelectorAll<HTMLElement>('.msg-row') ?? []);
+    const idx = rows.indexOf(rowEl);
+    const next = idx >= 0 ? (rows[idx + 1] ?? null) : null;
+    const prev = idx > 0 ? rows[idx - 1] : null;
     for (const row of [next, prev]) {
       const target = row?.querySelector<HTMLElement>('.act-btn, button, a[href]');
       if (target) return target;
@@ -358,7 +409,75 @@
     void store.deleteMessage(message.id);
   });
 
+  async function saveAttachment(att: Attachment) {
+    const save = window.clankers?.saveAttachment;
+    if (!save) return;
+    const name = att.original_name || att.filename;
+    try {
+      // Main process fetches with the session token, so `?token=` never reaches an external browser.
+      const res = await save({ url: att.url, filename: name });
+      if (res.saved && res.path) {
+        const savedPath = res.path;
+        const reveal = window.clankers?.showItemInFolder;
+        store.showToast(`Saved ${name}`, {
+          variant: 'success',
+          ...(reveal
+            ? { actionLabel: revealLabel, onAction: () => void reveal(savedPath) }
+            : {})
+        });
+      } else if (!res.canceled) {
+        store.showErrorToast(res.error ? `Couldn't save ${name}: ${res.error}` : `Couldn't save ${name}`);
+      }
+    } catch (e: unknown) {
+      const reason = e instanceof Error && e.message ? `: ${e.message}` : '';
+      store.showErrorToast(`Couldn't save ${name}${reason}`);
+    }
+  }
+
+  function codeLineCount(pre: HTMLElement): number {
+    const text = pre.textContent ?? '';
+    return text.endsWith('\n') ? text.split('\n').length - 1 : text.split('\n').length;
+  }
+
+  // Long code blocks collapse to ~24 lines behind a "Show all" toggle; re-applied whenever {@html} re-renders.
+  $effect(() => {
+    void renderedHtml;
+    const root = contentEl;
+    if (!root) return;
+    for (const block of root.querySelectorAll<HTMLElement>('.code-block')) {
+      if (block.dataset.collapsible) continue;
+      const pre = block.querySelector<HTMLElement>('pre');
+      if (!pre) continue;
+      const lines = codeLineCount(pre);
+      if (lines <= CODE_COLLAPSE_LINES) continue;
+      block.dataset.collapsible = 'true';
+      block.classList.add('is-collapsed');
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'code-expand-btn';
+      toggle.dataset.lines = String(lines);
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.textContent = `Show all ${lines} lines`;
+      block.appendChild(toggle);
+    }
+  });
+
+  function toggleCodeCollapse(btn: HTMLButtonElement) {
+    const block = btn.closest<HTMLElement>('.code-block');
+    if (!block) return;
+    const collapsed = block.classList.toggle('is-collapsed');
+    btn.setAttribute('aria-expanded', String(!collapsed));
+    btn.textContent = collapsed ? `Show all ${btn.dataset.lines ?? ''} lines` : 'Show less';
+    if (collapsed) block.scrollIntoView({ block: 'nearest' });
+  }
+
   function handleMarkdownClick(e: MouseEvent) {
+    const expandBtn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('.code-expand-btn');
+    if (expandBtn) {
+      e.stopPropagation();
+      toggleCodeCollapse(expandBtn);
+      return;
+    }
     handleMarkdownClickEvent(e, {
       onOpenFile: (filePath, lineStart, lineEnd) =>
         void store.openDocFile(filePath, lineStart, lineEnd),
@@ -378,18 +497,52 @@
   }
 </script>
 
+{#snippet toolSummary(tc: ToolCallRecord)}
+  <Wrench size={11} aria-hidden="true" />
+  <span class="activity-tool-title">{tc.title || tc.id}</span>
+  {#if tc.kind}
+    <span class="activity-tool-kind">{tc.kind}</span>
+  {/if}
+  {#if tc.status}
+    <span class={`activity-tool-status ${statusClass(tc.status)}`}>
+      {tc.status}
+    </span>
+  {/if}
+{/snippet}
+
 {#if hasVisibleBody && !pendingDelete}
 <article
   bind:this={rowEl}
   class="msg-row"
   class:user={isUser}
+  class:streaming
   class:last-assistant={isLastAssistant}
-  data-message-id={message.id}
-  aria-label={isUser ? 'Your message' : 'Assistant message'}
+  class:last-user={isLastUser}
+  class:highlighted
+  data-message-id={streaming ? undefined : message.id}
+  aria-label={streaming
+    ? hasPendingInput
+      ? 'Assistant waiting for your input'
+      : 'Assistant responding'
+    : isUser
+      ? 'Your message'
+      : 'Assistant message'}
+  aria-busy={streaming && !hasPendingInput ? 'true' : undefined}
 >
   <div class="msg-body">
     <div class="msg-content-col">
-      {#if hasActivity}
+      {#if hasActivity && streaming}
+        <!-- Live tally holds the slot the final "Worked …" disclosure will occupy. -->
+        <div class="msg-activity">
+          <span class="msg-activity-trigger live">
+            <ChevronRight size={12} class="activity-chevron" aria-hidden="true" />
+            <span class="msg-activity-summary">{activitySummary}</span>
+            {#if failedCount > 0}
+              <span class="msg-activity-failed">{failedCount} failed</span>
+            {/if}
+          </span>
+        </div>
+      {:else if hasActivity}
         <div class="msg-activity">
           <button
             type="button"
@@ -422,20 +575,13 @@
               {#if toolCalls.length > 0}
                 <div class="activity-tools">
                   {#each toolCalls as tc (tc.id)}
-                    <details class="activity-tool">
-                      <summary>
-                        <Wrench size={11} aria-hidden="true" />
-                        <span class="activity-tool-title">{tc.title || tc.id}</span>
-                        {#if tc.kind}
-                          <span class="activity-tool-kind">{tc.kind}</span>
-                        {/if}
-                        {#if tc.status}
-                          <span class={`activity-tool-status ${statusClass(tc.status)}`}>
-                            {tc.status}
-                          </span>
-                        {/if}
-                      </summary>
-                      {#if tc.input != null || tc.output != null || tc.diff}
+                    {#if tc.input != null || tc.output != null || tc.diff}
+                      <details
+                        class="activity-tool"
+                        ontoggle={(e) => (openToolIds[tc.id] = e.currentTarget.open)}
+                      >
+                        <summary>{@render toolSummary(tc)}</summary>
+                        {#if openToolIds[tc.id]}
                         <div class="activity-tool-body selectable">
                           {#if tc.input != null}
                             <pre>{formatJson(tc.input)}</pre>
@@ -451,8 +597,13 @@
                             {/if}
                           {/if}
                         </div>
-                      {/if}
-                    </details>
+                        {/if}
+                      </details>
+                    {:else}
+                      <div class="activity-tool">
+                        <div class="activity-tool-summary">{@render toolSummary(tc)}</div>
+                      </div>
+                    {/if}
                   {/each}
                 </div>
               {/if}
@@ -470,7 +621,7 @@
       {/if}
 
       {#if contextItems.length > 0}
-        <div class="msg-ctx-pills" aria-label="Attached context">
+        <div class="msg-ctx-pills" role="group" aria-label="Attached context">
           {#each contextItems as ctx (ctx.id)}
             {@const linkedSideChatId = ctx.kind === 'side_chat' ? getSideChatId(ctx.metadata) : null}
             {#if ctx.kind === 'doc_comments' && ctx.ref_id}
@@ -534,18 +685,29 @@
               >
                 <img src={resolveAttachmentUrl(att.url)} alt={att.original_name} loading="lazy" />
               </button>
+            {:else if canSaveNatively}
+              <button
+                type="button"
+                class="att-file-pill"
+                onclick={() => void saveAttachment(att)}
+                aria-label={`Save ${att.original_name} (${formatBytes(att.size)})`}
+              >
+                <Paperclip size={13} aria-hidden="true" />
+                <span class="att-file-name">{att.original_name}</span>
+                <span class="att-file-size">{formatBytes(att.size)}</span>
+                <Download size={12} aria-hidden="true" />
+              </button>
             {:else}
               <a
                 class="att-file-pill"
                 href={resolveAttachmentUrl(att.url)}
                 download={att.original_name}
-                target="_blank"
                 rel="noopener noreferrer"
               >
-                <Paperclip size={13} />
+                <Paperclip size={13} aria-hidden="true" />
                 <span class="att-file-name">{att.original_name}</span>
                 <span class="att-file-size">{formatBytes(att.size)}</span>
-                <Download size={12} />
+                <Download size={12} aria-hidden="true" />
               </a>
             {/if}
           {/each}
@@ -591,6 +753,14 @@
             </div>
           </div>
         </div>
+      {:else if streaming}
+        {#if hasStreamText}
+          <!-- svelte-ignore a11y_click_events_have_key_events -->
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div class="md-content assistant-content selectable" onclick={handleMarkdownClick}>
+            {#each streamCompletedHtml as block, idx (idx)}{@html block.html}{/each}{@html streamTailHtml}
+          </div>
+        {/if}
       {:else if displayContent.trim()}
         {#if isUser}
           {#if parsedQaAnswers}
@@ -617,7 +787,11 @@
         {:else}
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="md-content assistant-content selectable" onclick={handleMarkdownClick}>
+          <div
+            bind:this={contentEl}
+            class="md-content assistant-content selectable"
+            onclick={handleMarkdownClick}
+          >
             {@html renderedHtml}
           </div>
         {/if}
@@ -647,7 +821,11 @@
       {/if}
     </div>
 
-    {#if !editing}
+    {#if streaming}
+      <div class="msg-footer">
+        {@render streamingFooter?.()}
+      </div>
+    {:else if !editing}
       <div class="msg-footer">
         {#if !isUser && metaText}
           <span class="msg-meta" title={new Date(message.created_at).toLocaleString()}>
@@ -686,7 +864,7 @@
             </button>
           </div>
         {:else}
-          <div class="msg-actions" role="toolbar" aria-label="Message actions">
+          <div class="msg-actions" role="group" aria-label="Message actions">
             <button
               type="button"
               class="act-btn"
@@ -758,11 +936,6 @@
     align-items: flex-end;
   }
 
-  /* 20px between turns, ~8px between rows within a turn. */
-  .msg-row.user:not(:first-child) {
-    padding-top: 20px;
-  }
-
   .msg-body {
     position: relative;
     max-width: min(760px, 100%);
@@ -781,14 +954,48 @@
     width: 100%;
   }
 
+  /* User rows carry no meta, so actions sit beside the bubble instead of reserving a 26px footer row. */
   .msg-row.user .msg-body {
+    flex-direction: row-reverse;
     align-items: flex-end;
+    justify-content: flex-start;
+    gap: 6px;
   }
 
   .msg-row.user .msg-content-col {
     width: auto;
-    max-width: min(620px, 90%);
+    max-width: min(620px, calc(100% - 96px));
     align-items: flex-end;
+  }
+
+  .msg-row.user .msg-footer {
+    min-height: 0;
+    flex-shrink: 0;
+  }
+
+  .msg-row.highlighted {
+    border-radius: 10px;
+    animation: msg-flash 1.6s var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  @keyframes msg-flash {
+    0%,
+    35% {
+      background-color: var(--accent-soft);
+      box-shadow: 0 0 0 6px var(--accent-soft);
+    }
+    100% {
+      background-color: transparent;
+      box-shadow: 0 0 0 6px transparent;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .msg-row.highlighted {
+      animation: none;
+      background-color: var(--accent-soft);
+      box-shadow: 0 0 0 6px var(--accent-soft);
+    }
   }
 
   .msg-row.user .msg-content-col:has(.edit-box) {
@@ -810,7 +1017,7 @@
     border-radius: 999px;
     background: var(--accent-soft);
     border: 1px solid var(--accent-border);
-    color: var(--accent-color);
+    color: var(--accent-text);
     font-size: 11px;
     font-weight: 500;
     max-width: 100%;
@@ -825,7 +1032,7 @@
   .msg-ctx-pill.clickable {
     cursor: pointer;
     font-family: inherit;
-    transition: background-color 110ms ease, filter 110ms ease;
+    transition: background-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), filter var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .msg-ctx-pill.clickable:hover {
@@ -898,7 +1105,7 @@
   }
 
   .msg-ctx-pill.clickable:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -979,7 +1186,7 @@
   }
 
   .qa-answer :global(.qa-check) {
-    color: var(--accent-color);
+    color: var(--accent-text);
     flex-shrink: 0;
     margin-top: 3px;
   }
@@ -1076,6 +1283,38 @@
   :global(.assistant-content) :global(pre code) {
     font-size: 12.5px;
     line-height: 1.55;
+  }
+
+  /* ~24 lines (12.5px × 1.55) + pre padding; MessageItem adds the toggle when a block exceeds it. */
+  :global(.assistant-content) :global(.code-block.is-collapsed pre) {
+    max-height: calc(24 * 12.5px * 1.55 + 20px);
+    overflow-y: hidden;
+    -webkit-mask-image: linear-gradient(to bottom, #000 78%, transparent);
+    mask-image: linear-gradient(to bottom, #000 78%, transparent);
+  }
+
+  :global(.assistant-content) :global(.code-expand-btn) {
+    display: block;
+    width: 100%;
+    min-height: 28px;
+    padding: 4px 10px;
+    border: none;
+    border-top: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--accent-text);
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  :global(.assistant-content) :global(.code-expand-btn:hover) {
+    background: var(--bg-surface-hover);
+  }
+
+  :global(.assistant-content) :global(.code-expand-btn:focus-visible) {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
 
   :global(.assistant-content) :global(.md-table-wrap) {
@@ -1204,14 +1443,22 @@
     text-align: left;
   }
 
-  .msg-activity-trigger:hover {
+  .msg-activity-trigger:not(.live):hover {
     color: var(--text-primary);
     background: var(--bg-surface-hover);
   }
 
+  .msg-activity-trigger.live {
+    cursor: default;
+  }
+
+  .msg-activity-trigger.live :global(.activity-chevron) {
+    opacity: 0.4;
+  }
+
   .msg-activity-trigger :global(.activity-chevron) {
     flex-shrink: 0;
-    transition: transform 0.16s ease;
+    transition: transform var(--motion-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .msg-activity-trigger.expanded :global(.activity-chevron) {
@@ -1298,7 +1545,8 @@
     font-size: 12px;
   }
 
-  .activity-tool summary {
+  .activity-tool summary,
+  .activity-tool-summary {
     display: flex;
     align-items: center;
     gap: 6px;
@@ -1418,6 +1666,8 @@
   }
 
   .att-file-pill {
+    font-family: inherit;
+    cursor: pointer;
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -1432,6 +1682,11 @@
 
   .att-file-pill:hover {
     background: var(--bg-surface-hover);
+  }
+
+  .att-file-pill:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
 
   .att-file-name {
@@ -1472,10 +1727,12 @@
     align-items: center;
     gap: 2px;
     opacity: 0;
-    transition: opacity 0.12s ease;
+    transition: opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
-  .msg-row.last-assistant .msg-actions {
+  /* Latest rows keep actions faintly visible so Edit / Regenerate are discoverable. */
+  .msg-row.last-assistant .msg-actions,
+  .msg-row.last-user .msg-actions {
     opacity: 0.6;
   }
 
@@ -1501,7 +1758,14 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: background-color 0.12s ease, color 0.12s ease;
+    transition:
+      background-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)),
+      color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  }
+
+  .act-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
 
   .act-btn:hover,

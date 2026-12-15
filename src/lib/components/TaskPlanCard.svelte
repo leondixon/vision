@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { CheckCircle2, Circle, Loader2, MinusCircle, XCircle } from 'lucide-svelte';
+  import { CheckCircle2, Circle, MinusCircle, XCircle } from 'lucide-svelte';
   import type { PlanEntry } from '../types';
 
   interface Props {
@@ -77,7 +77,7 @@
             {#if st === 'completed'}
               <CheckCircle2 size={13} />
             {:else if st === 'in_progress'}
-              <Loader2 size={13} class="plan-spin" />
+              <span class="plan-half">◐</span>
             {:else if st === 'failed'}
               <XCircle size={13} />
             {:else if st === 'skipped'}
@@ -138,8 +138,20 @@
     color: var(--text-secondary);
   }
 
+  /* Static emphasis: the streaming status row is the surface's single animated busy indicator. */
   .plan-item.is-in_progress .plan-icon {
-    color: var(--accent-color);
+    color: var(--accent-text);
+  }
+
+  .plan-half {
+    width: 13px;
+    height: 13px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1;
   }
 
   .plan-item.is-in_progress .plan-content {
@@ -174,20 +186,7 @@
     padding: 1px 5px;
     border-radius: 999px;
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
     margin-top: 1px;
-  }
-
-  .plan-icon :global(.plan-spin) {
-    animation: plan-spin 1.1s linear infinite;
-  }
-
-  @keyframes plan-spin {
-    from {
-      transform: rotate(0deg);
-    }
-    to {
-      transform: rotate(360deg);
-    }
   }
 </style>

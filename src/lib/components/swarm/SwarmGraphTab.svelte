@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
-  import { X, Users, Minus, Plus, Maximize2, MessagesSquare } from 'lucide-svelte';
+  import { onMount, tick, untrack } from 'svelte';
+  import { X, Users, Minus, Plus, Maximize2, MessagesSquare, HelpCircle } from 'lucide-svelte';
+  import { registerEscapeLayer } from '../../escapeStack';
+  import { listenOutsideClick } from '../../outsideClick';
   import {
     swarmStore,
     relativeTime,
@@ -28,8 +30,12 @@
   const VG = 58; // vertical gap parent -> first child row
   const BG = 22; // gap between sibling subtrees
   const PAD = 18; // outer padding
-  // Node names are 12px; auto-fit never shrinks them below 10px — it scrolls instead.
-  const MIN_AUTO_SCALE = 10 / 12;
+  // Auto-fit may shrink to 55% so a whole clank fits the 360px drawer; past that it pans instead.
+  const MIN_AUTO_SCALE = 0.55;
+  // Below this container width leaf grids wrap at 2 columns so the graph fits the drawer.
+  const NARROW_W = 400;
+  // Pointer travel (px) before a press on the canvas becomes a pan instead of a click.
+  const PAN_THRESHOLD = 4;
   const MIN_ZOOM = 0.4;
   const MAX_ZOOM = 2.5;
   const ZOOM_STEP = 1.2;
@@ -65,7 +71,11 @@
   let containerW = $state(0);
   let canvasEl = $state<HTMLDivElement | null>(null);
   let svgEl = $state<SVGSVGElement | null>(null);
-  let inspectorEl = $state<HTMLElement | null>(null);
+  let inspectorH = $state(0);
+  let legendOpen = $state(false);
+  let legendBtn = $state<HTMLButtonElement | null>(null);
+  let legendEl = $state<HTMLDivElement | null>(null);
+  let panning = $state(false);
   let selectedId = $state<string | null>(null);
   let activeId = $state<string | null>(null);
   let hoverId = $state<string | null>(null);
@@ -76,6 +86,7 @@
   const graph = $derived(swarmStore.snapshot?.graph ?? { nodes: [], edges: [] });
   const nodeById = $derived(new Map(graph.nodes.map((n) => [n.id, n] as const)));
   const headSeq = $derived(swarmStore.snapshot?.meta.head_seq ?? 0);
+  const narrow = $derived(containerW > 0 && containerW < NARROW_W);
 
   onMount(() => {
     if (!swarmStore.modelsCatalog && !swarmStore.loadingModels) void swarmStore.refreshModels(true);
@@ -127,7 +138,7 @@
       const blocks: Block[] = [];
 
       if (leafKids.length > 0) {
-        const maxCols = branchKids.length > 0 ? 2 : 3;
+        const maxCols = narrow ? (branchKids.length > 0 ? 1 : 2) : branchKids.length > 0 ? 2 : 3;
         const cols = Math.min(maxCols, leafKids.length);
         const rows = Math.ceil(leafKids.length / cols);
         const gw = cols * NW + (cols - 1) * HG;
@@ -245,6 +256,7 @@
 
   const mentionLinks = $derived.by<MentionLink[]>(() => {
     const out: MentionLink[] = [];
+    const placed: { x: number; y: number; w: number }[] = [];
     for (const e of graph.edges as SwarmGraphEdge[]) {
       if (e.kind !== 'mention' || e.from === e.to) continue;
       const a = layout.positions.get(e.from);
@@ -264,6 +276,17 @@
       const qy = (ay + by) / 2 + ny * off;
       const [sx, sy] = clip(ax, ay, qx - ax, qy - ay, 1);
       const [ex, ey] = clip(bx, by, qx - bx, qy - by, 4);
+      const label = e.count > 99 ? '99+' : String(e.count);
+      const bw = 10 + label.length * 6;
+      const lx = 0.25 * sx + 0.5 * qx + 0.25 * ex;
+      let ly = 0.25 * sy + 0.5 * qy + 0.25 * ey;
+      // Nudge count badges that would sit on top of an earlier one.
+      for (let tries = 0; tries < 4; tries++) {
+        const hit = placed.some((b) => Math.abs(b.x - lx) < (b.w + bw) / 2 + 2 && Math.abs(b.y - ly) < 16);
+        if (!hit) break;
+        ly += 16;
+      }
+      placed.push({ x: lx, y: ly, w: bw });
       out.push({
         key: `${e.from}->${e.to}`,
         from: e.from,
@@ -271,8 +294,8 @@
         count: e.count,
         lastSeq: e.last_seq,
         d: `M${sx.toFixed(1)},${sy.toFixed(1)} Q${qx.toFixed(1)},${qy.toFixed(1)} ${ex.toFixed(1)},${ey.toFixed(1)}`,
-        lx: 0.25 * sx + 0.5 * qx + 0.25 * ex,
-        ly: 0.25 * sy + 0.5 * qy + 0.25 * ey
+        lx,
+        ly
       });
     }
     return out;
@@ -331,26 +354,89 @@
     return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z));
   }
 
-  function zoomBy(factor: number) {
-    zoom = clampZoom(scale * factor);
+  /** Zoom keeping the graph point under `anchor` (canvas-relative px) fixed; defaults to the view centre. */
+  async function zoomBy(factor: number, anchor?: { x: number; y: number }) {
+    const el = canvasEl;
+    const prev = scale;
+    const next = clampZoom(prev * factor);
+    if (next === prev) return;
+    if (!el) {
+      zoom = next;
+      return;
+    }
+    const ax = anchor?.x ?? el.clientWidth / 2;
+    const ay = anchor?.y ?? el.clientHeight / 2;
+    // The SVG is horizontally centred while narrower than the canvas, so account for that margin.
+    const marginX = (s: number) => Math.max(0, (el.clientWidth - layout.w * s) / 2);
+    const gx = (el.scrollLeft + ax - marginX(prev)) / prev;
+    const gy = (el.scrollTop + ay) / prev;
+    zoom = next;
+    await tick();
+    el.scrollLeft = gx * next + marginX(next) - ax;
+    el.scrollTop = gy * next - ay;
   }
 
   function fit() {
     zoom = layout.w && containerW ? clampZoom(containerW / layout.w) : null;
   }
 
-  // Ctrl/⌘ + wheel zooms; needs a non-passive listener to stop the page zoom/scroll.
+  // Ctrl/⌘ + wheel (and trackpad pinch) zooms around the cursor; plain wheel keeps scrolling the
+  // canvas/drawer. Needs a non-passive listener to stop the page zoom.
   $effect(() => {
     const el = canvasEl;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
-      zoomBy(e.deltaY < 0 ? 1.1 : 1 / 1.1);
+      const rect = el.getBoundingClientRect();
+      void zoomBy(Math.exp(-e.deltaY * 0.0025), { x: e.clientX - rect.left, y: e.clientY - rect.top });
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
   });
+
+  // Non-reactive drag bookkeeping; only `panning` drives the UI.
+  let panStart: { id: number; x: number; y: number; left: number; top: number } | null = null;
+  let suppressClick = false;
+
+  function onCanvasPointerDown(e: PointerEvent) {
+    // Touch already pans natively via overflow scrolling.
+    if (e.button !== 0 || e.pointerType === 'touch' || !canvasEl) return;
+    panStart = { id: e.pointerId, x: e.clientX, y: e.clientY, left: canvasEl.scrollLeft, top: canvasEl.scrollTop };
+  }
+
+  function onCanvasPointerMove(e: PointerEvent) {
+    const start = panStart;
+    const el = canvasEl;
+    if (!start || !el || e.pointerId !== start.id) return;
+    const dx = e.clientX - start.x;
+    const dy = e.clientY - start.y;
+    if (!panning) {
+      if (Math.hypot(dx, dy) < PAN_THRESHOLD) return;
+      panning = true;
+      el.setPointerCapture(e.pointerId);
+    }
+    el.scrollLeft = start.left - dx;
+    el.scrollTop = start.top - dy;
+  }
+
+  function endPan(e: PointerEvent) {
+    if (!panStart || e.pointerId !== panStart.id) return;
+    if (panning) {
+      suppressClick = true;
+      canvasEl?.releasePointerCapture?.(e.pointerId);
+    }
+    panning = false;
+    panStart = null;
+  }
+
+  // A drag that ends over a node must not also toggle that node.
+  function onCanvasClickCapture(e: MouseEvent) {
+    if (!suppressClick) return;
+    suppressClick = false;
+    e.stopPropagation();
+    e.preventDefault();
+  }
 
   const selectedNode = $derived(selectedId ? (nodeById.get(selectedId) ?? null) : null);
   const selectedMember = $derived(selectedId ? swarmStore.memberByName(selectedId) : null);
@@ -373,6 +459,27 @@
   // Drop the selection if the node disappears (e.g. swarm switched).
   $effect(() => {
     if (selectedId && !nodeById.has(selectedId)) selectedId = null;
+  });
+
+  // Escape closes only the inspector overlay, never the whole drawer.
+  $effect(() => {
+    if (!selectedId) return;
+    return untrack(() => registerEscapeLayer(`swarm-graph-inspector-${uid}`, () => closeInspector()));
+  });
+
+  $effect(() => {
+    if (!legendOpen) return;
+    return untrack(() => {
+      const offEsc = registerEscapeLayer(`swarm-graph-legend-${uid}`, () => {
+        legendOpen = false;
+        legendBtn?.focus();
+      });
+      const offOutside = listenOutsideClick(() => [legendEl, legendBtn], () => (legendOpen = false));
+      return () => {
+        offEsc();
+        offOutside();
+      };
+    });
   });
 
   function trunc(s: string, n: number): string {
@@ -425,11 +532,29 @@
     el?.focus();
   }
 
+  /** Scroll the canvas so a node sits in the area not covered by the inspector overlay. */
+  function revealNode(id: string) {
+    const el = canvasEl;
+    const p = layout.positions.get(id);
+    if (!el || !p) return;
+    const marginX = Math.max(0, (el.clientWidth - displayW) / 2);
+    const left = p.x * scale + marginX;
+    const top = p.y * scale;
+    const w = NW * scale;
+    const h = NH * scale;
+    const visibleH = Math.max(h, el.clientHeight - inspectorH - 16);
+    if (top < el.scrollTop) el.scrollTop = top - 8;
+    else if (top + h > el.scrollTop + visibleH) el.scrollTop = top + h - visibleH + 8;
+    if (left < el.scrollLeft) el.scrollLeft = left - 8;
+    else if (left + w > el.scrollLeft + el.clientWidth) el.scrollLeft = left + w - el.clientWidth + 8;
+  }
+
   async function openInspector(id: string) {
     selectedId = id;
+    if (view !== 'graph') return;
     await tick();
-    const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    inspectorEl?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'nearest' });
+    // Wait a frame so the overlay's measured height is current.
+    requestAnimationFrame(() => revealNode(id));
   }
 
   function toggleNode(id: string) {
@@ -439,12 +564,8 @@
   }
 
   function jumpTo(id: string) {
-    if (view === 'graph') {
-      void openInspector(id);
-      focusNode(id);
-    } else {
-      void openInspector(id);
-    }
+    void openInspector(id);
+    if (view === 'graph') focusNode(id);
   }
 
   function closeInspector() {
@@ -457,11 +578,6 @@
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       toggleNode(id);
-      return;
-    }
-    if (e.key === 'Escape' && selectedId) {
-      e.preventDefault();
-      selectedId = null;
       return;
     }
     let next: string | null = null;
@@ -484,11 +600,171 @@
   <span class="st-glyph st-{v}" aria-hidden="true">{SWARM_STATE_GLYPH[v]}</span>
 {/snippet}
 
+{#snippet inspector(n: SwarmGraphNode)}
+  {@const vs = vstate(n)}
+  {@const reason = swarmStore.attention(n.id)}
+  {@const activeIso = selectedMember ? lastActiveAt(selectedMember) : null}
+  {@const lastPost = selectedMember?.last_post_seq ?? null}
+  <section
+    class="inspector fam-{n.family}"
+    class:overlay={view === 'graph'}
+    aria-labelledby={`${uid}-insp-title`}
+    bind:clientHeight={inspectorH}
+  >
+    <header class="insp-head">
+      {@render glyph(vs)}
+      <h4 id={`${uid}-insp-title`} title={n.label || n.id}>{n.label || n.id}</h4>
+      <span class="state-pill st-{n.state}">{SWARM_STATE_LABEL[n.state]}</span>
+      {#if reason}
+        <span class="state-pill st-attention">▲ {reason}</span>
+      {/if}
+      <button type="button" class="icon-btn" aria-label="Close inspector" onclick={closeInspector}>
+        <X size={13} />
+      </button>
+    </header>
+
+    {#if selectedMember?.quota_exhausted}
+      <p class="insp-error">Quota exhausted — switch model in Members to continue.</p>
+    {/if}
+    {#if selectedMember?.last_error}
+      <p class="insp-error selectable">{selectedMember.last_error}</p>
+    {/if}
+
+    <dl class="insp-grid">
+      <dt>Role</dt>
+      <dd>{n.role || '—'}</dd>
+      <dt>Model</dt>
+      <dd><span class="fam-pill">{shortModel(n.model)}</span>{#if selectedMember?.effort}<span class="muted"> · {selectedMember.effort}</span>{/if}</dd>
+      <dt>Backend</dt>
+      <dd>{n.backend} · {n.family}</dd>
+      {#if selPool}
+        {@const five = selPool.exhausted ? 0 : parseQuotaPct(selPool.five_hour_remaining)}
+        {@const week = selPool.exhausted ? 0 : parseQuotaPct(selPool.weekly_remaining)}
+        <dt>Pool</dt>
+        <dd class="pool">
+          <span class="meters" aria-hidden="true">
+            <span class="meter lvl-{quotaLevel(five)}"><span class="meter-fill" style:width={`${five ?? 100}%`}></span></span>
+            <span class="meter lvl-{quotaLevel(week)}"><span class="meter-fill" style:width={`${week ?? 100}%`}></span></span>
+          </span>
+          <span class="mono">{selPool.pool}</span>
+          <span class="muted">
+            {selPool.exhausted
+              ? 'exhausted'
+              : [
+                  selPool.five_hour_remaining && `5h ${selPool.five_hour_remaining}`,
+                  selPool.weekly_remaining && `wk ${selPool.weekly_remaining}`
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || 'live'}
+          </span>
+        </dd>
+      {/if}
+      {#if n.group_name}
+        <dt>Group</dt>
+        <dd>{n.group_name}</dd>
+      {/if}
+      {#if selectedMember?.git_branch}
+        <dt>Branch</dt>
+        <dd class="mono">{selectedMember.git_branch}</dd>
+      {/if}
+      <dt>Posts</dt>
+      <dd>{n.post_count}</dd>
+      {#if activeIso}
+        <dt>Last active</dt>
+        <dd><time datetime={activeIso} title={new Date(activeIso).toLocaleString()}>{relativeTime(activeIso, swarmStore.nowMs)}</time></dd>
+      {/if}
+      {#if selParent}
+        {@const parentId = selParent}
+        <dt>Spawned by</dt>
+        <dd>
+          <button type="button" class="chip" onclick={() => jumpTo(parentId)}>@{parentId}</button>
+        </dd>
+      {/if}
+      {#if selChildren.length > 0}
+        <dt>Spawned</dt>
+        <dd class="chips">
+          {#each selChildren as c (c)}
+            <button type="button" class="chip" onclick={() => jumpTo(c)}>@{c}</button>
+          {/each}
+        </dd>
+      {/if}
+      {#if selOut.length > 0}
+        <dt>Mentions →</dt>
+        <dd class="chips">
+          {#each selOut as m (m.key)}
+            {@const seq = m.lastSeq}
+            <span class="chip-pair">
+              <button
+                type="button"
+                class="chip"
+                onclick={() => jumpTo(m.to)}
+                aria-label={`Inspect ${m.to}, mentioned ${m.count} times`}
+              >
+                @{m.to} <span class="x">×{m.count}</span>
+              </button>
+              {#if seq != null && onOpenBoardSeq}
+                <button
+                  type="button"
+                  class="chip seq"
+                  onclick={() => onOpenBoardSeq?.(seq)}
+                  aria-label={`Open board post #${seq}, latest mention of ${m.to}`}
+                >#{seq}</button>
+              {/if}
+            </span>
+          {/each}
+        </dd>
+      {/if}
+      {#if selIn.length > 0}
+        <dt>Mentioned by</dt>
+        <dd class="chips">
+          {#each selIn as m (m.key)}
+            {@const seq = m.lastSeq}
+            <span class="chip-pair">
+              <button
+                type="button"
+                class="chip"
+                onclick={() => jumpTo(m.from)}
+                aria-label={`Inspect ${m.from}, mentioned this member ${m.count} times`}
+              >
+                @{m.from} <span class="x">×{m.count}</span>
+              </button>
+              {#if seq != null && onOpenBoardSeq}
+                <button
+                  type="button"
+                  class="chip seq"
+                  onclick={() => onOpenBoardSeq?.(seq)}
+                  aria-label={`Open board post #${seq}, latest mention by ${m.from}`}
+                >#{seq}</button>
+              {/if}
+            </span>
+          {/each}
+        </dd>
+      {/if}
+    </dl>
+
+    <div class="insp-actions">
+      {#if lastPost != null && onOpenBoardSeq}
+        <button type="button" class="view-btn" onclick={() => onOpenBoardSeq?.(lastPost)}>
+          <MessagesSquare size={12} aria-hidden="true" />
+          <span>Open #{lastPost}</span>
+        </button>
+      {/if}
+      {#if selectedMember && onSelectMember}
+        {@const memberName = selectedMember.name}
+        <button type="button" class="view-btn secondary" onclick={() => onSelectMember?.(memberName)}>
+          <Users size={12} aria-hidden="true" />
+          <span>View in Members</span>
+        </button>
+      {/if}
+    </div>
+  </section>
+{/snippet}
+
 <div class="graph-tab">
   {#if graph.nodes.length === 0}
     <p class="empty">No members in this clank yet.</p>
   {:else}
-    <div class="toolbar" role="toolbar" aria-label="Graph view controls">
+    <div class="toolbar" role="group" aria-label="Graph view controls">
       <div class="seg" role="group" aria-label="View as">
         <button type="button" class="seg-btn" aria-pressed={view === 'graph'} onclick={() => (view = 'graph')}>
           Graph
@@ -526,6 +802,44 @@
         </div>
         <span class="zoom-val" aria-live="off">{Math.round(scale * 100)}%</span>
       {/if}
+      <div class="legend-wrap">
+        <button
+          type="button"
+          class="seg-btn icon legend-btn"
+          bind:this={legendBtn}
+          aria-label="Graph legend"
+          title="Legend"
+          aria-expanded={legendOpen}
+          aria-controls={`${uid}-legend`}
+          onclick={() => (legendOpen = !legendOpen)}
+        >
+          <HelpCircle size={13} aria-hidden="true" />
+        </button>
+        {#if legendOpen}
+          <div class="legend-pop" id={`${uid}-legend`} bind:this={legendEl}>
+            <ul class="legend" role="list" aria-label="Graph legend">
+              <li>
+                <svg width="22" height="8" aria-hidden="true"><line x1="1" y1="4" x2="21" y2="4" class="spawn" /></svg>
+                Spawn
+              </li>
+              <li class="wide">
+                <svg width="24" height="10" aria-hidden="true">
+                  <path d="M1,8 Q11,0 18,5" class="mention" />
+                </svg>
+                Mention (thicker = more, faded = older)
+              </li>
+              {#each ['working', 'waiting', 'stopped', 'killed', 'attention'] as const as v (v)}
+                <li>{@render glyph(v)}{SWARM_STATE_LABEL[v]}</li>
+              {/each}
+              <li><span class="fam-swatch fam-claude" aria-hidden="true"></span>Claude</li>
+              <li><span class="fam-swatch fam-gemini" aria-hidden="true"></span>Gemini</li>
+              <li><span class="fam-swatch fam-grok" aria-hidden="true"></span>Grok</li>
+              <li><span class="fam-swatch fam-other" aria-hidden="true"></span>Other</li>
+            </ul>
+            <p class="legend-tip">Drag to pan · Ctrl/⌘ + scroll to zoom</p>
+          </div>
+        {/if}
+      </div>
     </div>
 
     {#if view === 'graph'}
@@ -534,152 +848,167 @@
         member that spawned this one, Down to its first child, Left and Right between siblings. Enter inspects.
       </p>
 
-      <div class="canvas" bind:this={canvasEl} bind:clientWidth={containerW}>
-        <svg
-          bind:this={svgEl}
-          class="graph-svg"
-          role="group"
-          aria-label="Clank spawn and mention graph"
-          aria-describedby={`${uid}-help`}
-          viewBox={`0 0 ${layout.w} ${layout.h}`}
-          width={displayW}
-          height={displayH}
+      <div class="viewport" class:has-inspector={selectedNode !== null}>
+        <!-- Pointer handlers implement mouse drag-to-pan; keyboard users navigate nodes with arrows. -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+          class="canvas"
+          class:panning
+          bind:this={canvasEl}
+          bind:clientWidth={containerW}
+          style:padding-bottom={selectedNode ? `${inspectorH + 16}px` : undefined}
+          onpointerdown={onCanvasPointerDown}
+          onpointermove={onCanvasPointerMove}
+          onpointerup={endPan}
+          onpointercancel={endPan}
+          onclickcapture={onCanvasClickCapture}
         >
-          <defs>
-            <marker
-              id={`${uid}-arrow`}
-              viewBox="0 0 10 10"
-              refX="8"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
-              orient="auto-start-reverse"
-            >
-              <path d="M0,1 L9,5 L0,9 z" class="arrow" />
-            </marker>
-            <marker
-              id={`${uid}-arrow-hl`}
-              viewBox="0 0 10 10"
-              refX="8"
-              refY="5"
-              markerWidth="6"
-              markerHeight="6"
-              orient="auto-start-reverse"
-            >
-              <path d="M0,1 L9,5 L0,9 z" class="arrow hl" />
-            </marker>
-          </defs>
-
-          <g class="spawn-layer" aria-hidden="true">
-            {#each spawnLinks as s (s.to)}
-              <path
-                d={s.d}
-                class="spawn"
-                class:hl={focusId !== null && (s.from === focusId || s.to === focusId)}
-                class:dim={dimming && !(focusId !== null && (s.from === focusId || s.to === focusId))}
-              />
-            {/each}
-          </g>
-
-          <g class="mention-layer" aria-hidden="true">
-            {#each mentionLinks as m (m.key)}
-              {@const hl = isEdgeHl(m)}
-              <path
-                d={m.d}
-                class="mention"
-                class:hl
-                style:stroke-width={hl ? edgeWidth(m.count) + 0.6 : edgeWidth(m.count)}
-                style:opacity={hl ? 1 : dimming ? 0.12 : edgeRecency(m.lastSeq)}
-                marker-end={`url(#${uid}-${hl ? 'arrow-hl' : 'arrow'})`}
-              />
-            {/each}
-            {#each mentionLinks as m (m.key)}
-              <path
-                d={m.d}
-                class="mention-hit"
-                role="presentation"
-                onmouseenter={() => (hoverEdge = m.key)}
-                onmouseleave={() => (hoverEdge = null)}
+          <svg
+            bind:this={svgEl}
+            class="graph-svg"
+            role="group"
+            aria-label="Clank spawn and mention graph"
+            aria-describedby={`${uid}-help`}
+            viewBox={`0 0 ${layout.w} ${layout.h}`}
+            width={displayW}
+            height={displayH}
+          >
+            <defs>
+              <marker
+                id={`${uid}-arrow`}
+                viewBox="0 0 10 10"
+                refX="8"
+                refY="5"
+                markerWidth="6"
+                markerHeight="6"
+                orient="auto-start-reverse"
               >
-                <title>{edgeTip(m)}</title>
-              </path>
-            {/each}
-            {#each mentionLinks as m (m.key)}
-              {@const hl = isEdgeHl(m)}
-              {@const label = m.count > 99 ? '99+' : String(m.count)}
-              {@const bw = 10 + label.length * 6}
-              <g
-                class="badge"
-                class:hl
-                class:dim={dimming && !hl}
-                transform={`translate(${m.lx.toFixed(1)},${m.ly.toFixed(1)})`}
+                <path d="M0,1 L9,5 L0,9 z" class="arrow" />
+              </marker>
+              <marker
+                id={`${uid}-arrow-hl`}
+                viewBox="0 0 10 10"
+                refX="8"
+                refY="5"
+                markerWidth="6"
+                markerHeight="6"
+                orient="auto-start-reverse"
               >
-                <title>{edgeTip(m)}</title>
-                <rect x={-bw / 2} y="-7" width={bw} height="14" rx="7" />
-                <text x="0" y="3.5" text-anchor="middle">{label}</text>
-              </g>
-            {/each}
-          </g>
+                <path d="M0,1 L9,5 L0,9 z" class="arrow hl" />
+              </marker>
+            </defs>
 
-          <g class="node-layer" role="tree" aria-label="Clank members by who spawned them">
-            {#each graph.nodes as n, ni (n.id)}
-              {@const p = layout.positions.get(n.id)}
-              {#if p}
-                {@const isSel = selectedId === n.id}
-                {@const vs = vstate(n)}
-                {@const posts = n.post_count > 999 ? '999+' : String(n.post_count)}
-                {@const pw = 12 + posts.length * 6}
-                {@const sibs = siblingsOf(n.id)}
-                {@const kids = layout.children.get(n.id)?.length ?? 0}
-                <g
-                  class="node fam-{n.family} st-{n.state}"
-                  class:selected={isSel}
-                  class:attention={vs === 'attention'}
-                  class:dim={dimming && !neighbors.has(n.id)}
-                  data-node-id={n.id}
-                  transform={`translate(${p.x},${p.y})`}
-                  role="treeitem"
-                  tabindex={rovingId === n.id ? 0 : -1}
-                  aria-label={nodeAria(n)}
-                  aria-describedby={`${uid}-desc-${ni}`}
-                  aria-level={(depthOf.get(n.id) ?? 0) + 1}
-                  aria-setsize={sibs.length}
-                  aria-posinset={sibs.indexOf(n.id) + 1}
-                  aria-selected={isSel}
-                  aria-expanded={kids > 0 ? true : undefined}
-                  onclick={() => toggleNode(n.id)}
-                  onkeydown={(e) => handleNodeKeydown(e, n.id)}
-                  onmouseenter={() => (hoverId = n.id)}
-                  onmouseleave={() => (hoverId = null)}
-                  onfocus={() => {
-                    activeId = n.id;
-                    hoverId = n.id;
-                  }}
-                  onblur={() => (hoverId = null)}
+            <g class="spawn-layer" aria-hidden="true">
+              {#each spawnLinks as s (s.to)}
+                <path
+                  d={s.d}
+                  class="spawn"
+                  class:hl={focusId !== null && (s.from === focusId || s.to === focusId)}
+                  class:dim={dimming && !(focusId !== null && (s.from === focusId || s.to === focusId))}
+                />
+              {/each}
+            </g>
+
+            <g class="mention-layer" aria-hidden="true">
+              {#each mentionLinks as m (m.key)}
+                {@const hl = isEdgeHl(m)}
+                <path
+                  d={m.d}
+                  class="mention"
+                  class:hl
+                  style:stroke-width={hl ? edgeWidth(m.count) + 0.6 : edgeWidth(m.count)}
+                  style:opacity={hl ? 1 : dimming ? 0.12 : edgeRecency(m.lastSeq)}
+                  marker-end={`url(#${uid}-${hl ? 'arrow-hl' : 'arrow'})`}
+                />
+              {/each}
+              {#each mentionLinks as m (m.key)}
+                <path
+                  d={m.d}
+                  class="mention-hit"
+                  role="presentation"
+                  onmouseenter={() => (hoverEdge = m.key)}
+                  onmouseleave={() => (hoverEdge = null)}
                 >
-                  <title>{n.label || n.id}{n.role ? ` — ${n.role}` : ''} · {SWARM_STATE_LABEL[vs]}</title>
-                  {#if vs === 'attention'}
-                    <rect class="attn-ring" x="-3" y="-3" width={NW + 6} height={NH + 6} rx="12" />
-                  {/if}
-                  <rect class="node-bg" width={NW} height={NH} rx="10" />
-                  <rect class="node-accent" x="0" y="8" width="4" height={NH - 16} rx="2" />
-                  <text class="node-glyph st-{n.state}" x="16" y="22" text-anchor="middle">{SWARM_STATE_GLYPH[n.state]}</text>
-                  <text class="node-name" x="26" y="22">{trunc(n.label || n.id, nameChars(n))}</text>
-                  <text class="node-sub" x="12" y="41">{trunc(subtitle(n), 22)}</text>
-                  {#if n.post_count > 0}
-                    <g class="posts" transform={`translate(${NW - 8 - pw},10)`}>
-                      <rect width={pw} height="14" rx="7" />
-                      <text x={pw / 2} y="10.5" text-anchor="middle">{posts}</text>
-                    </g>
-                  {/if}
-                  {#if vs === 'attention'}
-                    <text class="attn-glyph" x={NW - 12} y={NH - 9} text-anchor="middle">▲</text>
-                  {/if}
+                  <title>{edgeTip(m)}</title>
+                </path>
+              {/each}
+              {#each mentionLinks as m (m.key)}
+                {@const hl = isEdgeHl(m)}
+                {@const label = m.count > 99 ? '99+' : String(m.count)}
+                {@const bw = 10 + label.length * 6}
+                <g
+                  class="badge"
+                  class:hl
+                  class:dim={dimming && !hl}
+                  transform={`translate(${m.lx.toFixed(1)},${m.ly.toFixed(1)})`}
+                >
+                  <title>{edgeTip(m)}</title>
+                  <rect x={-bw / 2} y="-7" width={bw} height="14" rx="7" />
+                  <text x="0" y="3.5" text-anchor="middle">{label}</text>
                 </g>
-              {/if}
-            {/each}
-          </g>
-        </svg>
+              {/each}
+            </g>
+
+            <g class="node-layer" role="tree" aria-label="Clank members by who spawned them">
+              {#each graph.nodes as n, ni (n.id)}
+                {@const p = layout.positions.get(n.id)}
+                {#if p}
+                  {@const isSel = selectedId === n.id}
+                  {@const vs = vstate(n)}
+                  {@const posts = n.post_count > 999 ? '999+' : String(n.post_count)}
+                  {@const pw = 12 + posts.length * 6}
+                  {@const sibs = siblingsOf(n.id)}
+                  {@const kids = layout.children.get(n.id)?.length ?? 0}
+                  <g
+                    class="node fam-{n.family} st-{n.state}"
+                    class:selected={isSel}
+                    class:attention={vs === 'attention'}
+                    class:dim={dimming && !neighbors.has(n.id)}
+                    data-node-id={n.id}
+                    transform={`translate(${p.x},${p.y})`}
+                    role="treeitem"
+                    tabindex={rovingId === n.id ? 0 : -1}
+                    aria-label={nodeAria(n)}
+                    aria-describedby={`${uid}-desc-${ni}`}
+                    aria-level={(depthOf.get(n.id) ?? 0) + 1}
+                    aria-setsize={sibs.length}
+                    aria-posinset={sibs.indexOf(n.id) + 1}
+                    aria-selected={isSel}
+                    aria-expanded={kids > 0 ? true : undefined}
+                    onclick={() => toggleNode(n.id)}
+                    onkeydown={(e) => handleNodeKeydown(e, n.id)}
+                    onmouseenter={() => (hoverId = n.id)}
+                    onmouseleave={() => (hoverId = null)}
+                    onfocus={() => {
+                      activeId = n.id;
+                      hoverId = n.id;
+                    }}
+                    onblur={() => (hoverId = null)}
+                  >
+                    <title>{n.label || n.id}{n.role ? ` — ${n.role}` : ''} · {SWARM_STATE_LABEL[vs]}</title>
+                    {#if vs === 'attention'}
+                      <rect class="attn-ring" x="-3" y="-3" width={NW + 6} height={NH + 6} rx="12" />
+                    {/if}
+                    <rect class="node-bg" width={NW} height={NH} rx="10" />
+                    <rect class="node-accent" x="0" y="8" width="4" height={NH - 16} rx="2" />
+                    <text class="node-glyph st-{vs}" x="16" y="22" text-anchor="middle">{SWARM_STATE_GLYPH[vs]}</text>
+                    <text class="node-name" x="26" y="22">{trunc(n.label || n.id, nameChars(n))}</text>
+                    <text class="node-sub" x="12" y="41">{trunc(subtitle(n), 22)}</text>
+                    {#if n.post_count > 0}
+                      <g class="posts" transform={`translate(${NW - 8 - pw},10)`}>
+                        <rect width={pw} height="14" rx="7" />
+                        <text x={pw / 2} y="10.5" text-anchor="middle">{posts}</text>
+                      </g>
+                    {/if}
+                  </g>
+                {/if}
+              {/each}
+            </g>
+          </svg>
+        </div>
+        {#if selectedNode}
+          {@render inspector(selectedNode)}
+        {/if}
       </div>
 
       <div class="sr-only">
@@ -732,199 +1061,16 @@
           {/each}
         </tbody>
       </table>
+      {#if selectedNode}
+        {@render inspector(selectedNode)}
+      {/if}
     {/if}
 
     {#if graph.nodes.length === 1}
       <p class="hint">No clankers spawned yet — they appear here as the coordinator adds them.</p>
     {/if}
 
-    <ul class="legend" aria-label="Graph legend">
-      <li>
-        <svg width="22" height="8" aria-hidden="true"><line x1="1" y1="4" x2="21" y2="4" class="spawn" /></svg>
-        Spawn
-      </li>
-      <li>
-        <svg width="24" height="10" aria-hidden="true">
-          <path d="M1,8 Q11,0 18,5" class="mention" marker-end={`url(#${uid}-arrow)`} />
-        </svg>
-        Mention (thicker = more, faded = older)
-      </li>
-      {#each ['working', 'waiting', 'stopped', 'killed', 'attention'] as const as v (v)}
-        <li>{@render glyph(v)}{SWARM_STATE_LABEL[v]}</li>
-      {/each}
-      <li><span class="fam-swatch fam-claude" aria-hidden="true"></span>Claude</li>
-      <li><span class="fam-swatch fam-gemini" aria-hidden="true"></span>Gemini</li>
-      <li><span class="fam-swatch fam-grok" aria-hidden="true"></span>Grok</li>
-      <li><span class="fam-swatch fam-other" aria-hidden="true"></span>Other</li>
-    </ul>
 
-    {#if selectedNode}
-      {@const n = selectedNode}
-      {@const vs = vstate(n)}
-      {@const reason = swarmStore.attention(n.id)}
-      {@const activeIso = selectedMember ? lastActiveAt(selectedMember) : null}
-      {@const lastPost = selectedMember?.last_post_seq ?? null}
-      <!-- Catches Escape bubbling from the inspector's own buttons so it closes the sheet, not the drawer. -->
-      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-      <section
-        bind:this={inspectorEl}
-        class="inspector fam-{n.family}"
-        aria-labelledby={`${uid}-insp-title`}
-        onkeydown={(e) => {
-          if (e.key !== 'Escape') return;
-          e.preventDefault();
-          e.stopPropagation();
-          closeInspector();
-        }}
-      >
-        <header class="insp-head">
-          {@render glyph(vs)}
-          <h4 id={`${uid}-insp-title`} title={n.label || n.id}>{n.label || n.id}</h4>
-          <span class="state-pill st-{n.state}">{SWARM_STATE_LABEL[n.state]}</span>
-          {#if reason}
-            <span class="state-pill st-attention">▲ {reason}</span>
-          {/if}
-          <button type="button" class="icon-btn" aria-label="Close inspector" onclick={closeInspector}>
-            <X size={13} />
-          </button>
-        </header>
-
-        {#if selectedMember?.quota_exhausted}
-          <p class="insp-error">Quota exhausted — switch model in Members to continue.</p>
-        {/if}
-        {#if selectedMember?.last_error}
-          <p class="insp-error selectable">{selectedMember.last_error}</p>
-        {/if}
-
-        <dl class="insp-grid">
-          <dt>Role</dt>
-          <dd>{n.role || '—'}</dd>
-          <dt>Model</dt>
-          <dd><span class="fam-pill">{shortModel(n.model)}</span>{#if selectedMember?.effort}<span class="muted"> · {selectedMember.effort}</span>{/if}</dd>
-          <dt>Backend</dt>
-          <dd>{n.backend} · {n.family}</dd>
-          {#if selPool}
-            {@const five = selPool.exhausted ? 0 : parseQuotaPct(selPool.five_hour_remaining)}
-            {@const week = selPool.exhausted ? 0 : parseQuotaPct(selPool.weekly_remaining)}
-            <dt>Pool</dt>
-            <dd class="pool">
-              <span class="meters" aria-hidden="true">
-                <span class="meter lvl-{quotaLevel(five)}"><span class="meter-fill" style:width={`${five ?? 100}%`}></span></span>
-                <span class="meter lvl-{quotaLevel(week)}"><span class="meter-fill" style:width={`${week ?? 100}%`}></span></span>
-              </span>
-              <span class="mono">{selPool.pool}</span>
-              <span class="muted">
-                {selPool.exhausted
-                  ? 'exhausted'
-                  : [
-                      selPool.five_hour_remaining && `5h ${selPool.five_hour_remaining}`,
-                      selPool.weekly_remaining && `wk ${selPool.weekly_remaining}`
-                    ]
-                      .filter(Boolean)
-                      .join(' · ') || 'live'}
-              </span>
-            </dd>
-          {/if}
-          {#if n.group_name}
-            <dt>Group</dt>
-            <dd>{n.group_name}</dd>
-          {/if}
-          {#if selectedMember?.git_branch}
-            <dt>Branch</dt>
-            <dd class="mono">{selectedMember.git_branch}</dd>
-          {/if}
-          <dt>Posts</dt>
-          <dd>{n.post_count}</dd>
-          {#if activeIso}
-            <dt>Last active</dt>
-            <dd><time datetime={activeIso} title={new Date(activeIso).toLocaleString()}>{relativeTime(activeIso, swarmStore.nowMs)}</time></dd>
-          {/if}
-          {#if selParent}
-            {@const parentId = selParent}
-            <dt>Spawned by</dt>
-            <dd>
-              <button type="button" class="chip" onclick={() => jumpTo(parentId)}>@{parentId}</button>
-            </dd>
-          {/if}
-          {#if selChildren.length > 0}
-            <dt>Spawned</dt>
-            <dd class="chips">
-              {#each selChildren as c (c)}
-                <button type="button" class="chip" onclick={() => jumpTo(c)}>@{c}</button>
-              {/each}
-            </dd>
-          {/if}
-          {#if selOut.length > 0}
-            <dt>Mentions →</dt>
-            <dd class="chips">
-              {#each selOut as m (m.key)}
-                {@const seq = m.lastSeq}
-                <span class="chip-pair">
-                  <button
-                    type="button"
-                    class="chip"
-                    onclick={() => jumpTo(m.to)}
-                    aria-label={`Inspect ${m.to}, mentioned ${m.count} times`}
-                  >
-                    @{m.to} <span class="x">×{m.count}</span>
-                  </button>
-                  {#if seq != null && onOpenBoardSeq}
-                    <button
-                      type="button"
-                      class="chip seq"
-                      onclick={() => onOpenBoardSeq?.(seq)}
-                      aria-label={`Open board post #${seq}, latest mention of ${m.to}`}
-                    >#{seq}</button>
-                  {/if}
-                </span>
-              {/each}
-            </dd>
-          {/if}
-          {#if selIn.length > 0}
-            <dt>Mentioned by</dt>
-            <dd class="chips">
-              {#each selIn as m (m.key)}
-                {@const seq = m.lastSeq}
-                <span class="chip-pair">
-                  <button
-                    type="button"
-                    class="chip"
-                    onclick={() => jumpTo(m.from)}
-                    aria-label={`Inspect ${m.from}, mentioned this member ${m.count} times`}
-                  >
-                    @{m.from} <span class="x">×{m.count}</span>
-                  </button>
-                  {#if seq != null && onOpenBoardSeq}
-                    <button
-                      type="button"
-                      class="chip seq"
-                      onclick={() => onOpenBoardSeq?.(seq)}
-                      aria-label={`Open board post #${seq}, latest mention by ${m.from}`}
-                    >#{seq}</button>
-                  {/if}
-                </span>
-              {/each}
-            </dd>
-          {/if}
-        </dl>
-
-        <div class="insp-actions">
-          {#if lastPost != null && onOpenBoardSeq}
-            <button type="button" class="view-btn" onclick={() => onOpenBoardSeq?.(lastPost)}>
-              <MessagesSquare size={12} aria-hidden="true" />
-              <span>Open #{lastPost}</span>
-            </button>
-          {/if}
-          {#if selectedMember && onSelectMember}
-            {@const memberName = selectedMember.name}
-            <button type="button" class="view-btn secondary" onclick={() => onSelectMember?.(memberName)}>
-              <Users size={12} aria-hidden="true" />
-              <span>View in Members</span>
-            </button>
-          {/if}
-        </div>
-      </section>
-    {/if}
   {/if}
 </div>
 
@@ -962,9 +1108,43 @@
 
   .toolbar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     justify-content: flex-end;
+  }
+
+  .legend-wrap {
+    position: relative;
+  }
+
+  .legend-btn {
+    border: 1px solid var(--border-subtle);
+    border-radius: 7px;
+  }
+
+  .legend-btn[aria-expanded='true'] {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .legend-pop {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    z-index: 5;
+    width: min(260px, calc(100vw - 32px));
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-elevated);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  }
+
+  .legend-tip {
+    margin: 8px 0 0;
+    font-size: 10.5px;
+    color: var(--text-muted);
   }
 
   .seg {
@@ -1012,6 +1192,7 @@
   }
 
   .seg-btn:focus-visible,
+  .legend-btn:focus-visible,
   .chip:focus-visible,
   .view-btn:focus-visible,
   .icon-btn:focus-visible,
@@ -1035,9 +1216,20 @@
     font-family: var(--font-mono);
   }
 
+  .viewport {
+    position: relative;
+  }
+
+  .viewport.has-inspector .canvas {
+    min-height: 260px;
+  }
+
   .canvas {
     width: 100%;
+    max-height: min(70vh, 720px);
     overflow: auto;
+    overscroll-behavior: contain;
+    cursor: grab;
     border-radius: 10px;
     border: 1px solid var(--border-subtle);
     background:
@@ -1045,10 +1237,15 @@
       var(--bg-elevated);
   }
 
+  .canvas.panning {
+    cursor: grabbing;
+  }
+
   .graph-svg {
     display: block;
     margin: 0 auto;
     overflow: visible;
+    user-select: none;
   }
 
   /* ---- Edges ---- */
@@ -1164,11 +1361,6 @@
     stroke-width: 2;
   }
 
-  .attn-glyph {
-    font-size: 10px;
-    fill: var(--swarm-st-attention);
-  }
-
   .node-glyph {
     font-size: 11px;
     fill: var(--swarm-st-stopped);
@@ -1176,7 +1368,10 @@
 
   .node-glyph.st-working {
     fill: var(--swarm-st-working);
-    animation: st-pulse 1.6s ease-in-out infinite;
+  }
+
+  .node-glyph.st-attention {
+    fill: var(--swarm-st-attention);
   }
 
   .node-glyph.st-waiting {
@@ -1194,12 +1389,6 @@
 
   .node-accent {
     fill: var(--fam);
-  }
-
-  @keyframes st-pulse {
-    50% {
-      opacity: 0.4;
-    }
   }
 
   .node-name {
@@ -1225,11 +1414,7 @@
   }
 
   /* ---- Inspector ---- */
-  /* Sticky bottom sheet: stays in view over tall graphs instead of rendering off-screen. */
   .inspector {
-    position: sticky;
-    bottom: 0;
-    z-index: 2;
     max-height: 55vh;
     overflow-y: auto;
     padding: 10px 12px 12px;
@@ -1241,6 +1426,17 @@
     display: flex;
     flex-direction: column;
     gap: 9px;
+  }
+
+  /* Docked over the bottom of the graph viewport so details never push the graph off screen. */
+  .inspector.overlay {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    z-index: 3;
+    max-height: calc(100% - 16px);
+    cursor: auto;
   }
 
   .insp-head {
@@ -1544,8 +1740,8 @@
     list-style: none;
     margin: 0;
     padding: 0;
-    display: flex;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px 12px;
     font-size: 11px;
     color: var(--text-secondary);
@@ -1555,6 +1751,10 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
+  }
+
+  .legend li.wide {
+    grid-column: 1 / -1;
   }
 
   .legend svg {
@@ -1573,7 +1773,6 @@
 
   .st-glyph.st-working {
     color: var(--swarm-st-working);
-    animation: st-pulse 1.6s ease-in-out infinite;
   }
 
   .st-glyph.st-waiting {
@@ -1596,10 +1795,6 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .node-glyph.st-working,
-    .st-glyph.st-working {
-      animation: none;
-    }
     .spawn,
     .mention,
     .node,

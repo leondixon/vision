@@ -37,6 +37,13 @@
 
   let dragging = $state(false);
   let activeCleanup: (() => void) | null = null;
+  let viewportWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 0);
+
+  // getEffectiveMax usually reads layout widths, which aren't reactive; re-derive on window resize.
+  const ariaValueMax = $derived.by(() => {
+    void viewportWidth;
+    return Math.round(effectiveMax());
+  });
 
   function effectiveMax(): number {
     const dynamicMax = getEffectiveMax ? getEffectiveMax() : max;
@@ -66,6 +73,15 @@
       // ignore synthetic events
     }
 
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      // Restore the pre-drag width without committing: storage still holds startWidth.
+      if (lastWidth !== startWidth) onChange(startWidth);
+      cleanup(false);
+    };
+
     const onPointerMove = (ev: PointerEvent) => {
       const next = computeDragWidth(startWidth, ev.clientX - startX, side, min, dragMax);
       if (next !== lastWidth) {
@@ -80,6 +96,7 @@
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerEnd);
       window.removeEventListener('pointercancel', onPointerEnd);
+      window.removeEventListener('keydown', onKeyDown, true);
       document.documentElement.classList.remove('is-resizing-col');
       try {
         if (target.hasPointerCapture?.(pointerId)) {
@@ -102,6 +119,7 @@
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerEnd);
     window.addEventListener('pointercancel', onPointerEnd);
+    window.addEventListener('keydown', onKeyDown, true);
   }
 
   function handleReset() {
@@ -131,6 +149,8 @@
   });
 </script>
 
+<svelte:window bind:innerWidth={viewportWidth} />
+
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
@@ -141,9 +161,9 @@
   aria-label={label}
   aria-valuenow={Math.round(value)}
   aria-valuemin={min}
-  aria-valuemax={Math.round(effectiveMax())}
+  aria-valuemax={ariaValueMax}
   tabindex="0"
-  title={`${label} (drag to resize, double-click to reset)`}
+  title={`${label} (drag to resize, Esc to cancel, double-click to reset)`}
   onpointerdown={handlePointerDown}
   ondblclick={handleReset}
   onkeydown={handleKeydown}
@@ -180,7 +200,7 @@
     border-radius: 2px;
     background: transparent;
     pointer-events: none;
-    transition: background-color 120ms ease;
+    transition: background-color var(--motion-fast) ease;
   }
 
   .resize-handle:hover .resize-handle-line {
@@ -189,6 +209,6 @@
 
   .resize-handle.dragging .resize-handle-line,
   .resize-handle:focus-visible .resize-handle-line {
-    background: var(--accent-color);
+    background: var(--focus-ring);
   }
 </style>

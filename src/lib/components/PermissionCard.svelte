@@ -136,7 +136,7 @@
   {#if hasPreview}
     <div id={previewId} class="perm-preview">
       {#if previewText}
-        <pre class="perm-preview-code selectable" aria-label="Requested action">{visiblePreview}</pre>
+        <pre class="perm-preview-code selectable" role="group" aria-label="Requested action">{visiblePreview}</pre>
         {#if previewTruncated}
           <button
             type="button"
@@ -245,29 +245,40 @@
     flex-shrink: 0;
   }
 
+  /* Ring pulse runs on a composited ::after (transform + opacity) instead of repainting box-shadow. */
   .pending-dot {
+    position: relative;
     width: 7px;
     height: 7px;
     border-radius: 50%;
     background: var(--warning);
     flex-shrink: 0;
-    animation: perm-pulse 1.6s ease-in-out infinite;
   }
 
-  @keyframes perm-pulse {
-    0%,
-    100% {
-      opacity: 1;
-      box-shadow: 0 0 0 0 var(--warning-border);
-    }
-    50% {
+  .pending-dot::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: var(--warning);
+    opacity: 0;
+    will-change: transform, opacity;
+    animation: perm-ring 1.6s var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)) infinite;
+  }
+
+  @keyframes perm-ring {
+    0% {
+      transform: scale(1);
       opacity: 0.55;
-      box-shadow: 0 0 0 4px transparent;
+    }
+    100% {
+      transform: scale(2.3);
+      opacity: 0;
     }
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .pending-dot {
+    .pending-dot::after {
       animation: none;
     }
   }

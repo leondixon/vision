@@ -1,12 +1,29 @@
 <script lang="ts">
-  import { Folder, GitBranch, GitFork, Check, ChevronDown, Copy } from 'lucide-svelte';
+  import { untrack } from 'svelte';
+  import {
+    Folder,
+    GitBranch,
+    GitFork,
+    Check,
+    ChevronDown,
+    Copy,
+    LoaderCircle,
+    TriangleAlert
+  } from 'lucide-svelte';
   import { filterBranches } from '../gitBranches';
   import { listenOutsideClick } from '../outsideClick';
+  import { registerEscapeLayer } from '../escapeStack';
+  import { computeFloatingPosition } from '../floating';
   import { store } from '../stores/app.svelte';
 
   let open = $state(false);
   let search = $state('');
   let switching = $state(false);
+  /** Branch the user clicked; drives the row spinner while checkout runs. */
+  let switchingTo = $state<string | null>(null);
+  /** Branch awaiting "Switch anyway" because the working tree has uncommitted files. */
+  let confirmBranch = $state<string | null>(null);
+  let confirmCancelEl = $state<HTMLButtonElement | null>(null);
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let popoverEl = $state<HTMLDivElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
@@ -21,22 +38,35 @@
   const POPOVER_WIDTH = 300;
   const EDGE_PAD = 10;
 
+  const OFFSET = 8;
+  const FALLBACK_HEIGHT = 360;
+
   function updatePopoverPosition() {
     if (!triggerEl || typeof window === 'undefined') return;
     const rect = triggerEl.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const width = Math.min(POPOVER_WIDTH, Math.max(220, vw - EDGE_PAD * 2));
-    const left = Math.max(EDGE_PAD, Math.min(vw - width - EDGE_PAD, rect.left));
-    const bottom = Math.round(vh - rect.top + 8);
-    const maxHeight = Math.max(180, Math.floor(rect.top - 8 - EDGE_PAD));
-    popoverStyle = `left: ${Math.round(left)}px; width: ${Math.round(width)}px; bottom: ${bottom}px; max-height: ${maxHeight}px`;
+    const height = popoverEl?.scrollHeight || FALLBACK_HEIGHT;
+    const pos = computeFloatingPosition(
+      rect,
+      { width, height },
+      { placement: 'top', offset: OFFSET, padding: EDGE_PAD }
+    );
+    // Anchor by `bottom` when above the trigger so filtering doesn't detach the popover from it.
+    const vertical =
+      pos.placement === 'top' ? `bottom: ${Math.round(vh - rect.top + OFFSET)}px` : `top: ${pos.top}px`;
+    popoverStyle = `left: ${pos.left}px; width: ${Math.round(width)}px; ${vertical}; max-height: ${Math.max(160, pos.maxHeight)}px`;
   }
 
   const activeChat = $derived(store.activeChat);
   const activeProject = $derived(store.activeProject);
   const branchInfo = $derived(store.activeProjectBranches);
   const loading = $derived(store.activeProjectBranchesLoading);
+  const branchError = $derived(store.branchError);
+  const streaming = $derived(store.isActiveChatStreaming);
+  const uncommittedCount = $derived(store.activeGitDiff?.files?.length ?? 0);
+  const STREAMING_NOTICE = 'Wait for response to finish before switching branches';
 
   const isNewChat = $derived(!activeChat);
   const allBranches = $derived(branchInfo?.branches ?? []);
@@ -132,9 +162,23 @@
     return () => window.removeEventListener('clankers:close-popovers', onClosePopovers);
   });
 
+  $effect(() => {
+    if (!open) return;
+    return untrack(() =>
+      registerEscapeLayer(`branch-picker-${instanceUid}`, () => {
+        if (confirmBranch) {
+          cancelConfirm();
+          return false;
+        }
+        closeMenu(true);
+      })
+    );
+  });
+
   function closeMenu(restoreFocus = false) {
     open = false;
     search = '';
+    confirmBranch = null;
     if (restoreFocus) {
       requestAnimationFrame(() => triggerEl?.focus());
     }
@@ -193,18 +237,39 @@
       closeMenu(true);
       return;
     }
-    if (switching) return;
+    if (switching || streaming) return;
     if (!activeChat?.worktree_path && selectedBranch === name) {
       closeMenu(true);
       return;
     }
+    if (uncommittedCount > 0 && confirmBranch !== name) {
+      confirmBranch = name;
+      requestAnimationFrame(() => confirmCancelEl?.focus());
+      return;
+    }
+    confirmBranch = null;
     switching = true;
+    switchingTo = name;
     try {
       const ok = await store.switchActiveChatBranch(name);
       if (ok) closeMenu(true);
     } finally {
       switching = false;
+      switchingTo = null;
     }
+  }
+
+  function cancelConfirm() {
+    confirmBranch = null;
+    requestAnimationFrame(() => {
+      if (showSearch && searchInputEl) searchInputEl.focus();
+      else if (listboxEl) listboxEl.focus();
+      else popoverEl?.focus();
+    });
+  }
+
+  function retryBranches() {
+    if (activeProject) void store.refreshProjectBranches(activeProject.id);
   }
 
   async function handleWorktreeAction() {
@@ -234,14 +299,6 @@
       store.showToast('Worktree path copied');
     } catch {
       store.showToast('Failed to copy path');
-    }
-  }
-
-  function handlePopoverKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      closeMenu(true);
     }
   }
 
@@ -298,6 +355,7 @@
     </button>
 
     {#if open}
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
       <div
         bind:this={popoverEl}
@@ -307,7 +365,6 @@
         aria-label={`Branches for ${activeProject.name}`}
         tabindex="-1"
         onclick={(e) => e.stopPropagation()}
-        onkeydown={handlePopoverKeydown}
       >
         <div class="bpm-header">
           <span class="bpm-header-left">
@@ -358,8 +415,22 @@
           </div>
         {/if}
 
+        {#if !isNewChat && streaming}
+          <p class="bpm-notice" role="note">{STREAMING_NOTICE}</p>
+        {/if}
+
         {#if loading && allBranches.length === 0}
           <div class="bpm-empty" role="status">Loading branches…</div>
+        {:else if branchError && allBranches.length === 0}
+          <div class="bpm-error" role="alert">
+            <span class="bpm-error-text">
+              <TriangleAlert size={13} aria-hidden="true" />
+              <span>Couldn't load branches</span>
+            </span>
+            <button type="button" class="bpm-retry-btn" title={branchError} onclick={retryBranches}>
+              Retry
+            </button>
+          </div>
         {:else if filteredBranches.length === 0}
           <div class="bpm-empty" role="status">No matching branches</div>
         {:else}
@@ -378,6 +449,7 @@
           >
             {#each filteredBranches as branch, idx (branch.name)}
               {@const checked = selectedBranch === branch.name}
+              {@const blocked = !isNewChat && streaming && !checked}
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <div
                 id={optionId(idx)}
@@ -385,11 +457,12 @@
                 class:selected={checked}
                 class:highlighted={idx === highlightedIndex}
                 class:busy={switching}
+                class:blocked
                 role="option"
                 aria-selected={checked}
-                aria-disabled={switching}
+                aria-disabled={switching || blocked}
                 tabindex="-1"
-                title={branch.name}
+                title={blocked ? STREAMING_NOTICE : branch.name}
                 onmouseenter={() => (highlightedIndex = idx)}
                 onmousedown={(e) => e.preventDefault()}
                 onclick={() => void selectBranch(branch.name)}
@@ -398,11 +471,40 @@
                   <GitBranch size={14} class="bpm-item-ico" />
                   <span class="bpm-item-name">{branch.name}</span>
                 </span>
-                {#if checked}
+                {#if switchingTo === branch.name}
+                  <LoaderCircle size={14} class="bpm-spinner" aria-label="Switching branch" />
+                {:else if checked}
                   <Check size={15} class="bpm-check" aria-hidden="true" />
                 {/if}
               </div>
             {/each}
+          </div>
+        {/if}
+
+        {#if confirmBranch}
+          <div class="bpm-confirm" role="group" aria-labelledby={`bpm-confirm-${instanceUid}`}>
+            <p id={`bpm-confirm-${instanceUid}`} class="bpm-confirm-text" role="alert">
+              {uncommittedCount} uncommitted {uncommittedCount === 1 ? 'file' : 'files'} — switch to
+              <strong>{confirmBranch}</strong>?
+            </p>
+            <div class="bpm-confirm-actions">
+              <button
+                type="button"
+                class="btn btn-secondary bpm-confirm-btn"
+                bind:this={confirmCancelEl}
+                onclick={cancelConfirm}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary bpm-confirm-btn"
+                disabled={switching || streaming}
+                onclick={() => confirmBranch && void selectBranch(confirmBranch)}
+              >
+                Switch anyway
+              </button>
+            </div>
           </div>
         {/if}
 
@@ -489,7 +591,7 @@
   }
 
   .bpm-trigger :global(.bpm-ico.wt) {
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .bpm-branch {
@@ -520,8 +622,8 @@
     border-radius: 14px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-medium);
-    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
-    z-index: 250;
+    box-shadow: var(--shadow-pop);
+    z-index: var(--z-popover);
     outline: none;
     overflow-y: auto;
     display: flex;
@@ -576,6 +678,11 @@
 
   .bpm-search:focus {
     border-color: var(--accent-border);
+  }
+
+  .bpm-search:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
 
   .bpm-search::placeholder {
@@ -651,7 +758,7 @@
   }
 
   .bpm-item-left :global(.bpm-item-ico.wt) {
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .bpm-item-name {
@@ -689,7 +796,11 @@
   .bpm-worktree-item:hover,
   .bpm-worktree-item:focus-visible {
     background: var(--bg-surface-hover);
-    outline: none;
+  }
+
+  .bpm-worktree-item:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
   }
 
   .bpm-worktree-item :global(.bpm-wt-ico) {
@@ -722,6 +833,103 @@
   .bpm-worktree-item:disabled {
     opacity: 0.6;
     cursor: wait;
+  }
+
+  .bpm-item.blocked {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .bpm-popover :global(.bpm-spinner) {
+    color: var(--text-secondary);
+    flex-shrink: 0;
+    animation: bpm-spin 0.9s linear infinite;
+  }
+
+  @keyframes bpm-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .bpm-notice {
+    margin: 2px 4px 4px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--warning-soft);
+    border: 1px solid var(--warning-border);
+    color: var(--text-primary);
+    font-size: 12px;
+    line-height: 1.35;
+  }
+
+  .bpm-error {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 9px;
+    font-size: 12.5px;
+    color: var(--text-primary);
+  }
+
+  .bpm-error-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .bpm-error-text :global(svg) {
+    color: var(--danger);
+    flex-shrink: 0;
+  }
+
+  .bpm-retry-btn {
+    flex-shrink: 0;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-surface);
+    color: var(--accent-text);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .bpm-retry-btn:hover {
+    background: var(--bg-surface-hover);
+  }
+
+  .bpm-confirm {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 4px 4px 2px;
+    padding: 8px 9px;
+    border-radius: 9px;
+    background: var(--warning-soft);
+    border: 1px solid var(--warning-border);
+  }
+
+  .bpm-confirm-text {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+  }
+
+  .bpm-confirm-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+
+  .bpm-confirm-btn {
+    height: 26px;
+    padding: 0 10px;
+    font-size: 12px;
   }
 
   .bpm-mode-pill {

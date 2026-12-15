@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
+  import { registerEscapeLayer } from '../escapeStack';
   import {
     RefreshCw,
     CheckCircle2,
@@ -20,7 +21,7 @@
   import { teamStore } from '../stores/team.svelte';
   import type { TeamBrainConfig, TeamBrainMode, TeamConnectionTestResult } from '../teamTypes';
   import { getPermissionModesForAgent } from '../permissions';
-  import type { AgentStatusView } from '../types';
+  import type { AgentStatusView, ProviderModelOption } from '../types';
   import Modal from './Modal.svelte';
 
   type SettingsTab = 'general' | 'agents' | 'providers' | 'integrations' | 'brain';
@@ -148,11 +149,17 @@
       // setBrainConfig reports connection failures via connectionStatus rather than throwing.
       if (teamStore.connectionStatus === 'error') {
         brainError = teamStore.connectionError || 'Saved, but the team backend could not be reached.';
-        store.showToast('Saved, but could not connect to the team backend', 4000);
+        store.showToast('Saved, but could not connect to the team backend', { variant: 'error' });
       } else if (teamStore.connectionStatus === 'connected') {
-        store.showToast(config.mode === 'remote' ? 'Team connected to Cloud VM' : 'Team running on this Mac');
+        store.showToast(
+          config.mode === 'remote' ? 'Saved — Team connected to Cloud VM' : `Saved — Team running ${LOCAL_MACHINE}`,
+          { variant: 'success' }
+        );
       } else {
-        store.showToast(config.mode === 'remote' ? 'Saved — connecting to Cloud VM…' : 'Team running on this Mac');
+        store.showToast(
+          config.mode === 'remote' ? 'Saved — connecting to Cloud VM…' : `Saved — Team running ${LOCAL_MACHINE}`,
+          { variant: 'success' }
+        );
       }
     } catch (err: any) {
       brainError = err?.message || 'Failed to save Cloud Brain settings';
@@ -160,6 +167,9 @@
       savingBrain = false;
     }
   }
+
+  const LOCAL_MACHINE =
+    typeof window !== 'undefined' && window.clankers?.platform === 'darwin' ? 'on this Mac' : 'locally';
 
   // Add custom ACP agent form state
   let agentId = $state('');
@@ -189,7 +199,8 @@
     claude_cli_path: store.settings.claude_cli_path ?? '',
     claude_model: store.settings.claude_model ?? ''
   });
-  let savedField = $state<AutoSaveKey | null>(null);
+  type SavedFeedbackKey = AutoSaveKey | 'antigravity_permission_mode' | 'claude_permission_mode';
+  let savedField = $state<SavedFeedbackKey | null>(null);
   const saveTimers = new Map<AutoSaveKey, ReturnType<typeof setTimeout>>();
   let savedHintTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -207,7 +218,7 @@
     linearKeyDraft !== (store.settings.linear_api_key ?? '') ||
       slackTokenDraft !== (store.settings.slack_bot_token ?? '')
   );
-  const dirty = $derived(agentFormDirty || credentialsDirty);
+  const dirty = $derived(agentFormDirty || credentialsDirty || brainDirty);
   const submitting = $derived(savingAgent || savingExternalKeys || deletingAgentId !== null);
 
   function updateDraft(key: AutoSaveKey, value: string) {
@@ -227,12 +238,39 @@
     if (destroyed) return;
     // patchSettings reports its own failures; only confirm when the server echoed our value.
     if (store.settings[key] !== value) return;
+    flashSaved(key);
+  }
+
+  function flashSaved(key: SavedFeedbackKey) {
     savedField = key;
     if (savedHintTimer) clearTimeout(savedHintTimer);
     savedHintTimer = setTimeout(() => {
       if (savedField === key) savedField = null;
     }, SAVED_HINT_MS);
   }
+
+  async function savePermissionMode(
+    key: 'antigravity_permission_mode' | 'claude_permission_mode',
+    value: string
+  ) {
+    await store.patchSettings({ [key]: value });
+    if (destroyed || store.settings[key] !== value) return;
+    flashSaved(key);
+  }
+
+  function uniqueModels(models: ProviderModelOption[] | undefined): ProviderModelOption[] {
+    const seen = new Set<string>();
+    return (models ?? []).filter((m) => {
+      if (!m.id || seen.has(m.id)) return false;
+      seen.add(m.id);
+      return true;
+    });
+  }
+
+  // Datalist suggestions keep custom model ids possible while surfacing discovered ones.
+  const antigravityModelOptions = $derived(uniqueModels(store.providerModels?.antigravity?.models));
+  const claudeModelOptions = $derived(uniqueModels(store.providerModels?.claude_code?.models));
+  const allModelOptions = $derived(uniqueModels([...antigravityModelOptions, ...claudeModelOptions]));
 
   onDestroy(() => {
     destroyed = true;
@@ -369,13 +407,17 @@
     if (id) document.getElementById(`agent-delete-${id}`)?.focus();
   }
 
-  function handleConfirmKeydown(e: KeyboardEvent) {
-    if (e.key !== 'Escape') return;
-    e.preventDefault();
-    e.stopPropagation();
-    if (deletingAgentId) return;
-    void cancelDelete();
-  }
+  // Sits above the Modal's Escape layer so Escape backs out of the delete confirmation first.
+  $effect(() => {
+    if (!confirmingDeleteId) return;
+    return untrack(() =>
+      registerEscapeLayer('settings-agent-delete-confirm', () => {
+        if (deletingAgentId) return false;
+        void cancelDelete();
+        return true;
+      })
+    );
+  });
 
   async function removeAgent(agent: AgentStatusView) {
     if (deletingAgentId) return;
@@ -422,6 +464,7 @@
         default_model: agentDefaultModel.trim(),
         enabled: true
       });
+      store.showToast(`Added agent ${name}`, { variant: 'success' });
       agentId = '';
       agentName = '';
       agentDescription = '';
@@ -564,12 +607,10 @@
                 </div>
               </div>
               {#if confirmingDeleteId === agent.id}
-                <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
                 <div
                   class="confirm-row"
                   role="group"
                   aria-labelledby={`agent-delete-consequence-${agent.id}`}
-                  onkeydown={handleConfirmKeydown}
                 >
                   <p id={`agent-delete-consequence-${agent.id}`} class="confirm-text" role="alert">
                     Removes “{agent.name}” from agents.json. New chats can no longer use it.
@@ -666,8 +707,15 @@
               id="new-agent-model"
               type="text"
               placeholder="Optional default model"
+              list="settings-all-models"
+              autocomplete="off"
               bind:value={agentDefaultModel}
             />
+            <datalist id="settings-all-models">
+              {#each allModelOptions as m (m.id)}
+                <option value={m.id}>{m.name}</option>
+              {/each}
+            </datalist>
 
             <label for="new-agent-desc">Description</label>
             <input
@@ -759,19 +807,32 @@
               id="agy-model"
               type="text"
               placeholder="neon"
+              list="settings-agy-models"
+              autocomplete="off"
               value={fieldDrafts.antigravity_model}
               oninput={(e) => updateDraft('antigravity_model', (e.currentTarget as HTMLInputElement).value)}
               onblur={() => void flushSave('antigravity_model')}
             />
+            <datalist id="settings-agy-models">
+              {#each antigravityModelOptions as m (m.id)}
+                <option value={m.id}>{m.name}</option>
+              {/each}
+            </datalist>
 
-            <label for="agy-perm">Permission mode</label>
+            <div class="label-cell">
+              <label for="agy-perm">Permission mode</label>
+              <span class="saved-hint" aria-live="polite">
+                {savedField === 'antigravity_permission_mode' ? 'Saved ✓' : ''}
+              </span>
+            </div>
             <select
               id="agy-perm"
               value={store.settings.antigravity_permission_mode}
               onchange={(e) =>
-                void store.patchSettings({
-                  antigravity_permission_mode: (e.currentTarget as HTMLSelectElement).value
-                })}
+                void savePermissionMode(
+                  'antigravity_permission_mode',
+                  (e.currentTarget as HTMLSelectElement).value
+                )}
             >
               {#each getPermissionModesForAgent('agy', store.providerModels, store.agents) as mode (mode.id)}
                 <option value={mode.id}>{mode.name}</option>
@@ -862,19 +923,32 @@
               id="claude-model"
               type="text"
               placeholder="sonnet"
+              list="settings-claude-models"
+              autocomplete="off"
               value={fieldDrafts.claude_model}
               oninput={(e) => updateDraft('claude_model', (e.currentTarget as HTMLInputElement).value)}
               onblur={() => void flushSave('claude_model')}
             />
+            <datalist id="settings-claude-models">
+              {#each claudeModelOptions as m (m.id)}
+                <option value={m.id}>{m.name}</option>
+              {/each}
+            </datalist>
 
-            <label for="claude-perm">Permission mode</label>
+            <div class="label-cell">
+              <label for="claude-perm">Permission mode</label>
+              <span class="saved-hint" aria-live="polite">
+                {savedField === 'claude_permission_mode' ? 'Saved ✓' : ''}
+              </span>
+            </div>
             <select
               id="claude-perm"
               value={store.settings.claude_permission_mode}
               onchange={(e) =>
-                void store.patchSettings({
-                  claude_permission_mode: (e.currentTarget as HTMLSelectElement).value
-                })}
+                void savePermissionMode(
+                  'claude_permission_mode',
+                  (e.currentTarget as HTMLSelectElement).value
+                )}
             >
               {#each getPermissionModesForAgent('claude', store.providerModels, store.agents) as mode (mode.id)}
                 <option value={mode.id}>{mode.name}</option>
@@ -1021,7 +1095,7 @@
       <div id="settings-panel-brain" role="tabpanel" aria-labelledby="settings-tab-brain" class="tab-content">
         <div class="provider-toolbar">
           <span class="hint">
-            Choose where your Team personas think. Coding chats always run locally on this Mac.
+            Choose where your Team personas think. Coding chats always run {LOCAL_MACHINE}.
           </span>
           <span
             class="status-pill"
@@ -1063,7 +1137,7 @@
               <span class="brain-mode-icon" aria-hidden="true"><Laptop size={15} /></span>
               <span class="brain-mode-text">
                 <strong>Local Backend</strong>
-                <span>Runs personas on this Mac. Default — no setup required.</span>
+                <span>Runs personas {LOCAL_MACHINE}. Default — no setup required.</span>
               </span>
             </label>
             <label class="brain-mode" class:selected={brainMode === 'remote'}>
@@ -1489,7 +1563,7 @@
   .link-btn {
     border: none;
     background: transparent;
-    color: var(--accent-color);
+    color: var(--accent-text);
     font-size: 11.5px;
     cursor: pointer;
   }
@@ -1526,8 +1600,8 @@
   }
 
   .status-pill.warn {
-    background: rgba(245, 158, 11, 0.14);
-    color: #f59e0b;
+    background: var(--warning-soft);
+    color: var(--warning);
   }
 
   .brain-modes {
@@ -1570,7 +1644,7 @@
   }
 
   .brain-mode:has(input:focus-visible) {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 

@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
+  import { ChevronRight, Copy, Check } from 'lucide-svelte';
+  import { registerEscapeLayer } from '../../escapeStack';
   import {
     swarmStore,
     relativeTime,
@@ -19,11 +21,15 @@
     SwarmWorkspaceMode
   } from '../../swarmTypes';
 
+  type StateFilter = 'all' | 'working' | 'waiting' | 'attention';
+
   interface Props {
     highlightedMember?: string | null;
     onJumpToBoard?: (member: string) => void;
+    /** Header health chips ask for a state filter; a new `nonce` re-applies the same filter. */
+    filterRequest?: { filter: StateFilter; nonce: number } | null;
   }
-  let { highlightedMember = null, onJumpToBoard }: Props = $props();
+  let { highlightedMember = null, onJumpToBoard, filterRequest = null }: Props = $props();
 
   // ---------------------------------------------------------------------------
   // Derived data
@@ -35,11 +41,72 @@
   const models = $derived(catalog?.models ?? []);
   const pools = $derived(catalog?.pools ?? []);
   const swarmStatus = $derived(snapshot?.meta.status ?? swarmStore.activeSwarmMeta?.status ?? 'live');
-  const isStopped = $derived(swarmStatus === 'stopped');
+  const isFinished = $derived(swarmStatus === 'stopped' || swarmStatus === 'done');
+  const finishedReason = $derived(
+    swarmStatus === 'done' ? 'Clank finished — no new clankers can join' : 'Clank stopped — no new clankers can join'
+  );
 
   let includeKilled = $state(false);
+  let stateFilter = $state<StateFilter>('all');
+  let expanded = $state<Record<string, boolean>>({});
 
-  const filter = $derived(swarmStore.membersFilter);
+  const FILTERS: { id: StateFilter; label: string; glyph: SwarmVisualState | null }[] = [
+    { id: 'all', label: 'All', glyph: null },
+    { id: 'working', label: 'Working', glyph: 'working' },
+    { id: 'waiting', label: 'Waiting', glyph: 'waiting' },
+    { id: 'attention', label: 'Attention', glyph: 'attention' }
+  ];
+
+  // swarmStore.membersFilter only models all/attention (Overview + header), so mirror just those.
+  function setFilter(next: StateFilter) {
+    stateFilter = next;
+    const storeFilter = next === 'attention' ? 'attention' : 'all';
+    if (swarmStore.membersFilter !== storeFilter) swarmStore.membersFilter = storeFilter;
+  }
+
+  let lastFilterNonce: number | null = null;
+  $effect(() => {
+    const req = filterRequest;
+    if (!req || req.nonce === lastFilterNonce) return;
+    lastFilterNonce = req.nonce;
+    untrack(() => setFilter(req.filter));
+  });
+
+  $effect(() => {
+    const storeFilter = swarmStore.membersFilter;
+    untrack(() => {
+      if (storeFilter === 'attention') stateFilter = 'attention';
+      else if (stateFilter === 'attention') stateFilter = 'all';
+    });
+  });
+
+  let lastSwarmId: string | null = swarmStore.selectedSwarmId;
+  $effect(() => {
+    const id = swarmStore.selectedSwarmId;
+    if (id === lastSwarmId) return;
+    lastSwarmId = id;
+    untrack(() => {
+      setFilter('all');
+      expanded = {};
+      addOpen = false;
+      switchOpenFor = null;
+      confirmKillFor = null;
+    });
+  });
+
+  function isExpanded(name: string): boolean {
+    return expanded[name] === true;
+  }
+
+  function toggleExpanded(name: string) {
+    const next = !isExpanded(name);
+    expanded = { ...expanded, [name]: next };
+    if (!next) {
+      if (switchOpenFor === name) switchOpenFor = null;
+      if (confirmKillFor === name) confirmKillFor = null;
+    }
+  }
+
   const counts = $derived(swarmStore.memberCounts);
   const headSeq = $derived(snapshot?.meta.head_seq ?? 0);
 
@@ -52,13 +119,34 @@
       .sort((a, b) => a.u - b.u || a.i - b.i)
       .map((x) => x.m)
   );
-  const visibleWorkers = $derived(
-    sortedWorkers.filter((m) => {
-      if (filter === 'attention') return swarmStore.attention(m) !== null;
-      return includeKilled || m.state !== 'killed';
-    })
-  );
+  function matchesFilter(m: SwarmMember, f: StateFilter): boolean {
+    if (f === 'attention') return swarmStore.attention(m) !== null;
+    if (f === 'working' || f === 'waiting') return swarmStore.visualState(m) === f;
+    return includeKilled || m.state !== 'killed';
+  }
+  const visibleWorkers = $derived(sortedWorkers.filter((m) => matchesFilter(m, stateFilter)));
   const killedCount = $derived(counts.killed);
+  const liveWorkerCount = $derived(workers.length - killedCount);
+
+  function filterCount(f: StateFilter): number {
+    if (f === 'all') return liveWorkerCount;
+    return counts[f];
+  }
+
+  function shortModel(member: SwarmMember): string {
+    const info = models.find((m) => m.id === member.model && m.backend === member.backend);
+    return info?.display_name || member.model || 'default';
+  }
+
+  function teamCard(name: string) {
+    return snapshot?.overview.team.find((t) => t.name === name) ?? null;
+  }
+
+  function oneLine(m: SwarmMember, reason: string | null): string {
+    if (reason) return reason;
+    if (m.activity?.detail) return m.activity.kind ? `${m.activity.kind}: ${m.activity.detail}` : m.activity.detail;
+    return teamCard(m.name)?.summary || m.role || '';
+  }
   const coordinatorPosts = $derived((snapshot?.board ?? []).filter((m) => m.author === 'coordinator').length);
 
   function modelKey(m: Pick<SwarmModelInfo, 'backend' | 'id'>): string {
@@ -96,9 +184,31 @@
   // Models catalog
   // ---------------------------------------------------------------------------
 
+  let copiedFor = $state<string | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
   onMount(() => {
     if (!swarmStore.modelsCatalog && !swarmStore.loadingModels) void swarmStore.refreshModels(true);
+    return () => {
+      if (copiedTimer) clearTimeout(copiedTimer);
+    };
   });
+
+  async function copyPath(name: string, path: string) {
+    try {
+      await navigator.clipboard.writeText(path);
+    } catch (e) {
+      swarmStore.announce(`Couldn't copy path: ${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+    copiedFor = name;
+    swarmStore.announce('Workspace path copied');
+    if (copiedTimer) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => {
+      copiedTimer = null;
+      copiedFor = null;
+    }, 1500);
+  }
 
   // ---------------------------------------------------------------------------
   // Highlighting
@@ -116,16 +226,11 @@
     untrack(() => {
       const target = allMembers.find((m) => m.name === name);
       if (target?.state === 'killed' && !includeKilled) includeKilled = true;
-      if (target && filter === 'attention' && !swarmStore.attention(target)) swarmStore.membersFilter = 'all';
+      if (target && name !== 'coordinator' && !matchesFilter(target, stateFilter)) setFilter('all');
+      expanded = { ...expanded, [name]: true };
       flashName = name;
     });
-    void tick().then(() => {
-      const el = document.getElementById(`swarm-member-${name}`);
-      if (!el) return;
-      const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-      el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'nearest' });
-      el.focus({ preventScroll: true });
-    });
+    void focusCard(name);
   });
 
   // ---------------------------------------------------------------------------
@@ -144,15 +249,29 @@
   let addToggleEl = $state<HTMLButtonElement | null>(null);
   let toolbarEl = $state<HTMLDivElement | null>(null);
 
+  $effect(() => {
+    if (!addOpen) return;
+    return untrack(() =>
+      registerEscapeLayer('swarm-members-add-form', () =>
+        untrack(() => {
+          addOpen = false;
+          addError = null;
+          void tick().then(() => addToggleEl?.focus());
+        })
+      )
+    );
+  });
+
   const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
   const trimmedAddName = $derived(addName.trim());
   const addNameInvalid = $derived(trimmedAddName.length > 0 && !NAME_RE.test(trimmedAddName));
   const addNameTaken = $derived(allMembers.some((m) => m.name === trimmedAddName) || trimmedAddName === 'coordinator');
   const canSubmitAdd = $derived(
-    !adding && !isStopped && NAME_RE.test(trimmedAddName) && !addNameTaken && addBrief.trim().length > 0
+    !adding && !isFinished && NAME_RE.test(trimmedAddName) && !addNameTaken && addBrief.trim().length > 0
   );
 
   async function toggleAdd() {
+    if (isFinished) return;
     addOpen = !addOpen;
     addError = null;
     if (addOpen) {
@@ -190,7 +309,7 @@
         const name = res.members[0]?.name ?? trimmedAddName;
         resetAdd();
         addOpen = false;
-        if (filter === 'attention') swarmStore.membersFilter = 'all';
+        if (stateFilter !== 'all') setFilter('all');
         await focusCard(name, true);
         swarmStore.announce(`@${name} added`);
       } else {
@@ -210,7 +329,7 @@
     if (flash) flashName = name;
     const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'nearest' });
-    el.focus({ preventScroll: true });
+    document.getElementById(`swarm-member-btn-${name}`)?.focus({ preventScroll: true });
     return true;
   }
 
@@ -230,6 +349,34 @@
   let confirmKillFor = $state<string | null>(null);
   let pending = $state<Record<string, boolean>>({});
 
+  $effect(() => {
+    const name = switchOpenFor;
+    if (!name) return;
+    return untrack(() =>
+      registerEscapeLayer('swarm-members-switch-form', () =>
+        untrack(() => {
+          switchOpenFor = null;
+          void tick().then(() =>
+            document.querySelector<HTMLButtonElement>(`[data-switch-btn="${CSS.escape(name)}"]`)?.focus()
+          );
+        })
+      )
+    );
+  });
+
+  $effect(() => {
+    const name = confirmKillFor;
+    if (!name) return;
+    return untrack(() =>
+      registerEscapeLayer('swarm-members-kill-confirm', () =>
+        untrack(() => {
+          if (pending[name]) return false;
+          void cancelKill(name);
+        })
+      )
+    );
+  });
+
   // An out-of-quota member can't make progress anyway, so let it switch even mid-"working".
   function canSwitch(m: SwarmMember): boolean {
     if (models.length === 0 || m.state === 'killed') return false;
@@ -246,6 +393,7 @@
     const firstOther = models.find((x) => x.available && modelKey(x) !== (current ? modelKey(current) : ''));
     switchChoice = firstOther ? modelKey(firstOther) : '';
     switchOpenFor = m.name;
+    expanded = { ...expanded, [m.name]: true };
     await tick();
     document.getElementById(`swarm-switch-select-${m.name}`)?.focus();
   }
@@ -280,23 +428,6 @@
     document.querySelector<HTMLButtonElement>(`[data-kill-cancel="${CSS.escape(m.name)}"]`)?.focus();
   }
 
-  function onKillEscape(e: KeyboardEvent, name: string) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      if (pending[name]) return;
-      void cancelKill(name);
-    }
-  }
-
-  function onAddEscape(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      addOpen = false;
-      void tick().then(() => addToggleEl?.focus());
-    }
-  }
-
   async function confirmKill(m: SwarmMember) {
     // Pick the landing spot before the card unmounts: next card, else previous, else toolbar.
     const order = visibleWorkers.filter((w) => w.state !== 'killed').map((w) => w.name);
@@ -317,7 +448,7 @@
     }
     swarmStore.announce(`@${m.name} killed`);
     const landed = nextName ? await focusCard(nextName) : false;
-    if (!landed) (addToggleEl ?? toolbarEl)?.focus();
+    if (!landed) (isFinished ? toolbarEl : (addToggleEl ?? toolbarEl))?.focus();
   }
 
   async function cancelKill(name: string) {
@@ -376,6 +507,24 @@
   <span class="st-glyph st-{v}" aria-hidden="true">{v === 'live' ? SWARM_STATE_GLYPH.working : SWARM_STATE_GLYPH[v]}</span>
 {/snippet}
 
+{#snippet inspectPath(name: string, path: string)}
+  <div class="path-row">
+    <code class="path" title={path}>{path}</code>
+    <button
+      type="button"
+      class="btn ghost small"
+      aria-label={copiedFor === name ? 'Copied workspace path' : `Copy path of ${name === 'coordinator' ? 'AI Coordinator' : `@${name}`} workspace`}
+      onclick={() => copyPath(name, path)}
+    >
+      {#if copiedFor === name}
+        <Check size={12} aria-hidden="true" /> Copied
+      {:else}
+        <Copy size={12} aria-hidden="true" /> Copy path
+      {/if}
+    </button>
+  </div>
+{/snippet}
+
 {#snippet meters(p: SwarmQuotaPoolStatus)}
   {@const five = p.exhausted ? 0 : parseQuotaPct(p.five_hour_remaining)}
   {@const week = p.exhausted ? 0 : parseQuotaPct(p.weekly_remaining)}
@@ -391,15 +540,13 @@
     {#if pools.length > 0}
       <ul class="pool-list" role="list">
         {#each pools as p (p.pool)}
-          <li
-            class="pool-pill"
-            class:exhausted={p.exhausted}
-            title={poolTitle(p)}
-            aria-label={`${p.pool}: ${p.exhausted ? 'exhausted' : `${meterLabel('5 hour', p.five_hour_remaining)}, ${meterLabel('weekly', p.weekly_remaining)}`}`}
-          >
+          <li class="pool-pill" class:exhausted={p.exhausted} title={poolTitle(p)}>
             {@render meters(p)}
-            <span class="pool-name" aria-hidden="true">{p.pool}</span>
+            <span class="pool-name">{p.pool}</span>
             <span class="pool-val" aria-hidden="true">{p.exhausted ? 'exhausted' : poolSummary(p)}</span>
+            <span class="sr-only">
+              {p.exhausted ? 'exhausted' : `${meterLabel('5 hour', p.five_hour_remaining)}, ${meterLabel('weekly', p.weekly_remaining)}`}
+            </span>
           </li>
         {/each}
       </ul>
@@ -430,48 +577,45 @@
   <!-- Toolbar -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <div class="toolbar" bind:this={toolbarEl} tabindex="-1" role="group" aria-label="Members toolbar">
-    <p class="counts">
-      <span>{@render stateGlyph('working')}<strong>{counts.working}</strong> working</span>
-      <span aria-hidden="true">·</span>
-      <span>{@render stateGlyph('waiting')}<strong>{counts.waiting}</strong> waiting</span>
-      {#if counts.attention > 0}
-        <span aria-hidden="true">·</span>
-        <span class="attn-count">{@render stateGlyph('attention')}<strong>{counts.attention}</strong> attention</span>
-      {/if}
-      {#if counts.stopped > 0}
-        <span aria-hidden="true">·</span>
-        <span>{@render stateGlyph('stopped')}<strong>{counts.stopped}</strong> stopped</span>
-      {/if}
-    </p>
-    <button
-      type="button"
-      class="btn ghost small filter-btn"
-      class:on={filter === 'attention'}
-      aria-pressed={filter === 'attention'}
-      onclick={() => (swarmStore.membersFilter = filter === 'attention' ? 'all' : 'attention')}
-    >
-      {@render stateGlyph('attention')} Needs attention{counts.attention > 0 ? ` (${counts.attention})` : ''}
-    </button>
+    <div class="filters" role="group" aria-label="Filter members by state">
+      {#each FILTERS as f (f.id)}
+        <button
+          type="button"
+          class="filter-chip f-{f.id}"
+          class:on={stateFilter === f.id}
+          aria-pressed={stateFilter === f.id}
+          onclick={() => setFilter(stateFilter === f.id && f.id !== 'all' ? 'all' : f.id)}
+        >
+          {#if f.glyph}{@render stateGlyph(f.glyph)}{/if}
+          {f.label}
+          <span class="filter-n">{filterCount(f.id)}</span>
+        </button>
+      {/each}
+    </div>
     <label class="toggle">
-      <input type="checkbox" bind:checked={includeKilled} disabled={filter === 'attention'} />
+      <input type="checkbox" bind:checked={includeKilled} disabled={stateFilter !== 'all'} />
       Show killed{killedCount > 0 ? ` (${killedCount})` : ''}
     </label>
-    {#if !isStopped}
-      <button
-        bind:this={addToggleEl}
-        type="button"
-        class="btn primary small"
-        aria-expanded={addOpen}
-        aria-controls={addOpen ? 'swarm-add-worker-form' : undefined}
-        onclick={toggleAdd}
-      >
-        {addOpen ? 'Close' : '+ Add Clanker'}
-      </button>
+    <button
+      bind:this={addToggleEl}
+      type="button"
+      class="btn primary small"
+      aria-disabled={isFinished}
+      aria-describedby={isFinished ? 'swarm-add-disabled-reason' : undefined}
+      title={isFinished ? finishedReason : undefined}
+      aria-expanded={isFinished ? undefined : addOpen}
+      aria-controls={addOpen ? 'swarm-add-worker-form' : undefined}
+      onclick={toggleAdd}
+    >
+      {addOpen ? 'Close' : '+ Add clanker'}
+    </button>
+    {#if isFinished}
+      <span id="swarm-add-disabled-reason" class="sr-only">{finishedReason}</span>
     {/if}
   </div>
 
   <!-- Add worker form -->
-  {#if addOpen && !isStopped}
+  {#if addOpen && !isFinished}
     <form
       id="swarm-add-worker-form"
       class="add-form"
@@ -487,7 +631,7 @@
           <input
             id="swarm-add-name"
             bind:this={addNameEl}
-            bind:value={addName} onkeydown={onAddEscape}
+            bind:value={addName}
             placeholder="ui-lane"
             autocomplete="off"
             spellcheck="false"
@@ -501,13 +645,13 @@
         </div>
         <div class="field">
           <label for="swarm-add-role">Role</label>
-          <input id="swarm-add-role" bind:value={addRole} onkeydown={onAddEscape} placeholder="Frontend author" autocomplete="off" />
+          <input id="swarm-add-role" bind:value={addRole} placeholder="Frontend author" autocomplete="off" />
         </div>
       </div>
       <div class="form-row two">
         <div class="field">
           <label for="swarm-add-model">Model</label>
-          <select id="swarm-add-model" bind:value={addModelKey} onkeydown={onAddEscape}>
+          <select id="swarm-add-model" bind:value={addModelKey}>
             <option value="">Default model</option>
             {#each models as m (modelKey(m))}
               <option value={modelKey(m)}>{modelOptionLabel(m)}</option>
@@ -516,7 +660,7 @@
         </div>
         <div class="field">
           <label for="swarm-add-workspace">Workspace</label>
-          <select id="swarm-add-workspace" bind:value={addWorkspace} onkeydown={onAddEscape}>
+          <select id="swarm-add-workspace" bind:value={addWorkspace}>
             <option value="share">share — own working copy</option>
             <option value="inherit">inherit — coordinator's</option>
             <option value="branch">branch — isolated clone</option>
@@ -527,7 +671,7 @@
         <label for="swarm-add-brief">Brief</label>
         <textarea
           id="swarm-add-brief"
-          bind:value={addBrief} onkeydown={onAddEscape}
+          bind:value={addBrief}
           rows="4"
           required
           placeholder="What this clanker owns and what done looks like…"
@@ -537,11 +681,7 @@
         <p class="banner error" role="alert">{addError}</p>
       {/if}
       <div class="form-actions">
-        <button
-          type="button"
-          class="btn ghost small"
-          onclick={() => void closeAdd()}>Cancel</button
-        >
+        <button type="button" class="btn ghost small" onclick={() => void closeAdd()}>Cancel</button>
         <button type="submit" class="btn primary small" disabled={!canSubmitAdd}>
           {adding ? 'Adding…' : 'Add clanker'}
         </button>
@@ -549,40 +689,52 @@
     </form>
   {/if}
 
-  <!-- Member cards -->
-  <ul class="cards" aria-label="Clank members">
+  <!-- Member rows -->
+  <ul class="rows" role="list" aria-label="Clank members">
     <!-- Coordinator -->
-    <li>
-      <article
-        id="swarm-member-coordinator"
-        class="card coordinator"
-        class:highlight={flashName === 'coordinator'}
-        aria-label="Coordinator"
-        tabindex="-1"
-      >
-        <header class="card-hdr">
-          {@render stateGlyph(coordinatorMember?.state ?? (isStopped ? 'stopped' : 'live'))}
-          <div class="card-title">
-            <span class="name">@coordinator</span>
-            <span class="role">{coordinatorMember?.role || 'You · orchestrates the swarm'}</span>
-          </div>
-          <span class="sr-only">Status: {isStopped ? 'stopped' : 'live'}</span>
-          <span class="pill fam-other">human</span>
-        </header>
-        <div class="stats">
-          <span>{coordinatorPosts} posts</span>
-          <span aria-hidden="true">·</span>
-          <span>{workers.length - killedCount} active clankers</span>
-        </div>
-        {#if onJumpToBoard}
-          <div class="actions">
-            <button type="button" class="btn ghost small" onclick={() => onJumpToBoard?.('coordinator')}>
-              Board
-            </button>
+    {#if stateFilter === 'all'}
+      {@const coordOpen = isExpanded('coordinator')}
+      {@const coordState = coordinatorMember?.state ?? (isFinished ? 'stopped' : 'live')}
+      <li id="swarm-member-coordinator" class="row coordinator" class:open={coordOpen} class:highlight={flashName === 'coordinator'}>
+        <button
+          id="swarm-member-btn-coordinator"
+          type="button"
+          class="row-main"
+          aria-expanded={coordOpen}
+          aria-controls={coordOpen ? 'swarm-member-panel-coordinator' : undefined}
+          onclick={() => toggleExpanded('coordinator')}
+        >
+          <ChevronRight class="chev" size={12} aria-hidden="true" />
+          {@render stateGlyph(coordState)}
+          <span class="row-name">AI Coordinator</span>
+          <span class="row-model">{coordinatorMember ? shortModel(coordinatorMember) : 'orchestrator'}</span>
+          <span class="row-activity">
+            {coordinatorMember?.activity?.detail || coordinatorMember?.role || 'Orchestrates the clank'}
+          </span>
+          <span class="row-ago">{coordinatorPosts} posts</span>
+          <span class="sr-only">, Status: {isFinished ? swarmStatus : 'live'}</span>
+        </button>
+        {#if coordOpen}
+          <div id="swarm-member-panel-coordinator" class="row-panel">
+            <div class="stats">
+              <span>{coordinatorPosts} board post{coordinatorPosts === 1 ? '' : 's'}</span>
+              <span aria-hidden="true">·</span>
+              <span>{liveWorkerCount} active clanker{liveWorkerCount === 1 ? '' : 's'}</span>
+            </div>
+            {#if onJumpToBoard}
+              <div class="actions">
+                <button type="button" class="btn ghost small" onclick={() => onJumpToBoard?.('coordinator')}>
+                  Board posts
+                </button>
+              </div>
+            {/if}
+            {#if coordinatorMember?.workspace_path}
+              {@render inspectPath('coordinator', coordinatorMember.workspace_path)}
+            {/if}
           </div>
         {/if}
-      </article>
-    </li>
+      </li>
+    {/if}
 
     {#each visibleWorkers as m (m.name)}
       {@const vs = swarmStore.visualState(m)}
@@ -591,171 +743,148 @@
       {@const ago = relativeTime(activeIso, swarmStore.nowMs)}
       {@const pool = poolFor(m)}
       {@const behind = behindBy(m)}
-      <li>
-        <article
-          id={`swarm-member-${m.name}`}
-          class="card"
-          class:highlight={flashName === m.name}
-          class:killed={m.state === 'killed'}
-          class:attention={vs === 'attention'}
-          aria-label={`@${m.name}, ${SWARM_STATE_LABEL[m.state]}${reason ? `, needs attention: ${reason}` : ''}`}
-          tabindex="-1"
+      {@const open = isExpanded(m.name)}
+      {@const card = teamCard(m.name)}
+      {@const brief = snapshot?.plan.tasks[m.name] ?? ''}
+      <li
+        id={`swarm-member-${m.name}`}
+        class="row"
+        class:open
+        class:highlight={flashName === m.name}
+        class:killed={m.state === 'killed'}
+        class:attention={vs === 'attention'}
+      >
+        <button
+          id={`swarm-member-btn-${m.name}`}
+          type="button"
+          class="row-main"
+          aria-expanded={open}
+          aria-controls={open ? `swarm-member-panel-${m.name}` : undefined}
+          onclick={() => toggleExpanded(m.name)}
         >
-          <header class="card-hdr">
-            {@render stateGlyph(vs)}
-            <div class="card-title">
-              <span class="name">@{m.name}</span>
-              {#if m.role}<span class="role" title={m.role}>{m.role}</span>{/if}
-            </div>
-            <span class="state-label st-{m.state}">{SWARM_STATE_LABEL[m.state]}</span>
-            {#if reason}
-              <span class="state-label st-attention">▲ {reason}</span>
-            {/if}
-          </header>
+          <ChevronRight class="chev" size={12} aria-hidden="true" />
+          {@render stateGlyph(vs)}
+          <span class="row-name">@{m.name}</span>
+          <span class="row-model" title={`${FAMILY_LABEL[m.family]} · ${m.backend} · ${m.model}`}>{shortModel(m)}</span>
+          <span class="row-activity" class:attn={!!reason}>{oneLine(m, reason)}</span>
+          <span class="row-ago">{ago || '—'}</span>
+          <span class="sr-only">, {SWARM_STATE_LABEL[m.state]}{reason ? `, needs attention: ${reason}` : ''}</span>
+        </button>
 
-          <div class="badges">
-            <span class={`pill fam-${m.family}`} title={`${FAMILY_LABEL[m.family]} · ${m.backend} · ${m.model}`}>
-              {m.backend} · {modelLabel(m)}
-            </span>
-            {#if pool}
-              <span
-                class="pill pool-chip"
-                class:exhausted={pool.exhausted}
-                title={poolTitle(pool)}
-                aria-label={`Quota pool ${pool.pool}: ${pool.exhausted ? 'exhausted' : `${meterLabel('5 hour', pool.five_hour_remaining)}, ${meterLabel('weekly', pool.weekly_remaining)}`}`}
-              >
-                {@render meters(pool)}
-                <span aria-hidden="true">{pool.pool}</span>
+        {#if open}
+          <div id={`swarm-member-panel-${m.name}`} class="row-panel">
+            {#if m.quota_exhausted}
+              <div class="banner warn">
+                <span>Quota exhausted — switch model to continue.</span>
+                {#if canSwitch(m)}
+                  <button
+                    type="button"
+                    class="btn primary small"
+                    aria-controls={switchOpenFor === m.name ? `swarm-switch-${m.name}` : undefined}
+                    aria-expanded={switchOpenFor === m.name}
+                    disabled={pending[m.name]}
+                    onclick={() => openSwitch(m, true)}
+                  >Switch model</button>
+                {/if}
+              </div>
+            {/if}
+            {#if m.last_error}
+              <p class="banner error" title={m.last_error}>{m.last_error}</p>
+            {/if}
+
+            <div class="badges">
+              <span class="state-label st-{m.state}">{SWARM_STATE_LABEL[m.state]}</span>
+              <span class={`pill fam-${m.family}`} title={`${FAMILY_LABEL[m.family]} · ${m.backend} · ${m.model}`}>
+                {m.backend} · {modelLabel(m)}
               </span>
-            {/if}
-            <span class="pill ws" title={m.workspace_path}>{m.workspace_mode}</span>
-            {#if m.git_branch}
-              <span class="pill branch" title={m.git_branch}>{m.git_branch}</span>
-            {/if}
-          </div>
-
-          {#if m.activity && m.state === 'working'}
-            <div class="activity">
-              <span class="spinner" aria-hidden="true"></span>
-              <span class="act-kind">{m.activity.kind}</span>
-              <span class="act-detail" title={m.activity.detail}>{m.activity.detail}</span>
-            </div>
-          {:else if m.activity && m.state !== 'killed'}
-            <div class="activity idle">
-              <span class="act-kind">{m.activity.kind}</span>
-              <span class="act-detail" title={m.activity.detail}>{m.activity.detail}</span>
-            </div>
-          {/if}
-
-          {#if m.quota_exhausted}
-            <div class="banner warn">
-              <span>Quota exhausted — switch model to continue.</span>
-              {#if canSwitch(m)}
-                <button
-                  type="button"
-                  class="btn primary small"
-                  aria-controls={switchOpenFor === m.name ? `swarm-switch-${m.name}` : undefined}
-                  aria-expanded={switchOpenFor === m.name}
-                  disabled={pending[m.name]}
-                  onclick={() => openSwitch(m, true)}
-                >Switch model</button>
+              {#if pool}
+                <span class="pill pool-chip" class:exhausted={pool.exhausted} title={poolTitle(pool)}>
+                  {@render meters(pool)}
+                  <span aria-hidden="true">{pool.pool}</span>
+                  <span class="sr-only">
+                    Quota pool {pool.pool}: {pool.exhausted ? 'exhausted' : `${meterLabel('5 hour', pool.five_hour_remaining)}, ${meterLabel('weekly', pool.weekly_remaining)}`}
+                  </span>
+                </span>
+              {/if}
+              {#if m.git_branch}
+                <span class="pill branch" title={m.git_branch}>{m.git_branch}</span>
               {/if}
             </div>
-          {/if}
-          {#if m.last_error}
-            <p class="banner error" title={m.last_error}>{m.last_error}</p>
-          {/if}
 
-          <div class="stats">
-            {#if ago && activeIso}
-              <span>last active <time datetime={activeIso} title={new Date(activeIso).toLocaleString()}>{ago}</time></span>
-            {:else}
-              <span>no activity yet</span>
-            {/if}
-            {#if m.state !== 'killed' && behind > 0}
-              <span aria-hidden="true">·</span>
-              <span
-                class="behind"
-                class:warn={behind > 10}
-                title={`Read up to #${m.last_read_seq} of #${headSeq}`}
-              >behind by {behind} post{behind === 1 ? '' : 's'}</span>
-            {/if}
-          </div>
-
-          {#if m.usage && m.usage.turns > 0}
-            <div class="stats" aria-label="Usage">
-              <span>{m.usage.turns} turn{m.usage.turns === 1 ? '' : 's'}</span>
-              <span aria-hidden="true">·</span>
-              <span title="Input tokens">↑ {fmtTokens(m.usage.input_tokens)}</span>
-              <span title="Output tokens">↓ {fmtTokens(m.usage.output_tokens)}</span>
-              {#if m.usage.cost_usd > 0}
+            <div class="stats">
+              {#if ago && activeIso}
+                <span>last active <time datetime={activeIso} title={new Date(activeIso).toLocaleString()}>{ago}</time></span>
+              {:else}
+                <span>no activity yet</span>
+              {/if}
+              {#if m.state !== 'killed' && behind > 0}
                 <span aria-hidden="true">·</span>
-                <span title="Cost">{fmtCost(m.usage.cost_usd)}</span>
+                <span class="behind" class:warn={behind > 10} title={`Read up to #${m.last_read_seq} of #${headSeq}`}>
+                  behind by {behind} post{behind === 1 ? '' : 's'}
+                </span>
+              {/if}
+              {#if m.usage && m.usage.turns > 0}
+                <span aria-hidden="true">·</span>
+                <span>{m.usage.turns} turn{m.usage.turns === 1 ? '' : 's'}</span>
+                <span><span aria-hidden="true">↑</span><span class="sr-only">input tokens</span> {fmtTokens(m.usage.input_tokens)}</span>
+                <span><span aria-hidden="true">↓</span><span class="sr-only">output tokens</span> {fmtTokens(m.usage.output_tokens)}</span>
+                {#if m.usage.cost_usd > 0}
+                  <span aria-hidden="true">·</span>
+                  <span title="Cost">{fmtCost(m.usage.cost_usd)}</span>
+                {/if}
               {/if}
             </div>
-          {/if}
 
-          {#if m.state !== 'killed'}
             <div class="actions">
-              {#if confirmKillFor === m.name}
-                <div
-                  class="confirm"
-                  role="group"
-                  aria-label={`Confirm killing @${m.name}`}
-                >
+              {#if m.state !== 'killed' && confirmKillFor === m.name}
+                <div class="confirm" role="group" aria-label={`Confirm killing @${m.name}`}>
                   <span class="confirm-text">Kill @{m.name} and delete its workspace?</span>
                   <button
                     type="button"
                     class="btn danger small"
                     disabled={pending[m.name]}
-                    onkeydown={(e) => onKillEscape(e, m.name)}
                     onclick={() => confirmKill(m)}
-                  >{pending[m.name] ? 'Killing…' : 'Confirm Kill'}</button>
+                  >{pending[m.name] ? 'Killing…' : 'Confirm kill'}</button>
                   <button
                     type="button"
                     class="btn ghost small"
                     data-kill-cancel={m.name}
-                    onkeydown={(e) => onKillEscape(e, m.name)}
                     onclick={() => cancelKill(m.name)}>Cancel</button
                   >
                 </div>
               {:else}
-                <button
-                  type="button"
-                  class="btn ghost small"
-                  aria-expanded={switchOpenFor === m.name}
-                  aria-controls={switchOpenFor === m.name ? `swarm-switch-${m.name}` : undefined}
-                  disabled={!canSwitch(m) || pending[m.name]}
-                  title={canSwitch(m) ? 'Switch model' : 'Only waiting or stopped clankers can switch model'}
-                  onclick={() => openSwitch(m)}
-                >Switch Model</button>
-                {#if onJumpToBoard}
-                  <button type="button" class="btn ghost small" onclick={() => onJumpToBoard?.(m.name)}>Board</button>
+                {#if m.state !== 'killed'}
+                  <button
+                    type="button"
+                    class="btn ghost small"
+                    data-switch-btn={m.name}
+                    aria-expanded={switchOpenFor === m.name}
+                    aria-controls={switchOpenFor === m.name ? `swarm-switch-${m.name}` : undefined}
+                    disabled={!canSwitch(m) || pending[m.name]}
+                    title={canSwitch(m) ? 'Switch model' : 'Only waiting or stopped clankers can switch model'}
+                    onclick={() => openSwitch(m)}
+                  >Switch model</button>
                 {/if}
-                <button
-                  type="button"
-                  class="btn ghost small danger-text"
-                  data-kill-btn={m.name}
-                  aria-label={`Kill @${m.name}`}
-                  disabled={pending[m.name]}
-                  onclick={() => askKill(m)}
-                >Kill</button>
+                {#if onJumpToBoard}
+                  <button type="button" class="btn ghost small" onclick={() => onJumpToBoard?.(m.name)}>Board posts</button>
+                {/if}
+                {#if m.state !== 'killed'}
+                  <button
+                    type="button"
+                    class="btn ghost small danger-text"
+                    data-kill-btn={m.name}
+                    aria-label={`Kill @${m.name}`}
+                    disabled={pending[m.name]}
+                    onclick={() => askKill(m)}
+                  >Kill</button>
+                {/if}
               {/if}
             </div>
 
             {#if switchOpenFor === m.name && canSwitch(m)}
               <div id={`swarm-switch-${m.name}`} class="switch-row">
                 <label class="sr-only" for={`swarm-switch-select-${m.name}`}>New model for @{m.name}</label>
-                <select
-                  id={`swarm-switch-select-${m.name}`}
-                  bind:value={switchChoice}
-                  onkeydown={(e) => {
-                    if (e.key === 'Escape') {
-                      e.preventDefault();
-                      switchOpenFor = null;
-                    }
-                  }}
-                >
+                <select id={`swarm-switch-select-${m.name}`} bind:value={switchChoice}>
                   {#each models as opt (modelKey(opt))}
                     <option
                       value={modelKey(opt)}
@@ -772,20 +901,55 @@
                 <button type="button" class="btn ghost small" onclick={() => (switchOpenFor = null)}>Cancel</button>
               </div>
             {/if}
-          {/if}
-        </article>
+
+            <section class="inspect" aria-labelledby={`swarm-inspect-${m.name}`}>
+              <h4 id={`swarm-inspect-${m.name}`} class="inspect-title">Inspect</h4>
+              <dl class="inspect-list">
+                {#if m.role}
+                  <dt>Role</dt>
+                  <dd>{m.role}</dd>
+                {/if}
+                <dt>Brief</dt>
+                <dd class="brief">{brief || 'No brief recorded in the plan.'}</dd>
+                {#if card?.summary}
+                  <dt>Summary</dt>
+                  <dd>{card.summary}</dd>
+                {/if}
+                <dt>Recent activity</dt>
+                <dd>
+                  {#if m.activity}
+                    <span class="act-kind">{m.activity.kind}</span>
+                    <span class="act-detail">{m.activity.detail}</span>
+                    {#if m.activity.updated_at}
+                      <time class="act-time" datetime={m.activity.updated_at}>
+                        {relativeTime(m.activity.updated_at, swarmStore.nowMs)}
+                      </time>
+                    {/if}
+                  {:else}
+                    None yet
+                  {/if}
+                </dd>
+                <dt>Workspace</dt>
+                <dd>{m.workspace_mode}{m.git_branch ? ` · ${m.git_branch}` : ''}</dd>
+              </dl>
+              {#if m.workspace_path}
+                {@render inspectPath(m.name, m.workspace_path)}
+              {/if}
+            </section>
+          </div>
+        {/if}
       </li>
     {:else}
       <li class="empty">
-        {#if snapshot && filter === 'attention'}
-          Nothing needs attention right now.
-          <button type="button" class="link-btn" onclick={() => (swarmStore.membersFilter = 'all')}>Show all members</button>
+        {#if snapshot && stateFilter !== 'all'}
+          {stateFilter === 'attention' ? 'Nothing needs attention right now.' : `No ${stateFilter} clankers.`}
+          <button type="button" class="link-btn" onclick={() => setFilter('all')}>Show all members</button>
         {:else if !snapshot}
           {swarmStore.loadingSnapshot ? 'Loading members…' : 'No clank selected'}
         {:else if workers.length > 0}
           All clankers are killed. Toggle “Show killed” to see them.
         {:else}
-          No clankers yet.{isStopped ? '' : ' Use “+ Add Clanker” to bring one in.'}
+          No clankers yet.{isFinished ? '' : ' Use “+ Add clanker” to bring one in.'}
         {/if}
       </li>
     {/each}
@@ -896,8 +1060,8 @@
   }
 
   .pool-pill.exhausted {
-    border-color: rgba(229, 72, 77, 0.45);
-    background: rgba(229, 72, 77, 0.12);
+    border-color: var(--danger-border);
+    background: var(--danger-soft);
   }
 
   .pool-pill.exhausted .pool-val,
@@ -952,30 +1116,48 @@
     flex-wrap: wrap;
   }
 
-  .counts {
-    margin: 0;
+  .filters {
     display: inline-flex;
-    gap: 5px;
-    font-size: 11.5px;
-    color: var(--text-secondary);
+    flex-wrap: wrap;
+    gap: 4px;
     margin-right: auto;
   }
 
-  .counts strong {
-    color: var(--text-primary);
-    font-weight: 600;
-    margin-right: 2px;
-  }
-
-  .counts > span {
+  .filter-chip {
     display: inline-flex;
     align-items: center;
-    gap: 2px;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 11px;
+    cursor: pointer;
   }
 
-  .attn-count,
-  .attn-count strong {
+  .filter-chip:hover {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .filter-chip.on {
+    color: var(--text-primary);
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .filter-chip.f-attention.on {
     color: var(--swarm-st-attention);
+    border-color: var(--danger-border);
+    background: var(--danger-soft);
+  }
+
+  .filter-n {
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
   }
 
   .toolbar:focus {
@@ -986,12 +1168,6 @@
     outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
     border-radius: 6px;
-  }
-
-  .btn.filter-btn.on {
-    color: var(--swarm-st-attention);
-    border-color: var(--danger-border);
-    background: var(--danger-soft);
   }
 
   .toggle {
@@ -1032,10 +1208,10 @@
 
   .btn.primary {
     background: var(--accent-color);
-    color: #fff;
+    color: var(--text-on-accent);
   }
 
-  .btn.primary:hover:not(:disabled) {
+  .btn.primary:hover:not(:disabled):not([aria-disabled='true']) {
     background: var(--accent-hover);
   }
 
@@ -1051,12 +1227,12 @@
   }
 
   .btn.danger {
-    background: var(--danger);
+    background: var(--danger-fill);
     color: #fff;
   }
 
   .btn.danger:hover:not(:disabled) {
-    filter: brightness(1.08);
+    background: var(--danger-fill-hover);
   }
 
   .btn.danger-text {
@@ -1064,12 +1240,13 @@
   }
 
   .btn.danger-text:hover:not(:disabled) {
-    background: rgba(229, 72, 77, 0.12);
+    background: var(--danger-soft);
     color: var(--danger);
-    border-color: rgba(229, 72, 77, 0.35);
+    border-color: var(--danger-border);
   }
 
-  .btn:disabled {
+  .btn:disabled,
+  .btn[aria-disabled='true'] {
     opacity: 0.4;
     cursor: not-allowed;
   }
@@ -1109,8 +1286,8 @@
   }
 
   .banner.error {
-    background: rgba(229, 72, 77, 0.12);
-    border: 1px solid rgba(229, 72, 77, 0.3);
+    background: var(--danger-soft);
+    border: 1px solid var(--danger-border);
     color: var(--danger);
   }
 
@@ -1188,7 +1365,7 @@
   }
 
   .field input[aria-invalid='true'] {
-    border-color: rgba(229, 72, 77, 0.55);
+    border-color: var(--danger);
   }
 
   .hint {
@@ -1206,56 +1383,45 @@
     gap: 6px;
   }
 
-  /* ---- Cards ---- */
-  .cards {
+  /* ---- Rows ---- */
+  .rows {
     list-style: none;
     margin: 0;
     padding: 0;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 3px;
   }
 
-  .card {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-    padding: 10px 11px;
-    border-radius: 10px;
-    border: 1px solid var(--border-subtle);
-    background: var(--glass-card-bg);
+  .row {
+    border-radius: 8px;
+    border: 1px solid transparent;
     transition: border-color 200ms ease, box-shadow 200ms ease, background-color 200ms ease;
-    outline: none;
     scroll-margin: 10px;
   }
 
-  .card:hover {
-    background: var(--glass-card-hover);
+  .row:hover,
+  .row.open {
+    background: var(--glass-card-bg);
+    border-color: var(--border-subtle);
   }
 
-  .card.coordinator {
-    border-color: var(--accent-border);
-    background: color-mix(in srgb, var(--accent-soft) 45%, transparent);
+  .row.coordinator .row-name {
+    color: var(--accent-text);
   }
 
-  .card.killed {
+  .row.killed {
     opacity: 0.55;
-    border-style: dashed;
   }
 
-  .card.attention {
-    border-color: var(--danger-border);
+  .row.attention {
     box-shadow: inset 2px 0 0 var(--swarm-st-attention);
   }
 
-  .card.highlight {
-    border-color: var(--accent-color);
+  .row.highlight {
+    border-color: var(--accent-border);
     box-shadow: 0 0 0 2px var(--accent-border);
     animation: ring-pulse 1.6s ease 1;
-  }
-
-  .card:focus-visible {
-    border-color: var(--focus-ring);
   }
 
   @keyframes ring-pulse {
@@ -1268,41 +1434,153 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .card.highlight,
-    .st-glyph.st-working,
-    .st-glyph.st-live,
-    .spinner,
+    .row.highlight,
     .spinning {
       animation: none;
     }
   }
 
-  .card-hdr {
+  .row-main {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
+    width: 100%;
     min-width: 0;
+    padding: 6px 8px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: inherit;
+    font-size: 11.5px;
+    text-align: left;
+    cursor: pointer;
   }
 
-  .card-title {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-    flex: 1;
+  .row-main :global(.chev) {
+    flex-shrink: 0;
+    color: var(--text-muted);
+    transition: transform 120ms ease;
   }
 
-  .name {
-    font-size: 13px;
+  .row.open .row-main :global(.chev) {
+    transform: rotate(90deg);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .row-main :global(.chev) {
+      transition: none;
+    }
+  }
+
+  .row-name {
+    flex-shrink: 0;
+    max-width: 38%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
     font-weight: 600;
     color: var(--text-strong);
   }
 
-  .role {
-    font-size: 11.5px;
-    color: var(--text-secondary);
-    white-space: nowrap;
+  .row-model {
+    flex-shrink: 1;
+    max-width: 28%;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .row-activity {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-secondary);
+  }
+
+  .row-activity.attn {
+    color: var(--swarm-st-attention);
+    font-weight: 600;
+  }
+
+  .row-ago {
+    flex-shrink: 0;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .row-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 2px 10px 10px 26px;
+  }
+
+  .inspect {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding-top: 7px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .inspect-title {
+    margin: 0;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+
+  .inspect-list {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 3px 10px;
+    margin: 0;
+    font-size: 11.5px;
+  }
+
+  .inspect-list dt {
+    color: var(--text-muted);
+  }
+
+  .inspect-list dd {
+    margin: 0;
+    min-width: 0;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+  }
+
+  .inspect-list dd.brief {
+    white-space: pre-wrap;
+    max-height: 160px;
+    overflow-y: auto;
+    line-height: 1.45;
+  }
+
+  .path-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .path {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-secondary);
   }
 
   .state-label {
@@ -1344,14 +1622,13 @@
     color: var(--swarm-st-stopped);
   }
 
-  .card-hdr .st-glyph {
-    font-size: 12px;
+  .row-main .st-glyph {
+    font-size: 11px;
   }
 
   .st-glyph.st-working,
   .st-glyph.st-live {
     color: var(--swarm-st-working);
-    animation: st-pulse 1.6s ease-in-out infinite;
   }
 
   .st-glyph.st-waiting {
@@ -1364,12 +1641,6 @@
 
   .st-glyph.st-attention {
     color: var(--swarm-st-attention);
-  }
-
-  @keyframes st-pulse {
-    50% {
-      opacity: 0.4;
-    }
   }
 
   .behind.warn {
@@ -1429,51 +1700,26 @@
     color: #7e22ce;
   }
 
-  .pill.ws,
   .pill.branch {
     font-family: var(--font-mono);
   }
 
-  .activity {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    padding: 5px 8px;
-    border-radius: 7px;
-    background: var(--bg-chat);
-    border: 1px solid var(--border-subtle);
-    font-size: 11.5px;
-  }
-
-  .activity.idle {
-    opacity: 0.7;
-  }
-
   .act-kind {
+    margin-right: 4px;
     font-weight: 600;
     color: var(--text-primary);
-    flex-shrink: 0;
   }
 
   .act-detail {
     color: var(--text-secondary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    min-width: 0;
     font-family: var(--font-mono);
     font-size: 11px;
   }
 
-  .spinner {
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    border: 1.5px solid var(--border-medium);
-    border-top-color: var(--accent-color);
-    animation: spin 0.8s linear infinite;
-    flex-shrink: 0;
+  .act-time {
+    margin-left: 4px;
+    color: var(--text-muted);
+    font-size: 10.5px;
   }
 
   @keyframes spin {
@@ -1505,8 +1751,8 @@
     width: 100%;
     padding: 6px 8px;
     border-radius: 7px;
-    background: rgba(229, 72, 77, 0.08);
-    border: 1px solid rgba(229, 72, 77, 0.3);
+    background: var(--danger-soft);
+    border: 1px solid var(--danger-border);
   }
 
   .confirm-text {

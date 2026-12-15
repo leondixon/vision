@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
+  import { flip } from 'svelte/animate';
   import {
     Paperclip,
     ArrowUp,
@@ -26,6 +27,8 @@
   import ModelPickerMenu from './ModelPickerMenu.svelte';
   import UsagePopover from './UsagePopover.svelte';
   import { api, resolveAttachmentUrl } from '../api';
+  import { registerEscapeLayer } from '../escapeStack';
+  import { computeFloatingPosition } from '../floating';
   import { summarizeQueuedMessage, type QueuedMessage } from '../messageQueue';
   import { listenOutsideClick } from '../outsideClick';
   import {
@@ -34,6 +37,7 @@
     matchSlashTrigger,
     tokenizeSlashSkills
   } from '../slashSkills';
+  import { prefersReducedMotion } from '../stickToBottom';
   import { store } from '../stores/app.svelte';
   import { clearComposerDraft, loadComposerDraft, saveComposerDraft } from '../uiState';
   import type { Attachment, SkillInfo } from '../types';
@@ -80,6 +84,19 @@
   let lastQueueCount: number | null = null;
   let flashCtxIds = $state<Record<string, boolean>>({});
   let knownCtxIds: Set<string> | null = null;
+  const flashTimers = new Set<ReturnType<typeof setTimeout>>();
+  let stopArmed = $state(false);
+  let stopArmTimer: ReturnType<typeof setTimeout> | null = null;
+  let repoMenuPos = $state<{ top: number; left: number; maxHeight: number } | null>(null);
+
+  const STOP_CONFIRM_MS = 2000;
+  const LARGE_PASTE_CHARS = 2000;
+  const REPO_MENU_MAX_HEIGHT = 260;
+  const reduceMotion = prefersReducedMotion();
+  // In Electron the native menu owns ⌘. (Stop Generation); only the web build handles it here.
+  const handlesStopShortcut = typeof window !== 'undefined' && !window.clankers?.onMenuCommand;
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+  const stopShortcutLabel = isMac ? '⌘.' : 'Ctrl+.';
 
   const uploading = $derived(pendingItems.some((item) => item.uploading));
   const readyAttachments = $derived(
@@ -110,11 +127,13 @@
       const added = ids.filter((id) => !knownCtxIds!.has(id));
       if (added.length > 0) {
         flashCtxIds = { ...flashCtxIds, ...Object.fromEntries(added.map((id) => [id, true])) };
-        setTimeout(() => {
+        const timer = setTimeout(() => {
+          flashTimers.delete(timer);
           const next = { ...flashCtxIds };
           for (const id of added) delete next[id];
           flashCtxIds = next;
         }, 1000);
+        flashTimers.add(timer);
       }
     }
     knownCtxIds = new Set(ids);
@@ -145,6 +164,83 @@
     for (const item of pendingItems) {
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
     }
+    for (const timer of flashTimers) clearTimeout(timer);
+    flashTimers.clear();
+    if (stopArmTimer) clearTimeout(stopArmTimer);
+  });
+
+  function disarmStop() {
+    if (stopArmTimer) clearTimeout(stopArmTimer);
+    stopArmTimer = null;
+    stopArmed = false;
+  }
+
+  function requestStop() {
+    disarmStop();
+    window.dispatchEvent(
+      new CustomEvent('clankers:stop-requested', { detail: store.activeChatId })
+    );
+    void store.stopGeneration();
+  }
+
+  // A single stray Esc must not kill a long run: the first press arms, a second within 2s stops.
+  function armStop() {
+    if (stopArmTimer) clearTimeout(stopArmTimer);
+    stopArmed = true;
+    stopArmTimer = setTimeout(() => {
+      stopArmTimer = null;
+      stopArmed = false;
+    }, STOP_CONFIRM_MS);
+  }
+
+  $effect(() => {
+    if (!isStreaming) untrack(disarmStop);
+  });
+
+  $effect(() => {
+    if (!slashMenuOpen) return;
+    return untrack(() =>
+      registerEscapeLayer('composer-slash-menu', () => {
+        slashDismissedKey = slashMatchKey;
+      })
+    );
+  });
+
+  $effect(() => {
+    if (!repoMenuOpen) return;
+    return untrack(() => registerEscapeLayer('composer-repo-menu', () => closeRepoMenu(true)));
+  });
+
+  function positionRepoMenu() {
+    if (!repoMenuEl || !repoTriggerEl) return;
+    const pos = computeFloatingPosition(
+      repoTriggerEl.getBoundingClientRect(),
+      {
+        width: repoMenuEl.offsetWidth,
+        height: Math.min(repoMenuEl.scrollHeight, REPO_MENU_MAX_HEIGHT)
+      },
+      { placement: 'top', align: 'start', offset: 8 }
+    );
+    repoMenuPos = {
+      top: pos.top,
+      left: pos.left,
+      maxHeight: Math.min(REPO_MENU_MAX_HEIGHT, pos.maxHeight)
+    };
+  }
+
+  $effect(() => {
+    const menu = repoMenuEl;
+    if (!repoMenuOpen || !menu) {
+      repoMenuPos = null;
+      return;
+    }
+    untrack(positionRepoMenu);
+    window.addEventListener('resize', positionRepoMenu);
+    window.addEventListener('scroll', positionRepoMenu, true);
+    return () => {
+      window.removeEventListener('resize', positionRepoMenu);
+      window.removeEventListener('scroll', positionRepoMenu, true);
+    };
   });
 
   $effect(() => {
@@ -224,8 +320,11 @@
   $effect(() => {
     const nextChatId = store.activeChatId;
     if (nextChatId !== draftChatId) {
+      // The first send creates the chat mid-submit: keep whatever is in the box rather than
+      // loading the (empty) stored draft for the brand-new chat id.
+      const createdBySubmit = draftChatId === null && untrack(() => submitting);
       draftChatId = nextChatId;
-      draft = loadComposerDraft(nextChatId);
+      if (!createdBySubmit) draft = loadComposerDraft(nextChatId);
     }
     if (textareaEl) {
       requestAnimationFrame(() => autoResize());
@@ -429,6 +528,16 @@
     if (items && items.length > 0) {
       e.preventDefault();
       void addFiles(items);
+      return;
+    }
+    // Huge pastes (logs, files) become a text attachment instead of ballooning the textarea.
+    const text = e.clipboardData?.getData('text/plain') ?? '';
+    if (text.length > LARGE_PASTE_CHARS) {
+      e.preventDefault();
+      const lines = text.split('\n').length;
+      const file = new File([text], `pasted-text-${lines}-lines.txt`, { type: 'text/plain' });
+      void addFiles([file]);
+      store.showToast(`Large paste attached as a text file (${lines} lines)`);
     }
   }
 
@@ -475,18 +584,21 @@
       const started = await store.sendMessage(text, atts);
       if (started) {
         onSent?.();
+        const sentKeys = new Set(itemsSnapshot.map((item) => item.key));
         for (const item of itemsSnapshot) {
           if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
         }
         clearComposerDraft(submitChatId);
         draftChatId = store.activeChatId;
-        draft = '';
+        // Slow createChat: keep anything typed after the snapshot instead of wiping it.
+        const remaining =
+          draft === text ? '' : draft.startsWith(text) ? draft.slice(text.length).trimStart() : draft;
+        draft = remaining;
+        if (remaining) saveComposerDraft(store.activeChatId, remaining);
         slashCursorPos = 0;
         slashDismissedKey = null;
-        pendingItems = [];
-        if (textareaEl) {
-          textareaEl.style.height = 'auto';
-        }
+        pendingItems = pendingItems.filter((item) => !sentKeys.has(item.key));
+        requestAnimationFrame(() => autoResize());
       }
     } finally {
       submitting = false;
@@ -500,13 +612,15 @@
     }
   }
 
+  function openProjectModalFromMenu(open: () => void) {
+    // The menu item unmounts with the menu; park focus on the trigger so the modal's
+    // focus trap restores to it on close instead of dropping focus to <body>.
+    repoMenuOpen = false;
+    repoTriggerEl?.focus();
+    open();
+  }
+
   function handleRepoMenuKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      closeRepoMenu(true);
-      return;
-    }
     const items = Array.from(
       repoMenuEl?.querySelectorAll<HTMLButtonElement>(
         'button[role="menuitemradio"], button[role="menuitem"]'
@@ -534,12 +648,14 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
+    if (handlesStopShortcut && isStreaming && (e.metaKey || e.ctrlKey) && e.key === '.') {
+      e.preventDefault();
+      e.stopPropagation();
+      requestStop();
+      return;
+    }
+
     if (slashMenuOpen && !e.isComposing) {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        slashDismissedKey = slashMatchKey;
-        return;
-      }
       if (filteredSlashSkills.length > 0) {
         if (e.key === 'ArrowDown') {
           e.preventDefault();
@@ -570,11 +686,13 @@
       draft.trim().length === 0 &&
       !e.defaultPrevented
     ) {
-      // Esc in an empty composer stops the run; preventDefault keeps App from closing the drawer.
+      // preventDefault keeps App from also closing the drawer on either press.
       e.preventDefault();
-      void store.stopGeneration();
+      if (stopArmed) requestStop();
+      else armStop();
       return;
     }
+    if (stopArmed && e.key !== 'Escape') disarmStop();
 
     if (e.key !== 'Enter') return;
     const useCmdEnter = store.settings.send_with_cmd_enter;
@@ -613,6 +731,9 @@
 
 <div class="composer-wrap">
   <span class="sr-only" aria-live="polite" aria-atomic="true">{queueAnnouncement}</span>
+  <span class="sr-only" aria-live="polite" aria-atomic="true">
+    {stopArmed ? 'Press Escape again to stop the response' : ''}
+  </span>
   {#if queuedMessages.length > 0 && store.activeChatId}
     {@const activeChatId = store.activeChatId}
     <div class="queue-tray" role="region" aria-label="Queued messages">
@@ -636,7 +757,7 @@
             <button
               type="button"
               class="queue-hdr-btn"
-              onclick={() => store.clearQueuedMessages(activeChatId)}
+              onclick={() => store.clearQueueWithUndo(activeChatId)}
               aria-label="Clear queued messages"
             >
               Clear
@@ -649,7 +770,11 @@
           {@const preview = summarizeQueuedMessage(item)}
           {@const previewSegments = tokenizeSlashSkills(preview, store.skills)}
           {@const hasText = item.content.trim().length > 0}
-          <div class="queue-item" role="listitem">
+          <div
+            class="queue-item"
+            role="listitem"
+            animate:flip={{ duration: reduceMotion ? 0 : 180 }}
+          >
             <div class="queue-item-body">
               <span class="queue-item-text" title={item.content || preview}>
                 {#each previewSegments as seg}
@@ -734,7 +859,7 @@
 
 <div class="composer-shell" class:has-skill={hasUsedSkills}>
   {#if store.pendingContextItems.length > 0}
-    <div class="ctx-strip" aria-label="Attached context items">
+    <div class="ctx-strip" role="group" aria-label="Attached context items">
       {#each store.pendingContextItems as item (item.id)}
         <div
           class="ctx-card"
@@ -796,7 +921,7 @@
   {/if}
 
   {#if pendingItems.length > 0}
-    <div class="att-strip" aria-label="Pending attachments">
+    <div class="att-strip" role="group" aria-label="Pending attachments">
       {#each pendingItems as item (item.key)}
         {@const thumbSrc =
           item.previewUrl ?? (item.attachment ? resolveAttachmentUrl(item.attachment.url) : null)}
@@ -846,6 +971,8 @@
   {/if}
 
   {#if slashMenuOpen}
+    <!-- Keyboard stays in the textarea (combobox); this click guard only stops outside-click handling. -->
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
     <div
       bind:this={slashMenuEl}
       id="slash-skills-listbox"
@@ -855,9 +982,6 @@
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}
       onmousedown={(e) => e.preventDefault()}
-      onkeydown={(e) => {
-        if (e.key === 'Escape') slashDismissedKey = slashMatchKey;
-      }}
     >
       <div class="slash-menu-header">
         <span class="slash-menu-title">
@@ -892,6 +1016,7 @@
               class="slash-item"
               class:selected={idx === slashSelectedIndex}
               role="option"
+              tabindex="-1"
               aria-selected={idx === slashSelectedIndex}
               onmouseenter={() => (slashSelectedIndex = idx)}
               onclick={() => selectSlashSkill(skill)}
@@ -963,8 +1088,17 @@
       onblur={() => (inputFocused = false)}
     ></textarea>
   </div>
-  <p id="composer-send-hint" class="composer-hint" class:visible={inputFocused}>
-    {sendHint}{#if isStreaming} · <span>queues while running · Esc stops</span>{/if}
+  <p
+    id="composer-send-hint"
+    class="composer-hint"
+    class:visible={inputFocused || stopArmed}
+    class:armed={stopArmed}
+  >
+    {#if stopArmed}
+      <span>Press Esc again to stop · {stopShortcutLabel} stops immediately</span>
+    {:else}
+      {sendHint}{#if isStreaming} · <span>queues while running · Esc Esc stops</span>{/if}
+    {/if}
   </p>
 
   <input
@@ -1025,9 +1159,13 @@
           <div
             bind:this={repoMenuEl}
             class="repo-menu"
+            class:positioned={repoMenuPos !== null}
             role="menu"
             aria-label="Select repository"
             tabindex="-1"
+            style:top={repoMenuPos ? `${repoMenuPos.top}px` : undefined}
+            style:left={repoMenuPos ? `${repoMenuPos.left}px` : undefined}
+            style:max-height={repoMenuPos ? `${repoMenuPos.maxHeight}px` : undefined}
             onclick={(e) => e.stopPropagation()}
             onkeydown={handleRepoMenuKeydown}
           >
@@ -1045,7 +1183,7 @@
               <span>No repo</span>
             </button>
             {#each store.projects as proj (proj.id)}
-              <div class="repo-row" class:active={activeProject?.id === proj.id}>
+              <div class="repo-row" role="none" class:active={activeProject?.id === proj.id}>
                 <button
                   type="button"
                   class="repo-item"
@@ -1062,27 +1200,24 @@
                 <button
                   type="button"
                   class="repo-edit-btn"
+                  role="menuitem"
                   title="Edit repo"
                   aria-label={`Edit ${proj.name}`}
                   onclick={(e) => {
                     e.stopPropagation();
-                    repoMenuOpen = false;
-                    store.openEditProject(proj);
+                    openProjectModalFromMenu(() => store.openEditProject(proj));
                   }}
                 >
-                  <Pencil size={12} />
+                  <Pencil size={12} aria-hidden="true" />
                 </button>
               </div>
             {/each}
-            <div class="repo-sep"></div>
+            <div class="repo-sep" role="separator"></div>
             <button
               type="button"
               class="repo-item add"
               role="menuitem"
-              onclick={() => {
-                repoMenuOpen = false;
-                store.openCreateProject();
-              }}
+              onclick={() => openProjectModalFromMenu(() => store.openCreateProject())}
             >
               <Plus size={12} />
               <span>Add repo folder…</span>
@@ -1107,14 +1242,14 @@
         <button
           type="button"
           class="stop-pill"
-          onclick={() => void store.stopGeneration()}
-          title="Stop generating (Esc in an empty composer)"
+          onclick={requestStop}
+          title={`Stop generating (${stopShortcutLabel}, or Esc twice in an empty composer)`}
           aria-label="Stop generating"
-          aria-keyshortcuts="Escape"
+          aria-keyshortcuts="Meta+Period Control+Period"
         >
           <Square size={9} fill="currentColor" aria-hidden="true" />
           <span>Stop</span>
-          <kbd aria-hidden="true">⎋</kbd>
+          <kbd aria-hidden="true">{stopShortcutLabel}</kbd>
         </button>
         <button
           type="button"
@@ -1204,7 +1339,7 @@
     padding: 2px 6px;
     border-radius: 6px;
     cursor: pointer;
-    transition: background 0.1s ease, color 0.1s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .queue-hdr-btn:hover {
@@ -1213,7 +1348,7 @@
   }
 
   .queue-hdr-btn.send {
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .queue-hdr-btn.send:hover {
@@ -1282,7 +1417,7 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: background 0.1s ease, color 0.1s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .queue-action-btn:hover {
@@ -1306,7 +1441,7 @@
 
   .team-draft-banner :global(svg) {
     flex-shrink: 0;
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .team-draft-text {
@@ -1365,7 +1500,7 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    transition: border-color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), box-shadow var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .slash-menu {
@@ -1434,7 +1569,7 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    transition: background 0.1s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .slash-item:hover,
@@ -1474,7 +1609,7 @@
     padding: 1px 6px;
     border-radius: 999px;
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
     border: 1px solid var(--accent-border);
     flex-shrink: 0;
   }
@@ -1547,7 +1682,7 @@
   }
 
   .ctx-icon {
-    color: var(--accent-color);
+    color: var(--accent-text);
     display: inline-flex;
     flex-shrink: 0;
   }
@@ -1590,7 +1725,7 @@
     border: 1px solid var(--border-subtle);
     font-size: 12px;
     color: var(--text-primary);
-    transition: opacity 0.12s ease;
+    transition: opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .att-chip.uploading {
@@ -1750,7 +1885,7 @@
     font-weight: 450;
     cursor: pointer;
     max-width: 220px;
-    transition: background 0.12s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .repo-trigger:hover {
@@ -1776,10 +1911,12 @@
     white-space: nowrap;
   }
 
+  /* Fixed + floating.ts so the menu flips/clamps instead of clipping in short windows. */
   .repo-menu {
-    position: absolute;
-    bottom: calc(100% + 8px);
+    position: fixed;
+    top: 0;
     left: 0;
+    visibility: hidden;
     min-width: 210px;
     max-height: 260px;
     overflow-y: auto;
@@ -1789,6 +1926,10 @@
     border: 1px solid var(--border-medium);
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
     z-index: 220;
+  }
+
+  .repo-menu.positioned {
+    visibility: visible;
   }
 
   .repo-row {
@@ -1822,7 +1963,8 @@
     border: none;
     background: transparent;
     color: var(--text-muted);
-    display: none;
+    display: inline-flex;
+    opacity: 0;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
@@ -1831,7 +1973,12 @@
 
   .repo-row:hover .repo-edit-btn,
   .repo-row:focus-within .repo-edit-btn {
-    display: inline-flex;
+    opacity: 1;
+  }
+
+  .repo-edit-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -1px;
   }
 
   .repo-edit-btn:hover {
@@ -1883,7 +2030,7 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: background 0.1s ease, color 0.1s ease, transform 0.08s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), transform var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .plus-btn:hover {
@@ -1911,7 +2058,7 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .send-btn {
@@ -1951,7 +2098,7 @@
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
-    transition: background 0.12s ease;
+    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .stop-pill:hover {
@@ -2001,12 +2148,17 @@
     opacity: 0;
     height: 0;
     overflow: hidden;
-    transition: opacity 0.12s ease;
+    transition: opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .composer-hint.visible {
     opacity: 1;
     height: auto;
+  }
+
+  .composer-hint.armed {
+    color: var(--warning);
+    font-weight: 500;
   }
 
   .ctx-card.ctx-flash {
@@ -2026,7 +2178,7 @@
   @media (prefers-reduced-motion: reduce) {
     .ctx-card.ctx-flash {
       animation: none;
-      outline: 2px solid var(--accent-color);
+      outline: 2px solid var(--focus-ring);
     }
   }
 

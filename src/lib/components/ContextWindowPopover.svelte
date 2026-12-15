@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { ArrowRightLeft, RotateCcw } from 'lucide-svelte';
+  import { registerEscapeLayer } from '../escapeStack';
+  import { computeFloatingPosition } from '../floating';
   import {
     formatExactTokenCount,
     formatTokenCount,
@@ -36,13 +38,24 @@
     if (!triggerEl || typeof window === 'undefined') return;
     const rect = triggerEl.getBoundingClientRect();
     const vw = window.innerWidth;
-    const vh = window.innerHeight;
     const width = Math.min(POPOVER_WIDTH, Math.max(220, vw - EDGE_PAD * 2));
+    const naturalHeight = popoverEl?.scrollHeight ?? 280;
 
+    const pos = computeFloatingPosition(
+      rect,
+      { width, height: naturalHeight },
+      {
+        placement: placement === 'down' ? 'bottom' : 'top',
+        align: 'end',
+        offset: 8,
+        padding: EDGE_PAD
+      }
+    );
+
+    // Keep the popover inside the chat column so it never spills over the sidebar or drawer.
+    let left = pos.left;
     const container = triggerEl.closest('.chat-column, .workspace-main') as HTMLElement | null;
     const containerRect = container?.getBoundingClientRect();
-
-    let left = rect.right - width;
     if (containerRect && containerRect.width > 0) {
       if (containerRect.width >= width + EDGE_PAD * 2) {
         left = Math.max(
@@ -52,20 +65,18 @@
       } else {
         left = containerRect.left + (containerRect.width - width) / 2;
       }
+      left = Math.max(EDGE_PAD, Math.min(vw - width - EDGE_PAD, left));
     }
-    left = Math.max(EDGE_PAD, Math.min(vw - width - EDGE_PAD, left));
 
-    const parts = [`left: ${Math.round(left)}px`, `width: ${Math.round(width)}px`];
-    if (placement === 'down') {
-      const top = Math.round(rect.bottom + 8);
-      const maxHeight = Math.max(160, Math.floor(vh - top - EDGE_PAD));
-      parts.push(`top: ${top}px`, `max-height: ${maxHeight}px`);
-    } else {
-      const bottom = Math.round(vh - rect.top + 10);
-      const maxHeight = Math.max(160, Math.floor(rect.top - 10 - EDGE_PAD));
-      parts.push(`bottom: ${bottom}px`, `max-height: ${maxHeight}px`);
-    }
-    popoverStyle = parts.join('; ');
+    popoverStyle = [
+      `left: ${Math.round(left)}px`,
+      // Anchor upward popovers by `bottom` so content that grows while open expands away from the trigger.
+      pos.placement === 'top'
+        ? `bottom: ${Math.round(window.innerHeight - rect.top + 8)}px`
+        : `top: ${pos.top}px`,
+      `width: ${Math.round(width)}px`,
+      `max-height: ${Math.max(160, pos.maxHeight)}px`
+    ].join('; ');
   }
 
   const resolved = $derived(
@@ -82,10 +93,11 @@
   const activeModelLabel = $derived(formatModelLabel(store.activeModel, store.providerModels));
   const activeModelBrand = $derived(getModelBrand(activeModelLabel || store.activeModel));
   const isStreaming = $derived(store.isActiveChatStreaming);
-  const canReset = $derived(Boolean(store.activeChatId) && !isStreaming && resolved.used > 0);
-  const canHandoff = $derived(
-    Boolean(store.activeChatId) && !isStreaming && store.messages.length > 0
-  );
+  const resetAvailable = $derived(Boolean(store.activeChatId) && resolved.used > 0);
+  const handoffAvailable = $derived(Boolean(store.activeChatId) && store.messages.length > 0);
+  const canReset = $derived(resetAvailable && !isStreaming);
+  const canHandoff = $derived(handoffAvailable && !isStreaming);
+  const STREAMING_HINT = 'Wait for the response to finish';
 
   const sourceBadgeLabel = $derived.by(() => {
     if (resolved.source === 'acp' || resolved.source === 'claude_cli') return 'Live';
@@ -95,7 +107,7 @@
 
   function severityColor(sev: ContextWindowSeverity): string {
     if (sev === 'critical') return 'var(--danger)';
-    if (sev === 'warning') return '#f59e0b';
+    if (sev === 'warning') return 'var(--warning)';
     return 'var(--accent-color)';
   }
 
@@ -127,19 +139,25 @@
 
   $effect(() => {
     if (!open) return;
+    return untrack(() => registerEscapeLayer('context-window-popover', handleEscape));
+  });
+
+  $effect(() => {
+    if (!open) return;
     return listenOutsideClick(
       () => [popoverEl, triggerEl],
       () => closePopover(false)
     );
   });
 
-  function handlePopoverKeydown(e: KeyboardEvent) {
-    if (e.key !== 'Escape') return;
-    e.preventDefault();
-    e.stopPropagation();
-    if (resetting) return;
-    if (confirmingReset) void cancelReset();
-    else closePopover(true);
+  function handleEscape(): boolean {
+    if (resetting) return false;
+    if (confirmingReset) {
+      void cancelReset();
+      return false;
+    }
+    closePopover(true);
+    return true;
   }
 
   function handleAnchorFocusout(e: FocusEvent) {
@@ -269,7 +287,7 @@
   </button>
 
   {#if open}
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
     <div
       bind:this={popoverEl}
       class="ctx-win-popover"
@@ -279,7 +297,6 @@
       aria-label="Context window usage"
       tabindex="-1"
       onclick={(e) => e.stopPropagation()}
-      onkeydown={handlePopoverKeydown}
     >
       <div class="ctx-win-hdr">
         <div class="ctx-win-hdr-text">
@@ -413,23 +430,28 @@
             </button>
           </div>
         </div>
-      {:else if store.activeChatId && (canReset || canHandoff)}
+      {:else if resetAvailable || handoffAvailable}
         <div class="ctx-win-actions">
-          {#if canReset}
+          {#if resetAvailable}
+            <!-- aria-disabled (not disabled) so a focused button keeps focus when streaming starts. -->
             <button
               type="button"
               class="ctx-win-action-btn"
               bind:this={resetBtnEl}
+              aria-disabled={canReset ? undefined : 'true'}
+              title={canReset ? undefined : STREAMING_HINT}
               onclick={() => void armReset()}
             >
               <RotateCcw size={12} aria-hidden="true" />
               <span>Reset context</span>
             </button>
           {/if}
-          {#if canHandoff}
+          {#if handoffAvailable}
             <button
               type="button"
               class="ctx-win-action-btn"
+              aria-disabled={canHandoff ? undefined : 'true'}
+              title={canHandoff ? undefined : STREAMING_HINT}
               onclick={handleOpenHandoff}
             >
               <ArrowRightLeft size={12} aria-hidden="true" />
@@ -437,6 +459,9 @@
             </button>
           {/if}
         </div>
+        {#if isStreaming}
+          <p class="ctx-win-note">{STREAMING_HINT} to reset or hand off.</p>
+        {/if}
       {/if}
     </div>
   {/if}
@@ -474,7 +499,7 @@
   }
 
   .ctx-win-trigger.warning {
-    color: #f59e0b;
+    color: var(--warning);
   }
 
   .ctx-win-trigger.critical {
@@ -482,7 +507,7 @@
   }
 
   .ctx-win-trigger:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -498,8 +523,8 @@
     border-radius: 16px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-medium);
-    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.5);
-    z-index: 260;
+    box-shadow: var(--shadow-pop);
+    z-index: var(--z-popover);
     outline: none;
     overflow-y: auto;
     display: flex;
@@ -557,7 +582,7 @@
     border-radius: 999px;
     background: var(--accent-soft);
     border: 1px solid var(--accent-border);
-    color: var(--accent-color);
+    color: var(--accent-text);
     font-size: 10.5px;
     font-weight: 600;
     flex-shrink: 0;
@@ -612,7 +637,7 @@
   }
 
   .ctx-win-card-pct.warning {
-    color: #f59e0b;
+    color: var(--warning);
   }
 
   .ctx-win-card-pct.critical {
@@ -686,6 +711,7 @@
   }
 
   .ctx-win-note {
+    margin: 0;
     font-size: 11.5px;
     color: var(--text-secondary);
     line-height: 1.4;
@@ -748,14 +774,19 @@
     transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
   }
 
-  .ctx-win-action-btn:hover {
+  .ctx-win-action-btn[aria-disabled='true'] {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .ctx-win-action-btn:hover:not([aria-disabled='true']) {
     background: var(--bg-surface-hover);
     border-color: var(--border-medium);
     color: var(--text-strong);
   }
 
   .ctx-win-action-btn:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 </style>

@@ -8,7 +8,8 @@
     Copy,
     Target
   } from 'lucide-svelte';
-  import { onDestroy } from 'svelte';
+  import { onDestroy, tick, untrack } from 'svelte';
+  import { registerEscapeLayer } from '../../escapeStack';
   import {
     swarmStore,
     swarmShotSrc,
@@ -28,11 +29,10 @@
   interface Props {
     onSelectMember?: (name: string) => void;
     onSelectBoardSeq?: (seq: number) => void;
+    /** Kept for API compatibility; attention now lives in the panel header. */
     onShowAttention?: () => void;
   }
-  let { onSelectMember, onSelectBoardSeq, onShowAttention }: Props = $props();
-
-  const counts = $derived(swarmStore.memberCounts);
+  let { onSelectMember, onSelectBoardSeq }: Props = $props();
 
   const overview = $derived(swarmStore.snapshot?.overview ?? null);
   const pct = $derived(
@@ -52,9 +52,42 @@
   let copiedKey = $state<string | null>(null);
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
+  let lightbox = $state<SwarmScreenshotRef | null>(null);
+  let lightboxEl = $state<HTMLDialogElement | null>(null);
+  let lightboxReturnEl: HTMLElement | null = null;
+
   onDestroy(() => {
     if (copiedTimer) clearTimeout(copiedTimer);
   });
+
+  // The capture-phase Escape stack runs before the app shell's handler, so Escape closes only the
+  // lightbox and never the surrounding drawer.
+  $effect(() => {
+    if (!lightbox) return;
+    return untrack(() => registerEscapeLayer('swarm-overview-lightbox', () => closeLightbox()));
+  });
+
+  async function openLightbox(shot: SwarmScreenshotRef) {
+    lightboxReturnEl = document.activeElement as HTMLElement | null;
+    lightbox = shot;
+    await tick();
+    lightboxEl?.showModal();
+  }
+
+  function closeLightbox() {
+    if (lightboxEl?.open) lightboxEl.close();
+    else void onLightboxClosed();
+  }
+
+  // The dialog unmounts on close, so hand focus back to the thumbnail that opened it.
+  async function onLightboxClosed() {
+    if (!lightbox) return;
+    lightbox = null;
+    const el = lightboxReturnEl;
+    lightboxReturnEl = null;
+    await tick();
+    if (el?.isConnected) el.focus();
+  }
 
   function threadStatusLabel(s: string): string {
     if (s === 'done') return 'Done';
@@ -150,35 +183,6 @@
         <p class="hint">No task plan published yet — the coordinator will post one as lanes start.</p>
       {/if}
 
-      <dl class="goal-meta">
-        <div>
-          <dt><span class="st-glyph st-working" aria-hidden="true">{SWARM_STATE_GLYPH.working}</span>Working</dt>
-          <dd>{counts.working}</dd>
-        </div>
-        <div>
-          <dt><span class="st-glyph st-waiting" aria-hidden="true">{SWARM_STATE_GLYPH.waiting}</span>Waiting</dt>
-          <dd>{counts.waiting}</dd>
-        </div>
-        <div class:hot={counts.attention > 0}>
-          <dt><span class="st-glyph st-attention" aria-hidden="true">{SWARM_STATE_GLYPH.attention}</span>Attention</dt>
-          <dd>
-            {#if counts.attention > 0 && onShowAttention}
-              <button
-                type="button"
-                class="kpi-btn"
-                onclick={() => onShowAttention?.()}
-                aria-label={`${counts.attention} members need attention. Show them in Members`}
-              >{counts.attention} ›</button>
-            {:else}
-              {counts.attention}
-            {/if}
-          </dd>
-        </div>
-        <div>
-          <dt>Tasks</dt>
-          <dd>{overview.tasks_done}/{overview.tasks_total}</dd>
-        </div>
-      </dl>
     </section>
 
     {#if overview.threads.length > 0}
@@ -267,7 +271,7 @@
     {#if overview.team.length > 0}
       <section class="section" aria-labelledby="swarm-team-h">
         <h4 id="swarm-team-h" class="section-h">
-          Team <span class="section-count">{overview.team.length}</span>
+          Agents <span class="section-count">{overview.team.length}</span>
         </h4>
         <ul class="team" role="list">
           {#each overview.team as m (m.name)}
@@ -328,8 +332,8 @@
               <button
                 type="button"
                 class="shot-media"
-                onclick={() => onSelectBoardSeq?.(shot.seq)}
-                aria-label={`Screenshot by ${shot.author}: ${shot.caption || baseName(shot.path)}. Open board post #${shot.seq}`}
+                onclick={() => void openLightbox(shot)}
+                aria-label={`Screenshot by ${shot.author}: ${shot.caption || baseName(shot.path)}. Open preview`}
               >
                 {#if src && !failedShots[key]}
                   <img
@@ -349,7 +353,12 @@
                 <span class="shot-caption" title={shot.caption}>{shot.caption || baseName(shot.path)}</span>
                 <span class="shot-meta">
                   <span>@{shot.author}</span>
-                  <span class="mono">#{shot.seq}</span>
+                  <button
+                    type="button"
+                    class="seq-link mono"
+                    onclick={() => onSelectBoardSeq?.(shot.seq)}
+                    aria-label={`Open board post #${shot.seq}`}
+                  >#{shot.seq}</button>
                   <button
                     type="button"
                     class="copy-btn"
@@ -368,6 +377,53 @@
       </section>
     {/if}
   </div>
+
+  {#if lightbox}
+    {@const src = swarmShotSrc(lightbox.path)}
+    {@const shot = lightbox}
+    {@const label = shot.caption?.trim() || baseName(shot.path)}
+    <!-- Native modal dialog: focus trap for free; clicking the backdrop closes it. -->
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+    <dialog
+      bind:this={lightboxEl}
+      class="lightbox"
+      aria-label={`Screenshot: ${label}`}
+      onclose={() => void onLightboxClosed()}
+      onclick={(e) => {
+        if (e.target === e.currentTarget) closeLightbox();
+      }}
+    >
+      <div class="lb-body">
+        {#if src}
+          <img {src} alt={label} />
+        {:else}
+          <p class="lb-empty">This screenshot can't be previewed here.</p>
+        {/if}
+        <div class="lb-bar">
+          <span class="lb-caption">
+            <strong>{label}</strong>
+            <span class="lb-meta">@{shot.author} · #{shot.seq}</span>
+          </span>
+          <button
+            type="button"
+            class="lb-btn"
+            onclick={() => {
+              closeLightbox();
+              onSelectBoardSeq?.(shot.seq);
+            }}
+          >
+            Open post
+          </button>
+          {#if shot.path}
+            <button type="button" class="lb-btn" onclick={() => void copyPath(shot, `lb:${shot.path}`)}>
+              {copiedKey === `lb:${shot.path}` ? 'Copied' : 'Copy path'}
+            </button>
+          {/if}
+          <button type="button" class="lb-btn" onclick={closeLightbox}>Close</button>
+        </div>
+      </div>
+    </dialog>
+  {/if}
 {/if}
 
 <style>
@@ -497,70 +553,6 @@
     line-height: 1.4;
   }
 
-  .goal-meta {
-    margin: 0;
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 6px;
-  }
-
-  .goal-meta div {
-    padding: 5px 7px;
-    border-radius: 7px;
-    background: var(--bg-surface);
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-
-  .goal-meta div.hot {
-    background: var(--danger-soft);
-    box-shadow: inset 0 0 0 1px var(--danger-border);
-  }
-
-  .goal-meta div.hot dd,
-  .goal-meta div.hot .kpi-btn {
-    color: var(--swarm-st-attention);
-  }
-
-  .kpi-btn {
-    padding: 0;
-    border: none;
-    background: transparent;
-    font: inherit;
-    color: inherit;
-    cursor: pointer;
-  }
-
-  .kpi-btn:hover {
-    text-decoration: underline;
-  }
-
-  .kpi-btn:focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 2px;
-    border-radius: 3px;
-  }
-
-  .goal-meta dt {
-    display: flex;
-    align-items: center;
-    gap: 3px;
-    font-size: 10px;
-    font-weight: 500;
-    color: var(--text-muted);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
-
-  .goal-meta dd {
-    margin: 0;
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text-strong);
-    font-variant-numeric: tabular-nums;
-  }
-
   /* ---- Sections ---- */
   .section {
     display: flex;
@@ -655,7 +647,7 @@
   }
 
   .thread-pill.st-done {
-    background: rgba(63, 185, 80, 0.14);
+    background: var(--success-soft);
     color: var(--swarm-st-working);
   }
 
@@ -669,7 +661,6 @@
     height: 5px;
     border-radius: 50%;
     background: currentColor;
-    animation: pulse-dot 1.6s ease-in-out infinite;
   }
 
   .thread-titles {
@@ -739,17 +730,10 @@
 
   .task-icon :global(.ic-working) {
     color: var(--accent-text);
-    animation: ov-spin 1s linear infinite;
   }
 
   .task-icon :global(.ic-pending) {
     color: var(--text-muted);
-  }
-
-  @keyframes ov-spin {
-    to {
-      transform: rotate(360deg);
-    }
   }
 
   .task-desc {
@@ -828,7 +812,6 @@
 
   .st-glyph.st-working {
     color: var(--swarm-st-working);
-    animation: st-pulse 1.6s ease-in-out infinite;
   }
 
   .st-glyph.st-waiting {
@@ -845,12 +828,6 @@
 
   .st-glyph.st-attention {
     color: var(--swarm-st-attention);
-  }
-
-  @keyframes st-pulse {
-    50% {
-      opacity: 0.4;
-    }
   }
 
   /* ---- Team ---- */
@@ -1095,12 +1072,107 @@
     font-size: 10px;
   }
 
+  .seq-link {
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+
+  .seq-link:hover {
+    color: var(--accent-text);
+    text-decoration: underline;
+  }
+
+  .member-chip:focus-visible,
+  .seq-chip:focus-visible,
+  .copy-btn:focus-visible,
+  .seq-link:focus-visible,
+  .lb-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
+
+  /* ---- Lightbox ---- */
+  .lightbox {
+    max-width: min(92vw, 1100px);
+    max-height: 90vh;
+    padding: 0;
+    border: 1px solid var(--border-medium);
+    border-radius: 12px;
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    overflow: hidden;
+  }
+
+  .lightbox::backdrop {
+    background: rgba(0, 0, 0, 0.6);
+  }
+
+  .lb-body {
+    display: flex;
+    flex-direction: column;
+    max-height: 90vh;
+  }
+
+  .lb-body img {
+    display: block;
+    max-width: 100%;
+    max-height: calc(90vh - 52px);
+    object-fit: contain;
+    background: var(--bg-surface);
+  }
+
+  .lb-empty {
+    margin: 0;
+    padding: 24px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .lb-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .lb-caption {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    font-size: 12px;
+  }
+
+  .lb-meta {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .lb-btn {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .lb-btn:hover {
+    background: var(--bg-surface-hover);
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .bar-fill,
     .bar-fill:not(.complete)::after,
-    .pill-dot,
-    .st-glyph.st-working,
-    .task-icon :global(.ic-working),
     .shot-media img,
     .chev {
       animation: none;

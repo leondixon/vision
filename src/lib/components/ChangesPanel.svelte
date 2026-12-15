@@ -1,17 +1,45 @@
+<script module lang="ts">
+  import type { ChangesView } from '../changeGuide';
+
+  // The panel remounts on every drawer tab switch; remember Guide vs Diff per chat across that.
+  const MAX_REMEMBERED_VIEWS = 100;
+  const viewByChat = new Map<string, ChangesView>();
+
+  function rememberView(chatId: string, view: ChangesView): void {
+    viewByChat.delete(chatId);
+    viewByChat.set(chatId, view);
+    while (viewByChat.size > MAX_REMEMBERED_VIEWS) {
+      const oldest = viewByChat.keys().next().value;
+      if (oldest === undefined) break;
+      viewByChat.delete(oldest);
+    }
+  }
+</script>
+
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { GitBranch, Paperclip, RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-svelte';
+  import { untrack } from 'svelte';
+  import {
+    AlertTriangle,
+    GitBranch,
+    Paperclip,
+    RefreshCw,
+    SlidersHorizontal,
+    Sparkles
+  } from 'lucide-svelte';
   import { store } from '../stores/app.svelte';
+  import { registerEscapeLayer } from '../escapeStack';
   import {
     CHANGE_GUIDE_SCOPES,
     buildFileMetaIndex,
     formatCount,
     guideFiles,
-    type ChangesView,
     type GuideDisplayOptions
   } from '../changeGuide';
   import ChangeGuideView from './ChangeGuideView.svelte';
   import GitDiffView from './GitDiffView.svelte';
+
+  const ATTACH_SNIPPET_BYTES = 6000;
+  const OPTIONS_POPOVER_ID = 'changes-display-options';
 
   const VIEWS: { id: ChangesView; label: string }[] = [
     { id: 'guide', label: 'Guide' },
@@ -42,12 +70,23 @@
   const fileMeta = $derived(guideReady ? buildFileMetaIndex(guide) : undefined);
   const diffSource = $derived(
     guideReady && guide
-      ? { rawDiff: guide.raw_diff, files: guideFiles(guide), truncated: guide.truncated }
+      ? {
+          rawDiff: guide.raw_diff,
+          files: guideFiles(guide),
+          truncated: guide.truncated,
+          scopeLabel:
+            guide.scope === 'branch' && guide.base_ref ? `vs ${guide.base_ref}` : 'uncommitted'
+        }
       : diff?.available
-        ? { rawDiff: diff.raw_diff, files: diff.files, truncated: diff.truncated }
+        ? {
+            rawDiff: diff.raw_diff,
+            files: diff.files,
+            truncated: diff.truncated,
+            scopeLabel: 'working tree'
+          }
         : null
   );
-  const canAttach = $derived(Boolean(diff?.available && diff.files.length > 0));
+  const canAttach = $derived(Boolean(diffSource && diffSource.files.length > 0));
   const branchLabel = $derived(guide?.branch || diff?.branch || 'No active git repo');
   const liveMessage = $derived(
     store.generatingChangeGuide
@@ -59,8 +98,24 @@
           : ''
   );
 
-  onMount(() => {
-    if (!store.diffFocusPath) store.changesView = 'guide';
+  let viewChatId: string | null | undefined = undefined;
+
+  $effect(() => {
+    const chatId = store.activeChatId;
+    untrack(() => {
+      if (chatId === viewChatId) return;
+      viewChatId = chatId;
+      // An "Open in Diff" request already chose the view; don't override it.
+      if (store.diffFocusPath) return;
+      store.changesView = (chatId && viewByChat.get(chatId)) || 'guide';
+    });
+  });
+
+  $effect(() => {
+    const current = store.changesView;
+    untrack(() => {
+      if (store.activeChatId) rememberView(store.activeChatId, current);
+    });
   });
 
   $effect(() => {
@@ -76,19 +131,37 @@
       if (optionsPopoverEl?.contains(target) || optionsBtnEl?.contains(target)) return;
       optionsOpen = false;
     };
-    const onKeydown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      e.stopPropagation();
-      optionsOpen = false;
-      optionsBtnEl?.focus();
-    };
     window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeydown, true);
+    // Shared LIFO stack: a modal opened above this popover takes Escape first.
+    const unregister = untrack(() =>
+      registerEscapeLayer(OPTIONS_POPOVER_ID, () => {
+        optionsOpen = false;
+        optionsBtnEl?.focus();
+      })
+    );
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeydown, true);
+      unregister();
     };
   });
+
+  // Another popover or modal opening closes this one without pulling focus back behind it.
+  $effect(() => {
+    const onClosePopovers = (e: Event) => {
+      if ((e as CustomEvent).detail !== OPTIONS_POPOVER_ID) optionsOpen = false;
+    };
+    window.addEventListener('clankers:close-popovers', onClosePopovers);
+    return () => window.removeEventListener('clankers:close-popovers', onClosePopovers);
+  });
+
+  function toggleOptions() {
+    optionsOpen = !optionsOpen;
+    if (optionsOpen) {
+      window.dispatchEvent(
+        new CustomEvent('clankers:close-popovers', { detail: OPTIONS_POPOVER_ID })
+      );
+    }
+  }
 
   function selectView(next: ChangesView) {
     store.changesView = next;
@@ -111,20 +184,49 @@
     void store.refreshActiveDiff();
   }
 
+  // Attach exactly what the panel shows (guide scope when available), and say so when it's cut.
   function attachGitDiff() {
-    const current = store.activeGitDiff;
-    if (!current || !current.available) return;
-    const branch = current.branch || 'working-tree';
+    const source = diffSource;
+    if (!source || source.files.length === 0) return;
+    const branch = guide?.branch || diff?.branch || 'working-tree';
+    const fileCount = source.files.length;
+    const additions = source.files.reduce((sum, f) => sum + f.additions, 0);
+    const deletions = source.files.reduce((sum, f) => sum + f.deletions, 0);
+    const sliced = source.rawDiff.length > ATTACH_SNIPPET_BYTES;
+    const cut = sliced || source.truncated;
+    const summary = `${fileCount} ${fileCount === 1 ? 'file' : 'files'} changed (${source.scopeLabel}), +${additions} −${deletions}`;
+    const sliceNote = sliced
+      ? `\n\n[Diff cut to the first 6 KB of ${Math.ceil(source.rawDiff.length / 1024)} KB${source.truncated ? '; the source diff was also truncated at 200 KB' : ''}]`
+      : source.truncated
+        ? '\n\n[Source diff was truncated at 200 KB]'
+        : '';
     store.attachContextItem({
-      id: `diff:${branch}:${current.files.length}`,
+      // Stable id + ref_id so re-attaching replaces the previous diff instead of stacking.
+      id: `diff:${branch}`,
       kind: 'diff',
       ref_id: branch,
-      title: `Git diff (${branch})`,
-      subtitle: `${current.files.length} changed ${current.files.length === 1 ? 'file' : 'files'}`,
+      title: `Git diff (${branch}, ${source.scopeLabel})`,
+      subtitle: `${fileCount} changed ${fileCount === 1 ? 'file' : 'files'}${sliced ? ' (first 6 KB)' : ''}`,
       url: null,
-      snippet: `${current.summary}\n\n${current.raw_diff.slice(0, 6000)}`,
-      metadata: { branch, file_count: current.files.length }
+      snippet: `${summary}\n\n${source.rawDiff.slice(0, ATTACH_SNIPPET_BYTES)}${sliceNote}`,
+      metadata: {
+        branch,
+        scope: source.scopeLabel,
+        file_count: fileCount,
+        truncated: cut
+      }
     });
+  }
+
+  async function copyPath(path: string) {
+    try {
+      if (window.clankers?.copyText) await window.clankers.copyText(path);
+      else await navigator.clipboard.writeText(path);
+      store.showToast('Path copied');
+    } catch (e) {
+      const reason = e instanceof Error && e.message ? `: ${e.message}` : '';
+      store.showToast(`Couldn't copy path${reason}`, { variant: 'error' });
+    }
   }
 </script>
 
@@ -165,17 +267,17 @@
             class:active={optionsOpen}
             aria-haspopup="dialog"
             aria-expanded={optionsOpen}
-            aria-controls="changes-display-options"
+            aria-controls={OPTIONS_POPOVER_ID}
             aria-label="Display options"
             title="Display options"
-            onclick={() => (optionsOpen = !optionsOpen)}
+            onclick={toggleOptions}
           >
             <SlidersHorizontal size={13} />
           </button>
           {#if optionsOpen}
             <div
               bind:this={optionsPopoverEl}
-              id="changes-display-options"
+              id={OPTIONS_POPOVER_ID}
               class="cp-popover"
               role="dialog"
               aria-label="Display options"
@@ -200,7 +302,7 @@
             type="button"
             class="cp-btn"
             onclick={attachGitDiff}
-            title="Attach git diff to chat"
+            title={`Attach the ${diffSource?.scopeLabel ?? ''} diff shown here to chat`}
           >
             <Paperclip size={12} />
             <span>Attach</span>
@@ -262,6 +364,12 @@
         </span>
       </button>
     </div>
+    {#if store.activeChatId && diffSource?.truncated}
+      <p class="cp-truncated" role="status">
+        <AlertTriangle size={12} aria-hidden="true" />
+        <span>Diff exceeds the 200 KB display limit — later files show a truncated notice.</span>
+      </p>
+    {/if}
     <p class="sr-only" aria-live="polite">{liveMessage}</p>
   </div>
 
@@ -297,10 +405,11 @@
           options={store.guideDisplayOptions}
           onToggleReviewed={(path) => void store.toggleGuideFileReviewed(path)}
           onOpenInDiff={(path) => store.openFileInDiff(path)}
+          refreshError={store.changeGuideRefreshError}
+          onRetry={() => void store.refreshActiveGuide()}
+          repoRoot={diff?.repo_root ?? null}
+          onCopyPath={(path) => void copyPath(path)}
         />
-        {#if guide.truncated}
-          <p class="cp-muted">Diff output was truncated; some files may not show inline.</p>
-        {/if}
       {/if}
     </div>
   {:else}
@@ -343,10 +452,8 @@
             : undefined}
           focusFilePath={store.diffFocusPath}
           onFocusHandled={() => (store.diffFocusPath = null)}
+          truncated={diffSource.truncated}
         />
-        {#if diffSource.truncated}
-          <p class="cp-muted">Diff output was truncated for display.</p>
-        {/if}
       {/if}
     </div>
   {/if}
@@ -416,7 +523,7 @@
   .cp-scope-btn:focus-visible,
   .cp-icon-btn:focus-visible,
   .cp-btn:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -476,7 +583,7 @@
   }
 
   .cp-generate :global(svg) {
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .cp-generate.loading :global(svg) {
@@ -524,7 +631,7 @@
   }
 
   .cp-option:has(:focus-visible) {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: -1px;
   }
 
@@ -567,19 +674,29 @@
   }
 
   .cp-add {
-    color: #4cb782;
+    color: var(--success);
   }
 
   .cp-del {
-    color: #eb5757;
+    color: var(--diff-del-sign);
   }
 
-  :global(:root[data-theme='light']) .cp-add {
-    color: #1a7f37;
+  .cp-truncated {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    padding: 5px 9px;
+    border: 1px solid var(--warning-border);
+    border-radius: 7px;
+    background: var(--warning-soft);
+    font-size: 11.5px;
+    color: var(--text-primary);
   }
 
-  :global(:root[data-theme='light']) .cp-del {
-    color: #cf222e;
+  .cp-truncated :global(svg) {
+    flex-shrink: 0;
+    color: var(--warning);
   }
 
   .cp-empty {

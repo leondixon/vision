@@ -4,6 +4,7 @@
   import ChatStatusIcon from './ChatStatusIcon.svelte';
   import { formatElapsedDuration } from '../chatStreams';
   import { isUnifiedDiff } from '../diff';
+  import { stickToBottom } from '../stickToBottom';
   import type { ToolCallRecord } from '../types';
 
   interface Props {
@@ -27,6 +28,8 @@
   }: Props = $props();
 
   let expanded = $state(false);
+  let panelInnerEl = $state<HTMLDivElement | null>(null);
+  let openToolIds = $state<Record<string, boolean>>({});
   let now = $state(Date.now());
   const detailsId = `live-status-details-${Math.random().toString(36).slice(2, 9)}`;
 
@@ -79,6 +82,19 @@
   }
 </script>
 
+{#snippet toolSummary(tc: ToolCallRecord)}
+  <Wrench size={11} aria-hidden="true" />
+  <span class="activity-tool-title">{tc.title || tc.id}</span>
+  {#if tc.kind}
+    <span class="activity-tool-kind">{tc.kind}</span>
+  {/if}
+  {#if tc.status}
+    <span class={`activity-tool-status ${statusClass(tc.status)}`}>
+      {tc.status}
+    </span>
+  {/if}
+{/snippet}
+
 <div class="live-status">
   <span class="sr-only" aria-live="polite" aria-atomic="true">{announcement}</span>
   <button
@@ -106,24 +122,25 @@
   </button>
 
   {#if expanded && !jumpsToPending}
-    <div id={detailsId} class="live-status-panel" role="region" aria-label="Live activity details">
+    <!-- Capped height; stays pinned to the newest tool unless the reader scrolls up inside it. -->
+    <div
+      id={detailsId}
+      class="live-status-panel"
+      role="region"
+      aria-label="Live activity details"
+      use:stickToBottom={{ contentEl: panelInnerEl }}
+    >
+      <div class="live-status-panel-inner" bind:this={panelInnerEl}>
       {#if toolCalls.length > 0}
         <div class="activity-tools">
           {#each toolCalls as tc (tc.id)}
-            <details class="activity-tool">
-              <summary>
-                <Wrench size={11} aria-hidden="true" />
-                <span class="activity-tool-title">{tc.title || tc.id}</span>
-                {#if tc.kind}
-                  <span class="activity-tool-kind">{tc.kind}</span>
-                {/if}
-                {#if tc.status}
-                  <span class={`activity-tool-status ${statusClass(tc.status)}`}>
-                    {tc.status}
-                  </span>
-                {/if}
-              </summary>
-              {#if tc.input !== undefined || tc.output !== undefined || tc.diff}
+            {#if tc.input != null || tc.output != null || tc.diff}
+            <details
+              class="activity-tool"
+              ontoggle={(e) => (openToolIds[tc.id] = e.currentTarget.open)}
+            >
+              <summary>{@render toolSummary(tc)}</summary>
+              {#if openToolIds[tc.id]}
                 <div class="activity-tool-body selectable">
                   {#if tc.input !== undefined && tc.input !== null}
                     <pre>{formatJson(tc.input)}</pre>
@@ -141,6 +158,11 @@
                 </div>
               {/if}
             </details>
+            {:else}
+              <div class="activity-tool">
+                <div class="activity-tool-summary">{@render toolSummary(tc)}</div>
+              </div>
+            {/if}
           {/each}
         </div>
       {/if}
@@ -156,6 +178,7 @@
       {#if !hasActivity}
         <p class="activity-empty">Working…</p>
       {/if}
+      </div>
     </div>
   {/if}
 </div>
@@ -188,7 +211,7 @@
     color: var(--text-secondary);
     cursor: pointer;
     text-align: left;
-    transition: opacity 0.14s ease;
+    transition: opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .live-status-trigger:hover .status-meta {
@@ -202,7 +225,6 @@
 
   .live-status-trigger.blocked .status-shimmer {
     animation: none;
-    background: none;
     color: var(--warning);
   }
 
@@ -212,43 +234,30 @@
     color: var(--warning);
   }
 
+  /* Composited opacity breathe (the old background-position shimmer repainted text every frame). */
   .status-shimmer {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    background: linear-gradient(
-      100deg,
-      var(--text-secondary) 0%,
-      var(--text-secondary) 35%,
-      var(--text-strong) 50%,
-      var(--text-secondary) 65%,
-      var(--text-secondary) 100%
-    );
-    background-size: 200% 100%;
-    background-position: 150% 0;
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-    animation: live-status-shimmer 2s linear infinite;
+    color: var(--text-primary);
+    will-change: opacity;
+    animation: live-status-breathe 2.4s ease-in-out infinite;
   }
 
-  @keyframes live-status-shimmer {
-    0% {
-      background-position: 150% 0;
-    }
+  @keyframes live-status-breathe {
+    0%,
     100% {
-      background-position: -50% 0;
+      opacity: 1;
+    }
+    50% {
+      opacity: 0.62;
     }
   }
 
   @media (prefers-reduced-motion: reduce) {
     .status-shimmer {
       animation: none;
-      background: none;
-      -webkit-background-clip: initial;
-      background-clip: initial;
-      color: var(--text-primary);
     }
   }
 
@@ -258,7 +267,7 @@
     gap: 4px;
     flex-shrink: 0;
     color: var(--text-secondary);
-    transition: color 0.14s ease;
+    transition: color var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .status-elapsed {
@@ -268,7 +277,7 @@
 
   .live-status-trigger :global(.status-chevron) {
     opacity: 0.72;
-    transition: transform 0.16s ease, opacity 0.14s ease;
+    transition: transform var(--motion-base, 180ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)), opacity var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
   .live-status-trigger:hover :global(.status-chevron) {
@@ -283,12 +292,19 @@
     align-self: stretch;
     min-width: 0;
     max-width: 100%;
+    max-height: min(320px, 42vh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
     margin-left: 4px;
-    padding: 4px 0 4px 12px;
+    padding: 4px 4px 4px 12px;
     border-left: 1.5px solid var(--border-subtle);
+  }
+
+  .live-status-panel-inner {
     display: flex;
     flex-direction: column;
     gap: 8px;
+    min-width: 0;
   }
 
   .activity-tools {
@@ -309,7 +325,8 @@
     font-size: 12px;
   }
 
-  .activity-tool summary {
+  .activity-tool summary,
+  .activity-tool-summary {
     display: flex;
     align-items: center;
     gap: 6px;
@@ -350,18 +367,18 @@
   }
 
   .activity-tool-status.ok {
-    background: rgba(34, 197, 94, 0.14);
-    color: #22c55e;
+    background: var(--success-soft);
+    color: var(--success);
   }
 
   .activity-tool-status.err {
-    background: rgba(229, 72, 77, 0.14);
+    background: color-mix(in srgb, var(--danger) 14%, transparent);
     color: var(--danger);
   }
 
   .activity-tool-status.pending {
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .activity-tool-body {

@@ -10,10 +10,22 @@
     threadMessages: SlackMessage[];
   }
 
+  // Deleted chats never report back, so cap the map LRU-style instead of tracking deletions.
+  const MAX_CHAT_DRAWER_TAB_STATES = 100;
   const chatDrawerTabStates = new Map<string, ChatDrawerTabState>();
 
   /** Width to return to from the expanded state; module-level so it survives the drawer unmounting. */
   let widthBeforeExpand: number | null = null;
+
+  function rememberTabState(key: string, entry: ChatDrawerTabState): void {
+    chatDrawerTabStates.delete(key);
+    chatDrawerTabStates.set(key, entry);
+    while (chatDrawerTabStates.size > MAX_CHAT_DRAWER_TAB_STATES) {
+      const oldest = chatDrawerTabStates.keys().next().value;
+      if (oldest === undefined) break;
+      chatDrawerTabStates.delete(oldest);
+    }
+  }
 </script>
 
 <script lang="ts">
@@ -42,6 +54,8 @@
   } from 'lucide-svelte';
   import { untrack } from 'svelte';
   import { api } from '../api';
+  import { formatSwarmStatusLabel } from '../clankCard';
+  import { guideFiles } from '../changeGuide';
   import { store } from '../stores/app.svelte';
   import { swarmStore } from '../stores/swarm.svelte';
   import { teamStore } from '../stores/team.svelte';
@@ -100,6 +114,13 @@
   let slackTokenInput = $state('');
   let savingSlackToken = $state(false);
 
+  // Monotonic request ids: a slower, older response must never overwrite a newer one.
+  let linearSeq = 0;
+  let issueSeq = 0;
+  let slackChanSeq = 0;
+  let slackHistSeq = 0;
+  let slackThreadSeq = 0;
+
   const activeTab = $derived(store.contextDrawerTab);
 
   function updateTabsOverflow() {
@@ -130,7 +151,12 @@
     });
     updateTabsOverflow();
   });
-  const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
+  // Match ChangesPanel: the guide's scoped file list wins over the unscoped working-tree diff.
+  const diffFileCount = $derived(
+    store.activeChangeGuide?.available
+      ? guideFiles(store.activeChangeGuide).length
+      : (store.activeGitDiff?.files?.length ?? 0)
+  );
   const sideChatCount = $derived(store.activeChatSideChats.length);
   const docFileCount = $derived(store.chatMarkdownFiles.length);
   const docOpenCommentCount = $derived(store.totalOpenDocCommentCount);
@@ -215,6 +241,16 @@
   }
 
   function applyTabState(saved: ChatDrawerTabState | undefined) {
+    // Responses still in flight belong to the previous chat; drop them so they can't
+    // overwrite (and then persist into) this chat's state.
+    linearSeq++;
+    issueSeq++;
+    slackHistSeq++;
+    slackThreadSeq++;
+    linearLoading = false;
+    loadingIssueDetail = false;
+    slackLoading = false;
+    loadingThread = false;
     linearQuery = saved?.linearQuery ?? '';
     linearStatus = saved?.linearStatus ?? '';
     selectedIssue = saved?.selectedIssue ?? null;
@@ -237,7 +273,7 @@
 
       if (nextKey === '__new__' && nextVersion !== lastNewChatVersion) {
         if (activeSessionKey !== '__new__') {
-          chatDrawerTabStates.set(activeSessionKey, snapshotTabState());
+          rememberTabState(activeSessionKey, snapshotTabState());
         }
         chatDrawerTabStates.delete('__new__');
         activeSessionKey = '__new__';
@@ -251,12 +287,12 @@
         if (activeSessionKey === '__new__' && !chatDrawerTabStates.has(nextKey)) {
           // Brand-new chat just got its persisted ID: carry over its tab state.
           chatDrawerTabStates.delete('__new__');
-          chatDrawerTabStates.set(nextKey, currentState);
+          rememberTabState(nextKey, currentState);
           activeSessionKey = nextKey;
           lastNewChatVersion = nextVersion;
           return;
         }
-        chatDrawerTabStates.set(activeSessionKey, currentState);
+        rememberTabState(activeSessionKey, currentState);
         activeSessionKey = nextKey;
         lastNewChatVersion = nextVersion;
         const prevLinearQuery = linearQuery;
@@ -295,16 +331,9 @@
       threadMessages: [...threadMessages]
     };
     if (activeSessionKey === key) {
-      chatDrawerTabStates.set(key, state);
+      rememberTabState(key, state);
     }
   });
-
-  function swarmStatusLabel(status: string): string {
-    if (status === 'live') return 'Live';
-    if (status === 'done') return 'Done';
-    if (status === 'stopped') return 'Stopped';
-    return status;
-  }
 
   const linearNeedsSetup = $derived(
     Boolean(
@@ -385,6 +414,7 @@
   }
 
   async function loadLinear() {
+    const seq = ++linearSeq;
     linearLoading = true;
     linearError = null;
     try {
@@ -392,13 +422,15 @@
         q: linearQuery.trim() || undefined,
         status: linearStatus || undefined
       });
+      if (seq !== linearSeq) return;
       linearIssues = res.issues ?? [];
     } catch (e: any) {
+      if (seq !== linearSeq) return;
       linearIssues = [];
       selectedIssue = null;
       linearError = e?.message || 'Failed to load Linear issues';
     } finally {
-      linearLoading = false;
+      if (seq === linearSeq) linearLoading = false;
     }
   }
 
@@ -431,20 +463,23 @@
   }
 
   async function openIssueDetail(issue: LinearIssue) {
+    const seq = ++issueSeq;
     const code = issueCode(issue);
     if (selectedIssue && issueCode(selectedIssue) === code) {
       selectedIssue = null;
+      loadingIssueDetail = false;
       return;
     }
     selectedIssue = issue;
     loadingIssueDetail = true;
     try {
       const detail = await api.getLinearIssue(code);
+      if (seq !== issueSeq) return;
       selectedIssue = detail.issue;
     } catch {
-      // keep summary view
+      // Detail is an enhancement; the summary row already shown stays usable.
     } finally {
-      loadingIssueDetail = false;
+      if (seq === issueSeq) loadingIssueDetail = false;
     }
   }
 
@@ -479,60 +514,76 @@
   }
 
   async function loadSlackChannels() {
+    const seq = ++slackChanSeq;
     slackLoading = true;
     slackError = null;
+    // Once history loading starts, loadSlackHistory owns slackLoading (a channel switch may supersede it).
+    let delegated = false;
     try {
       const res = await api.listSlackChannels();
+      if (seq !== slackChanSeq) return;
       slackChannels = res.channels ?? [];
       if (!selectedChannel && slackChannels.length > 0) {
         selectedChannel = slackChannels[0].id || slackChannels[0].name;
       }
       if (selectedChannel) {
+        delegated = true;
         await loadSlackHistory(selectedChannel);
       }
     } catch (e: any) {
+      if (seq !== slackChanSeq) return;
       slackChannels = [];
       selectedChannel = '';
       slackMessages = [];
       slackError = e?.message || 'Failed to load Slack channels';
     } finally {
-      slackLoading = false;
+      if (!delegated && seq === slackChanSeq) slackLoading = false;
     }
   }
 
   async function loadSlackHistory(channel: string) {
+    const seq = ++slackHistSeq;
+    slackThreadSeq++;
     selectedChannel = channel;
     selectedThreadTs = null;
     threadMessages = [];
+    loadingThread = false;
     if (!channel) return;
     slackLoading = true;
     slackError = null;
     try {
       const res = await api.getSlackHistory(channel, { limit: 25 });
+      if (seq !== slackHistSeq) return;
       slackMessages = res.messages ?? [];
     } catch (e: any) {
+      if (seq !== slackHistSeq) return;
       slackError = e?.message || 'Failed to load Slack history';
     } finally {
-      slackLoading = false;
+      if (seq === slackHistSeq) slackLoading = false;
     }
   }
 
   async function loadSlackThread(msg: SlackMessage) {
+    const seq = ++slackThreadSeq;
     const ts = msg.thread_ts || msg.ts;
     if (selectedThreadTs === ts) {
       selectedThreadTs = null;
       threadMessages = [];
+      loadingThread = false;
       return;
     }
     selectedThreadTs = ts;
+    threadMessages = [];
     loadingThread = true;
     try {
       const res = await api.getSlackHistory(selectedChannel, { thread_ts: ts, limit: 25 });
+      if (seq !== slackThreadSeq) return;
       threadMessages = res.messages ?? [];
     } catch {
+      if (seq !== slackThreadSeq) return;
       threadMessages = [msg];
     } finally {
-      loadingThread = false;
+      if (seq === slackThreadSeq) loadingThread = false;
     }
   }
 
@@ -832,7 +883,7 @@
             class:live={homeSwarmLive}
             onclick={() => selectTab('swarm')}
             aria-label={homeSwarm
-              ? `Open Clank: ${homeSwarm.title || homeSwarm.id}, ${swarmStatusLabel(String(homeSwarm.status))}, ${homeSwarm.active_members} active`
+              ? `Open Clank: ${homeSwarm.title || homeSwarm.id}, ${formatSwarmStatusLabel(String(homeSwarm.status))}, ${homeSwarm.active_members} active`
               : 'Open Clank. Launch a multi-agent clank with /clank'}
           >
             <span class="launcher-icon tone-pink" aria-hidden="true">
@@ -844,7 +895,7 @@
                 {#if homeSwarm}
                   <span class="swarm-card-status" class:live={homeSwarmLive}>
                     {#if homeSwarmLive}<span class="swarm-live-dot" aria-hidden="true"></span>{/if}
-                    {swarmStatusLabel(String(homeSwarm.status))}
+                    {formatSwarmStatusLabel(String(homeSwarm.status))}
                   </span>
                 {/if}
               </span>
@@ -1178,10 +1229,11 @@
                         type="button"
                         class="thread-btn"
                         aria-expanded={isThreadOpen}
+                        aria-label={`Open thread (${msg.reply_count} ${msg.reply_count === 1 ? 'reply' : 'replies'})`}
                         onclick={() => void loadSlackThread(msg)}
                       >
-                        <MessageSquare size={11} />
-                        <span>{msg.reply_count}</span>
+                        <MessageSquare size={11} aria-hidden="true" />
+                        <span aria-hidden="true">{msg.reply_count}</span>
                       </button>
                     {/if}
                     <button
@@ -1364,7 +1416,7 @@
 
   .drawer-tab.active {
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .tab-badge {
@@ -1439,7 +1491,7 @@
   }
 
   .launcher-swarm:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -1479,7 +1531,7 @@
 
   .swarm-card-status.live {
     background: rgba(63, 185, 80, 0.14);
-    color: #3fb950;
+    color: var(--success);
   }
 
   .swarm-card-sub {
@@ -1496,7 +1548,7 @@
     padding: 0 4px;
     border-radius: 4px;
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .launcher-icon.tone-pink {
@@ -1590,7 +1642,7 @@
   }
 
   .launcher-item:focus-visible {
-    outline: 2px solid var(--accent-color);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
 
@@ -1626,7 +1678,7 @@
 
   .launcher-icon.tone-green {
     background: rgba(34, 197, 94, 0.16);
-    color: #4ade80;
+    color: var(--success);
   }
 
   :global(:root[data-theme='light']) .launcher-icon.tone-blue {
@@ -1700,6 +1752,12 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border-medium);
     color: var(--text-secondary);
+  }
+
+  /* The inner input drops its outline, so the wrapper carries the focus indicator. */
+  .search-input-wrap:focus-within {
+    border-color: var(--focus-ring);
+    box-shadow: 0 0 0 2px var(--focus-ring);
   }
 
   .search-input-wrap input {
@@ -1802,7 +1860,8 @@
 
   .setup-input:focus {
     outline: none;
-    border-color: var(--accent-color);
+    border-color: var(--focus-ring);
+    box-shadow: 0 0 0 1px var(--focus-ring);
   }
 
   .setup-primary-btn {
@@ -1916,7 +1975,7 @@
     font-family: var(--font-mono);
     font-size: 10.5px;
     font-weight: 600;
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .state-pill {
@@ -1952,7 +2011,7 @@
   .attach-btn:hover:not(:disabled) {
     background: var(--accent-soft);
     border-color: var(--accent-border);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .attach-btn:disabled {
@@ -1982,7 +2041,7 @@
     align-items: center;
     gap: 4px;
     font-size: 11.5px;
-    color: var(--accent-color);
+    color: var(--accent-text);
     text-decoration: none;
   }
 

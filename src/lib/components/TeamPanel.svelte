@@ -26,31 +26,44 @@
     Folder,
     ExternalLink,
     Check,
-    Copy
+    Clock,
+    Copy,
+    ArrowDown,
+    ChevronRight
   } from 'lucide-svelte';
-  import { tick } from 'svelte';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
+  import { handleMarkdownClickEvent, renderMarkdown } from '../markdown';
+  import { registerEscapeLayer } from '../escapeStack';
+  import { createStickToBottomController, type StickToBottomController } from '../stickToBottom';
   import { store } from '../stores/app.svelte';
   import { teamStore } from '../stores/team.svelte';
   import {
     PERSONA_HEALTH_LABELS,
     cardActionLabel,
+    formatAgo,
+    formatDayLabel,
+    messageDayKey,
     personaHealth,
+    personaScheduleLine,
     personaRuntimeDescription,
     personaRuntimeLabel,
     shortenHomePath,
     urlHost
   } from '../teamDisplay';
-  import type { TeamActionCard, TeamTrigger } from '../teamTypes';
+  import type { TeamActionCard, TeamMessage, TeamTrigger } from '../teamTypes';
   import PermissionCard from './PermissionCard.svelte';
   import RobotAvatar from './RobotAvatar.svelte';
   import TeamPersonaModal from './TeamPersonaModal.svelte';
 
   interface Props {
-    /** `full` is the centered main-workspace layout; `compact` fits narrow panels. */
-    variant?: 'full' | 'compact';
+    /** Only the centered main-workspace layout exists; kept so existing call sites type-check. */
+    variant?: 'full';
   }
 
-  let { variant = 'full' }: Props = $props();
+  const _props: Props = $props();
+
+  const CLOCK_TICK_MS = 30_000;
+  const RECENT_RUNS_LIMIT = 10;
 
   const KIND_LABELS: Record<TeamActionCard['kind'], string> = {
     linear: 'Linear',
@@ -79,6 +92,21 @@
   let triggering = $state(false);
   let stopping = $state(false);
   let pathCopied = $state(false);
+  let pathCopiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let columnEl = $state<HTMLDivElement | null>(null);
+  let scroller: StickToBottomController | null = null;
+  let pinned = $state(true);
+  let showJumpPill = $state(false);
+  let newCount = $state(0);
+  // Non-reactive: feed size last seen, so only arrivals while scrolled up count as "new".
+  let lastFeedSize = 0;
+
+  let confirmingReset = $state(false);
+  let resetting = $state(false);
+  let resetCancelBtn = $state<HTMLButtonElement | null>(null);
+  let runsOpen = $state(false);
+  let nowMs = $state(Date.now());
 
   const selectedPersona = $derived(
     teamStore.selectedPersona === 'all' ? undefined : teamStore.getPersona(teamStore.selectedPersona)
@@ -153,28 +181,128 @@
     selectedPersona ? `Message ${selectedPersona.name} (${selectedPersona.role})…` : 'Message your team…'
   );
 
-  $effect(() => {
-    void teamStore.filteredMessages.length;
-    void teamPermissions.length;
-    void scrollToBottom();
-  });
-
   // Keyed on the id: the persona object is rebuilt whenever its running state changes.
   const selectedPersonaId = $derived(selectedPersona?.id ?? null);
 
-  // Switching persona closes the trigger form and loads that persona's trigger history.
+  const scheduleLine = $derived(selectedPersona ? personaScheduleLine(selectedPersona, nowMs) : '');
+  const recentRuns = $derived(
+    selectedPersonaId ? teamStore.triggersForPersona(selectedPersonaId).slice(0, RECENT_RUNS_LIMIT) : []
+  );
+  const activeRun = $derived(selectedPersonaId ? teamStore.activeTriggerFor(selectedPersonaId) : undefined);
+  const failedRunCount = $derived(recentRuns.filter((t) => t.status === 'failed').length);
+
+  const feedSize = $derived(teamStore.filteredMessages.length + teamPermissions.length);
+
+  onMount(() => {
+    const timer = setInterval(() => (nowMs = Date.now()), CLOCK_TICK_MS);
+    return () => clearInterval(timer);
+  });
+
+  onDestroy(() => {
+    if (pathCopiedTimer) clearTimeout(pathCopiedTimer);
+  });
+
+  $effect(() => {
+    const node = scrollEl;
+    const contentEl = columnEl;
+    if (!node) return;
+    const controller = untrack(() =>
+      createStickToBottomController(node, {
+        contentEl,
+        onStateChange: (state) => {
+          pinned = state.pinned;
+          showJumpPill = state.showJumpPill;
+          if (state.pinned) newCount = 0;
+        }
+      })
+    );
+    scroller = controller;
+    return () => {
+      controller.destroy();
+      if (scroller === controller) scroller = null;
+    };
+  });
+
+  $effect(() => {
+    if (!confirmingReset) return;
+    return untrack(() =>
+      registerEscapeLayer('team-reset-confirm', () => {
+        if (resetting) return false;
+        cancelReset();
+      })
+    );
+  });
+
+  // Only count arrivals while the reader is scrolled up; pinned readers follow the feed.
+  $effect(() => {
+    const size = feedSize;
+    untrack(() => {
+      const added = size - lastFeedSize;
+      lastFeedSize = size;
+      if (added <= 0) return;
+      if (scroller && !scroller.isPinned()) newCount += added;
+      else void tick().then(() => scroller?.notifyContentChanged());
+    });
+  });
+
+  // Switching persona closes the trigger form, jumps to the newest message, and loads that
+  // persona's trigger history.
   $effect(() => {
     const id = selectedPersonaId;
     triggerOpen = false;
     triggerError = null;
     pathCopied = false;
+    confirmingReset = false;
+    untrack(() => {
+      newCount = 0;
+      lastFeedSize = feedSize;
+      void tick().then(() => scroller?.scrollToBottom({ smooth: false, forcePin: true }));
+    });
     if (!id) return;
-    void teamStore.loadTriggers(id, 10).catch(() => {});
+    void teamStore.loadTriggers(id, RECENT_RUNS_LIMIT).catch(() => {});
   });
 
-  async function scrollToBottom() {
-    await tick();
-    if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+  $effect(() => {
+    if (confirmingReset && resetCancelBtn) resetCancelBtn.focus();
+  });
+
+  function jumpToLatest() {
+    newCount = 0;
+    scroller?.scrollToBottom({ smooth: true, forcePin: true });
+  }
+
+  function handleMarkdownClick(e: MouseEvent) {
+    handleMarkdownClickEvent(e, {
+      onCopyCode: async (code) => {
+        try {
+          if (window.clankers?.copyText) await window.clankers.copyText(code);
+          else await navigator.clipboard.writeText(code);
+          store.showToast('Code copied', { variant: 'success' });
+          return true;
+        } catch (err) {
+          reportError(err, 'Copy failed');
+          return false;
+        }
+      },
+      onOpenUrl: (url) => {
+        store.openExternalUrl(url);
+      }
+    });
+  }
+
+  function showDaySeparator(messages: TeamMessage[], index: number): boolean {
+    const key = messageDayKey(messages[index].createdAt);
+    if (!key) return false;
+    return index === 0 || messageDayKey(messages[index - 1].createdAt) !== key;
+  }
+
+  function runTimestamp(t: TeamTrigger): string {
+    return t.finishedAt ?? t.startedAt ?? t.createdAt;
+  }
+
+  function absoluteTime(iso: string): string {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
   }
 
   function reportError(err: unknown, fallback: string) {
@@ -222,7 +350,11 @@
       else await navigator.clipboard.writeText(path);
       pathCopied = true;
       store.showToast('Workspace path copied', { variant: 'success' });
-      setTimeout(() => (pathCopied = false), 1600);
+      if (pathCopiedTimer) clearTimeout(pathCopiedTimer);
+      pathCopiedTimer = setTimeout(() => {
+        pathCopiedTimer = null;
+        pathCopied = false;
+      }, 1600);
     } catch (err) {
       reportError(err, 'Could not copy the workspace path');
     }
@@ -318,11 +450,22 @@
     void store.selectChat(chatId);
   }
 
-  async function handleResetDemo() {
+  function cancelReset() {
+    confirmingReset = false;
+    requestAnimationFrame(() => document.getElementById('team-overflow-reset')?.focus());
+  }
+
+  async function confirmReset() {
+    if (resetting) return;
+    resetting = true;
     try {
       await teamStore.resetDemo();
+      confirmingReset = false;
+      store.showToast('Team feed cleared', { variant: 'success' });
     } catch (err) {
       reportError(err, 'Failed to reset team feed');
+    } finally {
+      resetting = false;
     }
   }
 
@@ -371,9 +514,9 @@
   }
 </script>
 
-<div class="team-panel" class:full={variant === 'full'}>
+<div class="team-panel">
   <div class="team-scroll" bind:this={scrollEl}>
-    <div class="team-column">
+    <div class="team-column" bind:this={columnEl}>
       {#if selectedPersona && selectedHealth}
         {@const persona = selectedPersona}
         <header class="persona-header" aria-labelledby="team-persona-heading">
@@ -411,6 +554,11 @@
                   {/if}
                   <span class="sr-only">Runtime:</span>
                   {selectedAgentName}
+                </span>
+                <span class="meta-chip schedule-chip" title={persona.lastRunAt ? `Last run ${absoluteTime(persona.lastRunAt)}` : 'Never run'}>
+                  <Clock size={11} aria-hidden="true" />
+                  <span class="sr-only">Schedule:</span>
+                  {scheduleLine}
                 </span>
                 {#if persona.model}
                   <span class="meta-chip" title="Model">
@@ -561,6 +709,48 @@
             </div>
           </div>
         {/if}
+
+        {#if recentRuns.length > 0}
+          <section class="runs-section" aria-labelledby="team-runs-heading">
+            <h2 id="team-runs-heading" class="runs-heading">
+              <button
+                type="button"
+                class="runs-toggle"
+                aria-expanded={runsOpen}
+                aria-controls={runsOpen ? 'team-runs-list' : undefined}
+                onclick={() => (runsOpen = !runsOpen)}
+              >
+                <ChevronRight size={12} aria-hidden="true" class="runs-chevron" />
+                <span>Recent runs</span>
+                <span class="runs-count">{recentRuns.length}</span>
+                {#if activeRun}
+                  <span class="run-status" data-status={activeRun.status}>
+                    {TRIGGER_STATUS_LABELS[activeRun.status]}
+                  </span>
+                {:else if failedRunCount > 0}
+                  <span class="run-status" data-status="failed">{failedRunCount} failed</span>
+                {/if}
+              </button>
+            </h2>
+            {#if runsOpen}
+              <ul id="team-runs-list" class="runs-list" role="list">
+                {#each recentRuns as run (run.id)}
+                  {@const at = runTimestamp(run)}
+                  <li class="run-row" data-status={run.status}>
+                    <div class="run-main">
+                      <span class="run-status" data-status={run.status}>{TRIGGER_STATUS_LABELS[run.status]}</span>
+                      <span class="run-summary" title={run.event}>{triggerSummary(run)}</span>
+                      <time class="run-time" datetime={at} title={absoluteTime(at)}>{formatAgo(at, nowMs)}</time>
+                    </div>
+                    {#if run.error}
+                      <p class="run-error">{run.error}</p>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </section>
+        {/if}
       {:else}
         <header class="persona-header" aria-labelledby="team-all-heading">
           <div class="ph-main">
@@ -627,15 +817,57 @@
             </button>
             <button
               type="button"
-              class="tool-btn icon-only"
-              onclick={() => void handleResetDemo()}
-              aria-label="Reset team feed"
-              title="Reset team feed"
+              id="team-overflow-reset"
+              class="tool-btn icon-only subtle"
+              aria-expanded={confirmingReset}
+              aria-controls="team-reset-confirm"
+              onclick={() => (confirmingReset ? cancelReset() : (confirmingReset = true))}
+              aria-label="Reset team feed…"
+              title="Reset team feed…"
             >
               <RotateCcw size={12} aria-hidden="true" />
             </button>
           </div>
         </header>
+
+        {#if confirmingReset}
+          <div
+            id="team-reset-confirm"
+            class="reset-confirm"
+            role="group"
+            aria-labelledby="team-reset-title"
+            aria-describedby="team-reset-desc"
+          >
+            <AlertTriangle size={14} aria-hidden="true" />
+            <div class="banner-text">
+              <strong id="team-reset-title">Reset the team feed?</strong>
+              <span id="team-reset-desc">
+                This permanently deletes all team messages and action cards. Your personas and their
+                settings are kept. This can't be undone.
+              </span>
+            </div>
+            <div class="reset-actions">
+              <button
+                type="button"
+                class="card-btn ghost"
+                bind:this={resetCancelBtn}
+                disabled={resetting}
+                onclick={cancelReset}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                class="card-btn danger"
+                disabled={resetting}
+                aria-busy={resetting}
+                onclick={() => void confirmReset()}
+              >
+                {resetting ? 'Deleting…' : 'Delete all messages'}
+              </button>
+            </div>
+          </div>
+        {/if}
       {/if}
 
       {#if teamStore.connectionStatus === 'error'}
@@ -682,7 +914,12 @@
           </div>
         {/if}
 
-        {#each teamStore.filteredMessages as msg (msg.id)}
+        {#each teamStore.filteredMessages as msg, i (msg.id)}
+          {#if showDaySeparator(teamStore.filteredMessages, i)}
+            <div class="day-separator" role="separator" aria-label={formatDayLabel(msg.createdAt, nowMs)}>
+              <span aria-hidden="true">{formatDayLabel(msg.createdAt, nowMs)}</span>
+            </div>
+          {/if}
           {#if msg.authorKind === 'user'}
             <div class="feed-row user-row">
               <div class="user-bubble">
@@ -743,7 +980,10 @@
                 </div>
 
                 {#if msg.text}
-                  <p class="msg-text">{msg.text}</p>
+                  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                  <div class="msg-text md-content selectable" onclick={handleMarkdownClick}>
+                    {@html renderMarkdown(msg.text)}
+                  </div>
                 {/if}
 
                 {#if msg.actionCard}
@@ -774,6 +1014,19 @@
   </div>
 
   <div class="team-bottom">
+    <span class="sr-only" aria-live="polite" aria-atomic="true">
+      {newCount > 0 ? `${newCount} new ${newCount === 1 ? 'message' : 'messages'}` : ''}
+    </span>
+    {#if !pinned && newCount > 0}
+      <button type="button" class="jump-pill" onclick={jumpToLatest}>
+        <ArrowDown size={12} aria-hidden="true" />
+        <span>{newCount} new · Jump to latest</span>
+      </button>
+    {:else if showJumpPill}
+      <button type="button" class="jump-pill quiet" onclick={jumpToLatest} aria-label="Jump to latest message">
+        <ArrowDown size={12} aria-hidden="true" />
+      </button>
+    {/if}
     <div class="team-column">
       <div class="activity-row" class:active={Boolean(activityText || triggerActivity)} aria-live="polite" role="status">
         {#if activityText}
@@ -1050,25 +1303,17 @@
 
   .team-column {
     width: 100%;
+    max-width: 820px;
     margin: 0 auto;
-    padding: 0 12px;
+    padding: 0 28px;
     box-sizing: border-box;
   }
 
-  .team-panel.full .team-column {
-    max-width: 820px;
-    padding: 0 28px;
-  }
-
   .team-scroll .team-column {
-    padding-top: 14px;
+    padding-top: 28px;
     display: flex;
     flex-direction: column;
     gap: 12px;
-  }
-
-  .team-panel.full .team-scroll .team-column {
-    padding-top: 28px;
   }
 
   /* --- Persona header ------------------------------------------------------ */
@@ -1113,7 +1358,7 @@
 
   .ph-avatar.team-avatar {
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
     border: 1px solid var(--accent-border);
     box-shadow: none;
   }
@@ -1245,7 +1490,7 @@
   }
 
   .meta-chip.runtime[data-runtime='acp'] {
-    color: var(--accent-color);
+    color: var(--accent-text);
     border-color: var(--accent-border);
     background: var(--accent-soft);
   }
@@ -1289,6 +1534,204 @@
   .path-chip:hover :global(.path-copy-icon),
   .path-chip:focus-visible :global(.path-copy-icon) {
     opacity: 1;
+  }
+
+  .schedule-chip {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* --- Reset confirmation ------------------------------------------------- */
+
+  .reset-confirm {
+    padding: 10px 11px;
+    border-radius: 9px;
+    border: 1px solid var(--danger-border);
+    background: var(--danger-soft);
+    color: var(--danger);
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .reset-actions {
+    display: flex;
+    gap: 6px;
+    margin-left: auto;
+    align-self: center;
+  }
+
+  /* --- Recent runs -------------------------------------------------------- */
+
+  .runs-section {
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    background: var(--bg-surface);
+  }
+
+  .runs-heading {
+    margin: 0;
+    font-size: inherit;
+  }
+
+  .runs-toggle {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 10px;
+    border: none;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .runs-toggle:hover {
+    color: var(--text-strong);
+  }
+
+  .runs-toggle :global(.runs-chevron) {
+    flex-shrink: 0;
+    transition: transform 120ms ease;
+  }
+
+  .runs-toggle[aria-expanded='true'] :global(.runs-chevron) {
+    transform: rotate(90deg);
+  }
+
+  .runs-count {
+    font-weight: 500;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .runs-list {
+    list-style: none;
+    margin: 0;
+    padding: 0 10px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .run-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .run-main {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    font-size: 11.5px;
+  }
+
+  .run-status {
+    --tone: var(--accent-text);
+    flex-shrink: 0;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 0 6px;
+    border-radius: 999px;
+    color: var(--tone);
+    background: color-mix(in srgb, var(--tone) 14%, transparent);
+  }
+
+  .run-status[data-status='done'] {
+    --tone: var(--success);
+  }
+
+  .run-status[data-status='failed'] {
+    --tone: var(--danger);
+  }
+
+  .run-status[data-status='queued'] {
+    --tone: var(--warning);
+  }
+
+  .run-summary {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-primary);
+  }
+
+  .run-time {
+    flex-shrink: 0;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .run-error {
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--danger);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* --- Day separators & jump pill ---------------------------------------- */
+
+  .day-separator {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+
+  .day-separator::before,
+  .day-separator::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: var(--border-subtle);
+  }
+
+  .jump-pill {
+    position: absolute;
+    left: 50%;
+    bottom: calc(100% + 10px);
+    transform: translateX(-50%);
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border-medium);
+    background: var(--bg-surface);
+    color: var(--text-strong);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  }
+
+  .jump-pill.quiet {
+    width: 28px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .jump-pill:hover {
+    background: var(--bg-surface-hover);
   }
 
   /* --- Trigger form -------------------------------------------------------- */
@@ -1352,7 +1795,12 @@
   .trigger-field textarea:focus {
     outline: none;
     border-color: var(--accent-border);
-    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+
+  .trigger-field input:focus-visible,
+  .trigger-field textarea:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
 
   .trigger-actions {
@@ -1408,27 +1856,8 @@
   .team-feed {
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    padding: 4px 0 16px;
-  }
-
-  .team-panel.full .team-feed {
     gap: 20px;
-  }
-
-  .team-panel.full .avatar {
-    width: 30px;
-    height: 30px;
-    font-size: 11.5px;
-  }
-
-  .team-panel.full .msg-text {
-    font-size: 13.5px;
-    line-height: 1.55;
-  }
-
-  .team-panel.full .msg-author {
-    font-size: 13px;
+    padding: 4px 0 16px;
   }
 
   .author-link {
@@ -1520,6 +1949,7 @@
   /* --- Bottom: activity + composer ---------------------------------------- */
 
   .team-bottom {
+    position: relative;
     flex-shrink: 0;
     border-top: 1px solid var(--border-subtle);
     background: var(--bg-chat);
@@ -1540,7 +1970,7 @@
   }
 
   .trigger-activity {
-    --tone: var(--accent-color);
+    --tone: var(--accent-text);
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -1585,21 +2015,6 @@
     padding-top: 10px;
   }
 
-  .team-panel.full .tool-btn {
-    height: 28px;
-    padding: 0 10px;
-    font-size: 12px;
-  }
-
-  .team-panel.full .tool-btn.icon-only {
-    width: 28px;
-    padding: 0;
-  }
-
-  .team-panel.full .conn-pill {
-    height: 28px;
-  }
-
   .tool-btn.danger {
     color: var(--danger);
     border-color: var(--danger-border);
@@ -1615,8 +2030,8 @@
   }
 
   .conn-pill {
-    --tone: #3fb950;
-    height: 24px;
+    --tone: var(--success);
+    height: 28px;
     padding: 0 9px 0 8px;
     border-radius: 999px;
     border: 1px solid var(--border-subtle);
@@ -1632,7 +2047,7 @@
   }
 
   .conn-pill[data-tone='warn'] {
-    --tone: #f59e0b;
+    --tone: var(--warning);
   }
 
   .conn-pill[data-tone='bad'] {
@@ -1658,13 +2073,13 @@
   }
 
   .tool-btn {
-    height: 24px;
-    padding: 0 9px;
+    height: 28px;
+    padding: 0 10px;
     border-radius: 7px;
     border: 1px solid var(--border-subtle);
     background: transparent;
     color: var(--text-secondary);
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
     display: inline-flex;
     align-items: center;
@@ -1675,9 +2090,14 @@
   }
 
   .tool-btn.icon-only {
-    width: 24px;
+    width: 28px;
     padding: 0;
     justify-content: center;
+  }
+
+  .tool-btn.subtle {
+    border-color: transparent;
+    color: var(--text-muted);
   }
 
   .tool-btn:hover:not(:disabled) {
@@ -1691,7 +2111,7 @@
 
   .run-btn {
     border-color: var(--accent-border);
-    color: var(--accent-color);
+    color: var(--accent-text);
     background: var(--accent-soft);
   }
 
@@ -1746,7 +2166,9 @@
   .send-btn:focus-visible,
   .path-chip:focus-visible,
   .author-link:focus-visible,
-  .card-prompt summary:focus-visible {
+  .card-prompt summary:focus-visible,
+  .runs-toggle:focus-visible,
+  .jump-pill:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
   }
@@ -1837,9 +2259,9 @@
   }
 
   .avatar {
-    width: 26px;
-    height: 26px;
-    font-size: 10.5px;
+    width: 30px;
+    height: 30px;
+    font-size: 11.5px;
   }
 
   .msg-body {
@@ -1858,7 +2280,7 @@
   }
 
   .msg-author {
-    font-size: 12.5px;
+    font-size: 13px;
     font-weight: 600;
     color: var(--text-strong);
   }
@@ -1880,11 +2302,15 @@
 
   .msg-text {
     margin: 0;
-    font-size: 12.5px;
-    line-height: 1.45;
+    font-size: 13.5px;
+    line-height: 1.55;
     color: var(--text-primary);
     white-space: pre-wrap;
     word-break: break-word;
+  }
+
+  .msg-text.md-content {
+    white-space: normal;
   }
 
   .action-card {
@@ -1899,7 +2325,7 @@
   }
 
   .action-card.started {
-    border-color: rgba(63, 185, 80, 0.3);
+    border-color: var(--success-border);
   }
 
   .action-card.dismissed {
@@ -1923,7 +2349,7 @@
   .undo-btn {
     border: none;
     background: transparent;
-    color: var(--accent-color);
+    color: var(--accent-text);
     font-size: 11.5px;
     font-weight: 600;
     cursor: pointer;
@@ -1942,7 +2368,7 @@
   }
 
   .kind-badge {
-    --kind: var(--accent-color);
+    --kind: var(--accent-text);
     display: inline-flex;
     align-items: center;
     gap: 3px;
@@ -1957,11 +2383,11 @@
   }
 
   .kind-badge[data-kind='pr'] {
-    --kind: #3fb950;
+    --kind: var(--success);
   }
 
   .kind-badge[data-kind='qa'] {
-    --kind: #f59e0b;
+    --kind: var(--warning);
   }
 
   .kind-badge[data-kind='chat'] {
@@ -2058,6 +2484,16 @@
     background: var(--bg-surface-hover);
   }
 
+  .card-btn.danger {
+    border: 1px solid var(--danger-border);
+    background: var(--danger);
+    color: #ffffff;
+  }
+
+  .card-btn.danger:hover:not(:disabled) {
+    filter: brightness(1.08);
+  }
+
   .card-btn.ghost {
     border: 1px solid transparent;
     background: transparent;
@@ -2075,7 +2511,7 @@
     gap: 4px;
     font-size: 11.5px;
     font-weight: 600;
-    color: #3fb950;
+    color: var(--success);
   }
 
   .activity-avatar {
@@ -2135,6 +2571,11 @@
   .team-composer textarea:focus {
     outline: none;
     border-color: var(--accent-border);
+  }
+
+  .team-composer textarea:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
 
   .send-btn {
@@ -2233,6 +2674,10 @@
     .sk-lines,
     :global(.team-panel .spin) {
       animation: none;
+    }
+
+    .runs-toggle :global(.runs-chevron) {
+      transition: none;
     }
   }
 </style>

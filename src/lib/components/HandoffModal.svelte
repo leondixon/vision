@@ -5,7 +5,9 @@
   import Modal from './Modal.svelte';
   import { api } from '../api';
   import { store } from '../stores/app.svelte';
-  import type { GitDiffResponse } from '../types';
+  import type { GitDiffResponse, ProviderModelOption } from '../types';
+
+  let modalRef = $state<ReturnType<typeof Modal> | null>(null);
 
   let loading = $state(true);
   let submitting = $state(false);
@@ -33,7 +35,32 @@
     store.agents.filter((a) => a.enabled)
   );
 
+  // Suggestions from discovered provider models; the input still accepts custom ids.
+  const modelOptions = $derived.by((): ProviderModelOption[] => {
+    const id = targetAgentId.toLowerCase();
+    const groups = store.providerModels;
+    const lists = id.includes('claude')
+      ? [groups?.claude_code?.models]
+      : id === 'agy' || id.includes('antigravity')
+        ? [groups?.antigravity?.models]
+        : [groups?.antigravity?.models, groups?.claude_code?.models];
+    const agentDefault = enabledAgents.find((a) => a.id === targetAgentId)?.default_model;
+    const seen = new Set<string>();
+    const out: ProviderModelOption[] = [];
+    const push = (m: ProviderModelOption) => {
+      if (!m.id || seen.has(m.id)) return;
+      seen.add(m.id);
+      out.push(m);
+    };
+    if (agentDefault) push({ id: agentDefault, name: 'Agent default', provider: targetAgentId });
+    for (const list of lists) for (const m of list ?? []) push(m);
+    return out;
+  });
+
+  const shownError = $derived(error ?? store.handoffError);
+
   onMount(async () => {
+    store.handoffError = null;
     const chat = store.activeChat;
     if (!chat) {
       close();
@@ -92,7 +119,8 @@
         autoSend
       );
     } catch (err: any) {
-      error = err?.message || 'Handoff failed';
+      // handoffChat throws after setting store.handoffError; keep the modal open with the reason inline.
+      error = err?.message || store.handoffError || 'Handoff failed';
     } finally {
       submitting = false;
     }
@@ -100,6 +128,7 @@
 </script>
 
 <Modal
+  bind:this={modalRef}
   open={store.handoffModalOpen}
   onClose={close}
   title="Hand off thread to another agent"
@@ -114,8 +143,8 @@
         <span>Building handoff summary &amp; git diff…</span>
       </div>
     {:else}
-      {#if error}
-        <div class="err-banner" role="alert">{error}</div>
+      {#if shownError}
+        <div class="err-banner" role="alert">{shownError}</div>
       {/if}
 
       <div class="row-2">
@@ -145,8 +174,15 @@
             id="handoff-target-model"
             type="text"
             placeholder="Default model"
+            list="handoff-model-options"
+            autocomplete="off"
             bind:value={targetModel}
           />
+          <datalist id="handoff-model-options">
+            {#each modelOptions as m (m.id)}
+              <option value={m.id}>{m.name}</option>
+            {/each}
+          </datalist>
         </div>
       </div>
 
@@ -232,7 +268,12 @@
   </form>
 
   {#snippet footer()}
-    <button type="button" class="btn btn-secondary" onclick={close} disabled={submitting}>
+    <button
+      type="button"
+      class="btn btn-secondary"
+      onclick={() => modalRef?.requestClose()}
+      disabled={submitting}
+    >
       Cancel
     </button>
     <button
@@ -248,13 +289,6 @@
 </Modal>
 
 <style>
-
-
-
-
-
-
-
   .handoff-form {
     display: flex;
     flex-direction: column;
@@ -344,7 +378,7 @@
     padding: 1px 6px;
     border-radius: 999px;
     background: var(--accent-soft);
-    color: var(--accent-color);
+    color: var(--accent-text);
   }
 
   .diff-count {
