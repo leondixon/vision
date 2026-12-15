@@ -221,6 +221,18 @@
   --unread-dot: #a1a1a6;
 }
 
+:root[data-accent="Amber"] {
+  /* Dark ink on the bright brass fill: 7.8:1 (hover 6.4:1) */
+  --accent-color: #d99b52;
+  --accent-hover: #c98a42;
+  --accent-soft: rgba(217, 155, 82, 0.16);
+  --accent-border: rgba(217, 155, 82, 0.38);
+  --accent-text: #e6b57a;
+  --text-on-accent: #141210;
+  --focus-ring: #d99b52;
+  --unread-dot: #d99b52;
+}
+
 :root[data-theme="light"][data-accent="Blue"] {
   --accent-color: #1a73e8;
   --accent-hover: #1662c4;
@@ -241,6 +253,18 @@
   --text-on-accent: #ffffff;
   --focus-ring: #636366;
   --unread-dot: #636366;
+}
+
+:root[data-theme="light"][data-accent="Amber"] {
+  /* White on deep brass: 5.1:1 (hover 6.6:1) */
+  --accent-color: #9c6118;
+  --accent-hover: #84510f;
+  --accent-soft: rgba(156, 97, 24, 0.12);
+  --accent-border: rgba(156, 97, 24, 0.32);
+  --accent-text: #8a5414;
+  --text-on-accent: #ffffff;
+  --focus-ring: #9c6118;
+  --unread-dot: #9c6118;
 }
 
 :root[data-theme="light"] ::-webkit-scrollbar-thumb {

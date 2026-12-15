@@ -459,7 +459,8 @@
   const ACCENT_OPTIONS = [
     { value: 'Indigo', label: 'Indigo', swatch: '#5e6ad2' },
     { value: 'Blue', label: 'Blue', swatch: '#2584f4' },
-    { value: 'Graphite', label: 'Graphite', swatch: '#8e8e93' }
+    { value: 'Graphite', label: 'Graphite', swatch: '#8e8e93' },
+    { value: 'Amber', label: 'Amber', swatch: '#d99b52' }
   ];
   const currentAccent = $derived(
     ACCENT_OPTIONS.some((o) => o.value === store.settings.accent) ? store.settings.accent : 'Indigo'
