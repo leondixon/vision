@@ -205,6 +205,11 @@
 
   function autoResize(el: HTMLTextAreaElement | null, maxH = 140) {
     if (!el) return;
+    if (!el.value) {
+      el.style.height = '';
+      return;
+    }
+    if (el.clientWidth === 0) return;
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, maxH)}px`;
   }

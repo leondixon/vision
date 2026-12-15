@@ -373,6 +373,20 @@
     }
   });
 
+  $effect(() => {
+    const el = textareaEl;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let lastWidth = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      const width = el.clientWidth;
+      if (width === lastWidth) return;
+      lastWidth = width;
+      autoResize();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  });
+
   function syncHighlightScroll() {
     if (!textareaEl || !highlightBackdropEl) return;
     highlightBackdropEl.scrollTop = textareaEl.scrollTop;
@@ -381,6 +395,13 @@
 
   function autoResize() {
     if (!textareaEl) return;
+    // Empty drafts must not measure scrollHeight: in Chromium a wrapped placeholder inflates scrollHeight when narrow.
+    if (draft.length === 0) {
+      textareaEl.style.height = '';
+      syncHighlightScroll();
+      return;
+    }
+    if (textareaEl.clientWidth === 0) return;
     textareaEl.style.height = 'auto';
     textareaEl.style.height = Math.min(textareaEl.scrollHeight, 220) + 'px';
     syncHighlightScroll();
