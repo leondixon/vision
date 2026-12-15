@@ -88,7 +88,7 @@
         ? `bottom: ${Math.round(window.innerHeight - rect.top + 8)}px`
         : `top: ${pos.top}px`,
       `width: ${Math.round(width)}px`,
-      `max-height: ${Math.max(160, pos.maxHeight)}px`
+      `max-height: ${pos.maxHeight}px`
     ].join('; ');
   }
 

@@ -1610,19 +1610,18 @@
 
       <ContextWindowPopover />
 
-      {#if isStreaming}
+      {#if isStreaming && !hasContent}
         <button
           type="button"
-          class="stop-pill"
+          class="send-btn stop"
           onclick={requestStop}
           title={`Stop generating (${stopShortcutLabel}, or Esc twice in an empty composer)`}
           aria-label="Stop generating"
           aria-keyshortcuts="Meta+Period Control+Period"
         >
-          <Square size={9} fill="currentColor" aria-hidden="true" />
-          <span>Stop</span>
-          <kbd aria-hidden="true">{stopShortcutLabel}</kbd>
+          <Square size={12} fill="currentColor" aria-hidden="true" />
         </button>
+      {:else if isStreaming}
         <button
           type="button"
           class="send-btn queue"
@@ -1863,8 +1862,11 @@
     outline-offset: 1px;
   }
 
+  /* Named size container so the toolbar and its child pickers can compact in narrow panes.
+     Fixed-position popovers inside still resolve against the viewport (no layout containment). */
   .composer-shell {
     position: relative;
+    container: composer / inline-size;
     background: var(--bg-composer);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-xl, 18px);
@@ -2223,11 +2225,14 @@
     display: none;
   }
 
+  /* Wraps the send group onto its own row before any control can overlap or clip. */
   .composer-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px 8px;
+    min-width: 0;
   }
 
   .composer-left,
@@ -2236,14 +2241,33 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
+    max-width: 100%;
+  }
+
+  .composer-left {
+    flex: 0 1 auto;
   }
 
   .composer-right {
+    flex: 0 1 auto;
+    margin-left: auto;
+  }
+
+  .composer-left > :global(*),
+  .composer-right > :global(*) {
     flex-shrink: 0;
+  }
+
+  .composer-left > .repo-anchor,
+  .composer-left > :global(.bpm-anchor),
+  .composer-right > :global(.mpm-anchor) {
+    flex-shrink: 1;
+    min-width: 0;
   }
 
   .repo-anchor {
     position: relative;
+    display: inline-flex;
   }
 
   .repo-trigger {
@@ -2260,7 +2284,9 @@
     font-weight: 450;
     font-family: inherit;
     cursor: pointer;
+    min-width: 0;
     max-width: 220px;
+    overflow: hidden;
     transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
   }
 
@@ -2618,31 +2644,24 @@
     animation: att-spin 0.65s linear infinite;
   }
 
-  .stop-pill {
-    height: 30px;
-    padding: 0 10px 0 9px;
-    border-radius: 999px;
-    border: 1px solid color-mix(in srgb, var(--danger) 55%, transparent);
-    background: color-mix(in srgb, var(--danger) 12%, transparent);
-    color: var(--danger);
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background var(--motion-fast, 120ms) var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
+  .send-btn:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
   }
 
-  .stop-pill:hover {
-    background: color-mix(in srgb, var(--danger) 20%, transparent);
+  .send-btn.stop {
+    background: var(--danger);
+    color: #fff;
   }
 
-  .stop-pill kbd {
-    font-family: inherit;
-    font-size: 11px;
-    font-weight: 500;
-    opacity: 0.75;
+  .send-btn.stop:hover {
+    filter: brightness(1.08);
+  }
+
+  @container composer (max-width: 520px) {
+    .repo-trigger {
+      max-width: 150px;
+    }
   }
 
   .send-btn.queue {

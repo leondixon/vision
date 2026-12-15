@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import {
     ArrowLeft,
     Brain,
@@ -28,6 +28,7 @@
   import {
     DRAWER_MIN_WIDTH,
     MIN_MAIN_WIDTH,
+    computeSplitLayout,
     SIDEBAR_DEFAULT_WIDTH,
     SIDEBAR_MAX_WIDTH,
     SIDEBAR_MIN_WIDTH
@@ -47,8 +48,7 @@
   const SIDEBAR_ANIM_MS = 320;
   /** Slightly longer than Modal's exit fallback (160ms) so its exit animation can finish. */
   const MODAL_EXIT_LINGER_MS = 200;
-  /** Below this workspace width the split view stacks its panes vertically. */
-  const SPLIT_STACK_BELOW = 720;
+  const SIDEBAR_RAIL_WIDTH = 52;
 
   /** Menu commands plus extra palette-only commands dispatched as `clankers:command`. */
   type ShellCommand =
@@ -79,6 +79,8 @@
   let sidebarAutoCollapsed = false;
   let shellWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1280);
   const drawerOverlay = $derived(shellWidth < DRAWER_OVERLAY_BELOW);
+  // Manually expanding the sidebar in a narrow window floats it over the chat instead of docking it.
+  const sidebarOverlay = $derived(!sidebarCollapsed && shellWidth < SIDEBAR_AUTO_COLLAPSE_BELOW);
   let sidebarAnimating = $state(false);
 
   // Only animate the grid track on collapse/expand, never on drag/keyboard resize or window re-clamps.
@@ -123,8 +125,11 @@
   }
 
   function toggleSidebar() {
-    sidebarAutoCollapsed = false;
     sidebarCollapsed = !sidebarCollapsed;
+    // A narrow window only floats the sidebar transiently: keep the desktop preference and the
+    // auto-collapse flag so widening restores the docked layout the user chose.
+    if (shellWidth < SIDEBAR_AUTO_COLLAPSE_BELOW) return;
+    sidebarAutoCollapsed = false;
     try {
       localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed ? '1' : '0');
     } catch {
@@ -184,9 +189,14 @@
     chatWorkspaceActive && store.contextDrawerOpen && store.contextDrawerTab === 'sidechat'
   );
   const splitOpen = $derived(chatWorkspaceActive && Boolean(store.splitChatId));
-  const splitStacked = $derived(
-    shellWidth - (sidebarCollapsed ? 52 : store.sidebarWidth) < SPLIT_STACK_BELOW
+  const drawerOpenInChat = $derived(!teamView && !clankView && store.contextDrawerOpen);
+  const splitLayout = $derived(
+    computeSplitLayout(
+      shellWidth - (sidebarCollapsed || sidebarOverlay ? SIDEBAR_RAIL_WIDTH : store.sidebarWidth),
+      drawerOpenInChat && !drawerOverlay ? store.contextDrawerWidth : 0
+    )
   );
+  const splitStacked = $derived(splitLayout.stacked);
   /** Swarm to surface in the titlebar: strictly the clank linked to the active chat. */
   const pillSwarm = $derived(swarmStore.linkedSwarmForChat(store.activeChatId));
   const pillSwarmLive = $derived(pillSwarm?.status === 'live');
@@ -203,7 +213,6 @@
   });
   const pillAttention = $derived(swarmStore.attentionCountForChat(store.activeChatId));
   const otherClankAttention = $derived(Math.max(0, swarmStore.totalAttentionCount - pillAttention));
-  const drawerOpenInChat = $derived(!teamView && !clankView && store.contextDrawerOpen);
   const docFileCount = $derived(store.chatMarkdownFiles.length);
   const docOpenCommentCount = $derived(store.totalOpenDocCommentCount);
   const docsTabOpen = $derived(
@@ -391,16 +400,32 @@
     return () => ro.disconnect();
   });
 
+  let wasNarrow = untrack(() => shellWidth < SIDEBAR_AUTO_COLLAPSE_BELOW);
   $effect(() => {
     const narrow = shellWidth < SIDEBAR_AUTO_COLLAPSE_BELOW;
     untrack(() => {
       if (narrow && !sidebarCollapsed) {
+        // A transient overlay being dismissed by resize isn't an auto-collapse of a docked sidebar.
+        if (!wasNarrow) sidebarAutoCollapsed = true;
         sidebarCollapsed = true;
-        sidebarAutoCollapsed = true;
       } else if (!narrow && sidebarAutoCollapsed) {
         sidebarAutoCollapsed = false;
         sidebarCollapsed = false;
+      } else if (!narrow && wasNarrow) {
+        sidebarCollapsed = readSidebarCollapsed();
       }
+      wasNarrow = narrow;
+    });
+  });
+
+  // Cmd+B opens the overlay without touching the sidebar, so pull focus in; otherwise Escape would
+  // reach the composer (e.g. arming stop) instead of dismissing the overlay.
+  $effect(() => {
+    if (!sidebarOverlay) return;
+    void tick().then(() => {
+      const full = document.querySelector<HTMLElement>('.sidebar.full');
+      if (!full || full.contains(document.activeElement)) return;
+      full.querySelector<HTMLButtonElement>('[data-sidebar-toggle]')?.focus();
     });
   });
 
@@ -408,11 +433,57 @@
   $effect(() => {
     const width = shellWidth;
     untrack(() => {
-      if (sidebarCollapsed) return;
+      if (sidebarCollapsed || sidebarOverlay) return;
       const drawerReserve = store.contextDrawerOpen && !drawerOverlay ? DRAWER_MIN_WIDTH : 0;
       const maxSidebar = Math.max(SIDEBAR_MIN_WIDTH, width - MIN_MAIN_WIDTH - drawerReserve);
       if (store.sidebarWidth > maxSidebar) store.setSidebarWidth(maxSidebar, false);
     });
+  });
+
+  function collapseSidebarOverlay() {
+    toggleSidebar();
+    void tick().then(() =>
+      document.querySelector<HTMLButtonElement>('.sidebar.rail [data-sidebar-toggle]')?.focus()
+    );
+  }
+
+  // The overlay sidebar is a transient navigator: picking a destination dismisses it.
+  $effect(() => {
+    void store.activeChatId;
+    void store.workspaceView;
+    void clankWorkspaceId;
+    void teamStore.selectedPersona;
+    void teamStore.builderVisible;
+    untrack(() => {
+      if (sidebarOverlay) sidebarCollapsed = true;
+    });
+  });
+
+  // A floating drawer covers the chat, so keyboard focus follows it in and back out. Keyed on
+  // opening only: a window resize that switches an open drawer to overlay must not steal focus.
+  let drawerReturnFocus: HTMLElement | null = null;
+  $effect(() => {
+    if (!drawerOpenInChat || !untrack(() => drawerOverlay)) return;
+    const opener = document.activeElement;
+    drawerReturnFocus =
+      opener instanceof HTMLElement && !opener.closest('.context-drawer') ? opener : null;
+    void tick().then(() => {
+      const drawer = document.querySelector<HTMLElement>('.chat-workspace > .context-drawer');
+      if (!drawer || drawer.contains(document.activeElement)) return;
+      drawer.querySelector<HTMLElement>('.drawer-hdr button')?.focus();
+    });
+    return () => {
+      const target = drawerReturnFocus;
+      drawerReturnFocus = null;
+      void tick().then(() => {
+        const active = document.activeElement;
+        if (active && active !== document.body && active.isConnected) return;
+        (target?.isConnected
+          ? target
+          : document.querySelector<HTMLElement>('.titlebar-panel-toggle')
+        )?.focus();
+      });
+    };
   });
 
   // --- Backend connection strip -------------------------------------------------
@@ -581,7 +652,8 @@
     // bubble-phase listener on purpose: as a stack layer it would swallow Escape before the
     // composer could use it (stop generation, close its menus).
     if (e.key === 'Escape' && !e.defaultPrevented && !hasEscapeLayers()) {
-      if (store.contextDrawerOpen && !teamView && !clankView) store.contextDrawerOpen = false;
+      if (sidebarOverlay) collapseSidebarOverlay();
+      else if (store.contextDrawerOpen && !teamView && !clankView) store.contextDrawerOpen = false;
     }
   }
 </script>
@@ -621,7 +693,11 @@
       </nav>
     {:else if teamView}
       <nav class="titlebar-breadcrumb" aria-label="Current view">
-        {#if teamCrumbPersona}
+        {#if teamStore.builderVisible}
+          <span class="crumb-project">Team</span>
+          <span class="crumb-sep" aria-hidden="true">›</span>
+          <span class="crumb-chat" aria-current="page">New Persona</span>
+        {:else if teamCrumbPersona}
           <span class="crumb-project">Team</span>
           <span class="crumb-sep" aria-hidden="true">›</span>
           <RobotAvatar
@@ -671,7 +747,7 @@
           {:else}
             <ScrollText size={13} aria-hidden="true" />
           {/if}
-          <span>{TRANSCRIPT_MODE_LABELS[store.transcriptDetailMode]}</span>
+          <span class="pill-word">{TRANSCRIPT_MODE_LABELS[store.transcriptDetailMode]}</span>
         </button>
       {/if}
 
@@ -691,11 +767,15 @@
           onclick={handleSideChatPill}
         >
           <MessagesSquare size={13} aria-hidden="true" />
-          <span>
-            {sideChatCount > 0
-              ? `${sideChatCount} side ${sideChatCount === 1 ? 'chat' : 'chats'}`
-              : 'Side chat'}
-          </span>
+          {#if sideChatCount > 0}
+            <span
+              >{sideChatCount}<span class="pill-word"
+                >&nbsp;side {sideChatCount === 1 ? 'chat' : 'chats'}</span
+              ></span
+            >
+          {:else}
+            <span class="pill-word">Side chat</span>
+          {/if}
         </button>
       {/if}
 
@@ -726,7 +806,11 @@
           onclick={openDocsPanel}
         >
           <FileText size={13} aria-hidden="true" />
-          <span>Docs{docFileCount > 0 ? ` · ${docFileCount}` : ''}</span>
+          {#if docFileCount > 0}
+            <span><span class="pill-word">Docs&nbsp;·&nbsp;</span>{docFileCount}</span>
+          {:else}
+            <span class="pill-word">Docs</span>
+          {/if}
           {#if docOpenCommentCount > 0}
             <span class="docs-pill-count" aria-hidden="true">{docOpenCommentCount}</span>
           {/if}
@@ -744,7 +828,11 @@
           onclick={() => openDrawerTab('diff')}
         >
           <GitBranch size={13} aria-hidden="true" />
-          <span>{diffFileCount} {diffFileCount === 1 ? 'file' : 'files'}</span>
+          <span
+            >{diffFileCount}<span class="pill-word"
+              >&nbsp;{diffFileCount === 1 ? 'file' : 'files'}</span
+            ></span
+          >
         </button>
       {/if}
 
@@ -764,7 +852,11 @@
             {#if pillSwarmLive}
               <span class="swarm-pill-dot" aria-hidden="true"></span>
             {/if}
-            <span>Clank{pillSwarmLive && pillSwarmActive > 0 ? ` · ${pillSwarmActive}` : ''}</span>
+            {#if pillSwarmLive && pillSwarmActive > 0}
+              <span><span class="pill-word">Clank&nbsp;·&nbsp;</span>{pillSwarmActive}</span>
+            {:else}
+              <span class="pill-word">Clank</span>
+            {/if}
             {#if pillAttention > 0}
               <span class="attention-badge" aria-hidden="true">▲ {pillAttention}</span>
             {/if}
@@ -872,6 +964,7 @@
     class="shell"
     class:drawer-overlay={drawerOverlay}
     class:sidebar-collapsed={sidebarCollapsed}
+    class:sidebar-overlay={sidebarOverlay}
     class:sidebar-animating={sidebarAnimating}
     style:--sidebar-w={`${store.sidebarWidth}px`}
     bind:this={shellEl}
@@ -885,7 +978,14 @@
       />
     </div>
 
-    {#if !sidebarCollapsed}
+    {#if sidebarOverlay}
+      <!-- Pointer-only dismiss; keyboard users close the overlay with Escape or the sidebar toggle. -->
+      <!-- svelte-ignore a11y_click_events_have_key_events -->
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="overlay-scrim sidebar-scrim" aria-hidden="true" onclick={collapseSidebarOverlay}></div>
+    {/if}
+
+    {#if !sidebarCollapsed && !sidebarOverlay}
     <ResizeHandle
       label="Resize sidebar"
       side="left"
@@ -895,9 +995,10 @@
       defaultValue={SIDEBAR_DEFAULT_WIDTH}
       getEffectiveMax={() => {
         const containerW = shellEl?.clientWidth ?? window.innerWidth;
-        const drawerReserve = store.contextDrawerOpen
-          ? Math.min(store.contextDrawerWidth, DRAWER_MIN_WIDTH)
-          : 0;
+        const drawerReserve =
+          store.contextDrawerOpen && !drawerOverlay
+            ? Math.min(store.contextDrawerWidth, DRAWER_MIN_WIDTH)
+            : 0;
         return Math.min(
           SIDEBAR_MAX_WIDTH,
           Math.max(SIDEBAR_MIN_WIDTH, containerW - MIN_MAIN_WIDTH - drawerReserve)
@@ -938,7 +1039,12 @@
         </section>
       {:else}
         <!-- One layout for both modes so toggling split never remounts the primary ChatView. -->
-        <div class="split-layout" class:single={!splitOpen} class:stacked={splitOpen && splitStacked}>
+        <div
+          class="split-layout"
+          class:single={!splitOpen}
+          class:stacked={splitOpen && splitStacked}
+          style:--split-primary-extra={`${splitLayout.primaryExtra}px`}
+        >
           <div class="split-pane">
             <ChatView />
           </div>
@@ -957,6 +1063,17 @@
             </div>
           {/if}
         </div>
+      {/if}
+
+      {#if drawerOverlay && drawerOpenInChat}
+        <!-- Pointer-only dismiss; Escape and the drawer's close button cover keyboard users. -->
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div
+          class="overlay-scrim drawer-scrim"
+          aria-hidden="true"
+          onclick={() => (store.contextDrawerOpen = false)}
+        ></div>
       {/if}
 
       <div class="toast-stack">
@@ -1347,6 +1464,29 @@
     }
   }
 
+  /* Narrow windows: pills drop their words (each keeps its aria-label and title) so the panel
+     toggle never gets pushed off the right edge. */
+  @media (max-width: 680px) {
+    .app-titlebar-brand,
+    .pill-word {
+      display: none;
+    }
+
+    .titlebar-breadcrumb {
+      margin: 0 8px;
+    }
+
+    .titlebar-actions {
+      gap: 4px;
+    }
+
+    .titlebar-team-pill,
+    .titlebar-diff-pill,
+    .titlebar-swarm-pill {
+      padding: 0 7px;
+    }
+  }
+
   .titlebar-panel-toggle {
     -webkit-app-region: no-drag;
     width: 30px;
@@ -1380,6 +1520,7 @@
   /* The handle's track is `auto` in both states (its negative margins make it 0 wide) so the
      track lists stay interpolable; `0px` vs `auto` would make the transition jump discretely. */
   .shell {
+    position: relative;
     flex: 1;
     min-height: 0;
     width: 100%;
@@ -1390,8 +1531,32 @@
     background: var(--bg-sidebar);
   }
 
-  .shell.sidebar-collapsed {
+  .shell.sidebar-collapsed,
+  .shell.sidebar-overlay {
     grid-template-columns: 52px auto minmax(0, 1fr);
+  }
+
+  /* The rail keeps its track; the full sidebar floats over the chat from the slot. */
+  /* Above an overlay drawer (--z-overlay) when both float at once; still below modals. */
+  .shell.sidebar-overlay .sidebar-slot {
+    overflow: visible;
+    z-index: calc(var(--z-overlay) + 2);
+  }
+
+  .shell.sidebar-overlay .sidebar-slot :global(.sidebar.full) {
+    max-width: calc(100vw - 48px);
+    box-shadow: var(--shadow-pop);
+  }
+
+  .overlay-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: calc(var(--z-overlay) - 1);
+    background: rgba(0, 0, 0, 0.18);
+  }
+
+  .overlay-scrim.sidebar-scrim {
+    z-index: calc(var(--z-overlay) + 1);
   }
 
   .shell.sidebar-animating {
@@ -1456,7 +1621,14 @@
     min-width: 0;
     min-height: 0;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr);
+    /* The primary pane also hosts the docked drawer, so it takes that extra width and both chat
+       columns stay equal instead of the drawer eating the primary chat. */
+    grid-template-columns:
+      minmax(
+        0,
+        calc((100% - 1px - var(--split-primary-extra, 0px)) / 2 + var(--split-primary-extra, 0px))
+      )
+      1px minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
   }
 

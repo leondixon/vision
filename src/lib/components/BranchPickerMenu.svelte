@@ -56,7 +56,7 @@
     // Anchor by `bottom` when above the trigger so filtering doesn't detach the popover from it.
     const vertical =
       pos.placement === 'top' ? `bottom: ${Math.round(vh - rect.top + OFFSET)}px` : `top: ${pos.top}px`;
-    popoverStyle = `left: ${pos.left}px; width: ${Math.round(width)}px; ${vertical}; max-height: ${Math.max(160, pos.maxHeight)}px`;
+    popoverStyle = `left: ${pos.left}px; width: ${Math.round(width)}px; ${vertical}; max-height: ${pos.maxHeight}px`;
   }
 
   const activeChat = $derived(store.activeChat);
@@ -577,7 +577,18 @@
     cursor: pointer;
     max-width: 260px;
     min-width: 0;
+    overflow: hidden;
     transition: background 0.12s ease;
+  }
+
+  @container composer (max-width: 520px) {
+    .bpm-trigger {
+      max-width: 140px;
+    }
+
+    .bpm-wt-tag {
+      display: none;
+    }
   }
 
   .bpm-trigger:hover,

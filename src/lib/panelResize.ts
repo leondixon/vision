@@ -10,6 +10,9 @@ export const DRAWER_STORAGE_KEY = 'clankers.contextDrawerWidth';
 
 export const MIN_MAIN_WIDTH = 320;
 
+/** Below this chat width (excluding a docked drawer) the split view stacks its panes vertically. */
+export const SPLIT_STACK_BELOW = 720;
+
 export type PanelSide = 'left' | 'right';
 
 export function clampPanelWidth(value: number, min: number, max: number): number {
@@ -60,6 +63,20 @@ export function computeKeyResizeWidth(
   }
 
   return null;
+}
+
+export interface SplitLayout {
+  stacked: boolean;
+  /** Extra width the primary pane takes so its docked drawer doesn't squeeze its chat column. */
+  primaryExtra: number;
+}
+
+/** `dockedDrawerWidth` is 0 when the drawer is closed or floating over the chat. */
+export function computeSplitLayout(mainWidth: number, dockedDrawerWidth: number): SplitLayout {
+  const reserve =
+    dockedDrawerWidth > 0 ? clampPanelWidth(dockedDrawerWidth, DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH) : 0;
+  const stacked = mainWidth - reserve < SPLIT_STACK_BELOW;
+  return { stacked, primaryExtra: stacked ? 0 : reserve };
 }
 
 export function loadPanelWidth(

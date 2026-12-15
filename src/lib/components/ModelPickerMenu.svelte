@@ -70,7 +70,7 @@
     // Anchor by `bottom` when above the trigger so filtering doesn't detach the popover from it.
     const vertical =
       pos.placement === 'top' ? `bottom: ${Math.round(vh - rect.top + offset)}px` : `top: ${pos.top}px`;
-    popoverStyle = `left: ${pos.left}px; width: ${Math.round(width)}px; ${vertical}; max-height: ${Math.max(180, pos.maxHeight)}px`;
+    popoverStyle = `left: ${pos.left}px; width: ${Math.round(width)}px; ${vertical}; max-height: ${pos.maxHeight}px`;
   }
 
   const instanceUid = Math.random().toString(36).slice(2, 8);
@@ -645,6 +645,7 @@
     position: relative;
     display: inline-flex;
     align-items: center;
+    min-width: 0;
   }
 
   .mpm-trigger {
@@ -664,7 +665,9 @@
     transition:
       background var(--dur-fast, 100ms) var(--ease-out, ease),
       color var(--dur-fast, 100ms) var(--ease-out, ease);
+    min-width: 0;
     max-width: 380px;
+    overflow: hidden;
     white-space: nowrap;
   }
 
@@ -686,10 +689,22 @@
   }
 
   .mpm-name {
+    min-width: 0;
     color: inherit;
     font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* Effort stays in the trigger's aria-label/title; drop the visible text when the composer is tight. */
+  @container composer (max-width: 520px) {
+    .mpm-trigger {
+      max-width: 200px;
+    }
+
+    .mpm-effort {
+      display: none;
+    }
   }
 
   .mpm-effort {

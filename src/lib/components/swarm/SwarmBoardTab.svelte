@@ -1399,8 +1399,10 @@
   }
 
   /* ---- Filter bar (channels + post filters + search on one row) ---- */
+  /* Search wraps onto its own row rather than clipping the filter pills it would sit beside. */
   .filter-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
     padding: 6px 12px;
@@ -1413,7 +1415,7 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    flex: 1;
+    flex: 1 1 auto;
     min-width: 0;
     overflow-x: auto;
     scrollbar-width: none;
@@ -1560,6 +1562,7 @@
     align-items: center;
     flex: 0 1 120px;
     min-width: 84px;
+    margin-left: auto;
     transition: flex-basis 150ms ease;
   }
 

@@ -3,6 +3,7 @@ import {
   clampPanelWidth,
   computeDragWidth,
   computeKeyResizeWidth,
+  computeSplitLayout,
   loadPanelWidth,
   savePanelWidth
 } from '../src/lib/panelResize';
@@ -90,5 +91,16 @@ describe('panelResize utilities', () => {
         value: prevStorage
       });
     }
+  });
+
+  test('computeSplitLayout stacks on the chat width left after a docked drawer', () => {
+    expect(computeSplitLayout(1032, 0)).toEqual({ stacked: false, primaryExtra: 0 });
+    expect(computeSplitLayout(700, 0)).toEqual({ stacked: true, primaryExtra: 0 });
+    // 1032 - 360 = 672 < 720: stack so the drawer's pane keeps a full-width chat column.
+    expect(computeSplitLayout(1032, 360)).toEqual({ stacked: true, primaryExtra: 0 });
+    expect(computeSplitLayout(1200, 360)).toEqual({ stacked: false, primaryExtra: 360 });
+    // Stored widths outside the drawer bounds reserve what the drawer actually renders at.
+    expect(computeSplitLayout(1200, 100)).toEqual({ stacked: false, primaryExtra: 280 });
+    expect(computeSplitLayout(2400, 1400)).toEqual({ stacked: false, primaryExtra: 960 });
   });
 });

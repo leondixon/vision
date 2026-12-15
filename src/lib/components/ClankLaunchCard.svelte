@@ -78,8 +78,9 @@
     --clank-ease: var(--ease-out, cubic-bezier(0.2, 0.8, 0.2, 1));
     width: 100%;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 11px;
+    gap: 8px 11px;
     padding: 10px 12px;
     border-radius: 12px;
     border: 1px solid var(--border-subtle);
@@ -137,8 +138,9 @@
     color: var(--success);
   }
 
+  /* The 160px basis makes the CTA wrap below the title before the two can collide. */
   .clank-body {
-    flex: 1;
+    flex: 1 1 160px;
     min-width: 0;
     display: flex;
     flex-direction: column;
@@ -147,8 +149,9 @@
 
   .clank-title-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 2px 8px;
     min-width: 0;
   }
 
@@ -233,6 +236,8 @@
 
   .clank-cta {
     flex-shrink: 0;
+    margin-left: auto;
+    white-space: nowrap;
     display: inline-flex;
     align-items: center;
     gap: 4px;

@@ -3401,13 +3401,16 @@
       overflow: visible;
     }
 
+    /* Wrap rather than scroll: a hidden-overflow strip silently cut off the last sections. */
     .nav-list {
       flex-direction: row;
-      overflow-x: auto;
+      flex-wrap: wrap;
+      gap: 4px;
     }
 
     .nav-item {
       flex: none;
+      white-space: nowrap;
     }
 
     .setting-row {

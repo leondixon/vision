@@ -81,13 +81,15 @@
     { id: 'swarm', label: 'Clank' }
   ];
 
-  // Below this drawer width the labelled tab strip (~450px) overflows, so tabs go icon-only.
-  const COMPACT_TABS_WIDTH = 420;
+  // Six labelled tabs (~490px) plus the back/expand/close chrome (~117px) need ~606px of drawer.
+  const COMPACT_TABS_WIDTH = 610;
+  // Measured, not the stored width: CSS clamps the drawer below its persisted width in narrow or overlay layouts.
+  let renderedWidth = $state(store.contextDrawerWidth);
 
   let tablistEl = $state<HTMLDivElement | null>(null);
   let tabsOverflowStart = $state(false);
   let tabsOverflowEnd = $state(false);
-  const compactTabs = $derived(store.contextDrawerWidth < COMPACT_TABS_WIDTH);
+  const compactTabs = $derived(renderedWidth < COMPACT_TABS_WIDTH);
 
   // Linear state
   let linearQuery = $state('');
@@ -635,6 +637,7 @@
 
 <aside
   bind:this={drawerEl}
+  bind:clientWidth={renderedWidth}
   class="context-drawer"
   style:width={`${store.contextDrawerWidth}px`}
   aria-label="Workspace panel"

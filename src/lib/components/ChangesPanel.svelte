@@ -557,12 +557,19 @@
     gap: 8px;
   }
 
+  /* Wraps the actions under the view switcher in a narrow drawer instead of overlapping it. */
   .cp-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px 8px;
     min-width: 0;
+  }
+
+  .cp-row > .cp-segment,
+  .cp-row > .cp-scope {
+    flex-shrink: 0;
   }
 
   .cp-segment,
@@ -617,6 +624,7 @@
     align-items: center;
     gap: 4px;
     flex-shrink: 0;
+    margin-left: auto;
   }
 
   .cp-icon-btn {
