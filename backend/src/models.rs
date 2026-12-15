@@ -910,6 +910,27 @@ pub struct MarkdownFileContent {
     pub outside_workspace: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileViewerContent {
+    pub path: String,
+    pub resolved_path: String,
+    pub display_path: String,
+    pub name: String,
+    pub extension: Option<String>,
+    pub mime: String,
+    pub viewer_kind: String, // "markdown" | "code" | "text" | "json" | "csv" | "image" | "svg" | "html" | "pdf" | "video" | "audio" | "font" | "binary"
+    pub content: Option<String>,
+    pub raw_url: String,
+    pub modified_at: Option<String>,
+    pub byte_size: u64,
+    pub line_count: usize,
+    pub content_hash: Option<String>,
+    pub is_markdown: bool,
+    pub supports_comments: bool,
+    pub truncated: bool,
+    pub outside_workspace: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DocComment {
     pub id: String,

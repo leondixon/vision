@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld('clankers', {
   },
   saveAttachment: (opts) => ipcRenderer.invoke('save-attachment', opts),
   showItemInFolder: (filePath) => ipcRenderer.invoke('show-item-in-folder', filePath),
+  openPath: (filePath) => ipcRenderer.invoke('open-path', filePath),
   copyImageFromUrl: (url) => ipcRenderer.invoke('copy-image-from-url', url),
   platform: process.platform
 });

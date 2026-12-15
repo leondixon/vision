@@ -5,20 +5,35 @@
     Check,
     CircleAlert,
     Code,
+    Copy,
+    Download,
+    ExternalLink,
     Eye,
+    File,
+    FileCode,
+    FileImage,
+    FileJson,
+    FileSpreadsheet,
     FileText,
+    Film,
+    FolderOpen,
     ListTree,
     LoaderCircle,
     MessageSquarePlus,
     MessageSquareText,
+    Music,
     Pencil,
     RefreshCw,
     RotateCcw,
     Send,
     Trash2,
+    Type,
+    WrapText,
     X
   } from 'lucide-svelte';
+  import { resolveAttachmentUrl } from '../api';
   import { store } from '../stores/app.svelte';
+  import FileContentView from './FileContentView.svelte';
   import {
     groupCommentsByBlock,
     matchCommentToBlock,
@@ -26,13 +41,20 @@
     type MarkdownDocBlock
   } from '../docComments';
   import {
+    formatFileSize,
+    hasRichPreviewMode,
+    richPreviewTabLabel,
+    viewerKindLabel
+  } from '../fileViewer';
+  import { detectLanguageFromPath, highlightDiffLine } from '../highlight';
+  import {
     extractMarkdownHeadings,
     handleMarkdownClickEvent,
     stripMarkdownForPlainText
   } from '../markdown';
   import { listenOutsideClick } from '../outsideClick';
   import { computeSelectionPopoverPosition } from '../sideChat';
-  import type { DocComment, DocCommentStatus, MarkdownFileSource } from '../types';
+  import type { DocComment, DocCommentStatus, FileViewerKind, MarkdownFileSource } from '../types';
 
   type ViewMode = 'rendered' | 'source';
   type CommentFilter = 'all' | DocCommentStatus;
@@ -82,6 +104,8 @@
   const uid = Math.random().toString(36).slice(2, 9);
   const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
   const modKey = isMac ? '⌘' : 'Ctrl+';
+  const canShowInFolder = typeof window !== 'undefined' && Boolean(window.clankers?.showItemInFolder);
+  const canOpenInApp = typeof window !== 'undefined' && Boolean(window.clankers?.openPath);
 
   let rootEl = $state<HTMLDivElement | null>(null);
   let stageEl = $state<HTMLDivElement | null>(null);
@@ -90,6 +114,7 @@
   let outlinePanelEl = $state<HTMLElement | null>(null);
 
   let view = $state<ViewMode>('rendered');
+  let wrapLines = $state(false);
   let filter = $state<CommentFilter>('all');
   let outlineOpen = $state(false);
   let composer = $state<ComposerState | null>(null);
@@ -126,10 +151,35 @@
   let updatedVisible = $state(false);
 
   const file = $derived(store.activeDocFile);
+  const viewerKind = $derived<FileViewerKind>(file?.viewer_kind ?? 'text');
   const isMarkdown = $derived(file?.is_markdown ?? false);
-  const blocks = $derived(file && file.is_markdown ? splitMarkdownIntoBlocks(file.content) : []);
-  const headings = $derived(file && file.is_markdown ? extractMarkdownHeadings(file.content) : []);
-  const sourceLines = $derived(file ? file.content.replace(/\r\n/g, '\n').split('\n') : []);
+  const hasPreviewToggle = $derived(file ? hasRichPreviewMode(file.viewer_kind) : false);
+  const isTextBacked = $derived(file !== null && file.content !== null);
+  const isDirectMediaOrBinary = $derived(
+    file !== null &&
+      (file.viewer_kind === 'image' ||
+        file.viewer_kind === 'pdf' ||
+        file.viewer_kind === 'video' ||
+        file.viewer_kind === 'audio' ||
+        file.viewer_kind === 'font' ||
+        file.viewer_kind === 'binary')
+  );
+  const showRichNonMarkdown = $derived(
+    file !== null &&
+      (isDirectMediaOrBinary || (hasPreviewToggle && !isMarkdown && view === 'rendered'))
+  );
+  const codeLang = $derived(file ? detectLanguageFromPath(file.name) : null);
+  const kindBadge = $derived(file ? viewerKindLabel(file.viewer_kind, codeLang, file.extension) : '');
+  const textContent = $derived(file?.content ?? '');
+  const blocks = $derived(file && file.is_markdown ? splitMarkdownIntoBlocks(textContent) : []);
+  const headings = $derived(file && file.is_markdown ? extractMarkdownHeadings(textContent) : []);
+  const sourceLines = $derived(isTextBacked ? textContent.replace(/\r\n/g, '\n').split('\n') : []);
+  const highlightedSourceLines = $derived.by(() => {
+    if (!isTextBacked) return [];
+    // Highlight lines cleanly; for huge files (> 4000 lines), fall back to plain escaped text for snappy rendering.
+    const lang = sourceLines.length <= 4000 ? codeLang : null;
+    return sourceLines.map((line) => highlightDiffLine(line, lang));
+  });
   // A reload can shrink the file; keep exactly one line button in the tab order.
   const tabbableLine = $derived(Math.min(Math.max(1, focusedLine), Math.max(1, sourceLines.length)));
   const comments = $derived(store.activeDocComments);
@@ -145,11 +195,21 @@
   const grouped = $derived(groupCommentsByBlock(filteredComments, blocks));
   const openCount = $derived(store.activeDocOpenCommentCount);
   const fileOptions = $derived.by(() => {
-    const options = store.chatMarkdownFiles.map((f) => ({ path: f.path, label: f.display_path || f.name }));
-    if (file && !options.some((o) => o.path === file.path)) {
-      options.unshift({ path: file.path, label: file.display_path || file.name });
-    }
+    const seen = new Set<string>();
+    const options: Array<{ path: string; label: string }> = [];
+    const push = (path: string, label: string) => {
+      if (seen.has(path)) return;
+      seen.add(path);
+      options.push({ path, label });
+    };
+    if (file) push(file.path, file.display_path || file.name);
+    for (const r of store.recentViewerFiles) push(r.path, r.display_path || r.name);
+    for (const f of store.chatMarkdownFiles) push(f.path, f.display_path || f.name);
     return options;
+  });
+  const recentNonMarkdownFiles = $derived.by(() => {
+    const mdPaths = new Set(store.chatMarkdownFiles.map((f) => f.path));
+    return store.recentViewerFiles.filter((f) => !mdPaths.has(f.path));
   });
 
   /** Source view: comments sit under the line they anchor to (line_end, else line_start). */
@@ -190,7 +250,8 @@
   let lastDocPath: string | null = null;
   $effect(() => {
     const path = file?.path ?? null;
-    const markdown = file?.is_markdown ?? false;
+    const kind = file?.viewer_kind ?? null;
+    const hasHighlight = store.activeDocHighlightRange !== null;
     if (path === lastDocPath) return;
     lastDocPath = path;
     untrack(() => {
@@ -198,7 +259,9 @@
       flashSeq++;
       for (const id of timers) clearTimeout(id);
       timers.clear();
-      view = markdown ? 'rendered' : 'source';
+      const canPreview = kind !== null && hasRichPreviewMode(kind);
+      // If a `#L10` line link was clicked on a JSON/CSV/HTML/SVG file, open directly in Source view so the line flashes.
+      view = canPreview && !(hasHighlight && kind !== 'markdown') ? 'rendered' : 'source';
       composer = null;
       composerBusy = false;
       composerReturnFocus = null;
@@ -252,6 +315,11 @@
   });
 
   async function flashRange(start: number, end: number) {
+    if (!file || !isTextBacked || sourceLines.length === 0) return;
+    // Non-markdown rich previews (JSON/CSV/HTML/SVG) don't have source line gutters; switch to source so the target line is visible.
+    if (!isMarkdown && view !== 'source') {
+      view = 'source';
+    }
     await tick();
     if (view === 'rendered' && isMarkdown) {
       let targets = blocks.filter((b) => b.lineStart <= end && b.lineEnd >= start);
@@ -638,16 +706,75 @@
     return isAbsolute ? `/${joined}` : joined;
   }
 
-  async function copyCode(code: string): Promise<boolean> {
+  async function copyCode(code: string, label = 'Code copied'): Promise<boolean> {
     try {
       if (window.clankers?.copyText) await window.clankers.copyText(code);
       else await navigator.clipboard.writeText(code);
-      store.showToast('Code copied', { variant: 'success' });
+      store.showToast(label, { variant: 'success' });
       return true;
     } catch (err) {
       const reason = err instanceof Error && err.message ? `: ${err.message}` : '';
-      store.showToast(`Couldn't copy code${reason}`, { variant: 'error' });
+      store.showToast(`Couldn't copy${reason}`, { variant: 'error' });
       return false;
+    }
+  }
+
+  let savingFile = $state(false);
+  async function downloadCurrentFile() {
+    if (!file || savingFile) return;
+    const rawDownloadUrl = resolveAttachmentUrl(`${file.raw_url}&download=1`);
+    const electronApi = window.clankers;
+    if (!electronApi?.saveAttachment) {
+      const a = document.createElement('a');
+      a.href = rawDownloadUrl;
+      a.download = file.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      return;
+    }
+    savingFile = true;
+    try {
+      const res = await electronApi.saveAttachment({
+        url: resolveAttachmentUrl(file.raw_url),
+        filename: file.name
+      });
+      if (res.saved && res.path) {
+        const savedPath = res.path;
+        const showItem = electronApi.showItemInFolder;
+        store.showToast(`Saved ${file.name}`, {
+          variant: 'success',
+          ...(showItem
+            ? {
+                actionLabel: isMac ? 'Show in Finder' : 'Show in folder',
+                onAction: () => void showItem(savedPath)
+              }
+            : {})
+        });
+      } else if (res.error) {
+        store.showToast(`Couldn't save file: ${res.error}`, { variant: 'error' });
+      }
+    } catch (e: any) {
+      store.showToast(`Couldn't save file: ${e?.message || 'unknown error'}`, { variant: 'error' });
+    } finally {
+      savingFile = false;
+    }
+  }
+
+  function showCurrentFileInFolder() {
+    if (!file || !window.clankers?.showItemInFolder) return;
+    void window.clankers.showItemInFolder(file.resolved_path);
+  }
+
+  async function openCurrentFileInApp() {
+    if (!file || !window.clankers?.openPath) return;
+    try {
+      const res = await window.clankers.openPath(file.resolved_path);
+      if (!res.opened && res.error) {
+        store.showToast(`Couldn't open file: ${res.error}`, { variant: 'error' });
+      }
+    } catch (e: any) {
+      store.showToast(`Couldn't open file: ${e?.message || 'unknown error'}`, { variant: 'error' });
     }
   }
 
@@ -815,9 +942,7 @@
   }
 
   function formatBytes(bytes: number | null): string {
-    if (bytes === null) return '';
-    if (bytes < 1024) return `${bytes} B`;
-    return `${(bytes / 1024).toFixed(bytes < 10240 ? 1 : 0)} KB`;
+    return formatFileSize(bytes);
   }
 
   function relativeTime(iso: string | null): string {
@@ -983,18 +1108,40 @@
   </article>
 {/snippet}
 
+{#snippet fileKindIcon(kind: FileViewerKind, size = 13)}
+  {#if kind === 'code' || kind === 'html'}
+    <FileCode {size} aria-hidden="true" />
+  {:else if kind === 'image' || kind === 'svg'}
+    <FileImage {size} aria-hidden="true" />
+  {:else if kind === 'json'}
+    <FileJson {size} aria-hidden="true" />
+  {:else if kind === 'csv'}
+    <FileSpreadsheet {size} aria-hidden="true" />
+  {:else if kind === 'video'}
+    <Film {size} aria-hidden="true" />
+  {:else if kind === 'audio'}
+    <Music {size} aria-hidden="true" />
+  {:else if kind === 'font'}
+    <Type {size} aria-hidden="true" />
+  {:else if kind === 'binary'}
+    <File {size} aria-hidden="true" />
+  {:else}
+    <FileText {size} aria-hidden="true" />
+  {/if}
+{/snippet}
+
 <div class="doc-viewer" bind:this={rootEl}>
   {#if store.activeDocError && !file}
     <div class="doc-state" role="alert">
       <CircleAlert size={20} aria-hidden="true" />
-      <p class="state-title">Couldn't open document</p>
+      <p class="state-title">Couldn't open file</p>
       <p class="state-desc selectable">{store.activeDocError}</p>
       {#if store.activeDocPath}
         <code class="state-path selectable">{store.activeDocPath}</code>
       {/if}
       <div class="state-actions">
         <button type="button" class="btn btn-secondary" onclick={() => store.closeActiveDoc()}>
-          <ArrowLeft size={13} aria-hidden="true" /> All documents
+          <ArrowLeft size={13} aria-hidden="true" /> All files
         </button>
         <button type="button" class="btn btn-primary" onclick={() => void reload()} disabled={reloading}>
           <RefreshCw size={13} aria-hidden="true" /> Retry
@@ -1003,7 +1150,7 @@
     </div>
   {:else if store.activeDocLoading && !file}
     <div class="doc-loading" role="status" aria-live="polite">
-      <span class="sr-only">Loading document…</span>
+      <span class="sr-only">Loading file…</span>
       <div class="skeleton bar w40" aria-hidden="true"></div>
       <div class="skeleton bar w90" aria-hidden="true"></div>
       <div class="skeleton bar w75" aria-hidden="true"></div>
@@ -1017,13 +1164,13 @@
           type="button"
           class="icon-btn"
           onclick={() => store.closeActiveDoc()}
-          aria-label="Back to all documents"
-          title="All documents"
+          aria-label="Back to file list"
+          title="All files"
         >
           <ArrowLeft size={14} />
         </button>
         {#if fileOptions.length > 1}
-          <label for={`doc-switch-${uid}`} class="sr-only">Switch document</label>
+          <label for={`doc-switch-${uid}`} class="sr-only">Switch file</label>
           <select
             id={`doc-switch-${uid}`}
             class="file-switch"
@@ -1037,7 +1184,7 @@
           </select>
         {:else}
           <span class="file-title" title={file.display_path}>
-            <FileText size={13} aria-hidden="true" />
+            {@render fileKindIcon(viewerKind, 13)}
             <span class="file-name">{file.name}</span>
           </span>
         {/if}
@@ -1055,224 +1202,328 @@
           </span>
         {/if}
         <span class="topbar-spacer"></span>
+        {#if isTextBacked && textContent.length > 0}
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={() => void copyCode(textContent, 'File contents copied')}
+            aria-label="Copy file contents"
+            title="Copy contents"
+          >
+            <Copy size={13} />
+          </button>
+        {/if}
+        {#if canShowInFolder}
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={showCurrentFileInFolder}
+            aria-label={isMac ? 'Show in Finder' : 'Show in folder'}
+            title={isMac ? 'Show in Finder' : 'Show in folder'}
+          >
+            <FolderOpen size={13} />
+          </button>
+        {/if}
+        {#if canOpenInApp}
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={() => void openCurrentFileInApp()}
+            aria-label="Open in default app"
+            title="Open in default app"
+          >
+            <ExternalLink size={13} />
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={() => void downloadCurrentFile()}
+          disabled={savingFile}
+          aria-label="Download file"
+          title="Download"
+        >
+          <Download size={13} />
+        </button>
         <button
           type="button"
           class="icon-btn"
           onclick={() => void reload()}
           disabled={reloading || store.activeDocLoading}
-          aria-label="Reload document"
+          aria-label="Reload file"
           title="Reload"
         >
           <RefreshCw size={13} class={reloading || store.activeDocLoading ? 'spin' : ''} />
         </button>
       </div>
 
-      <div class="topbar-row tools">
-        <div class="segmented" role="group" aria-label="Document view">
-          <button
-            type="button"
-            class="seg"
-            class:active={view === 'rendered'}
-            aria-pressed={view === 'rendered'}
-            disabled={!isMarkdown}
-            title={isMarkdown ? 'Rendered markdown' : 'Only markdown files can be rendered'}
-            onclick={() => {
-              view = 'rendered';
-              closeComposer(false);
-            }}
-          >
-            <Eye size={12} aria-hidden="true" /> Rendered
-          </button>
-          <button
-            type="button"
-            class="seg"
-            class:active={view === 'source'}
-            aria-pressed={view === 'source'}
-            onclick={() => {
-              view = 'source';
-              selectionPopover = null;
-              closeComposer(false);
-            }}
-          >
-            <Code size={12} aria-hidden="true" /> Source
-          </button>
-        </div>
+      {#if hasPreviewToggle || file.supports_comments || kindBadge}
+        <div class="topbar-row tools">
+          {#if hasPreviewToggle}
+            <div class="segmented" role="group" aria-label="File view mode">
+              <button
+                type="button"
+                class="seg"
+                class:active={view === 'rendered'}
+                aria-pressed={view === 'rendered'}
+                onclick={() => {
+                  view = 'rendered';
+                  closeComposer(false);
+                }}
+              >
+                <Eye size={12} aria-hidden="true" /> {richPreviewTabLabel(viewerKind)}
+              </button>
+              <button
+                type="button"
+                class="seg"
+                class:active={view === 'source'}
+                aria-pressed={view === 'source'}
+                onclick={() => {
+                  view = 'source';
+                  selectionPopover = null;
+                  closeComposer(false);
+                }}
+              >
+                <Code size={12} aria-hidden="true" /> Source
+              </button>
+            </div>
+          {:else if kindBadge}
+            <span class="kind-pill">{kindBadge}</span>
+          {/if}
 
-        {#if headings.length > 0}
-          <div class="outline-wrap">
+          {#if isTextBacked && (!hasPreviewToggle || view === 'source')}
             <button
-              bind:this={outlineBtnEl}
               type="button"
               class="tool-btn"
-              class:active={outlineOpen}
-              aria-expanded={outlineOpen}
-              aria-controls={`doc-outline-${uid}`}
-              onclick={() => (outlineOpen = !outlineOpen)}
+              class:active={wrapLines}
+              aria-pressed={wrapLines}
+              onclick={() => (wrapLines = !wrapLines)}
+              title={wrapLines ? 'Disable line wrapping' : 'Wrap long lines'}
             >
-              <ListTree size={12} aria-hidden="true" /> Outline
+              <WrapText size={12} aria-hidden="true" /> Wrap
             </button>
-            {#if outlineOpen}
-              <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-              <nav
-                bind:this={outlinePanelEl}
-                id={`doc-outline-${uid}`}
-                class="outline-pop"
-                aria-label="Document outline"
-                onkeydown={handleOutlineKeydown}
-              >
-                <ul>
-                  {#each headings as h (h.id)}
-                    <li>
-                      <button
-                        type="button"
-                        class="outline-item lvl-{Math.min(h.level, 4)}"
-                        onclick={() => jumpToHeading(h.id)}
-                      >
-                        {h.text}
-                      </button>
-                    </li>
-                  {/each}
-                </ul>
-              </nav>
-            {/if}
-          </div>
-        {/if}
+          {/if}
 
-        <div class="segmented filters" role="group" aria-label="Filter comments">
-          {#each FILTERS as f (f.id)}
-            <button
-              type="button"
-              class="seg"
-              class:active={filter === f.id}
-              aria-pressed={filter === f.id}
-              aria-label={`${f.label} comments (${filterCounts[f.id]})`}
-              onclick={() => (filter = f.id)}
-            >
-              {f.label}
-              {#if filterCounts[f.id] > 0}
-                <span class="seg-count" aria-hidden="true">{filterCounts[f.id]}</span>
+          {#if headings.length > 0 && isMarkdown}
+            <div class="outline-wrap">
+              <button
+                bind:this={outlineBtnEl}
+                type="button"
+                class="tool-btn"
+                class:active={outlineOpen}
+                aria-expanded={outlineOpen}
+                aria-controls={`doc-outline-${uid}`}
+                onclick={() => (outlineOpen = !outlineOpen)}
+              >
+                <ListTree size={12} aria-hidden="true" /> Outline
+              </button>
+              {#if outlineOpen}
+                <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+                <nav
+                  bind:this={outlinePanelEl}
+                  id={`doc-outline-${uid}`}
+                  class="outline-pop"
+                  aria-label="Document outline"
+                  onkeydown={handleOutlineKeydown}
+                >
+                  <ul>
+                    {#each headings as h (h.id)}
+                      <li>
+                        <button
+                          type="button"
+                          class="outline-item lvl-{Math.min(h.level, 4)}"
+                          onclick={() => jumpToHeading(h.id)}
+                        >
+                          {h.text}
+                        </button>
+                      </li>
+                    {/each}
+                  </ul>
+                </nav>
               {/if}
-            </button>
-          {/each}
+            </div>
+          {/if}
+
+          {#if file.supports_comments && (isMarkdown || view === 'source' || comments.length > 0)}
+            <div class="segmented filters" role="group" aria-label="Filter comments">
+              {#each FILTERS as f (f.id)}
+                <button
+                  type="button"
+                  class="seg"
+                  class:active={filter === f.id}
+                  aria-pressed={filter === f.id}
+                  aria-label={`${f.label} comments (${filterCounts[f.id]})`}
+                  onclick={() => (filter = f.id)}
+                >
+                  {f.label}
+                  {#if filterCounts[f.id] > 0}
+                    <span class="seg-count" aria-hidden="true">{filterCounts[f.id]}</span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
         </div>
-      </div>
+      {/if}
     </div>
 
     <div class="doc-stage" bind:this={stageEl}>
-      <div
-        class="doc-scroll"
-        bind:this={scrollEl}
-        onscroll={() => {
-          if (selectionPopover) updateSelectionPopover();
-        }}
-      >
-        <p class="doc-path selectable" title={file.resolved_path}>
-          {file.display_path}
-          {#if file.outside_workspace}<span class="meta-tag">outside workspace</span>{/if}
-          <span class="meta-dim">· {file.line_count} lines · {formatBytes(file.byte_size)}</span>
-        </p>
+      {#if showRichNonMarkdown}
+        <div class="rich-file-pane">
+          <p class="doc-path rich-path selectable" title={file.resolved_path}>
+            {file.display_path}
+            {#if file.outside_workspace}<span class="meta-tag">outside workspace</span>{/if}
+            {#if kindBadge}<span class="meta-dim">· {kindBadge}</span>{/if}
+            <span class="meta-dim">· {formatBytes(file.byte_size)}</span>
+          </p>
+          {#if file.truncated}
+            <div class="truncated-banner" role="status">
+              <span>Showing preview of a large file ({formatBytes(file.byte_size)}).</span>
+              <button type="button" class="link-btn" onclick={() => void downloadCurrentFile()}>
+                Download full file
+              </button>
+            </div>
+          {/if}
+          <FileContentView
+            {file}
+            onDownload={() => void downloadCurrentFile()}
+            onShowInFolder={showCurrentFileInFolder}
+            onOpenInApp={() => void openCurrentFileInApp()}
+            onCopyText={(text, label) => void copyCode(text, label)}
+          />
+        </div>
+      {:else}
+        <div
+          class="doc-scroll"
+          bind:this={scrollEl}
+          onscroll={() => {
+            if (selectionPopover) updateSelectionPopover();
+          }}
+        >
+          <p class="doc-path selectable" title={file.resolved_path}>
+            {file.display_path}
+            {#if file.outside_workspace}<span class="meta-tag">outside workspace</span>{/if}
+            {#if kindBadge && hasPreviewToggle}<span class="meta-dim">· {kindBadge}</span>{/if}
+            <span class="meta-dim">· {file.line_count} lines · {formatBytes(file.byte_size)}</span>
+          </p>
 
-        {#if view === 'rendered' && isMarkdown}
-          <!-- svelte-ignore a11y_click_events_have_key_events -->
-          <!-- svelte-ignore a11y_no_static_element_interactions -->
-          <div class="doc-rendered" onclick={handleRenderedClick}>
-            {#each blocks as block (block.blockIndex)}
-              {@const blockComments = grouped.byBlock.get(block.blockIndex) ?? []}
-              {@const slot = `block:${block.blockIndex}`}
-              <div
-                class="doc-block kind-{block.kind}"
-                class:flash={flashBlocks.includes(block.blockIndex)}
-                class:targeted={composer?.slot === slot}
-                data-block-index={block.blockIndex}
-              >
-                <div class="md-content block-body selectable">{@html block.html}</div>
-                <button
-                  type="button"
-                  class="block-comment-btn"
-                  aria-label={blockAriaLabel(block)}
-                  title="Comment on this block"
-                  onclick={() => void openComposer(slot, blockAnchor(block))}
-                >
-                  <MessageSquarePlus size={12} aria-hidden="true" />
-                  <span>Comment</span>
-                </button>
-              </div>
-              {#if blockComments.length > 0 || composer?.slot === slot}
-                <div class="inline-thread">
-                  {#each blockComments as comment (comment.id)}
-                    {@render commentCard(comment)}
-                  {/each}
-                  {#if composer && composer.slot === slot}
-                    {@render commentComposer(composer)}
-                  {/if}
-                </div>
-              {/if}
-            {:else}
-              <p class="empty-doc">This document is empty.</p>
-            {/each}
-          </div>
-        {:else}
-          <div class="doc-source" role="group" aria-label={`Source of ${file.name}`}>
-            <p class="src-hint">Click a line number to comment · Shift+click to select a range</p>
-            {#each sourceLines as text, i (i)}
-              {@const line = i + 1}
-              {@const lineComments = sourceGrouping.byLine.get(line) ?? []}
-              <div
-                class="src-row"
-                class:selected={lineInRange(line, sourceSelection)}
-                class:flash={lineInRange(line, flashLines)}
-                data-line={line}
-              >
-                <button
-                  type="button"
-                  class="ln"
-                  tabindex={line === tabbableLine ? 0 : -1}
-                  aria-label={`Comment on line ${line}`}
-                  onclick={(e) => handleLineClick(e, line)}
-                  onkeydown={(e) => handleLineKeydown(e, line)}
-                >
-                  {line}
-                </button>
-                <code class="src-text selectable">{text || ' '}</code>
-              </div>
-              {#if lineComments.length > 0 || composer?.slot === `line:${line}`}
-                <div class="inline-thread source-thread">
-                  {#each lineComments as comment (comment.id)}
-                    {@render commentCard(comment)}
-                  {/each}
-                  {#if composer && composer.slot === `line:${line}`}
-                    {@render commentComposer(composer)}
-                  {/if}
-                </div>
-              {/if}
-            {/each}
-          </div>
-        {/if}
+          {#if file.truncated}
+            <div class="truncated-banner rounded" role="status">
+              <span>Showing first {formatBytes(textContent.length)} of {formatBytes(file.byte_size)}.</span>
+              <button type="button" class="link-btn" onclick={() => void downloadCurrentFile()}>
+                Download full file
+              </button>
+            </div>
+          {/if}
 
-        {#if unanchoredComments.length > 0}
-          <section class="unanchored" aria-labelledby={`unanchored-${uid}`}>
-            <h3 id={`unanchored-${uid}`} class="section-title">
-              General & unanchored comments
-              <span class="section-count">{unanchoredComments.length}</span>
-            </h3>
-            <p class="section-desc">
-              These comments no longer match a spot in the current version of the document.
-            </p>
-            <div class="inline-thread">
-              {#each unanchoredComments as comment (comment.id)}
-                {@render commentCard(comment)}
+          {#if view === 'rendered' && isMarkdown}
+            <!-- svelte-ignore a11y_click_events_have_key_events -->
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <div class="doc-rendered" onclick={handleRenderedClick}>
+              {#each blocks as block (block.blockIndex)}
+                {@const blockComments = grouped.byBlock.get(block.blockIndex) ?? []}
+                {@const slot = `block:${block.blockIndex}`}
+                <div
+                  class="doc-block kind-{block.kind}"
+                  class:flash={flashBlocks.includes(block.blockIndex)}
+                  class:targeted={composer?.slot === slot}
+                  data-block-index={block.blockIndex}
+                >
+                  <div class="md-content block-body selectable">{@html block.html}</div>
+                  <button
+                    type="button"
+                    class="block-comment-btn"
+                    aria-label={blockAriaLabel(block)}
+                    title="Comment on this block"
+                    onclick={() => void openComposer(slot, blockAnchor(block))}
+                  >
+                    <MessageSquarePlus size={12} aria-hidden="true" />
+                    <span>Comment</span>
+                  </button>
+                </div>
+                {#if blockComments.length > 0 || composer?.slot === slot}
+                  <div class="inline-thread">
+                    {#each blockComments as comment (comment.id)}
+                      {@render commentCard(comment)}
+                    {/each}
+                    {#if composer && composer.slot === slot}
+                      {@render commentComposer(composer)}
+                    {/if}
+                  </div>
+                {/if}
+              {:else}
+                <p class="empty-doc">This document is empty.</p>
               {/each}
             </div>
-          </section>
-        {/if}
+          {:else}
+            <div
+              class="doc-source"
+              class:wrap={wrapLines}
+              role="group"
+              aria-label={`Source of ${file.name}`}
+            >
+              <p class="src-hint">Click a line number to comment · Shift+click to select a range</p>
+              {#each sourceLines as _text, i (i)}
+                {@const line = i + 1}
+                {@const lineComments = sourceGrouping.byLine.get(line) ?? []}
+                {@const lineHtml = highlightedSourceLines[i] ?? ''}
+                <div
+                  class="src-row"
+                  class:selected={lineInRange(line, sourceSelection)}
+                  class:flash={lineInRange(line, flashLines)}
+                  data-line={line}
+                >
+                  <button
+                    type="button"
+                    class="ln"
+                    tabindex={line === tabbableLine ? 0 : -1}
+                    aria-label={`Comment on line ${line}`}
+                    onclick={(e) => handleLineClick(e, line)}
+                    onkeydown={(e) => handleLineKeydown(e, line)}
+                  >
+                    {line}
+                  </button>
+                  <code class="src-text selectable">{@html lineHtml || '&nbsp;'}</code>
+                </div>
+                {#if lineComments.length > 0 || composer?.slot === `line:${line}`}
+                  <div class="inline-thread source-thread">
+                    {#each lineComments as comment (comment.id)}
+                      {@render commentCard(comment)}
+                    {/each}
+                    {#if composer && composer.slot === `line:${line}`}
+                      {@render commentComposer(composer)}
+                    {/if}
+                  </div>
+                {/if}
+              {/each}
+            </div>
+          {/if}
 
-        {#if filter !== 'all' && filteredComments.length === 0 && comments.length > 0}
-          <p class="filter-empty" role="status">
-            No {filter === 'open' ? 'draft' : filter} comments.
-            <button type="button" class="link-btn" onclick={() => (filter = 'all')}>Show all</button>
-          </p>
-        {/if}
-      </div>
+          {#if unanchoredComments.length > 0}
+            <section class="unanchored" aria-labelledby={`unanchored-${uid}`}>
+              <h3 id={`unanchored-${uid}`} class="section-title">
+                General & unanchored comments
+                <span class="section-count">{unanchoredComments.length}</span>
+              </h3>
+              <p class="section-desc">
+                These comments no longer match a spot in the current version of the file.
+              </p>
+              <div class="inline-thread">
+                {#each unanchoredComments as comment (comment.id)}
+                  {@render commentCard(comment)}
+                {/each}
+              </div>
+            </section>
+          {/if}
+
+          {#if filter !== 'all' && filteredComments.length === 0 && comments.length > 0}
+            <p class="filter-empty" role="status">
+              No {filter === 'open' ? 'draft' : filter} comments.
+              <button type="button" class="link-btn" onclick={() => (filter = 'all')}>Show all</button>
+            </p>
+          {/if}
+        </div>
+      {/if}
 
       {#if selectionPopover}
         <button
@@ -1312,7 +1563,7 @@
           class="btn btn-primary btn-sm"
           disabled={footerBusy !== null || store.isActiveChatStreaming}
           onclick={() => void sendAll()}
-          title={store.isActiveChatStreaming ? 'Wait for the current reply to finish' : 'Ask the agent to refine this document'}
+          title={store.isActiveChatStreaming ? 'Wait for the current reply to finish' : 'Ask the agent to refine this file'}
         >
           {#if footerBusy === 'send'}
             <LoaderCircle size={12} class="spin" aria-hidden="true" />
@@ -1326,7 +1577,7 @@
   {:else}
     <div class="doc-list-wrap">
       <div class="list-head">
-        <h2 class="list-title">Documents</h2>
+        <h2 class="list-title">Documents & Files</h2>
         <button
           type="button"
           class="icon-btn"
@@ -1342,60 +1593,94 @@
         </button>
       </div>
 
-      {#if store.chatMarkdownFilesLoading && store.chatMarkdownFiles.length === 0}
+      {#if store.chatMarkdownFilesLoading && store.chatMarkdownFiles.length === 0 && recentNonMarkdownFiles.length === 0}
         <div class="doc-loading" role="status" aria-live="polite">
           <span class="sr-only">Loading documents…</span>
           <div class="skeleton card" aria-hidden="true"></div>
           <div class="skeleton card" aria-hidden="true"></div>
         </div>
-      {:else if store.chatMarkdownFiles.length === 0}
+      {:else if store.chatMarkdownFiles.length === 0 && recentNonMarkdownFiles.length === 0}
         <div class="doc-state">
           <span class="state-icon" aria-hidden="true"><FileText size={20} /></span>
-          <p class="state-title">No documents yet</p>
+          <p class="state-title">No files opened yet</p>
           <p class="state-desc">
-            Markdown files created, edited, or referenced in this chat appear here. Open one to read
-            it side by side and leave inline comments for the agent.
+            Click any file link in the chat to preview code, markdown, JSON, CSV, images, PDFs,
+            HTML, SVG, audio, or video side by side.
           </p>
         </div>
       {:else}
-        <ul class="doc-list" aria-label="Markdown documents in this chat">
-          {#each store.chatMarkdownFiles as f (f.path)}
-            <li>
-              <button
-                type="button"
-                class="doc-item"
-                class:missing={!f.exists}
-                onclick={() => void store.openDocFile(f.path)}
-                title={f.resolved_path}
-              >
-                <span class="doc-item-icon" aria-hidden="true"><FileText size={15} /></span>
-                <span class="doc-item-text">
-                  <span class="doc-item-name">{f.name}</span>
-                  <span class="doc-item-path">{f.display_path}</span>
-                </span>
-                <span class="doc-item-meta">
-                  <span class="source-badge source-{f.source}">{SOURCE_LABELS[f.source]}</span>
-                  {#if !f.exists}
-                    <span class="source-badge missing-badge">Missing</span>
-                  {/if}
-                  {#if f.open_comment_count > 0}
-                    <span
-                      class="count-badge"
-                      title={`${f.open_comment_count} draft ${f.open_comment_count === 1 ? 'comment' : 'comments'}`}
-                    >
-                      <MessageSquareText size={11} aria-hidden="true" />
-                      {f.open_comment_count}
-                      <span class="sr-only">draft {f.open_comment_count === 1 ? 'comment' : 'comments'}</span>
+        {#if recentNonMarkdownFiles.length > 0}
+          <h3 class="list-subhead">Recently opened</h3>
+          <ul class="doc-list recent-list" aria-label="Recently opened files">
+            {#each recentNonMarkdownFiles as r (r.path)}
+              <li>
+                <button
+                  type="button"
+                  class="doc-item"
+                  onclick={() => void store.openDocFile(r.path)}
+                  title={r.display_path}
+                >
+                  <span class="doc-item-icon" aria-hidden="true">
+                    {@render fileKindIcon(r.viewer_kind, 15)}
+                  </span>
+                  <span class="doc-item-text">
+                    <span class="doc-item-name">{r.name}</span>
+                    <span class="doc-item-path">{r.display_path}</span>
+                  </span>
+                  <span class="doc-item-meta">
+                    <span class="source-badge source-referenced">
+                      {viewerKindLabel(r.viewer_kind, detectLanguageFromPath(r.name), r.name.includes('.') ? r.name.split('.').pop() : null)}
                     </span>
-                  {/if}
-                  {#if f.modified_at}
-                    <span class="doc-item-time">{relativeTime(f.modified_at)}</span>
-                  {/if}
-                </span>
-              </button>
-            </li>
-          {/each}
-        </ul>
+                  </span>
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+
+        {#if store.chatMarkdownFiles.length > 0}
+          {#if recentNonMarkdownFiles.length > 0}
+            <h3 class="list-subhead">Markdown documents</h3>
+          {/if}
+          <ul class="doc-list" aria-label="Markdown documents in this chat">
+            {#each store.chatMarkdownFiles as f (f.path)}
+              <li>
+                <button
+                  type="button"
+                  class="doc-item"
+                  class:missing={!f.exists}
+                  onclick={() => void store.openDocFile(f.path)}
+                  title={f.resolved_path}
+                >
+                  <span class="doc-item-icon" aria-hidden="true"><FileText size={15} /></span>
+                  <span class="doc-item-text">
+                    <span class="doc-item-name">{f.name}</span>
+                    <span class="doc-item-path">{f.display_path}</span>
+                  </span>
+                  <span class="doc-item-meta">
+                    <span class="source-badge source-{f.source}">{SOURCE_LABELS[f.source]}</span>
+                    {#if !f.exists}
+                      <span class="source-badge missing-badge">Missing</span>
+                    {/if}
+                    {#if f.open_comment_count > 0}
+                      <span
+                        class="count-badge"
+                        title={`${f.open_comment_count} draft ${f.open_comment_count === 1 ? 'comment' : 'comments'}`}
+                      >
+                        <MessageSquareText size={11} aria-hidden="true" />
+                        {f.open_comment_count}
+                        <span class="sr-only">draft {f.open_comment_count === 1 ? 'comment' : 'comments'}</span>
+                      </span>
+                    {/if}
+                    {#if f.modified_at}
+                      <span class="doc-item-time">{relativeTime(f.modified_at)}</span>
+                    {/if}
+                  </span>
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
       {/if}
     </div>
   {/if}
@@ -1896,6 +2181,64 @@
   }
 
   /* ---------- Source view ---------- */
+  .kind-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 6px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .rich-file-pane {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .rich-path {
+    margin: 0 !important;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .truncated-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    background: color-mix(in srgb, var(--warning) 10%, var(--bg-elevated));
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .truncated-banner.rounded {
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    margin-bottom: 10px;
+  }
+
+  .list-subhead {
+    margin: 12px 2px 6px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+
+  .recent-list {
+    margin-bottom: 8px;
+  }
+
   .doc-source {
     font-family: var(--font-mono);
     font-size: 12px;
@@ -1905,6 +2248,85 @@
     background: var(--bg-elevated);
     padding: 6px 0;
     overflow-x: auto;
+    --tok-kw: #569cd6;
+    --tok-meta: #c586c0;
+    --tok-fn: #dcdcaa;
+    --tok-type: #4ec9b0;
+    --tok-str: #ce9178;
+    --tok-num: #b5cea8;
+    --tok-attr: #9cdcfe;
+    --tok-tag: #569cd6;
+    --tok-comment: #6a9955;
+    --tok-punct: #d4d8e0;
+  }
+
+  :global(:root[data-theme='light']) .doc-source {
+    --tok-kw: #cf222e;
+    --tok-meta: #8250df;
+    --tok-fn: #8250df;
+    --tok-type: #953800;
+    --tok-str: #0a3069;
+    --tok-num: #0550ae;
+    --tok-attr: #0550ae;
+    --tok-tag: #116329;
+    --tok-comment: #6e7781;
+    --tok-punct: #1f2328;
+  }
+
+  .doc-source :global(.hljs-keyword),
+  .doc-source :global(.hljs-selector-tag),
+  .doc-source :global(.hljs-literal) {
+    color: var(--tok-kw);
+  }
+
+  .doc-source :global(.hljs-meta),
+  .doc-source :global(.hljs-doctag) {
+    color: var(--tok-meta);
+  }
+
+  .doc-source :global(.hljs-title),
+  .doc-source :global(.hljs-section) {
+    color: var(--tok-fn);
+  }
+
+  .doc-source :global(.hljs-type),
+  .doc-source :global(.hljs-built_in),
+  .doc-source :global(.hljs-class) {
+    color: var(--tok-type);
+  }
+
+  .doc-source :global(.hljs-string),
+  .doc-source :global(.hljs-regexp),
+  .doc-source :global(.hljs-addition) {
+    color: var(--tok-str);
+  }
+
+  .doc-source :global(.hljs-number),
+  .doc-source :global(.hljs-symbol),
+  .doc-source :global(.hljs-bullet) {
+    color: var(--tok-num);
+  }
+
+  .doc-source :global(.hljs-attr),
+  .doc-source :global(.hljs-attribute),
+  .doc-source :global(.hljs-variable),
+  .doc-source :global(.hljs-property) {
+    color: var(--tok-attr);
+  }
+
+  .doc-source :global(.hljs-name),
+  .doc-source :global(.hljs-tag) {
+    color: var(--tok-tag);
+  }
+
+  .doc-source :global(.hljs-comment),
+  .doc-source :global(.hljs-quote) {
+    color: var(--tok-comment);
+    font-style: italic;
+  }
+
+  .doc-source :global(.hljs-deletion) {
+    color: var(--danger, #ef4444);
   }
 
   .src-hint {
@@ -1976,11 +2398,15 @@
   .src-text {
     flex: 1;
     padding: 0 14px 0 8px;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    white-space: pre;
     color: var(--text-primary);
     font: inherit;
     background: none;
+  }
+
+  .doc-source.wrap .src-text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 
   .source-thread {

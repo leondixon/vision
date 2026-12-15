@@ -614,6 +614,17 @@ function resolveLocalAttachmentUrl(rawUrl) {
   }
 
   if (parsed.origin !== BACKEND_ORIGIN) return null;
+
+  const chatFileMatch = parsed.pathname.match(/^\/api\/chats\/([^/]+)\/files\/raw$/);
+  if (chatFileMatch) {
+    const chatId = chatFileMatch[1];
+    const filePath = parsed.searchParams.get('path');
+    if (!chatId || !filePath || filePath.includes('\0')) return null;
+    const cleanUrl = new URL(`/api/chats/${encodeURIComponent(chatId)}/files/raw`, BACKEND_URL);
+    cleanUrl.searchParams.set('path', filePath);
+    return cleanUrl;
+  }
+
   if (!parsed.pathname.startsWith('/api/attachments/')) return null;
   const relName = parsed.pathname.slice('/api/attachments/'.length);
   if (!relName || relName.includes('/')) return null;
@@ -735,6 +746,14 @@ ipcMain.handle('show-item-in-folder', (_event, filePath) => {
   if (typeof filePath === 'string' && filePath.trim()) {
     shell.showItemInFolder(filePath);
   }
+});
+
+ipcMain.handle('open-path', async (_event, filePath) => {
+  if (typeof filePath !== 'string' || !filePath.trim()) {
+    return { opened: false, error: 'Missing file path' };
+  }
+  const err = await shell.openPath(filePath);
+  return err ? { opened: false, error: err } : { opened: true };
 });
 
 ipcMain.handle('copy-image-from-url', async (_event, url) => {

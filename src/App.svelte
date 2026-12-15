@@ -232,6 +232,17 @@
     });
   });
 
+  // Opening a file link exits the expanded clank workspace so the file viewer drawer is visible.
+  let lastDocOpenSeq = 0;
+  $effect(() => {
+    const seq = store.docOpenSeq;
+    if (seq === lastDocOpenSeq) return;
+    lastDocOpenSeq = seq;
+    untrack(() => {
+      if (clankWorkspaceId) clankWorkspaceId = null;
+    });
+  });
+
   async function viewSwarmAttention(swarmId: string) {
     const meta = swarmStore.allSwarms.find((s) => s.id === swarmId);
     if (meta?.chat_id && meta.chat_id === store.activeChatId && !clankView) {

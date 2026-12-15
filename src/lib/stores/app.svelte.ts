@@ -120,6 +120,8 @@ import type {
   CreateDocCommentInput,
   DocComment,
   ExternalIntegrationsStatus,
+  FileViewerContent,
+  FileViewerKind,
   ChangeGuideResponse,
   ChangeGuideScope,
   GitDiffResponse,
@@ -161,7 +163,7 @@ function docFileKeys(file: { path: string; resolved_path: string; display_path: 
 
 function docCommentBelongsTo(
   comment: DocComment,
-  file: MarkdownFileContent | null,
+  file: { path: string; resolved_path: string; display_path: string } | null,
   fallbackPath: string | null
 ): boolean {
   if (file) return docFileKeys(file).includes(comment.file_path);
@@ -363,15 +365,20 @@ class AppStore {
   composerPrefill = $state<ComposerPrefill | null>(null);
   private composerPrefillSeq = 0;
 
-  // Markdown docs & inline comments
+  // Markdown docs, universal file viewer & inline comments
   chatMarkdownFiles = $state<ChatMarkdownFile[]>([]);
   chatMarkdownFilesLoading = $state(false);
+  recentViewerFiles = $state<
+    Array<{ path: string; display_path: string; name: string; viewer_kind: FileViewerKind }>
+  >([]);
   activeDocPath = $state<string | null>(null);
-  activeDocFile = $state<MarkdownFileContent | null>(null);
+  activeDocFile = $state<FileViewerContent | null>(null);
   activeDocLoading = $state(false);
   activeDocError = $state<string | null>(null);
   activeDocHighlightRange = $state<{ start: number; end?: number } | null>(null);
-  /** Set when an open doc was silently reloaded after its content changed (agent edit). */
+  /** Incremented whenever a file link is explicitly opened so full-screen views can reveal the drawer. */
+  docOpenSeq = $state(0);
+  /** Set when an open file was silently reloaded after its content changed (agent edit). */
   activeDocUpdatedAt = $state<number | null>(null);
   /** Every doc comment for the active chat, across files. */
   docComments = $state<DocComment[]>([]);
@@ -2978,6 +2985,7 @@ class AppStore {
     this.docLoadSeq++;
     this.chatMarkdownFiles = [];
     this.chatMarkdownFilesLoading = false;
+    this.recentViewerFiles = [];
     this.activeDocPath = null;
     this.activeDocFile = null;
     this.activeDocLoading = false;
@@ -3013,6 +3021,19 @@ class AppStore {
     }
   }
 
+  private rememberRecentViewerFile(file: FileViewerContent) {
+    const entry = {
+      path: file.path,
+      display_path: file.display_path,
+      name: file.name,
+      viewer_kind: file.viewer_kind
+    };
+    this.recentViewerFiles = [
+      entry,
+      ...this.recentViewerFiles.filter((f) => f.path !== file.path)
+    ].slice(0, 20);
+  }
+
   private async loadActiveDoc(chatId: string, path: string, silent: boolean) {
     const seq = ++this.docLoadSeq;
     if (!silent) {
@@ -3021,21 +3042,27 @@ class AppStore {
     }
     const isStale = () => this.activeChatId !== chatId || seq !== this.docLoadSeq;
     try {
-      const file = await api.readChatMarkdownFile(chatId, path);
+      const file = await api.readChatFile(chatId, path);
       if (isStale()) return;
       const previous = this.activeDocFile;
       this.activeDocFile = file;
       // Link aliases (./a.md, absolute paths) collapse to the canonical path the backend reports.
       this.activeDocPath = file.path;
       this.activeDocError = null;
-      if (silent && previous && previous.content_hash !== file.content_hash) {
+      this.rememberRecentViewerFile(file);
+      const changed =
+        previous &&
+        ((previous.content_hash && file.content_hash && previous.content_hash !== file.content_hash) ||
+          (previous.modified_at && file.modified_at && previous.modified_at !== file.modified_at) ||
+          previous.byte_size !== file.byte_size);
+      if (silent && changed) {
         this.activeDocUpdatedAt = Date.now();
       }
     } catch (e: any) {
       // A failed background refresh keeps whatever is on screen, unless nothing is.
       if (isStale() || (silent && this.activeDocFile)) return;
       this.activeDocFile = null;
-      this.activeDocError = e?.message || 'Failed to load document';
+      this.activeDocError = e?.message || 'Failed to load file';
     } finally {
       if (seq === this.docLoadSeq) this.activeDocLoading = false;
     }
@@ -3055,9 +3082,13 @@ class AppStore {
   async openDocFile(filePath: string, lineStart?: number, lineEnd?: number) {
     const chatId = this.activeChatId;
     if (!chatId) {
-      this.showToast('Open a chat to view its documents');
+      this.showToast('Open a chat to view files');
       return;
     }
+    if (this.workspaceView !== 'chat') {
+      this.showChatWorkspace();
+    }
+    this.docOpenSeq++;
     this.openContextDrawer('docs');
     const alreadyOpen =
       this.activeDocFile !== null && docFileKeys(this.activeDocFile).includes(filePath);

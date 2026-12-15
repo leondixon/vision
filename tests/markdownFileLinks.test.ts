@@ -4,6 +4,7 @@ import {
   parseFileLinkHref,
   parseMarkdownFileHref,
   parseMarkdownPathRef,
+  parseRelativeFileHref,
   renderMarkdown,
   renderThreadMarkdown
 } from '../src/lib/markdown';
@@ -213,13 +214,48 @@ describe('markdown file (.md/.markdown/.mdx) links', () => {
     expect(html).toContain('>audit.md</a>');
   });
 
-  test('http(s), mailto, anchor and non-markdown relative links are not file links', () => {
+  test('http(s), mailto, anchor, ftp and non-path relative links are not file links', () => {
     const html = renderMarkdown(
-      '[a](https://github.com/a/b/README.md) [b](mailto:x@y.md) [c](#intro) [d](src/app.ts) [e](ftp://h/a.md)'
+      '[a](https://github.com/a/b/README.md) [b](mailto:x@y.md) [c](#intro) [d](ftp://h/a.md) [e](just-a-word) [f](docs/)'
     );
     expect(html).not.toContain('data-md-file="true"');
     expect(html).toContain('data-md-link="true"');
     expect(html).toContain('data-md-anchor="true"');
+  });
+
+  test('relative markdown links for all file types become clickable file links', () => {
+    const html = renderMarkdown(
+      '[App](src/App.svelte#L12-L30) [Routes](backend/src/routes.rs:42) [Shot](assets/shot.png) [PDF](docs/report.pdf) [CSV](data/metrics.csv) [Docker](Dockerfile) [Clip](media/demo.mp4)'
+    );
+    expect(html).toContain('data-file-path="src/App.svelte"');
+    expect(html).toContain('data-line-start="12"');
+    expect(html).toContain('data-line-end="30"');
+    expect(html).toContain('data-file-path="backend/src/routes.rs"');
+    expect(html).toContain('data-line-start="42"');
+    expect(html).toContain('data-file-path="assets/shot.png"');
+    expect(html).toContain('data-file-path="docs/report.pdf"');
+    expect(html).toContain('data-file-path="data/metrics.csv"');
+    expect(html).toContain('data-file-path="Dockerfile"');
+    expect(html).toContain('data-file-path="media/demo.mp4"');
+  });
+
+  test('parseRelativeFileHref handles extensions, line ranges, and rejects dangerous schemes', () => {
+    expect(parseRelativeFileHref('README.md:10-20')).toMatchObject({
+      filePath: 'README.md',
+      lineStart: 10,
+      lineEnd: 20
+    });
+    expect(parseRelativeFileHref('./src/main.rs#L5')).toMatchObject({
+      filePath: './src/main.rs',
+      lineStart: 5
+    });
+    expect(parseRelativeFileHref('Makefile')).toMatchObject({ filePath: 'Makefile' });
+    expect(parseRelativeFileHref('javascript:alert(1)')).toBeNull();
+    expect(parseRelativeFileHref('javascript:123')).toBeNull();
+    expect(parseRelativeFileHref('data:image/png;base64,abc')).toBeNull();
+    expect(parseRelativeFileHref('//evil.com/app.ts')).toBeNull();
+    expect(parseRelativeFileHref('docs/')).toBeNull();
+    expect(parseRelativeFileHref('plainword')).toBeNull();
   });
 
   test('bare .md paths in prose are clickable, including line suffixes', () => {

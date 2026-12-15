@@ -180,29 +180,110 @@ export function parseMarkdownPathRef(raw: string): ParsedFileLink | null {
   return buildMarkdownFileRef(clean, match[1], range);
 }
 
+const KNOWN_EXTENSIONLESS_FILES = new Set([
+  'dockerfile',
+  'makefile',
+  'gnumakefile',
+  'justfile',
+  'procfile',
+  'gemfile',
+  'rakefile',
+  'brewfile',
+  'vagrantfile',
+  'license',
+  'licence',
+  'readme',
+  'changelog',
+  'authors',
+  'notice',
+  'codeowners'
+]);
+
+function looksLikeFilePath(path: string): boolean {
+  const trimmed = path.trim();
+  if (!trimmed || trimmed.endsWith('/') || trimmed.endsWith('\\')) return false;
+  if (trimmed === '.' || trimmed === '..') return false;
+  const segments = trimmed.split(/[\\/]/).filter(Boolean);
+  const base = segments[segments.length - 1] ?? '';
+  if (!base || base === '.' || base === '..') return false;
+  const lowerBase = base.toLowerCase();
+  if (KNOWN_EXTENSIONLESS_FILES.has(lowerBase) || lowerBase.startsWith('dockerfile.')) {
+    return true;
+  }
+  // Has a file extension like `app.ts`, `shot.png`, `data.json` or known dotfile like `.gitignore`
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx > 0 && dotIdx < base.length - 1) {
+    const ext = base.slice(dotIdx + 1);
+    if (/^[a-z0-9_+-]{1,16}$/i.test(ext)) return true;
+  }
+  if (base.startsWith('.') && base.length > 1 && !base.startsWith('..')) {
+    return true;
+  }
+  // Explicit path prefix (`./...`, `../...`, `/...`, `~/...`) with a filename segment
+  if (
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('../') ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('~/')
+  ) {
+    return segments.length >= 1;
+  }
+  return false;
+}
+
+/**
+ * Parses a markdown link target for ANY local/relative/absolute file path
+ * (`src/App.svelte`, `./routes.rs#L10-L25`, `../assets/shot.png`, `docs/report.pdf`,
+ * `README.md:12-20`, `/Users/foo/Dockerfile`).
+ * Rejects URL schemes (`http:`, `https:`, `mailto:`, `ftp:`, `javascript:`, `data:`, etc.),
+ * protocol-relative URLs (`//...`), control characters, and non-path strings.
+ */
+export function parseRelativeFileHref(rawHref: string): ParsedFileLink | null {
+  const clean = unescapeBasicEntities(rawHref).trim();
+  if (!clean || CONTROL_CHARS_RE.test(clean)) return null;
+  if (clean.startsWith('#') || clean.startsWith('//') || clean.startsWith('?')) return null;
+
+  const hashIdx = clean.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? clean.slice(0, hashIdx) : clean;
+  const fragment = hashIdx >= 0 ? clean.slice(hashIdx + 1) : '';
+
+  // Handle optional `:10` or `:10-20` suffix when there is no `#` line fragment.
+  let rawPathPart = beforeHash;
+  let colonRange: { lineStart?: number; lineEnd?: number } = {};
+  const colonMatch = rawPathPart.match(/^(.+\.[a-z0-9_+-]{1,16}):(\d+(?:-\d+)?)$/i);
+  if (colonMatch) {
+    rawPathPart = colonMatch[1];
+    colonRange = parseLineRange(colonMatch[2]);
+  }
+
+  if (HAS_URL_SCHEME_RE.test(rawPathPart) || rawPathPart.startsWith('//')) return null;
+
+  let decodedPath = rawPathPart;
+  try {
+    decodedPath = decodeURIComponent(rawPathPart);
+  } catch {
+    decodedPath = rawPathPart;
+  }
+
+  if (!decodedPath || CONTROL_CHARS_RE.test(decodedPath) || HAS_URL_SCHEME_RE.test(decodedPath)) {
+    return null;
+  }
+  if (decodedPath.startsWith('//')) return null;
+  if (!looksLikeFilePath(decodedPath)) return null;
+
+  const fragmentRange = parseLineRange(fragment);
+  const range = fragmentRange.lineStart !== undefined ? fragmentRange : colonRange;
+  return buildMarkdownFileRef(clean, decodedPath, range);
+}
+
 /**
  * Lenient parse of a markdown link target (`docs/a.md`, `./A.md#L3-L9`, `../x.md#heading`).
  * Rejects anything with a URL scheme; non-line fragments are dropped.
  */
 export function parseMarkdownFileHref(rawHref: string): ParsedFileLink | null {
-  const clean = unescapeBasicEntities(rawHref).trim();
-  // URL parsers strip C0 controls, so "\x01javascript:" would otherwise slip past the scheme check.
-  if (!clean || CONTROL_CHARS_RE.test(clean)) return null;
-  if (HAS_URL_SCHEME_RE.test(clean) || clean.startsWith('//')) return null;
-  const hashIdx = clean.indexOf('#');
-  const pathPart = hashIdx >= 0 ? clean.slice(0, hashIdx) : clean;
-  const fragment = hashIdx >= 0 ? clean.slice(hashIdx + 1) : '';
-  let decodedPath = pathPart;
-  try {
-    decodedPath = decodeURIComponent(pathPart);
-  } catch {
-    decodedPath = pathPart;
-  }
-  if (!decodedPath || CONTROL_CHARS_RE.test(decodedPath) || HAS_URL_SCHEME_RE.test(decodedPath)) {
-    return null;
-  }
-  if (!isMarkdownFilePath(decodedPath)) return null;
-  return buildMarkdownFileRef(clean, decodedPath, parseLineRange(fragment));
+  const parsed = parseRelativeFileHref(rawHref);
+  if (!parsed || !isMarkdownFilePath(parsed.filePath)) return null;
+  return parsed;
 }
 
 function formatFileLinkLabel(
@@ -376,9 +457,9 @@ function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: strin
     return `@@MDLINK_${idx}@@`;
   });
 
-  // Markdown links: file://, http(s)://, or same-doc #anchor
+  // Markdown links: file://, http(s)://, mailto:, same-doc #anchor, or any relative/local file path
   out = out.replace(
-    /\[([^\]]+)\]\(((?:https?|file):\/\/[^\s)]+|mailto:[^\s)]+|#[A-Za-z0-9_-]+|(?![a-z][a-z0-9+.-]*:)[^\s)]+?\.(?:md|markdown|mdx)(?:#[^\s)]*)?)\)/gi,
+    /\[([^\]]+)\]\(((?:https?|file):\/\/[^\s)]+|mailto:[^\s)]+|#[A-Za-z0-9_-]+|(?![a-z][a-z0-9+.-]*:(?!\d)|\/\/)[^\s)]+)\)/gi,
     (full, label: string, href: string) => {
       if (href.startsWith('#')) {
         const idx = linkPlaceholders.length;
@@ -394,7 +475,7 @@ function formatInline(text: string, imageBaseUrl?: string, inlineCodeRaw?: strin
         return `@@MDLINK_${idx}@@`;
       }
       if (!/^(?:https?:|mailto:)/i.test(href)) {
-        const parsed = parseMarkdownFileHref(href);
+        const parsed = parseRelativeFileHref(href);
         if (!parsed) return full;
         const idx = linkPlaceholders.length;
         linkPlaceholders.push(

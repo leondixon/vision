@@ -14,6 +14,7 @@ import type {
   CreateDocCommentInput,
   DocComment,
   ExternalIntegrationsStatus,
+  FileViewerContent,
   ChangeGuideResponse,
   ChangeGuideScope,
   GitDiffResponse,
@@ -271,13 +272,23 @@ export const api = {
   ) => req<Chat>(`/api/chats/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   deleteChat: (id: string) => req<{ deleted: boolean }>(`/api/chats/${id}`, { method: 'DELETE' }),
 
-  // Markdown docs & inline comments
+  // Markdown docs, universal file viewer & inline comments
   listChatMarkdownFiles: (chatId: string) =>
     req<ChatMarkdownFilesResponse>(`/api/chats/${chatId}/markdown-files`),
   readChatMarkdownFile: (chatId: string, path: string) =>
     req<MarkdownFileContent>(
       `/api/chats/${chatId}/markdown-files/read?path=${encodeURIComponent(path)}`
     ),
+  readChatFile: (chatId: string, path: string) =>
+    req<FileViewerContent>(
+      `/api/chats/${chatId}/files/read?path=${encodeURIComponent(path)}`
+    ),
+  getChatFileRawUrl: (chatId: string, path: string, download = false) => {
+    const base = `/api/chats/${encodeURIComponent(chatId)}/files/raw?path=${encodeURIComponent(path)}${
+      download ? '&download=1' : ''
+    }`;
+    return resolveAttachmentUrl(base);
+  },
   listDocComments: async (chatId: string, filePath?: string): Promise<DocComment[]> => {
     const suffix = filePath ? `?file_path=${encodeURIComponent(filePath)}` : '';
     const res = await req<{ comments: DocComment[] }>(

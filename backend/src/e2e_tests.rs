@@ -510,6 +510,8 @@ async fn test_external_integrations_and_session_token_least_privilege() {
         ("POST", "/api/chats/some-chat/messages/stream"),
         ("GET", "/api/chats/some-chat/markdown-files"),
         ("GET", "/api/chats/some-chat/markdown-files/read"),
+        ("GET", "/api/chats/some-chat/files/read"),
+        ("GET", "/api/chats/some-chat/files/raw"),
         ("GET", "/api/chats/some-chat/doc-comments"),
         ("POST", "/api/chats/some-chat/doc-comments"),
         ("POST", "/api/chats/some-chat/doc-comments/mark-sent"),
@@ -3695,6 +3697,243 @@ async fn test_markdown_files_and_doc_comments_http_e2e() {
         .await
         .unwrap();
     assert_eq!(read_ext_after_clear.status(), 200);
+
+    let _ = std::fs::remove_dir_all(&workspace);
+    let _ = std::fs::remove_dir_all(&outside);
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_universal_file_viewer_endpoints_e2e() {
+    let (addr, state, server_handle) = spawn_test_server("").await;
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let workspace = std::env::temp_dir().join(format!("clankers-fv-ws-{}", uuid::Uuid::new_v4()));
+    let outside = std::env::temp_dir().join(format!("clankers-fv-out-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(workspace.join("src")).unwrap();
+    std::fs::create_dir_all(workspace.join("assets")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    // Populate representative file types inside workspace
+    std::fs::write(workspace.join("README.md"), "# Hello\nWorld\n").unwrap();
+    std::fs::write(workspace.join("src/main.rs"), "fn main() {\n    println!(\"hi\");\n}\n").unwrap();
+    std::fs::write(workspace.join("config.json"), "{\"ok\":true,\"items\":[1,2]}\n").unwrap();
+    std::fs::write(workspace.join("metrics.csv"), "k,v\na,1\nb,2\n").unwrap();
+    std::fs::write(
+        workspace.join("assets/icon.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"></svg>",
+    )
+    .unwrap();
+    std::fs::write(workspace.join("preview.html"), "<h1>Hi</h1><script>alert(1)</script>").unwrap();
+    std::fs::write(workspace.join("report.pdf"), b"%PDF-1.4\n%fake\n").unwrap();
+    std::fs::write(workspace.join("assets/shot.png"), b"\x89PNG\r\n\x1a\n0123456789ABCDEF").unwrap();
+    std::fs::write(workspace.join("assets/clip.mp4"), b"0123456789ABCDEFGHIJ").unwrap();
+    std::fs::write(workspace.join("assets/sound.mp3"), b"ID3fakeaudiobytes").unwrap();
+    std::fs::write(workspace.join("assets/font.woff2"), b"wOF2fakefont").unwrap();
+    std::fs::write(workspace.join("assets/archive.bin"), b"\x00\x01\x02\x03binary\x00").unwrap();
+    std::fs::write(workspace.join("CUSTOM_NOTES"), "Plain UTF-8 without extension\n").unwrap();
+    // Sensitive files that must always be blocked
+    std::fs::write(workspace.join(".env"), "API_KEY=secret\n").unwrap();
+    std::fs::write(workspace.join("private.key"), "-----BEGIN PRIVATE KEY-----\n").unwrap();
+    std::fs::write(workspace.join(".env.example"), "API_KEY=replace-me\n").unwrap();
+
+    // External files (one referenced image, one unreferenced code file, one referenced .env)
+    let ext_png = outside.join("ext-shot.png");
+    std::fs::write(&ext_png, b"\x89PNG\r\n\x1a\nEXTERNAL").unwrap();
+    let ext_secret_rs = outside.join("unreferenced.rs");
+    std::fs::write(&ext_secret_rs, "fn secret() {}\n").unwrap();
+    let ext_env = outside.join(".env");
+    std::fs::write(&ext_env, "SECRET=nope\n").unwrap();
+
+    let project = state
+        .db
+        .create_project(CreateProjectReq {
+            name: "FileViewer Test".into(),
+            description: String::new(),
+            path: Some(workspace.to_string_lossy().to_string()),
+            color: String::new(),
+        })
+        .unwrap();
+    let chat = state
+        .db
+        .create_chat(CreateChatReq {
+            title: Some("File Viewer".into()),
+            project_id: Some(project.id),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Reference external PNG and external .env in a chat message
+    state
+        .db
+        .create_message(
+            &chat.id,
+            "assistant",
+            &format!(
+                "Captured [shot](file://{}) and mentioned {}",
+                ext_png.to_string_lossy(),
+                ext_env.to_string_lossy()
+            ),
+            Some("neon"),
+            vec![],
+        )
+        .unwrap();
+
+    // 1. Check classification & text content for text-based kinds
+    for (rel, expected_kind, expect_content) in [
+        ("README.md", "markdown", true),
+        ("src/main.rs:1-3", "code", true),
+        ("config.json", "json", true),
+        ("metrics.csv", "csv", true),
+        ("assets/icon.svg", "svg", true),
+        ("preview.html", "html", true),
+        ("CUSTOM_NOTES", "text", true),
+        (".env.example", "text", true),
+        ("report.pdf", "pdf", false),
+        ("assets/shot.png", "image", false),
+        ("assets/clip.mp4", "video", false),
+        ("assets/sound.mp3", "audio", false),
+        ("assets/font.woff2", "font", false),
+        ("assets/archive.bin", "binary", false),
+    ] {
+        let resp = client
+            .get(format!("{base}/api/chats/{}/files/read", chat.id))
+            .query(&[("path", rel)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "expected 200 for {rel}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["viewer_kind"], expected_kind, "wrong kind for {rel}");
+        assert_eq!(body["content"].is_string(), expect_content, "content mismatch for {rel}");
+        assert!(body["raw_url"].as_str().unwrap().starts_with("/api/chats/"));
+    }
+
+    // 2. External referenced PNG is readable via both /files/read and /files/raw
+    let ext_read = client
+        .get(format!("{base}/api/chats/{}/files/read", chat.id))
+        .query(&[("path", ext_png.to_string_lossy().as_ref())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ext_read.status(), 200);
+    let ext_json: Value = ext_read.json().await.unwrap();
+    assert_eq!(ext_json["viewer_kind"], "image");
+    assert_eq!(ext_json["outside_workspace"], true);
+
+    // 3. Raw endpoint supports HTTP Range (206 Partial Content) for media seeking
+    let range_resp = client
+        .get(format!("{base}/api/chats/{}/files/raw", chat.id))
+        .query(&[("path", "assets/clip.mp4")])
+        .header("Range", "bytes=4-9")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_resp.status(), 206);
+    assert_eq!(
+        range_resp.headers().get("content-range").unwrap(),
+        "bytes 4-9/20"
+    );
+    assert_eq!(range_resp.headers().get("content-type").unwrap(), "video/mp4");
+    assert_eq!(range_resp.bytes().await.unwrap().as_ref(), b"456789");
+
+    // 4. HTML raw response stays sandboxed and forces attachment download
+    let html_raw = client
+        .get(format!("{base}/api/chats/{}/files/raw", chat.id))
+        .query(&[("path", "preview.html")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_raw.status(), 200);
+    assert!(html_raw
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("sandbox"));
+    assert!(html_raw
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("attachment"));
+
+    // 5. PDF raw response serves inline without sandbox so browser PDF viewer renders it
+    let pdf_raw = client
+        .get(format!("{base}/api/chats/{}/files/raw", chat.id))
+        .query(&[("path", "report.pdf")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_raw.status(), 200);
+    assert_eq!(pdf_raw.headers().get("content-type").unwrap(), "application/pdf");
+    assert!(pdf_raw
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("inline"));
+    assert!(!pdf_raw
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("sandbox"));
+
+    // 6. Security: sensitive files, traversal, and unreferenced external files return 403
+    for blocked in [
+        ".env",
+        "private.key",
+        "../../../etc/passwd",
+        ext_secret_rs.to_string_lossy().as_ref(),
+        ext_env.to_string_lossy().as_ref(),
+    ] {
+        let r = client
+            .get(format!("{base}/api/chats/{}/files/read", chat.id))
+            .query(&[("path", blocked)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "expected 403 on /files/read for {blocked}");
+
+        let raw_r = client
+            .get(format!("{base}/api/chats/{}/files/raw", chat.id))
+            .query(&[("path", blocked)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(raw_r.status(), 403, "expected 403 on /files/raw for {blocked}");
+    }
+
+    // 7. Inline comments work on workspace code files, but still reject binary & .env
+    let ok_comment = client
+        .post(format!("{base}/api/chats/{}/doc-comments", chat.id))
+        .json(&json!({
+            "file_path": "src/main.rs",
+            "line_start": 2,
+            "line_end": 2,
+            "body": "Use structured logging here"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_comment.status(), 201);
+
+    let bad_bin_comment = client
+        .post(format!("{base}/api/chats/{}/doc-comments", chat.id))
+        .json(&json!({
+            "file_path": "assets/shot.png",
+            "body": "Cannot comment on binary"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_bin_comment.status(), 403);
 
     let _ = std::fs::remove_dir_all(&workspace);
     let _ = std::fs::remove_dir_all(&outside);

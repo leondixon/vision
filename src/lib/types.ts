@@ -585,6 +585,7 @@ declare global {
         filename?: string;
       }) => Promise<{ saved: boolean; path?: string; canceled?: boolean; error?: string }>;
       showItemInFolder?: (filePath: string) => Promise<void>;
+      openPath?: (filePath: string) => Promise<{ opened: boolean; error?: string }>;
       copyImageFromUrl?: (url: string) => Promise<{ copied: boolean; error?: string }>;
       platform: string;
     };
@@ -611,6 +612,41 @@ export interface ChatMarkdownFilesResponse {
   chat_id: string;
   workspace_root: string;
   files: ChatMarkdownFile[];
+}
+
+export type FileViewerKind =
+  | 'markdown'
+  | 'code'
+  | 'text'
+  | 'json'
+  | 'csv'
+  | 'image'
+  | 'svg'
+  | 'html'
+  | 'pdf'
+  | 'video'
+  | 'audio'
+  | 'font'
+  | 'binary';
+
+export interface FileViewerContent {
+  path: string;
+  resolved_path: string;
+  display_path: string;
+  name: string;
+  extension: string | null;
+  mime: string;
+  viewer_kind: FileViewerKind;
+  content: string | null;
+  raw_url: string;
+  modified_at: string | null;
+  byte_size: number;
+  line_count: number;
+  content_hash: string | null;
+  is_markdown: boolean;
+  supports_comments: boolean;
+  truncated: boolean;
+  outside_workspace: boolean;
 }
 
 export interface MarkdownFileContent {

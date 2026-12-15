@@ -1,7 +1,8 @@
 use crate::db::Database;
 use crate::git_diff;
 use crate::models::{
-    ChatMarkdownFile, ChatMarkdownFilesResponse, MarkdownFileContent, ToolCallRecord,
+    ChatMarkdownFile, ChatMarkdownFilesResponse, FileViewerContent, MarkdownFileContent,
+    ToolCallRecord,
 };
 use chrono::{DateTime, Utc};
 use ring::digest::{Context, SHA256};
@@ -11,6 +12,9 @@ use std::path::{Component, Path, PathBuf};
 use tokio::io::AsyncReadExt;
 
 pub const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_TEXT_PREVIEW_BYTES: u64 = 512 * 1024;
+pub const MAX_RAW_SERVE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_HASH_BYTES_FOR_BINARY: u64 = 16 * 1024 * 1024;
 const MAX_UNTRACKED_WALK_FILES: usize = 500;
 const MAX_UNTRACKED_WALK_DEPTH: usize = 8;
 
@@ -71,21 +75,286 @@ pub fn percent_decode(input: &str) -> String {
 }
 
 fn strip_line_suffix(s: &str) -> &str {
-    // Strip trailing `:12`, `:12-20`, `:12:5` ONLY when the base ends with a known extension.
+    // Strip trailing `:12`, `:12-20`, `:12:5` when the base looks like a file path.
     if let Some((base, rest)) = s.rsplit_once(':') {
         let is_line_spec = !rest.is_empty()
+            && rest.as_bytes()[0].is_ascii_digit()
             && rest
                 .chars()
                 .all(|c| c.is_ascii_digit() || c == '-' || c == ':');
         if is_line_spec {
-            // Handle double colon like `file.md:12:5`
+            // Handle double colon like `file.rs:12:5`
             let candidate = strip_line_suffix(base);
-            if is_allowed_external_extension(candidate) {
+            let looks_like_file = candidate.len() > 1
+                && (candidate.contains('.') || candidate.contains('/') || candidate.contains('\\'));
+            if looks_like_file {
                 return candidate;
             }
         }
     }
     s
+}
+
+pub fn percent_encode_query_param(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        let is_unreserved =
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
+        if is_unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Blocks secrets, private keys, and sensitive OS/account credential files from being served.
+pub fn is_sensitive_file_path(path: &Path) -> bool {
+    let lower_full = path.to_string_lossy().to_ascii_lowercase();
+    if matches!(
+        lower_full.as_str(),
+        "/etc/passwd"
+            | "/etc/shadow"
+            | "/etc/sudoers"
+            | "/etc/master.passwd"
+            | "/private/etc/passwd"
+            | "/private/etc/shadow"
+            | "/private/etc/sudoers"
+            | "/private/etc/master.passwd"
+    ) {
+        return true;
+    }
+
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy().to_ascii_lowercase();
+            if matches!(s.as_str(), ".ssh" | ".gnupg" | ".aws" | ".kube") {
+                return true;
+            }
+        }
+    }
+
+    let Some(name_os) = path.file_name() else {
+        return false;
+    };
+    let name = name_os.to_string_lossy().to_ascii_lowercase();
+
+    if name == ".env" || name.starts_with(".env.") {
+        let allowed_example = matches!(
+            name.as_str(),
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+        );
+        if !allowed_example {
+            return true;
+        }
+    }
+
+    if matches!(
+        name.as_str(),
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "authorized_keys"
+            | "known_hosts"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | "credentials"
+            | "credentials.json"
+            | "service-account.json"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | ".htpasswd"
+    ) {
+        return true;
+    }
+
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let ext_lower = ext.to_ascii_lowercase();
+        if matches!(
+            ext_lower.as_str(),
+            "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx"
+        ) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns `(viewer_kind, mime)` for a path based on extension and well-known basenames.
+/// Returns `("unknown", "application/octet-stream")` when unrecognized so callers can sniff UTF-8.
+pub fn classify_file_kind_and_mime(path: &Path) -> (&'static str, &'static str) {
+    let base = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if base == "dockerfile" || base.starts_with("dockerfile.") {
+        return ("code", "text/x-dockerfile; charset=utf-8");
+    }
+    if matches!(
+        base.as_str(),
+        "makefile"
+            | "gnumakefile"
+            | "justfile"
+            | "procfile"
+            | "gemfile"
+            | "rakefile"
+            | "brewfile"
+            | "vagrantfile"
+            | "cmakelists.txt"
+    ) {
+        return ("code", "text/plain; charset=utf-8");
+    }
+    if matches!(
+        base.as_str(),
+        "license"
+            | "licence"
+            | "readme"
+            | "changelog"
+            | "authors"
+            | "notice"
+            | "codeowners"
+            | ".gitignore"
+            | ".gitattributes"
+            | ".dockerignore"
+            | ".editorconfig"
+            | ".prettierrc"
+            | ".eslintrc"
+            | ".babelrc"
+            | ".browserslistrc"
+            | ".nvmrc"
+            | ".env.example"
+            | ".env.sample"
+            | ".env.template"
+            | ".env.dist"
+    ) {
+        return ("text", "text/plain; charset=utf-8");
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    match ext.as_deref() {
+        // Markdown
+        Some("md" | "markdown" | "mdx") => ("markdown", "text/markdown; charset=utf-8"),
+
+        // Structured data
+        Some("json" | "geojson" | "webmanifest" | "jsonc") => {
+            ("json", "application/json; charset=utf-8")
+        }
+        Some("jsonl" | "ndjson") => ("json", "application/x-ndjson; charset=utf-8"),
+        Some("csv") => ("csv", "text/csv; charset=utf-8"),
+        Some("tsv") => ("csv", "text/tab-separated-values; charset=utf-8"),
+
+        // Web previewable formats
+        Some("svg") => ("svg", "image/svg+xml"),
+        Some("html" | "htm") => ("html", "text/html; charset=utf-8"),
+
+        // PDF
+        Some("pdf") => ("pdf", "application/pdf"),
+
+        // Images
+        Some("png") => ("image", "image/png"),
+        Some("jpg" | "jpeg" | "jfif") => ("image", "image/jpeg"),
+        Some("gif") => ("image", "image/gif"),
+        Some("webp") => ("image", "image/webp"),
+        Some("avif") => ("image", "image/avif"),
+        Some("bmp") => ("image", "image/bmp"),
+        Some("ico") => ("image", "image/x-icon"),
+        Some("tif" | "tiff") => ("image", "image/tiff"),
+
+        // Video
+        Some("mp4" | "m4v") => ("video", "video/mp4"),
+        Some("webm") => ("video", "video/webm"),
+        Some("mov") => ("video", "video/quicktime"),
+        Some("ogv") => ("video", "video/ogg"),
+        Some("mkv") => ("video", "video/x-matroska"),
+
+        // Audio
+        Some("mp3") => ("audio", "audio/mpeg"),
+        Some("wav") => ("audio", "audio/wav"),
+        Some("ogg" | "oga") => ("audio", "audio/ogg"),
+        Some("m4a") => ("audio", "audio/mp4"),
+        Some("flac") => ("audio", "audio/flac"),
+        Some("aac") => ("audio", "audio/aac"),
+        Some("opus") => ("audio", "audio/opus"),
+        Some("weba") => ("audio", "audio/webm"),
+        Some("aiff" | "aif") => ("audio", "audio/aiff"),
+
+        // Fonts
+        Some("woff2") => ("font", "font/woff2"),
+        Some("woff") => ("font", "font/woff"),
+        Some("ttf") => ("font", "font/ttf"),
+        Some("otf") => ("font", "font/otf"),
+
+        // Code & config
+        Some("rs") => ("code", "text/x-rust; charset=utf-8"),
+        Some("ts" | "mts" | "cts" | "tsx") => ("code", "text/typescript; charset=utf-8"),
+        Some("js" | "mjs" | "cjs" | "jsx") => ("code", "text/javascript; charset=utf-8"),
+        Some("svelte" | "vue" | "astro") => ("code", "text/plain; charset=utf-8"),
+        Some("css") => ("code", "text/css; charset=utf-8"),
+        Some("scss" | "sass" | "less") => ("code", "text/plain; charset=utf-8"),
+        Some("xml" | "xhtml" | "plist" | "xsl" | "xsd") => ("code", "application/xml; charset=utf-8"),
+        Some("yaml" | "yml") => ("code", "text/yaml; charset=utf-8"),
+        Some("toml") => ("code", "application/toml; charset=utf-8"),
+        Some(
+            "py" | "pyi" | "go" | "java" | "kt" | "kts" | "swift" | "c" | "h" | "cpp" | "cc"
+            | "cxx" | "hpp" | "hh" | "cs" | "rb" | "rake" | "php" | "sh" | "bash" | "zsh"
+            | "fish" | "ps1" | "sql" | "graphql" | "gql" | "ini" | "cfg" | "conf" | "properties"
+            | "tf" | "tfvars" | "hcl" | "lua" | "r" | "scala" | "ex" | "exs" | "erl" | "zig"
+            | "dart" | "gradle" | "cmake" | "nix" | "proto" | "prisma" | "diff" | "patch"
+            | "pl" | "pm" | "tex" | "hs" | "clj" | "cljs" | "groovy" | "dockerfile" | "mk"
+            | "make" | "nginx" | "vim" | "wat",
+        ) => ("code", "text/plain; charset=utf-8"),
+
+        // Plain text & logs
+        Some("txt" | "log" | "out" | "rst" | "adoc" | "org" | "lock" | "sum" | "mod") => {
+            ("text", "text/plain; charset=utf-8")
+        }
+
+        // Known binary types
+        Some("zip") => ("binary", "application/zip"),
+        Some("gz" | "tgz") => ("binary", "application/gzip"),
+        Some("tar") => ("binary", "application/x-tar"),
+        Some("7z") => ("binary", "application/x-7z-compressed"),
+        Some("rar") => ("binary", "application/vnd.rar"),
+        Some("wasm") => ("binary", "application/wasm"),
+        Some("sqlite" | "sqlite3" | "db") => ("binary", "application/vnd.sqlite3"),
+        Some("doc") => ("binary", "application/msword"),
+        Some("docx") => (
+            "binary",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        Some("xls") => ("binary", "application/vnd.ms-excel"),
+        Some("xlsx") => (
+            "binary",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+        Some("ppt") => ("binary", "application/vnd.ms-powerpoint"),
+        Some("pptx") => (
+            "binary",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ),
+        Some("dmg" | "pkg" | "exe" | "dll" | "so" | "dylib" | "o" | "a" | "bin" | "pyc" | "class" | "jar") => {
+            ("binary", "application/octet-stream")
+        }
+
+        _ => ("unknown", "application/octet-stream"),
+    }
+}
+
+pub fn is_text_viewer_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "markdown" | "code" | "text" | "json" | "csv" | "svg" | "html"
+    )
 }
 
 pub fn clean_raw_file_path(raw: &str) -> String {
@@ -858,6 +1127,201 @@ pub async fn list_chat_markdown_files(
     })
 }
 
+/// Extracts candidate file paths of ANY type from message text for external-file allowlisting.
+fn extract_any_file_refs_from_text(content: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_candidate = |raw: &str, decode_percent: bool| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_url_like_non_file(trimmed) {
+            return;
+        }
+        let cleaned = clean_raw_file_path_inner(trimmed, decode_percent);
+        if cleaned.is_empty() || cleaned.contains('\n') || cleaned.contains('\r') {
+            return;
+        }
+        let looks_like_path = cleaned.starts_with('/')
+            || cleaned.starts_with("./")
+            || cleaned.starts_with("../")
+            || cleaned.contains('/')
+            || cleaned.contains('.');
+        if !looks_like_path {
+            return;
+        }
+        if seen.insert(cleaned.clone()) {
+            out.push(cleaned);
+        }
+    };
+
+    let mut in_fence = false;
+    let mut fence_char = '`';
+
+    for line in content.lines() {
+        let trimmed_line = line.trim_start();
+        if !in_fence {
+            if trimmed_line.starts_with("```") {
+                in_fence = true;
+                fence_char = '`';
+                continue;
+            } else if trimmed_line.starts_with("~~~") {
+                in_fence = true;
+                fence_char = '~';
+                continue;
+            }
+        } else {
+            if (fence_char == '`' && trimmed_line.starts_with("```"))
+                || (fence_char == '~' && trimmed_line.starts_with("~~~"))
+            {
+                in_fence = false;
+            }
+            continue;
+        }
+
+        // 1. Markdown links: `[...](target)`
+        let mut rest = line;
+        while let Some(idx) = rest.find("](") {
+            let after = &rest[idx + 2..];
+            let mut depth = 1usize;
+            let mut end_idx = None;
+            for (ci, ch) in after.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = Some(ci);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end) = end_idx {
+                let raw_target = after[..end].trim();
+                let target = if let Some(inner) = raw_target.strip_prefix('<') {
+                    inner.split_once('>').map(|(p, _)| p).unwrap_or(raw_target)
+                } else {
+                    raw_target.split_whitespace().next().unwrap_or("")
+                };
+                push_candidate(target, true);
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+
+        // 2. Inline code spans: `` `...` ``
+        let mut code_rest = line;
+        while let Some(start) = code_rest.find('`') {
+            let after_start = &code_rest[start + 1..];
+            if let Some(end) = after_start.find('`') {
+                let inner = after_start[..end].trim();
+                if !inner.is_empty() && !is_url_like_non_file(inner) {
+                    push_candidate(inner, false);
+                }
+                code_rest = &after_start[end + 1..];
+            } else {
+                break;
+            }
+        }
+
+        // 3. `file://` URLs directly in the line
+        let mut file_rest = line;
+        while let Some(idx) = file_rest.find("file://") {
+            let after = &file_rest[idx..];
+            let end = after
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '`' | ',' | ';')
+                })
+                .unwrap_or(after.len());
+            let url = &after[..end];
+            push_candidate(url, true);
+            file_rest = &after[end..];
+        }
+
+        // 4. Bare path tokens in prose
+        for raw_tok in line.split_whitespace() {
+            let tok = strip_token_punctuation(raw_tok);
+            if tok.is_empty() || is_url_like_non_file(tok) {
+                continue;
+            }
+            if let Some(scheme_idx) = tok.find("://") {
+                if !tok[..scheme_idx].eq_ignore_ascii_case("file") {
+                    continue;
+                }
+            }
+            push_candidate(tok, false);
+        }
+    }
+
+    out
+}
+
+fn extract_any_tool_call_files(tc: &ToolCallRecord) -> Vec<String> {
+    let mut raw_paths = Vec::new();
+    if let Some(ref input) = tc.input {
+        collect_paths_from_json_value(input, &mut raw_paths);
+    }
+    if raw_paths.is_empty() && !tc.title.is_empty() {
+        raw_paths.extend(extract_any_file_refs_from_text(&tc.title));
+    }
+    raw_paths
+        .into_iter()
+        .map(|raw| clean_raw_file_path(&raw))
+        .filter(|c| !c.is_empty())
+        .collect()
+}
+
+/// Collects the set of canonical absolute paths outside the workspace that are explicitly
+/// referenced by this chat (any non-sensitive file type).
+fn collect_allowed_external_file_paths(
+    db: &Database,
+    chat_id: &str,
+    canonical_workspace: &Path,
+    include_comments: bool,
+) -> Result<HashSet<PathBuf>, String> {
+    let mut allowed: HashSet<PathBuf> = HashSet::new();
+
+    let mut try_register = |raw: &str| {
+        let cleaned = clean_raw_file_path(raw);
+        if cleaned.is_empty() {
+            return;
+        }
+        let p = PathBuf::from(&cleaned);
+        let joined = if p.is_absolute() {
+            p
+        } else {
+            canonical_workspace.join(&p)
+        };
+        if let Ok(canon) = std::fs::canonicalize(&joined) {
+            if !canon.starts_with(canonical_workspace) && !is_sensitive_file_path(&canon) {
+                allowed.insert(canon);
+            }
+        }
+    };
+
+    let messages = db.list_messages(chat_id)?;
+    for msg in &messages {
+        for tc in &msg.tool_calls {
+            for raw_path in extract_any_tool_call_files(tc) {
+                try_register(&raw_path);
+            }
+        }
+        for raw_path in extract_any_file_refs_from_text(&msg.content) {
+            try_register(&raw_path);
+        }
+    }
+
+    if include_comments {
+        let comments = db.list_doc_comments(chat_id, None)?;
+        for c in &comments {
+            try_register(&c.file_path);
+        }
+    }
+
+    Ok(allowed)
+}
+
 /// Collects the set of canonical absolute paths outside the workspace that are explicitly
 /// referenced by this chat (via tool calls, message content, and optionally existing `doc_comments`).
 fn collect_allowed_external_paths(
@@ -913,9 +1377,9 @@ fn collect_allowed_external_paths(
 /// Validates that `raw_path` is permitted for creating a `doc_comment` in this chat, and
 /// returns its canonical path key.
 ///
-/// Only accepts `.md`/`.markdown`/`.mdx`/`.txt` paths that are either inside the chat workspace
-/// or already allowlisted by the chat's persisted messages/tool calls (never self-allowlisted via
-/// `doc_comments`).
+/// Accepts non-sensitive text/code/markdown/structured files inside the chat workspace or
+/// explicitly referenced by the chat's persisted messages/tool calls (never self-allowlisted
+/// via `doc_comments`).
 pub fn validate_comment_file_path(
     db: &Database,
     chat_id: &str,
@@ -955,11 +1419,16 @@ pub fn validate_comment_file_path(
         }
     };
 
-    let resolved_str = resolved.to_string_lossy();
-    if !is_allowed_external_extension(&resolved_str) {
+    if is_sensitive_file_path(&resolved) {
         return Err(ReadMarkdownError::Forbidden(
-            "Access denied: comments are only allowed on markdown and text files (.md, .markdown, .mdx, .txt)"
-                .to_string(),
+            "Access denied: sensitive files cannot be commented on".to_string(),
+        ));
+    }
+
+    let (kind, _mime) = classify_file_kind_and_mime(&resolved);
+    if !is_text_viewer_kind(kind) && kind != "unknown" {
+        return Err(ReadMarkdownError::Forbidden(
+            "Access denied: inline comments are only allowed on text and code files".to_string(),
         ));
     }
 
@@ -970,8 +1439,9 @@ pub fn validate_comment_file_path(
                 "Access denied: file_path is outside the chat workspace".to_string(),
             ));
         }
-        let allowed = collect_allowed_external_paths(db, chat_id, &canonical_workspace, false)
-            .map_err(ReadMarkdownError::Internal)?;
+        let allowed =
+            collect_allowed_external_file_paths(db, chat_id, &canonical_workspace, false)
+                .map_err(ReadMarkdownError::Internal)?;
         if !allowed.contains(&resolved) {
             return Err(ReadMarkdownError::Forbidden(
                 "Access denied: external file is not referenced in this chat".to_string(),
@@ -986,6 +1456,338 @@ pub fn validate_comment_file_path(
         ));
     }
     Ok(key)
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedChatFile {
+    pub canonical_target: PathBuf,
+    pub path_key: String,
+    pub display_path: String,
+    pub name: String,
+    pub outside_workspace: bool,
+}
+
+/// Validates and resolves access to any viewable file for the chat file viewer.
+pub async fn resolve_chat_file_access(
+    db: &Database,
+    chat_id: &str,
+    workspace_root: &Path,
+    raw_path: &str,
+) -> Result<ResolvedChatFile, ReadMarkdownError> {
+    if raw_path.contains('\0') {
+        return Err(ReadMarkdownError::BadRequest("Invalid path".to_string()));
+    }
+    let cleaned = clean_raw_file_path(raw_path);
+    if cleaned.is_empty() || cleaned.contains('\0') {
+        return Err(ReadMarkdownError::BadRequest(
+            "Query parameter 'path' is required".to_string(),
+        ));
+    }
+
+    let canonical_workspace =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| lexical_normalize(workspace_root));
+
+    let candidate = PathBuf::from(&cleaned);
+    let joined = if candidate.is_absolute() {
+        candidate
+    } else {
+        canonical_workspace.join(&candidate)
+    };
+
+    let canonical_target = match std::fs::canonicalize(&joined) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let lex = lexical_normalize(&joined);
+            if !lex.starts_with(&canonical_workspace) {
+                return Err(ReadMarkdownError::Forbidden(
+                    "Access denied: path is outside the chat workspace".to_string(),
+                ));
+            }
+            return Err(ReadMarkdownError::NotFound(format!(
+                "File not found: {cleaned}"
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(ReadMarkdownError::Forbidden(format!(
+                "Access denied: {e}"
+            )));
+        }
+        Err(e) => {
+            return Err(ReadMarkdownError::BadRequest(format!(
+                "Invalid path '{cleaned}': {e}"
+            )));
+        }
+    };
+
+    let outside_workspace = !canonical_target.starts_with(&canonical_workspace);
+
+    if !outside_workspace {
+        if let Ok(m) = tokio::fs::metadata(&canonical_target).await {
+            if !m.is_file() {
+                return Err(ReadMarkdownError::BadRequest(
+                    "Path must point to a regular file".to_string(),
+                ));
+            }
+        }
+    }
+
+    if is_sensitive_file_path(&canonical_target) {
+        return Err(ReadMarkdownError::Forbidden(
+            "Access denied: sensitive credential and environment files cannot be viewed"
+                .to_string(),
+        ));
+    }
+
+    if outside_workspace {
+        let allowed =
+            collect_allowed_external_file_paths(db, chat_id, &canonical_workspace, true)
+                .map_err(ReadMarkdownError::Internal)?;
+        if !allowed.contains(&canonical_target) {
+            return Err(ReadMarkdownError::Forbidden(
+                "Access denied: external file is not referenced in this chat".to_string(),
+            ));
+        }
+    }
+
+    let (path_key, display_path, outside_flag) =
+        format_path_fields(&canonical_target, &canonical_workspace);
+    let name = file_basename(&canonical_target, &path_key);
+
+    Ok(ResolvedChatFile {
+        canonical_target,
+        path_key,
+        display_path,
+        name,
+        outside_workspace: outside_flag,
+    })
+}
+
+fn looks_like_utf8_text(sample: &[u8]) -> bool {
+    if sample.is_empty() {
+        return true;
+    }
+    if sample.contains(&0u8) {
+        return false;
+    }
+    // Check prefix up to valid UTF-8 boundary (sample may be cut mid-codepoint if truncated).
+    match std::str::from_utf8(sample) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
+    }
+}
+
+pub async fn open_chat_file_raw(
+    db: &Database,
+    chat_id: &str,
+    workspace_root: &Path,
+    raw_path: &str,
+) -> Result<(ResolvedChatFile, tokio::fs::File, std::fs::Metadata, &'static str, &'static str), ReadMarkdownError> {
+    let resolved = resolve_chat_file_access(db, chat_id, workspace_root, raw_path).await?;
+    let file = tokio::fs::File::open(&resolved.canonical_target)
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                ReadMarkdownError::NotFound(format!("File not found: {}", resolved.display_path))
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                ReadMarkdownError::Forbidden(format!("Access denied: {e}"))
+            }
+            _ => ReadMarkdownError::Internal(format!("Failed to open file: {e}")),
+        })?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|e| ReadMarkdownError::Internal(format!("Failed to inspect file: {e}")))?;
+    if !meta.is_file() {
+        return Err(ReadMarkdownError::BadRequest(
+            "Path must point to a regular file".to_string(),
+        ));
+    }
+    if meta.len() > MAX_RAW_SERVE_BYTES {
+        return Err(ReadMarkdownError::PayloadTooLarge(format!(
+            "File exceeds the maximum streamable size of {} bytes",
+            MAX_RAW_SERVE_BYTES
+        )));
+    }
+    let (mut kind, mut mime) = classify_file_kind_and_mime(&resolved.canonical_target);
+    if kind == "unknown" {
+        kind = "binary";
+        mime = "application/octet-stream";
+    }
+    Ok((resolved, file, meta, kind, mime))
+}
+
+pub async fn read_chat_file(
+    db: &Database,
+    chat_id: &str,
+    workspace_root: &Path,
+    raw_path: &str,
+) -> Result<FileViewerContent, ReadMarkdownError> {
+    let resolved = resolve_chat_file_access(db, chat_id, workspace_root, raw_path).await?;
+    let mut file = tokio::fs::File::open(&resolved.canonical_target)
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                ReadMarkdownError::NotFound(format!("File not found: {}", resolved.display_path))
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                ReadMarkdownError::Forbidden(format!("Access denied: {e}"))
+            }
+            _ => ReadMarkdownError::Internal(format!("Failed to open file: {e}")),
+        })?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|e| ReadMarkdownError::Internal(format!("Failed to inspect file: {e}")))?;
+    if !meta.is_file() {
+        return Err(ReadMarkdownError::BadRequest(
+            "Path must point to a regular file".to_string(),
+        ));
+    }
+
+    let byte_size = meta.len();
+    let modified_at = meta
+        .modified()
+        .ok()
+        .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
+    let extension = resolved
+        .canonical_target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    let (mut kind, mut mime) = classify_file_kind_and_mime(&resolved.canonical_target);
+
+    // Sniff unknown extensions to distinguish UTF-8 text files (like LICENSE, Procfile, custom configs) from binaries.
+    let mut sniff_buf: Vec<u8> = Vec::new();
+    if kind == "unknown" {
+        let sniff_len = byte_size.min(8192);
+        sniff_buf.reserve(sniff_len as usize);
+        (&mut file)
+            .take(sniff_len)
+            .read_to_end(&mut sniff_buf)
+            .await
+            .map_err(|e| ReadMarkdownError::Internal(format!("Failed to read file: {e}")))?;
+        if looks_like_utf8_text(&sniff_buf) {
+            kind = "text";
+            mime = "text/plain; charset=utf-8";
+        } else {
+            kind = "binary";
+            mime = "application/octet-stream";
+        }
+    }
+
+    let resolved_path = resolved.canonical_target.to_string_lossy().to_string();
+    let raw_url = format!(
+        "/api/chats/{}/files/raw?path={}",
+        percent_encode_query_param(chat_id),
+        percent_encode_query_param(&resolved.path_key)
+    );
+
+    if is_text_viewer_kind(kind) {
+        let truncated = byte_size > MAX_READ_BYTES;
+        let read_cap = if truncated {
+            MAX_TEXT_PREVIEW_BYTES
+        } else {
+            MAX_READ_BYTES
+        };
+        let remaining = read_cap.saturating_sub(sniff_buf.len() as u64);
+        let mut bytes = sniff_buf;
+        if remaining > 0 {
+            file.take(remaining)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|e| ReadMarkdownError::Internal(format!("Failed to read file: {e}")))?;
+        }
+        // If we truncated mid-codepoint, trim trailing incomplete UTF-8 sequence cleanly.
+        let text = if truncated {
+            match std::str::from_utf8(&bytes) {
+                Ok(s) => s.to_string(),
+                Err(e) if e.error_len().is_none() => {
+                    String::from_utf8_lossy(&bytes[..e.valid_up_to()]).to_string()
+                }
+                Err(_) => String::from_utf8_lossy(&bytes).to_string(),
+            }
+        } else {
+            String::from_utf8_lossy(&bytes).to_string()
+        };
+        let line_count = if text.is_empty() {
+            0
+        } else {
+            text.lines().count()
+        };
+        let content_hash = if !truncated {
+            Some(sha256_hex(&bytes))
+        } else {
+            None
+        };
+        return Ok(FileViewerContent {
+            path: resolved.path_key,
+            resolved_path,
+            display_path: resolved.display_path,
+            name: resolved.name,
+            extension,
+            mime: mime.to_string(),
+            viewer_kind: kind.to_string(),
+            content: Some(text),
+            raw_url,
+            modified_at,
+            byte_size,
+            line_count,
+            content_hash,
+            is_markdown: kind == "markdown",
+            supports_comments: true,
+            truncated,
+            outside_workspace: resolved.outside_workspace,
+        });
+    }
+
+    // Binary / media / PDF / font: avoid loading large blobs into JSON; compute hash only for modest sizes.
+    let content_hash = if byte_size <= MAX_HASH_BYTES_FOR_BINARY {
+        let mut ctx = Context::new(&SHA256);
+        if !sniff_buf.is_empty() {
+            ctx.update(&sniff_buf);
+        }
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file
+                .read(&mut buf)
+                .await
+                .map_err(|e| ReadMarkdownError::Internal(format!("Failed to read file: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            ctx.update(&buf[..n]);
+        }
+        let digest = ctx.finish();
+        let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+        for b in digest.as_ref() {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        Some(hex)
+    } else {
+        None
+    };
+
+    Ok(FileViewerContent {
+        path: resolved.path_key,
+        resolved_path,
+        display_path: resolved.display_path,
+        name: resolved.name,
+        extension,
+        mime: mime.to_string(),
+        viewer_kind: kind.to_string(),
+        content: None,
+        raw_url,
+        modified_at,
+        byte_size,
+        line_count: 0,
+        content_hash,
+        is_markdown: false,
+        supports_comments: false,
+        truncated: false,
+        outside_workspace: resolved.outside_workspace,
+    })
 }
 
 pub async fn read_chat_markdown_file(
