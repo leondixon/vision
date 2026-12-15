@@ -691,7 +691,9 @@
         onfocus={() => (focusedChatId = chat.id)}
         onclick={() => void store.selectChat(chat.id)}
       >
-        <ChatStatusIcon {status} seed={chat.id} size={15} class="sb-status-icon" />
+        {#if status === 'running' || status === 'needs_input'}
+          <ChatStatusIcon {status} seed={chat.id} size={15} class="sb-status-icon" />
+        {/if}
         <span class="sb-chat-title" class:unread>{chat.title}</span>
         {#if beside}
           <span class="sb-beside-badge" title="Open in split view">
@@ -885,6 +887,7 @@
         {@const railActive = !teamView && store.activeChatId === chat.id}
         {@const railUnread = !railActive && store.isChatUnread(chat.id)}
         {@const railAttention = swarmStore.attentionCountForChat(chat.id)}
+        {@const railStatus = getChatStatus(chat.id)}
         <li>
           <button
             type="button"
@@ -895,7 +898,13 @@
             data-tip={chat.title}
             onclick={() => void store.selectChat(chat.id)}
           >
-            <ChatStatusIcon status={getChatStatus(chat.id)} seed={chat.id} size={16} />
+            {#if railStatus === 'running' || railStatus === 'needs_input'}
+              <ChatStatusIcon status={railStatus} seed={chat.id} size={16} />
+            {:else}
+              <span class="rail-chat-initial" aria-hidden="true">
+                {(chat.title || 'C').trim().charAt(0).toUpperCase()}
+              </span>
+            {/if}
             {#if railAttention > 0}
               <span class="rail-attention" aria-hidden="true">▲</span>
             {:else if railUnread}
@@ -1889,6 +1898,18 @@
 
   .rail-chat {
     position: relative;
+  }
+
+  .rail-chat-initial {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1;
+    color: var(--text-secondary);
+  }
+
+  .rail-chat.active .rail-chat-initial,
+  .rail-chat:hover .rail-chat-initial {
+    color: var(--text-primary);
   }
 
   .rail-attention {
