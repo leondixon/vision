@@ -2,6 +2,7 @@
   import { onMount, tick, untrack } from 'svelte';
   import { ChevronRight, Copy, Check } from 'lucide-svelte';
   import { registerEscapeLayer } from '../../escapeStack';
+  import RobotAvatar from '../RobotAvatar.svelte';
   import {
     swarmStore,
     relativeTime,
@@ -695,6 +696,7 @@
     {#if stateFilter === 'all'}
       {@const coordOpen = isExpanded('coordinator')}
       {@const coordState = coordinatorMember?.state ?? (isFinished ? 'stopped' : 'live')}
+      {@const coordAv = swarmStore.memberAvatar('coordinator')}
       <li id="swarm-member-coordinator" class="row coordinator" class:open={coordOpen} class:highlight={flashName === 'coordinator'}>
         <button
           id="swarm-member-btn-coordinator"
@@ -706,6 +708,15 @@
         >
           <ChevronRight class="chev" size={12} aria-hidden="true" />
           {@render stateGlyph(coordState)}
+          <RobotAvatar
+            avatar={coordAv.avatar}
+            accent={coordAv.accent}
+            hueRotate={coordAv.hueRotate}
+            saturate={coordAv.saturate}
+            name="AI Coordinator"
+            size={20}
+            rounded="rounded"
+          />
           <span class="row-name">AI Coordinator</span>
           <span class="row-model">{coordinatorMember ? shortModel(coordinatorMember) : 'orchestrator'}</span>
           <span class="row-activity">
@@ -746,6 +757,7 @@
       {@const open = isExpanded(m.name)}
       {@const card = teamCard(m.name)}
       {@const brief = snapshot?.plan.tasks[m.name] ?? ''}
+      {@const av = swarmStore.memberAvatar(m.name)}
       <li
         id={`swarm-member-${m.name}`}
         class="row"
@@ -764,6 +776,15 @@
         >
           <ChevronRight class="chev" size={12} aria-hidden="true" />
           {@render stateGlyph(vs)}
+          <RobotAvatar
+            avatar={av.avatar}
+            accent={av.accent}
+            hueRotate={av.hueRotate}
+            saturate={av.saturate}
+            name={m.name}
+            size={20}
+            rounded="rounded"
+          />
           <span class="row-name">@{m.name}</span>
           <span class="row-model" title={`${FAMILY_LABEL[m.family]} · ${m.backend} · ${m.model}`}>{shortModel(m)}</span>
           <span class="row-activity" class:attn={!!reason}>{oneLine(m, reason)}</span>

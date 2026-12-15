@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getRobotAvatar, resolvePersonaAvatar } from '../robotAvatars';
+  import { avatarImageFilter, getRobotAvatar, resolvePersonaAvatar } from '../robotAvatars';
 
   interface Props {
     avatar?: string | null;
@@ -7,6 +7,10 @@
     name?: string;
     initials?: string;
     accent?: string;
+    /** CSS hue-rotate degrees for themed color variations of the base robot sprites. */
+    hueRotate?: number;
+    /** CSS saturate multiplier paired with hueRotate. */
+    saturate?: number;
     size?: number;
     /** Hide from assistive tech when a visible name sits next to the avatar. */
     decorative?: boolean;
@@ -20,6 +24,8 @@
     name,
     initials,
     accent,
+    hueRotate = 0,
+    saturate = 1,
     size = 32,
     decorative = true,
     rounded = 'circle',
@@ -28,6 +34,7 @@
 
   const def = $derived(getRobotAvatar(resolvePersonaAvatar({ id: personaId, name, avatar })));
   const src = $derived(def?.src ?? '');
+  const imgFilter = $derived(avatarImageFilter(hueRotate, saturate));
   // Tracks the specific src that failed so switching avatars retries the image.
   let failedSrc = $state<string | null>(null);
   const failed = $derived(!src || failedSrc === src);
@@ -61,6 +68,7 @@
       height={size}
       draggable="false"
       decoding="async"
+      style:filter={imgFilter ?? null}
       onerror={() => (failedSrc = src)}
     />
   {/if}

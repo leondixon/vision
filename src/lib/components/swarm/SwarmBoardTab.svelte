@@ -8,6 +8,7 @@
     SWARM_STATE_LABEL
   } from '../../stores/swarm.svelte';
   import { store } from '../../stores/app.svelte';
+  import RobotAvatar from '../RobotAvatar.svelte';
   import { handleMarkdownClickEvent, renderMarkdown } from '../../markdown';
   import { scrollBehavior, stickToBottom, type StickToBottomController } from '../../stickToBottom';
   import type {
@@ -952,6 +953,7 @@
         {/each}
       </div>
       {#if authorFilter}
+        {@const filterAv = swarmStore.memberAvatar(authorFilter)}
         <span class="author-filter">
           <button
             type="button"
@@ -959,7 +961,18 @@
             title={`Show member @${authorFilter}`}
             aria-label={`Filtering by @${authorFilter}. Show member`}
             onclick={() => authorFilter && selectMember(authorFilter)}
-          >@{authorFilter}</button>
+          >
+            <RobotAvatar
+              avatar={filterAv.avatar}
+              accent={filterAv.accent}
+              hueRotate={filterAv.hueRotate}
+              saturate={filterAv.saturate}
+              name={authorFilter}
+              size={14}
+              rounded="rounded"
+            />
+            @{authorFilter}
+          </button>
           <button
             type="button"
             class="author-filter-clear"
@@ -1052,6 +1065,7 @@
             {@const replies = repliesTo.get(msg.seq) ?? []}
             {@const fromCoordinator = msg.author === ME}
             {@const fromUi = fromCoordinator && uiSeqSet.has(msg.seq)}
+            {@const authorAv = swarmStore.memberAvatar(msg.author)}
             {@const quota = isQuotaPost(msg)}
             {#if firstUnreadSeq === msg.seq}
               <div class="unread-divider" role="separator" aria-label={`${unreadCount} new since you left`}>
@@ -1088,7 +1102,20 @@
                     ? `Clear author filter @${msg.author}`
                     : `Filter posts by @${msg.author}`}
                   onclick={() => toggleAuthorFilter(msg.author)}
-                >@{msg.author}</button>
+                >
+                  {#if !fromUi}
+                    <RobotAvatar
+                      avatar={authorAv.avatar}
+                      accent={authorAv.accent}
+                      hueRotate={authorAv.hueRotate}
+                      saturate={authorAv.saturate}
+                      name={msg.author}
+                      size={15}
+                      rounded="rounded"
+                    />
+                  {/if}
+                  <span>@{msg.author}</span>
+                </button>
                 {#if fromUi}
                   <span class="who-badge ui">You (UI)</span>
                 {:else if fromCoordinator}
@@ -1467,7 +1494,10 @@
   }
 
   .author-filter-name {
-    padding: 0 4px 0 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 4px 0 6px;
   }
 
   .author-filter-clear {
@@ -1822,7 +1852,10 @@
   }
 
   .author-pill {
-    padding: 1px 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 1px 6px 1px 3px;
     border-radius: 999px;
     background: transparent;
     color: var(--text-strong);

@@ -1,7 +1,9 @@
 <script lang="ts">
-  import { Network, ChevronRight, PanelRightClose, Check, Square } from 'lucide-svelte';
+  import { ChevronRight, PanelRightClose, Check, Square } from 'lucide-svelte';
   import { summarizeClankCard } from '../clankCard';
+  import { resolveSwarmMemberAvatar } from '../robotAvatars';
   import type { SwarmMeta, SwarmSnapshot } from '../swarmTypes';
+  import RobotAvatar from './RobotAvatar.svelte';
 
   interface Props {
     swarm: SwarmMeta;
@@ -20,6 +22,7 @@
   const isStopped = $derived(status === 'stopped');
   const title = $derived(swarm.title?.trim() || 'Clank');
   const card = $derived(summarizeClankCard(swarm, snapshot, { attentionCount }));
+  const cardAvatar = $derived(resolveSwarmMemberAvatar(swarm.id, 'coordinator'));
   const statusText = $derived(card.statusLabel);
   const summary = $derived(card.summaryLine);
   const ariaLabel = $derived(
@@ -39,7 +42,15 @@
   onclick={onToggle}
 >
   <span class="clank-icon" aria-hidden="true">
-    <Network size={15} />
+    <RobotAvatar
+      avatar={cardAvatar.avatar}
+      accent={cardAvatar.accent}
+      hueRotate={cardAvatar.hueRotate}
+      saturate={cardAvatar.saturate}
+      name={title}
+      size={30}
+      rounded="rounded"
+    />
   </span>
 
   <span class="clank-body">

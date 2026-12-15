@@ -2,6 +2,11 @@ import { untrack } from 'svelte';
 import * as swarmApi from '../swarmApi';
 import { resolveAttachmentUrl } from '../api';
 import { applyBoardPostToSnapshot } from '../clankCard';
+import {
+  resolveSwarmMemberAvatar,
+  resolveSwarmMemberAvatars,
+  type SwarmMemberAvatar
+} from '../robotAvatars';
 import type {
   AddSwarmMemberRequest,
   AddSwarmMemberResponse,
@@ -371,6 +376,25 @@ export class SwarmStore {
 
   memberByName(name: string): SwarmMember | null {
     return this.snapshot?.members.find((m) => m.name === name) ?? null;
+  }
+
+  /** Distinct themed robot avatars for every member of the active clank. */
+  memberAvatars = $derived.by<Record<string, SwarmMemberAvatar>>(() => {
+    const snap = this.snapshot;
+    if (!snap) return {};
+    const names: string[] = ['coordinator'];
+    for (const m of snap.members) names.push(m.name);
+    for (const c of snap.overview.team) names.push(c.name);
+    for (const t of snap.overview.threads) {
+      for (const task of t.tasks) names.push(task.member);
+    }
+    return resolveSwarmMemberAvatars(snap.meta.id, names);
+  });
+
+  memberAvatar(name: string): SwarmMemberAvatar {
+    const hit = this.memberAvatars[name];
+    if (hit) return hit;
+    return resolveSwarmMemberAvatar(this.snapshot?.meta.id ?? 'clank', name);
   }
 
   /** Start the shared 30s clock; returns a release function (ref-counted). */

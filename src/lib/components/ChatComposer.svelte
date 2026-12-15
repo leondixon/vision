@@ -43,6 +43,7 @@
     matchSlashTrigger,
     tokenizeSlashSkills
   } from '../slashSkills';
+  import RobotAvatar from './RobotAvatar.svelte';
   import { getPermissionModesForAgent, resolveActivePermissionMode } from '../permissions';
   import { prefersReducedMotion } from '../stickToBottom';
   import { store } from '../stores/app.svelte';
@@ -1036,7 +1037,12 @@
             <div class="queue-item-body">
               <span class="queue-item-text" title={item.content || preview}>
                 {#each previewSegments as seg}
-                  {#if seg.skill}
+                  {#if seg.skill && seg.skill.name.toLowerCase() === 'clank'}
+                    <span class="skill-token clank-skill-pill">
+                      <RobotAvatar avatar="roger" accent="#e5a928" size={14} rounded="rounded" />
+                      <span>{seg.text}</span>
+                    </span>
+                  {:else if seg.skill}
                     <span class="skill-token">{seg.text}</span>
                   {:else}
                     {seg.text}
@@ -1280,6 +1286,9 @@
               onclick={() => selectSlashSkill(skill)}
             >
               <div class="slash-item-top">
+                {#if skill.name.toLowerCase() === 'clank'}
+                  <RobotAvatar avatar="roger" accent="#e5a928" size={16} rounded="rounded" />
+                {/if}
                 <span class="slash-item-name">/{skill.name}</span>
                 {#if skill.argument_hint}
                   <span class="slash-item-hint">{skill.argument_hint}</span>
@@ -2031,6 +2040,18 @@
   .skill-token {
     color: var(--skill-blue);
     font-weight: 500;
+  }
+
+  .clank-skill-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 0 6px 0 3px;
+    margin: 0 1px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--skill-blue) 28%, var(--border-subtle));
+    background: color-mix(in srgb, var(--bg-elevated) 85%, transparent);
+    vertical-align: -2px;
   }
 
   .ctx-strip {

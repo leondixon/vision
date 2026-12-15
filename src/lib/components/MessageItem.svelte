@@ -37,6 +37,7 @@
   import { extractEditedFiles, fileBasename, filterVisibleToolCalls, isFailedStatus, summarizeToolSteps } from '../toolSteps';
   import { parseFormattedQuestionAnswers } from '../questionOptions';
   import { tokenizeSlashSkills } from '../slashSkills';
+  import RobotAvatar from './RobotAvatar.svelte';
   import { store } from '../stores/app.svelte';
   import { terminalStore } from '../stores/terminal.svelte';
   import type { Attachment, ChatMarkdownFile, ChatMessage } from '../types';
@@ -859,7 +860,10 @@
               {/each}
             </div>
           {:else}
-            <div class="user-bubble selectable">{#each userSegments as seg}{#if seg.skill}<span
+            <div class="user-bubble selectable">{#each userSegments as seg}{#if seg.skill && seg.skill.name.toLowerCase() === 'clank'}<span
+                  class="skill-token clank-skill-pill"
+                  title={seg.skill.description || `Skill: /${seg.skill.name}`}
+                ><RobotAvatar avatar="roger" accent="#e5a928" size={16} rounded="rounded" /><span>{seg.text}</span></span>{:else if seg.skill}<span
                   class="skill-token"
                   title={seg.skill.description || `Skill: /${seg.skill.name}`}
                 >{seg.text}</span>{:else}{seg.text}{/if}{/each}</div>
@@ -1399,6 +1403,19 @@
   .skill-token {
     color: var(--skill-blue);
     font-weight: 500;
+  }
+
+  .clank-skill-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 1px 8px 1px 4px;
+    margin: 0 2px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--skill-blue) 28%, var(--border-subtle));
+    background: color-mix(in srgb, var(--bg-elevated) 85%, transparent);
+    vertical-align: -2px;
+    line-height: 1.35;
   }
 
   /* Rich-markdown rules below are global so ChatView's live streaming text renders identically. */

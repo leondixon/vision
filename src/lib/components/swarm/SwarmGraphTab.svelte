@@ -3,6 +3,8 @@
   import { X, Users, Minus, Plus, Maximize2, MessagesSquare, HelpCircle } from 'lucide-svelte';
   import { registerEscapeLayer } from '../../escapeStack';
   import { listenOutsideClick } from '../../outsideClick';
+  import { avatarImageFilter, getRobotAvatar } from '../../robotAvatars';
+  import RobotAvatar from '../RobotAvatar.svelte';
   import {
     swarmStore,
     relativeTime,
@@ -896,6 +898,9 @@
               >
                 <path d="M0,1 L9,5 L0,9 z" class="arrow hl" />
               </marker>
+              <clipPath id={`${uid}-avatar-clip`}>
+                <rect x="10" y="13" width="24" height="24" rx="6" />
+              </clipPath>
             </defs>
 
             <g class="spawn-layer" aria-hidden="true">
@@ -959,6 +964,9 @@
                   {@const pw = 12 + posts.length * 6}
                   {@const sibs = siblingsOf(n.id)}
                   {@const kids = layout.children.get(n.id)?.length ?? 0}
+                  {@const av = swarmStore.memberAvatar(n.id)}
+                  {@const avDef = getRobotAvatar(av.avatar)}
+                  {@const avFilter = avatarImageFilter(av.hueRotate, av.saturate)}
                   <g
                     class="node fam-{n.family} st-{n.state}"
                     class:selected={isSel}
@@ -990,10 +998,34 @@
                       <rect class="attn-ring" x="-3" y="-3" width={NW + 6} height={NH + 6} rx="12" />
                     {/if}
                     <rect class="node-bg" width={NW} height={NH} rx="10" />
-                    <rect class="node-accent" x="0" y="8" width="4" height={NH - 16} rx="2" />
-                    <text class="node-glyph st-{vs}" x="16" y="22" text-anchor="middle">{SWARM_STATE_GLYPH[vs]}</text>
-                    <text class="node-name" x="26" y="22">{trunc(n.label || n.id, nameChars(n))}</text>
-                    <text class="node-sub" x="12" y="41">{trunc(subtitle(n), 22)}</text>
+                    <rect class="node-accent" x="0" y="8" width="4" height={NH - 16} rx="2" style:fill={av.accent} />
+                    {#if avDef}
+                      <rect x="10" y="13" width="24" height="24" rx="6" fill="#151619" />
+                      <image
+                        href={avDef.src}
+                        x="10"
+                        y="13"
+                        width="24"
+                        height="24"
+                        clip-path={`url(#${uid}-avatar-clip)`}
+                        style:filter={avFilter ?? null}
+                        style:image-rendering="pixelated"
+                      />
+                      <rect
+                        x="10"
+                        y="13"
+                        width="24"
+                        height="24"
+                        rx="6"
+                        fill="none"
+                        stroke={av.accent}
+                        stroke-opacity="0.7"
+                        stroke-width="1.25"
+                      />
+                    {/if}
+                    <text class="node-glyph st-{vs}" x="43" y="22" text-anchor="middle">{SWARM_STATE_GLYPH[vs]}</text>
+                    <text class="node-name" x="51" y="22">{trunc(n.label || n.id, Math.max(6, nameChars(n) - 3))}</text>
+                    <text class="node-sub" x="40" y="40">{trunc(subtitle(n), 16)}</text>
                     {#if n.post_count > 0}
                       <g class="posts" transform={`translate(${NW - 8 - pw},10)`}>
                         <rect width={pw} height="14" rx="7" />
@@ -1037,6 +1069,7 @@
             {@const n = nodeById.get(id)}
             {#if n}
               {@const vs = vstate(n)}
+              {@const av = swarmStore.memberAvatar(n.id)}
               {@const mIn = mentionLinks.filter((m) => m.to === id).reduce((s, m) => s + m.count, 0)}
               {@const mOut = mentionLinks.filter((m) => m.from === id).reduce((s, m) => s + m.count, 0)}
               <tr class:selected={selectedId === id}>
@@ -1047,7 +1080,18 @@
                     style:padding-left={`${(depthOf.get(id) ?? 0) * 10}px`}
                     aria-pressed={selectedId === id}
                     onclick={() => toggleNode(id)}
-                  >@{n.label || n.id}</button>
+                  >
+                    <RobotAvatar
+                      avatar={av.avatar}
+                      accent={av.accent}
+                      hueRotate={av.hueRotate}
+                      saturate={av.saturate}
+                      name={n.label || n.id}
+                      size={16}
+                      rounded="rounded"
+                    />
+                    <span>@{n.label || n.id}</span>
+                  </button>
                 </th>
                 <td>{layout.parentOf.get(id) ? `@${layout.parentOf.get(id)}` : '—'}</td>
                 <td class="state-cell">
@@ -1712,6 +1756,9 @@
   }
 
   .row-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     border: none;
     background: transparent;
     color: var(--text-strong);

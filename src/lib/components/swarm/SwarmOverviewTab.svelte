@@ -19,6 +19,7 @@
     SWARM_STATE_LABEL
   } from '../../stores/swarm.svelte';
   import { store } from '../../stores/app.svelte';
+  import RobotAvatar from '../RobotAvatar.svelte';
   import type {
     SwarmMemberState,
     SwarmScreenshotRef,
@@ -223,6 +224,7 @@
                   {#each thread.tasks as task, i (`${task.member}:${i}`)}
                     {@const st = taskState(task)}
                     {@const vs = visual(task.member, st)}
+                    {@const av = swarmStore.memberAvatar(task.member)}
                     <li class="task" class:done={task.done}>
                       <span class="task-icon" aria-hidden="true">
                         {#if task.done}
@@ -239,12 +241,21 @@
                         <button
                           type="button"
                           class="member-chip"
+                          style:--member-accent={av.accent}
                           onclick={() => onSelectMember?.(task.member)}
                           aria-label={`View member ${task.member} (${stateLabel(vs)})`}
                           title={`${task.member} · ${stateLabel(vs)}`}
                         >
-                          <span class="st-glyph st-{vs ?? 'unknown'}" aria-hidden="true">{vs ? SWARM_STATE_GLYPH[vs] : '·'}</span>
-                          @{task.member}
+                          <RobotAvatar
+                            avatar={av.avatar}
+                            accent={av.accent}
+                            hueRotate={av.hueRotate}
+                            saturate={av.saturate}
+                            name={task.member}
+                            size={15}
+                            rounded="rounded"
+                          />
+                          <span class="member-chip-name">{task.member}</span>
                         </button>
                         {#if task.done && task.last_done_seq != null}
                           {@const seq = task.last_done_seq}
@@ -280,6 +291,7 @@
             {@const member = swarmStore.memberByName(m.name)}
             {@const activeIso = member ? lastActiveAt(member) : (m.activity?.updated_at ?? null)}
             {@const ago = relativeTime(activeIso, swarmStore.nowMs)}
+            {@const av = swarmStore.memberAvatar(m.name)}
             <li>
               <button
                 type="button"
@@ -288,7 +300,18 @@
                 onclick={() => onSelectMember?.(m.name)}
                 aria-label={`${m.name}, ${m.role || 'member'}, ${shortModel(m.model)}, ${m.state}${reason ? `, needs attention: ${reason}` : ''}${ago ? `, last active ${ago}` : ''}. View in Members`}
               >
-                <span class="st-glyph lg st-{vs}" aria-hidden="true">{SWARM_STATE_GLYPH[vs]}</span>
+                <span class="team-avatar-wrap" aria-hidden="true">
+                  <RobotAvatar
+                    avatar={av.avatar}
+                    accent={av.accent}
+                    hueRotate={av.hueRotate}
+                    saturate={av.saturate}
+                    name={m.name}
+                    size={32}
+                    rounded="rounded"
+                  />
+                  <span class="st-badge st-{vs}">{SWARM_STATE_GLYPH[vs]}</span>
+                </span>
                 <span class="team-main">
                   <span class="team-line">
                     <span class="team-name">{m.name}</span>
@@ -328,6 +351,7 @@
           {#each overview.screenshots as shot, i (shotKey(shot, i))}
             {@const key = shotKey(shot, i)}
             {@const src = swarmShotSrc(shot.path)}
+            {@const shotAv = swarmStore.memberAvatar(shot.author)}
             <li class="shot">
               <button
                 type="button"
@@ -352,7 +376,18 @@
               <div class="shot-info">
                 <span class="shot-caption" title={shot.caption}>{shot.caption || baseName(shot.path)}</span>
                 <span class="shot-meta">
-                  <span>@{shot.author}</span>
+                  <span class="shot-author">
+                    <RobotAvatar
+                      avatar={shotAv.avatar}
+                      accent={shotAv.accent}
+                      hueRotate={shotAv.hueRotate}
+                      saturate={shotAv.saturate}
+                      name={shot.author}
+                      size={14}
+                      rounded="rounded"
+                    />
+                    @{shot.author}
+                  </span>
                   <button
                     type="button"
                     class="seq-link mono"
@@ -777,6 +812,16 @@
   }
 
   .member-chip {
+    height: 21px;
+    padding: 0 7px 0 3px;
+    gap: 5px;
+    overflow: hidden;
+    border-color: color-mix(in srgb, var(--member-accent, var(--border-subtle)) 32%, var(--border-subtle));
+    background: color-mix(in srgb, var(--member-accent, transparent) 7%, var(--bg-surface));
+    color: var(--text-primary);
+  }
+
+  .member-chip-name {
     overflow: hidden;
     text-overflow: ellipsis;
   }
@@ -794,40 +839,54 @@
     color: var(--accent-text);
   }
 
-  /* ---- State glyphs (shape + shared token colour, never colour alone) ---- */
-  .st-glyph {
-    display: inline-block;
-    width: 1em;
+  .team-avatar-wrap {
+    position: relative;
     flex-shrink: 0;
-    text-align: center;
-    font-size: 9px;
+    display: inline-flex;
+    margin-top: 1px;
+  }
+
+  .st-badge {
+    position: absolute;
+    right: -3px;
+    bottom: -3px;
+    width: 13px;
+    height: 13px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 8px;
     line-height: 1;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
     color: var(--text-muted);
   }
 
-  .st-glyph.lg {
-    font-size: 11px;
-    margin-top: 3px;
-  }
-
-  .st-glyph.st-working {
+  .st-badge.st-working {
     color: var(--swarm-st-working);
   }
 
-  .st-glyph.st-waiting {
+  .st-badge.st-waiting {
     color: var(--swarm-st-waiting);
   }
 
-  .st-glyph.st-stopped {
+  .st-badge.st-stopped {
     color: var(--swarm-st-stopped);
   }
 
-  .st-glyph.st-killed {
+  .st-badge.st-killed {
     color: var(--swarm-st-killed);
   }
 
-  .st-glyph.st-attention {
+  .st-badge.st-attention {
     color: var(--swarm-st-attention);
+  }
+
+  .shot-author {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
 
   /* ---- Team ---- */
