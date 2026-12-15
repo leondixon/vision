@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount, untrack, type Component } from 'svelte';
   import {
     ArrowLeft,
+    Brain,
     CircleAlert,
     CircleCheck,
     FileText,
@@ -12,6 +13,7 @@
     Minimize2,
     Network,
     RefreshCw,
+    ScrollText,
     WifiOff,
     X
   } from 'lucide-svelte';
@@ -34,6 +36,14 @@
   import { swarmStore, type SwarmAlert } from './lib/stores/swarm.svelte';
   import { teamStore } from './lib/stores/team.svelte';
 
+  // ChatView gains these props in Wave 2 (chat-plan-diff). The cast keeps svelte-check green both
+  // before and after that merge; drop it once ChatView declares them itself.
+  const SplitChatView = ChatView as unknown as Component<{
+    chatId?: string;
+    isSplitPane?: boolean;
+    onCloseSplit?: () => void;
+  }>;
+
   const SIDEBAR_COLLAPSED_KEY = 'clankers.sidebarCollapsed';
   /** Below this shell width the right drawer floats over the chat instead of squeezing it. */
   const DRAWER_OVERLAY_BELOW = 1000;
@@ -41,9 +51,23 @@
   const SIDEBAR_AUTO_COLLAPSE_BELOW = 860;
   /** Grace period before showing the reconnect strip, so brief WS blips don't flash it. */
   const WS_STRIP_DELAY_MS = 1500;
+  /** Matches --dur-slow plus a frame of slack; the grid transition is only enabled this long. */
+  const SIDEBAR_ANIM_MS = 320;
+  /** Slightly longer than Modal's exit fallback (160ms) so its exit animation can finish. */
+  const MODAL_EXIT_LINGER_MS = 200;
+  /** Below this workspace width the split view stacks its panes vertically. */
+  const SPLIT_STACK_BELOW = 720;
 
   /** Menu commands plus extra palette-only commands dispatched as `clankers:command`. */
-  type ShellCommand = MenuCommand | 'toggle-theme' | 'view-team' | 'view-clanks';
+  type ShellCommand =
+    | MenuCommand
+    | 'toggle-theme'
+    | 'view-team'
+    | 'view-clanks'
+    | 'cycle-transcript-detail'
+    | 'side-chat';
+
+  const TRANSCRIPT_MODE_LABELS = { normal: 'Normal', thinking: 'Thinking', verbose: 'Verbose' } as const;
 
   const platform =
     typeof window !== 'undefined'
@@ -63,6 +87,40 @@
   let sidebarAutoCollapsed = false;
   let shellWidth = $state(typeof window !== 'undefined' ? window.innerWidth : 1280);
   const drawerOverlay = $derived(shellWidth < DRAWER_OVERLAY_BELOW);
+  let sidebarAnimating = $state(false);
+
+  // Only animate the grid track on collapse/expand, never on drag/keyboard resize or window re-clamps.
+  let prevSidebarCollapsed = untrack(() => sidebarCollapsed);
+  $effect(() => {
+    const collapsed = sidebarCollapsed;
+    if (collapsed === prevSidebarCollapsed) return;
+    prevSidebarCollapsed = collapsed;
+    sidebarAnimating = true;
+    const timer = setTimeout(() => (sidebarAnimating = false), SIDEBAR_ANIM_MS);
+    return () => clearTimeout(timer);
+  });
+
+  /** Keeps a lazily-imported modal mounted briefly after it closes so Modal can play its exit. */
+  function lingerAfterClose(isOpen: () => boolean) {
+    let mounted = $state(untrack(isOpen));
+    $effect(() => {
+      if (isOpen()) {
+        mounted = true;
+        return;
+      }
+      const timer = setTimeout(() => (mounted = false), MODAL_EXIT_LINGER_MS);
+      return () => clearTimeout(timer);
+    });
+    return {
+      get mounted() {
+        return mounted;
+      }
+    };
+  }
+
+  const settingsModal = lingerAfterClose(() => store.settingsOpen);
+  const projectModal = lingerAfterClose(() => store.projectModalOpen);
+  const handoffModal = lingerAfterClose(() => store.handoffModalOpen);
 
   function readSidebarCollapsed(): boolean {
     try {
@@ -126,6 +184,17 @@
   const isWinElectron = isElectron && isWin;
   const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
   const sideChatCount = $derived(store.activeChatSideChats.length);
+  const chatWorkspaceActive = $derived(!teamView && !clankView);
+  const showSideChatPill = $derived(
+    sideChatCount > 0 || (chatWorkspaceActive && Boolean(store.activeChatId))
+  );
+  const sideChatTabOpen = $derived(
+    chatWorkspaceActive && store.contextDrawerOpen && store.contextDrawerTab === 'sidechat'
+  );
+  const splitOpen = $derived(chatWorkspaceActive && Boolean(store.splitChatId));
+  const splitStacked = $derived(
+    shellWidth - (sidebarCollapsed ? 52 : store.sidebarWidth) < SPLIT_STACK_BELOW
+  );
   /** Swarm to surface in the titlebar: strictly the clank linked to the active chat. */
   const pillSwarm = $derived(swarmStore.linkedSwarmForChat(store.activeChatId));
   const pillSwarmLive = $derived(pillSwarm?.status === 'live');
@@ -172,6 +241,27 @@
     store.showChatWorkspace();
     store.contextDrawerTab = tab;
     store.contextDrawerOpen = true;
+  }
+
+  async function startSideChat() {
+    clankWorkspaceId = null;
+    store.showChatWorkspace();
+    const started = await store.startEmptySideChat();
+    if (!started) store.showToast('Open a chat to start a side chat');
+  }
+
+  function handleSideChatPill() {
+    if (sideChatCount === 0) {
+      void startSideChat();
+      return;
+    }
+    if (sideChatTabOpen) store.contextDrawerOpen = false;
+    else openDrawerTab('sidechat');
+  }
+
+  function cycleTranscriptDetail() {
+    const mode = store.cycleTranscriptDetailMode();
+    store.showToast(`Transcript detail: ${TRANSCRIPT_MODE_LABELS[mode]}`);
   }
 
   function openSwarmPanel() {
@@ -450,26 +540,41 @@
       case 'view-clanks':
         viewClanks();
         break;
+      case 'cycle-transcript-detail':
+        cycleTranscriptDetail();
+        break;
+      case 'side-chat':
+        void startSideChat();
+        break;
     }
   }
 
-  const KEY_COMMANDS: Record<string, MenuCommand> = {
-    n: 'new-chat',
-    k: 'search',
-    b: 'toggle-sidebar',
-    ',': 'settings',
-    '\\': 'toggle-panel',
-    '.': 'stop-generation'
-  };
+  const isPrimaryMod = (e: KeyboardEvent) => (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey;
+
+  /** `viaMenu`: Electron's menu accelerators already deliver these through onMenuCommand. */
+  const KEY_COMMANDS: { match: (e: KeyboardEvent) => boolean; command: ShellCommand; viaMenu: boolean }[] = [
+    { match: (e) => isPrimaryMod(e) && e.key.toLowerCase() === 'n', command: 'new-chat', viaMenu: true },
+    { match: (e) => isPrimaryMod(e) && e.key.toLowerCase() === 'k', command: 'search', viaMenu: true },
+    { match: (e) => isPrimaryMod(e) && e.key.toLowerCase() === 'b', command: 'toggle-sidebar', viaMenu: true },
+    { match: (e) => isPrimaryMod(e) && e.key === ',', command: 'settings', viaMenu: true },
+    { match: (e) => isPrimaryMod(e) && e.key === '\\', command: 'toggle-panel', viaMenu: true },
+    { match: (e) => isPrimaryMod(e) && e.key === '.', command: 'stop-generation', viaMenu: true },
+    // Ctrl (not Cmd) on every platform, so it never collides with Cmd+O on macOS.
+    {
+      match: (e) =>
+        e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'o',
+      command: 'cycle-transcript-detail',
+      viaMenu: false
+    },
+    { match: (e) => isPrimaryMod(e) && e.key === ';', command: 'side-chat', viaMenu: false }
+  ];
 
   function handleGlobalKeydown(e: KeyboardEvent) {
-    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
-      const command = KEY_COMMANDS[e.key.toLowerCase()];
-      if (!command) return;
-      // Electron's menu accelerators already deliver these via onMenuCommand.
-      if (isElectron) return;
+    const binding = KEY_COMMANDS.find((b) => b.match(e));
+    if (binding) {
+      if (binding.viaMenu && isElectron) return;
       e.preventDefault();
-      runCommand(command, 'keyboard');
+      runCommand(binding.command, 'keyboard');
       return;
     }
     // Modals, popovers and the lightbox own Escape via escapeStack. The drawer stays on this
@@ -552,18 +657,45 @@
     {/if}
 
     <div class="titlebar-actions">
-      {#if sideChatCount > 0}
+      {#if chatWorkspaceActive && store.transcriptDetailMode !== 'normal'}
+        <button
+          type="button"
+          class="titlebar-diff-pill titlebar-detail-pill"
+          aria-label={`Transcript detail: ${TRANSCRIPT_MODE_LABELS[store.transcriptDetailMode]}. Change detail level`}
+          aria-keyshortcuts="Control+O"
+          title="Transcript detail level (Ctrl+O to cycle)"
+          onclick={cycleTranscriptDetail}
+        >
+          {#if store.transcriptDetailMode === 'thinking'}
+            <Brain size={13} aria-hidden="true" />
+          {:else}
+            <ScrollText size={13} aria-hidden="true" />
+          {/if}
+          <span>{TRANSCRIPT_MODE_LABELS[store.transcriptDetailMode]}</span>
+        </button>
+      {/if}
+
+      {#if showSideChatPill}
         <button
           type="button"
           class="titlebar-diff-pill"
-          class:active={drawerOpenInChat && store.contextDrawerTab === 'sidechat'}
-          aria-pressed={drawerOpenInChat && store.contextDrawerTab === 'sidechat'}
-          aria-label={`Open Side Chats (${sideChatCount})`}
-          title={`View ${sideChatCount} side ${sideChatCount === 1 ? 'chat' : 'chats'}`}
-          onclick={() => openDrawerTab('sidechat')}
+          class:active={sideChatTabOpen}
+          aria-pressed={sideChatCount > 0 ? sideChatTabOpen : undefined}
+          aria-label={sideChatCount > 0
+            ? `Side chats (${sideChatCount})`
+            : 'Start a side chat'}
+          aria-keyshortcuts={isMac ? 'Meta+;' : 'Control+;'}
+          title={sideChatCount > 0
+            ? `${sideChatTabOpen ? 'Hide' : 'View'} ${sideChatCount} side ${sideChatCount === 1 ? 'chat' : 'chats'}`
+            : `Start a side chat (${shortcut(';')})`}
+          onclick={handleSideChatPill}
         >
           <MessagesSquare size={13} aria-hidden="true" />
-          <span>{sideChatCount} side {sideChatCount === 1 ? 'chat' : 'chats'}</span>
+          <span>
+            {sideChatCount > 0
+              ? `${sideChatCount} side ${sideChatCount === 1 ? 'chat' : 'chats'}`
+              : 'Side chat'}
+          </span>
         </button>
       {/if}
 
@@ -736,13 +868,22 @@
     </div>
   {/if}
 
-  <div class="shell" class:drawer-overlay={drawerOverlay} bind:this={shellEl}>
-    <Sidebar
-      collapsed={sidebarCollapsed}
-      onToggleCollapsed={toggleSidebar}
-      onOpenClank={(id) => void openClankWorkspace(id)}
-      activeClankId={clankView ? clankWorkspaceId : null}
-    />
+  <div
+    class="shell"
+    class:drawer-overlay={drawerOverlay}
+    class:sidebar-collapsed={sidebarCollapsed}
+    class:sidebar-animating={sidebarAnimating}
+    style:--sidebar-w={`${store.sidebarWidth}px`}
+    bind:this={shellEl}
+  >
+    <div class="sidebar-slot">
+      <Sidebar
+        collapsed={sidebarCollapsed}
+        onToggleCollapsed={toggleSidebar}
+        onOpenClank={(id) => void openClankWorkspace(id)}
+        activeClankId={clankView ? clankWorkspaceId : null}
+      />
+    </div>
 
     {#if !sidebarCollapsed}
     <ResizeHandle
@@ -795,6 +936,24 @@
             <SwarmPanel />
           </div>
         </section>
+      {:else if splitOpen && store.splitChatId}
+        <div class="split-layout" class:stacked={splitStacked}>
+          <div class="split-pane">
+            <ChatView />
+          </div>
+          <div
+            class="split-divider"
+            role="separator"
+            aria-orientation={splitStacked ? 'horizontal' : 'vertical'}
+          ></div>
+          <div class="split-pane">
+            <SplitChatView
+              chatId={store.splitChatId}
+              isSplitPane={true}
+              onCloseSplit={() => store.closeSplitView()}
+            />
+          </div>
+        </div>
       {:else}
         <ChatView />
       {/if}
@@ -815,13 +974,13 @@
   </div>
 </div>
 
-{#if store.settingsOpen}
+{#if settingsModal.mounted}
   {#await import('./lib/components/SettingsModal.svelte') then { default: SettingsModal }}
     <SettingsModal />
   {/await}
 {/if}
 
-{#if store.projectModalOpen}
+{#if projectModal.mounted}
   {#await import('./lib/components/ProjectModal.svelte') then { default: ProjectModal }}
     <ProjectModal />
   {/await}
@@ -833,7 +992,7 @@
   {/await}
 {/if}
 
-{#if store.handoffModalOpen}
+{#if handoffModal.mounted}
   {#await import('./lib/components/HandoffModal.svelte') then { default: HandoffModal }}
     <HandoffModal />
   {/await}
@@ -1217,18 +1376,55 @@
     outline-offset: 1px;
   }
 
+  /* The handle's track is `auto` in both states (its negative margins make it 0 wide) so the
+     track lists stay interpolable; `0px` vs `auto` would make the transition jump discretely. */
   .shell {
     flex: 1;
     min-height: 0;
     width: 100%;
-    display: flex;
+    display: grid;
+    grid-template-columns: var(--sidebar-w, 248px) auto minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
     overflow: hidden;
     background: var(--bg-sidebar);
   }
 
-  .workspace-main {
+  .shell.sidebar-collapsed {
+    grid-template-columns: 52px auto minmax(0, 1fr);
+  }
+
+  .shell.sidebar-animating {
+    transition: grid-template-columns var(--dur-slow, 280ms) var(--ease-in-out);
+  }
+
+  /* ResizeHandle also sets this root class while dragging; keep drags 1:1. */
+  :global(:root.is-resizing-col) .shell {
+    transition: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .shell.sidebar-animating {
+      transition: none;
+    }
+  }
+
+  .sidebar-slot {
+    grid-column: 1;
+    grid-row: 1;
     position: relative;
-    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .shell > :global(.resize-handle) {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .workspace-main {
+    grid-column: 3;
+    grid-row: 1;
+    position: relative;
     min-width: 0;
     height: calc(100% - 6px);
     margin: 0 6px 6px 0;
@@ -1252,6 +1448,32 @@
 
   .shell.drawer-overlay :global(.chat-workspace > .resize-handle) {
     display: none;
+  }
+
+  .split-layout {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .split-layout.stacked {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) 1px minmax(0, 1fr);
+  }
+
+  .split-pane {
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .split-divider {
+    background: var(--border-subtle);
   }
 
   .clank-workspace {
