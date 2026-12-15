@@ -946,10 +946,6 @@
     font-weight: 500;
   }
 
-  .team-row.attention {
-    box-shadow: inset 2px 0 0 var(--swarm-st-attention);
-  }
-
   .team-when {
     font-size: 10.5px;
     color: var(--text-muted);

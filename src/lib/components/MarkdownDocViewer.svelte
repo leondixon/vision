@@ -2199,8 +2199,7 @@
     margin: 0 -10px;
     padding: 3px 10px;
     border-radius: 8px;
-    border-left: 2px solid transparent;
-    transition: background-color 160ms ease, border-color 160ms ease;
+    transition: background-color 160ms ease;
   }
 
   .doc-block:hover {
@@ -2209,7 +2208,6 @@
 
   .doc-block.targeted {
     background: var(--accent-soft);
-    border-left-color: var(--accent-color);
   }
 
   .doc-block.flash {
@@ -2220,11 +2218,9 @@
     0%,
     35% {
       background: color-mix(in srgb, var(--warning) 22%, transparent);
-      border-left-color: var(--warning);
     }
     100% {
       background: transparent;
-      border-left-color: transparent;
     }
   }
 
@@ -2582,7 +2578,6 @@
   .comment-card,
   .composer {
     border: 1px solid var(--border-subtle);
-    border-left: 3px solid var(--accent-color);
     border-radius: 10px;
     background: var(--bg-elevated);
     padding: 10px 12px;
@@ -2593,12 +2588,7 @@
     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
   }
 
-  .comment-card.status-sent {
-    border-left-color: var(--text-muted);
-  }
-
   .comment-card.status-resolved {
-    border-left-color: var(--success);
     opacity: 0.78;
   }
 

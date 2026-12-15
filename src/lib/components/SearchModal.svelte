@@ -998,7 +998,6 @@
 
   .hit-row.active {
     background: var(--bg-surface-hover);
-    box-shadow: inset 2px 0 0 var(--accent-color);
   }
 
   .hit-row :global(.hit-ico) {

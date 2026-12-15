@@ -664,11 +664,6 @@
     border-color: var(--warning-border);
   }
 
-  .appr-card.pending:not(.compact) {
-    border-left: 3px solid var(--warning);
-    padding-left: 12px;
-  }
-
   /* Ring pulse runs on a composited ::after (transform + opacity) instead of repainting box-shadow. */
   .pending-dot {
     position: relative;

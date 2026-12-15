@@ -902,7 +902,6 @@
     border-radius: 9px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
-    border-left: 3px solid var(--accent-color);
     flex-shrink: 0;
   }
 

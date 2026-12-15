@@ -1737,14 +1737,6 @@
     color: var(--accent-text);
   }
 
-  .msg.is-done {
-    box-shadow: inset 2px 0 0 var(--success);
-  }
-
-  .msg.is-stall {
-    box-shadow: inset 2px 0 0 var(--warning);
-  }
-
   .unread-divider {
     display: flex;
     align-items: center;

@@ -40,29 +40,22 @@
   import { swarmStore } from '../stores/swarm.svelte';
   import { registerEscapeLayer } from '../escapeStack';
   import { listenOutsideClick } from '../outsideClick';
-  import type { SwarmMeta } from '../swarmTypes';
   import type { Chat, RunningChatEntry } from '../types';
 
   interface Props {
     collapsed?: boolean;
     onToggleCollapsed?: () => void;
-    /** Open a clank (swarm) in the expanded workspace. */
-    onOpenClank?: (swarmId: string) => void;
-    /** Swarm currently shown in the expanded clank workspace. */
-    activeClankId?: string | null;
   }
 
-  let { collapsed = false, onToggleCollapsed, onOpenClank, activeClankId = null }: Props = $props();
+  let { collapsed = false, onToggleCollapsed }: Props = $props();
 
   const IS_MAC =
     typeof window !== 'undefined' &&
     /^(darwin|mac)/i.test(window.clankers?.platform ?? navigator.platform ?? '');
   const MOD = IS_MAC ? '⌘' : 'Ctrl+';
 
-  const CLANKS_COLLAPSED_KEY = 'clankers.sidebarClanksCollapsed';
   const GROUP_BY_KEY = 'clankers.sidebarGroupBy';
   const PINNED_COLLAPSED_KEY = 'clankers.sidebarPinnedCollapsed';
-  const CLANKS_PREVIEW_LIMIT = 6;
 
   function readStorage(key: string): string | null {
     try {
@@ -98,8 +91,6 @@
   let tablistEl = $state<HTMLDivElement | null>(null);
   let teamListEl = $state<HTMLUListElement | null>(null);
   let focusedTeamId = $state<string | null>(null);
-  let clanksCollapsed = $state(readStorage(CLANKS_COLLAPSED_KEY) === '1');
-  let showAllClanks = $state(false);
   let groupBy = $state<'date' | 'repo'>(readStorage(GROUP_BY_KEY) === 'repo' ? 'repo' : 'date');
   let pinnedCollapsed = $state(readStorage(PINNED_COLLAPSED_KEY) === '1');
   let railTip = $state<{ text: string; x: number; y: number } | null>(null);
@@ -114,23 +105,6 @@
   let ctxMenu = $state<ChatContextMenu | null>(null);
   let ctxMenuEl = $state<HTMLDivElement | null>(null);
 
-  const sortedClanks = $derived.by<SwarmMeta[]>(() => {
-    const live = swarmStore.allSwarms.filter((s) => s.status === 'live');
-    const rest = swarmStore.allSwarms.filter((s) => s.status !== 'live');
-    return [...live, ...rest];
-  });
-  const visibleClanks = $derived(
-    showAllClanks ? sortedClanks : sortedClanks.slice(0, CLANKS_PREVIEW_LIMIT)
-  );
-  const clanksAttention = $derived(
-    sortedClanks.reduce((sum, s) => sum + swarmStore.attentionCountForSwarm(s.id), 0)
-  );
-
-  function toggleClanksCollapsed() {
-    clanksCollapsed = !clanksCollapsed;
-    writeStorage(CLANKS_COLLAPSED_KEY, clanksCollapsed ? '1' : '0');
-  }
-
   function togglePinnedCollapsed() {
     pinnedCollapsed = !pinnedCollapsed;
     writeStorage(PINNED_COLLAPSED_KEY, pinnedCollapsed ? '1' : '0');
@@ -139,33 +113,6 @@
   function setGroupBy(mode: 'date' | 'repo') {
     groupBy = mode;
     writeStorage(GROUP_BY_KEY, mode);
-  }
-
-  function clankStatusLabel(swarm: SwarmMeta): string {
-    if (swarm.status === 'live') return 'Live';
-    if (swarm.status === 'done') return 'Done';
-    if (swarm.status === 'stopped') return 'Stopped';
-    return String(swarm.status);
-  }
-
-  function clankGlyph(swarm: SwarmMeta): string {
-    if (swarm.status === 'live') return '●';
-    if (swarm.status === 'done') return '✓';
-    return '■';
-  }
-
-  function openClank(swarm: SwarmMeta) {
-    if (onOpenClank) {
-      onOpenClank(swarm.id);
-      return;
-    }
-    // Fallback when no expanded workspace is wired: show it in the linked chat's drawer.
-    if (swarm.chat_id) {
-      void store.selectChat(swarm.chat_id).then(() => {
-        void swarmStore.selectSwarm(swarm.id);
-        store.openContextDrawer('swarm');
-      });
-    }
   }
 
   const SIDEBAR_TABS: { id: SidebarTab; label: string }[] = [
@@ -1043,73 +990,6 @@
               </li>
             {/each}
           </ul>
-        </section>
-      {/if}
-
-      {#if sortedClanks.length > 0 && !showArchived}
-        <section class="sb-section sb-clanks" aria-labelledby="sb-group-clanks">
-          <div class="sb-section-hdr">
-            <h2 class="sb-section-label" id="sb-group-clanks">
-              <button
-                type="button"
-                class="sb-section-toggle"
-                aria-expanded={!clanksCollapsed}
-                aria-controls="sb-clanks-list"
-                onclick={toggleClanksCollapsed}
-              >
-                {#if clanksCollapsed}
-                  <ChevronRight size={12} aria-hidden="true" />
-                {:else}
-                  <ChevronDown size={12} aria-hidden="true" />
-                {/if}
-                <span>Clanks</span>
-                {#if clanksAttention > 0}
-                  <span class="sb-attention" aria-hidden="true">▲ {clanksAttention}</span>
-                  <span class="sr-only">, {clanksAttention} need attention</span>
-                {/if}
-              </button>
-            </h2>
-          </div>
-          {#if !clanksCollapsed}
-            <ul class="sb-list" id="sb-clanks-list" role="list">
-              {#each visibleClanks as swarm (swarm.id)}
-                {@const clankActive = activeClankId === swarm.id}
-                {@const clankAttention = swarmStore.attentionCountForSwarm(swarm.id)}
-                <li class="sb-item" class:active={clankActive}>
-                  <button
-                    type="button"
-                    class="sb-chat-btn sb-clank-btn"
-                    aria-current={clankActive ? 'page' : undefined}
-                    aria-label={`${swarm.title || swarm.id}, ${clankStatusLabel(swarm)}${swarm.active_members > 0 && swarm.status === 'live' ? `, ${swarm.active_members} active` : ''}${clankAttention > 0 ? `, ${clankAttention} need attention` : ''}${swarm.chat_id ? '' : ', started from CLI'}`}
-                    title={swarm.repo_root || swarm.title}
-                    onclick={() => openClank(swarm)}
-                  >
-                    <span class="sb-clank-glyph" data-status={swarm.status} aria-hidden="true">
-                      {clankGlyph(swarm)}
-                    </span>
-                    <span class="sb-chat-title">{swarm.title || swarm.id}</span>
-                    {#if clankAttention > 0}
-                      <span class="sb-attention" aria-hidden="true">▲ {clankAttention}</span>
-                    {:else if swarm.status === 'live' && swarm.active_members > 0}
-                      <span class="sb-chat-time" aria-hidden="true">{swarm.active_members}</span>
-                    {/if}
-                    {#if !swarm.chat_id}
-                      <span class="sb-clank-cli" aria-hidden="true">CLI</span>
-                    {/if}
-                  </button>
-                </li>
-              {/each}
-            </ul>
-            {#if sortedClanks.length > CLANKS_PREVIEW_LIMIT}
-              <button
-                type="button"
-                class="sb-filter-btn sb-clanks-more"
-                onclick={() => (showAllClanks = !showAllClanks)}
-              >
-                {showAllClanks ? 'Show fewer' : `Show all (${sortedClanks.length})`}
-              </button>
-            {/if}
-          {/if}
         </section>
       {/if}
 
@@ -2055,35 +1935,6 @@
   .sb-section-toggle:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
-  }
-
-  .sb-clanks-more {
-    align-self: flex-start;
-    margin-left: 4px;
-  }
-
-  .sb-clank-glyph {
-    flex: none;
-    width: 15px;
-    text-align: center;
-    font-size: 10px;
-    color: var(--text-muted);
-  }
-
-  .sb-clank-glyph[data-status='live'] {
-    color: var(--success);
-  }
-
-  .sb-clank-cli {
-    flex: none;
-    padding: 0 4px;
-    border-radius: 4px;
-    border: 1px solid var(--border-subtle);
-    color: var(--text-muted);
-    font-size: 9.5px;
-    font-weight: 600;
-    letter-spacing: 0.03em;
-    line-height: 14px;
   }
 
   .sb-attention {

@@ -286,11 +286,10 @@
 <style>
   .perm-card {
     margin: 8px 0;
-    padding: 12px 14px 12px 12px;
+    padding: 12px 14px;
     border-radius: 12px;
     background: var(--bg-surface);
     border: 1px solid var(--warning-border);
-    border-left: 3px solid var(--warning);
     display: flex;
     flex-direction: column;
     gap: 8px;

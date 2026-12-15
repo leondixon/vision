@@ -1421,7 +1421,6 @@
     border-radius: 10px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-medium);
-    border-left: 3px solid var(--fam);
     box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.22);
     display: flex;
     flex-direction: column;

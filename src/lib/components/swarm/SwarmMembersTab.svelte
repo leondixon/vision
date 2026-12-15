@@ -1414,10 +1414,6 @@
     opacity: 0.55;
   }
 
-  .row.attention {
-    box-shadow: inset 2px 0 0 var(--swarm-st-attention);
-  }
-
   .row.highlight {
     border-color: var(--accent-border);
     box-shadow: 0 0 0 2px var(--accent-border);

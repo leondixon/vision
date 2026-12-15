@@ -970,12 +970,7 @@
     bind:this={shellEl}
   >
     <div class="sidebar-slot">
-      <Sidebar
-        collapsed={sidebarCollapsed}
-        onToggleCollapsed={toggleSidebar}
-        onOpenClank={(id) => void openClankWorkspace(id)}
-        activeClankId={clankView ? clankWorkspaceId : null}
-      />
+      <Sidebar collapsed={sidebarCollapsed} onToggleCollapsed={toggleSidebar} />
     </div>
 
     {#if sidebarOverlay}
@@ -1791,7 +1786,6 @@
     padding: 7px 6px 7px 12px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-medium);
-    border-left-width: 3px;
     border-radius: var(--radius-md);
     color: var(--text-strong);
     font-size: 13px;
@@ -1800,18 +1794,12 @@
     animation: toast-in var(--motion-base) var(--ease-out);
   }
 
-  .toast-info {
-    border-left-color: var(--accent-color);
-  }
-
   .toast-success {
     border-color: var(--success-border);
-    border-left-color: var(--success);
   }
 
   .toast-error {
     border-color: var(--danger-border);
-    border-left-color: var(--danger);
   }
 
   .toast-icon {
