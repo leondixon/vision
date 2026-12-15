@@ -17,6 +17,8 @@
     FileText,
     Film,
     FolderOpen,
+    LayoutGrid,
+    List,
     ListTree,
     LoaderCircle,
     MessageSquarePlus,
@@ -211,6 +213,101 @@
     const mdPaths = new Set(store.chatMarkdownFiles.map((f) => f.path));
     return store.recentViewerFiles.filter((f) => !mdPaths.has(f.path));
   });
+
+  type BrowserLayout = 'grid' | 'list';
+  const LAYOUT_STORAGE_KEY = 'clankers.docs.browserLayout';
+  let browserLayout = $state<BrowserLayout>(readStoredLayout());
+
+  // The layout is a cosmetic preference: restricted or full storage must never break mount or toggling.
+  function readStoredLayout(): BrowserLayout {
+    try {
+      return localStorage.getItem(LAYOUT_STORAGE_KEY) === 'list' ? 'list' : 'grid';
+    } catch {
+      return 'grid';
+    }
+  }
+
+  function setBrowserLayout(next: BrowserLayout) {
+    browserLayout = next;
+    try {
+      localStorage.setItem(LAYOUT_STORAGE_KEY, next);
+    } catch {
+      // Preference just won't persist this session.
+    }
+  }
+
+  interface BrowserEntry {
+    path: string;
+    name: string;
+    displayPath: string;
+    folder: string;
+    title: string;
+    kind: FileViewerKind;
+    kindLabel: string;
+    source: MarkdownFileSource | null;
+    missing: boolean;
+    openComments: number;
+    modifiedAt: string | null;
+    byteSize: number | null;
+  }
+
+  const recentEntries = $derived<BrowserEntry[]>(
+    recentNonMarkdownFiles.map((r) => ({
+      path: r.path,
+      name: r.name,
+      displayPath: r.display_path,
+      folder: folderOf(r.display_path),
+      title: r.display_path,
+      kind: r.viewer_kind,
+      kindLabel: viewerKindLabel(r.viewer_kind, detectLanguageFromPath(r.name), extensionOf(r.name)),
+      source: null,
+      missing: false,
+      openComments: 0,
+      modifiedAt: null,
+      byteSize: null
+    }))
+  );
+
+  const markdownEntries = $derived<BrowserEntry[]>(
+    store.chatMarkdownFiles.map((f) => ({
+      path: f.path,
+      name: f.name,
+      displayPath: f.display_path,
+      folder: folderOf(f.display_path),
+      title: f.resolved_path,
+      kind: 'markdown',
+      kindLabel: 'Markdown',
+      source: f.source,
+      missing: !f.exists,
+      openComments: f.open_comment_count,
+      modifiedAt: f.modified_at,
+      byteSize: f.byte_size
+    }))
+  );
+
+  function folderOf(displayPath: string): string {
+    const idx = displayPath.lastIndexOf('/');
+    return idx > 0 ? displayPath.slice(0, idx) : './';
+  }
+
+  function extensionOf(name: string): string | null {
+    return name.includes('.') ? (name.split('.').pop() ?? null) : null;
+  }
+
+  /**
+   * Thumbnails are decorative miniatures, not real content: fetching every file just to draw a
+   * preview would hammer the backend, so line widths are seeded from the path to stay stable per file.
+   */
+  function thumbLines(seed: string, count: number): number[] {
+    let h = 2166136261;
+    for (let i = 0; i < seed.length; i++) h = Math.imul(h ^ seed.charCodeAt(i), 16777619);
+    const widths: number[] = [];
+    for (let i = 0; i < count; i++) {
+      h = Math.imul(h ^ (h >>> 13), 0x5bd1e995);
+      widths.push(38 + (Math.abs(h) % 58));
+    }
+    return widths;
+  }
 
   /** Source view: comments sit under the line they anchor to (line_end, else line_start). */
   const sourceGrouping = $derived.by(() => {
@@ -1108,6 +1205,80 @@
   </article>
 {/snippet}
 
+{#snippet docThumb(entry: BrowserEntry)}
+  {@const widths = thumbLines(entry.path, 6)}
+  <span class="thumb thumb-{entry.kind}" aria-hidden="true">
+    {#if entry.kind === 'markdown' || entry.kind === 'text' || entry.kind === 'pdf'}
+      <span class="thumb-line heading" style:width="{Math.min(widths[0], 62)}%"></span>
+      {#each widths.slice(1) as w, i (i)}
+        <span class="thumb-line" style:width="{w}%"></span>
+      {/each}
+    {:else if entry.kind === 'code' || entry.kind === 'html' || entry.kind === 'json'}
+      {#each widths as w, i (i)}
+        <span
+          class="thumb-line code"
+          class:accent={i % 3 === 0}
+          style:width="{Math.max(w - 20, 22)}%"
+          style:margin-left="{entry.kind === 'json' ? (i === 0 || i === widths.length - 1 ? 0 : 10) : (i % 4) * 6}%"
+        ></span>
+      {/each}
+    {:else if entry.kind === 'csv'}
+      <span class="thumb-grid">
+        {#each Array(12) as _, i (i)}
+          <span class="thumb-cell" class:head={i < 3}></span>
+        {/each}
+      </span>
+    {:else}
+      <span class="thumb-glyph">{@render fileKindIcon(entry.kind, 22)}</span>
+    {/if}
+    <span class="thumb-kind">{entry.kindLabel}</span>
+  </span>
+{/snippet}
+
+{#snippet browserItem(entry: BrowserEntry)}
+  <button
+    type="button"
+    class="doc-card"
+    class:missing={entry.missing}
+    onclick={() => void store.openDocFile(entry.path)}
+    title={entry.title}
+  >
+    {#if browserLayout === 'grid'}
+      {@render docThumb(entry)}
+    {:else}
+      <span class="doc-item-icon" aria-hidden="true">{@render fileKindIcon(entry.kind, 15)}</span>
+    {/if}
+    <span class="doc-card-body">
+      <span class="doc-item-name">{entry.name}</span>
+      <span class="doc-item-path">{entry.folder}</span>
+      <span class="doc-card-meta">
+        {#if entry.missing}
+          <span class="source-badge missing-badge">Missing</span>
+        {:else if entry.source}
+          <span class="source-badge source-{entry.source}">{SOURCE_LABELS[entry.source]}</span>
+        {:else if browserLayout === 'list'}
+          <span class="source-badge">{entry.kindLabel}</span>
+        {/if}
+        {#if entry.openComments > 0}
+          <span
+            class="count-badge"
+            title={`${entry.openComments} draft ${entry.openComments === 1 ? 'comment' : 'comments'}`}
+          >
+            <MessageSquareText size={11} aria-hidden="true" />
+            {entry.openComments}
+            <span class="sr-only">draft {entry.openComments === 1 ? 'comment' : 'comments'}</span>
+          </span>
+        {/if}
+        {#if entry.modifiedAt}
+          <span class="doc-item-time">{relativeTime(entry.modifiedAt)}</span>
+        {:else if entry.byteSize !== null}
+          <span class="doc-item-time">{formatBytes(entry.byteSize)}</span>
+        {/if}
+      </span>
+    </span>
+  </button>
+{/snippet}
+
 {#snippet fileKindIcon(kind: FileViewerKind, size = 13)}
   {#if kind === 'code' || kind === 'html'}
     <FileCode {size} aria-hidden="true" />
@@ -1149,7 +1320,7 @@
       </div>
     </div>
   {:else if store.activeDocLoading && !file}
-    <div class="doc-loading" role="status" aria-live="polite">
+    <div class="doc-loading" role="status" aria-live="polite" aria-busy="true">
       <span class="sr-only">Loading file…</span>
       <div class="skeleton bar w40" aria-hidden="true"></div>
       <div class="skeleton bar w90" aria-hidden="true"></div>
@@ -1578,6 +1749,31 @@
     <div class="doc-list-wrap">
       <div class="list-head">
         <h2 class="list-title">Documents & Files</h2>
+        <div class="list-head-actions">
+          <div class="layout-toggle" role="group" aria-label="Layout">
+            <button
+              type="button"
+              class="layout-btn"
+              class:active={browserLayout === 'grid'}
+              aria-pressed={browserLayout === 'grid'}
+              aria-label="Card grid"
+              title="Card grid"
+              onclick={() => setBrowserLayout('grid')}
+            >
+              <LayoutGrid size={13} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              class="layout-btn"
+              class:active={browserLayout === 'list'}
+              aria-pressed={browserLayout === 'list'}
+              aria-label="Compact list"
+              title="Compact list"
+              onclick={() => setBrowserLayout('list')}
+            >
+              <List size={13} aria-hidden="true" />
+            </button>
+          </div>
         <button
           type="button"
           class="icon-btn"
@@ -1591,13 +1787,30 @@
         >
           <RefreshCw size={13} class={reloading ? 'spin' : ''} />
         </button>
+        </div>
       </div>
 
       {#if store.chatMarkdownFilesLoading && store.chatMarkdownFiles.length === 0 && recentNonMarkdownFiles.length === 0}
-        <div class="doc-loading" role="status" aria-live="polite">
+        <div
+          class="doc-browser layout-{browserLayout}"
+          role="status"
+          aria-live="polite"
+          aria-busy="true"
+        >
           <span class="sr-only">Loading documents…</span>
-          <div class="skeleton card" aria-hidden="true"></div>
-          <div class="skeleton card" aria-hidden="true"></div>
+          {#each [0, 1, 2, 3] as i (i)}
+            <div class="skeleton-card" aria-hidden="true">
+              {#if browserLayout === 'grid'}
+                <div class="skeleton skel-thumb"></div>
+              {:else}
+                <div class="skeleton skel-icon"></div>
+              {/if}
+              <div class="skel-text">
+                <div class="skeleton bar w75"></div>
+                <div class="skeleton bar thin w60"></div>
+              </div>
+            </div>
+          {/each}
         </div>
       {:else if store.chatMarkdownFiles.length === 0 && recentNonMarkdownFiles.length === 0}
         <div class="doc-state">
@@ -1609,75 +1822,22 @@
           </p>
         </div>
       {:else}
-        {#if recentNonMarkdownFiles.length > 0}
-          <h3 class="list-subhead">Recently opened</h3>
-          <ul class="doc-list recent-list" aria-label="Recently opened files">
-            {#each recentNonMarkdownFiles as r (r.path)}
-              <li>
-                <button
-                  type="button"
-                  class="doc-item"
-                  onclick={() => void store.openDocFile(r.path)}
-                  title={r.display_path}
-                >
-                  <span class="doc-item-icon" aria-hidden="true">
-                    {@render fileKindIcon(r.viewer_kind, 15)}
-                  </span>
-                  <span class="doc-item-text">
-                    <span class="doc-item-name">{r.name}</span>
-                    <span class="doc-item-path">{r.display_path}</span>
-                  </span>
-                  <span class="doc-item-meta">
-                    <span class="source-badge source-referenced">
-                      {viewerKindLabel(r.viewer_kind, detectLanguageFromPath(r.name), r.name.includes('.') ? r.name.split('.').pop() : null)}
-                    </span>
-                  </span>
-                </button>
-              </li>
+        {#if recentEntries.length > 0}
+          <h3 class="list-subhead" id="{uid}-recent-head">Recently opened</h3>
+          <ul class="doc-browser layout-{browserLayout}" aria-labelledby="{uid}-recent-head">
+            {#each recentEntries as entry (entry.path)}
+              <li>{@render browserItem(entry)}</li>
             {/each}
           </ul>
         {/if}
 
-        {#if store.chatMarkdownFiles.length > 0}
-          {#if recentNonMarkdownFiles.length > 0}
+        {#if markdownEntries.length > 0}
+          {#if recentEntries.length > 0}
             <h3 class="list-subhead">Markdown documents</h3>
           {/if}
-          <ul class="doc-list" aria-label="Markdown documents in this chat">
-            {#each store.chatMarkdownFiles as f (f.path)}
-              <li>
-                <button
-                  type="button"
-                  class="doc-item"
-                  class:missing={!f.exists}
-                  onclick={() => void store.openDocFile(f.path)}
-                  title={f.resolved_path}
-                >
-                  <span class="doc-item-icon" aria-hidden="true"><FileText size={15} /></span>
-                  <span class="doc-item-text">
-                    <span class="doc-item-name">{f.name}</span>
-                    <span class="doc-item-path">{f.display_path}</span>
-                  </span>
-                  <span class="doc-item-meta">
-                    <span class="source-badge source-{f.source}">{SOURCE_LABELS[f.source]}</span>
-                    {#if !f.exists}
-                      <span class="source-badge missing-badge">Missing</span>
-                    {/if}
-                    {#if f.open_comment_count > 0}
-                      <span
-                        class="count-badge"
-                        title={`${f.open_comment_count} draft ${f.open_comment_count === 1 ? 'comment' : 'comments'}`}
-                      >
-                        <MessageSquareText size={11} aria-hidden="true" />
-                        {f.open_comment_count}
-                        <span class="sr-only">draft {f.open_comment_count === 1 ? 'comment' : 'comments'}</span>
-                      </span>
-                    {/if}
-                    {#if f.modified_at}
-                      <span class="doc-item-time">{relativeTime(f.modified_at)}</span>
-                    {/if}
-                  </span>
-                </button>
-              </li>
+          <ul class="doc-browser layout-{browserLayout}" aria-label="Markdown documents in this chat">
+            {#each markdownEntries as entry (entry.path)}
+              <li>{@render browserItem(entry)}</li>
             {/each}
           </ul>
         {/if}
@@ -1753,7 +1913,8 @@
   .seg:focus-visible,
   .tool-btn:focus-visible,
   .file-switch:focus-visible,
-  .doc-item:focus-visible,
+  .doc-card:focus-visible,
+  .layout-btn:focus-visible,
   .c-act:focus-visible,
   .outline-item:focus-visible,
   .updated-dismiss:focus-visible,
@@ -2233,10 +2394,6 @@
     text-transform: uppercase;
     letter-spacing: 0.04em;
     color: var(--text-muted);
-  }
-
-  .recent-list {
-    margin-bottom: 8px;
   }
 
   .doc-source {
@@ -2761,17 +2918,63 @@
     letter-spacing: 0.04em;
   }
 
-  .doc-list {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
+  .list-head-actions {
+    display: inline-flex;
+    align-items: center;
     gap: 6px;
   }
 
-  .doc-item {
+  .layout-toggle {
+    display: inline-flex;
+    padding: 2px;
+    gap: 2px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+  }
+
+  .layout-btn {
+    width: 24px;
+    height: 22px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .layout-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .layout-btn.active {
+    background: var(--bg-surface-active);
+    color: var(--text-primary);
+  }
+
+  .doc-browser {
+    list-style: none;
+    margin: 0 0 8px;
+    padding: 0;
+    display: grid;
+    gap: 6px;
+  }
+
+  .doc-browser.layout-grid {
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 10px;
+  }
+
+  .doc-browser > li {
+    min-width: 0;
+  }
+
+  .doc-card {
     width: 100%;
+    height: 100%;
     display: flex;
     align-items: center;
     gap: 10px;
@@ -2783,15 +2986,27 @@
     font: inherit;
     text-align: left;
     cursor: pointer;
-    transition: background-color 120ms ease, border-color 120ms ease;
+    transition: background-color 120ms ease, border-color 120ms ease, transform 120ms ease;
   }
 
-  .doc-item:hover {
+  .layout-grid .doc-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .doc-card:hover {
     background: var(--bg-surface-hover);
     border-color: var(--border-medium);
   }
 
-  .doc-item.missing {
+  .layout-grid .doc-card:hover {
+    transform: translateY(-1px);
+  }
+
+  .doc-card.missing {
     opacity: 0.6;
   }
 
@@ -2803,11 +3018,12 @@
     align-items: center;
     justify-content: center;
     border-radius: 8px;
-    background: var(--accent-soft);
-    color: var(--accent-text);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
   }
 
-  .doc-item-text {
+  .doc-card-body {
     flex: 1;
     min-width: 0;
     display: flex;
@@ -2832,12 +3048,96 @@
     white-space: nowrap;
   }
 
-  .doc-item-meta {
+  .layout-grid .doc-card-body {
+    padding: 9px 11px 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .doc-card-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+    min-height: 16px;
+  }
+
+  .layout-list .doc-card-meta {
+    margin-top: 2px;
+  }
+
+  /* ---------- Card thumbnails (decorative) ---------- */
+  .thumb {
+    position: relative;
+    height: 84px;
+    padding: 12px 14px;
     display: flex;
     flex-direction: column;
-    align-items: flex-end;
-    gap: 4px;
+    gap: 5px;
+    background: var(--bg-surface);
+    overflow: hidden;
+  }
+
+  .thumb-line {
+    display: block;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--border-medium);
     flex-shrink: 0;
+  }
+
+  .thumb-line.heading {
+    height: 7px;
+    margin-bottom: 2px;
+    background: var(--text-muted);
+    opacity: 0.55;
+  }
+
+  .thumb-line.code {
+    height: 3px;
+  }
+
+  .thumb-line.code.accent {
+    background: var(--accent-soft);
+  }
+
+  .thumb-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 3px;
+  }
+
+  .thumb-cell {
+    height: 11px;
+    border-radius: 2px;
+    background: var(--border-subtle);
+    border: 1px solid var(--border-medium);
+  }
+
+  .thumb-cell.head {
+    background: var(--border-medium);
+  }
+
+  .thumb-glyph {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+  }
+
+  .thumb-kind {
+    position: absolute;
+    right: 8px;
+    bottom: 7px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--text-secondary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
   }
 
   .source-badge {
@@ -2964,9 +3264,49 @@
     height: 12px;
   }
 
-  .skeleton.card {
-    height: 52px;
+  .skeleton.bar.thin {
+    height: 9px;
+  }
+
+  .skeleton-card {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
     border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+  }
+
+  .layout-grid .skeleton-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .skel-thumb {
+    height: 84px;
+    border-radius: 0;
+  }
+
+  .skel-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    flex-shrink: 0;
+  }
+
+  .skel-text {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .layout-grid .skel-text {
+    padding: 10px 11px 12px;
   }
 
   .skeleton.bar.w40 {
@@ -3013,6 +3353,11 @@
     .updated-pill,
     .selection-pop {
       animation: none;
+    }
+    .doc-card,
+    .layout-grid .doc-card:hover {
+      transition: none;
+      transform: none;
     }
     .doc-block.flash,
     .src-row.flash {
