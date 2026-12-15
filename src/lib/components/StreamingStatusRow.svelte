@@ -32,6 +32,11 @@
   // null = follow the transcript detail mode; a click pins the reader's choice for this turn.
   let userExpanded = $state<boolean | null>(null);
   const expanded = $derived(userExpanded ?? detailMode === 'verbose');
+  // A detail-mode change (Ctrl+O) wins over an earlier manual toggle.
+  $effect(() => {
+    void detailMode;
+    userExpanded = null;
+  });
   let panelInnerEl = $state<HTMLDivElement | null>(null);
   let now = $state(Date.now());
   const detailsId = `live-status-details-${Math.random().toString(36).slice(2, 9)}`;

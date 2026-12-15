@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, tick, type Snippet } from 'svelte';
+  import { onDestroy, tick, untrack, type Snippet } from 'svelte';
   import {
     Copy,
     Check,
@@ -31,6 +31,7 @@
     stripAcpActivityMarkers,
     stripMarkdownForPlainText
   } from '../markdown';
+  import { registerEscapeLayer } from '../escapeStack';
   import { listenOutsideClick } from '../outsideClick';
   import { extractEditedFiles, fileBasename, isFailedStatus, summarizeToolSteps } from '../toolSteps';
   import { parseFormattedQuestionAnswers } from '../questionOptions';
@@ -208,6 +209,11 @@
     toolCalls.length > 0 || panelThoughts.length > 0 || planEntries.length > 0
   );
   const activityOpen = $derived(userActivityOpen ?? detailMode === 'verbose');
+  // A detail-mode change (Ctrl+O) wins over an earlier manual toggle.
+  $effect(() => {
+    void detailMode;
+    userActivityOpen = null;
+  });
   $effect(() => {
     if (activityOpen) activityEverOpened = true;
   });
@@ -395,10 +401,6 @@
     } else if (e.key === 'Home' || e.key === 'End') {
       e.preventDefault();
       items[e.key === 'Home' ? 0 : items.length - 1]?.focus();
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      closeMore(true);
     } else if (e.key === 'Tab') {
       closeMore(false);
     }
@@ -417,6 +419,12 @@
   $effect(() => {
     if (!moreOpen) return;
     return listenOutsideClick(() => [moreMenuEl, moreBtnEl], () => closeMore(false));
+  });
+
+  // Escape closes the menu wherever focus sits, instead of falling through to App's drawer handler.
+  $effect(() => {
+    if (!moreOpen) return;
+    return untrack(() => registerEscapeLayer(moreMenuId, () => closeMore(true)));
   });
 
   function findFocusTargetAfterRemoval(): HTMLElement | null {
@@ -625,7 +633,8 @@
           <div class="disclosure" class:open={activityOpen}>
             <div class="disclosure-inner" inert={!activityOpen}>
               <div id={activityId} class="msg-activity-panel" role="region" aria-label="Turn activity">
-                {#if activityEverOpened}
+                <!-- Mount in the same commit as `.open` so the first expand animates from 0fr. -->
+                {#if activityOpen || activityEverOpened}
                   {#if planEntries.length > 0}
                     <ol class="activity-plan" aria-label="Plan">
                       {#each planEntries as entry, i (i)}

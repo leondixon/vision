@@ -22,14 +22,27 @@
 
   let { toolCalls, defaultOpen = false }: Props = $props();
 
-  // Only rows the reader toggled are tracked; everything else follows `defaultOpen`.
+  // Only rows the reader set against `defaultOpen` are tracked; a mode change clears them.
   let toggled = $state<Record<string, boolean>>({});
+  $effect(() => {
+    void defaultOpen;
+    toggled = {};
+  });
   let brokenFavicons = $state<Record<string, boolean>>({});
 
   const steps = $derived(toolCalls.map(toolStep));
 
   function isOpen(id: string): boolean {
     return toggled[id] ?? defaultOpen;
+  }
+
+  // `toggle` also fires for programmatic `open` changes, so record only real deviations from the default.
+  function handleToggle(id: string, nextOpen: boolean) {
+    if (nextOpen === defaultOpen) {
+      delete toggled[id];
+      return;
+    }
+    toggled[id] = nextOpen;
   }
 
   function hasBody(step: ToolStep): boolean {
@@ -121,7 +134,7 @@
     {@const open = isOpen(step.tc.id)}
     <li class={`tool-step kind-${step.kind}`} class:failed={step.failed}>
       {#if hasBody(step)}
-        <details {open} ontoggle={(e) => (toggled[step.tc.id] = e.currentTarget.open)}>
+        <details {open} ontoggle={(e) => handleToggle(step.tc.id, e.currentTarget.open)}>
           <summary>
             <ChevronRight size={11} class="step-chevron" aria-hidden="true" />
             {@render stepSummary(step)}
