@@ -12,7 +12,7 @@
     side: PanelSide;
     value: number;
     min: number;
-    max: number;
+    max?: number;
     defaultValue: number;
     getEffectiveMax?: () => number;
     onChange: (nextWidth: number) => void;
@@ -26,7 +26,7 @@
     side,
     value,
     min,
-    max,
+    max = Number.POSITIVE_INFINITY,
     defaultValue,
     getEffectiveMax,
     onChange,
@@ -42,7 +42,8 @@
   // getEffectiveMax usually reads layout widths, which aren't reactive; re-derive on window resize.
   const ariaValueMax = $derived.by(() => {
     void viewportWidth;
-    return Math.round(effectiveMax());
+    const resolved = effectiveMax();
+    return Number.isFinite(resolved) ? Math.round(resolved) : undefined;
   });
 
   function effectiveMax(): number {
@@ -59,8 +60,9 @@
     const target = e.currentTarget as HTMLElement;
     const pointerId = e.pointerId;
     const startX = e.clientX;
-    const startWidth = value;
     const dragMax = effectiveMax();
+    const initialWidth = value;
+    const startWidth = clampPanelWidth(value, min, dragMax);
     let lastWidth = startWidth;
     let finished = false;
 
@@ -77,8 +79,8 @@
       if (ev.key !== 'Escape') return;
       ev.preventDefault();
       ev.stopImmediatePropagation();
-      // Restore the pre-drag width without committing: storage still holds startWidth.
-      if (lastWidth !== startWidth) onChange(startWidth);
+      // Restore the pre-drag width without committing: storage still holds initialWidth.
+      if (lastWidth !== initialWidth) onChange(initialWidth);
       cleanup(false);
     };
 

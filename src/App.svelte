@@ -32,7 +32,6 @@
     MIN_MAIN_WIDTH,
     computeSplitLayout,
     SIDEBAR_DEFAULT_WIDTH,
-    SIDEBAR_MAX_WIDTH,
     SIDEBAR_MIN_WIDTH
   } from './lib/panelResize';
   import { store, type Toast } from './lib/stores/app.svelte';
@@ -1013,7 +1012,6 @@
       side="left"
       value={store.sidebarWidth}
       min={SIDEBAR_MIN_WIDTH}
-      max={SIDEBAR_MAX_WIDTH}
       defaultValue={SIDEBAR_DEFAULT_WIDTH}
       getEffectiveMax={() => {
         const containerW = shellEl?.clientWidth ?? window.innerWidth;
@@ -1021,10 +1019,7 @@
           store.contextDrawerOpen && !drawerOverlay
             ? Math.min(store.contextDrawerWidth, DRAWER_MIN_WIDTH)
             : 0;
-        return Math.min(
-          SIDEBAR_MAX_WIDTH,
-          Math.max(SIDEBAR_MIN_WIDTH, containerW - MIN_MAIN_WIDTH - drawerReserve)
-        );
+        return Math.max(SIDEBAR_MIN_WIDTH, containerW - MIN_MAIN_WIDTH - drawerReserve);
       }}
       insetTop={6}
       insetBottom={12}

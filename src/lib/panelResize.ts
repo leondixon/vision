@@ -1,11 +1,9 @@
 export const SIDEBAR_DEFAULT_WIDTH = 248;
 export const SIDEBAR_MIN_WIDTH = 180;
-export const SIDEBAR_MAX_WIDTH = 480;
 export const SIDEBAR_STORAGE_KEY = 'clankers.sidebarWidth';
 
 export const DRAWER_DEFAULT_WIDTH = 360;
 export const DRAWER_MIN_WIDTH = 280;
-export const DRAWER_MAX_WIDTH = 960;
 export const DRAWER_STORAGE_KEY = 'clankers.contextDrawerWidth';
 
 export const MIN_MAIN_WIDTH = 320;
@@ -15,7 +13,11 @@ export const SPLIT_STACK_BELOW = 720;
 
 export type PanelSide = 'left' | 'right';
 
-export function clampPanelWidth(value: number, min: number, max: number): number {
+export function clampPanelWidth(
+  value: number,
+  min: number,
+  max = Number.POSITIVE_INFINITY
+): number {
   const effectiveMax = Math.max(min, max);
   const rounded = Math.round(value);
   if (!Number.isFinite(rounded)) return min;
@@ -73,8 +75,7 @@ export interface SplitLayout {
 
 /** `dockedDrawerWidth` is 0 when the drawer is closed or floating over the chat. */
 export function computeSplitLayout(mainWidth: number, dockedDrawerWidth: number): SplitLayout {
-  const reserve =
-    dockedDrawerWidth > 0 ? clampPanelWidth(dockedDrawerWidth, DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH) : 0;
+  const reserve = dockedDrawerWidth > 0 ? clampPanelWidth(dockedDrawerWidth, DRAWER_MIN_WIDTH) : 0;
   const stacked = mainWidth - reserve < SPLIT_STACK_BELOW;
   return { stacked, primaryExtra: stacked ? 0 : reserve };
 }
@@ -83,7 +84,7 @@ export function loadPanelWidth(
   storageKey: string,
   defaultWidth: number,
   min: number,
-  max: number
+  max = Number.POSITIVE_INFINITY
 ): number {
   try {
     if (typeof localStorage === 'undefined') return defaultWidth;

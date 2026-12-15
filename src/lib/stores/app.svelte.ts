@@ -66,13 +66,11 @@ import {
 import {
   clampPanelWidth,
   DRAWER_DEFAULT_WIDTH,
-  DRAWER_MAX_WIDTH,
   DRAWER_MIN_WIDTH,
   DRAWER_STORAGE_KEY,
   loadPanelWidth,
   savePanelWidth,
   SIDEBAR_DEFAULT_WIDTH,
-  SIDEBAR_MAX_WIDTH,
   SIDEBAR_MIN_WIDTH,
   SIDEBAR_STORAGE_KEY
 } from '../panelResize';
@@ -435,10 +433,10 @@ class AppStore {
   handoffModalOpen = $state(false);
   handoffError = $state<string | null>(null);
   sidebarWidth = $state<number>(
-    loadPanelWidth(SIDEBAR_STORAGE_KEY, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+    loadPanelWidth(SIDEBAR_STORAGE_KEY, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MIN_WIDTH)
   );
   contextDrawerWidth = $state<number>(
-    loadPanelWidth(DRAWER_STORAGE_KEY, DRAWER_DEFAULT_WIDTH, DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH)
+    loadPanelWidth(DRAWER_STORAGE_KEY, DRAWER_DEFAULT_WIDTH, DRAWER_MIN_WIDTH)
   );
 
   /** #1 Inline send/agent failures keyed by chat id (or NEW_CHAT_DRAFT_KEY when chat creation failed). */
@@ -838,14 +836,14 @@ class AppStore {
   }
 
   setSidebarWidth(width: number, persist = false) {
-    this.sidebarWidth = clampPanelWidth(width, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+    this.sidebarWidth = clampPanelWidth(width, SIDEBAR_MIN_WIDTH);
     if (persist) {
       savePanelWidth(SIDEBAR_STORAGE_KEY, this.sidebarWidth);
     }
   }
 
   setContextDrawerWidth(width: number, persist = false) {
-    this.contextDrawerWidth = clampPanelWidth(width, DRAWER_MIN_WIDTH, DRAWER_MAX_WIDTH);
+    this.contextDrawerWidth = clampPanelWidth(width, DRAWER_MIN_WIDTH);
     if (persist) {
       savePanelWidth(DRAWER_STORAGE_KEY, this.contextDrawerWidth);
     }

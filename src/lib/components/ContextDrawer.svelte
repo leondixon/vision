@@ -64,12 +64,7 @@
   import ChangesPanel from './ChangesPanel.svelte';
   import MarkdownDocViewer from './MarkdownDocViewer.svelte';
   import TerminalPanel from './TerminalPanel.svelte';
-  import {
-    DRAWER_DEFAULT_WIDTH,
-    DRAWER_MAX_WIDTH,
-    DRAWER_MIN_WIDTH,
-    MIN_MAIN_WIDTH
-  } from '../panelResize';
+  import { DRAWER_DEFAULT_WIDTH, DRAWER_MIN_WIDTH } from '../panelResize';
   import SideChatPanel from './SideChatPanel.svelte';
   import SwarmPanel from './swarm/SwarmPanel.svelte';
   import type { SlackChannel } from '../types';
@@ -173,18 +168,25 @@
   // Expanded is derived from the actual width, so manual resizes and remounts can't desync the toggle.
   const EXPANDED_TOLERANCE = 8;
   let drawerEl = $state<HTMLElement | null>(null);
-  let availableWidth = $state(DRAWER_MAX_WIDTH);
+  let availableWidth = $state(DRAWER_DEFAULT_WIDTH);
 
   function availableDrawerWidth(): number {
     const containerW = drawerEl?.parentElement?.clientWidth ?? window.innerWidth;
-    return Math.min(DRAWER_MAX_WIDTH, Math.max(DRAWER_MIN_WIDTH, containerW - MIN_MAIN_WIDTH));
+    return Math.max(DRAWER_MIN_WIDTH, containerW);
   }
 
   $effect(() => {
     const container = drawerEl?.parentElement;
     if (!container) return;
     availableWidth = availableDrawerWidth();
-    const ro = new ResizeObserver(() => (availableWidth = availableDrawerWidth()));
+    const ro = new ResizeObserver(() => {
+      const wasExpanded = store.contextDrawerWidth >= availableWidth - EXPANDED_TOLERANCE;
+      const next = availableDrawerWidth();
+      availableWidth = next;
+      if (wasExpanded && next !== store.contextDrawerWidth) {
+        store.setContextDrawerWidth(next, false);
+      }
+    });
     ro.observe(container);
     return () => ro.disconnect();
   });
@@ -1357,7 +1359,7 @@
   .context-drawer {
     width: 360px;
     min-width: 280px;
-    max-width: calc(100% - 280px);
+    max-width: 100%;
     flex-shrink: 0;
     height: 100%;
     border-left: 1px solid var(--border-subtle);

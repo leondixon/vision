@@ -14,6 +14,9 @@ describe('panelResize utilities', () => {
     expect(clampPanelWidth(250.6, 180, 480)).toBe(251);
     expect(clampPanelWidth(100, 180, 480)).toBe(180);
     expect(clampPanelWidth(600, 180, 480)).toBe(480);
+    // When max is omitted, only the lower bound is enforced
+    expect(clampPanelWidth(1800, 280)).toBe(1800);
+    expect(clampPanelWidth(100, 280)).toBe(280);
     // When max < min, falls back to min
     expect(clampPanelWidth(200, 280, 200)).toBe(280);
     expect(clampPanelWidth(Number.NaN, 180, 480)).toBe(180);
@@ -79,6 +82,7 @@ describe('panelResize utilities', () => {
 
       store.set('test.w', '9999');
       expect(loadPanelWidth('test.w', 248, 180, 480)).toBe(480);
+      expect(loadPanelWidth('test.w', 248, 180)).toBe(9999);
 
       store.set('test.w', 'not-a-number');
       expect(loadPanelWidth('test.w', 248, 180, 480)).toBe(248);
@@ -99,8 +103,9 @@ describe('panelResize utilities', () => {
     // 1032 - 360 = 672 < 720: stack so the drawer's pane keeps a full-width chat column.
     expect(computeSplitLayout(1032, 360)).toEqual({ stacked: true, primaryExtra: 0 });
     expect(computeSplitLayout(1200, 360)).toEqual({ stacked: false, primaryExtra: 360 });
-    // Stored widths outside the drawer bounds reserve what the drawer actually renders at.
+    // Stored widths below the minimum still reserve the minimum drawer width; wide drawers reserve their full width.
     expect(computeSplitLayout(1200, 100)).toEqual({ stacked: false, primaryExtra: 280 });
-    expect(computeSplitLayout(2400, 1400)).toEqual({ stacked: false, primaryExtra: 960 });
+    expect(computeSplitLayout(2400, 1400)).toEqual({ stacked: false, primaryExtra: 1400 });
+    expect(computeSplitLayout(1800, 1400)).toEqual({ stacked: true, primaryExtra: 0 });
   });
 });

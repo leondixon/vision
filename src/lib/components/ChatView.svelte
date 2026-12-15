@@ -36,12 +36,7 @@
   import { deriveLiveStatusLabel } from '../chatStreams';
   import { ms } from '../motion';
   import { stripAcpActivityMarkers } from '../markdown';
-  import {
-    DRAWER_DEFAULT_WIDTH,
-    DRAWER_MAX_WIDTH,
-    DRAWER_MIN_WIDTH,
-    MIN_MAIN_WIDTH
-  } from '../panelResize';
+  import { DRAWER_DEFAULT_WIDTH, DRAWER_MIN_WIDTH } from '../panelResize';
   import { store } from '../stores/app.svelte';
   import { swarmStore } from '../stores/swarm.svelte';
   import { sortChatClanksForFeed } from '../clankCard';
@@ -1176,14 +1171,10 @@
       side="right"
       value={store.contextDrawerWidth}
       min={DRAWER_MIN_WIDTH}
-      max={DRAWER_MAX_WIDTH}
       defaultValue={DRAWER_DEFAULT_WIDTH}
       getEffectiveMax={() => {
         const containerW = workspaceEl?.clientWidth ?? window.innerWidth;
-        return Math.min(
-          DRAWER_MAX_WIDTH,
-          Math.max(DRAWER_MIN_WIDTH, containerW - MIN_MAIN_WIDTH)
-        );
+        return Math.max(DRAWER_MIN_WIDTH, containerW);
       }}
       onChange={(w) => store.setContextDrawerWidth(w, false)}
       onCommit={(w) => store.setContextDrawerWidth(w, true)}
