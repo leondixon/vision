@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack, type Component } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import {
     ArrowLeft,
     Brain,
@@ -35,14 +35,6 @@
   import { store, type Toast } from './lib/stores/app.svelte';
   import { swarmStore, type SwarmAlert } from './lib/stores/swarm.svelte';
   import { teamStore } from './lib/stores/team.svelte';
-
-  // ChatView gains these props in Wave 2 (chat-plan-diff). The cast keeps svelte-check green both
-  // before and after that merge; drop it once ChatView declares them itself.
-  const SplitChatView = ChatView as unknown as Component<{
-    chatId?: string;
-    isSplitPane?: boolean;
-    onCloseSplit?: () => void;
-  }>;
 
   const SIDEBAR_COLLAPSED_KEY = 'clankers.sidebarCollapsed';
   /** Below this shell width the right drawer floats over the chat instead of squeezing it. */
@@ -957,7 +949,7 @@
               aria-orientation={splitStacked ? 'horizontal' : 'vertical'}
             ></div>
             <div class="split-pane">
-              <SplitChatView
+              <ChatView
                 chatId={store.splitChatId}
                 isSplitPane={true}
                 onCloseSplit={() => store.closeSplitView()}

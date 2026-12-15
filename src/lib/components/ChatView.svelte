@@ -893,12 +893,14 @@
         <div class="messages-body">
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div class="messages-inner" bind:this={messagesInnerEl} onwheel={containNestedWheel}>
-            {#each messages as msg (msg.id)}
+            {#each messages as msg, idx (msg.id)}
               <div class="msg-slot" in:fly={messageIn(msg)}>
                 <MessageItem
                   message={msg}
                   isLastAssistant={msg.id === lastAssistantId}
                   isLastUser={msg.id === lastUserId}
+                  isLastMessage={idx === messages.length - 1}
+                  chatId={targetChatId ?? undefined}
                   turnStartedAt={turnStartById.get(msg.id) ?? null}
                   highlighted={msg.id === flashMessageId}
                   contentOverride={activeQuestionOptions?.messageId === msg.id
@@ -913,6 +915,7 @@
                 <MessageItem
                   message={streamingShell}
                   streaming
+                  chatId={targetChatId ?? undefined}
                   {hasPendingInput}
                   streamingFooter={liveStatus}
                 />
