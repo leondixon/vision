@@ -828,9 +828,9 @@ function focusMainWindow() {
   const existing = getMainWindow();
   const win = existing || createWindow();
   if (win.isMinimized()) win.restore();
+  if (process.platform === 'darwin') app.focus({ steal: true });
   if (!win.isVisible()) win.show();
   win.focus();
-  if (process.platform === 'darwin') app.focus({ steal: true });
   return win;
 }
 
@@ -865,8 +865,9 @@ ipcMain.handle('notify', (_event, opts) => {
   return { shown: true };
 });
 
-const QUICK_ENTRY_WIDTH = 580;
-const QUICK_ENTRY_HEIGHT = 150;
+// Includes a transparent 20px gutter on every side so the card's CSS shadow is not clipped by the window edge.
+const QUICK_ENTRY_WIDTH = 600;
+const QUICK_ENTRY_HEIGHT = 172;
 const QUICK_ENTRY_MAX_TEXT = 100_000;
 const QUICK_ENTRY_DEFAULT_SHORTCUT = 'CommandOrControl+Shift+Space';
 const QUICK_ENTRY_TARGETS = new Set(['current', 'new']);
@@ -875,6 +876,8 @@ let quickEntryConfig = null;
 let registeredQuickEntryShortcut = null;
 let quickEntryShortcutError = null;
 let quickEntryReturnFocus = false;
+// Tracks intent separately from isVisible(): the window is invisible while its first load is still pending.
+let quickEntryWantVisible = false;
 
 function getQuickEntryConfigPath() {
   return path.join(app.getPath('userData'), 'quick-entry-config.json');
@@ -999,6 +1002,9 @@ function createQuickEntryWindow() {
   win.on('closed', () => {
     if (quickEntryWindow === win) quickEntryWindow = null;
   });
+  win.webContents.on('did-finish-load', () => {
+    if (quickEntryWantVisible) revealQuickEntry(win);
+  });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (isAllowedExternalUrl(url)) shell.openExternal(url);
@@ -1017,28 +1023,33 @@ function createQuickEntryWindow() {
 }
 
 function destroyQuickEntryWindow() {
+  quickEntryWantVisible = false;
   if (quickEntryWindow && !quickEntryWindow.isDestroyed()) quickEntryWindow.destroy();
   quickEntryWindow = null;
 }
 
+function revealQuickEntry(win) {
+  if (win.isDestroyed()) return;
+  // Activate the app first: activating after focusing can hand key focus to mainWindow and fire our blur-to-hide.
+  if (process.platform === 'darwin') app.focus({ steal: true });
+  win.show();
+  win.focus();
+  win.webContents.send('quick-entry:shown');
+}
+
 function showQuickEntry() {
+  if (quickEntryWantVisible) return;
+  quickEntryWantVisible = true;
   if (!quickEntryWindow || quickEntryWindow.isDestroyed()) quickEntryWindow = createQuickEntryWindow();
   const win = quickEntryWindow;
   const focused = BrowserWindow.getFocusedWindow();
   quickEntryReturnFocus = Boolean(focused && focused !== win);
   positionQuickEntryWindow(win);
-  const reveal = () => {
-    if (win.isDestroyed()) return;
-    win.show();
-    win.focus();
-    if (process.platform === 'darwin') app.focus({ steal: true });
-    win.webContents.send('quick-entry:shown');
-  };
-  if (win.webContents.isLoading()) win.webContents.once('did-finish-load', reveal);
-  else reveal();
+  if (!win.webContents.isLoading()) revealQuickEntry(win);
 }
 
 function hideQuickEntry({ restoreFocus }) {
+  quickEntryWantVisible = false;
   const win = quickEntryWindow;
   if (!win || win.isDestroyed() || !win.isVisible()) return;
   win.hide();
@@ -1047,7 +1058,7 @@ function hideQuickEntry({ restoreFocus }) {
 }
 
 function toggleQuickEntry() {
-  if (quickEntryWindow && !quickEntryWindow.isDestroyed() && quickEntryWindow.isVisible()) {
+  if (quickEntryWantVisible) {
     hideQuickEntry({ restoreFocus: true });
     return;
   }

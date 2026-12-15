@@ -30,13 +30,21 @@
   const canSend = $derived(text.trim().length > 0 && !sending);
 
   function readStoredTarget(): QuickEntryTarget {
-    const stored = localStorage.getItem(TARGET_STORAGE_KEY);
-    return stored === 'new' ? 'new' : 'current';
+    try {
+      return localStorage.getItem(TARGET_STORAGE_KEY) === 'new' ? 'new' : 'current';
+    } catch {
+      // Remembering the target is a convenience; storage being unavailable must not stop Quick Entry mounting.
+      return 'current';
+    }
   }
 
   function selectTarget(next: QuickEntryTarget) {
     target = next;
-    localStorage.setItem(TARGET_STORAGE_KEY, next);
+    try {
+      localStorage.setItem(TARGET_STORAGE_KEY, next);
+    } catch {
+      // See readStoredTarget: persistence is best-effort.
+    }
   }
 
   async function focusComposer() {
@@ -135,6 +143,8 @@
       disabled={sending}
     ></textarea>
 
+    <p id="quick-entry-error" class="error" role="alert" aria-live="assertive">{error}</p>
+
     <div class="footer">
       <div class="targets" role="radiogroup" aria-label="Send to">
         {#each TARGETS as option, index (option.value)}
@@ -164,8 +174,6 @@
         </svg>
       </button>
     </div>
-
-    <p id="quick-entry-error" class="error" role="alert" aria-live="assertive">{error}</p>
   </form>
 </main>
 
@@ -193,11 +201,12 @@
     --qe-on-accent: #ffffff;
     --qe-focus: #5e6ad2;
     --qe-error: #b42318;
-    --qe-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 8px 24px rgba(0, 0, 0, 0.12);
+    --qe-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 4px 14px rgba(0, 0, 0, 0.12);
 
     box-sizing: border-box;
     height: 100vh;
-    padding: 10px;
+    /* Must match the gutter baked into QUICK_ENTRY_WIDTH/HEIGHT in electron/main.cjs; holds the 0 4px 14px shadow. */
+    padding: 20px;
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
     color: var(--qe-text);
   }
@@ -213,7 +222,7 @@
       --qe-pill-selected-border: rgba(255, 255, 255, 0.14);
       --qe-focus: #7b84e8;
       --qe-error: #ff8a80;
-      --qe-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.45);
+      --qe-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 4px 14px rgba(0, 0, 0, 0.45);
     }
   }
 
@@ -229,7 +238,6 @@
     border-radius: 18px;
     box-shadow: var(--qe-shadow);
     -webkit-app-region: drag;
-    position: relative;
   }
 
   textarea,
@@ -333,14 +341,12 @@
   }
 
   .error {
-    position: absolute;
-    left: 16px;
-    right: 16px;
-    bottom: 42px;
+    flex-shrink: 0;
     margin: 0;
+    padding: 0 2px;
     font-size: 11px;
+    line-height: 1.3;
     color: var(--qe-error);
-    pointer-events: none;
   }
 
   .error:empty {
