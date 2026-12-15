@@ -218,14 +218,22 @@
   const LAYOUT_STORAGE_KEY = 'clankers.docs.browserLayout';
   let browserLayout = $state<BrowserLayout>(readStoredLayout());
 
+  // The layout is a cosmetic preference: restricted or full storage must never break mount or toggling.
   function readStoredLayout(): BrowserLayout {
-    if (typeof localStorage === 'undefined') return 'grid';
-    return localStorage.getItem(LAYOUT_STORAGE_KEY) === 'list' ? 'list' : 'grid';
+    try {
+      return localStorage.getItem(LAYOUT_STORAGE_KEY) === 'list' ? 'list' : 'grid';
+    } catch {
+      return 'grid';
+    }
   }
 
   function setBrowserLayout(next: BrowserLayout) {
     browserLayout = next;
-    if (typeof localStorage !== 'undefined') localStorage.setItem(LAYOUT_STORAGE_KEY, next);
+    try {
+      localStorage.setItem(LAYOUT_STORAGE_KEY, next);
+    } catch {
+      // Preference just won't persist this session.
+    }
   }
 
   interface BrowserEntry {
@@ -3021,6 +3029,23 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+
+  .doc-item-name {
+    font-size: 13px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .doc-item-path {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .layout-grid .doc-card-body {
