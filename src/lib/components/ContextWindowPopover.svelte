@@ -35,6 +35,8 @@
   let usageTabEl = $state<HTMLButtonElement | null>(null);
 
   const uid = Math.random().toString(36).slice(2, 8);
+  const popoverKey = `context-window-popover-${uid}`;
+  const resetConsequenceId = `ctx-win-reset-consequence-${uid}`;
   const contextTabId = `ctx-win-tab-context-${uid}`;
   const usageTabId = `ctx-win-tab-usage-${uid}`;
   const contextPanelId = `ctx-win-panel-context-${uid}`;
@@ -158,7 +160,7 @@
       activeTab = usageSeverity !== 'normal' && resolved.severity === 'normal' ? 'usage' : 'context';
       updatePopoverPosition();
       window.dispatchEvent(
-        new CustomEvent('clankers:close-popovers', { detail: 'context-window-popover' })
+        new CustomEvent('clankers:close-popovers', { detail: popoverKey })
       );
       requestAnimationFrame(() => {
         updatePopoverPosition();
@@ -200,7 +202,7 @@
 
   $effect(() => {
     if (!open) return;
-    return untrack(() => registerEscapeLayer('context-window-popover', handleEscape));
+    return untrack(() => registerEscapeLayer(popoverKey, handleEscape));
   });
 
   $effect(() => {
@@ -278,7 +280,7 @@
 
   $effect(() => {
     const onClosePopovers = (e: Event) => {
-      if ((e as CustomEvent).detail !== 'context-window-popover' && open) {
+      if ((e as CustomEvent).detail !== popoverKey && open) {
         closePopover();
       }
     };
@@ -527,8 +529,8 @@
       </div>
 
       {#if confirmingReset}
-        <div class="ctx-win-confirm" role="group" aria-labelledby="ctx-win-reset-consequence">
-          <p id="ctx-win-reset-consequence" class="ctx-win-confirm-text">
+        <div class="ctx-win-confirm" role="group" aria-labelledby={resetConsequenceId}>
+          <p id={resetConsequenceId} class="ctx-win-confirm-text">
             Agent forgets this conversation; messages stay.
           </p>
           <div class="ctx-win-confirm-actions">
@@ -547,7 +549,7 @@
               type="button"
               class="btn btn-danger"
               aria-disabled={resetting ? 'true' : undefined}
-              aria-describedby="ctx-win-reset-consequence"
+              aria-describedby={resetConsequenceId}
               onclick={() => void handleResetContext()}
             >
               <RotateCcw size={12} aria-hidden="true" />

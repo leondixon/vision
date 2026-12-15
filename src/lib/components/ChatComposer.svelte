@@ -112,6 +112,9 @@
   const slashOptionId = (idx: number) => `slash-skill-option-${uid}-${idx}`;
   const plusMenuId = `composer-plus-menu-${uid}`;
   const plusPermGroupId = `composer-plus-perm-${uid}`;
+  const repoPickerKey = `repo-picker-${uid}`;
+  const slashMenuKey = `slash-skills-${uid}`;
+  const plusMenuKey = `composer-plus-menu-${uid}`;
 
   const STOP_CONFIRM_MS = 2000;
   const LARGE_PASTE_CHARS = 2000;
@@ -133,10 +136,12 @@
   const isStreaming = $derived(store.isChatStreaming(targetChatId));
   const isCreating = $derived(!targetChatId && store.creatingChat);
   const isBusy = $derived(isCreating || submitting);
+  // Pending context pills are global and only travel with the active chat's send path.
+  const paneContextItems = $derived(isPaneComposer ? [] : store.pendingContextItems);
   const hasContent = $derived(
     draft.trim().length > 0 ||
       readyAttachments.length > 0 ||
-      store.pendingContextItems.length > 0
+      paneContextItems.length > 0
   );
   const canSend = $derived(!isBusy && !uploading && hasContent);
   const queuedMessages = $derived(store.getQueuedMessages(targetChatId));
@@ -234,7 +239,7 @@
   $effect(() => {
     if (!slashMenuOpen) return;
     return untrack(() =>
-      registerEscapeLayer('composer-slash-menu', () => {
+      registerEscapeLayer(`composer-slash-menu-${uid}`, () => {
         slashDismissedKey = slashMatchKey;
       })
     );
@@ -242,7 +247,7 @@
 
   $effect(() => {
     if (!repoMenuOpen) return;
-    return untrack(() => registerEscapeLayer('composer-repo-menu', () => closeRepoMenu(true)));
+    return untrack(() => registerEscapeLayer(`composer-repo-menu-${uid}`, () => closeRepoMenu(true)));
   });
 
   function positionRepoMenu() {
@@ -280,13 +285,13 @@
   $effect(() => {
     const onClosePopovers = (e: Event) => {
       const detail = (e as CustomEvent).detail;
-      if (detail !== 'repo-picker' && repoMenuOpen) {
+      if (detail !== repoPickerKey && repoMenuOpen) {
         repoMenuOpen = false;
       }
-      if (detail !== 'slash-skills' && slashMatchKey) {
+      if (detail !== slashMenuKey && slashMatchKey) {
         slashDismissedKey = slashMatchKey;
       }
-      if (detail !== 'composer-plus-menu' && plusMenuOpen) {
+      if (detail !== plusMenuKey && plusMenuOpen) {
         closePlusMenu(false);
       }
     };
@@ -304,7 +309,7 @@
 
   $effect(() => {
     if (slashMenuOpen && !wasSlashMenuOpen) {
-      window.dispatchEvent(new CustomEvent('clankers:close-popovers', { detail: 'slash-skills' }));
+      window.dispatchEvent(new CustomEvent('clankers:close-popovers', { detail: slashMenuKey }));
       if (store.skills.length === 0 && !store.skillsLoading) {
         void store.refreshSkills();
       }
@@ -725,7 +730,7 @@
   function openPlusMenu(focus: 'first' | 'last' = 'first') {
     plusMenuOpen = true;
     plusPermOpen = false;
-    window.dispatchEvent(new CustomEvent('clankers:close-popovers', { detail: 'composer-plus-menu' }));
+    window.dispatchEvent(new CustomEvent('clankers:close-popovers', { detail: plusMenuKey }));
     requestAnimationFrame(() => {
       const items = plusMenuItems();
       (focus === 'last' ? items[items.length - 1] : items[0])?.focus();
@@ -790,6 +795,7 @@
   }
 
   function plusAddFiles() {
+    if (picking) return;
     closePlusMenu(false);
     textareaEl?.focus();
     void handleAttachClick();
@@ -1068,7 +1074,7 @@
     </div>
   {/if}
 
-  {#if store.pendingTeamCardLink && !store.activeChatId}
+  {#if store.pendingTeamCardLink && !targetChatId}
     {@const link = store.pendingTeamCardLink}
     <div class="team-draft-banner" role="status">
       <Users size={12} aria-hidden="true" />
@@ -1089,9 +1095,9 @@
   {/if}
 
 <div class="composer-shell" class:has-skill={hasUsedSkills}>
-  {#if store.pendingContextItems.length > 0}
+  {#if paneContextItems.length > 0}
     <div class="ctx-strip" role="group" aria-label="Attached context items">
-      {#each store.pendingContextItems as item (item.id)}
+      {#each paneContextItems as item (item.id)}
         <div
           class="ctx-card"
           class:ctx-quote={item.kind === 'quote'}
@@ -1434,7 +1440,6 @@
               role="menuitem"
               tabindex="-1"
               data-plus-perm
-              aria-haspopup="menu"
               aria-expanded={plusPermOpen}
               aria-controls={plusPermOpen ? plusPermGroupId : undefined}
               aria-label={`Permission mode: ${activePermissionMode.name}`}
@@ -1510,7 +1515,7 @@
             repoMenuOpen = !repoMenuOpen;
             if (repoMenuOpen) {
               window.dispatchEvent(
-                new CustomEvent('clankers:close-popovers', { detail: 'repo-picker' })
+                new CustomEvent('clankers:close-popovers', { detail: repoPickerKey })
               );
               requestAnimationFrame(() => {
                 const first = repoMenuEl?.querySelector<HTMLButtonElement>(

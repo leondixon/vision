@@ -32,6 +32,7 @@
   let popoverEl = $state<HTMLDivElement | null>(null);
   let popoverStyle = $state('');
 
+  const popoverKey = `usage-popover-${Math.random().toString(36).slice(2, 8)}`;
   const POPOVER_WIDTH = 264;
   const EDGE_PAD = 10;
 
@@ -171,7 +172,7 @@
     if (open) {
       updatePopoverPosition();
       window.dispatchEvent(
-        new CustomEvent('clankers:close-popovers', { detail: 'usage-popover' })
+        new CustomEvent('clankers:close-popovers', { detail: popoverKey })
       );
       refreshIfStale();
       requestAnimationFrame(() => {
@@ -191,7 +192,7 @@
 
   $effect(() => {
     if (!open) return;
-    return untrack(() => registerEscapeLayer('usage-popover', () => closePopover(true)));
+    return untrack(() => registerEscapeLayer(popoverKey, () => closePopover(true)));
   });
 
   $effect(() => {
@@ -202,9 +203,15 @@
     );
   });
 
-  function refreshUsage() {
+  function refreshUsage(e?: MouseEvent) {
     // aria-disabled instead of disabled so the focused button keeps focus while loading.
     if (store.antigravityUsageLoading) return;
+    // Retry unmounts with the error row; park focus on the host dialog so its focusout
+    // handler doesn't read the dropped focus as "left the popover" and close it.
+    const btn = e?.currentTarget as HTMLElement | undefined;
+    if (btn && btn.classList.contains('usage-retry-btn')) {
+      btn.closest<HTMLElement>('[role="dialog"]')?.focus();
+    }
     void store.refreshAntigravityUsage(true);
   }
 
@@ -226,7 +233,7 @@
 
   $effect(() => {
     const onClosePopovers = (e: Event) => {
-      if ((e as CustomEvent).detail !== 'usage-popover' && open) {
+      if ((e as CustomEvent).detail !== popoverKey && open) {
         open = false;
       }
     };

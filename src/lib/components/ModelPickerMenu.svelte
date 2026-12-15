@@ -74,6 +74,7 @@
   }
 
   const instanceUid = Math.random().toString(36).slice(2, 8);
+  const pickerKey = `model-picker-${instanceUid}`;
   const effortSubId = `mpm-effort-sub-${instanceUid}`;
   const permSubId = `mpm-perm-sub-${instanceUid}`;
   const listboxId = `mpm-listbox-${instanceUid}`;
@@ -271,7 +272,7 @@
     if (open) {
       updatePopoverPosition();
       window.dispatchEvent(
-        new CustomEvent('clankers:close-popovers', { detail: 'model-picker' })
+        new CustomEvent('clankers:close-popovers', { detail: pickerKey })
       );
       search = '';
       expandedSection = null;
@@ -327,7 +328,7 @@
 
   $effect(() => {
     const onClosePopovers = (e: Event) => {
-      if ((e as CustomEvent).detail !== 'model-picker' && open) {
+      if ((e as CustomEvent).detail !== pickerKey && open) {
         open = false;
       }
     };
