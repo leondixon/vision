@@ -2,10 +2,11 @@
   import { untrack } from 'svelte';
   import { RefreshCw } from 'lucide-svelte';
   import BrandLogo from './BrandLogo.svelte';
-  import { registerEscapeLayer } from '../escapeStack';
-  import { computeFloatingPosition } from '../floating';
+  import Popover from './ui/Popover.svelte';
+  import Button from './ui/Button.svelte';
+  import IconButton from './ui/IconButton.svelte';
+  import Spinner from './ui/Spinner.svelte';
   import { formatModelLabel, getModelBrand } from '../models';
-  import { listenOutsideClick } from '../outsideClick';
   import { store } from '../stores/app.svelte';
   import {
     formatBucketShortName,
@@ -30,59 +31,11 @@
   let open = $state(false);
   let anchorEl = $state<HTMLDivElement | null>(null);
   let triggerEl = $state<HTMLButtonElement | null>(null);
-  let popoverEl = $state<HTMLDivElement | null>(null);
-  let popoverStyle = $state('');
 
   const popoverKey = `usage-popover-${Math.random().toString(36).slice(2, 8)}`;
-  const POPOVER_WIDTH = 264;
-  const EDGE_PAD = 10;
+  const POPOVER_WIDTH = 'min(264px, calc(100vw - 20px))';
 
   type UsageBrand = 'claude' | 'gemini' | 'default';
-
-  function updatePopoverPosition() {
-    if (!triggerEl || typeof window === 'undefined') return;
-    const rect = triggerEl.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const width = Math.min(POPOVER_WIDTH, Math.max(220, vw - EDGE_PAD * 2));
-    const naturalHeight = popoverEl?.scrollHeight ?? 240;
-
-    const pos = computeFloatingPosition(
-      rect,
-      { width, height: naturalHeight },
-      {
-        placement: placement === 'down' ? 'bottom' : 'top',
-        align: 'end',
-        offset: 8,
-        padding: EDGE_PAD
-      }
-    );
-
-    // Keep the popover inside the chat column so it never spills over the sidebar or drawer.
-    let left = pos.left;
-    const container = triggerEl.closest('.chat-column, .workspace-main') as HTMLElement | null;
-    const containerRect = container?.getBoundingClientRect();
-    if (containerRect && containerRect.width > 0) {
-      if (containerRect.width >= width + EDGE_PAD * 2) {
-        left = Math.max(
-          containerRect.left + EDGE_PAD,
-          Math.min(containerRect.right - width - EDGE_PAD, left)
-        );
-      } else {
-        left = containerRect.left + (containerRect.width - width) / 2;
-      }
-      left = Math.max(EDGE_PAD, Math.min(vw - width - EDGE_PAD, left));
-    }
-
-    popoverStyle = [
-      `left: ${Math.round(left)}px`,
-      // Anchor upward popovers by `bottom` so content that grows while open expands away from the trigger.
-      pos.placement === 'top'
-        ? `bottom: ${Math.round(window.innerHeight - rect.top + 8)}px`
-        : `top: ${pos.top}px`,
-      `width: ${Math.round(width)}px`,
-      `max-height: ${pos.maxHeight}px`
-    ].join('; ');
-  }
 
   const OUTER_R = 8;
   const OUTER_CIRC = 2 * Math.PI * OUTER_R;
@@ -167,20 +120,9 @@
     if (embedded) untrack(refreshIfStale);
   });
 
-  function togglePopover(e: MouseEvent) {
-    e.stopPropagation();
+  function togglePopover() {
     open = !open;
-    if (open) {
-      updatePopoverPosition();
-      window.dispatchEvent(
-        new CustomEvent('clankers:close-popovers', { detail: popoverKey })
-      );
-      refreshIfStale();
-      requestAnimationFrame(() => {
-        updatePopoverPosition();
-        popoverEl?.focus();
-      });
-    }
+    if (open) refreshIfStale();
   }
 
   function closePopover(restoreFocus = false) {
@@ -191,29 +133,18 @@
     }
   }
 
-  $effect(() => {
-    if (!open) return;
-    return untrack(() => registerEscapeLayer(popoverKey, () => closePopover(true)));
-  });
-
-  $effect(() => {
-    if (!open) return;
-    return listenOutsideClick(
-      () => [popoverEl, triggerEl],
-      () => closePopover(false)
-    );
-  });
-
-  function refreshUsage(e?: MouseEvent) {
+  function refreshUsage() {
     // aria-disabled instead of disabled so the focused button keeps focus while loading.
+    if (store.antigravityUsageLoading) return;
+    void store.refreshAntigravityUsage(true);
+  }
+
+  function retryUsage(e: MouseEvent & { currentTarget: HTMLElement }) {
     if (store.antigravityUsageLoading) return;
     // Retry unmounts with the error row; park focus on the host dialog so its focusout
     // handler doesn't read the dropped focus as "left the popover" and close it.
-    const btn = e?.currentTarget as HTMLElement | undefined;
-    if (btn && btn.classList.contains('usage-retry-btn')) {
-      btn.closest<HTMLElement>('[role="dialog"]')?.focus();
-    }
-    void store.refreshAntigravityUsage(true);
+    e.currentTarget.closest<HTMLElement>('[role="dialog"]')?.focus();
+    refreshUsage();
   }
 
   function handleAnchorFocusout(e: FocusEvent) {
@@ -232,41 +163,29 @@
     });
   }
 
-  $effect(() => {
-    const onClosePopovers = (e: Event) => {
-      if ((e as CustomEvent).detail !== popoverKey && open) {
-        open = false;
-      }
-    };
-    window.addEventListener('clankers:close-popovers', onClosePopovers);
-    return () => window.removeEventListener('clankers:close-popovers', onClosePopovers);
-  });
-
-  $effect(() => {
-    if (!open || !triggerEl) return;
-    updatePopoverPosition();
-    const onViewportChange = () => updatePopoverPosition();
-    window.addEventListener('resize', onViewportChange);
-    window.addEventListener('scroll', onViewportChange, true);
-    const container = triggerEl.closest('.chat-column, .workspace-main') as HTMLElement | null;
-    const ro =
-      typeof ResizeObserver !== 'undefined' && container
-        ? new ResizeObserver(() => updatePopoverPosition())
-        : null;
-    if (ro && container) ro.observe(container);
-    return () => {
-      window.removeEventListener('resize', onViewportChange);
-      window.removeEventListener('scroll', onViewportChange, true);
-      ro?.disconnect();
-    };
-  });
 </script>
 
 {#snippet usageErrorRow(message: string)}
   <div class="usage-error" role="alert">
     <span class="usage-error-text">Couldn't refresh usage: {message}</span>
-    <button type="button" class="usage-retry-btn" onclick={refreshUsage}>Retry</button>
+    <Button size="xs" onclick={retryUsage}>Retry</Button>
   </div>
+{/snippet}
+
+{#snippet refreshButton()}
+  <IconButton
+    size="xs"
+    variant="surface"
+    ariaLabel="Refresh usage"
+    aria-disabled={store.antigravityUsageLoading ? true : undefined}
+    onclick={refreshUsage}
+  >
+    {#if store.antigravityUsageLoading}
+      <Spinner size={12} />
+    {:else}
+      <RefreshCw size={12} aria-hidden="true" />
+    {/if}
+  </IconButton>
 {/snippet}
 
 {#snippet usageBody()}
@@ -296,17 +215,7 @@
             <span class="usage-group-name">{groupName}</span>
           </div>
           {#if isActiveGroup}
-            <button
-              type="button"
-              class="usage-refresh-btn"
-              class:spinning={store.antigravityUsageLoading}
-              aria-disabled={store.antigravityUsageLoading ? 'true' : undefined}
-              aria-label="Refresh usage"
-              title="Refresh usage"
-              onclick={refreshUsage}
-            >
-              <RefreshCw size={12} aria-hidden="true" />
-            </button>
+            {@render refreshButton()}
             <span class="sr-only" aria-live="polite">
               {store.antigravityUsageLoading ? 'Refreshing usage data…' : ''}
             </span>
@@ -372,17 +281,7 @@
   {:else if resolved.supported}
     <div class="usage-group-hdr">
       <div class="usage-group-title">Usage</div>
-      <button
-        type="button"
-        class="usage-refresh-btn"
-        class:spinning={store.antigravityUsageLoading}
-        aria-disabled={store.antigravityUsageLoading ? 'true' : undefined}
-        aria-label="Refresh usage"
-        title="Refresh usage"
-        onclick={refreshUsage}
-      >
-        <RefreshCw size={12} aria-hidden="true" />
-      </button>
+      {@render refreshButton()}
     </div>
 
     <div class="usage-empty" aria-live="polite">
@@ -414,7 +313,7 @@
 {/snippet}
 
 {#if embedded}
-  <div class="usage-embedded">
+  <div class="usage-body">
     {@render usageBody()}
   </div>
 {:else}
@@ -516,20 +415,22 @@
     </svg>
   </button>
 
-  {#if open}
-    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-    <div
-      bind:this={popoverEl}
-      class="usage-popover"
-      style={popoverStyle}
-      role="dialog"
-      aria-label="Model usage breakdown"
-      tabindex="-1"
-      onclick={(e) => e.stopPropagation()}
-    >
+  <Popover
+    {open}
+    anchorEl={triggerEl}
+    onClose={closePopover}
+    {popoverKey}
+    placement={placement === 'down' ? 'bottom' : 'top'}
+    align="end"
+    offset={8}
+    ariaLabel="Model usage breakdown"
+    minWidth={POPOVER_WIDTH}
+    maxWidth={POPOVER_WIDTH}
+  >
+    <div class="usage-body framed">
       {@render usageBody()}
     </div>
-  {/if}
+  </Popover>
 </div>
 {/if}
 
@@ -565,26 +466,14 @@
     outline-offset: 1px;
   }
 
-  .usage-popover {
-    position: fixed;
-    width: 264px;
-    padding: 10px 11px;
-    border-radius: 12px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
-    box-shadow: var(--shadow-pop);
-    z-index: var(--z-popover);
-    outline: none;
-    overflow-y: auto;
+  .usage-body {
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
 
-  .usage-embedded {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
+  .usage-body.framed {
+    padding: 6px 7px;
   }
 
   .usage-group {
@@ -645,45 +534,6 @@
 
   .usage-sub-inline.brand-grok {
     color: var(--brand-grok-text);
-  }
-
-  .usage-refresh-btn {
-    width: 22px;
-    height: 22px;
-    border-radius: 6px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
-  }
-
-  .usage-refresh-btn:hover:not([aria-disabled='true']) {
-    background: var(--bg-surface-hover);
-    color: var(--text-strong);
-    border-color: var(--border-medium);
-  }
-
-  .usage-refresh-btn[aria-disabled='true'] {
-    opacity: 0.65;
-    cursor: default;
-  }
-
-  .usage-refresh-btn.spinning :global(svg) {
-    animation: usage-spin 0.85s linear infinite;
-  }
-
-  @keyframes usage-spin {
-    from {
-      transform: rotate(0deg);
-    }
-    to {
-      transform: rotate(360deg);
-    }
   }
 
   .usage-buckets {
@@ -789,23 +639,6 @@
   .usage-error-text {
     min-width: 0;
     overflow-wrap: anywhere;
-  }
-
-  .usage-retry-btn {
-    flex: none;
-    height: 22px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-medium);
-    background: var(--bg-surface);
-    color: var(--accent-text);
-    font-size: 11.5px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .usage-retry-btn:hover {
-    background: var(--bg-surface-hover);
   }
 
   .usage-empty {

@@ -1,8 +1,6 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { tick } from 'svelte';
   import { ArrowRightLeft, RotateCcw } from 'lucide-svelte';
-  import { registerEscapeLayer } from '../escapeStack';
-  import { computeFloatingPosition } from '../floating';
   import {
     formatExactTokenCount,
     formatTokenCount,
@@ -10,10 +8,13 @@
     type ContextWindowSeverity
   } from '../contextWindow';
   import { formatModelLabel, getModelBrand } from '../models';
-  import { listenOutsideClick } from '../outsideClick';
   import { store } from '../stores/app.svelte';
   import { resolveModelUsage } from '../usage';
   import UsagePopover from './UsagePopover.svelte';
+  import Popover from './ui/Popover.svelte';
+  import ConfirmBar from './ui/ConfirmBar.svelte';
+  import Badge from './ui/Badge.svelte';
+  import Button from './ui/Button.svelte';
 
   interface Props {
     placement?: 'up' | 'down';
@@ -25,72 +26,23 @@
   let anchorEl = $state<HTMLDivElement | null>(null);
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let resetBtnEl = $state<HTMLButtonElement | null>(null);
-  let cancelResetBtnEl = $state<HTMLButtonElement | null>(null);
   let confirmingReset = $state(false);
   let resetting = $state(false);
   let popoverEl = $state<HTMLDivElement | null>(null);
-  let popoverStyle = $state('');
   let activeTab = $state<'context' | 'usage'>('context');
   let contextTabEl = $state<HTMLButtonElement | null>(null);
   let usageTabEl = $state<HTMLButtonElement | null>(null);
 
   const uid = Math.random().toString(36).slice(2, 8);
   const popoverKey = `context-window-popover-${uid}`;
-  const resetConsequenceId = `ctx-win-reset-consequence-${uid}`;
   const contextTabId = `ctx-win-tab-context-${uid}`;
   const usageTabId = `ctx-win-tab-usage-${uid}`;
   const contextPanelId = `ctx-win-panel-context-${uid}`;
   const usagePanelId = `ctx-win-panel-usage-${uid}`;
 
-  const POPOVER_WIDTH = 304;
-  const EDGE_PAD = 10;
+  const POPOVER_WIDTH = 'min(304px, calc(100vw - 20px))';
   const RING_R = 5.5;
   const RING_CIRC = 2 * Math.PI * RING_R;
-
-  function updatePopoverPosition() {
-    if (!triggerEl || typeof window === 'undefined') return;
-    const rect = triggerEl.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const width = Math.min(POPOVER_WIDTH, Math.max(220, vw - EDGE_PAD * 2));
-    const naturalHeight = popoverEl?.scrollHeight ?? 280;
-
-    const pos = computeFloatingPosition(
-      rect,
-      { width, height: naturalHeight },
-      {
-        placement: placement === 'down' ? 'bottom' : 'top',
-        align: 'end',
-        offset: 8,
-        padding: EDGE_PAD
-      }
-    );
-
-    // Keep the popover inside the chat column so it never spills over the sidebar or drawer.
-    let left = pos.left;
-    const container = triggerEl.closest('.chat-column, .workspace-main') as HTMLElement | null;
-    const containerRect = container?.getBoundingClientRect();
-    if (containerRect && containerRect.width > 0) {
-      if (containerRect.width >= width + EDGE_PAD * 2) {
-        left = Math.max(
-          containerRect.left + EDGE_PAD,
-          Math.min(containerRect.right - width - EDGE_PAD, left)
-        );
-      } else {
-        left = containerRect.left + (containerRect.width - width) / 2;
-      }
-      left = Math.max(EDGE_PAD, Math.min(vw - width - EDGE_PAD, left));
-    }
-
-    popoverStyle = [
-      `left: ${Math.round(left)}px`,
-      // Anchor upward popovers by `bottom` so content that grows while open expands away from the trigger.
-      pos.placement === 'top'
-        ? `bottom: ${Math.round(window.innerHeight - rect.top + 8)}px`
-        : `top: ${pos.top}px`,
-      `width: ${Math.round(width)}px`,
-      `max-height: ${pos.maxHeight}px`
-    ].join('; ');
-  }
 
   const resolved = $derived(
     resolveContextWindow({
@@ -153,19 +105,11 @@
 
   const strokeColor = $derived(severityColor(resolved.severity));
 
-  function togglePopover(e: MouseEvent) {
-    e.stopPropagation();
+  function togglePopover() {
     open = !open;
     if (open) {
       activeTab = usageSeverity !== 'normal' && resolved.severity === 'normal' ? 'usage' : 'context';
-      updatePopoverPosition();
-      window.dispatchEvent(
-        new CustomEvent('clankers:close-popovers', { detail: popoverKey })
-      );
-      requestAnimationFrame(() => {
-        updatePopoverPosition();
-        (activeTab === 'usage' ? usageTabEl : contextTabEl)?.focus();
-      });
+      requestAnimationFrame(() => (activeTab === 'usage' ? usageTabEl : contextTabEl)?.focus());
     }
   }
 
@@ -173,7 +117,6 @@
     if (tab !== 'context') confirmingReset = false;
     activeTab = tab;
     await tick();
-    updatePopoverPosition();
     if (focus) (tab === 'usage' ? usageTabEl : contextTabEl)?.focus();
   }
 
@@ -200,29 +143,6 @@
     }
   }
 
-  $effect(() => {
-    if (!open) return;
-    return untrack(() => registerEscapeLayer(popoverKey, handleEscape));
-  });
-
-  $effect(() => {
-    if (!open) return;
-    return listenOutsideClick(
-      () => [popoverEl, triggerEl],
-      () => closePopover(false)
-    );
-  });
-
-  function handleEscape(): boolean {
-    if (resetting) return false;
-    if (confirmingReset) {
-      void cancelReset();
-      return false;
-    }
-    closePopover(true);
-    return true;
-  }
-
   function handleAnchorFocusout(e: FocusEvent) {
     if (!open) return;
     const next = e.relatedTarget;
@@ -239,11 +159,8 @@
     });
   }
 
-  async function armReset() {
-    if (!canReset) return;
-    confirmingReset = true;
-    await tick();
-    cancelResetBtnEl?.focus();
+  function armReset() {
+    if (canReset) confirmingReset = true;
   }
 
   async function cancelReset() {
@@ -277,35 +194,6 @@
     closePopover(false);
     store.handoffModalOpen = true;
   }
-
-  $effect(() => {
-    const onClosePopovers = (e: Event) => {
-      if ((e as CustomEvent).detail !== popoverKey && open) {
-        closePopover();
-      }
-    };
-    window.addEventListener('clankers:close-popovers', onClosePopovers);
-    return () => window.removeEventListener('clankers:close-popovers', onClosePopovers);
-  });
-
-  $effect(() => {
-    if (!open || !triggerEl) return;
-    updatePopoverPosition();
-    const onViewportChange = () => updatePopoverPosition();
-    window.addEventListener('resize', onViewportChange);
-    window.addEventListener('scroll', onViewportChange, true);
-    const container = triggerEl.closest('.chat-column, .workspace-main') as HTMLElement | null;
-    const ro =
-      typeof ResizeObserver !== 'undefined' && container
-        ? new ResizeObserver(() => updatePopoverPosition())
-        : null;
-    if (ro && container) ro.observe(container);
-    return () => {
-      window.removeEventListener('resize', onViewportChange);
-      window.removeEventListener('scroll', onViewportChange, true);
-      ro?.disconnect();
-    };
-  });
 </script>
 
 <div class="ctx-win-anchor" bind:this={anchorEl} onfocusout={handleAnchorFocusout}>
@@ -358,18 +246,20 @@
     {/if}
   </button>
 
-  {#if open}
-    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-    <div
-      bind:this={popoverEl}
-      class="ctx-win-popover"
-      class:down={placement === 'down'}
-      style={popoverStyle}
-      role="dialog"
-      aria-label="Context and usage"
-      tabindex="-1"
-      onclick={(e) => e.stopPropagation()}
-    >
+  <Popover
+    {open}
+    anchorEl={triggerEl}
+    onClose={closePopover}
+    {popoverKey}
+    placement={placement === 'down' ? 'bottom' : 'top'}
+    align="end"
+    offset={8}
+    ariaLabel="Context and usage"
+    minWidth={POPOVER_WIDTH}
+    maxWidth={POPOVER_WIDTH}
+    bind:panelEl={popoverEl}
+  >
+    <div class="ctx-win-body">
       <div class="ctx-win-tabs" role="tablist" aria-label="Context and usage">
         <button
           bind:this={contextTabEl}
@@ -439,9 +329,7 @@
           </div>
         </div>
         {#if sourceBadgeLabel}
-          <span class="ctx-win-badge" class:estimated={resolved.isEstimated}>
-            {sourceBadgeLabel}
-          </span>
+          <Badge pill tone={resolved.isEstimated ? 'muted' : 'accent'}>{sourceBadgeLabel}</Badge>
         {/if}
       </div>
 
@@ -529,61 +417,39 @@
       </div>
 
       {#if confirmingReset}
-        <div class="ctx-win-confirm" role="group" aria-labelledby={resetConsequenceId}>
-          <p id={resetConsequenceId} class="ctx-win-confirm-text">
-            Agent forgets this conversation; messages stay.
-          </p>
-          <div class="ctx-win-confirm-actions">
-            <button
-              type="button"
-              class="btn btn-secondary"
-              bind:this={cancelResetBtnEl}
-              aria-disabled={resetting ? 'true' : undefined}
-              onclick={() => {
-                if (!resetting) void cancelReset();
-              }}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              class="btn btn-danger"
-              aria-disabled={resetting ? 'true' : undefined}
-              aria-describedby={resetConsequenceId}
-              onclick={() => void handleResetContext()}
-            >
-              <RotateCcw size={12} aria-hidden="true" />
-              <span>{resetting ? 'Resetting…' : 'Reset context'}</span>
-            </button>
-          </div>
-        </div>
+        <ConfirmBar
+          message="Agent forgets this conversation; messages stay."
+          confirmLabel="Reset context"
+          busy={resetting}
+          compact
+          onConfirm={() => void handleResetContext()}
+          onCancel={() => void cancelReset()}
+        />
       {:else if resetAvailable || handoffAvailable}
         <div class="ctx-win-actions">
           {#if resetAvailable}
             <!-- aria-disabled (not disabled) so a focused button keeps focus when streaming starts. -->
-            <button
-              type="button"
-              class="ctx-win-action-btn"
-              bind:this={resetBtnEl}
-              aria-disabled={canReset ? undefined : 'true'}
+            <Button
+              bind:el={resetBtnEl}
+              size="sm"
+              aria-disabled={canReset ? undefined : true}
               title={canReset ? undefined : STREAMING_HINT}
-              onclick={() => void armReset()}
+              onclick={armReset}
             >
               <RotateCcw size={12} aria-hidden="true" />
               <span>Reset context</span>
-            </button>
+            </Button>
           {/if}
           {#if handoffAvailable}
-            <button
-              type="button"
-              class="ctx-win-action-btn"
-              aria-disabled={canHandoff ? undefined : 'true'}
+            <Button
+              size="sm"
+              aria-disabled={canHandoff ? undefined : true}
               title={canHandoff ? undefined : STREAMING_HINT}
               onclick={handleOpenHandoff}
             >
               <ArrowRightLeft size={12} aria-hidden="true" />
               <span>Hand off</span>
-            </button>
+            </Button>
           {/if}
         </div>
         {#if isStreaming}
@@ -593,7 +459,7 @@
       </div>
       {/if}
     </div>
-  {/if}
+  </Popover>
 </div>
 
 <style>
@@ -728,20 +594,11 @@
     line-height: 1;
   }
 
-  .ctx-win-popover {
-    position: fixed;
-    width: 304px;
-    padding: 12px;
-    border-radius: 16px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
-    box-shadow: var(--shadow-pop);
-    z-index: var(--z-popover);
-    outline: none;
-    overflow-y: auto;
+  .ctx-win-body {
     display: flex;
     flex-direction: column;
     gap: 10px;
+    padding: 8px;
   }
 
   .ctx-win-hdr {
@@ -787,23 +644,6 @@
 
   .ctx-win-model.brand-grok {
     color: var(--brand-grok-text);
-  }
-
-  .ctx-win-badge {
-    padding: 2px 7px;
-    border-radius: 999px;
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
-    color: var(--accent-text);
-    font-size: 10.5px;
-    font-weight: 600;
-    flex-shrink: 0;
-  }
-
-  .ctx-win-badge.estimated {
-    background: var(--bg-surface);
-    border-color: var(--border-subtle);
-    color: var(--text-secondary);
   }
 
   .ctx-win-card {
@@ -933,34 +773,6 @@
     display: none;
   }
 
-  .ctx-win-confirm {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 10px;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--danger-border);
-    background: var(--danger-soft);
-  }
-
-  .ctx-win-confirm-text {
-    margin: 0;
-    font-size: 12px;
-    line-height: 1.4;
-    color: var(--text-primary);
-  }
-
-  .ctx-win-confirm-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 6px;
-  }
-
-  .ctx-win-confirm-actions .btn {
-    height: 28px;
-    font-size: 12px;
-  }
-
   .ctx-win-actions {
     display: flex;
     align-items: center;
@@ -968,37 +780,7 @@
     padding-top: 2px;
   }
 
-  .ctx-win-action-btn {
+  .ctx-win-actions :global(.ui-btn) {
     flex: 1;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    height: 28px;
-    padding: 0 9px;
-    border-radius: 8px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    color: var(--text-primary);
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
-  }
-
-  .ctx-win-action-btn[aria-disabled='true'] {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-
-  .ctx-win-action-btn:hover:not([aria-disabled='true']) {
-    background: var(--bg-surface-hover);
-    border-color: var(--border-medium);
-    color: var(--text-strong);
-  }
-
-  .ctx-win-action-btn:focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 1px;
   }
 </style>

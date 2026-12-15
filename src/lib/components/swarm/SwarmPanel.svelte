@@ -4,7 +4,6 @@
     Square,
     X,
     AlertTriangle,
-    AlertCircle,
     ChevronDown,
     LayoutDashboard,
     Maximize2,
@@ -24,6 +23,20 @@
   import SwarmBoardTab from './SwarmBoardTab.svelte';
   import SwarmMembersTab from './SwarmMembersTab.svelte';
   import SwarmGraphTab from './SwarmGraphTab.svelte';
+  import {
+    Badge,
+    Banner,
+    Button,
+    ConfirmBar,
+    EmptyState,
+    IconButton,
+    Spinner,
+    Tabs,
+    tabId,
+    tabPanelId,
+    type BadgeTone,
+    type TabItem
+  } from '../ui';
 
   type MemberStateFilter = 'all' | 'working' | 'waiting' | 'attention';
 
@@ -36,17 +49,10 @@
 
   let { expanded = false, onToggleExpand }: Props = $props();
 
-  const SUB_TABS: { id: SwarmSubTab; label: string }[] = [
-    { id: 'overview', label: 'Overview' },
-    { id: 'board', label: 'Board' },
-    { id: 'members', label: 'Members' },
-    { id: 'graph', label: 'Graph' }
-  ];
-
   // The UI user posts to the board as `coordinator` (protocol identity), so @coordinator means "@me".
   const UI_AUTHOR = 'coordinator';
+  const STATUS_BADGE_ID = 'swarm-status-badge';
 
-  let tablistEl = $state<HTMLDivElement | null>(null);
   let highlightedMember = $state<string | null>(null);
   let memberFilterRequest = $state<{ filter: MemberStateFilter; nonce: number } | null>(null);
   let filterNonce = 0;
@@ -54,9 +60,7 @@
   let stopping = $state(false);
   let refreshing = $state(false);
   let alertsOpen = $state(false);
-  let stopCancelBtn = $state<HTMLButtonElement | null>(null);
   let stopBtn = $state<HTMLButtonElement | null>(null);
-  let statusBadgeEl = $state<HTMLSpanElement | null>(null);
   /** Highest board seq the user has seen per swarm (drives the Board tab unread badge). */
   let seenSeqBySwarm = $state<Record<string, number>>({});
   // Non-reactive: newest alert already announced, so each stall/quota alert is read once.
@@ -65,11 +69,6 @@
   onMount(() => swarmStore.useClock());
   // Non-reactive: last swarm id seen, to reset per-swarm UI state on any selection change.
   let lastSwarmId: string | null = null;
-
-  // Move focus onto the safe Cancel button when the inline confirmation opens.
-  $effect(() => {
-    if (confirmingStop && stopCancelBtn) stopCancelBtn.focus();
-  });
 
   const meta = $derived(swarmStore.activeSwarmMeta);
   const snapshot = $derived(swarmStore.snapshot);
@@ -124,6 +123,39 @@
       mentionCount ? `, ${mentionCount} ${mentionCount === 1 ? 'mentions' : 'mention'} you` : ''
     }`
   );
+
+  const statusTone = $derived<BadgeTone>(isLive ? 'success' : status === 'done' ? 'accent' : 'neutral');
+
+  const subTabs = $derived<TabItem<SwarmSubTab>[]>([
+    { id: 'overview', label: 'Overview', icon: overviewIcon },
+    {
+      id: 'board',
+      label: 'Board',
+      icon: boardIcon,
+      ...(activeTab !== 'board' && unreadCount > 0
+        ? {
+            badge: mentionCount > 0 ? `@${mentionCount}` : unreadCount,
+            badgeTone: mentionCount > 0 ? ('accent' as const) : ('neutral' as const),
+            title: boardBadgeLabel
+          }
+        : {})
+    },
+    {
+      id: 'members',
+      label: 'Members',
+      icon: membersIcon,
+      ...(counts.attention > 0
+        ? {
+            badge: counts.attention,
+            badgeTone: 'danger' as const,
+            title: `${counts.attention} need attention`
+          }
+        : healthTotal > 0
+          ? { badge: healthTotal, title: `${healthTotal} ${healthTotal === 1 ? 'agent' : 'agents'}` }
+          : {})
+    },
+    { id: 'graph', label: 'Graph', icon: graphIcon }
+  ]);
 
   // Reset per-swarm UI state whenever the selected swarm changes (from any source: switcher,
   // syncForChat, titlebar pill) and disarm Stop once the swarm is no longer live.
@@ -212,6 +244,7 @@
     }
     // The confirm group unmounts; land focus somewhere stable instead of <body>.
     await tick();
+    const statusBadgeEl = document.getElementById(STATUS_BADGE_ID);
     if (ok) {
       statusBadgeEl?.focus();
       swarmStore.announce('Clank stopped');
@@ -226,16 +259,6 @@
     stopBtn?.focus();
   }
 
-  function handleStopKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      // Mid-request the confirm group must stay put so focus lands correctly when it resolves.
-      if (stopping) return;
-      void cancelStop();
-    }
-  }
-
   function selectSubTab(tab: SwarmSubTab) {
     swarmStore.setActiveSubTab(tab);
   }
@@ -244,18 +267,6 @@
   function selectSubTabByUser(tab: SwarmSubTab) {
     if (tab === 'members') memberFilterRequest = null;
     selectSubTab(tab);
-  }
-
-  function handleTabKeydown(e: KeyboardEvent, idx: number) {
-    let next = idx;
-    if (e.key === 'ArrowRight') next = (idx + 1) % SUB_TABS.length;
-    else if (e.key === 'ArrowLeft') next = (idx - 1 + SUB_TABS.length) % SUB_TABS.length;
-    else if (e.key === 'Home') next = 0;
-    else if (e.key === 'End') next = SUB_TABS.length - 1;
-    else return;
-    e.preventDefault();
-    selectSubTabByUser(SUB_TABS[next].id);
-    tablistEl?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
   }
 
   function requestMemberFilter(filter: MemberStateFilter) {
@@ -288,22 +299,27 @@
     selectSubTab('members');
   }
 </script>
+{#snippet overviewIcon()}<LayoutDashboard size={12} />{/snippet}
+{#snippet boardIcon()}<MessagesSquare size={12} />{/snippet}
+{#snippet membersIcon()}<Users size={12} />{/snippet}
+{#snippet graphIcon()}<Network size={12} />{/snippet}
+
+{#snippet refreshIcon()}
+  <RefreshCw size={13} class={refreshing ? 'swarm-spin' : ''} aria-hidden="true" />
+{/snippet}
 
 {#snippet expandToggle()}
   {#if onToggleExpand}
-    <button
-      type="button"
-      class="icon-btn"
+    <IconButton
+      ariaLabel={expanded ? 'Collapse to drawer' : 'Expand to workspace'}
       onclick={() => onToggleExpand?.()}
-      aria-label={expanded ? 'Collapse to drawer' : 'Expand to workspace'}
-      title={expanded ? 'Collapse to drawer' : 'Expand to workspace'}
     >
       {#if expanded}
         <Minimize2 size={13} aria-hidden="true" />
       {:else}
         <Maximize2 size={13} aria-hidden="true" />
       {/if}
-    </button>
+    </IconButton>
   {/if}
 {/snippet}
 
@@ -315,57 +331,56 @@
     {/if}
     <div class="swarm-scroll">
       {#if swarmStore.listError}
-        <section class="swarm-card error" role="alert">
-          <div class="card-head danger">
-            <AlertCircle size={15} />
-            <h3>Couldn't load clanks</h3>
-          </div>
-          <p class="muted selectable">{swarmStore.listError}</p>
-          <div>
-            <button type="button" class="btn primary" onclick={() => void refreshAll()} disabled={refreshing}>
+        <Banner tone="error" title="Couldn't load clanks">
+          <p class="selectable">{swarmStore.listError}</p>
+          {#snippet actions()}
+            <Button variant="primary" size="sm" onclick={() => void refreshAll()} disabled={refreshing}>
               Retry
-            </button>
-          </div>
-        </section>
+            </Button>
+          {/snippet}
+        </Banner>
       {:else if swarmStore.loadingList}
-        <p class="panel-empty" role="status">Loading clanks…</p>
+        <p class="panel-empty" role="status"><Spinner size={12} /> Loading clanks…</p>
       {:else}
-        <section class="empty-state" aria-labelledby="swarm-empty-title">
-          <span class="empty-icon" aria-hidden="true"><Sparkles size={20} /></span>
-          <h3 id="swarm-empty-title">No clanks in this chat</h3>
-          <p>
-            A clank coordinates live agents — Claude, Gemini and more — that split a task into
-            parallel lanes, coordinate on a shared board, review each other across model families,
-            and report back here in real time.
-          </p>
-          <div class="empty-cmd">
-            <Terminal size={13} aria-hidden="true" />
-            <span>Type <code>/clank</code> followed by your goal in any chat to launch one.</span>
-          </div>
-          <ul class="empty-points" role="list">
-            <li><LayoutDashboard size={12} aria-hidden="true" /> Overview of goal, threads &amp; agents</li>
-            <li><MessagesSquare size={12} aria-hidden="true" /> Live board of agent posts</li>
-            <li><Network size={12} aria-hidden="true" /> Spawn &amp; mention graph</li>
-          </ul>
-          {#if otherSwarms.length > 0}
-            <label for="swarm-any-switcher" class="empty-label">Open another clank</label>
-            <select
-              id="swarm-any-switcher"
-              class="swarm-select"
-              value=""
-              onchange={(e) => switchTo((e.currentTarget as HTMLSelectElement).value)}
-            >
-              <option value="" disabled>All clanks…</option>
-              {#each otherSwarms as s (s.id)}
-                <option value={s.id}>{switcherLabel(s)}</option>
-              {/each}
-            </select>
-          {/if}
-          <button type="button" class="btn secondary" onclick={() => void refreshAll()} disabled={refreshing}>
-            <RefreshCw size={12} class={refreshing ? 'swarm-spin' : ''} aria-hidden="true" />
-            <span>{refreshing ? 'Refreshing…' : 'Refresh'}</span>
-          </button>
-        </section>
+        <div class="empty-wrap">
+          <EmptyState
+            title="No clanks in this chat"
+            description="A clank coordinates live agents — Claude, Gemini and more — that split a task into parallel lanes, coordinate on a shared board, review each other across model families, and report back here in real time."
+          >
+            {#snippet icon()}<Sparkles size={20} />{/snippet}
+            <div class="empty-body">
+              <div class="empty-cmd">
+                <Terminal size={13} aria-hidden="true" />
+                <span>Type <code>/clank</code> followed by your goal in any chat to launch one.</span>
+              </div>
+              <ul class="empty-points" role="list">
+                <li><LayoutDashboard size={12} aria-hidden="true" /> Overview of goal, threads &amp; agents</li>
+                <li><MessagesSquare size={12} aria-hidden="true" /> Live board of agent posts</li>
+                <li><Network size={12} aria-hidden="true" /> Spawn &amp; mention graph</li>
+              </ul>
+              {#if otherSwarms.length > 0}
+                <label for="swarm-any-switcher" class="empty-label">Open another clank</label>
+                <select
+                  id="swarm-any-switcher"
+                  class="swarm-select"
+                  value=""
+                  onchange={(e) => switchTo((e.currentTarget as HTMLSelectElement).value)}
+                >
+                  <option value="" disabled>All clanks…</option>
+                  {#each otherSwarms as s (s.id)}
+                    <option value={s.id}>{switcherLabel(s)}</option>
+                  {/each}
+                </select>
+              {/if}
+            </div>
+            {#snippet actions()}
+              <Button variant="secondary" size="sm" onclick={() => void refreshAll()} disabled={refreshing}>
+                {@render refreshIcon()}
+                <span>{refreshing ? 'Refreshing…' : 'Refresh'}</span>
+              </Button>
+            {/snippet}
+          </EmptyState>
+        </div>
       {/if}
     </div>
   {:else}
@@ -401,69 +416,52 @@
           {/if}
         </select>
 
-        <button
-          type="button"
-          class="icon-btn"
-          onclick={() => void refreshAll()}
-          disabled={refreshing}
-          aria-label="Refresh clank"
-          title="Refresh"
-        >
-          <RefreshCw size={13} class={refreshing ? 'swarm-spin' : ''} aria-hidden="true" />
-        </button>
+        <IconButton ariaLabel="Refresh clank" title="Refresh" onclick={() => void refreshAll()} disabled={refreshing}>
+          {@render refreshIcon()}
+        </IconButton>
 
         {@render expandToggle()}
 
         {#if isLive && !confirmingStop}
-          <button
-            bind:this={stopBtn}
-            type="button"
-            class="btn stop"
+          <Button
+            bind:el={stopBtn}
+            variant="danger"
+            size="sm"
             onclick={() => (confirmingStop = true)}
             aria-label="Stop clank"
             title="Stop all agents in this clank"
           >
             <Square size={10} fill="currentColor" aria-hidden="true" />
             <span>Stop</span>
-          </button>
+          </Button>
         {/if}
       </div>
 
       {#if confirmingStop}
-        <div class="stop-confirm" role="group" aria-labelledby="swarm-stop-q">
-          <span id="swarm-stop-q">Stop every agent in this clank?</span>
-          <div class="stop-actions">
-            <button
-              type="button"
-              class="btn danger"
-              onclick={() => void confirmStop()}
-              onkeydown={handleStopKeydown}
-              disabled={stopping}
-            >
-              {stopping ? 'Stopping…' : 'Stop clank'}
-            </button>
-            <button
-              bind:this={stopCancelBtn}
-              type="button"
-              class="btn secondary"
-              onclick={() => void cancelStop()}
-              onkeydown={handleStopKeydown}
-              disabled={stopping}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
+        <ConfirmBar
+          compact
+          message="Stop every agent in this clank?"
+          confirmLabel="Stop clank"
+          busy={stopping}
+          onConfirm={() => void confirmStop()}
+          onCancel={() => void cancelStop()}
+        />
       {/if}
 
       {#if meta}
         <div class="status-bar">
           <div class="status-row">
-            <span bind:this={statusBadgeEl} class="status-badge st-{status || 'unknown'}" tabindex="-1">
+            <Badge
+              id={STATUS_BADGE_ID}
+              class="status-badge"
+              tabindex={-1}
+              pill
+              tone={statusTone}
+            >
               {#if isLive}<ChatStatusIcon status="running" size={11} seed={meta.id} decorative />{/if}
               <span class="sr-only">Clank status:</span>
               {formatSwarmStatusLabel(status)}
-            </span>
+            </Badge>
             {#if tasksTotal > 0}
               <span class="progress-pill" title="Tasks done">
                 <span class="mini-bar" aria-hidden="true">
@@ -530,25 +528,22 @@
     {#if recentAlerts.length > 0 || swarmStore.actionError || swarmStore.snapshotError}
       <div class="alerts" role="region" aria-label="Clank alerts">
         {#if swarmStore.snapshotError}
-          <div class="alert danger" role="alert">
-            <AlertCircle size={13} aria-hidden="true" />
-            <span class="alert-text selectable">{swarmStore.snapshotError}</span>
-            <button type="button" class="alert-action" onclick={() => void swarmStore.refreshSnapshot()}>Retry</button>
-          </div>
+          <Banner tone="error" compact>
+            <span class="selectable">{swarmStore.snapshotError}</span>
+            {#snippet actions()}
+              <Button variant="ghost" size="xs" onclick={() => void swarmStore.refreshSnapshot()}>Retry</Button>
+            {/snippet}
+          </Banner>
         {/if}
         {#if swarmStore.actionError}
-          <div class="alert danger" role="alert">
-            <AlertCircle size={13} aria-hidden="true" />
-            <span class="alert-text selectable">{swarmStore.actionError}</span>
-            <button
-              type="button"
-              class="alert-x"
-              aria-label="Dismiss error"
-              onclick={() => (swarmStore.actionError = null)}
-            >
-              <X size={12} aria-hidden="true" />
-            </button>
-          </div>
+          <Banner
+            tone="error"
+            compact
+            dismissLabel="Dismiss error"
+            onDismiss={() => (swarmStore.actionError = null)}
+          >
+            <span class="selectable">{swarmStore.actionError}</span>
+          </Banner>
         {/if}
         {#if recentAlerts.length > 1}
           <button
@@ -564,9 +559,10 @@
           </button>
         {/if}
         {#if recentAlerts.length === 1 || alertsOpen}
+          <!-- Plain list items, not Banner: alerts must not be live regions (SWARM-06). -->
           <ul id="swarm-alert-list" class="alert-list" role="list">
             {#each recentAlerts as a (a.at)}
-              <li class="alert warn">
+              <li class="alert">
                 <AlertTriangle size={13} aria-hidden="true" />
                 <span class="alert-text">
                   {#if a.swarm_id !== swarmStore.selectedSwarmId}
@@ -575,16 +571,11 @@
                   {alertText(a)}
                 </span>
                 {#if a.kind === 'stall' && a.swarm_id === swarmStore.selectedSwarmId}
-                  <button type="button" class="alert-action" onclick={() => goToMember(a.target)}>View</button>
+                  <Button variant="ghost" size="xs" onclick={() => goToMember(a.target)}>View</Button>
                 {/if}
-                <button
-                  type="button"
-                  class="alert-x"
-                  aria-label="Dismiss alert"
-                  onclick={() => swarmStore.dismissAlert(a.at)}
-                >
+                <IconButton ariaLabel="Dismiss alert" size="xs" onclick={() => swarmStore.dismissAlert(a.at)}>
                   <X size={12} aria-hidden="true" />
-                </button>
+                </IconButton>
               </li>
             {/each}
           </ul>
@@ -592,62 +583,28 @@
       </div>
     {/if}
 
-    <div bind:this={tablistEl} class="sub-tabs" role="tablist" aria-label="Clank views">
-      {#each SUB_TABS as tab, idx (tab.id)}
-        {@const selected = activeTab === tab.id}
-        <button
-          type="button"
-          role="tab"
-          id={`swarm-tab-${tab.id}`}
-          aria-selected={selected}
-          aria-controls={selected ? `swarm-panel-${tab.id}` : undefined}
-          tabindex={selected ? 0 : -1}
-          class="sub-tab"
-          class:active={selected}
-          onclick={() => selectSubTabByUser(tab.id)}
-          onkeydown={(e) => handleTabKeydown(e, idx)}
-        >
-          {#if tab.id === 'overview'}
-            <LayoutDashboard size={12} aria-hidden="true" />
-          {:else if tab.id === 'board'}
-            <MessagesSquare size={12} aria-hidden="true" />
-          {:else if tab.id === 'members'}
-            <Users size={12} aria-hidden="true" />
-          {:else}
-            <Network size={12} aria-hidden="true" />
-          {/if}
-          <span>{tab.label}</span>
-          {#if tab.id === 'board' && !selected && unreadCount > 0}
-            <span class="count" class:mention={mentionCount > 0} title={boardBadgeLabel}>
-              <span aria-hidden="true">{mentionCount > 0 ? `@${mentionCount}` : unreadCount}</span>
-              <span class="sr-only">{boardBadgeLabel}</span>
-            </span>
-          {:else if tab.id === 'members' && counts.attention > 0}
-            <span class="count hot" title={`${counts.attention} need attention`}>
-              <span aria-hidden="true">{counts.attention}</span>
-              <span class="sr-only">{counts.attention} need attention</span>
-            </span>
-          {:else if tab.id === 'members' && healthTotal > 0}
-            <span class="count" title={`${healthTotal} ${healthTotal === 1 ? 'agent' : 'agents'}`}>
-              <span aria-hidden="true">{healthTotal}</span>
-              <span class="sr-only">{healthTotal} {healthTotal === 1 ? 'agent' : 'agents'}</span>
-            </span>
-          {/if}
-        </button>
-      {/each}
+    <div class="sub-tabs">
+      <Tabs
+        tabs={subTabs}
+        active={activeTab}
+        onSelect={selectSubTabByUser}
+        ariaLabel="Clank views"
+        idPrefix="swarm"
+        scrollable
+      />
     </div>
 
     {#key activeTab}
       <div
-        id={`swarm-panel-${activeTab}`}
+        id={tabPanelId('swarm', activeTab)}
         role="tabpanel"
-        aria-labelledby={`swarm-tab-${activeTab}`}
+        aria-labelledby={tabId('swarm', activeTab)}
         class="swarm-scroll tab-fade"
         class:flush={activeTab === 'board' || activeTab === 'members'}
       >
         {#if !snapshot}
           {#if swarmStore.loadingSnapshot}
-            <p class="panel-empty" role="status">Loading clank…</p>
+            <p class="panel-empty" role="status"><Spinner size={12} /> Loading clank…</p>
           {:else if !swarmStore.selectedSwarmId}
             <p class="panel-empty">Select a clank above to inspect it.</p>
           {:else if !swarmStore.snapshotError}
@@ -707,103 +664,6 @@
     text-overflow: ellipsis;
   }
 
-  .icon-btn {
-    width: 28px;
-    height: 28px;
-    border-radius: 6px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-
-  .icon-btn:hover:not(:disabled) {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
-  }
-
-  .icon-btn:disabled {
-    opacity: 0.6;
-    cursor: default;
-  }
-
-  .btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    height: 28px;
-    padding: 0 10px;
-    border-radius: 7px;
-    font-size: 11.5px;
-    font-weight: 500;
-    cursor: pointer;
-    flex-shrink: 0;
-    border: 1px solid transparent;
-  }
-
-  .btn:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-
-  .btn.primary {
-    background: var(--accent-color);
-    color: #fff;
-  }
-
-  .btn.secondary {
-    background: var(--bg-surface);
-    border-color: var(--border-medium);
-    color: var(--text-primary);
-  }
-
-  .btn.secondary:hover:not(:disabled) {
-    background: var(--bg-surface-hover);
-  }
-
-  .btn.stop {
-    background: transparent;
-    border-color: rgba(229, 72, 77, 0.4);
-    color: var(--danger);
-  }
-
-  .btn.stop:hover {
-    background: rgba(229, 72, 77, 0.1);
-  }
-
-  .btn.danger {
-    background: var(--danger);
-    color: #fff;
-  }
-
-  .stop-confirm {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 8px;
-    padding: 8px 10px;
-    border-radius: 8px;
-    border: 1px solid rgba(229, 72, 77, 0.4);
-    background: rgba(229, 72, 77, 0.08);
-    font-size: 12px;
-    color: var(--text-primary);
-  }
-
-  .stop-confirm:focus {
-    outline: none;
-  }
-
-  .stop-actions {
-    display: flex;
-    gap: 6px;
-  }
-
   .status-row {
     display: flex;
     align-items: center;
@@ -811,35 +671,12 @@
     gap: 6px;
   }
 
-  .status-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 20px;
-    padding: 0 8px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    background: var(--bg-surface-active);
-    color: var(--text-secondary);
-  }
-
-  .status-badge.st-live {
-    background: var(--success-soft);
-    color: var(--success);
-  }
-
-  .status-badge.st-done {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-
-  .status-badge:focus-visible {
+  .status-row :global(.status-badge:focus-visible) {
     outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
   }
 
-  .status-badge:focus:not(:focus-visible) {
+  .status-row :global(.status-badge:focus:not(:focus-visible)) {
     outline: none;
   }
 
@@ -975,41 +812,33 @@
     flex-shrink: 0;
   }
 
-  .alert {
+  .alert,
+  .alerts-toggle {
     display: flex;
-    align-items: flex-start;
     gap: 7px;
     padding: 6px 8px;
     border-radius: 7px;
     font-size: 11.5px;
     line-height: 1.4;
-  }
-
-  .alert :global(svg) {
-    flex-shrink: 0;
-    margin-top: 1px;
-  }
-
-  .alert.warn,
-  .alerts-toggle {
     background: var(--warning-soft);
     border: 1px solid var(--warning-border);
     color: var(--text-primary);
   }
 
-  .alert.warn > :global(svg),
+  .alert {
+    align-items: flex-start;
+  }
+
+  .alert > :global(svg),
   .alerts-toggle > :global(svg) {
+    flex-shrink: 0;
+    margin-top: 1px;
     color: var(--warning);
   }
 
   .alerts-toggle {
-    display: flex;
     align-items: center;
-    gap: 7px;
     width: 100%;
-    padding: 6px 8px;
-    border-radius: 7px;
-    font-size: 11.5px;
     font-weight: 600;
     text-align: left;
     cursor: pointer;
@@ -1020,10 +849,6 @@
   }
 
   .alerts-toggle:focus-visible,
-  .alert-action:focus-visible,
-  .alert-x:focus-visible,
-  .icon-btn:focus-visible,
-  .btn:focus-visible,
   .swarm-select:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
@@ -1050,123 +875,20 @@
     overflow-y: auto;
   }
 
-  .alert.danger {
-    background: rgba(229, 72, 77, 0.08);
-    border: 1px solid rgba(229, 72, 77, 0.4);
-    color: var(--text-primary);
-  }
-
-  .alert.danger > :global(svg) {
-    color: var(--danger);
-  }
-
   .alert-text {
     flex: 1;
     min-width: 0;
     word-break: break-word;
   }
 
-  .alert-action {
-    border: none;
-    background: transparent;
-    color: var(--accent-text);
-    font-size: 11.5px;
-    font-weight: 600;
-    cursor: pointer;
-    padding: 0 2px;
-  }
-
-  .alert-x {
-    width: 18px;
-    height: 18px;
-    border: none;
-    border-radius: 4px;
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-
-  .alert-x:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
-  }
-
   .sub-tabs {
-    display: flex;
-    align-items: stretch;
-    gap: 2px;
     padding: 0 10px;
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
-    overflow-x: auto;
-    scrollbar-width: none;
   }
 
-  .sub-tab {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 7px 8px 8px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 12px;
-    font-weight: 500;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-
-  .sub-tab:hover {
-    color: var(--text-primary);
-  }
-
-  .sub-tab.active {
-    color: var(--text-strong);
-  }
-
-  .sub-tab.active::after {
-    content: '';
-    position: absolute;
-    left: 6px;
-    right: 6px;
-    bottom: -1px;
-    height: 2px;
-    border-radius: 2px;
-    background: var(--accent-color);
-  }
-
-  .sub-tab:focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: -2px;
-    border-radius: 6px;
-  }
-
-  .count {
-    font-size: 10px;
-    font-weight: 600;
-    min-width: 16px;
-    padding: 0 5px;
-    border-radius: 999px;
-    background: var(--bg-surface-active);
-    color: var(--text-secondary);
-    font-variant-numeric: tabular-nums;
-    text-align: center;
-  }
-
-  .sub-tab.active .count,
-  .count.mention {
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-
-  .count.hot {
-    background: var(--danger-soft);
-    color: var(--swarm-st-attention);
+  .sub-tabs :global(.ui-tabs-underline) {
+    border-bottom: none;
   }
 
   .swarm-scroll {
@@ -1201,106 +923,49 @@
     padding: 8px 12px 0;
   }
 
+  .empty-wrap {
+    margin: 8px auto 0;
+    max-width: 320px;
+  }
+
+  .swarm-panel.expanded .empty-wrap {
+    max-width: 440px;
+  }
+
+  .empty-body {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    margin-top: 6px;
+    text-align: left;
+  }
+
   .empty-label {
     font-size: 11.5px;
     font-weight: 600;
     color: var(--text-secondary);
   }
 
-  .empty-state .swarm-select {
+  .empty-body .swarm-select {
     flex: none;
     width: 100%;
   }
 
-  .swarm-panel.expanded .empty-state {
-    max-width: 440px;
-  }
-
   .panel-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
     margin: 16px 0;
     font-size: 12.5px;
     color: var(--text-muted);
-    text-align: center;
-  }
-
-  .muted {
-    margin: 0;
-    font-size: 12px;
-    color: var(--text-secondary);
-    line-height: 1.45;
-  }
-
-  .swarm-card {
-    padding: 12px;
-    border-radius: 10px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .swarm-card.error {
-    border-color: rgba(229, 72, 77, 0.45);
-    background: rgba(229, 72, 77, 0.08);
-  }
-
-  .card-head {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-  }
-
-  .card-head.danger {
-    color: var(--danger);
-  }
-
-  .card-head h3 {
-    margin: 0;
-    font-size: 13px;
-    font-weight: 600;
-  }
-
-  .empty-state {
-    margin: 20px auto 0;
-    max-width: 300px;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 10px;
-  }
-
-  .empty-icon {
-    width: 38px;
-    height: 38px;
-    border-radius: 10px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    background: var(--accent-soft);
-    color: var(--accent-text);
-  }
-
-  .empty-state h3 {
-    margin: 2px 0 0;
-    font-size: 14px;
-    font-weight: 600;
-    color: var(--text-strong);
-  }
-
-  .empty-state p {
-    margin: 0;
-    font-size: 12.5px;
-    line-height: 1.5;
-    color: var(--text-secondary);
   }
 
   .empty-cmd {
     display: flex;
     align-items: flex-start;
     gap: 7px;
-    width: 100%;
-    box-sizing: border-box;
     padding: 8px 10px;
     border-radius: 8px;
     background: var(--bg-elevated);

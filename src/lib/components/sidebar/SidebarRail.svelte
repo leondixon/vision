@@ -1,0 +1,350 @@
+<script lang="ts">
+  import { PanelLeftOpen, Plus, Search, Settings, Users } from 'lucide-svelte';
+  import ChatStatusIcon from '../ChatStatusIcon.svelte';
+  import { IconButton } from '../ui';
+  import { store } from '../../stores/app.svelte';
+  import { swarmStore } from '../../stores/swarm.svelte';
+  import { teamStore } from '../../stores/team.svelte';
+  import type { ChatSessionStatus } from '../../chatStatus';
+  import type { Chat } from '../../types';
+
+  interface Props {
+    collapsed: boolean;
+    pinnedChats: Chat[];
+    teamView: boolean;
+    teamUnread: boolean;
+    teamTabLabel: string;
+    providerLabel: string;
+    isMac: boolean;
+    getChatStatus: (chatId: string) => ChatSessionStatus;
+    onToggleCollapsed: () => void;
+  }
+
+  let {
+    collapsed,
+    pinnedChats,
+    teamView,
+    teamUnread,
+    teamTabLabel,
+    providerLabel,
+    isMac,
+    getChatStatus,
+    onToggleCollapsed
+  }: Props = $props();
+
+  const mod = $derived(isMac ? '⌘' : 'Ctrl+');
+
+  let railTip = $state<{ text: string; x: number; y: number } | null>(null);
+
+  function showRailTip(e: Event) {
+    const target = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-tip]');
+    if (!target) return;
+    if (e.type === 'focusin' && !target.matches(':focus-visible')) return;
+    const rect = target.getBoundingClientRect();
+    railTip = { text: target.dataset.tip ?? '', x: rect.right + 8, y: rect.top + rect.height / 2 };
+  }
+
+  function hideRailTip(e: Event) {
+    const from = (e.target as HTMLElement | null)?.closest('[data-tip]');
+    const to = ((e as FocusEvent | PointerEvent).relatedTarget as HTMLElement | null)?.closest?.(
+      '[data-tip]'
+    );
+    if (from && from === to) return;
+    railTip = null;
+  }
+
+  $effect(() => {
+    if (!collapsed) railTip = null;
+  });
+</script>
+
+<!-- Both layers stay mounted so App's grid can cross-fade them; the hidden one is inert. -->
+<!-- Tooltip handlers delegate pointer/focus from the rail's buttons; the aside itself is not interactive. -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<aside
+  class="sidebar rail"
+  class:layer-hidden={!collapsed}
+  inert={!collapsed}
+  aria-label="Sidebar (collapsed)"
+  onpointerover={showRailTip}
+  onpointerout={hideRailTip}
+  onfocusin={showRailTip}
+  onfocusout={hideRailTip}
+  onclick={() => (railTip = null)}
+  onkeydown={(e) => {
+    if (e.key === 'Escape') railTip = null;
+  }}
+>
+  <div class="rail-group">
+    <IconButton
+      class="rail-btn"
+      size="md"
+      ariaLabel="Expand sidebar"
+      title=""
+      data-sidebar-toggle
+      data-tip={`Expand sidebar (${mod}B)`}
+      aria-expanded="false"
+      onclick={onToggleCollapsed}
+    >
+      <PanelLeftOpen size={16} aria-hidden="true" />
+    </IconButton>
+    <IconButton
+      class="rail-btn"
+      size="md"
+      ariaLabel="New chat"
+      title=""
+      data-tip={`New chat (${mod}N)`}
+      aria-keyshortcuts={isMac ? 'Meta+N' : 'Control+N'}
+      onclick={() => store.newChat()}
+    >
+      <Plus size={16} aria-hidden="true" />
+    </IconButton>
+    <IconButton
+      class="rail-btn"
+      size="md"
+      ariaLabel="Search chats"
+      title=""
+      data-tip={`Search chats (${mod}K)`}
+      aria-keyshortcuts={isMac ? 'Meta+K' : 'Control+K'}
+      onclick={() => (store.searchOpen = true)}
+    >
+      <Search size={15} aria-hidden="true" />
+    </IconButton>
+    <IconButton
+      class="rail-btn"
+      size="md"
+      active={teamView}
+      ariaLabel={teamTabLabel}
+      title=""
+      aria-current={teamView ? 'page' : undefined}
+      data-tip={teamView ? 'Back to chat' : 'Bots'}
+      onclick={() => (teamView ? store.showChatWorkspace() : store.openTeam('all'))}
+    >
+      <Users size={16} aria-hidden="true" />
+      {#if teamStore.pendingCount > 0}
+        <span class="rail-badge" aria-hidden="true">{teamStore.pendingCount}</span>
+      {:else if teamUnread}
+        <span class="rail-unread" aria-hidden="true"></span>
+      {/if}
+    </IconButton>
+  </div>
+
+  {#if pinnedChats.length > 0}
+    <ul class="rail-group rail-pins" role="list" aria-label="Pinned chats">
+      {#each pinnedChats as chat (chat.id)}
+        {@const active = !teamView && store.activeChatId === chat.id}
+        {@const unread = !active && store.isChatUnread(chat.id)}
+        {@const attention = swarmStore.attentionCountForChat(chat.id)}
+        {@const status = getChatStatus(chat.id)}
+        <li>
+          <IconButton
+            class="rail-btn rail-chat"
+            size="md"
+            {active}
+            ariaLabel={`${chat.title}${unread ? ', unread' : ''}${attention > 0 ? `, ${attention} clank members need attention` : ''}`}
+            title=""
+            aria-current={active ? 'page' : undefined}
+            data-tip={chat.title}
+            onclick={() => void store.selectChat(chat.id)}
+          >
+            {#if status === 'running' || status === 'needs_input'}
+              <ChatStatusIcon {status} seed={chat.id} size={16} />
+            {:else}
+              <span class="rail-chat-initial" aria-hidden="true">
+                {(chat.title || 'C').trim().charAt(0).toUpperCase()}
+              </span>
+            {/if}
+            {#if attention > 0}
+              <span class="rail-attention" aria-hidden="true">▲</span>
+            {:else if unread}
+              <span class="rail-unread" aria-hidden="true"></span>
+            {/if}
+          </IconButton>
+        </li>
+      {/each}
+    </ul>
+  {/if}
+
+  <div class="rail-group">
+    <IconButton
+      class="rail-btn"
+      size="md"
+      ariaLabel={`Settings, ${providerLabel.toLowerCase()}`}
+      title=""
+      aria-keyshortcuts={isMac ? 'Meta+,' : 'Control+,'}
+      data-tip={`Settings (${mod},) · ${providerLabel}`}
+      onclick={() => (store.settingsOpen = true)}
+    >
+      <Settings size={16} aria-hidden="true" />
+      <span class="rail-dot" class:online={store.anyProviderAvailable} aria-hidden="true"></span>
+    </IconButton>
+  </div>
+</aside>
+
+{#if railTip && collapsed}
+  <div
+    class="rail-tip"
+    aria-hidden="true"
+    style:left={`${railTip.x}px`}
+    style:top={`${railTip.y}px`}
+  >
+    {railTip.text}
+  </div>
+{/if}
+
+<style>
+  /* Shares .sidebar layer geometry with Sidebar.svelte's full layer (both absolutely stacked in
+     App's .sidebar-slot); only the rail-specific overrides live here. */
+  .sidebar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 52px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 4px 6px 10px;
+    background: var(--bg-sidebar);
+    overflow: hidden;
+    user-select: none;
+    transition: opacity var(--dur-slow, 280ms) var(--ease-in-out);
+  }
+
+  .sidebar.layer-hidden {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .sidebar {
+      transition: none;
+    }
+  }
+
+  .rail-group {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .rail-pins {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .rail :global(.rail-btn) {
+    position: relative;
+    width: 34px;
+    height: 34px;
+  }
+
+  .rail-chat-initial {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1;
+    color: var(--text-secondary);
+  }
+
+  :global(.rail-chat.active) .rail-chat-initial,
+  :global(.rail-chat:hover) .rail-chat-initial {
+    color: var(--text-primary);
+  }
+
+  .rail-badge {
+    position: absolute;
+    top: 2px;
+    right: 1px;
+    min-width: 15px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--accent-color);
+    color: var(--text-on-accent);
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 15px;
+    text-align: center;
+    box-shadow: 0 0 0 2px var(--bg-sidebar);
+    box-sizing: border-box;
+  }
+
+  .rail-unread {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--unread-dot);
+    box-shadow: 0 0 0 2px var(--bg-sidebar);
+  }
+
+  .rail-attention {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    font-size: 9px;
+    line-height: 1;
+    color: var(--warning);
+    text-shadow: 0 0 2px var(--bg-sidebar);
+  }
+
+  .rail-dot {
+    position: absolute;
+    right: 6px;
+    bottom: 6px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--warning);
+    box-shadow: 0 0 0 2px var(--bg-sidebar);
+  }
+
+  .rail-dot.online {
+    background: var(--success);
+  }
+
+  .rail-tip {
+    position: fixed;
+    z-index: var(--z-popover);
+    transform: translateY(-50%);
+    max-width: 240px;
+    padding: 4px 8px;
+    border-radius: var(--radius-sm, 6px);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-medium);
+    box-shadow: var(--shadow-pop);
+    color: var(--text-strong);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+    animation: rail-tip-in var(--motion-fast, 120ms) var(--ease-out);
+  }
+
+  @keyframes rail-tip-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .rail-tip {
+      animation: none;
+    }
+  }
+</style>

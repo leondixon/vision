@@ -1,0 +1,167 @@
+import type { SettingsTab } from '../../uiState';
+
+export type SectionId = SettingsTab;
+
+export const LOCAL_MACHINE =
+  typeof window !== 'undefined' && window.clankers?.platform === 'darwin' ? 'on this Mac' : 'locally';
+
+export const IS_MAC =
+  typeof window !== 'undefined' &&
+  (window.clankers?.platform === 'darwin' ||
+    (typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)));
+
+export interface SectionMeta {
+  id: SectionId;
+  label: string;
+  description: string;
+}
+
+export const SECTIONS: SectionMeta[] = [
+  { id: 'general', label: 'General', description: 'Appearance, input, and how much detail chats show.' },
+  {
+    id: 'approvals',
+    label: 'Approvals',
+    description: 'Rules that let agents run trusted tools without asking each time.'
+  },
+  { id: 'agents', label: 'Agents', description: 'ACP and CLI coding agents configured in agents.json.' },
+  {
+    id: 'providers',
+    label: 'Models & Providers',
+    description: 'Models are discovered from your local Antigravity and Claude CLIs.'
+  },
+  {
+    id: 'integrations',
+    label: 'Integrations',
+    description: 'External tools available to agents via the Roger CLI and approval gate.'
+  },
+  {
+    id: 'brain',
+    label: 'Cloud Brain',
+    description: `Choose where your bots think. Coding chats always run ${LOCAL_MACHINE}.`
+  }
+];
+
+export function sectionMeta(id: SectionId): SectionMeta {
+  const meta = SECTIONS.find((s) => s.id === id);
+  if (!meta) throw new Error(`Unknown settings section: ${id}`);
+  return meta;
+}
+
+export type StatusTone = 'ok' | 'neutral' | 'warn' | 'error';
+
+export interface SettingEntry {
+  id: string;
+  section: SectionId;
+  label: string;
+  description: string;
+  keywords?: string;
+}
+
+// Single source for row labels/descriptions so search and the rendered rows can't drift apart.
+export const BASE_ENTRIES: SettingEntry[] = [
+  {
+    id: 'theme',
+    section: 'general',
+    label: 'Theme',
+    description: 'Follow your system appearance, or pin light or dark.',
+    keywords: 'appearance dark light mode colour color scheme system'
+  },
+  {
+    id: 'accent',
+    section: 'general',
+    label: 'Accent color',
+    description: 'Used for primary buttons, focus rings, and selection.',
+    keywords: 'appearance colour indigo blue graphite highlight'
+  },
+  {
+    id: 'send-shortcut',
+    section: 'general',
+    label: `Send with ${IS_MAC ? '⌘' : 'Ctrl'} + Enter`,
+    description: 'When on, Enter adds a new line and the shortcut sends.',
+    keywords: 'composer keyboard enter return submit message cmd ctrl newline'
+  },
+  {
+    id: 'transcript-detail',
+    section: 'general',
+    label: 'Transcript detail',
+    description: 'How much tool and thinking detail chats show. Press Ctrl+O to cycle.',
+    keywords: 'normal thinking verbose thoughts tools collapse expand reasoning ctrl+o ctrl o'
+  },
+  {
+    id: 'quick-entry',
+    section: 'general',
+    label: 'Quick-entry window',
+    description: 'A floating prompt you can summon from any app with a global shortcut.',
+    keywords: 'global shortcut hotkey floating spotlight popup open now keyboard'
+  },
+  {
+    id: 'saved-approvals',
+    section: 'approvals',
+    label: 'Saved approvals',
+    description: '“Always allow” rules, kept per project. Revoke one to be asked again.',
+    keywords: 'permissions always allow revoke rules trust tools project'
+  },
+  {
+    id: 'session-approvals',
+    section: 'approvals',
+    label: 'This session',
+    description: '“Allow for this session” rules. They clear when Roger restarts.',
+    keywords: 'permissions session allow revoke rules temporary'
+  },
+  {
+    id: 'agents-list',
+    section: 'agents',
+    label: 'Coding agents',
+    description: 'Enable, disable, or remove agents. Built-in agents can only be disabled.',
+    keywords: 'acp cli enable disable delete remove agents.json'
+  },
+  {
+    id: 'agents-add',
+    section: 'agents',
+    label: 'Add custom ACP agent',
+    description: 'Register any ACP-compatible agent by command and arguments.',
+    keywords: 'new create acp agent command arguments transport default model'
+  },
+  {
+    id: 'provider-antigravity',
+    section: 'providers',
+    label: 'Antigravity',
+    description: 'CLI path, default model, and permission mode for agy.',
+    keywords: 'agy gemini acp cli path default model permission mode turbo quota usage install'
+  },
+  {
+    id: 'provider-claude',
+    section: 'providers',
+    label: 'Claude Code',
+    description: 'CLI path, default model, and permission mode for claude.',
+    keywords: 'claude cli path default model permission mode bypass sonnet opus install login'
+  },
+  {
+    id: 'linear-key',
+    section: 'integrations',
+    label: 'Linear API key',
+    description: 'Lets agents search, comment on, and update issues (approval gated).',
+    keywords: 'linear api key token credentials secret'
+  },
+  {
+    id: 'slack-token',
+    section: 'integrations',
+    label: 'Slack bot token',
+    description: 'Lets agents read channels and post messages (approval gated).',
+    keywords: 'slack bot token xoxb credentials secret'
+  },
+  {
+    id: 'integration-status',
+    section: 'integrations',
+    label: 'Integration status',
+    description: 'Whether Linear, Slack, and the browser tool are ready to use.',
+    keywords: 'linear slack browser playwright configured connected screenshot'
+  },
+  {
+    id: 'cloud-brain',
+    section: 'brain',
+    label: 'Bot brain location',
+    description: 'Run bots locally or on an always-on cloud VM.',
+    keywords: 'cloud vm remote local backend tailscale url auth token team bots connection'
+  }
+];

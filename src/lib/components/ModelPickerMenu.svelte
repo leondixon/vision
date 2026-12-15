@@ -12,9 +12,11 @@
     type ModelFamily
   } from '../models';
   import { getPermissionModesForAgent, resolveActivePermissionMode } from '../permissions';
-  import { listenOutsideClick } from '../outsideClick';
   import { registerEscapeLayer } from '../escapeStack';
-  import { computeFloatingPosition } from '../floating';
+  import Popover from './ui/Popover.svelte';
+  import SearchInput from './ui/SearchInput.svelte';
+  import Badge from './ui/Badge.svelte';
+  import Kbd from './ui/Kbd.svelte';
 
   interface Props {
     value?: string;
@@ -38,40 +40,16 @@
   let triggerEl = $state<HTMLButtonElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let listboxEl = $state<HTMLDivElement | null>(null);
-  let menuEl = $state<HTMLDivElement | null>(null);
   let effortRowEl = $state<HTMLButtonElement | null>(null);
   let permRowEl = $state<HTMLButtonElement | null>(null);
   let effortSubEl = $state<HTMLDivElement | null>(null);
   let permSubEl = $state<HTMLDivElement | null>(null);
-  let popoverStyle = $state('');
   let expandedSection = $state<'effort' | 'permissions' | null>(null);
 
   // Claude-style: short lists stay clean; search only earns its space once the list is long.
   const SEARCH_THRESHOLD = 8;
   const SHORTCUT_COUNT = 4;
-
-  const POPOVER_WIDTH = 296;
-  const EDGE_PAD = 10;
-
-  const FALLBACK_HEIGHT = 420;
-
-  function updatePopoverPosition() {
-    if (!triggerEl || typeof window === 'undefined') return;
-    const rect = triggerEl.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const width = Math.min(POPOVER_WIDTH, Math.max(220, vw - EDGE_PAD * 2));
-    const offset = placement === 'down' ? 8 : 10;
-    const pos = computeFloatingPosition(
-      rect,
-      { width, height: menuEl?.scrollHeight || FALLBACK_HEIGHT },
-      { placement: placement === 'down' ? 'bottom' : 'top', align: 'end', offset, padding: EDGE_PAD }
-    );
-    // Anchor by `bottom` when above the trigger so filtering doesn't detach the popover from it.
-    const vertical =
-      pos.placement === 'top' ? `bottom: ${Math.round(vh - rect.top + offset)}px` : `top: ${pos.top}px`;
-    popoverStyle = `left: ${pos.left}px; width: ${Math.round(width)}px; ${vertical}; max-height: ${pos.maxHeight}px`;
-  }
+  const POPOVER_WIDTH = 'min(296px, calc(100vw - 20px))';
 
   const instanceUid = Math.random().toString(36).slice(2, 8);
   const pickerKey = `model-picker-${instanceUid}`;
@@ -216,9 +194,8 @@
 
   function expandSection(section: 'effort' | 'permissions', focusItem: boolean) {
     expandedSection = section;
+    if (!focusItem) return;
     requestAnimationFrame(() => {
-      updatePopoverPosition();
-      if (!focusItem) return;
       const items = subItems(section);
       (items.find((el) => el.getAttribute('aria-checked') === 'true') ?? items[0])?.focus();
     });
@@ -266,74 +243,29 @@
     items[next]?.focus();
   }
 
-  function toggleMenu(e: MouseEvent) {
-    e.stopPropagation();
+  function closeMenu(restoreFocus = false) {
+    open = false;
+    if (restoreFocus) requestAnimationFrame(() => triggerEl?.focus());
+  }
+
+  function toggleMenu() {
     open = !open;
     if (open) {
-      updatePopoverPosition();
-      window.dispatchEvent(
-        new CustomEvent('clankers:close-popovers', { detail: pickerKey })
-      );
       search = '';
       expandedSection = null;
       const activeIdx = families.findIndex(
         (f) => f.key === activeFamily?.key && f.agentId === activeFamily?.agentId
       );
       highlightedIndex = activeIdx >= 0 ? activeIdx : 0;
-      requestAnimationFrame(() => {
-        updatePopoverPosition();
-        (searchInputEl ?? listboxEl)?.focus();
-      });
+      requestAnimationFrame(() => (searchInputEl ?? listboxEl)?.focus());
     }
   }
-
-  $effect(() => {
-    if (!open || !triggerEl) return;
-    updatePopoverPosition();
-    const onViewportChange = () => updatePopoverPosition();
-    window.addEventListener('resize', onViewportChange);
-    window.addEventListener('scroll', onViewportChange, true);
-    return () => {
-      window.removeEventListener('resize', onViewportChange);
-      window.removeEventListener('scroll', onViewportChange, true);
-    };
-  });
-
-  $effect(() => {
-    if (!open) return;
-    return listenOutsideClick(
-      () => [menuEl, triggerEl],
-      () => {
-        open = false;
-      }
-    );
-  });
-
-  $effect(() => {
-    if (!open) return;
-    return untrack(() =>
-      registerEscapeLayer(`model-picker-${instanceUid}`, () => {
-        open = false;
-        requestAnimationFrame(() => triggerEl?.focus());
-      })
-    );
-  });
 
   $effect(() => {
     if (!open || !expandedSection) return;
     return untrack(() =>
       registerEscapeLayer(`model-picker-sub-${instanceUid}`, () => collapseSection(true))
     );
-  });
-
-  $effect(() => {
-    const onClosePopovers = (e: Event) => {
-      if ((e as CustomEvent).detail !== pickerKey && open) {
-        open = false;
-      }
-    };
-    window.addEventListener('clankers:close-popovers', onClosePopovers);
-    return () => window.removeEventListener('clankers:close-popovers', onClosePopovers);
   });
 
   function handleMenuKeydown(e: KeyboardEvent) {
@@ -401,45 +333,43 @@
       <span class="mpm-effort">{activeEffortVariant.label}</span>
     {/if}
     {#if showPermissions && activePermissionMode.id !== 'default'}
-      <span class="mpm-perm-pill" class:bypass={Boolean(activePermissionMode.isBypass)}>
+      <Badge size="xs" pill tone={activePermissionMode.isBypass ? 'warning' : 'neutral'}>
         {#if activePermissionMode.isBypass}
           <Zap size={10} aria-hidden="true" />
         {/if}
         <span>{activePermissionMode.shortLabel ?? activePermissionMode.name}</span>
-      </span>
+      </Badge>
     {/if}
     <ChevronDown size={13} class="mpm-caret" aria-hidden="true" />
   </button>
 
-  {#if open}
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <div
-      bind:this={menuEl}
-      class="mpm-popover"
-      class:down={placement === 'down'}
-      style={popoverStyle}
-      role="dialog"
-      aria-label="Model, effort, and permissions selector"
-      tabindex="-1"
-      onclick={(e) => e.stopPropagation()}
-      onkeydown={handleMenuKeydown}
-    >
+  <Popover
+    {open}
+    anchorEl={triggerEl}
+    onClose={closeMenu}
+    popoverKey={pickerKey}
+    placement={placement === 'down' ? 'bottom' : 'top'}
+    align="end"
+    offset={placement === 'down' ? 8 : 10}
+    ariaLabel="Model, effort, and permissions selector"
+    minWidth={POPOVER_WIDTH}
+    maxWidth={POPOVER_WIDTH}
+    onkeydown={handleMenuKeydown}
+  >
+    <div class="mpm-body">
       {#if showSearch}
         <div class="mpm-search-wrap">
-          <input
-            bind:this={searchInputEl}
-            type="text"
-            class="mpm-search"
+          <SearchInput
             bind:value={search}
+            bind:inputEl={searchInputEl}
+            size="sm"
             placeholder="Search models..."
-            aria-label="Search models"
+            ariaLabel="Search models"
             role="combobox"
             aria-expanded="true"
             aria-controls={listboxId}
             aria-autocomplete="list"
             aria-activedescendant={activeDescendantId}
-            autocomplete="off"
-            spellcheck="false"
           />
         </div>
       {/if}
@@ -506,9 +436,9 @@
                     {/if}
                   </span>
                   {#if crossAgent}
-                    <span class="mpm-switch-badge">Switches agent · new session</span>
+                    <Badge size="xs" tone="warning" pill>Switches agent · new session</Badge>
                   {:else if showShortcuts && idx < SHORTCUT_COUNT}
-                    <kbd class="mpm-kbd" aria-hidden="true">{idx + 1}</kbd>
+                    <Kbd aria-hidden="true">{idx + 1}</Kbd>
                   {/if}
                 </div>
               {/each}
@@ -637,7 +567,7 @@
         {/if}
       {/if}
     </div>
-  {/if}
+  </Popover>
 </div>
 
 <style>
@@ -718,72 +648,20 @@
     color: var(--text-secondary);
   }
 
-  .mpm-perm-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 500;
-    line-height: 1.4;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    flex-shrink: 0;
-  }
-
-  .mpm-perm-pill.bypass {
-    background: var(--warning-soft);
-    border-color: var(--warning-border);
-    color: var(--warning);
-  }
-
   .mpm-trigger :global(.mpm-caret) {
     color: var(--text-muted);
     flex-shrink: 0;
   }
 
-  .mpm-popover {
-    position: fixed;
-    width: 296px;
-    padding: 6px;
-    border-radius: var(--radius-lg, 12px);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-    box-shadow: var(--shadow-pop);
-    z-index: var(--z-popover);
-    outline: none;
-    overflow-y: auto;
+  .mpm-body {
     display: flex;
     flex-direction: column;
     gap: 2px;
+    padding: 2px;
   }
 
   .mpm-search-wrap {
     padding: 2px 2px 4px;
-  }
-
-  .mpm-search {
-    width: 100%;
-    padding: 6px 8px;
-    border: none;
-    outline: none;
-    background: transparent;
-    color: var(--text-strong);
-    font-size: 13.5px;
-    font-family: inherit;
-    caret-color: var(--accent-color);
-    border-radius: 8px;
-  }
-
-  .mpm-search:focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 0;
-  }
-
-  .mpm-search::placeholder {
-    color: var(--text-muted);
   }
 
   .mpm-list {
@@ -845,7 +723,7 @@
     justify-content: center;
   }
 
-  .mpm-popover :global(.mpm-check) {
+  .mpm-body :global(.mpm-check) {
     color: var(--text-strong);
   }
 
@@ -868,20 +746,6 @@
     color: var(--text-muted);
     font-weight: 400;
     flex-shrink: 0;
-  }
-
-  .mpm-kbd {
-    flex-shrink: 0;
-    min-width: 16px;
-    padding: 0 4px;
-    border-radius: 4px;
-    font-family: inherit;
-    font-size: 11px;
-    line-height: 16px;
-    text-align: center;
-    color: var(--text-muted);
-    background: transparent;
-    border: 1px solid var(--border-subtle);
   }
 
   .mpm-divider {
@@ -907,18 +771,6 @@
     letter-spacing: 0.02em;
     text-transform: uppercase;
     color: var(--text-muted);
-  }
-
-  .mpm-switch-badge {
-    flex-shrink: 0;
-    padding: 1px 6px;
-    border-radius: 999px;
-    font-size: var(--text-2xs);
-    font-weight: 500;
-    white-space: nowrap;
-    background: var(--warning-soft);
-    border: 1px solid var(--warning-border);
-    color: var(--warning);
   }
 
   .mpm-item.locked {

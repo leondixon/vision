@@ -1,0 +1,381 @@
+<script lang="ts">
+  import { Archive, ArchiveRestore, Columns2, Pencil, Pin, Trash2 } from 'lucide-svelte';
+  import ChatStatusIcon from '../ChatStatusIcon.svelte';
+  import { IconButton } from '../ui';
+  import type { ChatSessionStatus } from '../../chatStatus';
+  import type { Chat } from '../../types';
+
+  interface Props {
+    chat: Chat;
+    archived: boolean;
+    status: ChatSessionStatus;
+    active: boolean;
+    unread: boolean;
+    attention: number;
+    /** Open in the split view beside the active chat. */
+    beside: boolean;
+    /** Status grouping already conveys running/unread, so the row hides those indicators. */
+    hideStatusIndicators: boolean;
+    time: { short: string; full: string; iso: string } | null;
+    tabStop: boolean;
+    moving: boolean;
+    renaming: boolean;
+    renameDraft: string;
+    confirmingDelete: boolean;
+    onSelect: () => void;
+    onFocus: () => void;
+    onKeydown: (e: KeyboardEvent) => void;
+    onContextMenu: (e: MouseEvent) => void;
+    onFocusOut: (e: FocusEvent) => void;
+    onMouseLeave: () => void;
+    onFinishRename: (save: boolean, restoreFocus: boolean) => void;
+    onStartRename: () => void;
+    onToggleBeside: () => void;
+    onTogglePin: () => void;
+    onArchive: () => void;
+    onRestore: () => void;
+    onPermanentDelete: () => void;
+  }
+
+  let {
+    chat,
+    archived,
+    status,
+    active,
+    unread,
+    attention,
+    beside,
+    hideStatusIndicators,
+    time,
+    tabStop,
+    moving,
+    renaming,
+    renameDraft = $bindable(),
+    confirmingDelete,
+    onSelect,
+    onFocus,
+    onKeydown,
+    onContextMenu,
+    onFocusOut,
+    onMouseLeave,
+    onFinishRename,
+    onStartRename,
+    onToggleBeside,
+    onTogglePin,
+    onArchive,
+    onRestore,
+    onPermanentDelete
+  }: Props = $props();
+
+  const showUnread = $derived(unread && !hideStatusIndicators);
+  const attentionText = $derived(
+    `${attention} clank ${attention === 1 ? 'member needs' : 'members need'} attention`
+  );
+
+  function focusAndSelect(node: HTMLInputElement) {
+    requestAnimationFrame(() => {
+      node.focus();
+      node.select();
+    });
+  }
+
+  /** Row actions must not bubble into the row's own click/keyboard handling. */
+  function action(fn: () => void) {
+    return (e: MouseEvent) => {
+      e.stopPropagation();
+      fn();
+    };
+  }
+</script>
+
+<!-- Key/focus events are delegated from the row's buttons; the <li> itself is never focusable. -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<li
+  class="sb-item"
+  class:active
+  class:confirming={confirmingDelete}
+  class:moving
+  data-chat-id={chat.id}
+  onmouseleave={onMouseLeave}
+  onfocusout={onFocusOut}
+  onkeydown={onKeydown}
+  oncontextmenu={onContextMenu}
+>
+  {#if renaming}
+    <input
+      use:focusAndSelect
+      class="rename-input"
+      bind:value={renameDraft}
+      aria-label="Rename chat"
+      onblur={() => onFinishRename(true, false)}
+      onkeydown={(e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') onFinishRename(true, true);
+        else if (e.key === 'Escape') {
+          e.preventDefault();
+          onFinishRename(false, true);
+        }
+      }}
+    />
+  {:else}
+    <button
+      type="button"
+      class="sb-chat-btn"
+      data-chat-id={chat.id}
+      tabindex={tabStop ? 0 : -1}
+      aria-current={active ? 'page' : undefined}
+      aria-busy={status === 'running' ? 'true' : undefined}
+      aria-describedby="sb-row-hint"
+      onfocus={onFocus}
+      onclick={onSelect}
+    >
+      {#if !hideStatusIndicators && (status === 'running' || status === 'needs_input')}
+        <ChatStatusIcon {status} seed={chat.id} size={15} />
+      {/if}
+      <span class="chat-title" class:unread={showUnread}>{chat.title}</span>
+      {#if beside}
+        <span class="beside-badge" title="Open in split view">
+          <Columns2 size={11} aria-hidden="true" />
+          <span class="sr-only">, open beside</span>
+        </span>
+      {/if}
+      {#if attention > 0}
+        <span class="attention" title={attentionText}>
+          <span aria-hidden="true">▲ {attention}</span>
+          <span class="sr-only">, {attentionText}</span>
+        </span>
+      {/if}
+      {#if showUnread}
+        <span class="unread-dot" aria-hidden="true"></span>
+        <span class="sr-only">, unread</span>
+      {/if}
+      {#if time}
+        <time class="chat-time" datetime={time.iso} title={time.full}>{time.short}</time>
+      {/if}
+    </button>
+    <div class="row-actions">
+      {#if archived}
+        <IconButton
+          class="sb-mini-btn"
+          size="xs"
+          tabindex={-1}
+          title="Restore chat"
+          ariaLabel={`Restore ${chat.title}`}
+          onclick={action(onRestore)}
+        >
+          <ArchiveRestore size={12} aria-hidden="true" />
+        </IconButton>
+        <IconButton
+          class={['sb-mini-btn', { confirming: confirmingDelete }]}
+          size="xs"
+          variant="danger"
+          tabindex={-1}
+          title={confirmingDelete ? 'Click again to delete permanently' : 'Delete permanently'}
+          ariaLabel={confirmingDelete
+            ? `Confirm permanent delete of ${chat.title}`
+            : `Delete ${chat.title} permanently`}
+          onclick={action(onPermanentDelete)}
+        >
+          <Trash2 size={12} aria-hidden="true" />
+          {#if confirmingDelete}
+            <span class="confirm-label" aria-hidden="true">Confirm?</span>
+          {/if}
+        </IconButton>
+      {:else}
+        <IconButton
+          class="sb-mini-btn"
+          size="xs"
+          active={beside}
+          tabindex={-1}
+          disabled={active}
+          title={beside ? 'Close split view' : active ? 'Already open' : 'Open beside'}
+          ariaLabel={beside ? `Close split view of ${chat.title}` : `Open ${chat.title} beside`}
+          aria-pressed={beside}
+          onclick={action(onToggleBeside)}
+        >
+          <Columns2 size={12} aria-hidden="true" />
+        </IconButton>
+        <IconButton
+          class="sb-mini-btn"
+          size="xs"
+          tabindex={-1}
+          title={chat.pinned ? 'Unpin' : 'Pin'}
+          ariaLabel={chat.pinned ? `Unpin ${chat.title}` : `Pin ${chat.title}`}
+          aria-pressed={chat.pinned}
+          onclick={action(onTogglePin)}
+        >
+          <Pin size={12} aria-hidden="true" />
+        </IconButton>
+        <IconButton
+          class="sb-mini-btn"
+          size="xs"
+          tabindex={-1}
+          title="Rename (F2)"
+          ariaLabel={`Rename ${chat.title}`}
+          onclick={action(onStartRename)}
+        >
+          <Pencil size={12} aria-hidden="true" />
+        </IconButton>
+        <IconButton
+          class="sb-mini-btn"
+          size="xs"
+          tabindex={-1}
+          title="Archive"
+          ariaLabel={`Archive ${chat.title}`}
+          onclick={action(onArchive)}
+        >
+          <Archive size={12} aria-hidden="true" />
+        </IconButton>
+      {/if}
+    </div>
+  {/if}
+</li>
+
+<style>
+  .sb-item {
+    --sb-row-bg: var(--bg-sidebar);
+    position: relative;
+    display: flex;
+    align-items: center;
+    border-radius: var(--radius-md, 8px);
+  }
+
+  .sb-item:hover,
+  .sb-item:focus-within {
+    --sb-row-bg: var(--sidebar-row-hover);
+    background: var(--sidebar-row-hover);
+  }
+
+  .sb-item.active {
+    --sb-row-bg: var(--bg-selected);
+    background: var(--bg-selected);
+  }
+
+  .sb-item.moving {
+    z-index: 3;
+    will-change: transform;
+  }
+
+  .sb-chat-btn {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: var(--row-h, 32px);
+    padding: 4px 8px;
+    border: none;
+    border-radius: var(--radius-md, 8px);
+    background: transparent;
+    color: var(--text-primary);
+    font-size: var(--text-ui, 13.5px);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .sb-chat-btn:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+  }
+
+  .chat-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .chat-title.unread {
+    font-weight: 600;
+    color: var(--text-strong);
+  }
+
+  .chat-time {
+    flex: none;
+    font-size: 11px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .beside-badge {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 16px;
+    border-radius: 4px;
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .attention {
+    flex: none;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--warning);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .unread-dot {
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--unread-dot);
+  }
+
+  /* Overlay instead of display:none so revealing actions never shrinks/re-ellipsizes the title. */
+  .row-actions {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 4px 0 28px;
+    border-radius: 0 var(--radius-md, 8px) var(--radius-md, 8px) 0;
+    /* Opaque base under the translucent hover tint so the time label underneath is fully covered. */
+    background:
+      linear-gradient(to left, var(--sb-row-bg) 70%, transparent),
+      linear-gradient(to left, var(--bg-sidebar) 70%, transparent);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 100ms ease;
+  }
+
+  .sb-item:hover .row-actions,
+  .sb-item:focus-within .row-actions,
+  .sb-item.confirming .row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .sb-item .row-actions :global(.sb-mini-btn.confirming),
+  .sb-item .row-actions :global(.sb-mini-btn.confirming:hover) {
+    width: auto;
+    gap: 4px;
+    padding: 0 6px;
+    border-color: transparent;
+    background: var(--danger-fill);
+    color: var(--text-on-danger);
+  }
+
+  .confirm-label {
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .rename-input {
+    width: 100%;
+    padding: 5px 8px;
+    margin: 2px 4px;
+    border-radius: 6px;
+    background: var(--bg-surface);
+    border: 1px solid var(--accent-border);
+    color: var(--text-primary);
+    font-size: 13px;
+  }
+</style>

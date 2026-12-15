@@ -1,22 +1,18 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
-  import {
-    ArrowLeft,
-    CircleAlert,
-    CircleCheck,
-    Info,
-    Minimize2,
-    RefreshCw,
-    WifiOff,
-    X
-  } from 'lucide-svelte';
   import Sidebar from './lib/components/Sidebar.svelte';
   import ChatView from './lib/components/ChatView.svelte';
   import TeamPanel from './lib/components/TeamPanel.svelte';
   import ResizeHandle from './lib/components/ResizeHandle.svelte';
-  import RobotAvatar from './lib/components/RobotAvatar.svelte';
   import SwarmPanel from './lib/components/swarm/SwarmPanel.svelte';
   import TerminalPanel from './lib/components/TerminalPanel.svelte';
+  import AppTitlebar from './lib/components/shell/AppTitlebar.svelte';
+  import ConnectionBanners from './lib/components/shell/ConnectionBanners.svelte';
+  import TitlebarActions from './lib/components/shell/TitlebarActions.svelte';
+  import TitlebarBreadcrumb from './lib/components/shell/TitlebarBreadcrumb.svelte';
+  import ToastStack from './lib/components/shell/ToastStack.svelte';
+  import WorkspaceHeaderBar from './lib/components/shell/WorkspaceHeaderBar.svelte';
+  import { TRANSCRIPT_MODE_LABELS, isElectron } from './lib/components/shell/platform';
   import { hasEscapeLayers } from './lib/escapeStack';
   import type { MenuCommand } from './lib/types';
   import {
@@ -26,7 +22,7 @@
     SIDEBAR_DEFAULT_WIDTH,
     SIDEBAR_MIN_WIDTH
   } from './lib/panelResize';
-  import { store, type Toast } from './lib/stores/app.svelte';
+  import { store } from './lib/stores/app.svelte';
   import { swarmStore, type SwarmAlert } from './lib/stores/swarm.svelte';
   import { teamStore } from './lib/stores/team.svelte';
   import { terminalStore } from './lib/stores/terminal.svelte';
@@ -36,8 +32,6 @@
   const DRAWER_OVERLAY_BELOW = 1000;
   /** Below this shell width the sidebar auto-collapses to its rail. */
   const SIDEBAR_AUTO_COLLAPSE_BELOW = 860;
-  /** Grace period before showing the reconnect strip, so brief WS blips don't flash it. */
-  const WS_STRIP_DELAY_MS = 1500;
   /** Matches --dur-slow plus a frame of slack; the grid transition is only enabled this long. */
   const SIDEBAR_ANIM_MS = 320;
   /** Slightly longer than Modal's exit fallback (160ms) so its exit animation can finish. */
@@ -52,21 +46,6 @@
     | 'view-clanks'
     | 'cycle-transcript-detail'
     | 'side-chat';
-
-  const TRANSCRIPT_MODE_LABELS = { normal: 'Normal', thinking: 'Thinking', verbose: 'Verbose' } as const;
-
-  const platform =
-    typeof window !== 'undefined'
-      ? (window.clankers?.platform ??
-        (/mac/i.test(navigator.platform) ? 'darwin' : 'other'))
-      : 'other';
-  const isMac = platform === 'darwin';
-  const isWin = platform === 'win32';
-  const isElectron = typeof window !== 'undefined' && Boolean(window.clankers?.isElectron);
-
-  function shortcut(key: string): string {
-    return isMac ? `⌘${key}` : `Ctrl+${key}`;
-  }
 
   let shellEl = $state<HTMLElement | null>(null);
   let mainEl = $state<HTMLElement | null>(null);
@@ -143,40 +122,11 @@
     clankWorkspaceId ? (swarmStore.allSwarms.find((s) => s.id === clankWorkspaceId) ?? null) : null
   );
 
-  const breadcrumbChat = $derived(teamView || clankView ? null : store.activeChat);
-  let brandIconFailed = $state(false);
-  const teamCrumbPersona = $derived(
-    teamStore.selectedPersona === 'all' ? undefined : teamStore.getPersona(teamStore.selectedPersona)
-  );
-  const breadcrumbProject = $derived(
-    breadcrumbChat?.project_id
-      ? (store.projects.find((p) => p.id === breadcrumbChat.project_id) ?? null)
-      : null
-  );
-  const politeToasts = $derived(store.toasts.filter((t) => t.variant !== 'error'));
-  const errorToasts = $derived(store.toasts.filter((t) => t.variant === 'error'));
-  const hoveredToasts = new Set<string>();
-
-  function pauseToastOnHover(id: string) {
-    hoveredToasts.add(id);
-    store.pauseToast(id);
-  }
-
-  function resumeToastOnLeave(id: string, el: HTMLElement) {
-    hoveredToasts.delete(id);
-    if (!el.contains(document.activeElement)) store.resumeToast(id);
-  }
-
-  function resumeToastOnBlur(id: string, e: FocusEvent) {
-    const el = e.currentTarget as HTMLElement;
-    if (e.relatedTarget instanceof Node && el.contains(e.relatedTarget)) return;
-    if (!hoveredToasts.has(id)) store.resumeToast(id);
-  }
-
-  const isMacElectron = isElectron && isMac;
-  const isWinElectron = isElectron && isWin;
-  const diffFileCount = $derived(store.activeGitDiff?.files?.length ?? 0);
+  const sideChatCount = $derived(store.activeChatSideChats.length);
   const chatWorkspaceActive = $derived(!teamView && !clankView && !terminalView);
+  const sideChatTabOpen = $derived(
+    chatWorkspaceActive && store.contextDrawerOpen && store.contextDrawerTab === 'sidechat'
+  );
   const splitOpen = $derived(chatWorkspaceActive && Boolean(store.splitChatId));
   const drawerOpenInChat = $derived(!teamView && !clankView && !terminalView && store.contextDrawerOpen);
   const splitLayout = $derived(
@@ -186,7 +136,15 @@
     )
   );
   const splitStacked = $derived(splitLayout.stacked);
+  /** Swarm to surface in the titlebar: strictly the clank linked to the active chat. */
   const pillSwarm = $derived(swarmStore.linkedSwarmForChat(store.activeChatId));
+
+  function openDocsPanel() {
+    clankWorkspaceId = null;
+    terminalStore.fullscreen = false;
+    store.showChatWorkspace();
+    store.openContextDrawer('docs');
+  }
 
   /** Drawer controls belong to the chat workspace; using them from Team / Clank switches back first. */
   function openDrawerTab(tab: 'sidechat' | 'diff' | 'swarm' | 'terminal') {
@@ -205,9 +163,25 @@
     if (!started) store.showToast('Open a chat to start a side chat');
   }
 
+  function handleSideChatPill() {
+    if (sideChatCount === 0) {
+      void startSideChat();
+      return;
+    }
+    if (sideChatTabOpen) store.contextDrawerOpen = false;
+    else openDrawerTab('sidechat');
+  }
+
   function cycleTranscriptDetail() {
     const mode = store.cycleTranscriptDetailMode();
     store.showToast(`Transcript detail: ${TRANSCRIPT_MODE_LABELS[mode]}`);
+  }
+
+  function openSwarmPanel() {
+    if (pillSwarm && pillSwarm.id !== swarmStore.selectedSwarmId) {
+      void swarmStore.selectSwarm(pillSwarm.id);
+    }
+    openDrawerTab('swarm');
   }
 
   async function openClankWorkspace(swarmId: string) {
@@ -231,7 +205,7 @@
     openDrawerTab('swarm');
   }
 
-  /** Like Team view: from the expanded clank or fullscreen terminal the drawer isn't visible, so this always opens it. */
+  /** Like Bots view: from the expanded clank or fullscreen terminal the drawer isn't visible, so this always opens it. */
   function toggleRightPanel() {
     const opening = clankView || teamView || terminalView || !store.contextDrawerOpen;
     if (opening) {
@@ -247,6 +221,15 @@
       return;
     }
     store.toggleContextDrawer();
+  }
+
+  function toggleClankExpanded() {
+    if (clankView) {
+      void collapseClankToDrawer();
+      return;
+    }
+    const id = swarmStore.selectedSwarmId ?? pillSwarm?.id;
+    if (id) void openClankWorkspace(id);
   }
 
   // Picking another chat (or leaving the chat workspace) exits the expanded clank.
@@ -288,6 +271,11 @@
       await openClankWorkspace(swarmId);
     }
     swarmStore.openMembers('attention');
+  }
+
+  function viewFirstAttention() {
+    const target = swarmStore.allSwarms.find((s) => swarmStore.attentionCountForSwarm(s.id) > 0);
+    if (target) void viewSwarmAttention(target.id);
   }
 
   function describeAlert(alert: SwarmAlert): string {
@@ -419,18 +407,6 @@
     };
   });
 
-  // --- Backend connection strip -------------------------------------------------
-
-  let wsStripVisible = $state(false);
-  $effect(() => {
-    if (!store.ready || store.wsConnected || store.initError) {
-      wsStripVisible = false;
-      return;
-    }
-    const timer = setTimeout(() => (wsStripVisible = true), WS_STRIP_DELAY_MS);
-    return () => clearTimeout(timer);
-  });
-
   $effect(() => {
     void store.activeChatId;
     void store.contextDrawerOpen;
@@ -448,6 +424,12 @@
     void teamStore.messages;
     teamStore.markSeen();
   });
+
+  /** Same behaviour as the sidebar rail's Team toggle. */
+  function toggleTeamWorkspace() {
+    if (teamView) store.showChatWorkspace();
+    else store.openTeam('all');
+  }
 
   $effect(() => {
     const themeSetting = store.settings.theme;
@@ -588,145 +570,22 @@
 <svelte:window onkeydown={handleGlobalKeydown} />
 
 <div class="app-frame">
-  <header
-    class="app-titlebar"
-    class:mac-inset={isMacElectron}
-    class:is-win={isWinElectron}
-    aria-label="Application title bar"
-  >
-    <span class="app-titlebar-brand-wrap">
-      {#if !brandIconFailed}
-        <img
-          class="app-titlebar-icon"
-          src="./icon.png"
-          alt=""
-          aria-hidden="true"
-          width="20"
-          height="20"
-          draggable="false"
-          onerror={() => (brandIconFailed = true)}
-        />
-      {/if}
-      <span class="app-titlebar-brand">Roger</span>
-    </span>
+  <AppTitlebar>
+    {#snippet breadcrumb()}
+      <TitlebarBreadcrumb
+        view={clankView ? 'clank' : teamView ? 'team' : 'chat'}
+        clankMeta={clankWorkspaceMeta}
+      />
+    {/snippet}
+    {#snippet actions()}
+      <TitlebarActions
+        {drawerOpenInChat}
+        onToggleRightPanel={toggleRightPanel}
+      />
+    {/snippet}
+  </AppTitlebar>
 
-    {#if clankView}
-      <nav class="titlebar-breadcrumb" aria-label="Current view">
-        <span class="crumb-project">Clank</span>
-        <span class="crumb-sep" aria-hidden="true">›</span>
-        <span class="crumb-chat" aria-current="page" title={clankWorkspaceMeta?.repo_root}>
-          {clankWorkspaceMeta?.title || 'Clank'}
-        </span>
-      </nav>
-    {:else if teamView}
-      <nav class="titlebar-breadcrumb" aria-label="Current view">
-        {#if teamStore.builderVisible}
-          <span class="crumb-project">Bots</span>
-          <span class="crumb-sep" aria-hidden="true">›</span>
-          <span class="crumb-chat" aria-current="page">New Bot</span>
-        {:else if teamCrumbPersona}
-          <span class="crumb-project">Bots</span>
-          <span class="crumb-sep" aria-hidden="true">›</span>
-          <RobotAvatar
-            avatar={teamCrumbPersona.avatar}
-            personaId={teamCrumbPersona.id}
-            name={teamCrumbPersona.name}
-            initials={teamCrumbPersona.initials}
-            accent={teamCrumbPersona.accent}
-            size={16}
-          />
-          <span class="crumb-chat" aria-current="page">{teamCrumbPersona.name}</span>
-        {:else}
-          <span class="crumb-chat" aria-current="page">Bots</span>
-        {/if}
-      </nav>
-    {:else if breadcrumbChat}
-      <nav class="titlebar-breadcrumb" aria-label="Current chat">
-        {#if breadcrumbProject}
-          <span class="crumb-project" title={breadcrumbProject.path}>
-            <span
-              class="crumb-project-dot"
-              style:background={breadcrumbProject.color || 'var(--text-muted)'}
-              aria-hidden="true"
-            ></span>
-            {breadcrumbProject.name}
-          </span>
-          <span class="crumb-sep" aria-hidden="true">›</span>
-        {/if}
-        <span class="crumb-chat" aria-current="page" title={breadcrumbChat.title}>
-          {breadcrumbChat.title || 'New chat'}
-        </span>
-      </nav>
-    {/if}
-
-    <div class="titlebar-actions">
-      <button
-        type="button"
-        class="titlebar-panel-toggle"
-        class:active={drawerOpenInChat}
-        aria-pressed={drawerOpenInChat}
-        aria-label={diffFileCount > 0
-          ? `Toggle right panel (${diffFileCount} changed files)`
-          : 'Toggle right panel'}
-        title={`Toggle right panel (${shortcut('\\')})`}
-        onclick={toggleRightPanel}
-      >
-        <svg
-          width="18"
-          height="18"
-          viewBox="0 0 20 20"
-          fill="none"
-          aria-hidden="true"
-        >
-          <rect
-            x="2.25"
-            y="3.5"
-            width="15.5"
-            height="13"
-            rx="2.75"
-            stroke="currentColor"
-            stroke-width="1.5"
-          />
-          <rect
-            x="12.5"
-            y="6"
-            width="2.5"
-            height="8"
-            rx="1"
-            fill="currentColor"
-          />
-        </svg>
-      </button>
-    </div>
-  </header>
-
-  {#if store.initError}
-    <div class="init-error-strip" role="alert">
-      <CircleAlert size={14} aria-hidden="true" />
-      <p class="init-error-text">
-        <strong>Connection error:</strong>
-        <span>{store.initError}</span>
-      </p>
-      <button type="button" class="btn btn-danger init-retry-btn" onclick={() => void store.retryInit()}>
-        Retry
-      </button>
-    </div>
-  {/if}
-
-  {#if wsStripVisible}
-    <div class="ws-strip" role="status">
-      <WifiOff size={13} aria-hidden="true" />
-      <span class="ws-strip-text">Reconnecting to backend…</span>
-      <button
-        type="button"
-        class="btn btn-secondary ws-retry-btn"
-        onclick={() => store.reconnectWs()}
-      >
-        <RefreshCw size={12} aria-hidden="true" />
-        Retry
-      </button>
-    </div>
-  {/if}
+  <ConnectionBanners />
 
   <div
     class="shell"
@@ -774,50 +633,27 @@
       {#if teamView}
         <TeamPanel variant="full" />
       {:else if clankView}
-        <section class="clank-workspace" aria-label="Clank workspace">
-          <div class="clank-workspace-bar">
-            <button type="button" class="btn btn-ghost clank-bar-btn" onclick={closeClankWorkspace}>
-              <ArrowLeft size={14} aria-hidden="true" />
-              Back to chat
-            </button>
-            <span class="clank-workspace-title" title={clankWorkspaceMeta?.repo_root}>
-              {clankWorkspaceMeta?.title || 'Clank'}
-            </span>
-            <button
-              type="button"
-              class="btn btn-secondary clank-bar-btn"
-              onclick={() => void collapseClankToDrawer()}
-            >
-              <Minimize2 size={13} aria-hidden="true" />
-              Collapse to drawer
-            </button>
-          </div>
-          <div class="swarm-workspace-expanded">
+        <section class="expanded-workspace" aria-label="Clank workspace">
+          <WorkspaceHeaderBar
+            title={clankWorkspaceMeta?.title || 'Clank'}
+            titleHint={clankWorkspaceMeta?.repo_root}
+            collapseLabel="Collapse to drawer"
+            onBack={closeClankWorkspace}
+            onCollapse={() => void collapseClankToDrawer()}
+          />
+          <div class="expanded-workspace-body">
             <SwarmPanel />
           </div>
         </section>
       {:else if terminalView}
-        <section class="clank-workspace" aria-label="Full screen terminal">
-          <div class="clank-workspace-bar">
-            <button
-              type="button"
-              class="btn btn-ghost clank-bar-btn"
-              onclick={() => (terminalStore.fullscreen = false)}
-            >
-              <ArrowLeft size={14} aria-hidden="true" />
-              Back to chat
-            </button>
-            <span class="clank-workspace-title">Terminal</span>
-            <button
-              type="button"
-              class="btn btn-secondary clank-bar-btn"
-              onclick={() => openDrawerTab('terminal')}
-            >
-              <Minimize2 size={13} aria-hidden="true" />
-              Side panel
-            </button>
-          </div>
-          <div class="swarm-workspace-expanded">
+        <section class="expanded-workspace" aria-label="Full screen terminal">
+          <WorkspaceHeaderBar
+            title="Terminal"
+            collapseLabel="Side panel"
+            onBack={() => (terminalStore.fullscreen = false)}
+            onCollapse={() => openDrawerTab('terminal')}
+          />
+          <div class="expanded-workspace-body">
             <TerminalPanel fullscreen={true} />
           </div>
         </section>
@@ -860,18 +696,7 @@
         ></div>
       {/if}
 
-      <div class="toast-stack">
-        <div class="toast-region" role="status" aria-live="polite" aria-label="Notifications">
-          {#each politeToasts as toast (toast.id)}
-            {@render toastCard(toast)}
-          {/each}
-        </div>
-        <div class="toast-region" role="alert" aria-label="Error notifications">
-          {#each errorToasts as toast (toast.id)}
-            {@render toastCard(toast)}
-          {/each}
-        </div>
-      </div>
+      <ToastStack />
     </main>
   </div>
 </div>
@@ -906,42 +731,6 @@
   {/await}
 {/if}
 
-{#snippet toastCard(toast: Toast)}
-  <div
-    class="toast toast-{toast.variant}"
-    role="group"
-    aria-label={toast.variant === 'error' ? 'Error' : toast.variant === 'success' ? 'Success' : 'Notice'}
-    onmouseenter={() => pauseToastOnHover(toast.id)}
-    onmouseleave={(e) => resumeToastOnLeave(toast.id, e.currentTarget)}
-    onfocusin={() => store.pauseToast(toast.id)}
-    onfocusout={(e) => resumeToastOnBlur(toast.id, e)}
-  >
-    <span class="toast-icon" aria-hidden="true">
-      {#if toast.variant === 'error'}
-        <CircleAlert size={15} />
-      {:else if toast.variant === 'success'}
-        <CircleCheck size={15} />
-      {:else}
-        <Info size={15} />
-      {/if}
-    </span>
-    <span class="toast-message">{toast.message}</span>
-    {#if toast.actionLabel}
-      <button type="button" class="toast-action" onclick={() => store.runToastAction(toast.id)}>
-        {toast.actionLabel}
-      </button>
-    {/if}
-    <button
-      type="button"
-      class="toast-dismiss"
-      aria-label="Dismiss notification"
-      onclick={() => store.dismissToast(toast.id)}
-    >
-      <X size={13} aria-hidden="true" />
-    </button>
-  </div>
-{/snippet}
-
 <style>
   .app-frame {
     width: 100%;
@@ -950,161 +739,6 @@
     flex-direction: column;
     overflow: hidden;
     background: var(--bg-sidebar);
-  }
-
-  .app-titlebar {
-    position: relative;
-    height: 44px;
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 0 12px 0 16px;
-    background: var(--bg-sidebar);
-    user-select: none;
-    -webkit-app-region: drag;
-  }
-
-  .app-titlebar.mac-inset {
-    padding-left: 88px;
-  }
-
-  /* Keep .titlebar-actions clear of the Windows titleBarOverlay caption buttons. */
-  .app-titlebar.is-win {
-    padding-right: calc(100vw - env(titlebar-area-width, 100vw) + 12px);
-  }
-
-  .app-titlebar-brand-wrap {
-    flex: none;
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-  }
-
-  .app-titlebar-icon {
-    width: 20px;
-    height: 20px;
-    border-radius: 5px;
-    object-fit: cover;
-    image-rendering: pixelated;
-    box-shadow: 0 0 0 1px var(--border-subtle);
-  }
-
-  .app-titlebar-brand {
-    font-size: 13.5px;
-    font-weight: 700;
-    color: var(--text-strong);
-    letter-spacing: -0.02em;
-  }
-
-  .titlebar-breadcrumb {
-    flex: 1 1 auto;
-    min-width: 0;
-    margin: 0 16px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    font-size: 12.5px;
-    color: var(--text-secondary);
-  }
-
-  /* no-drag so hovering a segment shows its title tooltip; the gaps still drag the window. */
-  .crumb-project,
-  .crumb-chat {
-    -webkit-app-region: no-drag;
-  }
-
-  .crumb-project {
-    flex: 0 1 auto;
-    min-width: 0;
-    max-width: 45%;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .crumb-project-dot {
-    flex: none;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-  }
-
-  .crumb-sep {
-    flex: none;
-    color: var(--text-muted);
-  }
-
-  .crumb-chat {
-    flex: 0 1 auto;
-    max-width: 520px;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-weight: 500;
-    color: var(--text-primary);
-  }
-
-  .titlebar-actions {
-    -webkit-app-region: no-drag;
-    flex: none;
-    margin-left: auto;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  @media (max-width: 680px) {
-    .app-titlebar-brand {
-      display: none;
-    }
-
-    .titlebar-breadcrumb {
-      margin: 0 8px;
-    }
-
-    .titlebar-actions {
-      gap: 4px;
-    }
-  }
-
-  .titlebar-panel-toggle {
-    -webkit-app-region: no-drag;
-    width: 30px;
-    height: 30px;
-    border-radius: 7px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
-  }
-
-  .titlebar-panel-toggle:hover {
-    background: var(--sidebar-row-hover);
-    color: var(--text-strong);
-  }
-
-  .titlebar-panel-toggle.active {
-    background: var(--bg-selected);
-    color: var(--text-strong);
-  }
-
-  .titlebar-panel-toggle:focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 1px;
   }
 
   /* The handle's track is `auto` in both states (its negative margins make it 0 wide) so the
@@ -1243,237 +877,18 @@
     background: var(--border-subtle);
   }
 
-  .clank-workspace {
+  .expanded-workspace {
     flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
   }
 
-  .clank-workspace-bar {
-    flex: none;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    height: 44px;
-    padding: 0 10px;
-    border-bottom: 1px solid var(--border-subtle);
-  }
-
-  .clank-workspace-title {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-weight: 600;
-    color: var(--text-strong);
-  }
-
-  .clank-bar-btn {
-    height: 28px;
-    padding: 0 10px;
-  }
-
-  .swarm-workspace-expanded {
+  .expanded-workspace-body {
     flex: 1;
     min-height: 0;
     display: flex;
     flex-direction: column;
     overflow: hidden;
-  }
-
-  .ws-strip {
-    flex: none;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-height: 30px;
-    margin: 0 6px 6px;
-    padding: 3px 6px 3px 12px;
-    border-radius: var(--radius-md);
-    background: var(--warning-soft);
-    border: 1px solid var(--warning-border);
-    color: var(--text-primary);
-    font-size: var(--text-sm);
-  }
-
-  .ws-strip > :global(svg) {
-    flex: none;
-    color: var(--warning);
-  }
-
-  .ws-strip-text {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .ws-retry-btn {
-    flex: none;
-    height: 22px;
-    padding: 0 8px;
-    font-size: var(--text-sm);
-  }
-
-  .init-error-strip {
-    flex: none;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-height: 32px;
-    margin: 0 6px 6px;
-    padding: 4px 6px 4px 12px;
-    border-radius: var(--radius-md);
-    background: var(--danger-soft);
-    border: 1px solid var(--danger-border);
-    color: var(--text-primary);
-    font-size: 12.5px;
-  }
-
-  .init-error-strip > :global(svg) {
-    flex: none;
-    color: var(--danger);
-  }
-
-  .init-error-text {
-    flex: 1;
-    min-width: 0;
-    margin: 0;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    line-height: 1.4;
-  }
-
-  .init-retry-btn {
-    flex: none;
-    height: 24px;
-    padding: 0 10px;
-    font-size: 12px;
-  }
-
-  .toast-stack {
-    position: absolute;
-    right: 16px;
-    bottom: 96px;
-    z-index: var(--z-toast);
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    gap: 8px;
-    max-width: min(380px, calc(100% - 32px));
-    pointer-events: none;
-  }
-
-  .toast-region {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    gap: 8px;
-  }
-
-  .toast {
-    pointer-events: auto;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    max-width: 100%;
-    padding: 7px 6px 7px 12px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-medium);
-    border-radius: var(--radius-md);
-    color: var(--text-strong);
-    font-size: 13px;
-    font-weight: 500;
-    box-shadow: var(--shadow-toast);
-    animation: toast-in var(--motion-base) var(--ease-out);
-  }
-
-  .toast-success {
-    border-color: var(--success-border);
-  }
-
-  .toast-error {
-    border-color: var(--danger-border);
-  }
-
-  .toast-icon {
-    flex: none;
-    display: inline-flex;
-    color: var(--accent-text);
-  }
-
-  .toast-success .toast-icon {
-    color: var(--success);
-  }
-
-  .toast-error .toast-icon {
-    color: var(--danger);
-  }
-
-  .toast-message {
-    flex: 1;
-    min-width: 0;
-    line-height: 1.4;
-    overflow-wrap: anywhere;
-  }
-
-  .toast-action {
-    flex: none;
-    height: 24px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-medium);
-    background: var(--bg-surface);
-    color: var(--accent-text);
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .toast-action:hover {
-    background: var(--bg-surface-hover);
-  }
-
-  .toast-dismiss {
-    flex: none;
-    width: 24px;
-    height: 24px;
-    border-radius: var(--radius-sm);
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-  }
-
-  .toast-dismiss:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
-  }
-
-  .toast-action:focus-visible,
-  .toast-dismiss:focus-visible {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 1px;
-  }
-
-  @keyframes toast-in {
-    from {
-      opacity: 0;
-      transform: translateY(6px);
-    }
-    to {
-      opacity: 1;
-      transform: none;
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .toast {
-      animation: none;
-    }
   }
 </style>
