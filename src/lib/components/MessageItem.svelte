@@ -79,7 +79,6 @@
 
   const DELETE_UNDO_MS = 5000;
   const CODE_COLLAPSE_LINES = 24;
-  const FILES_CARD_LIMIT = 6;
 
   const uid = Math.random().toString(36).slice(2, 9);
   const activityId = `msg-activity-${uid}`;
@@ -941,20 +940,6 @@
               </button>
             </div>
           </div>
-          <ul class="turn-files-list">
-            {#each editedFiles.slice(0, FILES_CARD_LIMIT) as file (file.path)}
-              <li class="turn-file" title={file.path}>
-                <span class="turn-file-name">{fileBasename(file.path)}</span>
-                <span class="turn-file-stats">
-                  {#if file.added !== null}<span class="stat-add">+{file.added}</span>{/if}
-                  {#if file.removed !== null}<span class="stat-del">−{file.removed}</span>{/if}
-                </span>
-              </li>
-            {/each}
-            {#if editedFiles.length > FILES_CARD_LIMIT}
-              <li class="turn-file more">+{editedFiles.length - FILES_CARD_LIMIT} more</li>
-            {/if}
-          </ul>
         </section>
       {/if}
     </div>
@@ -2046,8 +2031,7 @@
     font-weight: 500;
   }
 
-  .turn-files-totals,
-  .turn-file-stats {
+  .turn-files-totals {
     display: inline-flex;
     gap: 6px;
     font-family: var(--font-mono);
@@ -2090,37 +2074,6 @@
   .turn-files-review:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 1px;
-  }
-
-  .turn-files-list {
-    margin: 0;
-    padding: 2px 0 4px;
-    list-style: none;
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  .turn-file {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 2px 10px;
-    min-width: 0;
-  }
-
-  .turn-file-name {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text-secondary);
-    font-family: var(--font-mono);
-    font-size: 11.5px;
-  }
-
-  .turn-file.more {
-    color: var(--text-muted);
-    font-size: 11.5px;
   }
 
   .act-btn {
