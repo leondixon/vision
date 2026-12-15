@@ -1223,11 +1223,13 @@ class AppStore {
 
   async init() {
     this.initError = null;
+    // Synchronous on mount: a cold-created window gets notification:open-chat / quick-entry:submit
+    // right after did-finish-load, and Electron does not queue them for late listeners.
+    this.bindElectronListeners();
     const run = (async () => {
       try {
         await initApiBase();
         this.bindWsListeners();
-        this.bindElectronListeners();
         wsClient.connect();
 
         const targetChatId = this.activeChatId ?? loadActiveChatId();
@@ -3824,7 +3826,7 @@ class AppStore {
 
   private bindElectronListeners() {
     if (this.electronListenersBound || typeof window === 'undefined') return;
-    const bridge = window.clankers ?? window.electronAPI;
+    const bridge = window.clankers;
     if (!bridge) return;
     this.electronListenersBound = true;
     bridge.onNotificationOpenChat?.((payload) => {
@@ -3837,14 +3839,11 @@ class AppStore {
 
   private notifyOs(chatId: string, body: string) {
     if (typeof window === 'undefined') return;
-    const notify = window.clankers?.notify ?? window.electronAPI?.notify;
-    if (!notify) return;
+    if (!window.clankers?.notify) return;
     const chat = this.chats.find((c) => c.id === chatId);
     const title = chat?.title && chat.title !== 'New Chat' ? chat.title : 'Roger';
     // Best-effort: the main process decides whether to show it (skips when Roger is focused).
-    Promise.resolve()
-      .then(() => notify({ title, body, chatId }))
-      .catch(() => {});
+    void window.clankers.notify({ title, body, chatId }).catch(() => {});
   }
 
   private notifyChatFinished(chatId: string, reply?: string | null) {
@@ -3860,6 +3859,7 @@ class AppStore {
   }
 
   async openChatFromNotification(chatId: string) {
+    if (!this.ready && this.initPromise) await this.initPromise;
     const chat = this.chats.find((c) => c.id === chatId);
     if (!chat) {
       this.showErrorToast('That chat is no longer available');
@@ -3877,6 +3877,7 @@ class AppStore {
   async submitQuickEntry(payload: { text: string; target: 'current' | 'new' }): Promise<string | null> {
     const text = (payload?.text ?? '').trim();
     if (!text) return null;
+    if (!this.ready && this.initPromise) await this.initPromise;
     if (payload.target === 'new' || !this.activeChatId) {
       this.newChat();
     }

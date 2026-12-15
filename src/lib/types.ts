@@ -590,8 +590,6 @@ declare global {
       platform: string;
     } & ElectronNotificationBridge &
       ElectronQuickEntryBridge;
-    /** Alias some lanes use for the same preload bridge as `window.clankers`. */
-    electronAPI?: ElectronNotificationBridge & ElectronQuickEntryBridge;
   }
 }
 
@@ -607,13 +605,24 @@ export interface OsNotificationResult {
 }
 
 export interface ElectronNotificationBridge {
-  notify?: (payload: OsNotificationPayload) => Promise<OsNotificationResult | void>;
+  notify?: (
+    titleOrOpts: string | OsNotificationPayload,
+    body?: string,
+    chatId?: string | null
+  ) => Promise<OsNotificationResult>;
   onNotificationOpenChat?: (callback: (payload: { chatId: string }) => void) => () => void;
 }
 
 export interface QuickEntryConfig {
   enabled: boolean;
   shortcut: string;
+}
+
+/** What the main process reports back: config plus whether the global shortcut registered. */
+export interface QuickEntryStatus extends QuickEntryConfig {
+  registered: boolean;
+  error: string | null;
+  platform: string;
 }
 
 export type QuickEntryTarget = 'current' | 'new';
@@ -624,12 +633,13 @@ export interface QuickEntrySubmitPayload {
 }
 
 export interface ElectronQuickEntryBridge {
-  getQuickEntryConfig?: () => Promise<QuickEntryConfig>;
-  setQuickEntryConfig?: (cfg: Partial<QuickEntryConfig>) => Promise<QuickEntryConfig>;
-  toggleQuickEntry?: () => Promise<void>;
-  submitQuickEntry?: (payload: QuickEntrySubmitPayload) => Promise<void>;
-  closeQuickEntry?: () => Promise<void>;
+  getQuickEntryConfig?: () => Promise<QuickEntryStatus>;
+  setQuickEntryConfig?: (cfg: Partial<QuickEntryConfig>) => Promise<QuickEntryStatus>;
+  toggleQuickEntry?: () => Promise<boolean>;
+  submitQuickEntry?: (payload: QuickEntrySubmitPayload) => Promise<boolean>;
+  closeQuickEntry?: () => Promise<boolean>;
   onQuickEntrySubmit?: (callback: (payload: QuickEntrySubmitPayload) => void) => () => void;
+  onQuickEntryShown?: (callback: () => void) => () => void;
 }
 
 /** #1 — a send or agent turn that failed, rendered inline in the chat with Retry. */
